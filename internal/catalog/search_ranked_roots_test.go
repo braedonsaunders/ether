@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -51,14 +52,14 @@ func TestStoredSearchPageCountsAdmittedAndLiveKeys(t *testing.T) {
 		{Key: hidden.Key, Score: 1.0, NameRank: core.ExactTitleName},
 	}
 	filter := core.Filter{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{hidden.Key}}
-	page, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, nil, core.SearchPageOrder{}, 1, 1)
+	page, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, nil, core.SearchPageOrder{}, 1, 1, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if page.Total != 2 || page.ExactTitlePrefix != 1 || len(page.Items) != 1 || page.Items[0].Key != tail.Key {
 		t.Fatalf("page = %+v, want only the live-only key at the second position", page)
 	}
-	count, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	count, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0, nil)
 	if err != nil || count.Total != page.Total || count.ExactTitlePrefix != page.ExactTitlePrefix || count.Named != page.Named || len(count.Items) != 0 {
 		t.Fatalf("count-only page = %+v, %v; expected the same total and name evidence as %+v", count, err, page)
 	}
@@ -100,12 +101,12 @@ func TestStoredChildSearchSharesParentAdmissionAndSpecials(t *testing.T) {
 	}
 	keys := append(names, core.TitleSearchKey{Key: special, Score: 1})
 	filter := core.Filter{Type: core.TypeEpisode, SearchRegularEpisodes: true}
-	page, err := c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	page, err := c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0, nil)
 	if err != nil || page.Total != 1 {
 		t.Fatalf("regular episodes = %+v, %v; want one", page, err)
 	}
 	filter.ExcludeKeys = []core.RatingKey{show}
-	page, err = c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	page, err = c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0, nil)
 	if err != nil || page.Total != 0 {
 		t.Fatalf("episodes of excluded show = %+v, %v; want zero", page, err)
 	}
@@ -121,7 +122,7 @@ func TestStoredPluginSearchCountsAnItemOnceAcrossLibraries(t *testing.T) {
 		}
 	}
 	page, err := c.readSearchRootPage(t.Context(), "Fixture", nil, nil, nil,
-		[]core.StoredPluginSearchRank{source(0.6), source(0.8)}, core.SearchPageOrder{}, 0, 2)
+		[]core.StoredPluginSearchRank{source(0.6), source(0.8)}, core.SearchPageOrder{}, 0, 2, nil)
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].Key != key || page.Items[0].SearchScore != 0.8 {
 		t.Fatalf("page = %+v, error = %v, want the plugin key once at its higher rank", page, err)
 	}
@@ -160,7 +161,7 @@ func TestStoredSearchSortsBeforePaging(t *testing.T) {
 	filter := []core.Filter{{Type: core.TypeMovie}}
 	read := func(sort core.SortOrder, offset, limit int) core.CanonicalSearchPage {
 		t.Helper()
-		page, err := c.readSearchRootPage(ctx, "Fixture", keys, nil, filter, nil, core.SearchPageOrder{Sort: sort}, offset, limit)
+		page, err := c.readSearchRootPage(ctx, "Fixture", keys, nil, filter, nil, core.SearchPageOrder{Sort: sort}, offset, limit, nil)
 		if err != nil || page.Total != len(keys) || len(page.Items) != limit {
 			t.Fatalf("%s page = %+v, error = %v", sort, page, err)
 		}
@@ -193,15 +194,44 @@ func TestStoredSearchAnchorUsesAdmittedOrderIncludingLiveHits(t *testing.T) {
 	live := []core.Title{{Key: core.MovieKey(163), Type: core.TypeMovie, Title: "Fixture C", Released: released, SearchScore: 0.9}}
 	filters := []core.Filter{{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{hidden.Key}}}
 	order := core.SearchPageOrder{Sort: core.SortKey, AdjacentTo: live[0].Key}
-	page, err := c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 3)
+	page, err := c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 3, nil)
 	if err != nil || page.Total != 3 || len(page.Items) != 3 ||
 		page.Items[0].Key != first.Key || page.Items[1].Key != live[0].Key || page.Items[2].Key != last.Key {
 		t.Fatalf("anchored page = %+v, %v; want the live anchor between the two admitted titles", page, err)
 	}
 	order.AdjacentTo = 0
 	order.StartAt = hidden.Key
-	_, err = c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 1)
+	_, err = c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 1, nil)
 	if !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("hidden anchor error = %v, want %v", err, core.ErrNotFound)
+	}
+}
+
+func TestStoredSearchKeepsLeadingResultsAcrossPagesAndCount(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	stored := core.Title{Key: core.MovieKey(181), Type: core.TypeMovie, Title: "First", Released: c.now().Add(-time.Hour)}
+	other := core.Title{Key: core.MovieKey(182), Type: core.TypeMovie, Title: "Second", Released: stored.Released}
+	if err := c.upsertMany(ctx, []core.Title{stored, other}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []core.TitleSearchKey{{Key: stored.Key, Score: 0.4}, {Key: other.Key, Score: 0.3}}
+	leading := func(_ context.Context, named bool, total int) ([]core.Title, error) {
+		if named || total != 2 {
+			t.Fatalf("keyword confidence = %v, total = %d", named, total)
+		}
+		return []core.Title{other}, nil
+	}
+	for i, expected := range []core.RatingKey{other.Key, stored.Key} {
+		page, err := c.readSearchRootPage(ctx, "a descriptive phrase", keys, nil, []core.Filter{{Type: core.TypeMovie}},
+			nil, core.SearchPageOrder{}, i, 1, leading)
+		if err != nil || page.Total != 2 || len(page.Items) != 1 || page.Items[0].Key != expected {
+			t.Fatalf("page %d = %+v, %v; want key %v and total 2", i, page, err, expected)
+		}
+	}
+	page, err := c.readSearchRootPage(ctx, "a descriptive phrase", keys, nil, []core.Filter{{Type: core.TypeMovie}},
+		nil, core.SearchPageOrder{}, 0, 0, leading)
+	if err != nil || page.Total != 2 || len(page.Items) != 0 {
+		t.Fatalf("count = %+v, %v; want total 2 without items", page, err)
 	}
 }

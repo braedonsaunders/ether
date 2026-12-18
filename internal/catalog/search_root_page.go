@@ -96,7 +96,7 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 
 // readSearchRootPage applies admission to ranked keys before reading any
 // display metadata. Native and credited rows share one key and one rank.
-func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, pluginRanks []core.StoredPluginSearchRank, order core.SearchPageOrder, offset, limit int) (core.CanonicalSearchPage, error) {
+func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, pluginRanks []core.StoredPluginSearchRank, order core.SearchPageOrder, offset, limit int, leading core.SearchLeadingResults) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
 	anchor := order.StartAt
 	if order.AdjacentTo != 0 {
@@ -133,7 +133,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
-	if len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
+	if leading == nil && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
 		}
@@ -187,13 +187,13 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		identity := fmt.Sprintf("%d:%q:%q:%q", core.CatalogViewerID(ctx), core.SearchClientFrom(ctx), core.BrowseScope(ctx), strings.ToLower(query))
 		pivot, order.Desc = searchShuffleOrder(order, identity)
 	}
-	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live, order, now, pivot)
+	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live, order, now, pivot, 0)
 	if err != nil {
 		return page, err
 	}
-	if anchor != 0 {
+	if anchor != 0 && leading == nil {
 		scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
-		return c.readAnchoredSearchPage(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 
 	countArgs := append(slices.Clone(args), policyArgs...)
@@ -246,6 +246,27 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 				page.ExactTitlePrefix++
 			}
 		}
+	}
+	if leading != nil {
+		items, err := leading(ctx, page.Named, page.Total)
+		if err != nil {
+			return page, err
+		}
+		if len(items) > 0 {
+			liveRanks, err := c.rankLiveSearchRoots(ctx, query, append(slices.Clone(items), live...), order, now, pivot, len(items))
+			if err != nil {
+				return page, err
+			}
+			scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+			merged, err := c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+			merged.Named = page.Named
+			return merged, err
+		}
+	}
+
+	if anchor != 0 {
+		scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		return c.readRankedSearchSlice(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
 	}
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
@@ -370,6 +391,7 @@ type rootSearchRank struct {
 	sortTitle          string
 	sortTitleSecondary string
 	score              float64
+	leadPosition       int
 	live               *core.Title
 }
 
@@ -386,7 +408,7 @@ func compareRootSearchRank(a, b rootSearchRank) int {
 	return cmp.Compare(a.key, b.key)
 }
 
-func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title, order core.SearchPageOrder, now time.Time, pivot int64) ([]rootSearchRank, error) {
+func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title, order core.SearchPageOrder, now time.Time, pivot int64, leadingCount int) ([]rootSearchRank, error) {
 	keys, err := c.searchCanonicalKeys(ctx, query, live)
 	if err != nil {
 		return nil, err
@@ -396,6 +418,9 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	for i := range live {
 		rank := rootSearchRank{key: keys[i], nameRank: match(live[i]), score: live[i].SearchScore,
 			popularity: live[i].Popularity, live: &live[i]}
+		if i < leadingCount {
+			rank.leadPosition = i + 1
+		}
 		rank.liveSortValues(order, now)
 		if order.Sort == core.SortRandom {
 			rank.sortNumber = float64((int64(rank.sortNumber) - randomPivot(pivot, order.Desc) + shuffleRange) % shuffleRange)
@@ -448,7 +473,7 @@ func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, type
 // StoredRootSearchPage merges ranked catalogue keys with admitted plugin
 // sources before reading display metadata for a single page.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
-	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, leading core.SearchLeadingResults, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	var keys []core.TitleSearchKey
 	var live []core.Title
 	if len(filters) > 0 {
@@ -473,7 +498,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				return core.CanonicalSearchPage{}, true, err
 			}
 			if handled {
-				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit)
+				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
 				return page, true, err
 			}
 			live = c.liveSearchRoots(ctx, query, types)
@@ -491,7 +516,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit)
+	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit, leading)
 	if personID {
 		page.Total = min(page.Total, PersonSearchLimit)
 		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)

@@ -142,6 +142,15 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 }
 
 func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
+	if a.leadPosition != b.leadPosition {
+		if a.leadPosition == 0 {
+			return 1
+		}
+		if b.leadPosition == 0 {
+			return -1
+		}
+		return cmp.Compare(a.leadPosition, b.leadPosition)
+	}
 	if order.Sort == "" {
 		return compareRootSearchRank(a, b)
 	}

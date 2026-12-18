@@ -206,8 +206,11 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
-	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
-	idQuery := catalog.IsStoredTitleIDSearch(query) || catalog.IsPersonIDSearch(query)
+	var leading core.SearchLeadingResults
+	if !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !catalog.IsPersonIDSearch(query) {
+		leading = s.searchLeadingResults(v, query, types, q, scope, authorizeLive)
+	}
+	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, leading, authorizeLive)
 	if err != nil || !ok {
 		return frontend.SearchPage{}, false, false, err
 	}
@@ -236,33 +239,66 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 		page.Items = items
 	}
-	confident := page.Named
-	if !pluginScope && !idQuery {
-		if ds, ok := s.d.Search.Vibe.Source.(core.DescriptiveSearcher); ok {
-			if confident || !IsDescriptiveQuery(query, nil, ds.DescriptiveSearchAvailable()) || len(types) == 0 {
-				s.ensureSearchGate().supersede(ctx, v, query)
-			} else {
-				search := s.d.Search
-				search.gate = s.ensureSearchGate()
-				_, items, handled, err := search.resolveDescriptive(ctx, v, query, types, false, false)
-				if err != nil && ctx.Err() == nil {
-					return frontend.SearchPage{}, false, false, err
-				}
-				if handled && len(items) > 0 {
-					// A ready descriptive result has its own leading group.
-					// Preserve that precedence until the indexed merge can
-					// use the descriptive result's ranks and identities.
-					return frontend.SearchPage{}, false, false, nil
-				}
-			}
-		} else if page.Total == 0 && s.d.Search.Vibe.Source != nil && !core.IsShortSearch(query) {
-			// A named static collection can provide the only results.
-			return frontend.SearchPage{}, false, false, nil
-		}
-	}
+
 	result := canonicalSearchWindowPage(page, q, pending.Pending())
 	result.TotalExact, result.Page.TotalExact = !result.Pending, !result.Pending
-	return result, confident, true, nil
+	return result, page.Named, true, nil
+}
+
+// searchLeadingResults retains the ready description's order ahead of
+// keyword hits. It runs after the catalogue has found query-wide title
+// evidence and applies the same request policy to the contribution.
+func (s *Service) searchLeadingResults(v *core.User, query string, types []core.MediaType, q frontend.ItemQuery, scope core.Library,
+	authorize func(context.Context, []core.Title) ([]core.Title, error),
+) core.SearchLeadingResults {
+	if len(types) == 0 || s.d.Search.Vibe.Source == nil {
+		return nil
+	}
+	return func(ctx context.Context, named bool, total int) ([]core.Title, error) {
+		search := s.d.Search
+		if ds, ok := search.Vibe.Source.(core.DescriptiveSearcher); ok {
+			search.gate = s.ensureSearchGate()
+			if named || !IsDescriptiveQuery(query, nil, ds.DescriptiveSearchAvailable()) {
+				search.gate.supersede(ctx, v, query)
+				return nil, nil
+			}
+			_, raw, handled, err := search.resolveDescriptive(ctx, v, query, types, false, false)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, nil
+				}
+				return nil, err
+			}
+			if !handled || len(raw) == 0 {
+				return nil, nil
+			}
+			items, err := authorize(ctx, raw)
+			if err != nil {
+				return nil, err
+			}
+			items = s.GlobalSearchTitles(ctx, items)
+			return items, s.sortTitles(ctx, items, q)
+		}
+		if total != 0 || core.IsShortSearch(query) {
+			return nil, nil
+		}
+		items, err := s.vibeMembers(ctx, v, query, q)
+		if err != nil {
+			return nil, err
+		}
+		if q.SearchView != "" {
+			items = slices.DeleteFunc(items, func(t core.Title) bool { return !searchScopeType(filterMediaType(scope), t.Type) })
+			items, err = s.searchScopeItems(ctx, v, scope, items)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if err := s.sortTitles(ctx, items, q); err != nil {
+			return nil, err
+		}
+		catalog.RankTitleNames(query, items)
+		return items, nil
+	}
 }
 
 // Only fields whose browse predicates match search's request semantics

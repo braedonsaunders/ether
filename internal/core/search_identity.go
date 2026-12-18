@@ -1,5 +1,7 @@
 package core
 
+import "context"
+
 // CanonicalSearchPage is a page of already-authorized search results after
 // resolving duplicate catalogue identities.
 type CanonicalSearchPage struct {
@@ -49,3 +51,7 @@ type StoredPluginSearchRank struct {
 // SearchProviderLimit bounds each provider contribution independently of
 // client pagination, so count-only requests share the same provider result.
 const SearchProviderLimit = 100
+
+// SearchLeadingResults supplies an independently ranked result after the
+// keyword read has established query-wide title confidence and membership.
+type SearchLeadingResults func(ctx context.Context, named bool, total int) ([]Title, error)
