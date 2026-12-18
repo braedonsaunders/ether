@@ -50,6 +50,7 @@ type LibraryPageExclusions struct {
 
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
+	StoredRootSearchPage    func(context.Context, string, []core.MediaType, []core.Filter, int, int) (core.CanonicalSearchPage, bool, error)
 	ReadCanonicalSearchPage func(context.Context, string, []core.Title, int, int, int) (core.CanonicalSearchPage, error)
 	ResolveTitleAliases     func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
 	ResolveTitleAlias       func(context.Context, core.RatingKey) (core.RatingKey, error)
@@ -3123,6 +3124,12 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			}
 		}
 		types = filtered
+	}
+	if usesCanonicalSearch(ctx) {
+		page, confident, handled, err := s.searchStoredRoots(ctx, v, query, types, scope, q, unified)
+		if handled || err != nil {
+			return page, confident, err
+		}
 	}
 	window := searchWindowLimit
 	if q.NoTotal && q.SearchView == "" && q.Sort == "" && reflect.DeepEqual(q.Filter, core.Filter{}) &&
