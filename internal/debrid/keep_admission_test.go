@@ -142,7 +142,7 @@ func TestKeepRefusalsLeavePlayAlone(t *testing.T) {
 					// Without a database Keep cannot count Play's uncached
 					// TorBox adds, so it sends none: a cached add there.
 					download := kind != "torbox" || side == "database"
-					_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: download})
+					_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: download}))
 					if err == nil || !keepRefused(err) && !slices.Contains(keepNoRefusalKinds, kind) {
 						t.Fatalf("Keep add %d was not refused: %v", i, err)
 					}
@@ -189,7 +189,7 @@ func TestKeepAdmissionTable(t *testing.T) {
 			s := f.service(nil, nil)
 			id := s.active()[0].config().ID
 			// Off by default: nothing is sent.
-			if _, err := s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeNew, Release: rel}); !errors.Is(err, ErrKeepAddsOff) || f.adds.Load() != 0 {
+			if _, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel})); !errors.Is(err, ErrKeepAddsOff) || f.adds.Load() != 0 {
 				t.Fatalf("switched off: %v, sent %d", err, f.adds.Load())
 			}
 			// An unadmitted Keep add is refused at the gate itself.
@@ -208,7 +208,7 @@ func TestKeepAdmissionTable(t *testing.T) {
 				{"backup with the setting off", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Backup: true, Hinted: true}, ErrKeepBackupRefused},
 				{"vetoed", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Recheck: func(context.Context) error { return core.ErrNotAvailable }}, core.ErrNotAvailable},
 			} {
-				_, err := s.AcquireForKeep(t.Context(), id, tc.req)
+				_, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(tc.req))
 				if err == nil || tc.want != nil && !errors.Is(err, tc.want) || f.adds.Load() != 0 {
 					t.Errorf("%s: %v, sent %d", tc.name, err, f.adds.Load())
 				}
@@ -258,7 +258,7 @@ func TestKeepYieldsToWaitingPlay(t *testing.T) {
 					e.api.foreground++
 					e.api.mu.Unlock()
 				}
-				_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}})
+				_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}}))
 				if !errors.Is(err, core.ErrWaitingForSlot) || f.requests.Load() != 0 {
 					t.Fatalf("Keep with a Play waiting: %v, %d requests", err, f.requests.Load())
 				}
@@ -283,7 +283,7 @@ func TestKeepOwnWaitsSurviveRestart(t *testing.T) {
 			id := s.active()[0].config().ID
 			add := func(s *Service, h string) error {
 				f.hash.Store(h)
-				_, err := s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeRestore, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: true})
+				_, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeRestore, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: true}))
 				return err
 			}
 			if err := add(s, keepHash(0)); err == nil || f.adds.Load() == 0 {
@@ -449,7 +449,7 @@ func TestKeepDifferentialPlay(t *testing.T) {
 								if withKeep {
 									forgetKeepState(t, s)
 									adds := f.adds.Load()
-									_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: st.hash, Name: "Film"}, Download: kind != "torbox" || side == "database", Hinted: st.hinted})
+									_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: st.hash, Name: "Film"}, Download: kind != "torbox" || side == "database", Hinted: st.hinted}))
 									if msg := keepStepWrong(kind, st.state, err, f.adds.Load()-adds); msg != "" {
 										t.Fatalf("Keep step %d (%s on %s): %s", i, st.state, st.hash[:4], msg)
 									}
@@ -545,13 +545,44 @@ func healthNoWorse(alone, with string) bool {
 	return wf <= af && (ws == "" || ws == as)
 }
 
-// keepAdmitted marks ctx as a Keep add that came through the admission
-// with its class switched on: the seam for tests of what happens after
+// keepTicketFor marks ctx as a Keep add that came through the admission
+// with its class switched on, its ticket made by newKeepTicket for the
+// account and hash given: the seam for tests of what happens after
 // admission (dispatch evidence, yielding, recovery).
-func keepAdmitted(ctx context.Context) context.Context {
+func keepTicketFor(ctx context.Context, providerID, credentialFP, hash string, p *accountPacer, cachedOnly bool) context.Context {
+	t := newKeepTicket(providerID, credentialFP, hash, p, cachedOnly)
 	sw := &keepSwitch{}
 	sw.set(true, "")
-	return context.WithValue(core.WithKeepAdd(ctx), keepTicketKey{}, &keepTicket{purpose: KeepPurposeNew, sw: sw})
+	auth := keepAuthorized(KeepAdd{})
+	t.purpose, t.sw, t.authorize, t.authorizeSelect = KeepPurposeNew, sw, auth.Authorize, auth.AuthorizeSelect
+	return context.WithValue(core.WithKeepAdd(ctx), keepTicketKey{}, t)
+}
+
+// bindTicket gives the Keep add in ctx, if any, a ticket made by
+// newKeepTicket for s's first account and hash, with the switch and the
+// callbacks of the ticket it had. A Play stays a Play.
+func bindTicket(ctx context.Context, s *Service, hash string) context.Context {
+	old := keepTicketOf(ctx)
+	if old == nil {
+		return ctx
+	}
+	e := s.active()[0]
+	t := newKeepTicket(e.config().ID, e.accountFP(), hash, e.api, false)
+	t.class, t.purpose, t.sw, t.recheck, t.waiting, t.beforeSend = old.class, old.purpose, old.sw, old.recheck, old.waiting, old.beforeSend
+	t.authorize, t.authorizeSelect = old.authorize, old.authorizeSelect
+	return context.WithValue(ctx, keepTicketKey{}, t)
+}
+
+// keepAdmittedOn is ctx admitted for a request on the account paced by p
+// (named providerID) for hash.
+func keepAdmittedOn(ctx context.Context, p *accountPacer, providerID, hash string) context.Context {
+	return keepTicketFor(ctx, providerID, "", hash, p, false)
+}
+
+// keepAdmitted is ctx admitted with a ticket that names no account: it
+// counts as Keep's (lanes, pacing) and passes no mutation boundary.
+func keepAdmitted(ctx context.Context) context.Context {
+	return keepTicketFor(ctx, "", "", "", nil, false)
 }
 
 func TestKeepPrivatePayload(t *testing.T) {
@@ -618,7 +649,7 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 						rechecks, lastChecks := 0, 0
 						var atRecheck int32
 						s.keepBeforeSend = func() { lastChecks++ }
-						p, err := s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: purpose, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox",
+						p, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: purpose, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox",
 							Recheck: func(context.Context) error {
 								rechecks++
 								atRecheck = f.requests.Load()
@@ -627,14 +658,14 @@ func TestKeepSwitchReadAtGate(t *testing.T) {
 								}
 								s.keepAdds.set(false, keepClass(kind))
 								return nil
-							}})
+							}}))
 						want := ErrKeepAddsOff
 						if refusal == "veto" {
-							want = errKeepVetoed
+							want = ErrKeepVetoed
 						}
 						after := f.requests.Load() - atRecheck
-						if p != nil || !errors.Is(err, want) || refusal == "veto" && !errors.Is(err, cause) || f.adds.Load() != 0 || after != 0 || rechecks != 1 || lastChecks != 0 {
-							t.Fatalf("refused at the gate: %v, payload %t, sent %d, requests after the re-check %d, re-checks %d, last checks %d", err, p != nil, f.adds.Load(), after, rechecks, lastChecks)
+						if p.Sent || p.Outcome != KeepUnsent || !errors.Is(err, want) || refusal == "veto" && !errors.Is(err, cause) || f.adds.Load() != 0 || after != 0 || rechecks != 1 || lastChecks != 0 {
+							t.Fatalf("refused at the gate: %v, receipt %+v, sent %d, requests after the re-check %d, re-checks %d, last checks %d", err, p, f.adds.Load(), after, rechecks, lastChecks)
 						}
 						// Nothing was sent: Keep's allowance is given back.
 						if st, err := s.readKeepState(t.Context(), s.active()[0]); err != nil || len(st.Sends)+len(st.Uncached) != 0 {
@@ -846,7 +877,7 @@ func TestKeepSuccessResetsOnlyAfterDispatch(t *testing.T) {
 						e.api.writeAnswer(t.Context(), answerKey{hash: testHash}, learnedAnswer{verdict: answerCached, torrentID: "77"}, f.clock.now())
 					}
 					// Without a database Keep sends no uncached TorBox add.
-					_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox" || side == "database"})
+					_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox" || side == "database"}))
 					if err != nil || (f.adds.Load() > 0) != sent {
 						t.Fatalf("Keep: %v, sent %d (want sent %t)", err, f.adds.Load(), sent)
 					}
@@ -854,7 +885,9 @@ func TestKeepSuccessResetsOnlyAfterDispatch(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if reset := st.Rung == 0 && st.Refusals == 0; reset != sent {
+					// A plugin handed the held item's id may add with it: that
+					// call counts as a send.
+					if reset := st.Rung == 0 && st.Refusals == 0; reset != (sent || kind == "plugin") {
 						t.Errorf("ladder after a Keep success (sent %t): rung %d, refusals %d", sent, st.Rung, st.Refusals)
 					}
 				})
@@ -985,7 +1018,7 @@ func TestKeepAddsAndProviderHealth(t *testing.T) {
 				seedFailures(e, 2)
 				add := func(h string) error {
 					f.hash.Store(h)
-					_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: kind != "torbox"})
+					_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: kind != "torbox"}))
 					f.clock.add(16 * time.Minute)
 					clearWallWindows(t, s)
 					return err

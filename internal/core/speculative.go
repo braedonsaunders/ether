@@ -63,6 +63,13 @@ func WithExplicitPlayLatch(ctx context.Context) (context.Context, func()) {
 	return context.WithValue(ctx, explicitPlayKey{}, m), func() { m.set.Store(true) }
 }
 
+// WithoutExplicitPlay detaches ctx from every explicit-Play mark: work on
+// it reads ExplicitPlay as false, whatever the marks ctx was made from do
+// later (a latch fired after it).
+func WithoutExplicitPlay(ctx context.Context) context.Context {
+	return context.WithValue(ctx, explicitPlayKey{}, (*playMark)(nil))
+}
+
 // ExplicitPlay reports whether ctx is a viewer's explicit Play, or work an
 // explicit Play joined. It is false unless WithExplicitPlay set it.
 func ExplicitPlay(ctx context.Context) bool {

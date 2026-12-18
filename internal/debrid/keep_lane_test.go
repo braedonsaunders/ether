@@ -55,7 +55,7 @@ func keepRelease() core.Release {
 func TestKeepAddWaitingBehindPlaySendsNothing(t *testing.T) {
 	srv, requests, adds := countingRD(t)
 	s := keepTestService(t, srv.URL)
-	keep := keepAdmitted(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole))
+	keep := bindTicket(keepAdmitted(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole)), s, testHash)
 
 	_, release, err := s.active()[0].api.reserve(core.WithExplicitPlay(t.Context()), true)
 	if err != nil {
@@ -78,11 +78,16 @@ func TestKeepAddWaitingBehindPlaySendsNothing(t *testing.T) {
 	}
 }
 
-// An explicit Play takes priority over the keep mark.
+// An explicit Play takes priority over the keep mark. A Keep add that was
+// admitted (it holds a ticket) and whose context became an explicit Play
+// sends nothing: the ticket stays authoritative.
 func TestKeepWithExplicitPlayDoesNotYield(t *testing.T) {
 	srv, _, adds := countingRD(t)
 	s := keepTestService(t, srv.URL)
-	explicit := core.WithExplicitPlay(keepAdmitted(t.Context()))
+	if _, err := s.Acquire(core.WithExplicitPlay(keepAdmitted(t.Context())), keepRelease()); !errors.Is(err, ErrKeepDenied) || adds.Load() != 0 {
+		t.Fatalf("an admitted Keep add turned explicit Play: %v, %d adds", err, adds.Load())
+	}
+	explicit := core.WithExplicitPlay(core.WithKeepAdd(t.Context()))
 
 	_, release, err := s.active()[0].api.reserve(core.WithExplicitPlay(t.Context()), true)
 	if err != nil {
@@ -265,7 +270,7 @@ func TestKeepSingleSlotWait(t *testing.T) {
 func TestKeepIsNotPlayTrial(t *testing.T) {
 	srv, _, _ := countingRD(t)
 	s := keepTestService(t, srv.URL)
-	ctx, finish := TrackPlayTrials(keepAdmitted(t.Context()))
+	ctx, finish := TrackPlayTrials(bindTicket(keepAdmitted(t.Context()), s, testHash))
 	defer finish(nil, nil)
 	if _, err := s.Acquire(ctx, keepRelease()); err != nil {
 		t.Fatal(err)
