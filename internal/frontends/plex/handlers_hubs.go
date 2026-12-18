@@ -3011,25 +3011,27 @@ func (s *Server) hubReasoned(ctx context.Context, people peopleSearchResult, typ
 	if want == 0 {
 		return nil
 	}
-	keys := make([]frontend.RatingKey, 0, len(cands))
-	full := make(map[frontend.RatingKey]frontend.Title, len(cands))
-	for _, rt := range cands {
-		if rt.title.Key.IsPluginKey() {
-			full[rt.title.Key] = rt.title
-		} else {
-			keys = append(keys, rt.title.Key)
-		}
-	}
-	for _, t := range s.getTitles(withStoredPolicy(ctx), keys) {
-		full[t.Key] = t
-	}
 	out := make([]reasonedTitle, 0, min(want, len(cands)))
-	for _, rt := range cands {
-		if t, ok := full[rt.title.Key]; ok {
-			rt.title = t
-			out = append(out, rt)
-			if len(out) == want {
-				break
+	for len(cands) > 0 && len(out) < want {
+		n := min(want-len(out), len(cands))
+		page := cands[:n]
+		cands = cands[n:]
+		keys := make([]frontend.RatingKey, 0, n)
+		full := make(map[frontend.RatingKey]frontend.Title, n)
+		for _, rt := range page {
+			if rt.title.Key.IsPluginKey() {
+				full[rt.title.Key] = rt.title
+			} else {
+				keys = append(keys, rt.title.Key)
+			}
+		}
+		for _, t := range s.getTitles(withStoredPolicy(ctx), keys) {
+			full[t.Key] = t
+		}
+		for _, rt := range page {
+			if t, ok := full[rt.title.Key]; ok {
+				rt.title = t
+				out = append(out, rt)
 			}
 		}
 	}
