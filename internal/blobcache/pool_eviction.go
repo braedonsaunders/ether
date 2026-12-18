@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"sort"
 	"time"
 
@@ -18,13 +19,14 @@ type evictionKey struct {
 
 type pendingUnlink struct {
 	evictionKey
-	lease    *os.File
-	staging  chan struct{}
-	unlinked bool
+	lease       *os.File
+	partialLock chan struct{}
+	unlinked    bool
 }
 
 type evictionPass struct {
 	cache   *Cache
+	staging *os.File
 	pending []pendingUnlink
 	skip    map[evictionKey]bool
 }
@@ -111,11 +113,15 @@ func (p *evictionPass) candidate(key evictionKey, lastUsed int64) segcache.FileC
 				if err != nil {
 					return 0, err
 				}
+				if err := p.protectIdleUsage(); err != nil {
+					lease.Close()
+					return 0, err
+				}
 				unlink.lease = lease
 			}
 			if key.partial {
-				unlink.staging = make(chan struct{})
-				n.partialLocks[key.id] = unlink.staging
+				unlink.partialLock = make(chan struct{})
+				n.partialLocks[key.id] = unlink.partialLock
 			} else {
 				if n.pendingBlobs == nil {
 					n.pendingBlobs = make(map[string]bool)
@@ -128,17 +134,39 @@ func (p *evictionPass) candidate(key evictionKey, lastUsed int64) segcache.FileC
 	}
 }
 
+// As with an active upload, another node must not snapshot usage while
+// partial files can disappear outside the volume lock.
+func (p *evictionPass) protectIdleUsage() error {
+	if p.staging != nil {
+		return nil
+	}
+	f, err := os.OpenFile(filepath.Join(p.cache.dir, ".staging.lock"), os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	ok, err := tryFileLock(f, false)
+	if err != nil || !ok {
+		f.Close()
+		if err == nil {
+			err = ErrFileInUse
+		}
+		return err
+	}
+	p.staging = f
+	return nil
+}
+
 func (p *evictionPass) finish() error {
 	var failed error
+	if check := p.cache.options.CheckVolume; check != nil {
+		failed = check()
+	}
 	for i := range p.pending {
+		if failed != nil {
+			break
+		}
 		u := &p.pending[i]
 		n := u.ns
-		if check := p.cache.options.CheckVolume; check != nil {
-			if err := check(); err != nil {
-				failed = err
-				break
-			}
-		}
 		path := n.blobPath(u.id)
 		if u.partial {
 			path = n.partialDataPath(u.id)
@@ -156,30 +184,47 @@ func (p *evictionPass) finish() error {
 				p.skip[u.evictionKey] = true
 			} else {
 				failed = err
-				break
 			}
 		}
 	}
 
 	// Merge successful removes with any changes made while unlink ran. The
 	// per-file leases remain held through the batched index replacements.
-	unlock, lockErr := p.cache.guard(context.Background())
+	unlock, lockErr := p.cache.lockPool(context.Background())
 	if lockErr == nil {
 		defer unlock()
 	}
+	if p.staging != nil {
+		defer func() {
+			p.staging.Close()
+			p.staging = nil
+		}()
+	}
 	changed := make(map[*Namespace]bool)
+	reconciled := make(map[*Namespace]error)
+
 	for _, u := range p.pending {
 		n := u.ns
+		canDrop := u.unlinked && lockErr == nil
+		if canDrop && !u.partial && p.cache.options.Shared {
+			err, ok := reconciled[n]
+			if !ok {
+				err = n.refreshIndex()
+				reconciled[n] = err
+				failed = errors.Join(failed, err)
+			}
+			canDrop = err == nil
+		}
 		n.mu.Lock()
 		if u.partial {
 			delete(n.partialLocks, u.id)
-			if u.unlinked && lockErr == nil {
+			if canDrop {
 				n.updatePartialLocked(u.id, 0, 0)
 			}
-			close(u.staging)
+			close(u.partialLock)
 		} else {
 			delete(n.pendingBlobs, u.id)
-			if u.unlinked && lockErr == nil {
+			if canDrop {
 				n.dropEntryLocked(u.id)
 				n.dirty = true
 				changed[n] = true
