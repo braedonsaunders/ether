@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
 	"strings"
 	"time"
 
@@ -9,20 +11,41 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, title string, args []any) {
-	number, title = "0.0", "''"
+func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title string, args []any) {
+	number, secondary, title = "0.0", "0", "''"
 	switch order.Sort {
 	case core.SortTitle:
 		title = "t.sort_title"
-	case core.SortYear, core.SortRating, core.SortPopularity, core.SortReleased:
+	case core.SortYear, core.SortRating, core.SortPopularity, core.SortReleased, core.SortContentRating:
 		number = sortColumn("t", order.Sort)
 	case core.SortAdded:
 		number = "COALESCE(" + c.airAddedProjection() + ",0)"
 		args = airAddedArgs(now)
 	case core.SortDuration:
 		number = "CASE WHEN t.runtime_sec>0 THEN t.runtime_sec ELSE 0 END"
+	case core.SortRandom:
+		number = shuffleRank("t")
+	case core.SortIndex:
+		number = "CASE t.type WHEN 'episode' THEN t.episode WHEN 'season' THEN t.season ELSE t.key END"
+	case core.SortEpisodeSequence:
+		number, secondary = "t.season", "t.episode"
 	}
-	return number, title, args
+	return number, secondary, title, args
+}
+
+// A random search has a stable start in the catalogue's indexed shuffle
+// order. Derive it from the request identity so a new page or a restart
+// preserves the same order without retaining per-request state.
+func searchShuffleOrder(order core.SearchPageOrder, identity string) (pivot int64, desc bool) {
+	sum := sha256.Sum256([]byte(identity))
+	return shuffleStart(int64(binary.BigEndian.Uint64(sum[:8])), order.Desc)
+}
+
+func randomPivot(pivot int64, desc bool) int64 {
+	if desc {
+		return pivot + 1
+	}
+	return pivot
 }
 
 func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) string {
@@ -33,13 +56,19 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 	switch order.Sort {
 	case core.SortKey:
 		return "key" + dir
+	case core.SortRandom:
+		return "sort_num" + dir + ",key" + dir
+	case core.SortIndex:
+		return "sort_num" + dir + ",key"
+	case core.SortEpisodeSequence:
+		return "sort_num,sort_secondary,key"
 	case core.SortTitle:
 		collation := " COLLATE BINARY"
 		if dialect == store.Postgres {
 			collation = ` COLLATE "C"`
 		}
 		return "sort_title" + collation + dir + ",key"
-	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortAdded:
+	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortAdded, core.SortContentRating:
 		return "CASE WHEN sort_num=0 THEN 1 ELSE 0 END,sort_num" + dir + ",key"
 	case core.SortReleased:
 		keys := "key DESC"
@@ -61,6 +90,22 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 		r.sortNumber = float64(t.Year)
 	case core.SortRating:
 		r.sortNumber = t.Rating
+	case core.SortContentRating:
+		r.sortNumber = float64(titleRatingRank(t.ContentRating, t.EnforcementRating))
+	case core.SortRandom:
+		key := int64(r.key)
+		r.sortNumber = float64(((key%shuffleRange)*1103515245 + (key/shuffleRange)*48271) % shuffleRange)
+	case core.SortIndex:
+		switch t.Type {
+		case core.TypeEpisode:
+			r.sortNumber = float64(t.Episode)
+		case core.TypeSeason:
+			r.sortNumber = float64(t.Season)
+		default:
+			r.sortNumber = float64(r.key)
+		}
+	case core.SortEpisodeSequence:
+		r.sortNumber, r.sortSecondary = float64(t.Season), t.Episode
 	case core.SortPopularity:
 		r.sortNumber = t.Popularity
 	case core.SortDuration:
@@ -91,6 +136,15 @@ func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
 		value = cmp.Compare(a.key, b.key)
 	case core.SortTitle:
 		value = strings.Compare(a.sortTitle, b.sortTitle)
+	case core.SortRandom:
+		value = cmp.Compare(a.sortNumber, b.sortNumber)
+		if value == 0 {
+			value = cmp.Compare(a.key, b.key)
+		}
+	case core.SortIndex:
+		value = cmp.Compare(a.sortNumber, b.sortNumber)
+	case core.SortEpisodeSequence:
+		return cmp.Or(cmp.Compare(a.sortNumber, b.sortNumber), cmp.Compare(a.sortSecondary, b.sortSecondary), cmp.Compare(a.key, b.key))
 	case core.SortReleased:
 		if value := core.CompareReleaseDates(int64(a.sortNumber), int64(b.sortNumber), order.Desc); value != 0 {
 			return value

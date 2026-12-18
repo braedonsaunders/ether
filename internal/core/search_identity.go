@@ -28,7 +28,7 @@ type SearchPageOrder struct {
 // expose the sort's fields without loading a stored candidate.
 func (o SearchPageOrder) Indexed() bool {
 	switch o.Sort {
-	case "", SortKey, SortTitle, SortYear, SortRating, SortPopularity, SortDuration, SortReleased, SortAdded:
+	case "", SortKey, SortTitle, SortYear, SortRating, SortPopularity, SortDuration, SortReleased, SortAdded, SortRandom, SortContentRating, SortIndex, SortEpisodeSequence:
 		return true
 	default:
 		return false

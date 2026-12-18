@@ -140,3 +140,40 @@ func TestRankedSearchRootKeysFindsOwnedSubstrings(t *testing.T) {
 		t.Fatalf("scoped substring returned %v, ready %v; want %v", scoped, ok, key)
 	}
 }
+
+func TestStoredSearchSortsBeforePaging(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	var titles []core.Title
+	var keys []core.TitleSearchKey
+	for i, rating := range []string{"", "R", "G", "PG-13", "PG"} {
+		key := core.MovieKey(int64(i + 135))
+		titles = append(titles, core.Title{
+			Key: key, Type: core.TypeMovie, Title: "Fixture", ContentRating: rating, Released: c.now().Add(-time.Hour),
+		})
+		keys = append(keys, core.TitleSearchKey{Key: key, Score: 1})
+	}
+	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	filter := []core.Filter{{Type: core.TypeMovie}}
+	read := func(sort core.SortOrder, offset, limit int) core.CanonicalSearchPage {
+		t.Helper()
+		page, err := c.readSearchRootPage(ctx, "Fixture", keys, nil, filter, nil, core.SearchPageOrder{Sort: sort}, offset, limit)
+		if err != nil || page.Total != len(keys) || len(page.Items) != limit {
+			t.Fatalf("%s page = %+v, error = %v", sort, page, err)
+		}
+		return page
+	}
+	youngest := read(core.SortContentRating, 0, 1)
+	if youngest.Items[0].Key != titles[2].Key {
+		t.Fatalf("youngest rating = %v, want %v", youngest.Items[0].Key, titles[2].Key)
+	}
+	all := read(core.SortRandom, 0, len(keys))
+	for i, expected := range all.Items {
+		page := read(core.SortRandom, i, 1)
+		if page.Items[0].Key != expected.Key {
+			t.Fatalf("random page %d = %v, want %v", i, page.Items[0].Key, expected.Key)
+		}
+	}
+}
