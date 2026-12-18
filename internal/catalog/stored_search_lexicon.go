@@ -47,7 +47,7 @@ func init() {
 	})
 	store.RegisterAfter(storedLexiconComponent, "catalog", "search_unicode")
 	store.Register(storedLexiconComponent, 1, "")
-	store.RegisterSQLiteApply(storedLexiconComponent, 1, installSQLiteStoredLexicon)
+	store.RegisterSQLiteChunks(storedLexiconComponent, 1, installSQLiteStoredLexiconChunk)
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
 	store.RegisterLocalTable("catalog_search_lexemes")
 	store.RegisterLocalTable("catalog_search_postings")
@@ -74,11 +74,18 @@ func init() {
 	}, "catalog_search_lexemes", "catalog_search_postings", "catalog_search_frequency", "catalog_search_spellings", "catalog_search_franchise_members", "catalog_search_lexicon_progress")
 }
 
-func installSQLiteStoredLexicon(ctx context.Context, tx *sql.Tx) error {
-	if _, err := tx.ExecContext(ctx, storedLexiconSchema+storedSearchPostingSchema+storedSearchPostingIndexes+sqliteStoredPostingTriggers+sqliteLexiconTriggers()); err != nil {
-		return err
+func installSQLiteStoredLexiconChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+	if cursor == "" {
+		_, err := tx.ExecContext(ctx, storedLexiconSchema+storedSearchPostingSchema+storedSearchPostingIndexes+sqliteStoredPostingTriggers+sqliteLexiconTriggers())
+		return "ready", false, err
 	}
-	return finishStoredLexicon(ctx, tx, store.SQLite)
+	done, err := fillStoredLexiconBatch(ctx, tx, store.SQLite)
+	if err != nil || done {
+		return "", done, err
+	}
+	var last string
+	err = tx.QueryRowContext(ctx, "SELECT last_key FROM catalog_search_lexicon_progress WHERE id=1").Scan(&last)
+	return last, false, err
 }
 
 func installPostgresStoredLexicon(ctx context.Context, tx *sql.Tx) error {

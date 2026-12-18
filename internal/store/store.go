@@ -45,6 +45,7 @@ type migration struct {
 	registered  bool
 	overrides   map[Dialect]string
 	sqliteApply func(context.Context, *sql.Tx) error
+	sqliteChunk func(context.Context, *sql.Tx, string) (string, bool, error)
 	pgApply     func(context.Context, *sql.Tx) error
 	pgChunk     func(context.Context, *sql.Tx, string) (string, bool, error)
 }
@@ -130,7 +131,7 @@ func RegisterSQLiteApply(component string, version int, apply func(context.Conte
 	defer regMu.Unlock()
 	for i := range migrations {
 		if migrations[i].component == component && migrations[i].version == version {
-			if migrations[i].sqliteApply != nil {
+			if migrations[i].sqliteApply != nil || migrations[i].sqliteChunk != nil {
 				panic("store: RegisterSQLiteApply " + component + "/" + strconv.Itoa(version) + " already bound")
 			}
 			migrations[i].sqliteApply = apply
@@ -163,6 +164,23 @@ func RegisterPostgresApply(component string, version int, apply func(context.Con
 		}
 	}
 	panic("store: RegisterPostgresApply " + component + "/" + strconv.Itoa(version) + " is not registered")
+}
+
+// RegisterSQLiteChunks binds a backfill whose cursor commits with each data page.
+func RegisterSQLiteChunks(component string, version int, chunk func(context.Context, *sql.Tx, string) (string, bool, error)) {
+	regMu.Lock()
+	defer regMu.Unlock()
+	for i := range migrations {
+		m := &migrations[i]
+		if m.component == component && m.version == version {
+			if chunk == nil || m.sqliteChunk != nil || m.sqliteApply != nil {
+				panic("store: invalid SQLite chunk registration")
+			}
+			m.sqliteChunk = chunk
+			return
+		}
+	}
+	panic("store: RegisterSQLiteChunks migration is not registered")
 }
 
 // RegisterPostgresChunks binds a resumable backfill. Each call advances from
@@ -711,6 +729,12 @@ func migrateSQLiteSteps(ctx context.Context, db *sql.DB, log *slog.Logger, progr
 			stepStart = time.Now()
 		}
 		gate.extendMaintenance(time.Now().Add(maintenanceHold))
+		if m.sqliteChunk != nil {
+			if err := migrateSQLiteChunks(ctx, db, m); err != nil {
+				return fmt.Errorf("migration %s/%d: %w", m.component, m.version, err)
+			}
+			continue
+		}
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
