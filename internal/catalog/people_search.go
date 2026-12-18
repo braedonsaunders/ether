@@ -727,5 +727,8 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 			}
 		}
 	}
+	if gateWhere != "" {
+		c.rememberSearchShowEvidence(ctx, gen, items)
+	}
 	return items, nil
 }

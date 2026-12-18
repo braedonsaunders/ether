@@ -4,11 +4,43 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// searchShowEvidence contains only positive proofs from the catalogue query's
+// own show predicate. Other projections can use those proofs under the same
+// published gate revision and cutoff.
+func (c *Catalog) searchShowEvidence(ctx context.Context, f core.Filter, generation uint64) *sync.Map {
+	memo := core.SearchMemoFrom(ctx)
+	if memo == nil || !core.PublishedAvailability(ctx) || f.GateNow == 0 ||
+		f.ShowGateCutoff == 0 || (f.GatePolicy == "" && !f.GateShowAired) {
+		return nil
+	}
+	key := fmt.Sprintf("catalog:search-show-gate:%p:%d:%s:%d:%d:%d:%d:%d:%t",
+		c, generation, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff,
+		f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired)
+	proofs, _ := memo.LoadOrStore(key, new(sync.Map))
+	return proofs.(*sync.Map)
+}
+
+func (c *Catalog) rememberSearchShowEvidence(ctx context.Context, generation uint64, titles []core.Title) {
+	filter, ok := GateFilterFrom(ctx)
+	if !ok {
+		return
+	}
+	proofs := c.searchShowEvidence(ctx, filter, generation)
+	if proofs != nil {
+		for _, title := range titles {
+			if title.Type == core.TypeShow {
+				proofs.Store(title.Key, true)
+			}
+		}
+	}
+}
 
 type gateFilterKey struct{}
 
@@ -343,12 +375,23 @@ func (c *Catalog) publishedShowPredicate(keys []core.RatingKey, f core.Filter) (
 
 // PublishedDiscoveryEvidence checks show and release evidence for one batch.
 func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, releases []core.RatingKey, f core.Filter) (map[core.RatingKey]core.PublishedDiscoveryEvidence, error) {
+	evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence)
+	if proofs := c.searchShowEvidence(ctx, f, c.writeGen.Load()); proofs != nil && len(shows) > 0 {
+		var unresolved []core.RatingKey
+		for _, key := range shows {
+			if _, known := proofs.Load(key); known {
+				evidence[key] = core.PublishedDiscoveryEvidence{Admitted: true}
+			} else {
+				unresolved = append(unresolved, key)
+			}
+		}
+		shows = unresolved
+	}
 	if len(releases) == 0 {
 		visible, err := c.PublishedDiscoveryShows(ctx, shows, f)
 		if err != nil {
 			return nil, err
 		}
-		evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence, len(visible))
 		for key := range visible {
 			evidence[key] = core.PublishedDiscoveryEvidence{Admitted: true}
 		}
@@ -385,7 +428,6 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 			args = append(args, gateArgs...)
 		}
 	}
-	evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence)
 	if len(queries) == 0 {
 		return evidence, nil
 	}
