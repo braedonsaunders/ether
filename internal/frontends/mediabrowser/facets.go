@@ -256,11 +256,13 @@ func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuer
 	case len(people) == 1:
 		q.Filter.Person = people[0]
 	case len(people) > 1:
-		// Jellyfin ORs PersonIds. Plugin libraries filter by one person
-		// only, so a choice that names a plugin person stays refused.
-		for _, n := range people {
-			if frontend.IsPluginPersonID(n) {
-				return strconv.ErrSyntax
+		// Ranked search supports an OR across all requested credit IDs.
+		// A plugin browse page still accepts only one plugin person.
+		if strings.TrimSpace(route.Query(r.URL.Query(), "SearchTerm")) == "" {
+			for _, n := range people {
+				if frontend.IsPluginPersonID(n) {
+					return strconv.ErrSyntax
+				}
 			}
 		}
 		q.Filter.Person = 0

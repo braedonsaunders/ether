@@ -25,6 +25,7 @@ type TitleRankPolicy struct {
 	MusicLevels      map[core.MediaRole][]string
 	SearchFlatAudio  bool
 	SearchFilter     *core.Filter
+	SearchCredits    []core.CreditFilter
 	SearchCollection int64
 	SearchSeason     *int
 	SearchRegular    bool
@@ -72,6 +73,16 @@ func (p TitleRankPolicy) predicate(d store.Dialect, key, popularity, duration st
 	}
 	if p.SearchFilter != nil {
 		if where, bind := pluginTitleRequestPredicate(d, BrowseQuery{TitleFilter: p.SearchFilter, CollectionID: p.SearchCollection}, p.Decl); where != "" {
+			common = append(common, where)
+			args = append(args, bind...)
+		}
+	}
+	for _, credit := range p.SearchCredits {
+		where, bind := pluginSearchCreditCondition(d, p.Decl, credit)
+		if where == "0=1" {
+			return where, nil
+		}
+		if where != "" {
 			common = append(common, where)
 			args = append(args, bind...)
 		}

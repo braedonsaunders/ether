@@ -20,6 +20,10 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if !storedPluginSearchFilter(q.Filter) {
 		return core.StoredPluginSearchRank{}, nil, false, nil
 	}
+	if len(q.Filter.Credits) > 0 {
+		// Match the title filter: credit groups supersede a bare Person.
+		q.Filter.Person = 0
+	}
 	if q.Filter.Person != 0 && !core.IsPluginPersonID(q.Filter.Person) {
 		return core.StoredPluginSearchRank{}, nil, true, nil
 	}
@@ -162,6 +166,7 @@ func pluginSearchTitleRankPolicy(ctx context.Context, rec pluginitems.KindRecord
 	policy := pluginTitleRankPolicy(rec, lib, q, viewer, core.CatalogViewerID(ctx))
 	policy.SearchSeason, policy.SearchRegular = q.Season, q.RegularEpisodesOnly
 	policy.SearchFilter, _ = core.SplitPluginTitleFilter(q.Filter)
+	policy.SearchCredits = q.Filter.Credits
 	policy.SearchCollection = lib.CollectionID
 	if q.Filter.Type != "" {
 		for typ := range policy.LevelTypes {
@@ -221,7 +226,7 @@ func (c *KindCatalog) StoredSearchTitles(ctx context.Context, q frontend.ItemQue
 func storedPluginSearchFilter(f core.Filter) bool {
 	_, rest := core.SplitPluginTitleFilter(f)
 	rest.Type, rest.Person, rest.Query, rest.Group = "", 0, "", nil
-	rest.ExcludeKeys, rest.Facets, rest.TabRules, rest.TabFallback = nil, nil, nil, ""
+	rest.ExcludeKeys, rest.Facets, rest.Credits, rest.TabRules, rest.TabFallback = nil, nil, nil, nil, ""
 	return reflect.DeepEqual(rest, core.Filter{})
 }
 
