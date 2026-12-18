@@ -78,14 +78,24 @@ func (s surfaceViewerPolicy) IndexedSeasonPolicy(ctx context.Context) (hideSpeci
 // IndexedSeasonFilter translates catalogue library membership and season rules
 // into the filter shared by the stored child count and page queries.
 func (s surfaceViewerPolicy) IndexedSeasonFilter(ctx context.Context) (*core.IndexedSeasonFilter, bool, error) {
+	return s.indexedSeasonFilter(ctx, false)
+}
+
+// IndexedSearchSeasonFilter retains order choices even without season rules:
+// a presented season-number request still needs its provider coordinates.
+func (s surfaceViewerPolicy) IndexedSearchSeasonFilter(ctx context.Context) (*core.IndexedSeasonFilter, bool, error) {
+	return s.indexedSeasonFilter(ctx, true)
+}
+
+func (s surfaceViewerPolicy) indexedSeasonFilter(ctx context.Context, coordinateRequest bool) (*core.IndexedSeasonFilter, bool, error) {
 	sets := s.app.seasonRuleSets(ctx)
-	if len(sets) == 0 || len(sets) == 1 && sets[0].lib.ShowSpecials && !sets[0].filter.HasSeasonRules() {
+	if !coordinateRequest && (len(sets) == 0 || len(sets) == 1 && sets[0].lib.ShowSpecials && !sets[0].filter.HasSeasonRules()) {
 		return nil, false, nil
 	}
 	if s.app.catalog == nil {
 		return nil, true, nil
 	}
-	filter := &core.IndexedSeasonFilter{ShowSpecials: sets[0].lib.ShowSpecials}
+	filter := &core.IndexedSeasonFilter{ShowSpecials: len(sets) == 0 || sets[0].lib.ShowSpecials}
 	for _, set := range sets {
 		if !set.filter.HasSeasonRules() && !set.lib.ShowSpecialsSet {
 			continue

@@ -24,7 +24,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	pluginScope := scope.IsPluginBacked()
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) || q.Season != nil ||
+		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -59,6 +59,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	var filters []core.Filter
 	var pluginRanks []core.StoredPluginSearchRank
 	var pluginLive []core.Title
+	var seasons *core.IndexedSeasonFilter
+	var seasonsLoaded bool
 	exclusions := make(map[core.MediaType]LibraryPageExclusions, len(types))
 	for _, lib := range libs {
 		if !v.AllowsLibrary(lib.ID) {
@@ -84,6 +86,9 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			}
 			if !matches {
 				continue
+			}
+			if q.Season != nil {
+				return frontend.SearchPage{}, false, false, nil
 			}
 			source, ok := s.d.PluginLibraries.(interface {
 				StoredPluginSearchRanks(context.Context, core.Library, string, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error)
@@ -150,7 +155,35 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			if q.FilterByProviderIDs {
 				base.IncludeKeys = providerKeys
 			}
-			base.SearchRegularEpisodes = q.RegularEpisodesOnly
+			if typ == core.TypeEpisode || typ == core.TypeSeason {
+				if !seasonsLoaded {
+					var fallback bool
+					var err error
+					if policy, ok := s.d.Visibility.Policy.(interface {
+						IndexedSearchSeasonFilter(context.Context) (*core.IndexedSeasonFilter, bool, error)
+					}); ok && (q.Season != nil || q.RegularEpisodesOnly) {
+						seasons, fallback, err = policy.IndexedSearchSeasonFilter(ctx)
+					} else {
+						seasons, fallback, err = s.d.Visibility.IndexedSeasonFilter(ctx)
+					}
+					if err != nil || fallback {
+						return frontend.SearchPage{}, false, false, err
+					}
+					if q.Season != nil || q.RegularEpisodesOnly {
+						positions := core.IndexedSeasonFilter{ShowSpecials: true}
+						if seasons != nil {
+							positions = *seasons
+						}
+						positions.SearchNumber = q.Season
+						positions.RegularOnly = q.RegularEpisodesOnly
+						seasons = &positions
+					}
+					seasonsLoaded = true
+				}
+				base.IndexedSeasons = seasons
+			} else if q.Season != nil && *q.Season != 0 {
+				continue
+			}
 			filter, none := applyViewerBrowseFilter(base, v, ex, typ)
 			if none {
 				continue

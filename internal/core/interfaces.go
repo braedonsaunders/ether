@@ -140,6 +140,8 @@ type IndexedSeasonFilter struct {
 	ShowSpecials bool
 	Libraries    []IndexedSeasonLibrary
 	OrderChoices []IndexedEpisodeOrderChoice
+	SearchNumber *int
+	RegularOnly  bool
 }
 
 // IndexedEpisodeOrderChoice matches the ordered library defaults used
