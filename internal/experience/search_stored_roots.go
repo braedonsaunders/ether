@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"reflect"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -13,9 +14,14 @@ import (
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
 	order := core.SearchPageOrder{Sort: q.Sort, Desc: q.Desc}
+	switch order.Sort {
+	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
+		// These sorts retain relevance in the shared search contract.
+		order = core.SearchPageOrder{}
+	}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		unified || len(types) == 0 || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || q.Level != "" || q.Role != "" || q.Season != nil ||
-		q.FilterByProviderIDs || q.StartAt != 0 || q.AdjacentTo != 0 ||
+		q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -39,6 +45,14 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			libs = append(libs, core.Library{ID: core.LibraryID(lib.ID), MediaType: lib.Type, Source: core.LibraryBuiltin})
 		}
 	}
+	var providerKeys []core.RatingKey
+	if q.FilterByProviderIDs {
+		keys, err := s.resolveProviderIDKeys(ctx, q.ProviderIDs, types)
+		if err != nil {
+			return frontend.SearchPage{}, false, false, err
+		}
+		providerKeys = append([]core.RatingKey{}, keys...)
+	}
 	var filters []core.Filter
 	var pluginRanks []core.StoredPluginSearchRank
 	var pluginLive []core.Title
@@ -52,7 +66,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		if lib.IsPluginBacked() {
-			if q.CatalogueOnly || s.pluginTitlesHidden(v) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
+			if q.CatalogueOnly || q.FilterByProviderIDs || s.pluginTitlesHidden(v) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
 				continue
 			}
 			check, ok := s.d.PluginLibraries.(interface {
@@ -130,18 +144,27 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				base.ExtraRules = nil
 			}
 			base.Type = typ
+			if q.FilterByProviderIDs {
+				base.IncludeKeys = providerKeys
+			}
 			base.SearchRegularEpisodes = q.RegularEpisodesOnly
 			filter, none := applyViewerBrowseFilter(base, v, ex, typ)
 			if none {
 				continue
 			}
-			filter, fits, none, err := s.userStateFilter(ctx, v, filter, q)
-			if err != nil || !fits {
-				return frontend.SearchPage{}, false, false, err
+			filter = withWatched(filter, v, q.Watched)
+			if q.Favorite != nil || q.Resumable {
+				group := core.FilterGroup{UserID: v.ID, Favorite: q.Favorite}
+				if q.Resumable {
+					group.InProgress = boolPtr(true)
+				}
+				if filter.Group == nil {
+					filter.Group = &group
+				} else {
+					filter.Group = &core.FilterGroup{Operator: "and", Children: []core.FilterGroup{*filter.Group, group}}
+				}
 			}
-			if !none {
-				filters = append(filters, filter)
-			}
+			filters = append(filters, filter)
 		}
 	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
@@ -165,47 +188,41 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				return nil, err
 			}
 		}
+		if q.FilterByProviderIDs {
+			allowed = slices.DeleteFunc(slices.Clone(allowed), func(t core.Title) bool {
+				return !slices.Contains(providerKeys, t.Key) && !titleMatchesProviderIDs(t, q.ProviderIDs)
+			})
+		}
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
-	if limit > 0 && len(page.Items) != min(limit, max(0, page.Total-q.Offset)) {
-		return frontend.SearchPage{}, false, false, nil
-	}
-	var native []core.Title
 	var pluginKeys []core.RatingKey
 	for _, row := range page.Items {
-		if row.Key.IsPluginKey() {
-			if row.Title == "" {
-				pluginKeys = append(pluginKeys, row.Key)
-			}
-			continue
+		if row.Key.IsPluginKey() && row.Title == "" {
+			pluginKeys = append(pluginKeys, row.Key)
 		}
-		native = append(native, row)
 	}
 	if len(pluginKeys) > 0 {
 		views, err := s.d.PluginLibraries.ItemsMany(core.WithNoContainerExpand(ctx), pluginKeys)
-		if err != nil || len(views) != len(pluginKeys) {
+		if err != nil {
 			return frontend.SearchPage{}, false, false, err
 		}
-		allowed := s.allowedPluginViews(ctx, v, views, nil)
-		if len(allowed) != len(pluginKeys) {
-			return frontend.SearchPage{}, false, false, nil
-		}
-		for i, row := range page.Items {
-			if view, ok := views[row.Key]; ok && row.Title == "" {
+		items := page.Items[:0]
+		for _, row := range page.Items {
+			if row.Key.IsPluginKey() && row.Title == "" {
+				view, ok := views[row.Key]
+				if !ok {
+					continue
+				}
 				view.Title.SearchScore = row.SearchScore
-				page.Items[i] = view.Title
+				row = view.Title
 			}
+			items = append(items, row)
 		}
-	}
-	if len(native) > 0 {
-		allowed, err := s.visibleCandidates(ctx, v, native)
-		if err != nil || len(allowed) != len(native) {
-			return frontend.SearchPage{}, false, false, err
-		}
+		page.Items = items
 	}
 	confident := page.Named
 	if !confident && len(core.FoldSearchWords(query)) >= 2 {

@@ -13,7 +13,7 @@ func searchOrderProjection(order core.SearchPageOrder) (number, title string) {
 	switch order.Sort {
 	case core.SortTitle:
 		title = "t.sort_title"
-	case core.SortYear, core.SortRating, core.SortPopularity:
+	case core.SortYear, core.SortRating, core.SortPopularity, core.SortReleased:
 		number = sortColumn("t", order.Sort)
 	case core.SortDuration:
 		number = "CASE WHEN t.runtime_sec>0 THEN t.runtime_sec ELSE 0 END"
@@ -37,6 +37,12 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 		return "sort_title" + collation + dir + ",key"
 	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration:
 		return "CASE WHEN sort_num=0 THEN 1 ELSE 0 END,sort_num" + dir + ",key"
+	case core.SortReleased:
+		keys := "key DESC"
+		if order.Desc {
+			keys = "key ASC"
+		}
+		return core.ReleaseDateOrderSQL("sort_num", order.Desc) + "," + keys
 	default:
 		return "score DESC,popularity DESC,key"
 	}
@@ -55,6 +61,11 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder) {
 		r.sortNumber = t.Popularity
 	case core.SortDuration:
 		r.sortNumber = max(0, t.Runtime.Seconds())
+	case core.SortReleased:
+		r.sortNumber = float64(t.StoredReleaseTimestamp)
+		if !t.Released.IsZero() {
+			r.sortNumber = float64(t.Released.Unix())
+		}
 	}
 }
 
@@ -71,6 +82,11 @@ func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
 		value = cmp.Compare(a.key, b.key)
 	case core.SortTitle:
 		value = strings.Compare(a.sortTitle, b.sortTitle)
+	case core.SortReleased:
+		if value := core.CompareReleaseDates(int64(a.sortNumber), int64(b.sortNumber), order.Desc); value != 0 {
+			return value
+		}
+		return core.CompareReleaseKeys(a.key, b.key, order.Desc)
 	default:
 		if (a.sortNumber == 0) != (b.sortNumber == 0) {
 			if a.sortNumber == 0 {
