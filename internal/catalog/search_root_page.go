@@ -103,7 +103,7 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 
 // readSearchRootPage applies admission to ranked keys before reading any
 // display metadata. Native and credited rows share one key and one rank.
-func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, error) {
+func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, order core.SearchPageOrder, offset, limit int) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
 	if len(filters) == 0 {
 		return page, nil
@@ -198,18 +198,20 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		viewer = core.CatalogViewerID(ctx)
 	}
 	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
-	ranking := `SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity,` + affinitySQL + ` AS affinity` + match
+	sortNumber, sortTitle := searchOrderProjection(order)
+	ranking := `SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity,` + sortNumber +
+		` AS sort_num,` + sortTitle + ` AS sort_title,` + affinitySQL + ` AS affinity` + match
 	score := `CASE WHEN native_score IS NULL THEN credited WHEN credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
 	pageSQL := prefix + `, admitted AS MATERIALIZED (` + ranking + `),
 		scored AS (
-			SELECT key,name_rank,popularity,native_score,credit_score,
+			SELECT key,name_rank,popularity,native_score,credit_score,sort_num,sort_title,
 			native_score+CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END AS native,
 			credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END AS credited
 			FROM admitted
 		)
-		SELECT key,name_rank,popularity,` + score + ` AS score FROM scored
-		ORDER BY name_rank DESC,score DESC,popularity DESC,key LIMIT ? OFFSET ?`
+		SELECT key,name_rank,popularity,sort_num,sort_title,` + score + ` AS score FROM scored
+		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
 	args = append(args, affinityArgs...)
 	args = append(args, policyArgs...)
 	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, sqlLimit, sqlOffset)...)
@@ -219,7 +221,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var stored []rootSearchRank
 	for rows.Next() {
 		var row rootSearchRank
-		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.score); err != nil {
+		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortTitle, &row.score); err != nil {
 			rows.Close()
 			return page, err
 		}
@@ -233,8 +235,11 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	ranked := stored
 	if len(liveRanks) > 0 {
+		for i := range liveRanks {
+			liveRanks[i].liveSortValues(order)
+		}
 		ranked = append(ranked, liveRanks...)
-		slices.SortStableFunc(ranked, compareRootSearchRank)
+		slices.SortStableFunc(ranked, func(a, b rootSearchRank) int { return compareSearchOrder(order, a, b) })
 		seen := make(map[core.RatingKey]bool, len(ranked))
 		ranked = slices.DeleteFunc(ranked, func(row rootSearchRank) bool {
 			if seen[row.key] {
@@ -274,6 +279,8 @@ type rootSearchRank struct {
 	key        core.RatingKey
 	nameRank   core.TitleNameRank
 	popularity float64
+	sortNumber float64
+	sortTitle  string
 	score      float64
 	live       *core.Title
 }
@@ -316,7 +323,7 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // StoredRootSearchPage uses the key-only reader when this request can be
 // answered by the stored title lexicon. The caller keeps the general search
 // entry point for sources and query modes not represented by these keys.
-func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, offset, limit, liveLimit int,
+func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit, liveLimit int,
 	authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
@@ -361,7 +368,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			return core.CanonicalSearchPage{}, true, err
 		}
 	}
-	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, offset, limit)
+	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, order, offset, limit)
 	return page, true, err
 }
 

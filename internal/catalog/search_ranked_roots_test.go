@@ -50,7 +50,7 @@ func TestStoredSearchPageCountsAdmittedAndLiveKeys(t *testing.T) {
 		{Key: hidden.Key, Score: 1.0, NameRank: core.ExactTitleName},
 	}
 	filter := core.Filter{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{hidden.Key}}
-	page, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, 1, 1)
+	page, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, core.SearchPageOrder{}, 1, 1)
 	if err != nil {
 		t.Fatal(err)
 	}

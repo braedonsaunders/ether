@@ -15,3 +15,21 @@ type TitleSearchKey struct {
 	Score    float64
 	NameRank TitleNameRank
 }
+
+// SearchPageOrder identifies an explicit order applied within each name
+// match tier. The default keeps relevance ordering.
+type SearchPageOrder struct {
+	Sort SortOrder
+	Desc bool
+}
+
+// Indexed reports whether both stored search ranks and live search results
+// expose the sort's fields without loading a stored candidate.
+func (o SearchPageOrder) Indexed() bool {
+	switch o.Sort {
+	case "", SortKey, SortTitle, SortYear, SortRating, SortPopularity, SortDuration:
+		return true
+	default:
+		return false
+	}
+}

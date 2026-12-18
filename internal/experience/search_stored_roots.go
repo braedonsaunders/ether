@@ -11,8 +11,9 @@ import (
 )
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
+	order := core.SearchPageOrder{Sort: q.Sort, Desc: q.Desc}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || len(types) == 0 || q.Sort != "" || q.Level != "" || q.Role != "" || q.Season != nil ||
+		unified || len(types) == 0 || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || q.Level != "" || q.Role != "" || q.Season != nil ||
 		q.FilterByProviderIDs || q.Filter.Group != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
@@ -134,7 +135,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
-	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, max(0, q.Offset), limit, q.Limit, authorizeLive)
+	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, q.Limit, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
