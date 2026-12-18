@@ -226,7 +226,8 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	pageSQL := admitted(affinitySQL) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_title,
-			native_score+CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END AS native,
+			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
+				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
 				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
 			FROM eligible

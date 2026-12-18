@@ -57,6 +57,10 @@ func TestStoredSearchPageCountsAdmittedAndLiveKeys(t *testing.T) {
 	if page.Total != 2 || page.ExactTitlePrefix != 1 || len(page.Items) != 1 || page.Items[0].Key != tail.Key {
 		t.Fatalf("page = %+v, want only the live-only key at the second position", page)
 	}
+	count, err := c.readSearchRootPage(ctx, "Tagged", keys, []core.Title{duplicate, tail}, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	if err != nil || count.Total != page.Total || count.ExactTitlePrefix != page.ExactTitlePrefix || count.Named != page.Named || len(count.Items) != 0 {
+		t.Fatalf("count-only page = %+v, %v; expected the same total and name evidence as %+v", count, err, page)
+	}
 }
 
 func TestCanonicalSearchCountsInBatchExternalIDsAndClampsLimit(t *testing.T) {
@@ -68,5 +72,40 @@ func TestCanonicalSearchCountsInBatchExternalIDsAndClampsLimit(t *testing.T) {
 	page, err := c.ReadCanonicalSearchPage(t.Context(), "name", candidates, 20, 0, -1)
 	if err != nil || page.Total != 1 || len(page.Items) != 0 {
 		t.Fatalf("page = %+v, error = %v, want one identity and no returned rows", page, err)
+	}
+}
+
+func TestStoredChildSearchSharesParentAdmissionAndSpecials(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	at := c.now().Add(-72 * time.Hour)
+	show := core.ShowKey(98)
+	episode := core.EpisodeKey(98, 1, 1)
+	special := core.EpisodeKey(98, 0, 1)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: show, Type: core.TypeShow, Title: "Test Series", Released: at},
+		{Key: episode, ShowKey: show, Type: core.TypeEpisode, Title: "Original", EnglishTitle: "Fixture English", Season: 1, Episode: 1, Released: at},
+		{Key: special, ShowKey: show, Type: core.TypeEpisode, Title: "Special", Season: 0, Episode: 1, Released: at},
+	}, upsertOpts{browsable: true, detail: true}); err != nil {
+		t.Fatal(err)
+	}
+	lexicon, err := c.loadChildSearchLexicon(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := lexicon.search("Fixture English", []core.MediaType{core.TypeEpisode}, false, nil, false)
+	if len(names) != 1 || names[0].Key != episode || names[0].NameRank != core.ExactTitleName {
+		t.Fatalf("English name keys = %v, want %v as an exact result", names, episode)
+	}
+	keys := append(names, core.TitleSearchKey{Key: special, Score: 1})
+	filter := core.Filter{Type: core.TypeEpisode, SearchRegularEpisodes: true}
+	page, err := c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	if err != nil || page.Total != 1 {
+		t.Fatalf("regular episodes = %+v, %v; want one", page, err)
+	}
+	filter.ExcludeKeys = []core.RatingKey{show}
+	page, err = c.readSearchRootPage(ctx, "Fixture English", keys, nil, []core.Filter{filter}, nil, core.SearchPageOrder{}, 0, 0)
+	if err != nil || page.Total != 0 {
+		t.Fatalf("episodes of excluded show = %+v, %v; want zero", page, err)
 	}
 }
