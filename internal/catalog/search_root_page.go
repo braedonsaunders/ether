@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -70,7 +72,7 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 
 // readSearchRootPage applies admission to ranked keys before reading any
 // display metadata. Native and credited rows share one key and one rank.
-func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, error) {
+func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
 	if len(filters) == 0 {
 		return page, nil
@@ -91,7 +93,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err != nil {
 		return page, err
 	}
-	if len(keys) == 0 && credits == "" {
+	if len(keys) == 0 && credits == "" && len(live) == 0 {
 		return page, nil
 	}
 	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
@@ -105,14 +107,60 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	args := append([]any{string(raw)}, creditArgs...)
 	match := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	db := c.metadataReader(ctx)
-	countArgs := append(slices.Clone(args), int(core.ExactTitleName))
-	countArgs = append(countArgs, policyArgs...)
-	if err := db.QueryRowContext(ctx, prefix+"SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)"+match,
-		countArgs...).Scan(&page.Total, &page.ExactTitlePrefix); err != nil {
+	liveRanks, err := c.rankLiveSearchRoots(ctx, query, live)
+	if err != nil {
 		return page, err
+	}
+	countArgs := append(slices.Clone(args), int(core.ExactTitleName))
+	countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)"
+	var matchedLive []byte
+	dest := []any{&page.Total, &page.ExactTitlePrefix}
+	if len(liveRanks) > 0 {
+		keys := make([]core.RatingKey, len(liveRanks))
+		for i, row := range liveRanks {
+			keys[i] = row.key
+		}
+		in, bound := c.keyMembership("t.key", false, keys)
+		aggregate := "json_group_array(json_array(t.key,r.name_rank))"
+		if store.DialectOf(c.db) == store.Postgres {
+			aggregate = "CAST(json_agg(json_build_array(t.key,r.name_rank)) FILTER (WHERE " + in + ") AS TEXT)"
+		} else {
+			aggregate += " FILTER (WHERE " + in + ")"
+		}
+		countSQL += ",COALESCE(" + aggregate + ",'[]')"
+		countArgs = append(countArgs, bound...)
+		dest = append(dest, &matchedLive)
+	}
+	countArgs = append(countArgs, policyArgs...)
+	if err := db.QueryRowContext(ctx, prefix+countSQL+match, countArgs...).Scan(dest...); err != nil {
+		return page, err
+	}
+	if len(matchedLive) > 0 {
+		var found [][2]int64
+		if err := json.Unmarshal(matchedLive, &found); err != nil {
+			return page, err
+		}
+		members := make(map[core.RatingKey]core.TitleNameRank, len(found))
+		for _, row := range found {
+			members[core.RatingKey(row[0])] = core.TitleNameRank(row[1])
+		}
+		for _, row := range liveRanks {
+			if existing, ok := members[row.key]; !ok {
+				page.Total++
+				if row.nameRank == core.ExactTitleName {
+					page.ExactTitlePrefix++
+				}
+			} else if row.nameRank == core.ExactTitleName && existing != core.ExactTitleName {
+				page.ExactTitlePrefix++
+			}
+		}
 	}
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
+	}
+	sqlOffset, sqlLimit := max(0, offset), limit
+	if len(liveRanks) > 0 {
+		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
 	viewer := int64(0)
 	if core.SearchAffinity(ctx) != nil {
@@ -129,46 +177,121 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END AS credited
 			FROM admitted
 		)
-		SELECT key,` + score + ` AS score FROM scored
+		SELECT key,name_rank,popularity,` + score + ` AS score FROM scored
 		ORDER BY name_rank DESC,score DESC,popularity DESC,key LIMIT ? OFFSET ?`
 	args = append(args, affinityArgs...)
 	args = append(args, policyArgs...)
-	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, limit, max(0, offset))...)
+	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, sqlLimit, sqlOffset)...)
 	if err != nil {
 		return page, err
 	}
-	var selected []core.RatingKey
-	scores := make(map[core.RatingKey]float64)
+	var stored []rootSearchRank
 	for rows.Next() {
-		var key core.RatingKey
-		var score float64
-		if err := rows.Scan(&key, &score); err != nil {
+		var row rootSearchRank
+		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.score); err != nil {
 			rows.Close()
 			return page, err
 		}
-		selected = append(selected, key)
-		scores[key] = score
+		stored = append(stored, row)
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return page, err
 	}
-	page.Items, err = c.CachedTitles(ctx, selected)
+
+	ranked := stored
+	if len(liveRanks) > 0 {
+		ranked = append(ranked, liveRanks...)
+		slices.SortStableFunc(ranked, compareRootSearchRank)
+		seen := make(map[core.RatingKey]bool, len(ranked))
+		ranked = slices.DeleteFunc(ranked, func(row rootSearchRank) bool {
+			if seen[row.key] {
+				return true
+			}
+			seen[row.key] = true
+			return false
+		})
+		start := min(len(ranked), max(0, offset))
+		ranked = ranked[start:min(len(ranked), start+min(limit, math.MaxInt-start))]
+	}
+
+	selected := make([]core.RatingKey, 0, len(ranked))
+	for _, row := range ranked {
+		if row.live == nil {
+			selected = append(selected, row.key)
+		}
+	}
+	titles, err := c.CachedTitles(ctx, selected)
 	if err != nil {
 		return page, err
 	}
-	for i := range page.Items {
-		page.Items[i].SearchScore = scores[page.Items[i].Key]
+	byKey := make(map[core.RatingKey]core.Title, len(titles))
+	for _, title := range titles {
+		byKey[title.Key] = title
+	}
+	for _, row := range ranked {
+		title, ok := byKey[row.key]
+		if row.live != nil {
+			title, ok = *row.live, true
+		}
+		if ok {
+			title.SearchScore = row.score
+			page.Items = append(page.Items, title)
+		}
 	}
 	return page, nil
+}
+
+type rootSearchRank struct {
+	key        core.RatingKey
+	nameRank   core.TitleNameRank
+	popularity float64
+	score      float64
+	live       *core.Title
+}
+
+func compareRootSearchRank(a, b rootSearchRank) int {
+	if value := cmp.Compare(b.nameRank, a.nameRank); value != 0 {
+		return value
+	}
+	if value := cmp.Compare(b.score, a.score); value != 0 {
+		return value
+	}
+	if value := cmp.Compare(b.popularity, a.popularity); value != 0 {
+		return value
+	}
+	return cmp.Compare(a.key, b.key)
+}
+
+func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []core.Title) ([]rootSearchRank, error) {
+	keys, err := c.searchCanonicalKeys(ctx, query, live)
+	if err != nil {
+		return nil, err
+	}
+	ranks := make([]rootSearchRank, 0, len(live))
+	match := TitleNameMatcher(query)
+	for i := range live {
+		ranks = append(ranks, rootSearchRank{key: keys[i], nameRank: match(live[i]), score: live[i].SearchScore,
+			popularity: live[i].Popularity, live: &live[i]})
+	}
+	slices.SortStableFunc(ranks, compareRootSearchRank)
+	seen := make(map[core.RatingKey]bool, len(ranks))
+	return slices.DeleteFunc(ranks, func(row rootSearchRank) bool {
+		if seen[row.key] {
+			return true
+		}
+		seen[row.key] = true
+		return false
+	}), nil
 }
 
 // StoredRootSearchPage uses the key-only reader when this request can be
 // answered by the stored title lexicon. The caller keeps the general search
 // entry point for sources and query modes not represented by these keys.
-func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, bool, error) {
-	if c.TMDBConfigured() || c.tail.cur.Load() != nil ||
+func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, offset, limit, liveLimit int,
+	authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+	if c.tail.cur.Load() != nil ||
 		len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
 	}
@@ -177,7 +300,15 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 		return core.CanonicalSearchPage{}, false, nil
 	}
 
-	page, err := c.readSearchRootPage(ctx, query, keys, filters, offset, limit)
+	live := c.liveSearchRoots(ctx, query, types, liveLimit)
+	var err error
+	if len(live) > 0 && authorizeLive != nil {
+		live, err = authorizeLive(ctx, live)
+		if err != nil {
+			return core.CanonicalSearchPage{}, true, err
+		}
+	}
+	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, offset, limit)
 	return page, true, err
 }
 

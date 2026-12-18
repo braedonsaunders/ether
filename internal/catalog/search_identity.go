@@ -29,38 +29,11 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 	if len(titles) == 0 || window <= 0 {
 		return page, nil
 	}
-	exactTitle := ExactTitleMatcher(term)
-	type input [9]any
-	wanted := make([]input, 0, len(titles))
-	for i, title := range titles {
-		kind := sourceTitleKind(title.Type)
-		var packed core.RatingKey
-		if title.IDs.TMDB > 0 && kind != 0 {
-			packed = packedTitleKey(title.Type, title.IDs.TMDB)
-		}
-		// Native rows already have their canonical key. Search excludes
-		// superseded native titles before constructing its ranked inputs.
-		lookup := packed != title.Key && kind != 0 &&
-			(title.IDs.TMDB > 0 || title.IDs.IMDB != "" || title.IDs.TVDB > 0)
-		wanted = append(wanted, input{
-			title.Key, title.Type, title.IDs.TMDB, strings.ToLower(strings.TrimSpace(title.IDs.IMDB)),
-			title.IDs.TVDB, packed,
-			i, flagInt(exactTitle(title)), flagInt(lookup),
-		})
-	}
-	data, err := json.Marshal(wanted)
+	prefix, data, err := c.searchIdentityInputs(term, titles, false)
 	if err != nil {
 		return page, err
 	}
-	source := `SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,value->>8 FROM json_each(?)`
-	if store.DialectOf(c.db) == store.Postgres {
-		source = `SELECT CAST(value->>0 AS BIGINT),value->>1,CAST(value->>2 AS BIGINT),
-			value->>3,CAST(value->>4 AS BIGINT),CAST(value->>5 AS BIGINT),
-			CAST(value->>6 AS INTEGER),CAST(value->>7 AS INTEGER),CAST(value->>8 AS INTEGER)
-			FROM json_array_elements(CAST(? AS JSON))`
-	}
-	query := `WITH wanted(source_key,type,tmdb,imdb,tvdb,packed,ordinal,exact,lookup) AS (` + source + `),
-		` + canonicalSearchMatchesSQL() + `, total AS (
+	query := prefix + `, total AS (
 			SELECT CASE WHEN n>? THEN ? ELSE n END AS total FROM (
 				SELECT COUNT(DISTINCT NULLIF(canonical_key,0)) +
 					COUNT(CASE WHEN canonical_key=0 THEN 1 END) AS n
@@ -89,7 +62,7 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 	} else {
 		limit = min(limit, window-offset)
 	}
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, string(data), window, window, limit, offset)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, data, window, window, limit, offset)
 	if err != nil {
 		return page, err
 	}
@@ -111,6 +84,67 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 	return page, rows.Err()
 }
 
+func (c *Catalog) searchIdentityInputs(term string, titles []core.Title, live bool) (string, string, error) {
+	exactTitle := ExactTitleMatcher(term)
+	type input [9]any
+	wanted := make([]input, 0, len(titles))
+	for i, title := range titles {
+		kind := sourceTitleKind(title.Type)
+		var packed core.RatingKey
+		if title.IDs.TMDB > 0 && kind != 0 {
+			packed = packedTitleKey(title.Type, title.IDs.TMDB)
+		}
+		// Native rows already have their canonical key. Search excludes
+		// superseded native titles before constructing its ranked inputs.
+		lookup := (live || packed != title.Key) && kind != 0 &&
+			(title.IDs.TMDB > 0 || title.IDs.IMDB != "" || title.IDs.TVDB > 0)
+		wanted = append(wanted, input{
+			title.Key, title.Type, title.IDs.TMDB, strings.ToLower(strings.TrimSpace(title.IDs.IMDB)),
+			title.IDs.TVDB, packed,
+			i, flagInt(exactTitle(title)), flagInt(lookup),
+		})
+	}
+	data, err := json.Marshal(wanted)
+	if err != nil {
+		return "", "", err
+	}
+	source := `SELECT value->>0,value->>1,value->>2,value->>3,value->>4,value->>5,value->>6,value->>7,value->>8 FROM json_each(?)`
+	if store.DialectOf(c.db) == store.Postgres {
+		source = `SELECT CAST(value->>0 AS BIGINT),value->>1,CAST(value->>2 AS BIGINT),
+			value->>3,CAST(value->>4 AS BIGINT),CAST(value->>5 AS BIGINT),
+			CAST(value->>6 AS INTEGER),CAST(value->>7 AS INTEGER),CAST(value->>8 AS INTEGER)
+			FROM json_array_elements(CAST(? AS JSON))`
+	}
+	return `WITH wanted(source_key,type,tmdb,imdb,tvdb,packed,ordinal,exact,lookup) AS (` + source + `), ` +
+		canonicalSearchMatchesSQL(), string(data), nil
+}
+
+// searchCanonicalKeys resolves one identity per bounded live result.
+func (c *Catalog) searchCanonicalKeys(ctx context.Context, term string, titles []core.Title) ([]core.RatingKey, error) {
+	if len(titles) == 0 {
+		return nil, nil
+	}
+	prefix, data, err := c.searchIdentityInputs(term, titles, true)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), prefix+" SELECT ordinal,canonical_key FROM matches", data)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]core.RatingKey, len(titles))
+	for rows.Next() {
+		var ordinal int
+		var key core.RatingKey
+		if err := rows.Scan(&ordinal, &key); err != nil {
+			return nil, err
+		}
+		keys[ordinal] = key
+	}
+	return keys, rows.Err()
+}
+
 // canonicalSearchMatchesSQL resolves external identities from current catalogue
 // rows. A registry entry can point to an earlier choice after another title
 // appears with the same external ID, so it cannot prove uniqueness.
@@ -125,7 +159,7 @@ func canonicalSearchMatchesSQL() string {
 	}
 	return `identity_candidates AS (
 		SELECT w.ordinal,w.exact,w.source_key,w.type,w.imdb,w.tvdb,
-			CASE WHEN w.packed=w.source_key AND w.packed<>0 THEN w.packed
+			CASE WHEN w.lookup=0 AND w.packed<>0 THEN w.packed
 			WHEN w.packed<>0 THEN
 				COALESCE((SELECT t.key FROM catalog_titles t
 					WHERE t.key=w.packed AND t.type=w.type AND t.tmdb_id=w.tmdb

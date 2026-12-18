@@ -101,7 +101,20 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		limit = 0
 	}
 	ctx = s.d.Search.withViewer(ctx, v)
-	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, max(0, q.Offset), limit)
+	authorizeLive := func(ctx context.Context, hits []core.Title) ([]core.Title, error) {
+		allowed, err := s.visibleCandidates(ctx, v, hits)
+		if err != nil {
+			return nil, err
+		}
+		if q.SearchView != "" {
+			allowed, err = s.searchScopeItems(ctx, v, scope, allowed)
+			if err != nil {
+				return nil, err
+			}
+		}
+		return s.filterTitleCandidates(ctx, v, allowed, q)
+	}
+	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, max(0, q.Offset), limit, q.Limit, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
@@ -116,7 +129,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		// Multiword searches may have an existing descriptive answer.
 		return frontend.SearchPage{}, false, false, nil
 	}
-	result := canonicalSearchWindowPage(page, q, false)
+	pending := core.SearchPendingFrom(ctx).Pending()
+	result := canonicalSearchWindowPage(page, q, pending)
 	result.TotalExact, result.Page.TotalExact = true, true
 	return result, confident, true, nil
 }
