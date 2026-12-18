@@ -2242,6 +2242,21 @@ func (c *KindCatalog) HasNamedFacet(ctx context.Context, lib core.Library, kind,
 }
 
 // Search implements experience.PluginLibraries: local FTS5/tsvector search plus
+// SearchHasMatchingLevels reports whether a published kind can answer the
+// requested types. Global search and plugin people search share these level
+// rules, so neither needs a candidate read when the type sets do not overlap.
+func (c *KindCatalog) SearchHasMatchingLevels(ctx context.Context, lib core.Library, q frontend.ItemQuery) (bool, error) {
+	if lib.Source == core.LibraryCollection {
+		return true, nil
+	}
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil {
+		return false, err
+	}
+	_, matched := searchLevelsForQuery(rec.Decl, lib.Present, q)
+	return matched, nil
+}
+
 // optional 2-second bounded live plugin search with background upsert (§15.4).
 func (c *KindCatalog) Search(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, limit int) ([]core.Title, error) {
 	if c == nil || c.items == nil || lib.Source == core.LibraryCollection && lib.CollectionID <= 0 {

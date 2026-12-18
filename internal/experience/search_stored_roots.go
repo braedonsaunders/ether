@@ -48,7 +48,19 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		if lib.IsPluginBacked() {
-			if !q.CatalogueOnly && !s.pluginTitlesHidden(v) && s.PluginInGlobalSearch(ctx, lib.PluginID) {
+			if q.CatalogueOnly || s.pluginTitlesHidden(v) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
+				continue
+			}
+			check, ok := s.d.PluginLibraries.(interface {
+				SearchHasMatchingLevels(context.Context, core.Library, frontend.ItemQuery) (bool, error)
+			})
+			if !ok {
+				return frontend.SearchPage{}, false, false, nil
+			}
+			matches, err := check.SearchHasMatchingLevels(ctx, lib, q)
+			if err != nil || matches {
+				// Preserve the adapter's own error and projection behavior
+				// whenever this plugin can contribute candidate rows.
 				return frontend.SearchPage{}, false, false, nil
 			}
 			continue
