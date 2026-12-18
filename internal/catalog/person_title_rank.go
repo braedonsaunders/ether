@@ -67,9 +67,11 @@ WHEN old.key<>new.key OR old.type<>new.type OR old.popularity<>new.popularity OR
 		ON CONFLICT(key,person_tmdb) DO NOTHING;
 END;`)
 	store.RegisterDialect("catalog", 105, store.Postgres, "")
-	store.Register("catalog", 110, "")
-	store.RegisterDialect("catalog", 110, store.Postgres, `
-CREATE TABLE catalog_person_title_rank (
+	const pgPersonRank = "catalog_person_title_rank_pg"
+	store.RegisterAfter(pgPersonRank, "catalog")
+	store.Register(pgPersonRank, 1, "")
+	store.RegisterDialect(pgPersonRank, 1, store.Postgres, `
+CREATE TABLE IF NOT EXISTS catalog_person_title_rank (
 	person_tmdb BIGINT NOT NULL,
 	key BIGINT NOT NULL,
 	type TEXT NOT NULL,
@@ -77,15 +79,15 @@ CREATE TABLE catalog_person_title_rank (
 	PRIMARY KEY (key, person_tmdb)
 );
 
-CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
-CREATE TABLE catalog_person_title_rank_progress (
+CREATE INDEX IF NOT EXISTS catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
+CREATE TABLE IF NOT EXISTS catalog_person_title_rank_progress (
 	id BIGINT PRIMARY KEY CHECK (id=1),
 	last_key BIGINT NOT NULL DEFAULT 0,
 	ready BOOLEAN NOT NULL DEFAULT FALSE
 );
-INSERT INTO catalog_person_title_rank_progress (id) VALUES (1);
+INSERT INTO catalog_person_title_rank_progress (id) VALUES (1) ON CONFLICT (id) DO NOTHING;
 
-CREATE FUNCTION catalog_project_person_credit(title_key BIGINT, person_id BIGINT) RETURNS VOID
+CREATE OR REPLACE FUNCTION catalog_project_person_credit(title_key BIGINT, person_id BIGINT) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
 	title_type TEXT;
@@ -107,7 +109,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION catalog_person_title_rank_credit() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION catalog_person_title_rank_credit() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	IF TG_OP = 'UPDATE' THEN
 		IF (OLD.key,OLD.person_tmdb) = (NEW.key,NEW.person_tmdb) THEN RETURN NULL; END IF;
@@ -118,7 +120,7 @@ BEGIN
 END;
 $$;
 
-CREATE FUNCTION catalog_person_title_rank_title() RETURNS trigger LANGUAGE plpgsql AS $$
+CREATE OR REPLACE FUNCTION catalog_person_title_rank_title() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	IF TG_OP = 'UPDATE' THEN
 		IF (OLD.key,OLD.type,OLD.popularity,OLD.adult) = (NEW.key,NEW.type,NEW.popularity,NEW.adult) THEN
@@ -137,14 +139,14 @@ BEGIN
 	RETURN NULL;
 END;
 $$;
-CREATE TRIGGER catalog_person_title_rank_title
+CREATE OR REPLACE TRIGGER catalog_person_title_rank_title
 AFTER INSERT OR DELETE OR UPDATE OF key,type,popularity,adult ON catalog_titles
 FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_title();
-CREATE TRIGGER catalog_person_title_rank_credit
+CREATE OR REPLACE TRIGGER catalog_person_title_rank_credit
 AFTER INSERT OR DELETE OR UPDATE OF key,person_tmdb ON catalog_credits
 FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_credit();
 `)
-	store.RegisterAfter("catalog_person_credit_order", "catalog")
+	store.RegisterAfter("catalog_person_credit_order", "catalog", pgPersonRank)
 	store.Register("catalog_person_credit_order", 1, `
 CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
 DROP INDEX catalog_person_title_rank_top;`)
