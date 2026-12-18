@@ -41,7 +41,7 @@ func unicodeClass(table *unicode.RangeTable, ranges bool) string {
 
 // postgresStoredSearchRanks uses PostgreSQL's normalization and explicit
 // Unicode categories to match the shared Go folds under any database locale.
-func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs []any) core.StoredPluginSearchRank {
+func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs []any, global bool) core.StoredPluginSearchRank {
 	query := core.FoldSearchText(q.Query)
 	terms := core.FoldSearchWords(q.Query)
 	nameTerms := strings.FieldsFunc(strings.Map(func(r rune) rune {
@@ -63,6 +63,18 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 	}
 	whole := len(nameTerms) == 1 || len(nameTerms) > 0 && len(nameTerms[len(nameTerms)-1]) >= 3
 	near := utf8.RuneCountInString(join) >= 4 && strings.ContainsFunc(join, func(r rune) bool { return !unicode.IsDigit(r) })
+	score := `CASE WHEN q.query<>'' AND (t.folded=q.query OR (q.sort_title<>'' AND t.sort_title=q.sort_title)) THEN 1.0
+					WHEN q.query<>'' AND (starts_with(t.folded,q.query) OR (q.sort_title<>'' AND starts_with(t.sort_title,q.sort_title))) THEN 0.90
+					WHEN strpos(q.words,' ')>0 AND strpos(' '||t.words||' ',' '||q.words||' ')>0 THEN 0.89
+					WHEN q.words<>'' AND NOT EXISTS (
+						SELECT 1 FROM unnest(string_to_array(q.words,' ')) AS wanted(word)
+						WHERE NOT EXISTS (SELECT 1 FROM unnest(string_to_array(t.words,' ')) AS word(word)
+							WHERE starts_with(word.word,wanted.word))) THEN 0.85
+					WHEN strpos(q.words,' ')>0 THEN 0.35
+					ELSE 0.60 END + 0.08*LEAST(1,LOG(1+t.popularity)/6)`
+	if global {
+		score = "LEAST(1," + score + ")*0.82"
+	}
 	sql := `WITH candidates AS MATERIALIZED (` + candidates + `),
 		input AS (
 			SELECT CAST(? AS TEXT) AS query,CAST(? AS TEXT) AS sort_title,CAST(? AS TEXT) AS words,
@@ -89,18 +101,7 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 				WHEN q.whole<>0 AND (t.no_article=q.joined OR (q.no_article<>'' AND q.no_article IN (t.joined,t.no_article))) THEN 1
 				WHEN q.near<>0 AND ` + postgresSearchOneEdit("t.joined", "q.joined") + ` THEN 1
 				ELSE 0 END AS name_rank,
-			LEAST(1,
-				CASE WHEN q.query<>'' AND (t.folded=q.query OR (q.sort_title<>'' AND t.sort_title=q.sort_title)) THEN 1.0
-					WHEN q.query<>'' AND (starts_with(t.folded,q.query) OR (q.sort_title<>'' AND starts_with(t.sort_title,q.sort_title))) THEN 0.90
-					WHEN strpos(q.words,' ')>0 AND strpos(' '||t.words||' ',' '||q.words||' ')>0 THEN 0.89
-					WHEN q.words<>'' AND NOT EXISTS (
-						SELECT 1 FROM unnest(string_to_array(q.words,' ')) AS wanted(word)
-						WHERE NOT EXISTS (SELECT 1 FROM unnest(string_to_array(t.words,' ')) AS word(word)
-							WHERE starts_with(word.word,wanted.word))) THEN 0.85
-					WHEN strpos(q.words,' ')>0 THEN 0.35
-					ELSE 0.60 END
-				+ 0.08*LEAST(1,LOG(1+t.popularity)/6)
-			)*0.82 AS score
+			` + score + ` AS score
 		FROM joined t CROSS JOIN input q`
 	flag := func(v bool) int {
 		if v {

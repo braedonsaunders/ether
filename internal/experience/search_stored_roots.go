@@ -19,14 +19,15 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		// These sorts retain relevance in the shared search contract.
 		order = core.SearchPageOrder{}
 	}
+	pluginScope := scope.IsPluginBacked()
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || len(types) == 0 || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || q.Level != "" || q.Role != "" || q.Season != nil ||
+		unified || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || (!pluginScope && (q.Level != "" || q.Role != "")) || q.Season != nil ||
 		q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
 	for _, typ := range types {
-		if typ != core.TypeMovie && typ != core.TypeShow && typ != core.TypeSeason && typ != core.TypeEpisode {
+		if !pluginScope && typ != core.TypeMovie && typ != core.TypeShow && typ != core.TypeSeason && typ != core.TypeEpisode {
 			return frontend.SearchPage{}, false, false, nil
 		}
 	}
@@ -66,7 +67,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		if lib.IsPluginBacked() {
-			if q.CatalogueOnly || q.FilterByProviderIDs || s.pluginTitlesHidden(v) || !s.PluginInGlobalSearch(ctx, lib.PluginID) {
+			if q.CatalogueOnly || q.FilterByProviderIDs || s.pluginTitlesHidden(v) || (!pluginScope && !s.PluginInGlobalSearch(ctx, lib.PluginID)) {
 				continue
 			}
 			check, ok := s.d.PluginLibraries.(interface {
@@ -93,6 +94,9 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			}
 			policyQuery := q
 			policyQuery.Types = types
+			if len(policyQuery.Types) == 0 {
+				policyQuery.Types = []core.MediaType{core.TypeMovie}
+			}
 			policy, ok := s.rootPluginTitlePolicy(ctx, v, policyQuery, exclusions)
 			if !ok {
 				return frontend.SearchPage{}, false, false, nil
@@ -196,7 +200,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
-	if err != nil || !ok || page.Total == 0 {
+	if err != nil || !ok || !pluginScope && page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
 	var pluginKeys []core.RatingKey
@@ -225,7 +229,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		page.Items = items
 	}
 	confident := page.Named
-	if !confident && len(core.FoldSearchWords(query)) >= 2 {
+	if !pluginScope && !confident && len(core.FoldSearchWords(query)) >= 2 {
 		// Multiword searches may have an existing descriptive answer.
 		return frontend.SearchPage{}, false, false, nil
 	}

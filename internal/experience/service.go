@@ -3042,6 +3042,12 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		if scope.IsPluginBacked() {
 			sub := s.sanitizePluginLibraryQuery(ctx, scope, q)
+			if usesCanonicalSearch(ctx) {
+				page, confident, handled, err := s.searchStoredRoots(ctx, v, query, sub.Types, scope, sub, unified)
+				if handled || err != nil {
+					return page, confident, err
+				}
+			}
 			return s.searchPluginLibraryPage(ctx, v, scope, query, sub)
 		}
 		filter := s.libraryBrowseFilter(ctx, v, scope, core.Filter{})

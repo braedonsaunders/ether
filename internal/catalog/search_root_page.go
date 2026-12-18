@@ -113,9 +113,13 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err != nil {
 		return page, err
 	}
-	credits, creditArgs, err := c.searchCreditRanks(ctx, query)
-	if err != nil {
-		return page, err
+	var credits string
+	var creditArgs []any
+	if len(filters) > 0 {
+		credits, creditArgs, err = c.searchCreditRanks(ctx, query)
+		if err != nil {
+			return page, err
+		}
 	}
 	if len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		return page, nil
@@ -345,10 +349,9 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // StoredRootSearchPage uses the key-only reader when this request can be
 // answered by the stored title lexicon. The caller keeps the general search
 // entry point for sources and query modes not represented by these keys.
-func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
-	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, types []core.MediaType) ([]core.TitleSearchKey, bool) {
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
-		return core.CanonicalSearchPage{}, false, nil
+		return nil, false
 	}
 	ix, rootDone := c.requestSearchIndex()
 	if ix != nil {
@@ -371,18 +374,27 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			case <-childDone:
 				childDone = nil
 			case <-timer.C:
-				return core.CanonicalSearchPage{}, false, nil
+				return nil, false
 			case <-ctx.Done():
-				return core.CanonicalSearchPage{}, false, ctx.Err()
+				return nil, false
 			}
 		}
 	}
-	keys, ready := c.RankedSearchRootKeys(query, types)
-	if !ready {
-		return core.CanonicalSearchPage{}, false, nil
-	}
+	return c.RankedSearchRootKeys(query, types)
+}
 
-	live := c.liveSearchRoots(ctx, query, types)
+func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
+	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
+	var keys []core.TitleSearchKey
+	var live []core.Title
+	if len(filters) > 0 {
+		var ready bool
+		keys, ready = c.storedNativeSearchKeys(ctx, query, types)
+		if !ready {
+			return core.CanonicalSearchPage{}, false, ctx.Err()
+		}
+		live = c.liveSearchRoots(ctx, query, types)
+	}
 	var err error
 	if len(live) > 0 && authorizeLive != nil {
 		live, err = authorizeLive(ctx, live)

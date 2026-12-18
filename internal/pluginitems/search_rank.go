@@ -20,7 +20,7 @@ func init() {
 		query, _ := args[2].(string)
 		popularity, _ := args[3].(float64)
 		score, _ := TitleSearchScore(title, sortTitle, query, popularity)
-		return min(score, 1) * 0.82, nil
+		return score, nil
 	})
 }
 
@@ -58,7 +58,7 @@ func TitleSearchScore(title, sortTitle, query string, popularity float64) (score
 
 // StoredSearchRanks shares the FTS match and visibility policies with the
 // regular plugin reader. It supplies only keys and ordering facts.
-func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy, resumable bool) (core.StoredPluginSearchRank, bool, error) {
+func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy, resumable, global bool) (core.StoredPluginSearchRank, bool, error) {
 	if q.CollectionID != 0 {
 		return core.StoredPluginSearchRank{}, false, nil
 	}
@@ -86,11 +86,15 @@ func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy T
 	}
 	if pg {
 		candidates := "SELECT " + key + " AS key,i.title,i.sort_title," + popularity + " AS popularity FROM " + sel.from + " WHERE " + where
-		return postgresStoredSearchRanks(q, candidates, bind), true, nil
+		return postgresStoredSearchRanks(q, candidates, bind, global), true, nil
+	}
+	score := "ether_plugin_title_score(i.title,i.sort_title,?," + popularity + ")"
+	if global {
+		score = "MIN(1," + score + ")*0.82"
 	}
 	return core.StoredPluginSearchRank{
 		SQL: "SELECT " + key + " AS key,ether_search_name_rank(?,i.title,i.year) AS name_rank," +
-			"ether_plugin_title_score(i.title,i.sort_title,?," + popularity + ") AS score," + popularity +
+			score + " AS score," + popularity +
 			" AS popularity FROM " + sel.from + " WHERE " + where,
 		Args: append([]any{q.Query, q.Query}, bind...),
 	}, true, nil
