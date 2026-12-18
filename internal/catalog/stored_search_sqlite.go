@@ -1,7 +1,6 @@
 package catalog
 
 import (
-	"context"
 	"database/sql/driver"
 	"encoding/json"
 	"slices"
@@ -11,13 +10,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
-
-type sqliteLexemeSourceKey struct{}
-
-type sqliteLexemeSource struct {
-	sql  string
-	args []any
-}
 
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("ether_stored_title_rank", 8, sqliteStoredTitleRank)
@@ -143,52 +135,4 @@ func sqliteStoredTitleRank(_ *sqlite.FunctionContext, args []driver.Value) (driv
 	}
 	data, err := json.Marshal(result)
 	return string(data), err
-}
-
-// sqliteStoredLexemeRanks supplies a relational rank source so the catalogue
-// count and page see matching keys without returning the vocabulary rows to Go.
-func sqliteStoredLexemeRanks(ctx context.Context, query string, types []core.MediaType) sqliteLexemeSource {
-	scoped := core.ScopedSearch(ctx)
-	source, args := storedLexemeSource(parseSearchQuery(query), types, scoped)
-	if source == "" {
-		return sqliteLexemeSource{}
-	}
-	args = append(args, strings.TrimSpace(query), flagInt(scoped))
-	return sqliteLexemeSource{
-		sql: `WITH found AS MATERIALIZED (` + source + `),
-		scores AS MATERIALIZED (
-			SELECT t.key,t.type,t.vote_count,ether_stored_title_rank(?,t.type,t.year,CAST(t.popularity AS REAL),t.vote_count,
-				CASE WHEN f.member_count>=2 THEN COALESCE(NULLIF(t.collection_name,''),f.name) ELSE '' END,
-				(SELECT json_group_array(json_object('Field',field,'Name',name)) FROM (
-					SELECT n.field,n.name FROM catalog_search_lexemes n
-					WHERE n.key=t.key AND n.field<4 ORDER BY n.field,n.id LIMIT 24
-				) names), ?) AS rank_data
-			FROM found JOIN catalog_titles t ON t.key=found.key
-			LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND t.type='movie'
-			WHERE t.adult=0 AND ` + searchWithoutAlias("t.key") + `
-		), decoded AS MATERIALIZED (
-			SELECT key,type,vote_count,rank_data->>0 AS native_score,rank_data->>1 AS relaxed_score,
-				rank_data->>2 AS name_rank,rank_data->>3 AS child_match,rank_data->>4 AS primary_name,
-				rank_data->>5 AS begins,rank_data->>6 AS substring_score FROM scores
-		), coverage AS (
-			SELECT MAX(CASE WHEN child_match=0 THEN native_score ELSE 0 END) AS strict_root,
-				MAX(CASE WHEN child_match<>1 AND name_rank>0 AND (native_score>0 OR child_match=2) THEN 1 ELSE 0 END) AS named,
-				MAX(CASE WHEN primary_name>=0.96 THEN vote_count ELSE 0 END) AS exact_votes,
-				MAX(CASE WHEN primary_name>=0.96 THEN native_score ELSE 0 END) AS exact_score
-			FROM decoded
-		), scored AS (
-			SELECT key,name_rank,child_match,coverage.named,
-				CASE WHEN child_match>0 THEN native_score
-					WHEN native_score>0 AND begins<>0 AND exact_score>native_score
-						AND vote_count>=1000 AND vote_count>=10*exact_votes THEN exact_score+0.001+native_score*0.001
-					WHEN native_score>0 THEN native_score
-					WHEN strict_root=0 AND relaxed_score>0 THEN relaxed_score
-					ELSE substring_score END AS score
-			FROM decoded CROSS JOIN coverage
-			WHERE (type IN ('season','episode') AND child_match>0) OR type IN ('movie','show')
-		)
-		SELECT key,CAST(name_rank AS INTEGER) AS name_rank,score FROM scored
-		WHERE (child_match=0 AND score>0) OR child_match=2 OR (child_match=1 AND named=0)`,
-		args: args,
-	}
 }

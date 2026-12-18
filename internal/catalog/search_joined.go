@@ -132,14 +132,18 @@ func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []c
 		if lexiconErr != nil {
 			return nil
 		}
+		rootTypes := make([]core.MediaType, 0, 2)
+		if movie {
+			rootTypes = append(rootTypes, core.TypeMovie)
+		}
+		if show {
+			rootTypes = append(rootTypes, core.TypeShow)
+		}
 		var hits []core.TitleSearchKey
-		var exact map[core.RatingKey]string
-		hits, exact, lexiconErr = c.storedLexicalKeys(ctx, text, []core.MediaType{core.TypeMovie, core.TypeShow})
-		var names []core.RatingKey
-		for _, hit := range hits[:min(len(hits), 20)] {
-			if exact[hit.Key] != "" && ((movie && hit.Key.Kind() == core.KindMovie) || (show && hit.Key.Kind() == core.KindShow)) {
-				names = append(names, hit.Key)
-			}
+		hits, lexiconErr = c.readStoredLexemeRanks(ctx, text, rootTypes, ExactTitleName, 20)
+		names := make([]core.RatingKey, len(hits))
+		for i, hit := range hits {
+			names[i] = hit.Key
 		}
 		return names
 	}

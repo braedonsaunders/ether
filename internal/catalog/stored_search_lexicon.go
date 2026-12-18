@@ -77,6 +77,8 @@ func init() {
 	store.Register(storedLexiconComponent, 1, "")
 	store.RegisterSQLiteApply(storedLexiconComponent, 1, installSQLiteStoredLexicon)
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
+	store.Register(storedLexiconComponent, 2, "")
+	store.RegisterDialect(storedLexiconComponent, 2, store.Postgres, postgresStoredSearchScorer())
 	store.RegisterLocalTable("catalog_search_lexemes")
 	store.RegisterLocalTable("catalog_search_lexeme_grams")
 	store.RegisterLocalTable("catalog_search_lexicon_progress")

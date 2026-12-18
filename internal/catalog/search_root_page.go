@@ -133,7 +133,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
-	storedSource, _ := ctx.Value(sqliteLexemeSourceKey{}).(sqliteLexemeSource)
+	storedSource, _ := ctx.Value(storedLexemeSourceKey{}).(storedLexemeRankSource)
 	if leading == nil && storedSource.sql == "" && len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
 		if anchor != 0 {
 			return page, core.ErrNotFound
@@ -475,7 +475,6 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 // sources before reading display metadata for a single page.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, leading core.SearchLeadingResults, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
-	var keys []core.TitleSearchKey
 	var live []core.Title
 	if len(filters) > 0 {
 		if IsStoredTitleIDSearch(query) || IsPersonIDSearch(query) {
@@ -500,14 +499,11 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 				page, err := c.readSearchRootPage(ctx, query, joined, append(tail, pluginLive...), filters, pluginRanks, order, offset, limit, nil)
 				return page, true, err
 			}
-			if store.DialectOf(c.db) == store.SQLite {
-				ctx = context.WithValue(ctx, sqliteLexemeSourceKey{}, sqliteStoredLexemeRanks(ctx, query, types))
-			} else {
-				keys, _, err = c.storedLexicalKeys(ctx, query, types)
-				if err != nil {
-					return core.CanonicalSearchPage{}, true, err
-				}
+			rankSource, err := c.storedLexemeRanks(ctx, query, types)
+			if err != nil {
+				return core.CanonicalSearchPage{}, true, err
 			}
+			ctx = context.WithValue(ctx, storedLexemeSourceKey{}, rankSource)
 			live, err = c.liveSearchRoots(ctx, query, types)
 			if err != nil {
 				return core.CanonicalSearchPage{}, true, err
@@ -526,7 +522,7 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if personID {
 		limit = min(limit, max(0, PersonSearchLimit-offset))
 	}
-	page, err := c.readSearchRootPage(ctx, query, keys, live, filters, pluginRanks, order, offset, limit, leading)
+	page, err := c.readSearchRootPage(ctx, query, nil, live, filters, pluginRanks, order, offset, limit, leading)
 	if personID {
 		page.Total = min(page.Total, PersonSearchLimit)
 		page.ExactTitlePrefix = min(page.ExactTitlePrefix, page.Total)

@@ -136,11 +136,11 @@ func TestStoredLexicalKeysFindOwnedSubstrings(t *testing.T) {
 		t.Fatal(err)
 	}
 	types := []core.MediaType{core.TypeMovie}
-	unscoped, _, err := c.storedLexicalKeys(t.Context(), "戦士", types)
+	unscoped, err := c.readStoredLexemeRanks(t.Context(), "戦士", types, UnmatchedTitleName, 20)
 	if err != nil || len(unscoped) != 0 {
 		t.Fatalf("unscoped search returned %v, error %v", unscoped, err)
 	}
-	scoped, _, err := c.storedLexicalKeys(core.WithScopedSearch(t.Context()), "戦士", types)
+	scoped, err := c.readStoredLexemeRanks(core.WithScopedSearch(t.Context()), "戦士", types, UnmatchedTitleName, 20)
 	if err != nil || len(scoped) != 1 || scoped[0].Key != key {
 		t.Fatalf("scoped substring returned %v, error %v; want %v", scoped, err, key)
 	}

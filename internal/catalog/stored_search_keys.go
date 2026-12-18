@@ -6,7 +6,6 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // storedLexemeAnchors includes a literal joined-name route and a spelling
@@ -144,120 +143,6 @@ func storedLexemeSource(sq searchQuery, types []core.MediaType, scoped bool) (st
 		probe(children, kinds)
 	}
 	return strings.Join(arms, " UNION "), args
-}
-
-func (c *Catalog) storedLexicalKeys(ctx context.Context, query string, types []core.MediaType) ([]core.TitleSearchKey, map[core.RatingKey]string, error) {
-	sq := parseSearchQuery(query)
-	movie, show := slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow)
-	source, args := storedLexemeSource(sq, types, core.ScopedSearch(ctx))
-	if source == "" {
-		return nil, nil, nil
-	}
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `WITH found AS MATERIALIZED (`+source+`)
-		SELECT t.key,t.type,t.year,t.popularity,t.vote_count,n.field,n.name,
-			COALESCE(NULLIF(t.collection_name,''),f.name,'') AS franchise
-		FROM found JOIN catalog_titles t ON t.key=found.key
-		JOIN catalog_search_lexemes n ON n.key=t.key AND n.field<4
-		LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND f.member_count>=2
-		WHERE t.adult=0 AND `+searchWithoutAlias("t.key")+" ORDER BY t.key,n.field,n.id", args...)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer rows.Close()
-	var records []*searchRecord
-	childrenIndex := &childSearchLexicon{grams: make(map[string][]uint32)}
-	for rows.Next() {
-		var key core.RatingKey
-		var kind core.MediaType
-		var pop float64
-		var year, votes, field int
-		var name, franchise string
-		if err := rows.Scan(&key, &kind, &year, &pop, &votes, &field, &name, &franchise); err != nil {
-			return nil, nil, err
-		}
-		if kind == core.TypeMovie || kind == core.TypeShow {
-			if len(records) == 0 || records[len(records)-1].key != int64(key) {
-				record := &searchRecord{key: int64(key), pop: pop, votes: votes, year: year, franchise: franchiseSearchName(franchise)}
-				if kind == core.TypeShow {
-					record.kind = titleKindShow
-				}
-				records = append(records, record)
-			}
-			record := records[len(records)-1]
-			if len(record.names) < searchMaxNames {
-				record.names = appendSearchName(record.names, name)
-			}
-			continue
-		}
-		if n := len(childrenIndex.titles); n == 0 || childrenIndex.titles[n-1].key != key {
-			childrenIndex.titles = append(childrenIndex.titles, childSearchTitle{key: key, kind: kind, year: year, votes: votes, popularity: pop})
-		}
-		child := &childrenIndex.titles[len(childrenIndex.titles)-1]
-		switch field {
-		case 0:
-			child.title = name
-		case 1:
-			child.original = name
-		case 2:
-			child.english = name
-		case 3:
-			child.aliases = append(child.aliases, name)
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, nil, err
-	}
-	// Each request builds only the matching word postings, without a
-	// process-wide catalogue build or any display-title hydration.
-	ix := buildTitleIndex(records)
-	sq.literalSequels = true
-	if sq.yearless != nil {
-		sq.yearless.literalSequels = true
-	}
-	hits := rankAllTitleHits(sq, func(q searchQuery) []indexHit {
-		return ix.titleHits(q, movie, show, nil)
-	})
-	out := make([]core.TitleSearchKey, 0, len(hits))
-	scores := make(map[core.RatingKey]float64, len(hits))
-	exact := make(map[core.RatingKey]string)
-	match := TitleNameMatcher(query)
-	namedRoot := false
-	for _, hit := range hits {
-		key := core.RatingKey(ix.keys[hit.title])
-		nameRank := match(core.Title{SearchExactName: hit.exactName})
-		for i := ix.nameAt[hit.title]; i < ix.nameAt[hit.title+1] && nameRank < ExactTitleName; i++ {
-			nameRank = max(nameRank, match(core.Title{Title: ix.name(i), Year: int(ix.years[hit.title])}))
-		}
-		out = append(out, core.TitleSearchKey{Key: key, Score: hit.score, NameRank: nameRank})
-		scores[key] = hit.score
-		if hit.exactName != "" {
-			exact[key] = hit.exactName
-		}
-		namedRoot = namedRoot || nameRank != UnmatchedTitleName
-	}
-	if core.ScopedSearch(ctx) {
-		for _, key := range ix.appendSubstringKeys(sq, movie, show, nil, scores, func(uint32) bool { return true }, 0) {
-			out = append(out, core.TitleSearchKey{Key: key, Score: scores[key]})
-		}
-	}
-	if len(childrenIndex.titles) > 0 {
-		// The durable index already selected the child names. Build only
-		// their temporary exact substring map for the shared ranker.
-		childrenIndex.indexNames(0)
-		if len([]rune(query)) < 3 {
-			head := make([]core.RatingKey, 0, len(childrenIndex.titles))
-			for _, title := range childrenIndex.titles {
-				head = append(head, title.key)
-			}
-			out = append(out, childrenIndex.search(query, types, namedRoot, head, true)...)
-		} else {
-			out = append(out, childrenIndex.search(query, types, namedRoot, nil, false)...)
-		}
-	}
-	return out, exact, nil
 }
 
 func (c *Catalog) markStoredLexiconPending(ctx context.Context) error {
