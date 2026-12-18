@@ -82,8 +82,8 @@ func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string,
 	if err != nil {
 		return "", nil, err
 	}
-	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " JOIN catalog_titles t ON t.key=" + alias +
-		".show_key WHERE " + alias + ".key=" + rankedKey + " AND " + where + ")", args, nil
+	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " WHERE " + alias + ".key=" + rankedKey +
+		" AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=" + alias + ".show_key AND " + where + "))", args, nil
 }
 
 func (c *Catalog) searchRootKeySourceSQL() string {
@@ -138,7 +138,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var postingPolicy string
 	var postingPolicyArgs []any
 	if len(storedArms) > 0 {
-		postingPolicy, postingPolicyArgs, err = c.searchRootAdmission(ctx, filters, "p.key")
+		postingPolicy, postingPolicyArgs, err = c.searchRootAdmission(ctx, filters, "t.key")
 		if err != nil {
 			return page, err
 		}

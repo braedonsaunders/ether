@@ -30,8 +30,9 @@ type storedSearchTerm struct {
 }
 
 // storedSearchTerms chooses a posting source for each mandatory term. A
-// three-rune slice includes word starts as well as interior occurrences;
-// one and two runes address word starts only, except in scoped CJK search.
+// standalone term can match an infix once it reaches four runes.
+// Multi-term searches and shorter terms require word boundaries. Scoped
+// CJK queries retain their short substring postings.
 func storedSearchTerms(query searchQuery, scoped bool) []storedSearchTerm {
 	seen := make(map[string]bool)
 	var terms []storedSearchTerm
@@ -43,14 +44,14 @@ func storedSearchTerms(query searchQuery, scoped bool) []storedSearchTerm {
 		term := storedSearchTerm{literal: word}
 		runes := []rune(word)
 		switch {
-		case len(runes) >= 3:
+		case len(query.words) == 1 && len(runes) >= 4:
 			for i := 0; i+3 <= len(runes); i++ {
 				gram := "g:" + string(runes[i:i+3])
 				if !slices.Contains(term.grams, gram) {
 					term.grams = append(term.grams, gram)
 				}
 			}
-		case scoped && slices.ContainsFunc(runes, isUnspacedSearchRune):
+		case len(query.words) == 1 && len(runes) <= 2 && scoped && slices.ContainsFunc(runes, isUnspacedSearchRune):
 			term.grams = []string{"u:" + word}
 		default:
 			term.grams = []string{"w:" + word}
@@ -141,7 +142,7 @@ func (c *Catalog) storedTermMatch(term storedSearchTerm, key string) (string, []
 		conditions = append(conditions, postingExists("?", key))
 		args = append(args, gram)
 	}
-	if len([]rune(term.literal)) > 3 {
+	if strings.HasPrefix(term.grams[0], "g:") {
 		infix := "instr"
 		if store.DialectOf(c.db) == store.Postgres {
 			infix = "strpos"
@@ -163,10 +164,10 @@ func (c *Catalog) storedTermMatch(term storedSearchTerm, key string) (string, []
 		" AND x.gram IN (" + placeholders(len(term.words)) + ")))", args
 }
 
-func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds string, scoped bool) ([]storedPostingArm, error) {
+func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds string, scoped bool) ([]storedPostingArm, bool, error) {
 	terms := storedSearchTerms(query, scoped)
 	if len(terms) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	var all []string
 	for _, term := range terms {
@@ -175,8 +176,9 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 	}
 	frequency, err := c.storedPostingFrequencies(ctx, all)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
+	missingPrefix := false
 	for i := range terms {
 		term := &terms[i]
 		term.driver = term.grams[0]
@@ -190,9 +192,10 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		// vocabulary. In particular a relaxed three-letter retry never
 		// turns into an all-title search for three single-rune grams.
 		if frequency["w:"+term.literal] == 0 {
+			missingPrefix = true
 			words, err := c.storedSpellingMatches(ctx, term.literal, query.spell(term.literal))
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			for _, word := range words {
 				term.words = append(term.words, word.word)
@@ -207,7 +210,7 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		}
 	}
 	if terms[rarest].total == 0 {
-		return nil, nil
+		return nil, missingPrefix, nil
 	}
 	driver := terms[rarest]
 	var remaining []string
@@ -226,15 +229,11 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 		}
 		var probes []string
 		for _, term := range terms {
-			value, needle := "replace(n.words,' ','')", term.literal
-			if len([]rune(term.literal)) < 3 && !strings.HasPrefix(term.driver, "u:") {
-				value, needle = "' '||n.words", " "+term.literal
-			}
-			probe := infix + "(" + value + ",?)>0"
-			remainingArgs = append(remainingArgs, needle)
+			probe := infix + "(' '||n.words,?)>0"
+			remainingArgs = append(remainingArgs, " "+term.literal)
 			for _, word := range term.words {
-				probe += " OR " + infix + "(' '||n.words||' ',?)>0 OR replace(n.words,' ','')=?"
-				remainingArgs = append(remainingArgs, " "+word+" ", word)
+				probe += " OR " + infix + "(' '||n.words||' ',?)>0"
+				remainingArgs = append(remainingArgs, " "+word+" ")
 			}
 			probes = append(probes, "("+probe+")")
 		}
@@ -268,7 +267,7 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 	for _, word := range driver.words {
 		result = append(result, arm("v:"+word, postingCorrection, "", nil))
 	}
-	return result, nil
+	return result, missingPrefix, nil
 }
 
 func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, types []core.MediaType, scoped, exactOnly bool) ([]storedPostingArm, error) {
@@ -288,7 +287,8 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 	}
 	var exactWhere string
 	var exactArgs []any
-	if len(query.words) > 1 && len(query.words[len(query.words)-1]) < 3 {
+	whole := len(query.words) == 1 || len(query.words[len(query.words)-1]) >= 3
+	if !whole {
 		exactWhere = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=?)"
 		exactArgs = append(exactArgs, strings.Join(query.words, " "))
 	}
@@ -296,10 +296,14 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 	if exactOnly {
 		return arms, nil
 	}
-	add("a:"+query.join, postingNear, NearTitleName, "")
+	if whole {
+		add("a:"+query.join, postingNear, NearTitleName, "")
+		if query.noArticle != "" {
+			add("n:"+query.noArticle, postingNear, NearTitleName, "")
+		}
+	}
 	add("h:"+query.join, postingNameStart, UnmatchedTitleName, "")
 	if query.noArticle != "" {
-		add("n:"+query.noArticle, postingNear, NearTitleName, "")
 		add("h:"+query.noArticle, postingNameStart, UnmatchedTitleName, "")
 	}
 	if query.yearless != nil {
@@ -307,18 +311,33 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 		add("n:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "t.year<>?", query.year)
 		add("h:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "t.year=?", query.year)
 	}
-	terms, err := c.storedTermArms(ctx, query, kindSQL, scoped)
+	terms, missingPrefix, err := c.storedTermArms(ctx, query, kindSQL, scoped)
 	if err != nil {
 		return nil, err
 	}
 	arms = append(arms, terms...)
-	if len(terms) == 0 && query.relax() != nil {
-		relaxed := *query.relax()
-		terms, err := c.storedTermArms(ctx, relaxed, kindSQL, scoped)
-		if err != nil {
-			return nil, err
+	if relaxed := query.relax(); relaxed != nil && (len(terms) == 0 || missingPrefix) {
+		hasMatch := len(terms) > 0
+		if hasMatch {
+			// A vocabulary hit only identifies a possible spelling. Check
+			// for an actual intersection before it can suppress the retry.
+			source := renderStoredPostingRanks(terms, "", nil, 1, false)
+			err = c.metadataReader(ctx).QueryRowContext(ctx,
+				"SELECT EXISTS (SELECT 1 FROM ("+source.sql+") AS strict_terms)", source.args...).Scan(&hasMatch)
+			if err != nil {
+				return nil, err
+			}
 		}
-		arms = append(arms, terms...)
+		if !hasMatch {
+			relaxedArms, _, err := c.storedTermArms(ctx, *relaxed, kindSQL, scoped)
+			if err != nil {
+				return nil, err
+			}
+			for i := range relaxedArms {
+				relaxedArms[i].tier = postingCorrection
+			}
+			arms = append(arms, relaxedArms...)
+		}
 	}
 	if slices.Contains(types, core.TypeMovie) && len([]rune(query.join)) >= 3 {
 		// Franchise names share the lexeme writer and impact ladder, but
@@ -355,7 +374,7 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 				score = "1.0"
 			}
 		}
-		join, key, kind := " JOIN catalog_titles t ON t.key=p.key", "t.key", "t.type"
+		join, key, kind := " JOIN catalog_titles t ON t.key=p.key", "t.key", "p.kind"
 		filterTitle := !count || arm.franchise || strings.Contains(arm.where, "t.year")
 		if !filterTitle {
 			// The count's lexical section reads only the posting and name
@@ -363,6 +382,7 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 			join, key, kind = "", "p.key", "p.kind"
 		}
 		if arm.franchise {
+			kind = "t.type"
 			join = " JOIN catalog_franchises f ON f.collection_id=p.key AND f.member_count>=2 JOIN catalog_titles t ON t.collection_id=p.key"
 		}
 		where := []string{"p.gram=?", kind + " IN (" + arm.kinds + ")"}
