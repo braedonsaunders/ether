@@ -1450,7 +1450,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			choiceFP = ""
 		}
 		defer func() {
-			if resolved != nil {
+			if resolved != nil && (route == nil || !route.compareQuality) {
 				r := resolved.Release
 				var payload []byte
 				if r.Protocol == core.ProtocolTorrent {
@@ -1538,7 +1538,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		!core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) && !channelAvailabilityCheck(ctx) && !core.DiscNavigation(ctx) {
 		key := s.slotAutoSelectionKey(req, profile)
 		defer func() {
-			if resolved != nil && ctx.Err() == nil {
+			if resolved != nil && ctx.Err() == nil && (route == nil || !route.compareQuality) {
 				s.rememberSlotAuto(key, resolved, trace.PinStatus == "used", choiceReason != "")
 			}
 		}()
@@ -1581,6 +1581,21 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 				trace.Routing = "Usenet first"
 			}
 			if route.fallback {
+				if held := route.qualityFallback; held != nil {
+					if ctx.Err() != nil || resolveErr != nil || resolved == nil || resolved.ValidationFallback ||
+						resolved.Release.Info.ResolutionTier() < profile.MinHeight {
+						if resolved != nil {
+							resolved.StagedHealth.Cancel()
+						}
+						resolved, resolveErr = held, nil
+						selector, slotRelease = held.VersionSelector, held.Release.ID
+						trace.Winner, trace.Err = held.Release.ID, ""
+						trace.Unverified, trace.Downgrade = route.first.Unverified, route.first.Downgrade
+						trace.PlaybackReason = route.first.PlaybackReason
+					} else {
+						held.StagedHealth.Cancel()
+					}
+				}
 				trace.Candidates = append(route.first.Candidates, trace.Candidates...)
 				trace.Discovery = append(route.first.Discovery, trace.Discovery...)
 				trace.SearchDuration += route.first.SearchDuration
@@ -1621,6 +1636,16 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 			copy.Screen = trace.Limits.Screen
 			resolved = &copy
 			failedReleases = rejectedAttemptedReleaseIDs(&trace, resolved.Release.ID)
+			// Use the original selector: a configured Auto slot can already
+			// have been rewritten to a concrete release by this point.
+			if resolveErr == nil && core.IsAutoVersionSelector(requestedPreference) && (!preferredOnly || requestedPreference != "") &&
+				choiceReason == "" && !rememberedVersion && trace.Pinned != resolved.Release.ID &&
+				!req.Client.Download && req.Client.BroadcastBitrateKbps == 0 && !core.DiscNavigation(ctx) &&
+				!channelAvailabilityCheck(ctx) && route.canCompareQuality(ctx, resolved, profile) {
+				route.compareQuality, route.first = true, trace
+				route.failedPreference, route.pinStatus = failedPreference, trace.PinStatus
+				return
+			}
 			// A Plex playQueue probe and its decision request are separate
 			// foreground resolves. Preserve the verified first pick across that
 			// short handoff just as we do for a speculative warm-up; the reuse
@@ -2605,7 +2630,8 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		switch {
 		case resolveErr == nil && resolved != nil && !resolved.ValidationFallback && !trace.Unverified:
 			core.ReportCandidateSearchResult(ctx, core.CandidateSearchFound)
-		case exhausted && errors.Is(resolveErr, core.ErrNotAvailable) && !errors.Is(resolveErr, core.ErrSourceUnavailable):
+		case exhausted && (route == nil || route.qualityFallback == nil) &&
+			errors.Is(resolveErr, core.ErrNotAvailable) && !errors.Is(resolveErr, core.ErrSourceUnavailable):
 			core.ReportCandidateSearchResult(ctx, core.CandidateSearchExhausted)
 		}
 	}()
@@ -4308,6 +4334,8 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 	namedUnknownHeight := false
 	langActive := viewerLanguageActiveFor(wanted, profile, t)
 	prefLang := profilePreferredLanguage(profile)
+	route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting)
+	qualityComparison := route != nil && route.qualityFallback != nil
 	for ri, rel := range results {
 		if env.skipPreference != "" && rel.ID == env.skipPreference {
 			// The preference attempt already traced this release.
@@ -4385,15 +4413,17 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		if prepared.releaseID != "" && rel.ID == prepared.releaseID {
 			probe, probed = prepared.info, true
 		}
-		if env.cacheFit && probed && !probe.Estimated {
+		if probed && !probe.Estimated {
 			if v := probe.Video(); v != nil && core.ResolutionTier(v.Width, v.Height) > 0 {
 				rel.Info.Height = core.ResolutionTier(v.Width, v.Height)
 				ct.Height = rel.Info.Height
-				rel.Info.VideoCodec = v.Codec
-				rel.Info.DolbyVision = v.DolbyVision
-				rel.Info.HDR10 = v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67"
-				if v.DolbyVision {
-					rel.Info.HDR10 = transcode.HasHDR10Base(v, core.ClientCaps{HDR10: true})
+				if env.cacheFit {
+					rel.Info.VideoCodec = v.Codec
+					rel.Info.DolbyVision = v.DolbyVision
+					rel.Info.HDR10 = v.ColorTransfer == "smpte2084" || v.ColorTransfer == "arib-std-b67"
+					if v.DolbyVision {
+						rel.Info.HDR10 = transcode.HasHDR10Base(v, core.ClientCaps{HDR10: true})
+					}
 				}
 			}
 		}
@@ -4433,7 +4463,9 @@ func (s *Service) rankPass(ctx context.Context, env rankEnv, req core.ResolveReq
 		}
 		var reason string
 		titleRejection := s.rankRejection(ctx, env, t.Key, rel)
-		if effectiveThreeD == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
+		if qualityComparison && rel.Info.ResolutionTier() < profile.MinHeight {
+			reason = ReasonBelowProfileMinResolution
+		} else if effectiveThreeD == core.ThreeDRequire && !isStereo && !menu && !explicitVersion {
 			reason = "profile requires 3D"
 		} else if excludedByRelease(env.excludeReleases, rel) || core.PlaybackAudioSearch(ctx).KnownWrong(rel) {
 			reason = "excluded (already tried)"

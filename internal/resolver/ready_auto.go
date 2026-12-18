@@ -316,6 +316,15 @@ func (s *Service) canReuseAutoWinner(key core.RatingKey, ranked []candidate, ind
 		if i == index || i > index && (!sameTier(lead, pick) || lead.autoVideo != pick.autoVideo) {
 			continue
 		}
+		// The same torrent file cannot improve on its measured copy just
+		// because an unprobed listing advertises a higher resolution.
+		if pick.videoProbed && !lead.videoProbed &&
+			lead.rel.Protocol == core.ProtocolTorrent && pick.rel.Protocol == core.ProtocolTorrent &&
+			lead.rel.InfoHash != "" && strings.EqualFold(lead.rel.InfoHash, pick.rel.InfoHash) &&
+			lead.rel.SelectedFileScope() == pick.rel.SelectedFileScope() &&
+			!releaseparse.TorrentNeedsFileCacheConfirmation(lead.rel) && !releaseparse.TorrentNeedsFileCacheConfirmation(pick.rel) {
+			continue
+		}
 		ct := trace.Candidates[lead.trace]
 		failed := ct.Rejected && (ct.err == nil || permanentFailure(ct.err) ||
 			!ct.HealthChecked && permanentGrabFailure(ct.err))
