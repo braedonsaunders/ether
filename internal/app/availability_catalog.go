@@ -7,7 +7,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
-	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Keep optional catalogue contracts by embedding the concrete catalogue. The
