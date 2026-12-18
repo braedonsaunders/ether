@@ -19,7 +19,11 @@ func (c *Catalog) canUseStoredFrequency(ctx context.Context, filters []core.Filt
 	}
 	cfg, now := c.config(), c.now().Unix()
 	release, _ := c.searchRootReleaseSQL("t")
-	release = c.orPlaybackPin("t", release)
+	if c.orPlaybackPin("t", release) != release {
+		// Playback pins can temporarily admit an undated or future
+		// title. Let the shared exact count apply that overlay.
+		return nil, false, nil
+	}
 	var types []core.MediaType
 	for _, f := range filters {
 		if f.Type != core.TypeMovie && f.Type != core.TypeShow && f.Type != core.TypeSeason && f.Type != core.TypeEpisode {
@@ -89,7 +93,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		return storedFrequencyCount{}, err
 	}
 
-	exact, near, prefix := "n:"+coverage[2:], "a:"+coverage[2:], "h:"+coverage[2:]
+	exact, prefix := "n:"+coverage[2:], "h:"+coverage[2:]
 	movie, show := slices.Contains(kinds, core.TypeMovie), slices.Contains(kinds, core.TypeShow)
 	season, episode := slices.Contains(kinds, core.TypeSeason), slices.Contains(kinds, core.TypeEpisode)
 	var counts, roots []string
@@ -98,7 +102,7 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		column  string
 		kind    string
 	}{
-		{movie, "movies", "movie"}, {show, "shows", "show"}, {season, "seasons", ""}, {episode, "episodes", ""},
+		{movie, "(movies-undated_movies)", "movie"}, {show, "(shows-undated_shows)", "show"}, {season, "seasons", ""}, {episode, "episodes", ""},
 	} {
 		if entry.inScope {
 			counts = append(counts, entry.column)
@@ -116,17 +120,18 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 			extraArgs = append(extraArgs, gram)
 		}
 	}
-	// One point query for each frequency and at most two date range
-	// probes per root kind. A single excluded row invalidates the shortcut.
-	unsafe := []string{"EXISTS(SELECT 1 FROM catalog_identity_alias)"}
+	// Date counters come from the document frequency. For future dates,
+	// seek the title-date index and probe only those title keys against
+	// the term. Expiry at the current date needs no catalogue write.
 	var args []any
 	frequency := func(gram string) string {
 		args = append(args, gram)
 		return "COALESCE((SELECT " + quantity + " FROM catalog_search_frequency WHERE gram=?),0)"
 	}
 	totalSQL, exactSQL := frequency(coverage), frequency(exact)
-	namedSQL := "(" + frequency(near) + "+" + frequency(prefix) + ">0)"
+	namedSQL := frequency(prefix)
 	args = append(args, extraArgs...)
+	uncoveredSQL := "FALSE"
 	if season || episode {
 		var children []string
 		if season {
@@ -135,18 +140,25 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		if episode {
 			children = append(children, "episodes")
 		}
-		unsafe = append(unsafe, "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram=? AND "+strings.Join(children, "+")+">0)")
+		uncoveredSQL = "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram=? AND " + strings.Join(children, "+") + ">0)"
 		args = append(args, coverage)
 	}
+	var future []string
 	for _, kind := range roots {
-		base := "SELECT 1 FROM catalog_titles WHERE type=" + kind + " AND adult=0 AND "
-		unsafe = append(unsafe, "EXISTS("+base+"release_known=0)")
-		if kind != "'movie'" || !c.config().ShowUpcomingMovies {
-			unsafe = append(unsafe, "EXISTS("+base+"release_known=1 AND released_ts>?)")
-			args = append(args, c.now().Unix())
+		if kind == "'movie'" && c.config().ShowUpcomingMovies {
+			continue
 		}
+		future = append(future, "SELECT (SELECT p.tier FROM catalog_search_postings p WHERE p.key=t.key AND p.gram=?) AS tier "+
+			"FROM catalog_titles t WHERE t.type="+kind+" AND t.adult=0 AND t.release_known=1 AND t.released_ts>?")
+		args = append(args, coverage, c.now().Unix())
 	}
-	query := "SELECT " + totalSQL + "," + exactSQL + "," + namedSQL + "," + extra + ",(" + strings.Join(unsafe, " OR ") + ")"
+	futureSQL := "SELECT 0 AS total,0 AS exact,0 AS named"
+	if len(future) > 0 {
+		futureSQL = "SELECT COUNT(tier) AS total,COUNT(CASE WHEN tier=0 THEN 1 END) AS exact," +
+			"COUNT(CASE WHEN tier<=2 THEN 1 END) AS named FROM (" + strings.Join(future, " UNION ALL ") + ") AS future_hits"
+	}
+	query := "SELECT " + totalSQL + "-future.total," + exactSQL + "-future.exact,(" + namedSQL +
+		">future.named)," + extra + "," + uncoveredSQL + " FROM (" + futureSQL + ") AS future"
 	var total, exactTotal int
 	var hasNamed, uncovered, hasExtras bool
 	if err := c.metadataReader(ctx).QueryRowContext(ctx, query, args...).Scan(&total, &exactTotal, &hasNamed, &hasExtras, &uncovered); err != nil {
@@ -174,9 +186,12 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 	if typed == "" {
 		return result, nil
 	}
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT p.key,CASE WHEN "+
-		postingExists("?", "p.key")+" THEN 2 ELSE 0 END FROM catalog_search_postings p WHERE p.gram=? AND p.kind IN ("+
-		typed+") AND "+in, append([]any{exact, coverage}, bind...)...)
+	release, releaseArgs := c.searchRootReleaseSQL("t")
+	liveArgs := append([]any{coverage}, bind...)
+	liveArgs = append(liveArgs, releaseArgs...)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT p.key,CASE WHEN p.tier=0 THEN 2 ELSE 0 END "+
+		"FROM catalog_search_postings p JOIN catalog_titles t ON t.key=p.key WHERE p.gram=? AND p.kind IN ("+
+		typed+") AND "+in+" AND "+release, liveArgs...)
 	if err != nil {
 		return storedFrequencyCount{}, err
 	}

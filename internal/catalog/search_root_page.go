@@ -267,21 +267,21 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	if frequency.coverage == "" || len(frequency.extras) > 0 || len(pluginRanks) > 0 {
 		if frequency.coverage != "" {
-			// Count only contributions that lie outside the coverage
-			// counted from its stored frequency.
-			source := renderStoredPostingRanks(frequency.extras, "", nil, 0, true)
-			if source.sql != "" {
-				source.sql = "SELECT hits.* FROM (" + source.sql + ") AS hits WHERE NOT " + postingExists("?", "hits.key")
-				source.args = append(source.args, frequency.coverage)
-			}
-			prefix, args = rankSQL(source)
+			// Keep covered keys in the extras: a franchise may supply
+			// stronger name evidence for a title already counted.
+			prefix, args = rankSQL(renderStoredPostingRanks(frequency.extras, "", nil, 0, true))
 		}
 		countArgs := append(slices.Clone(args), policyArgs...)
 		for _, source := range pluginRanks {
 			countArgs = append(countArgs, source.Args...)
 		}
+		totalCount := "COUNT(*)"
+		if frequency.coverage != "" {
+			totalCount = "COUNT(CASE WHEN NOT " + postingExists("?", "r.key") + " THEN 1 END)"
+			countArgs = append(countArgs, frequency.coverage)
+		}
 		countArgs = append(countArgs, int(core.ExactTitleName))
-		countSQL := "SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)," +
+		countSQL := "SELECT " + totalCount + ",COUNT(CASE WHEN r.name_rank=? THEN 1 END)," +
 			"CASE WHEN COUNT(CASE WHEN r.name_rank>0 OR r.native_score>=0.83 OR r.eligible_credit_score>=0.83 THEN 1 END)>0 THEN 1 ELSE 0 END"
 		var named int
 		var count, exact int

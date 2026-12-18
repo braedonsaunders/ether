@@ -217,7 +217,7 @@ func (c *Catalog) finishPostgresStoredLexicon(ctx context.Context) (bool, error)
 		if err := store.BuildPostgresIndex(ctx, conn, "catalog_lexeme_key_words", "catalog_search_lexemes(key,field,words)"); err != nil {
 			return err
 		}
-		if err := store.BuildPostgresIndex(ctx, conn, "catalog_search_root_release_scope", "catalog_titles(type,adult,release_known,released_ts)"); err != nil {
+		if err := store.BuildPostgresIndex(ctx, conn, "catalog_search_root_release_scope", "catalog_titles(type,adult,release_known,released_ts,key)"); err != nil {
 			return err
 		}
 		_, err := conn.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1 AND pending=2")

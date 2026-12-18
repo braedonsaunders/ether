@@ -307,3 +307,40 @@ func TestStoredSearchUsesFrequencyOnlyWhenTheScopeAdmitsEveryPosting(t *testing.
 		t.Fatalf("restricted page = %+v, error = %v", page, err)
 	}
 }
+
+func TestStoredFrequencyAppliesAliasAndReleaseTransitions(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	c.SetNow(func() time.Time { return now })
+	released, future, undated := core.MovieKey(12320), core.MovieKey(12321), core.MovieKey(12322)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: released, Title: "Orchid", Type: core.TypeMovie, Released: now.Add(-time.Hour)},
+		{Key: future, Title: "Orchid", Type: core.TypeMovie, Released: now.Add(time.Hour)},
+		{Key: undated, Title: "Orchid", Type: core.TypeMovie},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	types := []core.MediaType{core.TypeMovie}
+	query := parseSearchQuery("orchid")
+	arms, err := c.storedPostingArms(ctx, query, types, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	arms = consolidateSingleTermPostings(query, arms)
+	check := func(want int) {
+		t.Helper()
+		var page core.CanonicalSearchPage
+		frequency, err := c.readStoredFrequencyTotal(ctx, arms, nil, []core.Filter{{Type: core.TypeMovie}}, &page)
+		if err != nil || frequency.coverage == "" || page.Total != want || page.ExactTitlePrefix != want {
+			t.Fatalf("frequency = %+v, page = %+v, error = %v; want %d admitted titles", frequency, page, err, want)
+		}
+	}
+	check(1)
+	c.SetNow(func() time.Time { return now.Add(2 * time.Hour) })
+	check(2)
+	if _, err := c.db.ExecContext(ctx, "INSERT INTO catalog_identity_alias(old_key,canonical_key) VALUES(?,?)", released, future); err != nil {
+		t.Fatal(err)
+	}
+	check(1)
+}
