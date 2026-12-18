@@ -11,6 +11,18 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func init() {
+	// Index entries contain the catalogue key that search can carry into a
+	// canonical match. PostgreSQL can build these covering indexes after
+	// readiness because the existing external-ID indexes also serve the lookup.
+	store.RegisterAfter("catalog_search_identity", "catalog")
+	store.Register("catalog_search_identity", 1, `
+CREATE INDEX IF NOT EXISTS catalog_search_imdb_identity ON catalog_titles(imdb,type,key)
+ WHERE manual_type='' AND imdb<>'' AND type IN ('movie','show');
+CREATE INDEX IF NOT EXISTS catalog_search_tvdb_identity ON catalog_titles(tvdb,type,key)
+ WHERE manual_type='' AND tvdb>0 AND type IN ('movie','show');`)
+}
+
 // ReadCanonicalSearchPage resolves already-authorized results using the
 // catalogue's indexed provider IDs and returns a page in their input order.
 func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titles []core.Title, window, offset, limit int) (core.CanonicalSearchPage, error) {
@@ -62,10 +74,11 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 	// Restrict each external probe to two rows: one can be a match, two
 	// are ambiguous. When two external IDs give different matches, leave
 	// the source key in place. Do not link to a superseded catalogue row.
-	external := func(column, value string) string {
+	external := func(column, value, valid string) string {
 		return `(SELECT CASE WHEN COUNT(*)=1 THEN MIN(key) END FROM (
 			SELECT t.key FROM catalog_titles t
-			WHERE t.type=w.type AND t.manual_type='' AND t.` + column + `=` + value + `
+			WHERE t.type=w.type AND t.type IN ('movie','show') AND t.manual_type=''
+			AND ` + valid + ` AND t.` + column + `=` + value + `
 			AND ` + searchWithoutAlias("t.key") + ` LIMIT 2
 		) AS matches)`
 	}
@@ -77,12 +90,12 @@ func (c *Catalog) ReadCanonicalSearchPage(ctx context.Context, term string, titl
 						WHERE t.key=w.packed AND t.type=w.type AND t.tmdb_id=w.tmdb
 						AND t.manual_type='' AND ` + searchWithoutAlias("t.key") + `),
 						` + registered("tmdb", "w.tmdb_text", "t.tmdb_id=w.tmdb") + `,
-						` + external("tmdb_id", "w.tmdb") + `)
+						` + external("tmdb_id", "w.tmdb", "t.tmdb_id>0") + `)
 				END, w.source_key) AS primary_key,
 				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb<=0 AND w.imdb<>''
-					THEN COALESCE(` + registered("@imdb", "w.imdb", "t.imdb=w.imdb") + `,` + external("imdb", "w.imdb") + `) END AS imdb_key,
+					THEN COALESCE(` + registered("@imdb", "w.imdb", "t.imdb=w.imdb") + `,` + external("imdb", "w.imdb", "t.imdb<>''") + `) END AS imdb_key,
 				CASE WHEN w.lookup=1 AND w.type IN ('movie','show') AND w.tmdb<=0 AND w.tvdb>0
-					THEN COALESCE(` + registered("@tvdb", "w.tvdb_text", "t.tvdb=w.tvdb") + `,` + external("tvdb", "w.tvdb") + `) END AS tvdb_key
+					THEN COALESCE(` + registered("@tvdb", "w.tvdb_text", "t.tvdb=w.tvdb") + `,` + external("tvdb", "w.tvdb", "t.tvdb>0") + `) END AS tvdb_key
 			FROM wanted w LEFT JOIN catalog_identity_alias a ON w.lookup=1 AND a.old_key=w.source_key
 		), canonical AS (
 			SELECT ordinal,exact, CASE
