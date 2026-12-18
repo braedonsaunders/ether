@@ -10,7 +10,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
-	"github.com/braedonsaunders/ether/internal/plugins"
 )
 
 // StoredPluginSearchRanks supplies a stored FTS rank source plus the bounded
@@ -30,9 +29,6 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	levels, matched := searchLevelsForQuery(rec.Decl, lib.Present, q)
 	if !matched {
 		return core.StoredPluginSearchRank{}, nil, true, nil
-	}
-	if slices.ContainsFunc(rec.Decl.Fields, func(field plugins.KindField) bool { return field.Type == "people" }) {
-		return core.StoredPluginSearchRank{}, nil, false, nil
 	}
 	for _, level := range rec.Decl.Levels {
 		if len(levels) != 0 && !slices.Contains(levels, level.Key) {
@@ -55,8 +51,24 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	global := q.SearchView == ""
-	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, pluginTitleRankPolicy(rec, lib, q, viewer), q.Resumable, global)
-	if err != nil || !ok || !rec.Decl.Browse.LiveSearch || c.mgr == nil {
+	rankPolicy := pluginTitleRankPolicy(rec, lib, q, viewer)
+	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, rankPolicy, q.Resumable, global)
+	if err != nil || !ok {
+		return rank, nil, ok, err
+	}
+	people, err := c.items.StoredPeopleSearchRanks(ctx, plan, rankPolicy, q.Resumable, global,
+		experience.PluginPeopleTitleSearchScore, experience.PersonMatchScore)
+	if err != nil {
+		return core.StoredPluginSearchRank{}, nil, true, err
+	}
+	if rank.SQL == "" {
+		rank = people
+	} else if people.SQL != "" {
+		rank.SQL = "SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score,MAX(popularity) AS popularity FROM (" +
+			"SELECT key,name_rank,score,popularity FROM (" + rank.SQL + ") titles UNION ALL " + people.SQL + ") matches GROUP BY key"
+		rank.Args = append(rank.Args, people.Args...)
+	}
+	if !rec.Decl.Browse.LiveSearch || c.mgr == nil {
 		return rank, nil, ok, err
 	}
 	live := c.mergeLiveSearch(ctx, rec, plan, nil)

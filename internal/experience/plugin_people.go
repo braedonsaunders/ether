@@ -12,10 +12,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// pluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
+// PluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
 // matched via cast member/people search so exact, prefix, and token title matches
 // always rank ahead of cast member-only matches.
-const pluginPeopleTitleSearchScore = 0.60
+const PluginPeopleTitleSearchScore = 0.60
 
 // PluginPersonMatch is one person matched in a plugin library along with their
 // role counts and visible credited titles.
@@ -172,7 +172,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 				if matched {
 					// A full-name match ranks the person's titles like a
 					// catalogue person match: right after exact titles.
-					floor := pluginPeopleTitleSearchScore
+					floor := PluginPeopleTitleSearchScore
 					if strings.Join(peopleFoldedWords(m.Name), " ") == exactFolded {
 						floor = PersonMatchScore
 					}
