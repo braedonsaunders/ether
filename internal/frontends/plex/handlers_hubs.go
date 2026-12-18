@@ -2497,6 +2497,7 @@ type peopleSearchResult struct {
 	directors     []model.Directory
 	directorsMore bool
 	titles        map[frontend.MediaType][]reasonedTitle
+	seriesRows    map[frontend.RatingKey]frontend.Title
 	// rows: titles are visibility rows, to be read in full when shown.
 	rows bool
 	// actorScores and directorScores are each directory's relevance.
@@ -2774,9 +2775,11 @@ func (s *Server) searchPeople(ctx context.Context, pr *Request, query string, se
 		if err != nil {
 			return out
 		}
-		if err := s.peopleVisibilityRows(ctx, batch, &vis, pr.User, rows); err != nil {
+		parents, err := s.peopleVisibilityRows(ctx, batch, &vis, pr.User, rows)
+		if err != nil {
 			return out
 		}
+		out.seriesRows = parents
 		for i, p := range walked {
 			roles := map[frontend.RatingKey]map[string]frontend.Person{}
 			browsableKeys := map[frontend.RatingKey]bool{}
@@ -3060,7 +3063,7 @@ func (s *Server) hubReasoned(ctx context.Context, people peopleSearchResult, def
 // (PersonCreditTitles) for vis's decisions for u: titles availability
 // judges on their facts are read in full, and vis resolves the shows of
 // seasons and episodes from their rows.
-func (s *Server) peopleVisibilityRows(ctx context.Context, batch peopleBatchCatalog, vis *frontend.Visibility, u *frontend.User, rows map[frontend.RatingKey]frontend.Title) error {
+func (s *Server) peopleVisibilityRows(ctx context.Context, batch peopleBatchCatalog, vis *frontend.Visibility, u *frontend.User, rows map[frontend.RatingKey]frontend.Title) (map[frontend.RatingKey]frontend.Title, error) {
 	ctx = withStoredPolicy(ctx)
 	judge, known := vis.FactJudge(frontend.WithCatalogViewer(ctx, u))
 	var detail, shows []frontend.RatingKey
@@ -3080,11 +3083,11 @@ func (s *Server) peopleVisibilityRows(ctx context.Context, batch peopleBatchCata
 		}
 	}
 	if len(shows) == 0 {
-		return nil
+		return nil, nil
 	}
 	parents, err := batch.CachedVisibilityRows(ctx, shows, vis.TitleFacts(u))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	get := vis.GetTitle
 	vis.GetTitle = func(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
@@ -3096,7 +3099,7 @@ func (s *Server) peopleVisibilityRows(ctx context.Context, batch peopleBatchCata
 		}
 		return get(ctx, key)
 	}
-	return nil
+	return parents, nil
 }
 
 func (s *Server) searchRequestContext(ctx context.Context) context.Context {
@@ -3483,6 +3486,14 @@ func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.writeSearchErr(w, r, err, emptyHubSearch())
 		return
+	}
+	if !local && len(people.seriesRows) > 0 {
+		// The people branch already resolved these parents for the same
+		// viewer. Use those rows when preparing and painting the title hubs.
+		parents := maps.Clone(people.seriesRows)
+		existing, _ := ctx.Value(seriesRowsKey{}).(map[frontend.RatingKey]frontend.Title)
+		maps.Copy(parents, existing)
+		ctx = context.WithValue(ctx, seriesRowsKey{}, parents)
 	}
 	if scopedSection {
 		prefix := min(max(result.AIItems, 0), len(result.Items))
