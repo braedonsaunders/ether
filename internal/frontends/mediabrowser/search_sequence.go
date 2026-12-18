@@ -16,7 +16,6 @@ import (
 const (
 	searchPeoplePool        = 100
 	searchPeopleSuggestions = 4
-	searchTitleWindow       = 1000
 )
 
 // A mixed result has four consecutive sections: live, exact titles, people,
@@ -166,11 +165,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	titleQuery := q
 	from, to := titlePosition(start, 0), titlePosition(end, end)
 	titleQuery.Offset, titleQuery.Limit = from, to-from
-	titleWindow := searchTitleWindow
-	if box && !titlesWithBoxSets {
-		titleWindow = maxPageOffset + maxPageSize
-	}
-	if titleQuery.Limit == 0 || titleQuery.Offset >= titleWindow {
+	if titleQuery.Limit == 0 {
 		titleQuery.Offset, titleQuery.Limit = 0, 1
 		titleQuery.CountOnly = true
 	}
@@ -201,7 +196,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	titleStart, titleEnd := titlePosition(start, exact), titlePosition(end, exact)
 	page.live = paging.Slice(live, start, end-start)
 	page.people = peopleInSearchRange(people, personStart, start, end)
-	if titleStart < titleWindow && titleEnd > titleStart {
+	if titleEnd > titleStart {
 		page.titles = paging.Slice(result.Page.Items, max(0, titleStart-titleQuery.Offset), titleEnd-titleStart)
 	}
 	page.exact = min(len(page.titles), max(0, exact-titleStart))
