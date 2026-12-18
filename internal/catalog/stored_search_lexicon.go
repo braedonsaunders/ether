@@ -18,7 +18,7 @@ const storedLexiconComponent = "catalog_stored_search_lexicon"
 const storedLexiconBatch = 256
 
 const storedLexiconSchema = `
-CREATE TABLE catalog_search_lexemes (
+CREATE TABLE IF NOT EXISTS catalog_search_lexemes (
 	id INTEGER PRIMARY KEY,
 	key BIGINT NOT NULL,
 	field INTEGER NOT NULL,
@@ -26,21 +26,26 @@ CREATE TABLE catalog_search_lexemes (
 	words TEXT NOT NULL,
 	UNIQUE(key,field,name)
 );
-CREATE TABLE catalog_search_lexeme_grams (
+CREATE TABLE IF NOT EXISTS catalog_search_lexeme_grams (
 	gram TEXT NOT NULL,
 	lexeme BIGINT NOT NULL REFERENCES catalog_search_lexemes(id) ON DELETE CASCADE,
 	PRIMARY KEY(lexeme,gram)
 );
-CREATE INDEX catalog_lexeme_gram_lookup ON catalog_search_lexeme_grams(gram,lexeme);
-CREATE TABLE catalog_search_lexicon_progress (
+CREATE TABLE IF NOT EXISTS catalog_search_lexicon_progress (
 	id INTEGER PRIMARY KEY CHECK (id=1),
 	last_key BIGINT NOT NULL,
 	pending INTEGER NOT NULL
 );
-INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1);
+INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1) ON CONFLICT(id) DO NOTHING;
 `
 
-const storedLexiconCovering = `
+// PostgreSQL serves searches during its deferred fill, while SQLite can
+// build the gram lookup once all of its migration's postings are inserted.
+const storedLexiconGramLookup = `
+CREATE INDEX IF NOT EXISTS catalog_lexeme_gram_lookup ON catalog_search_lexeme_grams(gram,lexeme);
+`
+
+const storedLexiconCovering = storedLexiconGramLookup + `
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_fields ON catalog_search_lexemes(key,field,id);
 `
 
@@ -86,7 +91,10 @@ func init() {
 	store.RegisterLocalTable("catalog_search_lexicon_progress")
 	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_search_lexeme_grams; DELETE FROM catalog_search_lexemes; UPDATE catalog_search_lexicon_progress SET last_key=0,pending=1 WHERE id=1"); err != nil {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_lexeme_grams;
+				DELETE FROM catalog_search_lexemes;
+				INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1)
+				ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key,pending=excluded.pending`); err != nil {
 				return err
 			}
 			if store.RestoreDialect(ctx) == store.Postgres {
@@ -111,7 +119,7 @@ func installPostgresStoredLexicon(ctx context.Context, tx *sql.Tx) error {
 		"words TEXT", `words TEXT COLLATE "C"`,
 		"name TEXT", `name TEXT COLLATE "C"`,
 	).Replace(storedLexiconSchema)
-	_, err := tx.ExecContext(ctx, schema+postgresLexiconFunctions()+postgresLexiconTriggers())
+	_, err := tx.ExecContext(ctx, schema+storedLexiconGramLookup+postgresLexiconFunctions()+postgresLexiconTriggers())
 	return err
 }
 

@@ -16,12 +16,12 @@ func postgresStoredSearchScorer() string {
 // The database scorer takes the same folded query and name facts as the
 // SQLite function. Keep the page-wide rank expression in stored_search_sql.go.
 const postgresStoredSearchScoreSQL = `
-CREATE FUNCTION ether_rank_sequel(word text) RETURNS boolean
+CREATE OR REPLACE FUNCTION ether_rank_sequel(word text) RETURNS boolean
 LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT word ~ '^[%[1]s]+$' OR word ~ '^[ivx]{1,4}$'
 $$;
 
-CREATE FUNCTION ether_rank_distance(a text,b text,max_dist integer) RETURNS integer
+CREATE OR REPLACE FUNCTION ether_rank_distance(a text,b text,max_dist integer) RETURNS integer
 LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
  n integer := char_length(b);
@@ -56,7 +56,7 @@ BEGIN
  RETURN least(prev[n],max_dist+1);
 END $$;
 
-CREATE FUNCTION ether_rank_prefix(words text[],before_n integer,last_word text,base double precision,query_len integer)
+CREATE OR REPLACE FUNCTION ether_rank_prefix(words text[],before_n integer,last_word text,base double precision,query_len integer)
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE at_n integer := 0; word text;
 BEGIN
@@ -71,7 +71,7 @@ BEGIN
  RETURN CASE WHEN query_len>=6 THEN base-0.12 ELSE 0 END;
 END $$;
 
-CREATE FUNCTION ether_rank_word_score(q jsonb,words text[],is_relaxed boolean,literal_sequels boolean)
+CREATE OR REPLACE FUNCTION ether_rank_word_score(q jsonb,words text[],is_relaxed boolean,literal_sequels boolean)
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
  qw text[] := ARRAY(SELECT jsonb_array_elements_text(q->'Words'));
@@ -128,7 +128,7 @@ BEGIN
  RETURN base-least(0.1,0.015*(cardinality(words)-cardinality(positions)))-penalty;
 END $$;
 
-CREATE FUNCTION ether_rank_name(q jsonb,words text[],is_relaxed boolean,literal_sequels boolean)
+CREATE OR REPLACE FUNCTION ether_rank_name(q jsonb,words text[],is_relaxed boolean,literal_sequels boolean)
 RETURNS double precision LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
  qw text[] := ARRAY(SELECT jsonb_array_elements_text(q->'Words'));
@@ -191,7 +191,7 @@ BEGIN
  RETURN best;
 END $$;
 
-CREATE FUNCTION ether_stored_title_rank(query_data text,kind text,title_year integer,pop double precision,votes integer,
+CREATE OR REPLACE FUNCTION ether_stored_title_rank(query_data text,kind text,title_year integer,pop double precision,votes integer,
  franchise text,raw_names text,scoped integer)
 RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
