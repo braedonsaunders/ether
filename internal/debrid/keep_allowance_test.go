@@ -200,7 +200,7 @@ func TestKeepAllowanceRefundAndRestores(t *testing.T) {
 	e := s.active()[0]
 	add := func(h string, recheck func(context.Context) error) error {
 		f.hash.Store(h)
-		_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeRestore, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: true, Recheck: recheck})
+		_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeRestore, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film"}, Download: true, Recheck: recheck}))
 		return err
 	}
 	if err := add(keepHash(0), func(context.Context) error { return errors.New("no longer wanted") }); !errors.Is(err, ErrKeepVetoed) {
@@ -239,7 +239,7 @@ func TestKeepAllDebridActiveShare(t *testing.T) {
 			f := newLifecycle(t, config.DebridAllDebrid, "ready")
 			s := keepAll(f.service(nil, nil))
 			f.downloading.Store(downloading)
-			_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true})
+			_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
 			if full := downloading >= keepADActiveShare; full != errors.Is(err, errKeepPaced) || full && f.adds.Load() != 0 {
 				t.Fatalf("Keep with %d downloading: %v, sent %d", downloading, err, f.adds.Load())
 			}
@@ -329,7 +329,7 @@ func TestKeepRealDebridLedgers(t *testing.T) {
 							if upload {
 								rel.SetTorrentSource(bareMagnet(testHash), data)
 							}
-							req := KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Hinted: hinted}
+							req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true, Hinted: hinted})
 							switch caller {
 							case "keep-restore":
 								req.Purpose = KeepPurposeRestore
@@ -635,7 +635,7 @@ func TestKeepCancelledBeforeReserve(t *testing.T) {
 				}
 				s := keepAll(f.service(db, nil))
 				e := s.active()[0]
-				req := KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: r.download, Hinted: r.hinted}
+				req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: r.download, Hinted: r.hinted})
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
 				if _, err := s.AcquireForKeep(ctx, e.config().ID, req); !errors.Is(err, context.Canceled) || f.adds.Load() != 0 || keepRow(t, s, e) {
@@ -668,14 +668,14 @@ func TestKeepVetoRefundFailure(t *testing.T) {
 				f := newLifecycle(t, r.kind, "ready")
 				s := keepAll(f.service(db, nil))
 				e := s.active()[0]
-				_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: purpose, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: r.download, Hinted: r.hinted,
+				_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: purpose, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: r.download, Hinted: r.hinted,
 					Recheck: func(ctx context.Context) error {
 						// The refund that follows cannot reach Keep's state.
 						if _, err := db.ExecContext(ctx, `DROP TABLE debrid_keep_admission`); err != nil {
 							t.Fatal(err)
 						}
 						return cause
-					}})
+					}}))
 				if !errors.Is(err, ErrKeepVetoed) || !errors.Is(err, cause) || !strings.Contains(fmt.Sprint(err), "Keep admission") || f.adds.Load() != 0 {
 					t.Fatalf("vetoed add with a failed refund: %v, sent %d (want the veto, its cause and the refund's failure)", err, f.adds.Load())
 				}

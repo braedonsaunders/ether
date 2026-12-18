@@ -22,8 +22,7 @@ const retryAfter = "5"
 
 // Gate is the server's root handler for its whole life. Until Open it
 // serves only the startup status, the console shell and (while a start has
-// failed) the recovery API. Other requests get 503, with an optional
-// bounded wait for routes configured by the listener. After Open it passes
+// failed) the recovery API. Other requests get 503. After Open it passes
 // requests to the server, and Close stops doing so and waits for requests
 // in flight, so a restart drains before the server shuts down.
 type Gate struct {
@@ -48,12 +47,6 @@ type Gate struct {
 	// DatabaseOutage, when set, shares reachability across public listeners.
 	DatabaseOutage func() *DatabaseOutage
 
-	// WaitForOpen supplies a startup wait for requests that benefit from
-	// reaching the application on their first try.
-	WaitForOpen func(*http.Request) time.Duration
-	openMu      sync.Mutex
-	opened      chan struct{}
-
 	// Serving costs a ready server two atomic adds and a load per request.
 	app    atomic.Pointer[http.Handler]
 	active atomic.Int64
@@ -68,19 +61,8 @@ type idleSignal struct {
 
 // Open routes every request to h: the server is ready.
 func (g *Gate) Open(h http.Handler) {
-	g.openMu.Lock()
-	defer g.openMu.Unlock()
 	g.app.Store(&h)
 	g.Tracker.Set(PhaseReady)
-	g.notifyOpenChanged()
-}
-
-// notifyOpenChanged runs with openMu held.
-func (g *Gate) notifyOpenChanged() {
-	if g.opened != nil {
-		close(g.opened)
-		g.opened = nil
-	}
 }
 
 // Close stops routing requests to the server (new ones get 503 and the
@@ -96,12 +78,9 @@ func (g *Gate) Close(ctx context.Context) {
 // BeginClose stops admission and returns a signal for the in-flight requests.
 // Multiple gates can stop admission before any of them begins waiting.
 func (g *Gate) BeginClose() <-chan struct{} {
-	g.openMu.Lock()
-	defer g.openMu.Unlock()
 	g.Tracker.Set(PhaseStopping)
 	sig := &idleSignal{ch: make(chan struct{})}
 	g.app.Store(nil)
-	g.notifyOpenChanged()
 	g.idle.Store(sig)
 	if g.active.Load() == 0 {
 		sig.once.Do(func() { close(sig.ch) })
@@ -131,48 +110,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	g.done()
-	if g.WaitForOpen != nil && !outage.Down() {
-		if budget := g.WaitForOpen(r); budget > 0 {
-			ctx, cancel := context.WithTimeout(r.Context(), budget)
-			defer cancel()
-			if g.waitForOpen(ctx) {
-				g.active.Add(1)
-				if app := g.app.Load(); app != nil && !outage.Down() {
-					defer g.done()
-					outage.Serve(*app, w, r.WithContext(ctx))
-					return
-				}
-				g.done()
-			}
-		}
-	}
 	g.serveStarting(w, r)
-}
-
-func (g *Gate) waitForOpen(ctx context.Context) bool {
-	g.openMu.Lock()
-	if g.app.Load() != nil {
-		g.openMu.Unlock()
-		return ctx.Err() == nil
-	}
-	phase, failed := g.Tracker.watchFailure()
-	if phase == PhaseFailed || phase == PhaseStopping {
-		g.openMu.Unlock()
-		return false
-	}
-	if g.opened == nil {
-		g.opened = make(chan struct{})
-	}
-	opened := g.opened
-	g.openMu.Unlock()
-	select {
-	case <-opened:
-		return g.IsOpen() && ctx.Err() == nil
-	case <-failed:
-		return false
-	case <-ctx.Done():
-		return false
-	}
 }
 
 func (g *Gate) done() {

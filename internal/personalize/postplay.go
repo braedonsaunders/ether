@@ -68,7 +68,7 @@ func (e *Engine) BuildPostPlay(ctx context.Context, user *core.User, justWatched
 	if user != nil {
 		u = *user
 	}
-	m := e.readyViewerModel(&u)
+	m := e.readyViewerModel(ctx, &u)
 	tk := tasteKey(justWatched)
 	excluded, exclusionSig, err := e.exclusions(ctx, &u)
 	if err != nil {
@@ -132,7 +132,10 @@ func (e *Engine) rankPostPlay(ctx context.Context, user *core.User, justWatched,
 	ctx = core.WithCatalogViewer(core.WithLocalResponse(ctx), user)
 	var ts *Taste
 	if m != nil {
-		ts = m.taste
+		ts = e.detailedTaste(ctx, m)
+		if ts == nil {
+			ts = m.taste
+		}
 	}
 	now := hc.Now
 

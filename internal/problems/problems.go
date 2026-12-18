@@ -250,6 +250,7 @@ type Service struct {
 	mutes        map[string]bool
 	pending      map[string]pendingSignals
 	playFailures map[string]Occurrence
+	sourceHealth map[string]record
 	focus        map[string]focusState
 
 	badge   atomic.Pointer[Badge]

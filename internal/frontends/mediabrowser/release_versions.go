@@ -757,7 +757,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 		// Read the same cache-only detail projection again so release facts
 		// can fill the slots while unfilled slots keep their selectors.
 		ctx := frontend.WithColdDetail(i.identityContext(r), key)
-		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key})
+		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key, VersionsOnly: true})
 		if err == nil {
 			if len(refreshed.Versions) >= len(d.Versions) {
 				d.Versions = refreshed.Versions

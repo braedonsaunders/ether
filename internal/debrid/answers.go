@@ -359,6 +359,13 @@ type hashOwner struct {
 	sentAt      time.Time // when the send left (keepSends), under p.mu
 }
 
+// holds reports that o still owns its hash on the account.
+func (o *hashOwner) holds() bool {
+	o.p.mu.Lock()
+	defer o.p.mu.Unlock()
+	return o.p.acquiring[o.hash] == o
+}
+
 func (o *hashOwner) beginDispatch() error {
 	o.p.mu.Lock()
 	defer o.p.mu.Unlock()

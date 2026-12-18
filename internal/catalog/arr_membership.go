@@ -121,11 +121,18 @@ func (c *Catalog) arrLibraryDownloadedForViewer(ctx context.Context, key core.Ra
 }
 
 func ownedViewerLibraryScope(viewer *core.User) (string, []any) {
+	if viewer == nil || viewer.IsOwner {
+		return ownedAllowedLibraryScope(nil)
+	}
+	return ownedAllowedLibraryScope(viewer.AllowedLibraries)
+}
+
+func ownedAllowedLibraryScope(allowed []core.LibraryID) (string, []any) {
 	library := " AND l.hidden=0 AND (l.media_type='' OR l.media_type=CASE WHEN t.type IN ('season','episode') THEN 'show' ELSE t.type END)"
 	var args []any
-	if viewer != nil && !viewer.IsOwner && len(viewer.AllowedLibraries) > 0 {
-		library += " AND l.id IN (" + placeholders(len(viewer.AllowedLibraries)) + ")"
-		for _, id := range viewer.AllowedLibraries {
+	if len(allowed) > 0 {
+		library += " AND l.id IN (" + placeholders(len(allowed)) + ")"
+		for _, id := range allowed {
 			args = append(args, id)
 		}
 	}

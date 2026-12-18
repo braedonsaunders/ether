@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -18,12 +19,13 @@ import (
 // rows per statement and batch facet/credit maintenance instead of upsertOne's
 // per-title side work. The background enrichment path still uses small chunks.
 func (c *Catalog) writeLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool) error {
+	var aliasLocks sourceAliasLocks
 	return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
-		return c.tryWriteLocalPage(ctx, items, warmSnapshots)
+		return c.tryWriteLocalPage(ctx, items, warmSnapshots, &aliasLocks)
 	})
 }
 
-func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool) error {
+func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, warmSnapshots bool, aliasLocks *sourceAliasLocks) error {
 	ctx, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	tx, err := c.db.BeginTx(ctx, nil)
@@ -35,6 +37,21 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 	// A caller can stop waiting without rolling back the minimum page.
 	now := c.now().Unix()
 	postgres := store.DialectOf(c.db) == store.Postgres
+	if postgres {
+		if err := lockUpsertShows(ctx, tx, items, *aliasLocks); err != nil {
+			return err
+		}
+		items = slices.Clone(items)
+		slices.SortStableFunc(items, func(a, b upsertItem) int {
+			if (a.t.Type == core.TypeShow) != (b.t.Type == core.TypeShow) {
+				if a.t.Type == core.TypeShow {
+					return -1
+				}
+				return 1
+			}
+			return cmp.Compare(a.t.Key, b.t.Key)
+		})
+	}
 	keys := make([]core.RatingKey, len(items))
 	for i, item := range items {
 		keys[i] = item.t.Key
@@ -99,6 +116,9 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 		tail []any
 	}
 	groups := map[string]*group{}
+	var orderedGroups []*group
+	var previousTail string
+	var previousWasShow bool
 	joins := &joinBatch{personFold: c.personFold && bulkSeason, bulk: fold, postgres: postgres}
 	region := c.config().Region
 	for _, item := range items {
@@ -117,10 +137,23 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 			row.args = slices.Insert(row.args, columns-1, any(sortTitle))
 		}
 		key := fmt.Sprint(row.args[columns:])
-		g := groups[key]
-		if g == nil {
-			g = &group{tail: row.args[columns:]}
-			groups[key] = g
+		var g *group
+		if postgres {
+			// Batch only adjacent rows with the same options. A new show must
+			// exist before any of its children can update its projections.
+			isShow := item.t.Type == core.TypeShow
+			if len(orderedGroups) == 0 || key != previousTail || isShow != previousWasShow {
+				orderedGroups = append(orderedGroups, &group{tail: row.args[columns:]})
+				previousTail = key
+				previousWasShow = isShow
+			}
+			g = orderedGroups[len(orderedGroups)-1]
+		} else {
+			g = groups[key]
+			if g == nil {
+				g = &group{tail: row.args[columns:]}
+				groups[key] = g
+			}
 		}
 		g.rows = append(g.rows, row)
 		if e := joins.add(ctx, tx, row.t, now, nil); e != nil {
@@ -128,6 +161,9 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 		}
 	}
 	for _, g := range groups {
+		orderedGroups = append(orderedGroups, g)
+	}
+	for _, g := range orderedGroups {
 		// ~45 parameters per row: 500 stays below both engines' bind limits.
 		for start := 0; start < len(g.rows); start += 500 {
 			part := g.rows[start:min(start+500, len(g.rows))]
@@ -213,7 +249,7 @@ func (c *Catalog) tryWriteLocalPage(ctx context.Context, items []upsertItem, war
 			}
 		}
 	}
-	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys(titles))
+	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys(titles), aliasLocks)
 	if err != nil {
 		return err
 	}

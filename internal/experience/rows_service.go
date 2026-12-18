@@ -77,6 +77,10 @@ func (s *RowsService) SnapshotRows(ctx context.Context, req frontend.RowRequest,
 }
 
 func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, issue bool) ([]frontend.Row, error) {
+	_, project := frontend.RowSnapshotProjection(ctx)
+	if project != nil {
+		ctx = frontend.WithoutRowSnapshotProjection(ctx)
+	}
 	if req.Viewer == nil || req.Device.ID == "" || protocol == "" || !s.d.Active(ctx, req.Viewer) {
 		return nil, errors.New("experience: invalid row viewer")
 	}
@@ -254,6 +258,12 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 			row.RankedTop10 = placement.RankedTop10
 			out = append(out, row)
 		}
+	}
+
+	// Candidate visibility and layout still see the complete selection. Only
+	// delivered rows need their final authorization and presentation pass.
+	if !issue && project != nil {
+		out = project(out)
 	}
 
 	locale := rowtext.Locale(req.Device.Language)

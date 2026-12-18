@@ -65,6 +65,10 @@ func SharedFilmographyFacetID() string {
 
 const sharedFilmographyPerson = 2_100_000_000
 
+// PairedPortraitEpisode is the same aired episode with the same credited
+// portraits in each side of the scale fixture.
+func PairedPortraitEpisode() core.RatingKey { return core.EpisodeKey(1, 1, 1) }
+
 // Rows is the number of catalogue rows the scale produces.
 func (s Scale) Rows() int {
 	opened := s.Shows
@@ -165,6 +169,11 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 	}
 	if err := g.titles(s); err != nil {
 		return fmt.Errorf("titles: %w", err)
+	}
+	if s.HasSharedCatalogue() {
+		if err := g.stockPortraitEpisode(); err != nil {
+			return fmt.Errorf("paired episode: %w", err)
+		}
 	}
 	if err := g.ratings(); err != nil {
 		return fmt.Errorf("ratings: %w", err)
@@ -615,6 +624,15 @@ func (g *generator) titles(s Scale) error {
 			sh.Cast, sh.Directors, sh.Writers, sh.Crew, sh.CrowdRecs = 8, 1, 2, 2, 12
 			title = "Aaa Sweep Feature"
 		}
+		// Both gate scales need a full second Recently Added page, including
+		// for the PG viewer. These movies reached digital just before the
+		// fixture clock, in the same order in both libraries.
+		stockRecent := s.HasSharedCatalogue() && i >= SweepAnchorMovie && i < SweepAnchorMovie+96
+		homeReleased := rel.AddDate(0, 0, 42)
+		if stockRecent {
+			homeReleased = g.now.Add(-time.Duration(i-SweepAnchorMovie+1) * time.Minute)
+			rel = homeReleased.AddDate(0, 0, -1)
+		}
 		sortTitle, added := window(title, rel.Unix(), i, commonMovies)
 		if sweep && i == SweepAnchorMovie {
 			sortTitle = "000 sweep feature"
@@ -641,8 +659,13 @@ func (g *generator) titles(s Scale) error {
 			franchise = first + g.rng.IntN(pool)
 			collection = g.franchiseName(franchise)
 		}
-		if err := g.insert("catalog_titles", titleCols, int64(key), "movie", i, fmt.Sprintf("tt%07d", i), 0, 0, 0, "", "", 0, 0, title, title, sortTitle, tagline, "A synthetic film.", rel.Year(), rel.Unix(), rel.Unix(), 0, 5400+g.rng.IntN(3600), "Released", "en",
-			[]string{"G", "PG", "PG-13", "R"}[g.rng.IntN(4)], "tmdb:US:3", sh.Rating, sh.Votes, sh.Popularity, "/p.jpg", "/b.jpg", logo, franchise, collection, 0, 0, 1, added, fresh, 1, fresh, "primary"); err != nil {
+		runtime := 5400 + g.rng.IntN(3600)
+		rating := []string{"G", "PG", "PG-13", "R"}[g.rng.IntN(4)]
+		if stockRecent {
+			rating = "PG"
+		}
+		if err := g.insert("catalog_titles", titleCols, int64(key), "movie", i, fmt.Sprintf("tt%07d", i), 0, 0, 0, "", "", 0, 0, title, title, sortTitle, tagline, "A synthetic film.", rel.Year(), rel.Unix(), rel.Unix(), 0, runtime, "Released", "en",
+			rating, "tmdb:US:3", sh.Rating, sh.Votes, sh.Popularity, "/p.jpg", "/b.jpg", logo, franchise, collection, 0, 0, 1, added, fresh, 1, fresh, "primary"); err != nil {
 			return err
 		}
 		g.movies = append(g.movies, key)
@@ -657,9 +680,9 @@ func (g *generator) titles(s Scale) error {
 		if s.HasSharedCatalogue() && i == s.sharedMovies {
 			g.sharedCredits = len(g.people.dealt)
 		}
-		// The movie's home release was checked: it reached home media six
-		// weeks after the cinema.
-		if err := g.insert("catalog_home_release", "key,checked,earliest_ts,fallback_admitted,attempted_at", int64(key), 1, rel.Unix()+42*24*3600, 0, fresh); err != nil {
+		// The home media release was checked. Most movies reached home
+		// media six weeks after the cinema.
+		if err := g.insert("catalog_home_release", "key,checked,earliest_ts,fallback_admitted,attempted_at", int64(key), 1, homeReleased.Unix(), 0, fresh); err != nil {
 			return err
 		}
 	}
@@ -734,6 +757,28 @@ func (g *generator) titles(s Scale) error {
 	return g.flush()
 }
 
+func (g *generator) stockPortraitEpisode() error {
+	key := PairedPortraitEpisode()
+	tx, err := g.db.BeginTx(g.ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(g.ctx, `UPDATE catalog_titles SET content_rating='TV-PG' WHERE key=?`, int64(key.Parent().Parent())); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(g.ctx, `DELETE FROM catalog_credits WHERE key=?`, int64(key)); err != nil {
+		return err
+	}
+	for n, name := range []string{"Fixture Guest Actor", "Fixture Lead Actor"} {
+		if _, err := tx.ExecContext(g.ctx, `INSERT INTO catalog_credits (key,person_tmdb,name,role,kind,ord,thumb) VALUES (?,?,?,'Actor','cast',?,'/p.jpg')`,
+			int64(key), int64(sharedFilmographyPerson+2+n), name, n); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (g *generator) sharedFilmographyCredit(key core.RatingKey) error {
 	return g.insert("catalog_credits", "key,person_tmdb,name,role,kind,ord,thumb",
 		int64(key), int64(sharedFilmographyPerson), "Fixture Performer", "Actor", "cast", 30, "")
@@ -798,7 +843,7 @@ func (g *generator) viewers(s Scale) error {
 			return err
 		}
 		if v == RestrictedViewer {
-			if err := g.restrict(id, now); err != nil {
+			if err := g.restrict(id, now, s.PluginItems > 0); err != nil {
 				return err
 			}
 		}
@@ -915,12 +960,16 @@ func (g *generator) ratings() error {
 // share filter, so restricted listings are measured on a full library.
 const RestrictedViewer = 2
 
-func (g *generator) restrict(user, now int64) error {
+func (g *generator) restrict(user, now int64, pluginShelves bool) error {
 	if _, err := g.db.ExecContext(g.ctx, `UPDATE auth_users SET max_content_rating='TV-14' WHERE id=?`, user); err != nil {
 		return err
 	}
-	_, err := g.db.ExecContext(g.ctx, `INSERT INTO auth_plex_defaults(user_id,plex_id,payload,updated_at) VALUES(?,?,?,?)`, user, 9000+user,
-		`{"filterMovies":"contentRating!=NC-17","filterTelevision":"contentRating!=TV-MA%2CNC-17|label!=Hidden","hasSettings":true}`, now)
+	movies := "contentRating!=NC-17"
+	if pluginShelves {
+		movies += "|label=Featured%20Clips"
+	}
+	payload := fmt.Sprintf(`{"filterMovies":%q,"filterTelevision":"contentRating!=TV-MA%%2CNC-17|label!=Hidden","hasSettings":true}`, movies)
+	_, err := g.db.ExecContext(g.ctx, `INSERT INTO auth_plex_defaults(user_id,plex_id,payload,updated_at) VALUES(?,?,?,?)`, user, 9000+user, payload, now)
 	return err
 }
 

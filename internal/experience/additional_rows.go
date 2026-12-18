@@ -75,8 +75,11 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 			HomeLiveRows(context.Context, *core.User, time.Time, time.Time, int, ...string) (map[string]livetv.HomeLiveRow, error)
 		}); ok {
 			ranked, err := source.HomeLiveRows(core.WithCatalogViewer(ctx, req.Viewer), req.Viewer, now, now.Add(24*time.Hour), capN+1)
-			if err != nil && !errors.Is(err, core.ErrPreparing) && !errors.Is(err, core.ErrNotAvailable) {
-				return nil, err
+			if err != nil {
+				if !errors.Is(err, core.ErrPreparing) {
+					return nil, err
+				}
+				core.ReportHomeWorkPending(ctx)
 			}
 			for _, kind := range rowtext.LiveHomeSources {
 				shelf := ranked[kind.Kind]
@@ -94,7 +97,8 @@ func (a AdditionalRows) Rows(ctx context.Context, req frontend.RowRequest) ([]fr
 		}
 		entries, err := liveEntries(ctx, req.Viewer, a.Live, now, now.Add(24*time.Hour), nil, capN+1)
 		if err != nil {
-			if errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrNotAvailable) {
+			if errors.Is(err, core.ErrPreparing) {
+				core.ReportHomeWorkPending(ctx)
 				return rows, nil
 			}
 			return nil, err

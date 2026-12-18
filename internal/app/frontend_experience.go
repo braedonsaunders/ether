@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -561,61 +562,56 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			hasResumed      bool
 			markerEstimated = true
 		)
+		caps := core.ClientCaps{PreserveEmptyVideoCodecs: policy.NativePlaybackCapabilities, Protocol: protocol, Product: device.Product, Platform: device.Platform, DeviceName: device.DeviceName, ClientID: device.ID, Version: device.Version}
+		if !policy.NativePlaybackCapabilities {
+			caps = playbackFloor(caps, overrides)
+		}
+		if a.cfg != nil {
+			caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
+		}
 		if a.playback != nil {
-			caps := core.ClientCaps{PreserveEmptyVideoCodecs: policy.NativePlaybackCapabilities, Protocol: protocol, Product: device.Product, Platform: device.Platform, DeviceName: device.DeviceName, ClientID: device.ID, Version: device.Version}
-			if !policy.NativePlaybackCapabilities {
-				caps = playbackFloor(caps, overrides)
-			}
-			if a.cfg != nil {
-				caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
-			}
 			resumedInfo, resumedRel, resumedSelector, hasResumed = a.playback.ResumedVersionForTitle(ctx, u, title, caps)
-			info := resumedInfo
-			if !hasResumed || !core.IsAutoVersionSelector(resumedSelector) {
-				info = a.playback.Estimate(ctx, title, caps)
-				if u != nil && device.ID != "" && core.ColdDetail(ctx, title.Key) &&
-					(protocol == "jellyfin" || protocol == "emby" || protocol == "vela" || protocol == "silo") {
-					warmCaps := caps
-					warmCaps.ClientID = frontend.PlaybackClientID(protocol, device.ID)
-					if warm, ok := a.playback.WarmProbeInfo(u, warmCaps, title.Key); ok {
-						info = core.CloneMediaInfo(warm)
+			if !req.VersionsOnly {
+				info := resumedInfo
+				if !hasResumed || !core.IsAutoVersionSelector(resumedSelector) {
+					info = a.playback.Estimate(ctx, title, caps)
+					if u != nil && device.ID != "" && core.ColdDetail(ctx, title.Key) &&
+						(protocol == "jellyfin" || protocol == "emby" || protocol == "vela" || protocol == "silo") {
+						warmCaps := caps
+						warmCaps.ClientID = frontend.PlaybackClientID(protocol, device.ID)
+						if warm, ok := a.playback.WarmProbeInfo(u, warmCaps, title.Key); ok {
+							info = core.CloneMediaInfo(warm)
+						}
 					}
 				}
-			}
-			markerSession := func(userID int64, clientID string, key core.RatingKey) (*core.PlaySession, bool) {
-				if surf := string(protocol); sessionSurface(surf) != "" {
-					if sess, ok := a.playback.SessionForSurfaceClient(surf, userID, clientID, key); ok && sess != nil {
-						return sess, true
+				markerSession := func(userID int64, clientID string, key core.RatingKey) (*core.PlaySession, bool) {
+					if surf := string(protocol); sessionSurface(surf) != "" {
+						if sess, ok := a.playback.SessionForSurfaceClient(surf, userID, clientID, key); ok && sess != nil {
+							return sess, true
+						}
 					}
+					return a.playback.SessionFor(userID, clientID, key)
 				}
-				return a.playback.SessionFor(userID, clientID, key)
-			}
-			markerInfo := experience.MarkerMedia(u, device, title.Key, info, markerSession)
-			markerEstimated = markerInfo.Estimated
-			if a.markers != nil {
-				result.Markers = experience.ItemMarkers(ctx, a.markers, title.Key, markerInfo)
-			} else {
-				result.Markers = experience.ItemMarkers(ctx, nil, title.Key, markerInfo)
-			}
-			if a.subtitles != nil {
-				info.Streams = append(info.Streams, (subtitleSurface{app: a}).CachedSidecars(ctx, title, u, info.Streams)...)
-			} else if sidecars := a.localSidecars(ctx, title, info.Streams); len(sidecars) > 0 {
-				info.Streams = append(info.Streams, sidecars...)
-			}
-			result.Tracks = info.Streams
-			result.TracksEstimated = info.Estimated
-			if !info.Estimated {
-				result.Chapters = info.Chapters
+				markerInfo := experience.MarkerMedia(u, device, title.Key, info, markerSession)
+				markerEstimated = markerInfo.Estimated
+				if a.markers != nil {
+					result.Markers = experience.ItemMarkers(ctx, a.markers, title.Key, markerInfo)
+				} else {
+					result.Markers = experience.ItemMarkers(ctx, nil, title.Key, markerInfo)
+				}
+				if a.subtitles != nil {
+					info.Streams = append(info.Streams, (subtitleSurface{app: a}).CachedSidecars(ctx, title, u, info.Streams)...)
+				} else if sidecars := a.localSidecars(ctx, title, info.Streams); len(sidecars) > 0 {
+					info.Streams = append(info.Streams, sidecars...)
+				}
+				result.Tracks = info.Streams
+				result.TracksEstimated = info.Estimated
+				if !info.Estimated {
+					result.Chapters = info.Chapters
+				}
 			}
 		}
 		if a.resolver != nil {
-			caps := core.ClientCaps{PreserveEmptyVideoCodecs: policy.NativePlaybackCapabilities, Protocol: protocol, Product: device.Product, Platform: device.Platform, DeviceName: device.DeviceName, ClientID: device.ID, Version: device.Version}
-			if !policy.NativePlaybackCapabilities {
-				caps = playbackFloor(caps, overrides)
-			}
-			if a.cfg != nil {
-				caps = resolver.ApplyClientRulesForTitle(a.cfg.Read().Quality, caps, u, title, a.membershipFor(ctx, title))
-			}
 			versions, err := scorecardVariants(ctx, a, u, title, caps)
 			if err != nil {
 				return frontend.ItemDetail{}, err
@@ -683,7 +679,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				result.Markers = result.Versions[0].Markers
 			}
 		}
-		if !req.MarkersOnly {
+		if !req.MarkersOnly && !req.VersionsOnly {
 			loadExtras()
 		}
 		return result, nil
@@ -935,7 +931,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 	if a.db != nil {
 		db := a.db
 		deps.HomeRevision = func(ctx context.Context, u *core.User) (frontend.HomeRevision, error) {
-			pending := a.state.PendingWatchRevision(u.ID)
+			pending := a.state.PendingWatchMembershipRevision(u.ID)
 			var revision frontend.HomeRevision
 			var err error
 			if scope := frontend.SectionHubScopeFrom(ctx); protocol == "plex" && (scope.Library > 0 || a.availability != nil) {
@@ -975,7 +971,9 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			if err != nil {
 				return frontend.HomeRevision{}, err
 			}
-			revision.Recommendations = a.recommendationRevision(u.ID)
+			if a.personalize != nil {
+				revision.Recommendations = a.personalize.RecommendationRevisionContext(ctx, u.ID)
+			}
 			if protocol == "plex" || protocol == "vela" {
 				now := time.Now()
 				if clock := a.fixtureClock(); clock != nil {
@@ -984,11 +982,12 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				ranking := a.personalize.PageListingRevision(u.ID, now)
 				rows := a.homeRowsRevision(ctx, u, protocol)
 				revision.Listing += "." + rows
-				if protocol == "vela" {
-					revision.Ranking = ranking
-				} else {
+				revision.Ranking = ranking
+				if protocol == "plex" {
 					revision.AvailabilityRows = rows
-					revision.Viewer += "." + ranking + "." + rows
+				} else {
+					// Vela serves its Home snapshot until the row membership changes.
+					revision.Viewer = revision.Listing
 				}
 			}
 			return revision, err
@@ -1035,7 +1034,7 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		gen, err := viewerpolicy.Read(ctx, a.db)
 		return rowPolicyVersion(gen), err
 	}, rowRevision: func(ctx context.Context, id int64) (int64, experience.WatchRevision, experience.WatchlistRevision, error) {
-		policy, watch, list, err := experience.ReadCachedRowRevision(ctx, a.db, id, a.state.PendingWatchRevision(id))
+		policy, watch, list, err := experience.ReadCachedRowRevision(ctx, a.db, id, a.state.PendingWatchMembershipRevision(id))
 		return rowPolicyVersion(policy), watch, list, err
 	}, layoutGen: func() uint64 {
 		if a.personalize == nil {
@@ -1707,9 +1706,19 @@ func (s *surfaceExperience) RelatedArtwork(ctx context.Context, viewer *core.Vie
 	return service.RelatedArtwork(ctx, viewer, device, key)
 }
 
+func (s *surfaceExperience) StoredItem(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if reqmemo.PageSnapshot(ctx) && (s.protocol == "jellyfin" || s.protocol == "emby") {
+		ctx = catalog.WithPageTitleSnapshots(ctx)
+	}
+	return s.Service.StoredItem(ctx, req)
+}
+
 func (s *surfaceExperience) Item(ctx context.Context, req frontend.ItemRequest) (frontend.ItemDetail, error) {
+	if reqmemo.PageSnapshot(ctx) && (s.protocol == "jellyfin" || s.protocol == "emby") {
+		ctx = catalog.WithPageTitleSnapshots(ctx)
+	}
 	detail, err := s.Service.Item(ctx, req)
-	if err != nil || req.IntroOnly || req.ExtrasOnly || req.MarkersOnly {
+	if err != nil || req.IntroOnly || req.ExtrasOnly || req.MarkersOnly || req.VersionsOnly {
 		return detail, err
 	}
 	if req.Key.Allocated() && detail.Title.Key != 0 && detail.Title.Key != req.Key {
@@ -1801,6 +1810,7 @@ func (a *App) recommendationRevision(viewerID int64) uint64 {
 }
 
 type rowCacheRevision struct {
+	projection      string
 	recommendations uint64
 	layout          uint64
 	policy          int64
@@ -1887,7 +1897,11 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return s.loadRows(ctx, req, issue)
 	}
 	key, stepAside := s.rowCacheKey(req)
-	gen := rowCacheRevision{stepAside: stepAside, recommendations: s.rowRecommendationRevision(req)}
+	projection, project := frontend.RowSnapshotProjection(ctx)
+	if project != nil {
+		key += "\nprojected"
+	}
+	gen := rowCacheRevision{projection: projection, stepAside: stepAside, recommendations: s.rowRecommendationRevision(req)}
 	var viewerID int64
 	if req.Viewer != nil {
 		viewerID = req.Viewer.ID
@@ -1931,7 +1945,12 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		slot.busy = true
 		s.rowCache[key] = slot
 		rows := cloneHomeRows(slot.rows)
-		if !s.background.Start(func(ctx context.Context) { s.refreshRows(ctx, key, gen, req, issue) }) {
+		if !s.background.Start(func(ctx context.Context) {
+			if project != nil {
+				ctx = frontend.WithRowSnapshotProjection(ctx, projection, project)
+			}
+			s.refreshRows(ctx, key, gen, req, issue)
+		}) {
 			slot.busy = false
 			s.rowCache[key] = slot
 		}
@@ -1939,7 +1958,12 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 		return rows, nil
 	}
 	s.rowMu.Unlock()
-	rows, err := s.loadRows(ctx, req, issue)
+	var pending atomic.Bool
+	observed := frontend.WithFullHomeWorkPending(ctx, func() {
+		pending.Store(true)
+		frontend.ReportHomeWorkPending(ctx)
+	})
+	rows, err := s.loadRows(observed, req, issue)
 	if err != nil {
 		return nil, err
 	}
@@ -1948,7 +1972,7 @@ func (s *surfaceExperience) readRows(ctx context.Context, req frontend.RowReques
 	}
 	// A model can finish while a cold snapshot uses the previous model.
 	// Serve this policy-checked response and let the next read use the new model.
-	if s.rowRecommendationRevision(req) == gen.recommendations {
+	if !pending.Load() && s.rowRecommendationRevision(req) == gen.recommendations {
 		s.storeRows(key, viewerID, gen, rows)
 	}
 	return rows, nil
@@ -2002,8 +2026,9 @@ func (s *surfaceExperience) refreshRows(parent context.Context, key string, gen 
 	if s.rowRecommendationRevision(req) != gen.recommendations {
 		return
 	}
-	rows, err := s.loadRows(ctx, req, issue)
-	if err != nil || s.checkRowCacheRevision(ctx, req, gen) != nil {
+	var pending atomic.Bool
+	rows, err := s.loadRows(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }), req, issue)
+	if err != nil || pending.Load() || s.checkRowCacheRevision(ctx, req, gen) != nil {
 		return
 	}
 	var viewerID int64

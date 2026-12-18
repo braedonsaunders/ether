@@ -545,7 +545,6 @@ func playlistComposite(pl *frontend.Playlist) string {
 }
 
 func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playlist, playlistType string, known map[frontend.RatingKey]frontend.Title, omitState ...bool) model.Metadata {
-	rk := pl.Key.String()
 	count := len(pl.Items)
 	duration := s.playlistDurationFromRows(pl.Items, known)
 	if pl.SmartURI != "" {
@@ -553,6 +552,11 @@ func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playli
 			count, duration = total, seconds*1000
 		}
 	}
+	return s.playlistMetadataFromSummary(ctx, pl, playlistType, count, duration, omitState...)
+}
+
+func (s *Server) playlistMetadataFromSummary(ctx context.Context, pl *frontend.Playlist, playlistType string, count int, duration int64, omitState ...bool) model.Metadata {
+	rk := pl.Key.String()
 
 	m := model.Metadata{
 		RatingKey:    rk,

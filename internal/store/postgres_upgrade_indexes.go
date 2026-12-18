@@ -30,7 +30,9 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 		if m.version != 109 {
 			return nil
 		}
-	case "catalog_client_sort", "catalog_scoped_search", "catalog_latest_movie", "catalog_discovery_episode_seek", "catalog_person_credit_order", "catalog_search_identity", "state_completed_home_window":
+	case "catalog_client_sort", "catalog_scoped_search", "catalog_latest_movie", "catalog_discovery_episode_seek",
+		"catalog_person_credit_order", "catalog_search_identity", "state_completed_home_window", "livetv_home_guide_indexes",
+		"state_playlist_home", "plugin_shelf_projection_seek":
 		if m.version != 1 {
 			return nil
 		}
@@ -40,6 +42,10 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 		}
 	case "localmedia":
 		if m.version != 36 {
+			return nil
+		}
+	case "plugin_shelf_projection_order":
+		if m.version != 1 && m.version != 2 && m.version != 3 {
 			return nil
 		}
 	case "pluginitems":
@@ -53,7 +59,7 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 	default:
 		return nil
 	}
-	if m.pgApply != nil {
+	if m.pgApply != nil || m.pgChunk != nil {
 		return nil
 	}
 	var indexes []upgradeIndex
@@ -89,7 +95,7 @@ func RunDeferredPostgresIndexes(ctx context.Context, primary *sql.DB, gate Migra
 	db := BackgroundDB(primary)
 	for _, m := range pendingFor(ctx) {
 		indexes := deferredPostgresIndexes(m)
-		if len(indexes) == 0 {
+		if len(indexes) == 0 && m.pgChunk == nil {
 			continue
 		}
 		for ctx.Err() == nil {
@@ -109,7 +115,7 @@ func RunDeferredPostgresIndexes(ctx context.Context, primary *sql.DB, gate Migra
 				}
 			}
 			if err != nil && ctx.Err() == nil {
-				log.Warn("store: deferred PostgreSQL indexes will retry", "component", m.component, "version", m.version, "err", err)
+				log.Warn("store: deferred PostgreSQL migration will retry", "component", m.component, "version", m.version, "err", err)
 			}
 			timer := time.NewTimer(15 * time.Second)
 			select {
@@ -149,11 +155,29 @@ func finishDeferredPostgresIndexes(ctx context.Context, conn *sql.Conn, gate Mig
 		}
 		built = append(built, index)
 	}
+	if m.pgChunk != nil {
+		if err := runPostgresMigrationChunks(ctx, conn, m); err != nil {
+			return err
+		}
+	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if m.pgChunk != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migration_progress WHERE component=? AND version=?", m.component, m.version); err != nil {
+			return err
+		}
+	} else if len(indexes) == 0 {
+		if m.pgApply != nil {
+			if err := m.pgApply(ctx, tx); err != nil {
+				return err
+			}
+		} else if _, err := tx.ExecContext(ctx, m.sqlFor(Postgres)); err != nil {
+			return err
+		}
+	}
 	for _, index := range built {
 		if index.replace || index.optional {
 			if _, err := tx.ExecContext(ctx, "DROP INDEX IF EXISTS "+index.name); err != nil {

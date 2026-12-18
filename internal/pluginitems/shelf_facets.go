@@ -39,7 +39,23 @@ func (s *Service) ShelfFacetBuckets(ctx context.Context, lib core.Library, rec K
 		switch tally.kind {
 		case "int", "float", "year", "rating":
 			// Preserve the same dynamic numeric intervals as the facet UI.
-			return s.numericTallyBuckets(ctx, tally, nil)
+			ready, err := s.shelfProjectionReady(ctx, 3)
+			if err != nil {
+				return nil, err
+			}
+			rangeCounts := tally.rangeCounts
+			if ready {
+				rangeCounts = tally.shelfRangeCounts
+			}
+			buckets, err := tally.summaryWithRangeCounts(ctx, reader, rangeCounts)
+			if err != nil {
+				return nil, err
+			}
+			out := make([]FacetBucket, 0, len(buckets))
+			for _, bucket := range buckets {
+				out = append(out, bucket.FacetBucket)
+			}
+			return out, nil
 		default:
 			numbers, err := tally.page(ctx, reader, "cnt DESC, bucket ASC", nil, 0, limit)
 			if err != nil {

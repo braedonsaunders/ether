@@ -2410,7 +2410,8 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		// for all rows, including section and search results.
 		ctx = s.host.WithReleaseSummaryPage(ctx, ts, s.now())
 		if buildingHomeScreen(ctx) {
-			ctx = s.withSpokenBookPage(ctx, pr, ts)
+			ctx, batch.spokenCounts = s.homeSpokenFacts(ctx, pr, ts)
+			batch.spokenPrepared = true
 		}
 		if o.media {
 			ctx = s.withHubVersionPage(ctx, pr, ts)
@@ -2662,6 +2663,9 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 	if s.state() == nil || pr.User == nil || len(items) == 0 {
 		return
 	}
+	if buildingHomeScreen(ctx) && s.applyHomeLeafCounts(ctx, pr, items, ts) {
+		return
+	}
 	if src, ok := ownedLibrarySource(ctx); ok {
 		if s.applyOwnedListLeafCounts(ctx, pr, items, ts, src) {
 			return
@@ -2710,7 +2714,7 @@ func (s *Server) applyListLeafCountsOpts(ctx context.Context, pr *Request, items
 	if len(subset) == 0 {
 		return
 	}
-	if !storedOnly && !(buildingHomeScreen(ctx) && s.applyHomeLeafCounts(ctx, pr, items, subset)) {
+	if !storedOnly {
 		var memo showEpisodes
 		var states map[frontend.RatingKey]frontend.WatchStatus
 		if batch != nil {

@@ -714,6 +714,9 @@ func (s *Service) withOnNowVirtual(ctx context.Context, cs []Channel) (context.C
 		}
 	}
 	s.virtualGuide.mu.RUnlock()
+	if len(missing) > 0 {
+		core.ReportHomeWorkPending(ctx)
+	}
 	if s.serviceContext() != nil {
 		compiled := &guideCompileCache{}
 		for _, c := range missing {

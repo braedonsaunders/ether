@@ -4378,9 +4378,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         return json(mockArr);
       }
-      if (method === "DELETE" && stored) {
+      if (stored && (method === "DELETE" || (method === "POST" && seg[2] === "remove"))) {
         mockArr.splice(mockArr.indexOf(stored), 1);
-        return new Response(null, { status: 204 });
+        const cleanup = stored.url.includes("unreachable") ? "manual" : "done";
+        return json({
+          webhook: stored.mode === "full" ? cleanup : "not_configured",
+          downloadClient:
+            stored.mode === "full" && stored.handleDownloads !== false ? cleanup : "not_configured",
+        });
       }
       const kind = b.kind === "sonarr" ? "sonarr" : "radarr";
       const brand = kind === "sonarr" ? "Sonarr" : "Radarr";

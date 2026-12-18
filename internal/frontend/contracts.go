@@ -499,6 +499,9 @@ type ItemRequest struct {
 	ExtrasOnly bool
 	// MarkersOnly requests the authorized title and its playback markers.
 	MarkersOnly bool
+	// VersionsOnly refreshes the authorized title's version menu after a
+	// release search completes during an open detail request.
+	VersionsOnly bool
 }
 
 // DateFilter is the date predicate accepted by the shared catalogue boundary.

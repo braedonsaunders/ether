@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,57 @@ func newTestService(t *testing.T, opts Options) (*Service, *clock) {
 	opts.DB = store.OpenTest(t)
 	opts.Now = c.now
 	return New(opts), c
+}
+
+func TestPluginSourceHealthIsCoalescedAndNeverStored(t *testing.T) {
+	svc, clock := newTestService(t, Options{})
+	ctx := t.Context()
+	svc.ObservePluginSource("org.ether.guide", "Guide", errors.New("invalid document"))
+	svc.ObservePluginSource("org.ether.guide", "Guide", errors.New("invalid document again"))
+	page, err := svc.List(ctx, Query{Area: "plugins"})
+	if err != nil || len(page.Items) != 1 || page.Counts.Open != 1 || page.Items[0].Occurrences != 2 {
+		t.Fatalf("source health list = %+v, err = %v", page, err)
+	}
+	p, err := svc.Get(ctx, page.Items[0].ID)
+	if err != nil || p.Subject.ID != "org.ether.guide" || p.Error != "invalid document again" {
+		t.Fatalf("source health detail = %+v, err = %v", p, err)
+	}
+	var stored int
+	if err := svc.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM problems").Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("stored %d source health rows, err = %v", stored, err)
+	}
+	clock.t = clock.t.Add(sourceHealthTTL)
+	page, err = svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 0 || page.Counts.Open != 0 {
+		t.Fatalf("expired source health list = %+v, err = %v", page, err)
+	}
+}
+
+func TestMutePluginSourceHealthSuppressesNewObservations(t *testing.T) {
+	svc, _ := newTestService(t, Options{})
+	ctx := t.Context()
+	pluginID := "org.ether.guide"
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document"))
+	if err := svc.Mute(ctx, "home-source:"+pluginID); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document again"))
+	page, err := svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 0 || page.Counts.Open != 0 {
+		t.Fatalf("muted source health list = %+v, err = %v", page, err)
+	}
+	page, err = svc.List(ctx, Query{Status: StatusMuted})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 1 {
+		t.Fatalf("muted source history = %+v, err = %v", page, err)
+	}
+	if err := svc.Reopen(ctx, page.Items[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document after reopening"))
+	page, err = svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 2 {
+		t.Fatalf("reopened source history = %+v, err = %v", page, err)
+	}
 }
 
 func envelope(t *testing.T, typ string, at time.Time, payload any) events.Envelope {

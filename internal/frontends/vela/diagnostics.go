@@ -7,7 +7,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 )
@@ -33,11 +32,12 @@ func (i *instance) clientDiagnostics(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusForbidden, "auth", "device_forbidden")
 		return
 	}
-	if i.host.Support == nil {
+	reports := i.host.ClientDiagnostics
+	if reports == nil {
 		problem(w, http.StatusServiceUnavailable, "unavailable", "diagnostics_unavailable")
 		return
 	}
-	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, diagnostics.ClientMaxBytes))
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, reports.ClientReportPolicy().MaxBytes))
 	var maxBytes *http.MaxBytesError
 	if errors.As(err, &maxBytes) {
 		problem(w, http.StatusRequestEntityTooLarge, "request", "report_too_large")
@@ -47,11 +47,11 @@ func (i *instance) clientDiagnostics(w http.ResponseWriter, r *http.Request) {
 		problem(w, http.StatusBadRequest, "request", "invalid_report")
 		return
 	}
-	receipt, err := i.host.Support.RecordClient(r.Context(), diagnostics.ClientSubmission{
+	receipt, err := reports.RecordClient(r.Context(), frontend.ClientReportSubmission{
 		DeviceKey: frontend.PlaybackClientID("vela", device.ID), ViewerID: viewer.ID,
 		ViewerName: viewer.Username, Credential: token, Body: raw,
 	})
-	var limited diagnostics.ClientRateLimit
+	var limited frontend.ClientReportRateLimit
 	switch {
 	case err == nil:
 		send(w, http.StatusCreated, receipt)
@@ -59,9 +59,9 @@ func (i *instance) clientDiagnostics(w http.ResponseWriter, r *http.Request) {
 		seconds := (limited.RetryAfter + time.Second - 1) / time.Second
 		w.Header().Set("Retry-After", strconv.FormatInt(int64(seconds), 10))
 		problem(w, http.StatusTooManyRequests, "capacity", "try_again_later")
-	case errors.Is(err, diagnostics.ErrInvalidClientReport):
+	case errors.Is(err, frontend.ErrInvalidClientReport):
 		problem(w, http.StatusBadRequest, "request", "invalid_report")
-	case errors.Is(err, diagnostics.ErrNotFound):
+	case errors.Is(err, frontend.ErrClientReportsUnavailable):
 		problem(w, http.StatusServiceUnavailable, "unavailable", "diagnostics_unavailable")
 	default:
 		problem(w, http.StatusInternalServerError, "server", "could_not_save_report")

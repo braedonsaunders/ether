@@ -29,28 +29,45 @@ var (
 // sends a cached add there.
 func keepDownload(kind string) bool { return kind != "torbox" }
 
-// A hash that is not a v1 hash is refused before anything: no provider
-// request, no allowance taken, nothing to refund, an unsent receipt.
+// An add without its authorizations, an explicit-Play context (its add
+// would leave as Play's, outside the boundary) or a hash that is not a v1
+// hash is refused before anything: no provider request, no allowance
+// taken, nothing to refund, an unsent receipt.
 func TestKeepReceiptEntryRefusals(t *testing.T) {
 	for _, kind := range lifecycleKinds {
 		for _, c := range []struct {
 			name string
+			ctx  func(context.Context) context.Context
 			req  func(KeepAdd) KeepAdd
 		}{
-			{"non-hex hash", func(r KeepAdd) KeepAdd { r.Release.InfoHash = strings.Repeat("zz", 20); return r }},
-			{"v2 hash", func(r KeepAdd) KeepAdd { r.Release.InfoHash = strings.Repeat("ab", 32); return r }},
-			{"short hash", func(r KeepAdd) KeepAdd { r.Release.InfoHash = "abcd"; return r }},
-			{"empty hash", func(r KeepAdd) KeepAdd { r.Release.InfoHash = ""; return r }},
+			{"no authorize", nil, func(r KeepAdd) KeepAdd { r.Authorize = nil; return r }},
+			{"explicit play", core.WithExplicitPlay, nil},
+			{"non-hex hash", nil, func(r KeepAdd) KeepAdd { r.Release.InfoHash = strings.Repeat("zz", 20); return r }},
+			{"v2 hash", nil, func(r KeepAdd) KeepAdd { r.Release.InfoHash = strings.Repeat("ab", 32); return r }},
+			{"short hash", nil, func(r KeepAdd) KeepAdd { r.Release.InfoHash = "abcd"; return r }},
+			{"empty hash", nil, func(r KeepAdd) KeepAdd { r.Release.InfoHash = ""; return r }},
+			{"no select authorization", nil, func(r KeepAdd) KeepAdd { r.AuthorizeSelect = nil; return r }},
 		} {
 			t.Run(kind+"/"+c.name, func(t *testing.T) {
 				f := newLifecycle(t, kind, "ready")
 				s := keepAll(f.service(store.OpenTest(t), nil))
 				e := s.active()[0]
-				req := KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)}
+				ctx := t.Context()
+				if c.ctx != nil {
+					ctx = c.ctx(ctx)
+				}
+				req := keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)})
 				if c.req != nil {
 					req = c.req(req)
 				}
-				r, err := s.AcquireForKeep(t.Context(), e.config().ID, req)
+				r, err := s.AcquireForKeep(ctx, e.config().ID, req)
+				if c.name == "no select authorization" && kind != "realdebrid" {
+					// Only Real-Debrid has a selection step.
+					if err != nil && !errors.Is(err, core.ErrNotAvailable) {
+						t.Fatalf("an add without a selection step needs no selection authorization: %v", err)
+					}
+					return
+				}
 				st, serr := s.readKeepState(t.Context(), e)
 				if !errors.Is(err, ErrKeepInvalid) || f.requests.Load() != 0 || r.Sent || r.Outcome != KeepUnsent || serr != nil || len(st.Sends)+len(st.Uncached) != 0 {
 					t.Fatalf("%s: %v, %d requests, receipt %+v, allowance %d/%d %v", c.name, err, f.requests.Load(), r, len(st.Sends), len(st.Uncached), serr)
@@ -142,14 +159,41 @@ func (a *rdSelectAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 // adapter returned. Play selects as before.
 func TestKeepRealDebridSelection(t *testing.T) {
 	pack := []string{"/Show.S01E01.mkv", "/Show.S01E02.mkv"}
+	t.Run("unowned item", func(t *testing.T) {
+		a := newRDSelect(t, true, false, "/Film.mkv")
+		s := keepAll(a.f.service(store.OpenTest(t), nil))
+		before := playState(t, s, a.f.clock.now(), testHash)
+		var auth keepAuth
+		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
+		adds, sel := auth.counts()
+		if after := playState(t, s, a.f.clock.now(), testHash); after != before {
+			t.Errorf("Play's state changed:\n before %s\n after  %s", before, after)
+		}
+		if len(a.selects()) != 0 || a.f.adds.Load() != 0 || adds != 0 || len(sel) != 0 || r.Sent || r.Outcome != KeepUnsent ||
+			!errors.Is(err, ErrKeepDenied) || !errors.Is(err, errKeepSelectOwner) {
+			t.Fatalf("selection on an item Keep did not create: selects %v, adds %d, Authorize %d/%v, receipt %+v, %v", a.selects(), a.f.adds.Load(), adds, sel, r, err)
+		}
+	})
 	t.Run("own pack denied", func(t *testing.T) {
 		a := newRDSelect(t, false, true, pack...)
 		s := keepAll(a.f.service(nil, nil))
-		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true})
+		var auth keepAuth
+		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
+		adds, sel := auth.counts()
 		want := []string{"77:2,1", "77:2"}
-		if err != nil || !slices.Equal(a.selects(), want) || !r.Sent || r.Outcome != KeepReady ||
+		if err != nil || !slices.Equal(a.selects(), want) || adds != 1 || !slices.Equal(sel, []string{"77", "77"}) || !r.Sent || r.Outcome != KeepReady ||
 			r.ItemID != "77" || r.Origin != originCreated || r.Proof != proofStrong || r.Chosen != (KeepReceiptFile{keepPath(pack[1]), 2000000000}) {
-			t.Fatalf("own pack: %v, selects %v, receipt %+v", err, a.selects(), r)
+			t.Fatalf("own pack: %v, selects %v, Authorize %d/%v, receipt %+v", err, a.selects(), adds, sel, r)
+		}
+	})
+	t.Run("selection refused", func(t *testing.T) {
+		a := newRDSelect(t, false, false, pack...)
+		s := keepAll(a.f.service(nil, nil))
+		cause := errors.New("job superseded")
+		auth := keepAuth{selErr: cause}
+		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, auth.req(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
+		if len(a.selects()) != 0 || a.f.adds.Load() != 1 || !r.Sent || r.Outcome != KeepInterrupted || r.ItemID != "77" || !errors.Is(err, ErrKeepDenied) || !errors.Is(err, cause) {
+			t.Fatalf("refused selection: selects %v, adds %d, receipt %+v, %v", a.selects(), a.f.adds.Load(), r, err)
 		}
 	})
 	// Play parity, values captured on the unchanged code with this fixture:
@@ -193,7 +237,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	}
 	a := newRDSelect(t, false, false, files[0].Path)
 	s := keepAll(a.f.service(nil, nil))
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
 	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || a.f.removes.Load() != 0 {
 		t.Fatalf("Keep episode add: selects %v, %d removes, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
 	}
@@ -326,7 +370,7 @@ func TestKeepReceiptProviders(t *testing.T) {
 				}
 				s = keepAll(f.service(nil, nil))
 				want := c.want
-				r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)})
+				r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)}))
 				ok := f.adds.Load() == 1 && r.Sent == want.sent && r.Outcome == want.outcome && r.ItemID == want.item &&
 					r.ClaimID != "" && r.ProviderID == "account" && r.Kind == kind && r.InfoHash == testHash && r.CredentialFP == s.active()[0].accountFP() &&
 					r.Purpose == KeepPurposeNew && (r.Chosen.Path == keepPath(film[kind])) == want.chosen &&
@@ -359,7 +403,7 @@ func TestKeepReceiptTorBox(t *testing.T) {
 			return true
 		})
 		s := keepAll(f.service(store.OpenTest(t), nil))
-		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+		r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 		if f.adds.Load() != 1 || !r.Sent || r.Outcome != KeepPending || r.QueueID != "555" || r.ItemID != "" || r.ItemKind != itemQueued {
 			t.Fatalf("queued: receipt %+v, %v", r, err)
 		}
@@ -381,11 +425,11 @@ func TestKeepReceiptOffcloud(t *testing.T) {
 	})
 	s := keepAll(f.service(nil, nil))
 	id := s.active()[0].config().ID
-	r, err := s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()})
+	r, err := s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 	if f.adds.Load() != 0 || r.Sent || r.Outcome != KeepUnsent || !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("cache miss: %d adds, receipt %+v, %v", f.adds.Load(), r, err)
 	}
-	r, err = s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, err = s.AcquireForKeep(t.Context(), id, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if f.adds.Load() != 1 || f.removes.Load() != 0 || !r.Sent || r.Outcome != KeepPending || r.ItemID != "77" {
 		t.Fatalf("pending: %d adds, %d removes, receipt %+v, %v", f.adds.Load(), f.removes.Load(), r, err)
 	}
@@ -400,7 +444,7 @@ func TestKeepReceiptRefusedClasses(t *testing.T) {
 			if err := s.SetKeepAdds(true, s.active()[0].config().Kind); !errors.Is(err, ErrKeepUnmeasured) {
 				t.Fatalf("switched on: %v", err)
 			}
-			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 			if !errors.Is(err, ErrKeepAddsOff) || f.requests.Load() != 0 || r.Sent || r.Outcome != KeepUnsent {
 				t.Fatalf("refused class: %v, %d requests, receipt %+v", err, f.requests.Load(), r)
 			}
@@ -423,8 +467,8 @@ func TestKeepSettlementWithoutCaller(t *testing.T) {
 			}
 			e := s.active()[0]
 			ctx, cancel := context.WithCancel(t.Context())
-			_, err := s.AcquireForKeep(ctx, e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true,
-				Recheck: func(context.Context) error { cancel(); return core.ErrNotAvailable }})
+			_, err := s.AcquireForKeep(ctx, e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true,
+				Recheck: func(context.Context) error { cancel(); return core.ErrNotAvailable }}))
 			if st, serr := s.readKeepState(t.Context(), e); !errors.Is(err, ErrKeepVetoed) || serr != nil || len(st.Sends)+len(st.Uncached) != 0 {
 				t.Fatalf("veto with the caller gone: %v, allowance %d/%d %v", err, len(st.Sends), len(st.Uncached), serr)
 			}
@@ -447,7 +491,7 @@ func TestKeepSettlementWithoutCaller(t *testing.T) {
 			e := s.active()[0]
 			ctx, cancel := context.WithCancel(t.Context())
 			p.cancel = cancel
-			_, err := s.AcquireForKeep(ctx, e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+			_, err := s.AcquireForKeep(ctx, e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 			if st, serr := s.readKeepState(t.Context(), e); p.adds.Load() != 1 || serr != nil || st.Refusals == 0 || len(st.Marks) == 0 {
 				t.Fatalf("refusal with the caller gone not recorded: %v, %d adds, %+v %v", err, p.adds.Load(), st, serr)
 			}
@@ -455,7 +499,7 @@ func TestKeepSettlementWithoutCaller(t *testing.T) {
 			p.cancel, p.err = cancel, nil
 			rel := keepFilm()
 			rel.InfoHash = otherHash
-			_, err = s.AcquireForKeep(ctx, e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true})
+			_, err = s.AcquireForKeep(ctx, e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: true}))
 			if st, serr := s.readKeepState(t.Context(), e); p.adds.Load() != 2 || serr != nil || st.Rung != 0 || st.Refusals != 0 {
 				t.Fatalf("success with the caller gone left the ladder: %v, %d adds, %+v %v", err, p.adds.Load(), st, serr)
 			}
@@ -500,7 +544,7 @@ func TestKeepGoneAfterAdd(t *testing.T) {
 				return false
 			})
 			s := keepAll(f.service(nil, nil))
-			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)})
+			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: keepDownload(kind)}))
 			if f.adds.Load() != 1 || !r.Sent || err == nil || r.ItemID != "77" || r.Outcome != goneOutcome[kind] {
 				t.Fatalf("gone after the add: %d adds, receipt %+v, %v", f.adds.Load(), r, err)
 			}
@@ -678,6 +722,65 @@ func TestKeepReceiptClaimOfItsItem(t *testing.T) {
 	}
 }
 
+// The claim of the reported item is matched in the namespace of the add's
+// answer: a queue entry's id against the receipt's queue id, an item's id
+// against its item id, never an empty id.
+func TestKeepReceiptClaimNamespaces(t *testing.T) {
+	acked := func(id, kind, item, alt string) *claimAttempt {
+		return &claimAttempt{id: id, answered: true, state: claimAcked, itemKind: kind, itemID: item, altID: alt,
+			origin: originCreated, proof: proofStrong}
+	}
+	for _, c := range []struct {
+		name string
+		adds []*claimAttempt
+		res  keepResult
+		want string
+	}{
+		{"a later queue entry, another id", []*claimAttempt{acked("c1", itemTorrent, "78", ""), acked("c2", itemQueued, "", "555")},
+			keepResult{itemID: "78", to: 2}, "c1"},
+		{"a later queue entry with no id", []*claimAttempt{acked("c1", itemTorrent, "78", ""), acked("c2", itemQueued, "", "")},
+			keepResult{itemID: "78", to: 2}, "c1"},
+		{"a later item carrying the queue id", []*claimAttempt{acked("c1", itemQueued, "", "555"), acked("c2", itemTorrent, "x", "555")},
+			keepResult{queueID: "555", to: 2}, "c1"},
+		{"a later queue entry with no ids", []*claimAttempt{acked("c1", itemQueued, "", "555"), acked("c2", itemQueued, "", "")},
+			keepResult{queueID: "555", to: 2}, "c1"},
+		{"a later item with no id", []*claimAttempt{acked("c1", itemQueued, "", "555"), acked("c2", itemTorrent, "", "")},
+			keepResult{queueID: "555", to: 2}, "c1"},
+		{"a later queue entry carrying the item id", []*claimAttempt{acked("c1", itemTorrent, "78", ""), acked("c2", itemQueued, "78", "999")},
+			keepResult{itemID: "78", to: 2}, "c1"},
+	} {
+		tk := &keepTicket{sent: true, adds: c.adds, result: c.res}
+		if r := tk.receipt(KeepReceipt{}, Payload{}, core.ErrNotCached, false); r.ClaimID != c.want {
+			t.Errorf("%s: claim %q, want %q (%+v)", c.name, r.ClaimID, c.want, r)
+		}
+	}
+}
+
+// Interrupted needs a stop on this side (the lane, the budget, or the
+// caller's own cancel or deadline) and a known item; a pending answer that
+// is also a stop is interrupted, not pending.
+func TestKeepReceiptStopRules(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		res     keepResult
+		err     error
+		stopped bool
+		want    KeepOutcome
+	}{
+		{"pending and refused by the lane", keepResult{itemID: "77"}, errors.Join(pending("77", core.ErrNotCached), errBackgroundUndecided), false, KeepInterrupted},
+		{"refused with no item", keepResult{}, core.ErrBudgetExhausted, false, KeepUncertain},
+		{"caller cancelled", keepResult{itemID: "77"}, context.Canceled, true, KeepInterrupted},
+		{"caller's deadline", keepResult{itemID: "77"}, context.DeadlineExceeded, true, KeepInterrupted},
+		{"cancelled, the caller still waiting", keepResult{itemID: "77"}, context.Canceled, false, KeepUncertain},
+		{"a provider answer after the caller stopped", keepResult{itemID: "77"}, core.ErrNotCached, true, KeepFailed},
+	} {
+		r := keepTicketWith(true, c.res).receipt(KeepReceipt{}, Payload{}, c.err, c.stopped)
+		if r.Outcome != c.want {
+			t.Errorf("%s: outcome %s, want %s (%+v)", c.name, r.Outcome, c.want, r)
+		}
+	}
+}
+
 // keepWaitForClaims lets Keep's removal wait for its claim's own writes
 // as long as they take, so a removal test does not depend on how fast the
 // claim writer is.
@@ -696,7 +799,7 @@ func TestKeepCachedOnlyTrialRemoved(t *testing.T) {
 				keepWaitForClaims(t)
 				f := newLifecycle(t, kind, "cleanup")
 				s := keepAll(f.service(store.OpenTest(t), nil))
-				r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: purpose, Release: keepFilm()})
+				r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: purpose, Release: keepFilm()}))
 				flushClaims(t, s.claims)
 				s.Close()
 				if f.adds.Load() != 1 || f.removes.Load() != 1 || !r.Sent || r.ItemID != "77" || !errors.Is(err, core.ErrNotCached) {
@@ -720,7 +823,7 @@ func TestKeepTorBoxFailedTrialRemoved(t *testing.T) {
 		return false
 	})
 	s := keepAll(f.service(store.OpenTest(t), nil))
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm()}))
 	flushClaims(t, s.claims)
 	s.Close()
 	if f.adds.Load() != 1 || f.removes.Load() != 1 || r.Outcome != KeepFailed || r.ItemID != "77" || !errors.Is(err, core.ErrNotCached) {
@@ -741,7 +844,7 @@ func TestKeepCleanupLeavesOthers(t *testing.T) {
 			f := newLifecycle(t, c.kind, "cleanup")
 			f.listed.Store(c.listed)
 			s := keepAll(f.service(store.OpenTest(t), nil))
-			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: c.download})
+			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: c.download}))
 			flushClaims(t, s.claims)
 			s.Close()
 			if f.adds.Load() != int32(boolInt(!c.listed)) || f.removes.Load() != 0 || r.Sent == c.listed {
@@ -757,7 +860,7 @@ func TestKeepReusedItem(t *testing.T) {
 	f := newLifecycle(t, "alldebrid", "ready")
 	f.listed.Store(true)
 	s := keepAll(f.service(nil, nil))
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if err != nil || f.adds.Load() != 0 || r.Sent || r.Outcome != KeepReused || r.ItemID != "77" {
 		t.Fatalf("held item: %v, %d adds, receipt %+v", err, f.adds.Load(), r)
 	}
@@ -787,7 +890,7 @@ func TestKeepReceiptIDsAreClean(t *testing.T) {
 				return true
 			})
 			s := keepAll(f.service(store.OpenTest(t), nil))
-			r, _ := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+			r, _ := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 			for _, v := range []string{r.ItemID, r.QueueID} {
 				if strings.Contains(v, "/") || strings.Contains(v, ":") {
 					t.Fatalf("receipt carries %q: %+v", v, r)
@@ -806,41 +909,35 @@ func TestKeepRealDebridPendingAfterSelection(t *testing.T) {
 	a := newRDSelect(t, false, false, "/Show.S01E01.mkv", "/Show.S01E02.mkv")
 	a.after = "downloading"
 	s := keepAll(a.f.service(nil, nil))
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
 	if r.Outcome != KeepPending || r.ItemID != "77" || r.Chosen != (KeepReceiptFile{}) || !slices.Equal(a.selects(), []string{"77:2,1"}) {
 		t.Fatalf("pending after selection: receipt %+v, %v", r, err)
 	}
 }
 
-// An add whose context is an explicit Play, from the start or promoted on
-// the way (a latch set by the job's Recheck), proceeds as on the unchanged
-// code and is reported as sent, with its claim.
+// An add whose caller's context is promoted to an explicit Play after
+// admission (a latch set by the job's Recheck) proceeds as Keep's: the
+// ticket decides the lane. It is reported as sent, with its claim. (An
+// explicit Play from the start is refused at entry.)
 func TestKeepReceiptSentWhenPromoted(t *testing.T) {
-	for _, promoted := range []bool{false, true} {
-		f := newLifecycle(t, "realdebrid", "ready")
-		s := keepAll(f.service(nil, nil))
-		ctx := core.WithExplicitPlay(t.Context())
-		var recheck func(context.Context) error
-		if promoted {
-			var latch func()
-			ctx, latch = core.WithExplicitPlayLatch(t.Context())
-			recheck = func(context.Context) error { latch(); return nil }
-		}
-		r, err := s.AcquireForKeep(ctx, s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true, Recheck: recheck})
-		if f.adds.Load() != 1 || !r.Sent || r.ClaimID == "" || r.ItemID != "77" || r.Outcome != KeepReady || err != nil {
-			t.Fatalf("promoted %t: %d adds, receipt %+v, %v", promoted, f.adds.Load(), r, err)
-		}
+	f := newLifecycle(t, "realdebrid", "ready")
+	s := keepAll(f.service(nil, nil))
+	ctx, latch := core.WithExplicitPlayLatch(t.Context())
+	r, err := s.AcquireForKeep(ctx, s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true,
+		Recheck: func(context.Context) error { latch(); return nil }}))
+	if f.adds.Load() != 1 || !r.Sent || r.ClaimID == "" || r.ItemID != "77" || r.Outcome != KeepReady || err != nil {
+		t.Fatalf("promoted: %d adds, receipt %+v, %v", f.adds.Load(), r, err)
 	}
 }
 
 // Keep switched off after Real-Debrid took the add and before its
-// selection: the selection request is refused here, the item is known, and
-// the add is interrupted.
+// selection: the lane refuses the selection request, the item is known,
+// and the add is interrupted.
 func TestKeepReceiptOffBeforeSelection(t *testing.T) {
 	a := newRDSelect(t, false, false, "/Film.mkv")
 	s := keepAll(a.f.service(nil, nil))
 	a.onAdd = func() { s.keepAdds.set(false, keepClass("realdebrid")) }
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted {
 		t.Fatalf("off before the selection: %d adds, selects %v, receipt %+v, %v", a.f.adds.Load(), a.selects(), r, err)
 	}
@@ -854,7 +951,7 @@ func TestKeepReceiptTakenOverOnReturn(t *testing.T) {
 	p := &takeoverPlugin{s: s}
 	s.RegisterPluginProvider("fixture", "fixture", p)
 	keepAll(s)
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if p.adds.Load() != 1 || !r.Sent || r.ItemID != "78" || r.Outcome != KeepInterrupted || !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatalf("taken over on return: %d adds, receipt %+v, %v", p.adds.Load(), r, err)
 	}

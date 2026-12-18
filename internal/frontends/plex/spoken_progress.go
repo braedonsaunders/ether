@@ -7,6 +7,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 type spokenTrackSpan struct {
@@ -106,56 +107,47 @@ func buildSpokenBookTracks(book *frontend.Title, tracks []frontend.Title) spoken
 
 type spokenBookPageKey struct{}
 
-// withSpokenBookPage prepares both album counts and inherited track progress
-// from the same committed child listing.
-func (s *Server) withSpokenBookPage(ctx context.Context, pr *Request, titles []frontend.Title) context.Context {
-	if ctx.Value(spokenBookPageKey{}) != nil || pr == nil || pr.User == nil {
-		return ctx
+// homeSpokenFacts loads a summary per visible book and offsets for visible tracks.
+func (s *Server) homeSpokenFacts(ctx context.Context, pr *Request, titles []frontend.Title) (context.Context, map[frontend.RatingKey]spokenLeafCounts) {
+	reader, ok := s.exp().(frontend.SpokenHomeFactsReader)
+	if !ok || pr.User == nil {
+		return ctx, nil
 	}
-	reader, ok := s.exp().(frontend.StoredSpokenChildrenReader)
-	if !ok {
-		return ctx
-	}
-	books := make(map[frontend.RatingKey]*frontend.Title)
-	var keys []frontend.RatingKey
-	for i := range titles {
-		t := &titles[i]
-		switch {
-		case s.isSpokenAlbum(ctx, t):
-			if _, found := books[t.Key]; !found {
-				keys = append(keys, t.Key)
-			}
-			books[t.Key] = t
-		case spokenPart(t):
-			if _, found := books[t.ParentKey]; !found {
-				keys = append(keys, t.ParentKey)
-				books[t.ParentKey] = nil
-			}
+	var books, tracks []frontend.RatingKey
+	seen := map[frontend.RatingKey]bool{}
+	for _, t := range titles {
+		book := t.Key
+		if spokenPart(&t) {
+			book = t.ParentKey
+			tracks = append(tracks, t.Key)
+		} else if !s.isSpokenAlbum(ctx, &t) {
+			continue
+		}
+		if !seen[book] {
+			seen[book] = true
+			books = append(books, book)
 		}
 	}
-	if len(keys) == 0 {
-		return ctx
+	if len(books) == 0 {
+		return ctx, nil
 	}
 	markHomePluginRead(ctx)
-	children, err := reader.StoredSpokenChildren(ctx, pr.User, keys)
-	page := make(map[frontend.RatingKey]spokenBookTracks, len(children))
-	if err == nil {
-		for key, child := range children {
-			book, tracks := books[key], child.Tracks
-			if book == nil {
-				book = &child.Title
-				if !s.isSpokenAlbum(ctx, book) {
-					continue
-				}
-			}
-			if book.Type == frontend.TypeShow {
-				base, _ := s.kindSectionBaseForTitle(ctx, book)
-				tracks = filterKindChildren(book, base, tracks)
-			}
-			page[key] = buildSpokenBookTracks(book, tracks)
-		}
+	facts, err := reader.SpokenHomeFacts(ctx, pr.User, books, tracks)
+	page := make(map[frontend.RatingKey]spokenBookTracks, len(facts))
+	counts := make(map[frontend.RatingKey]spokenLeafCounts, len(facts))
+	if err != nil {
+		responseexpiry.Note(ctx, s.now())
+		s.log.WarnContext(ctx, "read Home spoken audio progress", "err", err)
 	}
-	return context.WithValue(ctx, spokenBookPageKey{}, page)
+	for key, fact := range facts {
+		counts[key] = spokenLeafCounts{total: fact.Count, viewed: fact.Viewed}
+		book := spokenBookTracks{book: &frontend.Title{Key: key}, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(fact.Tracks))}
+		for track, span := range fact.Tracks {
+			book.spans[track] = spokenTrackSpan{start: time.Duration(span.Start), end: time.Duration(span.End), total: time.Duration(span.Total), last: span.End == span.Total}
+		}
+		page[key] = book
+	}
+	return context.WithValue(ctx, spokenBookPageKey{}, page), counts
 }
 
 func spokenPart(t *frontend.Title) bool {

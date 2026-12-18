@@ -2905,7 +2905,23 @@ func (s *Service) PluginLibraryCandidateRows(ctx context.Context, viewer *core.V
 		}
 	}
 	result, _, _, err := s.pluginLibraryCandidateRowsForTab(ctx, v, core.Device{}, viewID, tab)
-	return result.Rows, err
+	if err != nil {
+		return nil, err
+	}
+	return result.Rows, s.hydratePluginShelfArtwork(ctx, result.Rows)
+}
+
+type pluginShelfArtwork interface {
+	HydrateShelfArtwork(context.Context, []frontend.Row) error
+}
+
+func (s *Service) hydratePluginShelfArtwork(ctx context.Context, rows []frontend.Row) error {
+	if artwork, ok := s.d.PluginLibraries.(pluginShelfArtwork); ok {
+		if err := artwork.HydrateShelfArtwork(ctx, rows); err != nil {
+			return fmt.Errorf("read plugin shelf artwork: %w", err)
+		}
+	}
+	return nil
 }
 
 func pluginFirstRecommendedTabID(tabs []frontend.ViewTab) string {
@@ -3058,10 +3074,7 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		ctx = core.WithCatalogViewer(ctx, v)
 	}
 	readCtx := ctx
-	artwork, deferArt := s.d.PluginLibraries.(interface {
-		HydrateShelfArtwork(context.Context, []frontend.Row) error
-	})
-	if deferArt {
+	if _, ok := s.d.PluginLibraries.(pluginShelfArtwork); ok {
 		readCtx = context.WithValue(ctx, pluginShelfCandidatesKey{}, true)
 	}
 	var policy libraryfilter.PluginTitlePolicy
@@ -3183,11 +3196,6 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 		}
 		if rows == nil {
 			rows = []frontend.Row{}
-		}
-		if deferArt {
-			if err := artwork.HydrateShelfArtwork(ctx, rows); err != nil {
-				return frontend.PluginShelfRows{}, declaredShelves, isDefaultTab, fmt.Errorf("read plugin shelf artwork: %w", err)
-			}
 		}
 		return frontend.PluginShelfRows{Rows: rows}, declaredShelves, isDefaultTab, nil
 	}
@@ -3446,6 +3454,9 @@ func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, 
 	}
 	result.Rows = filterOfferedRows(result.Rows, s.d.RowOffered)
 	if s.d.Layout == nil {
+		if err := s.hydratePluginShelfArtwork(ctx, result.Rows); err != nil {
+			return frontend.PluginShelfRows{}, err
+		}
 		return result, nil
 	}
 	if isDefaultTab {
@@ -3474,6 +3485,9 @@ func (s *Service) PluginLibraryRowsAt(ctx context.Context, viewer *core.Viewer, 
 	sit.TitlesWatched = s.titlesWatched
 	arranged, err := LayoutRows(ctx, s.d.Layout, nil, req, sit, result.Rows)
 	if err != nil {
+		return frontend.PluginShelfRows{}, err
+	}
+	if err := s.hydratePluginShelfArtwork(ctx, arranged); err != nil {
 		return frontend.PluginShelfRows{}, err
 	}
 	result.Rows = arranged

@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
@@ -894,8 +895,14 @@ func flagInt(b bool) int {
 // (viewer, date windows, rule preview, availability keys) left zero so
 // membership is a property of the saved filter alone, not of who is asking.
 func (c *Catalog) TitleInFilter(ctx context.Context, f core.Filter, key core.RatingKey) (bool, error) {
-	members, err := c.TitlesInFilter(ctx, f, []core.RatingKey{key})
-	return members[key], err
+	load := func() (bool, error) {
+		members, err := c.TitlesInFilter(ctx, f, []core.RatingKey{key})
+		return members[key], err
+	}
+	if !reqmemo.PageSnapshot(ctx) {
+		return load()
+	}
+	return reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:membership:%p:%d:%s", c, key, core.BrowseFilterKey(membershipFilter(f))), load)
 }
 
 // TitlesInFilter checks a batch of candidate keys in one indexed query.

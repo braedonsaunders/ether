@@ -536,6 +536,8 @@ type Options struct {
 	OnAttention func(ctx context.Context, pluginID, reason string)
 	// OnSyncEvent is an optional non-blocking observer for plugin library sync lifecycle.
 	OnSyncEvent func(SyncEvent)
+	// OnPushCatalogueWrite publishes host viewer policy after a push mutation commits.
+	OnPushCatalogueWrite func(context.Context, core.LibraryID)
 	// DisableWriteChunkBudget lets fixtures use the caller's context for
 	// SQLite writes when they are exercising behavior outside the write budget.
 	DisableWriteChunkBudget bool
@@ -570,6 +572,7 @@ type Service struct {
 	isLeader          func() bool
 	onAttention       func(ctx context.Context, pluginID, reason string)
 	onSyncEvent       func(SyncEvent)
+	onPushWrite       func(context.Context, core.LibraryID)
 	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
@@ -598,8 +601,10 @@ type Service struct {
 	syncLocksMu sync.Mutex
 	syncLocks   map[string]*sync.Mutex
 
-	bgCtx    context.Context
-	bgCancel context.CancelFunc
+	bgCtx          context.Context
+	bgCancel       context.CancelFunc
+	shelfClockWake chan struct{}
+	shelfClockDone chan struct{}
 
 	personRepairGate chan struct{}
 	personRepairs    map[core.LibraryID]*syncWorker
@@ -651,6 +656,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		isLeader:          o.IsLeader,
 		onAttention:       o.OnAttention,
 		onSyncEvent:       o.OnSyncEvent,
+		onPushWrite:       o.OnPushCatalogueWrite,
 		maxPluginItems:    o.MaxPluginItems,
 		maxPluginItemsFor: o.MaxPluginItemsFor,
 		kindCacheGen:      pluginItemsRestoreGen.Load(),
@@ -661,6 +667,8 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		syncLocks:         map[string]*sync.Mutex{},
 		bgCtx:             bgCtx,
 		bgCancel:          bgCancel,
+		shelfClockWake:    make(chan struct{}, 1),
+		shelfClockDone:    make(chan struct{}),
 		personRepairGate:  make(chan struct{}, 1),
 		workers:           map[string]*syncWorker{},
 		manualSyncs:       map[string]*syncWorker{},
@@ -705,6 +713,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	s.playlistOrderDone = make(chan struct{})
 	go s.backfillPlaylistOrder()
+	go s.runShelfAdmissionClock()
 	return s, nil
 }
 

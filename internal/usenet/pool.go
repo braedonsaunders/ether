@@ -3,6 +3,7 @@ package usenet
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -55,6 +56,7 @@ type pool struct {
 	sem                  *prioSem
 	brk                  *breaker
 	statTrust            *statTrust
+	tlsSessions          tls.ClientSessionCache
 	// backboneName is the live backbone name (backbone.go). cfg.Backbone
 	// can be stale: a backbone-only edit reuses the pool.
 	backboneName atomic.Pointer[string]
@@ -200,6 +202,10 @@ func newPool(key string, cfg config.UsenetProvider, o *Options, log *slog.Logger
 		cancel:        cancel,
 		stop:          make(chan struct{}),
 	}
+	if cfg.TLS {
+		// Pool generations isolate tickets across provider and dial settings.
+		p.tlsSessions = tls.NewLRUClientSessionCache(32)
+	}
 	p.sem.reserveLive = true
 	p.sem.onRelease = sockets.signalBodyCapacity
 	p.prefetchFraction = o.PrefetchFraction
@@ -248,6 +254,13 @@ type dialAttempt struct {
 	tcp, tls, greeting, auth time.Duration
 }
 
+func (p *pool) bodyResponseWindow() time.Duration {
+	p.latMu.Lock()
+	defer p.latMu.Unlock()
+	// Clamp before multiplying so even a very large sample cannot overflow.
+	return 4 * min(max(time.Duration(p.firstByte.v), DefaultIdleReadTimeout/4), 10*time.Second/4)
+}
+
 func (p *pool) dialOptions(attempt *dialAttempt) DialOptions {
 	dial := p.o.DialContext
 	if dial != nil {
@@ -258,17 +271,19 @@ func (p *pool) dialOptions(attempt *dialAttempt) DialOptions {
 		}
 	}
 	opts := DialOptions{
-		Host:            p.cfg.Host,
-		Port:            p.cfg.Port,
-		TLS:             p.cfg.TLS,
-		Username:        p.cfg.Username,
-		Password:        p.cfg.Password,
-		TLSConfig:       p.o.TLSConfig,
-		Timeout:         p.o.DialTimeout,
-		CommandTimeout:  p.o.CommandTimeout,
-		IdleReadTimeout: p.o.IdleReadTimeout,
-		DialContext:     dial,
-		BytesRead:       &p.bytes,
+		Host:               p.cfg.Host,
+		Port:               p.cfg.Port,
+		TLS:                p.cfg.TLS,
+		Username:           p.cfg.Username,
+		Password:           p.cfg.Password,
+		TLSConfig:          p.o.TLSConfig,
+		tlsSessions:        p.tlsSessions,
+		Timeout:            p.o.DialTimeout,
+		CommandTimeout:     p.o.CommandTimeout,
+		IdleReadTimeout:    p.o.IdleReadTimeout,
+		DialContext:        dial,
+		bodyResponseWindow: p.bodyResponseWindow,
+		BytesRead:          &p.bytes,
 		OnPhase: func(phase string, d time.Duration) {
 			switch phase {
 			case "tcp":
@@ -1713,6 +1728,10 @@ func (p *pool) commandFailed(c *Conn, err error, reused bool, ctx context.Contex
 	if cause := ctxErr(ctx); cause != nil {
 		return cause
 	}
+	if isBodyDrainError(err) {
+		p.brk.releaseProbe(probe)
+		return err
+	}
 	if !errors.Is(err, ErrInvalidMessageID) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, ErrArticleDecodeLimit) {
 		p.errs.Add(1)
 		p.brk.connFailureProbe(probe, err)
@@ -1729,12 +1748,17 @@ func (p *pool) failed(err error, reused bool, ctx context.Context) error {
 	switch {
 	case ctxErr(ctx) != nil:
 		return ctxErr(ctx)
+	case errors.Is(err, errBodyResponseTimeout):
+		// A recent reply can explain one slow response. A streak still
+		// pauses the provider, even when TCP and authentication succeed.
+		p.errs.Add(1)
+		p.brk.readTimeout(err)
 	case errors.Is(err, ErrNoSuchArticle):
 		// A 430 is a completed command: the connect path works. It must
 		// not clear a cooldown earned by failed BODY commands.
 		p.misses.Add(1)
 		p.brk.connectOK(0)
-	case errors.Is(err, ErrInvalidMessageID), errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, ErrArticleDecodeLimit):
+	case errors.Is(err, ErrInvalidMessageID), errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, ErrArticleDecodeLimit), isBodyDrainError(err):
 	default:
 		// EOF or a reset on a connection that had been idle means the
 		// server dropped it, and very likely its idle siblings with it.

@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/partids"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func (c *Catalog) ManualSource(ctx context.Context, key core.RatingKey) (core.ManualTitleSource, error) {
@@ -39,7 +40,13 @@ func (c *Catalog) AttachManualSources(ctx context.Context, bindings map[core.Rat
 		return err
 	}
 	defer tx.Rollback()
-	for _, key := range slices.Sorted(maps.Keys(bindings)) {
+	keys := slices.Sorted(maps.Keys(bindings))
+	if store.DialectOf(c.db) == store.Postgres {
+		if err := lockTitleBatchShows(ctx, tx, keys); err != nil {
+			return err
+		}
+	}
+	for _, key := range keys {
 		if err := attachManualSource(ctx, tx, key, bindings[key]); err != nil {
 			return err
 		}

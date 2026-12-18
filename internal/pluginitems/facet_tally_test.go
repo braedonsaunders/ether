@@ -553,6 +553,11 @@ DROP FUNCTION plugin_search_vector(text, tsvector);
 		{"plugin_item_fields", "shelf_admission_add"},
 		{"plugin_item_fields", "shelf_admission_remove"},
 		{"plugin_item_fields", "shelf_admission_change"},
+		{"plugin_facet_number_count", "shelf_prefix_add"},
+		{"plugin_facet_number_count", "shelf_prefix_change"},
+		{"plugin_facet_number_count", "shelf_prefix_remove"},
+		{"plugin_facet_number_count", "shelf_prefix_sync"},
+		{"plugin_facet_number_count", "shelf_prefix_mark"},
 	} {
 		name := trigger.table + "_" + trigger.suffix
 		ddl := "DROP TRIGGER IF EXISTS " + name
@@ -563,19 +568,25 @@ DROP FUNCTION plugin_search_vector(text, tsvector);
 			t.Fatalf("rollback shelf trigger %s: %v", name, err)
 		}
 	}
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE plugin_facet_number_count DROP COLUMN shelf_prefix_counted"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, stmt := range []string{
 		`DROP INDEX IF EXISTS plugin_collection_facet_counts_order`,
 		`DROP TABLE IF EXISTS plugin_shelf_text_release`,
 		`DROP INDEX IF EXISTS plugin_item_members_reverse`,
 		`DROP TABLE IF EXISTS plugin_shelf_item_count`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission_facet`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_facet_count`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_collection`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission_policy`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission_viewer`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission_dirty`,
-		`DROP TABLE IF EXISTS plugin_shelf_admission_lock`,
-		`DROP TABLE IF EXISTS plugin_shelf_admission_dependency`,
 		`DROP TABLE IF EXISTS plugin_shelf_admission_recording_viewer`,
+		`DROP TABLE IF EXISTS plugin_shelf_number_prefix_count`,
 		`DROP TABLE IF EXISTS plugin_item_person_tally`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_count`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_name`,
@@ -611,6 +622,9 @@ DROP FUNCTION plugin_search_vector(text, tsvector);
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_id`,
 		`DROP TABLE IF EXISTS plugin_title_genres`,
 		`ALTER TABLE plugin_resolutions DROP COLUMN winner_generation`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_order'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_backfill'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_seek'`,
 		fmt.Sprintf(`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17 AND version NOT IN (%d, %d, %d)`, numericFacetMigrationVersion, numericFacetBatchMigrationVersion, numericFacetGuardMigrationVersion),
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

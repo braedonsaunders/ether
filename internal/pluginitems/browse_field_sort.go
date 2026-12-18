@@ -208,7 +208,8 @@ func (s *Service) browseIndexedField(ctx context.Context, q BrowseQuery, plan br
 	wantMissing, filterPresence := q.Empty[field.key]
 	includeMissing := !filterPresence || wantMissing
 	includeValued := !filterPresence || !wantMissing
-	if parentRef == "" && !filterPresence && q.MemberRefs == nil && q.CollectionID == 0 {
+	admitted := plan.shelfAdmission.hash != "" && len(plan.shelfAdmission.levels) != 0
+	if !admitted && parentRef == "" && !filterPresence && q.MemberRefs == nil && q.CollectionID == 0 {
 		counts, complete, err := s.browsePresenceCounts(ctx, q, level, []string{field.key})
 		if err != nil {
 			return BrowsePage{}, err
@@ -224,7 +225,13 @@ func (s *Service) browseIndexedField(ctx context.Context, q BrowseQuery, plan br
 	useDriver := plan.driver != nil && (plan.driver.memberRefs || plan.driver.estCount >= 0 &&
 		plan.driver.estCount <= 20_000 && plan.driver.estCount <= max(limit, tally.libTotal/8))
 	if cur.Phase == 0 && includeValued {
-		query, args := fieldSortPageSQL(isPG, plan, field, cur, parentRef, useDriver, desc, limit+1)
+		var query string
+		var args []any
+		if admitted {
+			query, args = plan.shelfFieldValuePage(isPG, field, cur, desc, limit+1)
+		} else {
+			query, args = fieldSortPageSQL(isPG, plan, field, cur, parentRef, useDriver, desc, limit+1)
+		}
 		rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, args...)
 		if err != nil {
 			return BrowsePage{}, err
@@ -233,12 +240,15 @@ func (s *Service) browseIndexedField(ctx context.Context, q BrowseQuery, plan br
 		for rows.Next() {
 			next := browseCursor{Sort: field.name, Desc: desc}
 			var dest any = &next.IntVal
-			if field.column == "v_real" {
+			if field.column == "v_real" && !admitted {
 				dest = &next.FloatVal
 			}
 			item, _, _, err := scanItemRowExtra(rows, dest)
 			if err != nil {
 				return BrowsePage{}, err
+			}
+			if field.column == "v_real" && admitted {
+				next.FloatVal = facetKeyFloat(next.IntVal)
 			}
 			next.ItemRef = memberCursorRef(item)
 			items = append(items, item)
@@ -250,13 +260,15 @@ func (s *Service) browseIndexedField(ctx context.Context, q BrowseQuery, plan br
 	}
 	if len(items) <= limit && includeMissing {
 		missingPlan := plan
-		if !useDriver && plan.collectionID == 0 {
+		if admitted {
+			missingPlan = plan.shelfFieldMissingPlan(field.key)
+		} else if !useDriver && plan.collectionID == 0 {
 			missingPlan.baseWhere, missingPlan.baseArgs = plan.fullWhereAndArgs()
 			missingPlan.driver = nil
 		}
 		where := missingPlan.baseWhere
 		args := append([]any(nil), missingPlan.baseArgs...)
-		if !wantMissing {
+		if !wantMissing && !admitted {
 			// Keep the anti-probe correlated on PG so LIMIT can stop the title
 			// walk without hashing the entire field.
 			if q.CollectionID > 0 {

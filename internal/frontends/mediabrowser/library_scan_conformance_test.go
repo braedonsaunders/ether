@@ -182,12 +182,18 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 			for _, folder := range virtualFolders {
 				byID[folder.ItemID] = folder.folderPaths
 			}
-			assertPaths := func(id string, folder folderPaths, want []string) {
+			assertPaths := func(id string, folder folderPaths, want []string, wantOptions bool) {
 				t.Helper()
 				if id == "" || folder.Locations == nil || !slices.Equal(folder.Locations, want) {
 					t.Fatalf("folder %q Locations: got %v, want %v", id, folder.Locations, want)
 				}
 				infos := folder.LibraryOptions.PathInfos
+				if !wantOptions {
+					if infos != nil {
+						t.Fatalf("folder %q unexpectedly included PathInfos: %v", id, infos)
+					}
+					return
+				}
 				if infos == nil || len(infos) != len(want) {
 					t.Fatalf("folder %q PathInfos: got %v, want %v", id, infos, want)
 				}
@@ -199,12 +205,8 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 			}
 			for idx, want := range wantLocations {
 				item := media.Items[idx]
-				if protocol == "emby" {
-					assertPaths(item.ID, item.folderPaths, want)
-				} else if item.Locations != nil || item.LibraryOptions.PathInfos != nil {
-					t.Fatalf("Jellyfin media folder %q included library root lists: %+v", item.ID, item.folderPaths)
-				}
-				assertPaths(item.ID, byID[item.ID], want)
+				assertPaths(item.ID, item.folderPaths, want, protocol == "emby")
+				assertPaths(item.ID, byID[item.ID], want, true)
 			}
 			if protocol == "jellyfin" {
 				requireJellyfinSpec(t, "GET", "/Library/MediaFolders", folders)

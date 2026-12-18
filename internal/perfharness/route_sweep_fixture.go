@@ -156,40 +156,44 @@ func sweepPlexHistoryDiscovery(movie core.RatingKey) Step {
 
 func sweepPlexHubDiscovery() Step {
 	return Step{Name: "sweep movie hub handles", Path: "/hubs/sections/{movieSection}?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1",
-		Discover: func(vars map[string]string, body []byte) {
-			var response struct {
-				MediaContainer struct {
-					Hub []struct {
-						Key  string `json:"key"`
-						ID   string `json:"hubIdentifier"`
-						More bool   `json:"more"`
-					}
-				}
+		Discover: DiscoverStockedPlexHub}
+}
+
+// DiscoverStockedPlexHub follows the advertised Recently Added movie shelf.
+// Both fixture sizes stock that shelf; arbitrary "more" rows may end at page one.
+func DiscoverStockedPlexHub(vars map[string]string, body []byte) {
+	var response struct {
+		MediaContainer struct {
+			Hub []struct {
+				Key  string `json:"key"`
+				ID   string `json:"hubIdentifier"`
+				More bool   `json:"more"`
 			}
-			if json.Unmarshal(body, &response) != nil {
-				return
-			}
-			for _, hub := range response.MediaContainer.Hub {
-				if strings.HasPrefix(hub.ID, "movie.toprated.genre.") {
-					setOnce(vars, "movieGenreHub", url.PathEscape(hub.ID))
-				}
-				id, _, _ := strings.Cut(hub.ID, "@")
-				if id != "movie.recentlyadded."+vars["movieSection"] || !hub.More || !strings.HasPrefix(hub.Key, "/") {
-					continue
-				}
-				link, err := url.Parse(hub.Key)
-				if err != nil || link.Host != "" {
-					continue
-				}
-				for _, page := range []struct{ variable, start string }{{"hubMore", "0"}, {"hubMoreP2", "24"}} {
-					query := link.Query()
-					query.Set("X-Plex-Container-Start", page.start)
-					query.Set("X-Plex-Container-Size", "24")
-					link.RawQuery = query.Encode()
-					setOnce(vars, page.variable, link.String())
-				}
-			}
-		}}
+		}
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return
+	}
+	for _, hub := range response.MediaContainer.Hub {
+		if strings.HasPrefix(hub.ID, "movie.toprated.genre.") {
+			setOnce(vars, "movieGenreHub", url.PathEscape(hub.ID))
+		}
+		id, _, _ := strings.Cut(hub.ID, "@")
+		if id != "movie.recentlyadded."+vars["movieSection"] || !hub.More || !strings.HasPrefix(hub.Key, "/") {
+			continue
+		}
+		link, err := url.Parse(hub.Key)
+		if err != nil || link.Host != "" {
+			continue
+		}
+		for _, page := range []struct{ variable, start string }{{"hubMore", "0"}, {"hubMoreP2", "24"}} {
+			query := link.Query()
+			query.Set("X-Plex-Container-Start", page.start)
+			query.Set("X-Plex-Container-Size", "24")
+			link.RawQuery = query.Encode()
+			setOnce(vars, page.variable, link.String())
+		}
+	}
 }
 
 // Fixture-backed reads must exercise the populated route, including the

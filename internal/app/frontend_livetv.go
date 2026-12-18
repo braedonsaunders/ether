@@ -1136,6 +1136,23 @@ func (s surfaceLiveTV) SampleOnNow(ctx context.Context, u *frontend.User, now ti
 	return nil, nil, frontend.ErrNotAvailable
 }
 
+func (s surfaceLiveTV) GuideShelf(ctx context.Context, u *frontend.User, from, until time.Time, category string, limit int) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
+	if !s.appsOffered() {
+		return nil, nil, core.ErrNotAvailable
+	}
+	viewer, err := s.viewer(ctx, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx = s.withApp(ctx)
+	_, programmes, err := s.app.livetv.GuideShelf(ctx, viewer, from, until, category, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, channels, err := s.FilterDiscovery(ctx, viewer, livetv.ToFrontendProgrammes(programmes))
+	return items[:min(len(items), limit)], channels, err
+}
+
 func (s surfaceLiveTV) FilterDiscovery(ctx context.Context, u *frontend.User, ps []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
 	viewer, err := s.viewer(ctx, u)
 	if err != nil {

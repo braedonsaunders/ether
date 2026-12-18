@@ -98,7 +98,7 @@ func (s *Server) readShelfScope(ctx context.Context, pr *Request) (string, strin
 	if err != nil {
 		return "", "", false
 	}
-	return s.shelfScopeHash(pr, rev), rev.Viewer, true
+	return s.shelfScopeHash(pr, rev), rev.MembershipStamp() + "|" + rev.Ranking, true
 }
 
 // shelfAuthorizationScope checks the same identity as shelfScope for

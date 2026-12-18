@@ -65,6 +65,8 @@ func (s *stubServices) LookupRelease(id string) (core.Release, bool) {
 	}
 	return core.Release{}, false
 }
+
+func (s *stubServices) PinnableRelease(id string) (core.Release, bool) { return s.LookupRelease(id) }
 func (s *stubServices) Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error) {
 	s.blocked = append(s.blocked, req.ReleaseID)
 	return resolver.BlockEntry{ReleaseID: req.ReleaseID, Reason: reason}, nil

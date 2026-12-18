@@ -522,16 +522,26 @@ func (s *Service) updateRow(ctx context.Context, id int64, sp core.CollectionSpe
 }
 
 func (s *Service) updateRowWarnings(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool) error {
-	if err := s.writeSpecUpdateOn(ctx, s.db, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
+	if err := s.writeSpecUpdate(ctx, id, sp, keepBuild, warnings, setWarnings, nil); err != nil {
 		return err
 	}
 	s.forgetRowMemo(ctx)
 	return nil
 }
 
-func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
+func (s *Service) writeSpecUpdate(ctx context.Context, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := s.writeSpecUpdateOn(ctx, tx, id, sp, keepBuild, warnings, setWarnings, expected); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Service) writeSpecUpdateOn(ctx context.Context, tx *sql.Tx, id int64, sp core.CollectionSpec, keepBuild bool, warnings []string, setWarnings bool, expected *specRow) error {
 	js, err := specJSON(sp)
 	if err != nil {
 		return err
@@ -558,7 +568,17 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
 		q += ` AND spec_json=?`
 		args = append(args, expected.rawSpec)
 	}
-	res, err := db.ExecContext(ctx, q, args...)
+	var previousJSON string
+	var owner, builtin int
+	dialect := store.DialectOf(s.db)
+	previousQuery := "SELECT spec_json,owner_user_id,builtin FROM collections_specs WHERE id=?"
+	if dialect == store.Postgres {
+		previousQuery += " FOR UPDATE"
+	}
+	if err := tx.QueryRowContext(ctx, previousQuery, id).Scan(&previousJSON, &owner, &builtin); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, q, args...)
 	if err != nil {
 		return err
 	}
@@ -567,6 +587,18 @@ func (s *Service) writeSpecUpdateOn(ctx context.Context, db interface {
 			return conflictError{errors.New("the collection changed during the update")}
 		}
 		return core.ErrNotFound
+	}
+	var previous struct{ Name string }
+	_ = json.Unmarshal([]byte(previousJSON), &previous)
+	if owner == 0 && builtin == 0 && previous.Name != sp.Name {
+		prior, err := readPluginShelfMembers(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		keys := changedPluginShelfMembers(prior, nil, nil)
+		if len(keys) > 0 {
+			return store.MaintainPluginShelves(ctx, tx, dialect, keys...)
+		}
 	}
 	return nil
 }
@@ -608,6 +640,10 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 		return err
 	}
 	defer tx.Rollback()
+	prior, err := readPluginShelfMembers(ctx, tx, id)
+	if err != nil {
+		return err
+	}
 	query := `DELETE FROM collections_specs WHERE id=? AND builtin=0`
 	args := []any{id}
 	if expected != nil {
@@ -636,6 +672,9 @@ func (s *Service) deleteMatchingRowTx(ctx context.Context, id int64, prunePages 
 		}); err != nil {
 			return err
 		}
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changedPluginShelfMembers(prior, nil, nil)...); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -691,6 +730,19 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 			return time.Time{}, nil, errIncompleteBuild
 		}
 		return time.Time{}, nil, errBuildSuperseded
+	}
+	prior, err := readPluginShelfMembers(ctx, tx, id)
+	if err != nil {
+		return time.Time{}, nil, err
+	}
+	changed := changedPluginShelfMembers(prior, keys, unshared)
+	if expected != resolved {
+		// Spec edits can change the share label of unchanged picks.
+		for _, key := range keys {
+			if key.IsPluginKey() {
+				changed = append(changed, key)
+			}
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM collections_members WHERE spec_id=? AND (pos<0 OR pos>=?)`, id, len(keys)); err != nil {
 		return time.Time{}, nil, err
@@ -763,6 +815,9 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	if err := tx.QueryRowContext(ctx, `UPDATE collections_specs SET changed_at=CASE WHEN build_hash<>? THEN ? ELSE changed_at END,
 		last_built_at=?, item_count=?, warnings_json=?, build_hash=?, partial_build=? WHERE id=? RETURNING changed_at`,
 		hash, at.Unix(), at.Unix(), itemCount, string(wj), hash, store.BoolInt(partial), id).Scan(&changedAt); err != nil {
+		return time.Time{}, nil, err
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changed...); err != nil {
 		return time.Time{}, nil, err
 	}
 	if err := tx.Commit(); err != nil {

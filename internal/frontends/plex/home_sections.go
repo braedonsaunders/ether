@@ -208,11 +208,6 @@ func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnl
 			}
 			return b
 		}
-		if publish, ok := r.Context().Value(homeProgressKey{}).(func(homeBuild)); ok {
-			r = r.WithContext(context.WithValue(r.Context(), homeProgressKey{}, func(b homeBuild) {
-				publish(finish(b))
-			}))
-		}
 		if sec.ID == catchUpSectionID {
 			mc := s.catchUpSectionHubs(r, sec, promotedOnly)
 			return finish(homeBuild{mc: mc, section: sec.ID})
@@ -243,12 +238,7 @@ func (p pluginSectionPaint) rows(painted []model.Hub) []model.Hub {
 // already arranged by that page (order, length, Look), with their own row
 // ids, drawn the way each row's Present asks.
 func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec Section, visibleCount int) pluginSectionPaint {
-	return readHomeRow(ctx, func(ctx context.Context) pluginSectionPaint {
-		return s.readPluginSectionHubs(ctx, pr, sec, visibleCount)
-	})
-}
 
-func (s *Server) readPluginSectionHubs(ctx context.Context, pr *Request, sec Section, visibleCount int) pluginSectionPaint {
 	markHomePluginRead(ctx)
 	exp := s.exp()
 	reader, ok := exp.(frontend.PluginLibraryRowsReader)
@@ -275,7 +265,7 @@ func (s *Server) readPluginSectionHubs(ctx context.Context, pr *Request, sec Sec
 			items = items[:visibleCount]
 		}
 		plan.layout = append(plan.layout, frontend.NeutralHomeRow{Present: row.Layout.Present})
-		plan.pages = append(plan.pages, hubRender{homeID: row.ID, titles: items, paint: func(ctx context.Context) model.Hub {
+		plan.pages = append(plan.pages, hubRender{titles: items, paint: func(ctx context.Context) model.Hub {
 			byKey := make(map[string]*frontend.Title, len(items))
 			for i := range items {
 				byKey[items[i].Key.String()] = &items[i]
@@ -360,13 +350,8 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		if !promotedOnly {
 			hubCtx = frontend.WithPluginLibraryOpen(ctx)
 		}
-		frontend.SetHomeBuildStage(ctx, sec.Title)
 		plan := s.preparePluginSectionHubs(hubCtx, pr, sec, visibleCount)
-		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages, func(rows []model.Hub) {
-			partial := *mc
-			partial.Hub = stableHomeHubs(pr, plan.rows(rows))
-			publishHomeRows(ctx, homeBuild{mc: &partial, served: plan.served, section: sec.ID, skipCache: plan.uncacheable, pluginPartial: plan.uncacheable})
-		}))
+		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages))
 		if hub := readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
 			return s.sectionMusicVideoHub(ctx, pr, sec, visibleCount)
 		}); hub.Size > 0 {
@@ -377,7 +362,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			err = ctx.Err()
 		}
 		mc.Hub = stableHomeHubs(pr, hubs)
-		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.uncacheable, pluginPartial: plan.uncacheable}
+		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.uncacheable}
 	}
 	if !isVideoSection(sec) {
 		return homeBuild{mc: mc, section: sec.ID}
@@ -411,7 +396,6 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		specs = append(specs, cw)
 	}
 	incomplete := false
-	frontend.SetHomeBuildStage(ctx, "Recently Added")
 	if ra, err := s.recentlyAddedHub(ctx, pr, sec, visibleCount); err == nil {
 		if ra.ID != "" {
 			specs = append(specs, ra)
@@ -433,7 +417,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		if err != nil {
 			s.log.Warn("section hubs", "section", sec.ID, "err", err)
 		}
-		outcome = homeRecommendationOutcome(hubs, err)
+		outcome = homeRecommendationOutcome(err)
 		for _, h := range hubs {
 			if view, ok := frontend.SectionView(h, sec.Type); ok {
 				if promotedOnly {
@@ -476,7 +460,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		}
 	}
 	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
-	if ctx.Value(homeRowBudgetKey{}) == nil {
+	if !buildingHomeScreen(ctx) {
 		ctx = s.withRatingBatch(ctx, pr.User, candidates)
 	}
 	pages := make([]hubRender, 0, len(specs))
@@ -558,9 +542,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			"candidateRows", len(specs), "eligibleRows", len(rows), "rows", len(mc.Hub))
 		return homeBuild{mc: &mc, served: served, section: sec.ID, outcome: outcome, skipCache: incomplete}
 	}
-	painted := s.paintHomePages(ctx, pr, pages, func(rows []model.Hub) {
-		publishHomeRows(ctx, assemble(rows))
-	})
+	painted := s.paintHomePages(ctx, pr, pages)
 	return assemble(painted)
 }
 
@@ -891,15 +873,9 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	var sharedDisc []frontend.Hub
 	if needDiscovery {
-		frontend.SetHomeBuildStage(ctx, "discovery")
-		disc, filter, err := s.sharedDiscovery(ctx, pr, s.hubContext(pr, 0), rawDir, pinned, count)
-		if filter != nil {
-			ctx = homefilter.With(ctx, filter)
-		}
-		if err != nil {
-			s.log.Warn("home discovery hubs", "err", err)
-		}
-		sharedDisc = disc
+		var filter *homefilter.Snapshot
+		sharedDisc, filter = s.homeDiscovery(ctx, pr, count)
+		ctx = homefilter.With(ctx, filter)
 	}
 
 	candidateSelection := selected
@@ -909,7 +885,11 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	var live []model.Hub
 	if !shelves &&
 		slices.ContainsFunc(allowedSecs, func(sec Section) bool { return sec.ID == firstSec }) {
-		live = s.budgetedHomeLiveRows(ctx, r, count)
+		var err error
+		live, err = s.liveHomeRows(r.WithContext(ctx), count)
+		if err != nil {
+			return homeBuild{mc: hubContainer(), err: err}
+		}
 		if candidateSelection != nil {
 			live = slices.DeleteFunc(live, func(row model.Hub) bool { return !candidateSelection[row.HubIdentifier] })
 		}
@@ -939,15 +919,12 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	collectionCards := func(sec Section, pc frontend.HubContext) []frontend.Hub {
 		if sec.ID == firstSec && !shelves {
 			if source, ok := s.recommender().(collectionCardHubSource); ok {
-				return readHomeRow(ctx, func(ctx context.Context) []frontend.Hub {
-					return source.CollectionCardHubs(ctx, pr.User, pc, count)
-				})
+				return source.CollectionCardHubs(ctx, pr.User, pc, count)
 			}
 		}
 		return nil
 	}
 	prepareSection := func(sec Section, withContinue bool, sel map[string]bool) finishSection {
-		frontend.SetHomeBuildStage(ctx, sec.Title)
 		pc := s.hubContext(pr, sec.ID)
 		pc.HomeScoped = true
 		progress := s.homeProgressSpecs(ctx, pr, sel, withContinue && sec.ID == firstSec, count)
@@ -1042,6 +1019,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 					}
 					if src, ok := plan.served[mh.HubIdentifier]; ok {
 						secServed[id] = src
+						layoutTitles[id] = src.Items
 					}
 					layoutIDs[id] = mh.HubIdentifier
 					mh.HubIdentifier = id
@@ -1071,7 +1049,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			if err != nil {
 				s.log.Warn("section home hubs", "section", sec.ID, "err", err)
 			}
-			outcome = max(outcome, homeRecommendationOutcome(sectionHubs, err))
+			outcome = max(outcome, homeRecommendationOutcome(err))
 			for _, h := range sectionHubs {
 				view, ok := frontend.SectionView(h, sec.Type)
 				if !ok {
@@ -1418,13 +1396,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		} else if pluginErr == nil && len(allowedSecs) == 1 && isPluginKindSection(allowedSecs[0]) {
 			pluginErr = ctx.Err()
 		}
-		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache, pluginPartial: pluginUncacheable}
+		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
 	}
-	painted := s.paintHomePages(ctx, pr, pages, func(rows []model.Hub) {
-		publishHomeRows(ctx, assemble(rows))
-	})
+	painted := s.paintHomePages(ctx, pr, pages)
 	if wantPlaylists {
-		frontend.SetHomeBuildStage(ctx, "playlists")
 		plHub, _, ok := s.playlistsHubProjection(ctx, pr, count)
 		if ok && (candidateSelection == nil || candidateSelection[plHub.HubIdentifier]) {
 			arranged := []model.Hub{plHub}

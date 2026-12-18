@@ -833,16 +833,14 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			// The row-view service accepts at most 100 requests per batch.
 			for chunk := range slices.Chunk(reqs, 100) {
 				resolved, err := batch.ResolveRowViews(r.Context(), chunk)
-				if retryBootstrap(err) {
+				if err != nil {
+					if errors.Is(err, frontend.ErrNotFound) {
+						return nil, false, frontend.ErrRowViewStale
+					}
 					return nil, false, err
 				}
-				if err != nil || len(resolved) != len(chunk) {
-					if r.Context().Err() != nil {
-						return nil, false, r.Context().Err()
-					}
-					// Resolve these rows individually to recover the healthy ones.
-					pages = nil
-					break
+				if len(resolved) != len(chunk) {
+					return nil, false, frontend.ErrRowViewStale
 				}
 				pages = append(pages, resolved...)
 			}
@@ -862,6 +860,9 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 				}
 				if retryBootstrap(e) || (!refresh && errors.Is(e, frontend.ErrNotFound)) {
 					return nil, false, frontend.ErrRowViewStale
+				}
+				if !errors.Is(e, frontend.ErrNotFound) {
+					return nil, false, e
 				}
 				logDroppedHomeRow(r, cmp.Or(view.Layout.Present.RowID, view.Key, view.ID), "resolve", e)
 				continue
@@ -990,7 +991,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		r = r.WithContext(context.WithValue(r.Context(), showNamesKey{}, map[frontend.RatingKey]string{}))
 	}
 	batchRequest, err := i.prepareRowCards(r, v, token, rows)
-	if err != nil && (retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil) {
+	if err != nil {
 		return nil, err
 	}
 	r = batchRequest
@@ -1020,7 +1021,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		}
 		wire, e := i.rowWire(r, v, token, row, offset, excludedHeroes, hasViews)
 		if e != nil {
-			if retryBootstrap(e) || r.PathValue("id") != "" || r.Context().Err() != nil {
+			if !errors.Is(e, frontend.ErrNotFound) || r.PathValue("id") != "" || r.Context().Err() != nil {
 				return nil, e
 			}
 			logDroppedHomeRow(r, cmp.Or(row.Key, row.ID), "render", e)
@@ -1041,7 +1042,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 	kept := out[:0]
 	for n, wire := range out {
 		if err := errorsByShelf[n]; err != nil {
-			if retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil {
+			if !errors.Is(err, frontend.ErrNotFound) || r.PathValue("id") != "" || r.Context().Err() != nil {
 				return nil, err
 			}
 			row := wireSources[n]
@@ -1105,32 +1106,45 @@ func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token st
 		}
 	}
 	converted, err := i.titles(r, v, token, pageTitles)
-	if err == nil {
-		cards := make(map[frontend.RatingKey]object, len(converted))
-		for n, title := range pageTitles {
-			cards[title.Key] = converted[n]
-		}
-		r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
+	if err != nil {
+		return r, err
 	}
+	cards := make(map[frontend.RatingKey]object, len(converted))
+	for n, title := range pageTitles {
+		cards[title.Key] = converted[n]
+	}
+	r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
 	var art rowCards
 	if _, canBatch := i.host.ImageGrants.(frontend.ImagePageSigner); canBatch {
-		art.wide, _ = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
-		art.playlists, _ = i.playlistArtwork(r.WithContext(frontend.WithoutArtworkMetadata(r.Context())), v, token, playlists)
-		batchCollections := func(cols []frontend.Collection) map[frontend.RatingKey]object {
+		art.wide, err = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
+		if err != nil {
+			return r, err
+		}
+		art.playlists, err = i.playlistArtwork(r.WithContext(frontend.WithoutArtworkMetadata(r.Context())), v, token, playlists)
+		if err != nil {
+			return r, err
+		}
+		batchCollections := func(cols []frontend.Collection) (map[frontend.RatingKey]object, error) {
 			cards, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
 			if err != nil {
-				return nil
+				return nil, err
 			}
 			out := make(map[frontend.RatingKey]object, len(cols))
 			for n, col := range cols {
 				out[col.Key] = cards[n]
 			}
-			return out
+			return out, nil
 		}
-		art.collections = batchCollections(collections)
-		art.withLogo = batchCollections(withLogo)
+		art.collections, err = batchCollections(collections)
+		if err != nil {
+			return r, err
+		}
+		art.withLogo, err = batchCollections(withLogo)
+		if err != nil {
+			return r, err
+		}
 	}
-	return r.WithContext(context.WithValue(r.Context(), rowCardsKey{}, art)), err
+	return r.WithContext(context.WithValue(r.Context(), rowCardsKey{}, art)), nil
 }
 
 // rowWire retains source entry receipts while converting one authorized page.

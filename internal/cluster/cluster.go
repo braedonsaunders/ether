@@ -95,6 +95,8 @@ type Caps struct {
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.
 	OnAirAssets int `json:"onairAssets,omitempty"`
+	// WebPlayers contains browser-facing launch URLs for locally mounted players.
+	WebPlayers map[string]string `json:"webPlayers,omitempty"`
 }
 
 // Node is one cluster member.

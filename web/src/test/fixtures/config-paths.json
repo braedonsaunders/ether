@@ -348,6 +348,7 @@
   "resolver.optimisticStart",
   "resolver.preferDirectVersions",
   "resolver.sameQualityAlternatives",
+  "resolver.searchAllOnTitleOpen",
   "resolver.searchCacheTtl",
   "resolver.sourceAlwaysFirst",
   "resolver.sourcePreference",

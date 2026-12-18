@@ -257,17 +257,8 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	if !ok {
 		return hub, nil
 	}
-	if recommendation && core.HomePrefersReadyRows(ctx) {
-		const homeReviewEvents = 512
-		if reader, ok := d.state.(interface {
-			CompletedHomeWindow(context.Context, int64, time.Time, time.Time, int) (bool, error)
-		}); ok {
-			withinBudget, err := reader.CompletedHomeWindow(ctx, u.ID, start, end, homeReviewEvents)
-			if err != nil || !withinBudget {
-				core.ReportHomeWorkPending(ctx)
-				return hub, err
-			}
-		}
+	if recommendation && maxKeys <= 0 {
+		maxKeys = 512
 	}
 	seen := map[core.RatingKey]bool{}
 	// Read the year a page at a time and hydrate a window at a time. The
@@ -276,6 +267,9 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 	kinds := reviewKinds(want)
 	for offset := 0; len(hub.Items) < limit && (maxKeys <= 0 || offset < maxKeys); offset += reviewPage {
 		size := reviewPage
+		if recommendation {
+			size = maxKeys
+		}
 		if maxKeys > 0 {
 			size = min(size, maxKeys-offset)
 		}
@@ -286,7 +280,9 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 		if e != nil {
 			return hub, e
 		}
-		d.reviewWindows(ctx, u, page, limit, want, maxKeys > 0, excluded, seen, &hub)
+		if err := d.reviewWindows(ctx, u, page, limit, want, maxKeys > 0, excluded, seen, &hub); err != nil {
+			return hub, err
+		}
 		if len(page) < size {
 			break
 		}
@@ -299,8 +295,11 @@ func (d *Discovery) yearInReview(ctx context.Context, u *core.User, year, limit 
 // titles of want. A light build (a listing's card) reads only the stored
 // rows a visibility decision needs, never credits or trailers, and skips a
 // key the catalogue does not hold instead of fetching it.
-func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []core.HistoryEntry, limit int, want core.MediaType, light bool, excluded excludedTitles, seen map[core.RatingKey]bool, hub *core.Hub) {
+func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []core.HistoryEntry, limit int, want core.MediaType, light bool, excluded excludedTitles, seen map[core.RatingKey]bool, hub *core.Hub) error {
 	size := min(64, max(8, limit))
+	if light {
+		size = max(1, len(entries))
+	}
 	for startAt := 0; startAt < len(entries) && len(hub.Items) < limit; startAt += size {
 		window := entries[startAt:min(startAt+size, len(entries))]
 		keys := make([]core.RatingKey, 0, len(window)*2)
@@ -319,7 +318,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 				facts = d.AllowedFacts(u)
 			}
 			if cached, err = rows.CachedVisibilityRows(ctx, keys, facts); err != nil {
-				return
+				return err
 			}
 		} else {
 			cached = d.reviewTitles(ctx, u.ID, keys)
@@ -364,6 +363,7 @@ func (d *Discovery) reviewWindows(ctx context.Context, u *core.User, entries []c
 			}
 		}
 	}
+	return nil
 }
 
 type reviewProjectionKey struct{}

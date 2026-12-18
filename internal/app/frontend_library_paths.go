@@ -100,23 +100,24 @@ func (a *App) Locations(ctx context.Context) (map[core.LibraryID][]string, error
 	return out, rootErr
 }
 
-// A positive "In library" rule can admit titles from an Arr library
-// without naming that connection in the catalogue's declared sources.
+// Catalogue rules can select Arr titles without declaring the connection as
+// a source. Membership can favor visibility through a show rule that matches
+// members or a hide rule that matches non-members.
 func arrLibraryRuleSources(lib core.Library, byID map[core.LibraryID]core.Library) []string {
 	if lib.Source != core.LibraryCatalog || lib.RulesBroken || lib.FolderOnly() {
 		return nil
 	}
 	var sources []string
-	var visit func([]core.CollectionRule, string)
-	visit = func(rules []core.CollectionRule, media string) {
+	var visit func([]core.CollectionRule, string, bool)
+	visit = func(rules []core.CollectionRule, media string, wantMember bool) {
 		for _, rule := range rules {
 			switch {
-			case rule.Field == "group" && (rule.Op == "is" || rule.Op == "in"):
+			case rule.Field == "group" && (rule.Op == "is" || rule.Op == "in" || rule.Op == "isNot"):
 				var children []core.CollectionRule
 				if json.Unmarshal(rule.Value, &children) == nil {
-					visit(children, media)
+					visit(children, media, wantMember != (rule.Op == "isNot"))
 				}
-			case rule.Field == core.RuleFieldLibrary && rule.Op == "is":
+			case rule.Field == core.RuleFieldLibrary && (wantMember && rule.Op == "is" || !wantMember && rule.Op == "isNot"):
 				var id core.LibraryID
 				if json.Unmarshal(rule.Value, &id) != nil {
 					continue
@@ -130,7 +131,7 @@ func arrLibraryRuleSources(lib core.Library, byID map[core.LibraryID]core.Librar
 		}
 	}
 	for _, group := range lib.Rules {
-		if group.Action != "show" || core.IsSeasonRule(group) {
+		if (group.Action != "show" && group.Action != "hide") || core.IsSeasonRule(group) {
 			continue
 		}
 		media := core.NormalizeRuleMediaType(group.MediaType)
@@ -138,7 +139,7 @@ func arrLibraryRuleSources(lib core.Library, byID map[core.LibraryID]core.Librar
 			media = string(lib.MediaType)
 		}
 		if lib.MediaType == "" || media == string(lib.MediaType) {
-			visit(group.Rules, media)
+			visit(group.Rules, media, group.Action == "show")
 		}
 	}
 	return sources

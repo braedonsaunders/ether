@@ -199,14 +199,18 @@ func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sq
 	if err != nil {
 		return nil, err
 	}
-	// SQLite starts an immediate transaction. Postgres locks the one show
-	// whose cross-order identities are being reconciled.
-	query := `SELECT key FROM catalog_titles WHERE key=? AND type='show'`
+	// SQLite starts an immediate transaction. PostgreSQL takes the same
+	// parent lock as canonical writes before changing the order projections.
 	if store.DialectOf(c.db) == store.Postgres {
-		query += " FOR UPDATE"
+		var locked int64
+		locked, err = store.LockCatalogueShows(ctx, tx, []int64{int64(show)}, nil)
+		if err == nil && locked == 0 {
+			err = core.ErrNotFound
+		}
+	} else {
+		var key core.RatingKey
+		err = tx.QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE key=? AND type='show'`, show).Scan(&key)
 	}
-	var key core.RatingKey
-	err = tx.QueryRowContext(ctx, query, show).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = core.ErrNotFound
 	}

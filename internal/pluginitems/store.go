@@ -316,7 +316,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 				if err := plugins.ValidateMediaKindsUpgrade([]plugins.MediaKindMeta{queued}, []plugins.MediaKindMeta{decl}); err != nil && !replaceContents {
 					return KindRecord{}, ErrKindRebuildPending
 				}
-				if err := queueKindRebuild(ctx, tx, pluginID, decl.Key, string(declJSON)); err != nil {
+				if err := s.queueKindRebuild(ctx, tx, pluginID, decl.Key, string(declJSON)); err != nil {
 					return KindRecord{}, err
 				}
 			}
@@ -335,7 +335,7 @@ func (s *Service) upsertKindLocked(ctx context.Context, pluginID string, library
 					if !replaceContents {
 						return KindRecord{}, upgErr
 					}
-					if err := queueKindRebuild(ctx, tx, pluginID, decl.Key, string(declJSON)); err != nil {
+					if err := s.queueKindRebuild(ctx, tx, pluginID, decl.Key, string(declJSON)); err != nil {
 						return KindRecord{}, err
 					}
 					s.invalidateKindCache(pluginID, decl.Key, core.LibraryID(oldLibID))
@@ -847,6 +847,9 @@ func (s *Service) upsertItemsWithUndoLocked(ctx context.Context, pluginID, kindK
 	}
 	if notifyStats && totalItems > 0 {
 		s.noteLibraryItems(kind.LibraryID, totalItems, false)
+	}
+	if markOK && !pin && kind.Decl.Sync.Mode == plugins.KindSyncPush && s.onPushWrite != nil {
+		s.onPushWrite(ctx, kind.LibraryID)
 	}
 	return stats, undo, nil
 }
@@ -2985,6 +2988,9 @@ func (s *Service) deleteItemsLocked(ctx context.Context, pluginID, kindKey strin
 		return err
 	}
 	s.forgetPinnedRefs(refs)
+	if bumpGen && kind.Decl.Sync.Mode == plugins.KindSyncPush && s.onPushWrite != nil {
+		s.onPushWrite(ctx, kind.LibraryID)
+	}
 	return nil
 }
 
@@ -3645,7 +3651,7 @@ func (s *Service) PurgeKind(ctx context.Context, pluginID, kindKey string) error
 	if err := s.purgeKindTx(ctx, tx, pluginID, kindKey, core.LibraryID(libID)); err != nil {
 		return err
 	}
-	if err := commitCatalogueChange(ctx, tx, true); err != nil {
+	if err := commitCatalogueChange(ctx, tx, store.DialectOf(s.db), true); err != nil {
 		return err
 	}
 	s.invalidateKindCache(pluginID, kindKey, core.LibraryID(libID))
@@ -3682,6 +3688,21 @@ func (s *Service) PurgePlugin(ctx context.Context, pluginID string) error {
 	}
 	defer tx.Rollback()
 
+	d := store.DialectOf(s.db)
+	libraries, err := shelfLibraryIDs(ctx, tx, `SELECT library_id FROM plugin_kinds WHERE plugin_id=?
+		UNION SELECT library_id FROM plugin_items WHERE plugin_id=? ORDER BY library_id`, pluginID, pluginID)
+	if err != nil {
+		return err
+	}
+	for _, library := range libraries {
+		if err := lockFieldPresence(ctx, tx, d == store.Postgres, library); err != nil {
+			return err
+		}
+	}
+	if err := lockShelfLibraries(ctx, tx, d, libraries); err != nil {
+		return err
+	}
+
 	for _, k := range kinds {
 		if err := s.purgeKindTx(ctx, tx, pluginID, k.KindKey, k.LibraryID); err != nil {
 			return err
@@ -3692,7 +3713,7 @@ func (s *Service) PurgePlugin(ctx context.Context, pluginID string) error {
 		return err
 	}
 
-	if err := commitCatalogueChange(ctx, tx, true); err != nil {
+	if err := commitCatalogueChange(ctx, tx, store.DialectOf(s.db), true); err != nil {
 		return err
 	}
 	s.invalidatePluginKindCache(pluginID)
@@ -3717,6 +3738,24 @@ func (s *Service) purgeKindTx(ctx context.Context, tx *sql.Tx, pluginID, kindKey
 	if kindKey == "" {
 		whereItems = `plugin_id = ?`
 		args = []any{pluginID}
+	}
+
+	libraries, err := shelfLibraryIDs(ctx, tx, "SELECT library_id FROM plugin_kinds WHERE "+whereItems+" ORDER BY library_id", args...)
+	if err != nil {
+		return err
+	}
+	if err := lockShelfLibraries(ctx, tx, store.DialectOf(s.db), libraries); err != nil {
+		return err
+	}
+	for _, library := range libraries {
+		for _, table := range []string{"plugin_shelf_admission_viewer", "plugin_shelf_admission_recording_viewer"} {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE library_id=?", library); err != nil {
+				return err
+			}
+		}
+		if err := pruneShelfAdmissionRows(ctx, tx, library); err != nil {
+			return err
+		}
 	}
 
 	// Delete watch-state rows for the plugin's RatingKeys by seq range when

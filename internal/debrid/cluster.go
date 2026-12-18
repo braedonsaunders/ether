@@ -869,9 +869,42 @@ func (s *Service) claimReuse(ctx context.Context, e *entry, hash string) (func()
 }
 
 func guardDispatch(ctx context.Context) error {
+	// An admitted Keep add takes its ticket's one add slot before any claim
+	// write: a second add, or a context that is no longer the admitted
+	// add's, is refused and the first send's evidence stays as it is.
+	t := keepTicketOf(ctx)
+	if t != nil {
+		if err := t.claimAdd(ctx); err != nil {
+			return err
+		}
+	}
 	g := clusterGuard(ctx)
 	if g.reconciling() && !g.unreconcile(ctx) {
+		if t != nil {
+			t.releaseAdd()
+		}
 		return errKeepUnconfirmed
+	}
+	if t != nil && g != nil && !strings.HasPrefix(g.token, "keep/") {
+		// In a cluster an admitted add leaves only under its own add claim
+		// (a remembered id, a plugin's included): never with none.
+		t.releaseAdd()
+		return t.deny(errKeepNoClaim)
+	}
+	if t != nil {
+		// The checks first, so Authorize is not spent on an add that cannot
+		// leave; Authorize before the sent claim, so no claim says sent
+		// while the caller decides. The sent claim's write is conditional
+		// on this node's own claim, so it is also the last database
+		// ownership check: keepLastCheck after it reads memory only, and
+		// beginDispatch is the commit.
+		if err := t.localChecks(ctx); err != nil {
+			t.releaseAdd()
+			return err
+		}
+		if err := t.authorizeAdd(ctx, t.dispatch(ctx)); err != nil {
+			return err
+		}
 	}
 	if err := guardClaim(ctx, g); err != nil {
 		return err

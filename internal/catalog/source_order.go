@@ -216,7 +216,7 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 		return core.ErrNotFound
 	}
 	if order == (core.EpisodeOrder{}) {
-		_, err := c.db.ExecContext(ctx, `DELETE FROM catalog_episode_order WHERE show_key=?`, show)
+		_, err := c.execTitleUpdate(ctx, nil, []int64{int64(show)}, `DELETE FROM catalog_episode_order WHERE show_key=?`, show)
 		if err == nil {
 			c.writeGen.Add(1)
 		}
@@ -236,7 +236,7 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	if _, err := c.ensureOrderManifest(ctx, t, order); err != nil {
 		return err
 	}
-	_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?,?,?)
+	_, err = c.execTitleUpdate(ctx, nil, []int64{int64(show)}, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?,?,?)
  ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind`, show, order.Source, order.Kind)
 	if err == nil {
 		c.hasEpisodeLayouts.Store(true)

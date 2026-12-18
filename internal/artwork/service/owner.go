@@ -97,6 +97,11 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 			return err
 		}
 		defer tx.Rollback()
+		if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+			if _, err := store.LockCatalogueShows(ctx, tx, nil, []int64{int64(req.Item)}); err != nil {
+				return err
+			}
+		}
 		bits := map[string]int{frontend.ImagePoster: core.ManualPoster, frontend.ImageBackdrop: core.ManualBackdrop, frontend.ImageLogo: core.ManualLogo, frontend.ImageStill: core.ManualStill}
 		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork | ? WHERE key=? AND (manual_type<>'' OR type='episode' AND ?='still')`, bits[kind], req.Item, kind)
 		if err != nil {

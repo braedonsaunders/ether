@@ -34,6 +34,7 @@ const (
 	TypeLiveProviderAuth     = "livetv.provider_auth"
 	TypeLiveProviderLimit    = "livetv.provider_limit"
 	TypeLiveGuide            = "livetv.guide"
+	TypeLibrarySourceMissing = "library.source_missing"
 	TypeLibrarySync          = "library.sync"
 	TypeMetadata             = "library.metadata"
 	TypePluginHealth         = "plugin.health"
@@ -156,6 +157,7 @@ var (
 	liveLimitSummaryBare    = def("livetv.provider_limit.summary_no_max", "Every channel {name} lets you watch at once was in use, so another channel couldn't start.")
 	guideSummary            = def("livetv.guide.summary", "Ether couldn't download new guide data from {name}. Viewers may see old or missing programmes.")
 	guideSummaryStale       = defN("livetv.guide.summary_stale", "Ether couldn't download new guide data from {name}. It is {count} hour old. Viewers may see old or missing programmes.", "Ether couldn't download new guide data from {name}. It is {count} hours old. Viewers may see old or missing programmes.")
+	fixOpenLibraries        = def("library.sync.fix.libraries", "Open libraries")
 	metadataHeadline        = defN("library.metadata.headline", "{name} couldn't fill in details for {count} title", "{name} couldn't fill in details for {count} titles")
 	pluginJobSummary        = def("plugin.job.summary", "The {name} plugin's task “{job}” failed more than once.")
 	pluginJobSummaryBare    = def("plugin.job.summary_no_job", "A background task of the {name} plugin failed more than once.")
@@ -476,6 +478,11 @@ var catalog = map[string]spec{
 		alreadyDone: []template{def("livetv.guide.done.kept", "Kept showing the last guide it had"), doneTryAgain},
 		fixes:       []fixSpec{link(def("livetv.guide.fix.guide_data", "Open guide data"), "/livetv/guide-data")},
 	},
+	TypeLibrarySourceMissing: {severity: Warning,
+		headline: fixed(def("library.source_missing.headline", "{name} is missing a Radarr or Sonarr connection")),
+		summary:  fixed(def("library.source_missing.summary", "Ether can't get titles from that connection for this library.")),
+		fixes:    []fixSpec{link(fixOpenLibraries, "/libraries")},
+	},
 	TypeLibrarySync: {severity: Warning,
 		headline: fixed(def("library.sync.headline", "{name} couldn't be updated")),
 		summary:  fixed(def("library.sync.summary", "Ether tried to update {name} and it failed. New titles won't appear until an update works.")),
@@ -483,7 +490,7 @@ var catalog = map[string]spec{
 			def("library.sync.done.kept", "Kept everything already in the library"),
 			def("library.sync.done.next_update", "Will try again on the next update"),
 		},
-		fixes: []fixSpec{link(def("library.sync.fix.libraries", "Open libraries"), "/libraries")},
+		fixes: []fixSpec{link(fixOpenLibraries, "/libraries")},
 	},
 	TypeMetadata: {severity: Info, quiet: 24 * time.Hour,
 		headline: counted(metadataHeadline, titleCount),

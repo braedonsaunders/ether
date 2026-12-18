@@ -272,6 +272,15 @@ func WithoutSQLiteWriterWait(ctx context.Context) context.Context {
 	return context.WithValue(ctx, noSQLiteWriterWaitKey{}, true)
 }
 
+type sqliteWriterTurnKey struct{}
+
+// WithSQLiteWriterTurn keeps an independent background write in the FIFO
+// queue until it gets a turn or its owner cancels. SQLite still enforces its
+// native busy timeout for contention from other processes.
+func WithSQLiteWriterTurn(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sqliteWriterTurnKey{}, true)
+}
+
 func (g *writeGate) acquire(ctx context.Context) error {
 	start := time.Now()
 	select {
@@ -290,8 +299,13 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
 	g.mu.Unlock()
-	t := time.NewTimer(wait)
-	defer t.Stop()
+	var deadline <-chan time.Time
+	var timer *time.Timer
+	if ctx.Value(sqliteWriterTurnKey{}) == nil {
+		timer = time.NewTimer(wait)
+		defer timer.Stop()
+		deadline = timer.C
+	}
 	for {
 		select {
 		case g.slot <- struct{}{}:
@@ -314,12 +328,12 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		case <-ctx.Done():
 			g.logHolder(time.Since(start))
 			return writerWaitError(ctx.Err())
-		case <-t.C:
+		case <-deadline:
 			g.mu.Lock()
 			rem := g.queueRemainingLocked()
 			g.mu.Unlock()
 			if rem > 0 {
-				t.Reset(rem)
+				timer.Reset(rem)
 				continue
 			}
 			g.logHolder(time.Since(start))

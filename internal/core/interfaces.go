@@ -786,6 +786,13 @@ type SmartPlaylists interface {
 	CreateSmartPlaylist(ctx context.Context, userID int64, title, uri string) (*Playlist, error)
 }
 
+type HomePlaylistCard struct {
+	Playlist Playlist
+	Count    int
+	Duration int64
+	Audio    bool
+}
+
 type Playlists interface {
 	List(ctx context.Context, userID int64) ([]Playlist, error)
 	Get(ctx context.Context, userID int64, key RatingKey) (*Playlist, error)

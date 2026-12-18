@@ -549,6 +549,11 @@ func (c *Catalog) IncludeTitle(ctx context.Context, key core.RatingKey) (Browsab
 		c.configUpdateMu.Unlock()
 		return BrowsabilityStatus{}, err
 	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		_ = tx.Rollback()
+		c.configUpdateMu.Unlock()
+		return BrowsabilityStatus{}, err
+	}
 	if err = tx.Commit(); err != nil {
 		c.configUpdateMu.Unlock()
 		return BrowsabilityStatus{}, err
@@ -603,6 +608,11 @@ func (c *Catalog) RemoveInclude(ctx context.Context, key core.RatingKey) (Browsa
 			c.configUpdateMu.Unlock()
 			return BrowsabilityStatus{}, err
 		}
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		_ = tx.Rollback()
+		c.configUpdateMu.Unlock()
+		return BrowsabilityStatus{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		c.configUpdateMu.Unlock()

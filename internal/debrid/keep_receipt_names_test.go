@@ -2,6 +2,7 @@ package debrid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -28,7 +29,7 @@ func TestKeepReceiptNamesNoLink(t *testing.T) {
 				return true
 			})
 			s := keepAll(f.service(nil, nil))
-			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 			if r.Chosen != (KeepReceiptFile{c.want, 2000000000}) || r.ItemID != "77" || r.Outcome != KeepReady || err != nil {
 				t.Fatalf("receipt %+v, %v", r, err)
 			}
@@ -50,7 +51,7 @@ func TestKeepReceiptNoItemID(t *testing.T) {
 		return true
 	})
 	s := keepAll(f.service(nil, nil))
-	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if !r.Sent || r.Outcome != KeepUncertain || r.ItemID != "" || err != nil {
 		t.Fatalf("an answer without an id: receipt %+v, %v", r, err)
 	}
@@ -66,7 +67,7 @@ func TestKeepReceiptReusedPending(t *testing.T) {
 		t.Run(row.kind, func(t *testing.T) {
 			var last KeepReceipt
 			runParity(t, row, false, func(ctx context.Context, s *Service, id string, req KeepAdd) error {
-				r, err := s.AcquireForKeep(ctx, id, req)
+				r, err := s.AcquireForKeep(ctx, id, keepAuthorized(req))
 				last = r
 				return err
 			})
@@ -77,20 +78,20 @@ func TestKeepReceiptReusedPending(t *testing.T) {
 	}
 }
 
-// A Real-Debrid item found listed, chosen, gone at its selection and added
-// again as another item: the receipt names the new item, with the claim of
-// the add that made it.
-func TestKeepReceiptReaddedItem(t *testing.T) {
+// A Real-Debrid item found listed (not created by the add) is not
+// selected: the selection is refused before it leaves, nothing is added,
+// and the receipt names no item and none of its files.
+func TestKeepReceiptListedItemNotSelected(t *testing.T) {
 	var last KeepReceipt
+	var lastErr error
 	runParity(t, parityRow{kind: "realdebrid", download: true, files: []string{"Film.mkv"}, states: []string{"waiting_files_selection", "downloading"}, special: "regone"}, false,
 		func(ctx context.Context, s *Service, id string, req KeepAdd) error {
-			r, err := s.AcquireForKeep(ctx, id, req)
-			last = r
-			return err
+			last, lastErr = s.AcquireForKeep(ctx, id, keepAuthorized(req))
+			return lastErr
 		})
-	if !last.Sent || last.Outcome != KeepPending || last.ItemID != "78" || last.Chosen != (KeepReceiptFile{}) ||
-		last.ClaimID == "" || last.Origin != originCreated {
-		t.Fatalf("re-added item: receipt %+v", last)
+	if last.Sent || last.Outcome != KeepUnsent || last.ItemID != "" || last.Chosen != (KeepReceiptFile{}) ||
+		!errors.Is(lastErr, ErrKeepDenied) || !errors.Is(lastErr, errKeepSelectOwner) {
+		t.Fatalf("listed item: receipt %+v, %v", last, lastErr)
 	}
 }
 
@@ -116,7 +117,7 @@ func TestKeepInventoryCredential(t *testing.T) {
 	if len(invs) != 1 || invs[0].CredentialFP == "" || invs[0].CredentialFP != s.active()[0].accountFP() {
 		t.Fatalf("inventories %+v", invs)
 	}
-	r, _ := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true})
+	r, _ := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 	if r.CredentialFP != invs[0].CredentialFP {
 		t.Fatalf("receipt %q, inventory %q", r.CredentialFP, invs[0].CredentialFP)
 	}

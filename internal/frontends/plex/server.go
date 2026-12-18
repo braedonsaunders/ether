@@ -96,9 +96,6 @@ type Deps struct {
 	// TracePlayback logs HLS/transcode requests when ETHER_TRACE_PLAYBACK=1.
 	// It does not change responses.
 	TracePlayback bool
-	// HomeFirstPaintBudget bounds how long a cold Home request waits for
-	// rows. Zero uses frontend.HomeFirstPaintBudget.
-	HomeFirstPaintBudget time.Duration
 }
 
 type runtimeState struct {
@@ -155,7 +152,7 @@ type Server struct {
 
 	activityMu            sync.Mutex
 	activities            map[string]recordedActivity
-	hubCandidates         flight.Group[hubCandidateKey, []hubSpec]
+	hubCandidates         flight.Group[hubCandidateKey, hubCandidateResult]
 	emittedHubMu          sync.Mutex
 	emittedHubs           map[string]emittedHub
 	emittedHubBytes       int
@@ -174,7 +171,6 @@ type Server struct {
 	plexEncoderMu     sync.RWMutex
 	plexEncoder       SegmentedEncoder
 	homeSharedMu      sync.Mutex
-	homeShared        map[string]*homeSharedEntry
 	hubCandidateCache *lru.Cache[hubCandidateKey, hubCandidateSnapshot]
 	shelfRefMu        sync.Mutex
 	shelfRefs         map[string]shelfRef
@@ -736,8 +732,6 @@ func (s *Server) attachExperienceLocked(exp frontend.Experience, curSvc *hostSer
 		if _, hasRev, _ := exp.HomeRevision(s.ctx, nil); hasRev {
 			hc := newHomeCache()
 			s.homePtr.Store(hc)
-			s.wg.Add(1)
-			go s.homeRefresher()
 		}
 	}
 	secs := s.buildSections()
@@ -942,9 +936,6 @@ func (s *Server) Close() error {
 		s.guidResolveClosed = true
 		s.guidResolveMu.Unlock()
 		s.pauseDownloads(true)
-		if home != nil {
-			home.work.Wait()
-		}
 		s.liveDiscovery.mu.Lock()
 		s.liveDiscovery.closed = true
 		if s.liveDiscovery.idleTimer != nil {

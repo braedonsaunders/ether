@@ -77,6 +77,24 @@ func (c *Catalog) RecordPlayableEpisodes(ctx context.Context, keys []core.Rating
 		return err
 	}
 	defer tx.Rollback()
+	if store.DialectOf(c.db) == store.Postgres {
+		shows := make([]int64, 0, len(stored)+len(episodes))
+		for _, episode := range stored {
+			shows = append(shows, int64(episode.ShowKey))
+		}
+		for _, key := range episodes {
+			if !key.Allocated() {
+				shows = append(shows, int64(core.ShowKey(key.TMDB())))
+			}
+		}
+		titleKeys := make([]int64, 0, len(targets))
+		for _, key := range targets {
+			titleKeys = append(titleKeys, int64(key))
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, shows, titleKeys); err != nil {
+			return err
+		}
+	}
 
 	const batch = 500
 	var changed int64

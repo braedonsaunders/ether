@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -264,7 +265,6 @@ func (s *Server) renderHubWithVisibility(ctx context.Context, pr *Request, hs hu
 // hubRender holds the selected page and its wire projection. Keeping these
 // separate lets a screen load the facts for its pages before painting them.
 type hubRender struct {
-	homeID           string
 	titles           []frontend.Title
 	total            int
 	paint            func(context.Context) model.Hub
@@ -699,16 +699,17 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 			order := s.episodeOrderList(withStoredPolicy(ctx), pr, ordered, false)
 			batch.episodeOrder = &order
 		}
-		batch.leaves = s.prefetchHubLeafCounts(ctx, pr, all)
-		batch.projectedLeaves = s.projectedLeafCounts(ctx, pr, all)
+		if !buildingHomeScreen(ctx) {
+			batch.leaves = s.prefetchHubLeafCounts(ctx, pr, all)
+			batch.projectedLeaves = s.projectedLeafCounts(ctx, pr, all)
+		}
 		ctx = s.withHubVersionPage(ctx, pr, all)
 		ctx = s.withStoredKindMedia(ctx, pr, all)
 		ctx = s.host.WithReleaseSummaryPage(ctx, all, s.now())
 		ctx = s.withOwnerArtworkPage(ctx, all)
 		s.preloadUltraBlur(ctx, all)
 		if buildingHomeScreen(ctx) {
-			ctx = s.withSpokenBookPage(ctx, pr, all)
-			batch.spokenCounts = s.spokenAlbumCounts(ctx, pr, all)
+			ctx, batch.spokenCounts = s.homeSpokenFacts(ctx, pr, all)
 			batch.spokenPrepared = true
 		}
 		batch.state = s.stateFor(ctx, pr, watch)
@@ -929,12 +930,6 @@ const (
 
 // continueHub builds a Continue Watching hub.
 func (s *Server) continueHub(ctx context.Context, pr *Request, v cwVariant, sec Section, count int) hubSpec {
-	return readHomeRow(ctx, func(ctx context.Context) hubSpec {
-		return s.readContinueHub(ctx, pr, v, sec, count)
-	})
-}
-
-func (s *Server) readContinueHub(ctx context.Context, pr *Request, v cwVariant, sec Section, count int) hubSpec {
 	// Continue Watching is PMS's OnDeck, bounded by its OnDeckLimit: a
 	// row or page asking for more answers the whole bounded deck.
 	bounded := count >= plexOnDeckLimit
@@ -1038,18 +1033,6 @@ func (s *Server) readContinueHub(ctx context.Context, pr *Request, v cwVariant, 
 }
 
 func (s *Server) recentlyAddedHub(ctx context.Context, pr *Request, sec Section, count int) (hubSpec, error) {
-	type result struct {
-		spec hubSpec
-		err  error
-	}
-	row := readHomeRow(ctx, func(ctx context.Context) result {
-		spec, err := s.readRecentlyAddedHub(ctx, pr, sec, count)
-		return result{spec, err}
-	})
-	return row.spec, row.err
-}
-
-func (s *Server) readRecentlyAddedHub(ctx context.Context, pr *Request, sec Section, count int) (hubSpec, error) {
 	var (
 		items []frontend.Title
 		more  bool
@@ -1182,20 +1165,17 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	var hubs []frontend.Hub
 	outcome := homeComplete
 	if s.recommender() != nil {
-		frontend.SetHomeBuildStage(ctx, "recommendations")
 		var err error
 		hubs, err = s.recommendHome(ctx, pr, hc, s.saferFetchCount(pr.User, candidateCount))
 		if err != nil {
 			s.log.Warn("home hubs", "err", err)
 		}
-		outcome = homeRecommendationOutcome(hubs, err)
+		outcome = homeRecommendationOutcome(err)
 	}
 	selection := selectHomeHubs(q)
 	selected := selection.identifiers
 	if source, ok := s.recommender().(collectionCardHubSource); ok {
-		hubs = append(hubs, readHomeRow(ctx, func(ctx context.Context) []frontend.Hub {
-			return source.CollectionCardHubs(ctx, pr.User, hc, count)
-		})...)
+		hubs = append(hubs, source.CollectionCardHubs(ctx, pr.User, hc, count)...)
 	}
 	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
 	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
@@ -1248,8 +1228,6 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		ids = append(ids, spec.ID)
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
-	// Optional producers also run through the row budget. Interim layouts
-	// can use these completed rows without repeating their reads.
 	var playlist model.Hub
 	var hasPlaylist bool
 	var live []model.Hub
@@ -1336,30 +1314,23 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		})
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
-	publish := func(rows []model.Hub) { publishHomeRows(ctx, assemble(rows)) }
-	paintedRows := s.paintHomePages(ctx, pr, pages, publish)
-	frontend.SetHomeBuildStage(ctx, "playlists")
+	paintedRows := s.paintHomePages(ctx, pr, pages)
 	playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
-	if hasPlaylist && frontend.FullHomeBuild(ctx) {
-		publish(paintedRows)
+	var err error
+	live, err = s.liveHomeRows(r.WithContext(ctx), count)
+	if err != nil {
+		return homeBuild{mc: mc, err: err}
 	}
-	frontend.SetHomeBuildStage(ctx, "Live now")
-	live = s.budgetedHomeLiveRows(ctx, r, count)
 	return assemble(paintedRows)
 }
 
-// homeRecommendationOutcome distinguishes a failed read from a model that
-// returned only its Continue Watching placeholder or has no rows ready yet.
-func homeRecommendationOutcome(hubs []frontend.Hub, err error) homeOutcome {
+// Empty recommendation publications are valid. Their next revision
+// invalidates the screen when new data is committed.
+func homeRecommendationOutcome(err error) homeOutcome {
 	if err != nil {
 		return homeFailed
 	}
-	for _, h := range hubs {
-		if h.ID != "home.continue" {
-			return homeComplete
-		}
-	}
-	return homeProvisional
+	return homeComplete
 }
 
 // hubContext is the personalization context of a hubs request: the
@@ -1377,15 +1348,7 @@ func (s *Server) hubContext(pr *Request, section int) frontend.HubContext {
 // recommendHome asks for Home rows, with the request context when the
 // recommender adapts to it.
 func (s *Server) recommendHome(ctx context.Context, pr *Request, hc frontend.HubContext, count int) ([]frontend.Hub, error) {
-	type result struct {
-		hubs []frontend.Hub
-		err  error
-	}
-	row := readHomeRow(ctx, func(ctx context.Context) result {
-		hubs, err := (s.exp().NewHomeSelection(frontend.HomeSelectionOptions{Source: s.recommender(), Visibility: s.visibilityCtx(ctx), Restricted: s.viewerRestricted(pr.User)})).Rows(ctx, pr.User, hc, "", count)
-		return result{hubs, err}
-	})
-	return row.hubs, row.err
+	return (s.exp().NewHomeSelection(frontend.HomeSelectionOptions{Source: s.recommender(), Visibility: s.visibilityCtx(ctx), Restricted: s.viewerRestricted(pr.User)})).Rows(ctx, pr.User, hc, "", count)
 }
 
 func (s *Server) recommendSection(ctx context.Context, pr *Request, t frontend.MediaType, hc frontend.HubContext, count int) ([]frontend.Hub, error) {
@@ -1393,15 +1356,7 @@ func (s *Server) recommendSection(ctx context.Context, pr *Request, t frontend.M
 }
 
 func (s *Server) recommendSectionFor(ctx context.Context, pr *Request, sec Section, hc frontend.HubContext, count int) ([]frontend.Hub, error) {
-	type result struct {
-		hubs []frontend.Hub
-		err  error
-	}
-	row := readHomeRow(ctx, func(ctx context.Context) result {
-		hubs, err := (s.exp().NewHomeSelection(frontend.HomeSelectionOptions{Source: s.recommender(), Visibility: s.sectionVisibility(ctx, sec), Restricted: s.viewerRestricted(pr.User)})).Rows(ctx, pr.User, hc, sec.Type, count)
-		return result{hubs, err}
-	})
-	return row.hubs, row.err
+	return (s.exp().NewHomeSelection(frontend.HomeSelectionOptions{Source: s.recommender(), Visibility: s.sectionVisibility(ctx, sec), Restricted: s.viewerRestricted(pr.User)})).Rows(ctx, pr.User, hc, sec.Type, count)
 }
 
 // warmBrowseLink opens at most one already-visible playable after the hub
@@ -1452,21 +1407,29 @@ func firstBrowseWarmKey(rows []model.Hub) (frontend.RatingKey, bool) {
 }
 
 func (s *Server) playlistsHubProjection(ctx context.Context, pr *Request, count int) (model.Hub, frontend.Row, bool) {
-	type result struct {
-		hub model.Hub
-		row frontend.Row
-		ok  bool
-	}
-	projected := readHomeRow(ctx, func(ctx context.Context) result {
-		h, row, ok := s.readPlaylistsHubProjection(ctx, pr, count)
-		return result{h, row, ok}
-	})
-	return projected.hub, projected.row, projected.ok
+	return s.readPlaylistsHubProjection(ctx, pr, count)
 }
 
 func (s *Server) readPlaylistsHubProjection(ctx context.Context, pr *Request, count int) (model.Hub, frontend.Row, bool) {
 	if pr.User == nil || s.playlists() == nil {
 		return model.Hub{}, frontend.Row{}, false
+	}
+	if items, cards, more, indexed := s.homePlaylistCards(ctx, pr, Section{}, count); indexed {
+		h := model.Hub{Key: "/playlists/all?type=15&sort=lastViewedAt:desc&playlistType=video,audio",
+			Title: rowtext.Label("Recent Playlists").Render(pr.RowLocale, "Recent Playlists"), Type: "playlist",
+			HubIdentifier: "home.playlists", Context: "hub.home.playlists", More: more, Style: "shelf",
+			Promoted: model.Ptr(true), Metadata: items, Size: len(items)}
+		row := frontend.Row{ID: h.HubIdentifier, Title: "Recent Playlists", Purpose: frontend.RowPurpose("playlist"), Style: "shelf", Promoted: true, More: more}
+		keys := make([]string, 0, len(items))
+		for _, item := range items {
+			keys = append(keys, item.RatingKey)
+		}
+		for _, card := range cards {
+			p := card.Playlist
+			row.Entries = append(row.Entries, frontend.RowEntry{Kind: frontend.RowEntryPlaylist, Playlist: &p})
+		}
+		h.HubKey = "/library/metadata/" + strings.Join(keys, ",")
+		return h, row, len(items) > 0
 	}
 	type playlistHeaderReader interface {
 		ListHeaders(context.Context, int64) ([]frontend.Playlist, error)
@@ -1481,7 +1444,7 @@ func (s *Server) readPlaylistsHubProjection(ctx context.Context, pr *Request, co
 		pls, err = s.playlists().List(ctx, pr.User.ID)
 	}
 	if err != nil {
-		frontend.ReportHomeWorkPending(ctx)
+		responseexpiry.Note(ctx, s.now())
 		return model.Hub{}, frontend.Row{}, false
 	}
 	owned := pls[:0:0]
@@ -1509,7 +1472,7 @@ func (s *Server) readPlaylistsHubProjection(ctx context.Context, pr *Request, co
 	if pageFirst && len(pls) > 0 {
 		pls, err = reader.LoadPlaylistMembers(ctx, pr.User.ID, pls)
 		if err != nil {
-			frontend.ReportHomeWorkPending(ctx)
+			responseexpiry.Note(ctx, s.now())
 			return model.Hub{}, frontend.Row{}, false
 		}
 	}
@@ -1687,9 +1650,7 @@ func (s *Server) handleContinueWatchingItems(w http.ResponseWriter, r *http.Requ
 		} else {
 			ctx = withPreferredSections(ctx, ids...)
 		}
-		hs = readHomeRow(ctx, func(ctx context.Context) hubSpec {
-			return s.readGlobalContinueHub(ctx, pr, sec, ids, plexOnDeckLimit)
-		})
+		hs = s.readGlobalContinueHub(ctx, pr, sec, ids, plexOnDeckLimit)
 	} else {
 		hs = s.continueHub(ctx, pr, v, sec, 200)
 		if raw != "" && v != cwSection {
@@ -1749,7 +1710,10 @@ func (s *Server) hubPageTitles(ctx context.Context, pr *Request, items []fronten
 
 // handleHubItems is /hubs/items?identifier=...: one hub with more items.
 func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	var pending atomic.Bool
+	ctx := frontend.WithHomeSourceReporter(r.Context(), s.getHost().ReportHomeSourceFailure)
+	ctx = frontend.WithHomeWorkPending(ctx, func() { pending.Store(true) })
+	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	q := r.URL.Query()
 	id := ""
@@ -1847,6 +1811,9 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	start, _ := pr.window(total)
+	if pending.Load() {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	mc.Size = len(mc.Metadata)
 	mc.SetPage(start, total)
 	if shelfRanked(q, ranked) {
@@ -1858,6 +1825,8 @@ func (s *Server) handleHubItems(w http.ResponseWriter, r *http.Request) {
 
 func pluginShelfErrorStatus(err error) int {
 	switch {
+	case errors.Is(err, context.Canceled):
+		return http.StatusRequestTimeout
 	case errors.Is(err, frontend.ErrNotFound):
 		return http.StatusNotFound
 	case errors.Is(err, frontend.ErrForbidden):

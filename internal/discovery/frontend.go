@@ -44,7 +44,8 @@ type discoveryWatchlist struct {
 }
 
 func (w discoveryWatchlist) Hubs(ctx context.Context, viewer *core.User, limit int, language string) ([]core.Hub, error) {
-	return w.s.Hubs(ctx, viewer, limit, language)
+	scope := frontend.SectionHubScopeFrom(ctx)
+	return w.s.Hubs(watchlist.WithHomeLibrary(watchlist.WithHomeMedia(ctx, scope.Media), scope.Library), viewer, limit, language)
 }
 
 func (w discoveryWatchlist) Contains(ctx context.Context, userID int64, key core.RatingKey) (bool, error) {

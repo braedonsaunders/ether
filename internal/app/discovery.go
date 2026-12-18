@@ -74,6 +74,16 @@ func (a *App) buildDiscovery() {
 			}
 			return a.personalize.WatchlistRows(ctx, viewer)
 		},
+		HomeMembership: func(ctx context.Context, id core.LibraryID) (string, []any, error) {
+			if a.libraries == nil || a.catalog == nil {
+				return "", nil, nil
+			}
+			lib, err := a.libraries.Get(ctx, id)
+			if err != nil {
+				return "", nil, err
+			}
+			return a.catalog.HomeMembershipWhere(libraryScopeFilter(lib, core.Filter{}))
+		},
 		HomeScopes: func(ctx context.Context, viewer *core.User, row core.Row) []watchlist.RowScope {
 			if a.personalize == nil {
 				return nil

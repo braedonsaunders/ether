@@ -217,9 +217,9 @@ CREATE TRIGGER plugin_terms_after_item_sync AFTER INSERT OR UPDATE OF search_tsv
  FOR EACH ROW EXECUTE FUNCTION plugin_refresh_collection_terms();
 `
 
-func (s *Service) rebuildCollectionTerms(ctx context.Context, tx *sql.Tx, id int64) error {
+func rebuildCollectionTerms(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id int64) error {
 	stmt := sqliteCollectionTermsInsert(`r.collection_id=? AND r.live=1`)
-	if store.DialectOf(s.db) == store.Postgres {
+	if dialect == store.Postgres {
 		stmt = pgCollectionTermsInsert(`r.collection_id=? AND r.live=1`)
 	}
 	_, err := tx.ExecContext(ctx, stmt, id)

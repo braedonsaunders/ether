@@ -109,14 +109,9 @@ func (a *App) ensureSystemEvents() *systemEventHooks {
 // wireSystemEvents connects process-wide callbacks across library, viewer,
 // auth, backup, cluster, and system components onto a.eventBus.
 func (a *App) wireSystemEvents() {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
 		return
 	}
-	a.ensureSystemEvents()
-	a.wirePlexWebhooks()
-	a.wireAuditLog()
-	a.wireProblems()
-
 	if a.catalog != nil {
 		a.catalog.SetOnViewerRulesWrite(a.publishViewerPluginShelfAdmission)
 	}
@@ -126,14 +121,22 @@ func (a *App) wireSystemEvents() {
 	if a.safety != nil {
 		a.safety.SetOnPut(a.onSafetyPolicyUpdated)
 	}
+	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
+		a.pluginsRT.pluginitems.SetOnSyncEvent(a.onPluginItemsSyncEvent)
+	}
+	if a.eventBus == nil {
+		return
+	}
+	a.ensureSystemEvents()
+	a.wirePlexWebhooks()
+	a.wireAuditLog()
+	a.wireProblems()
+
 	if a.backups != nil {
 		a.backups.SetOnEvent(a.onBackupEvent)
 	}
 	if a.stats != nil && a.stats.Dashboard() != nil {
 		a.stats.Dashboard().SetOnDeviceRegistered(a.onStatsDeviceRegistered)
-	}
-	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
-		a.pluginsRT.pluginitems.SetOnSyncEvent(a.onPluginItemsSyncEvent)
 	}
 	if a.state != nil {
 		a.closers = append(a.closers, a.state.Subscribe(a.onStateEvent))
@@ -326,7 +329,13 @@ func (a *App) onCatalogSyncEvent(ev catalog.SyncEvent) {
 }
 
 func (a *App) onPluginItemsSyncEvent(ev pluginitems.SyncEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	if ev.Phase == "completed" && ev.LibraryID > 0 {
+		a.publishPluginShelfAdmissionOnSync(context.Background(), core.LibraryID(ev.LibraryID))
+	}
+	if a.eventBus == nil {
 		return
 	}
 	libID := ""
@@ -363,6 +372,9 @@ func (a *App) onPluginItemsSyncEvent(ev pluginitems.SyncEvent) {
 			Trigger:     trigger,
 		}, events.WithSource("pluginitems"))
 	case "completed":
+		if a.personalize != nil && ev.Added+ev.Updated+ev.Removed > 0 {
+			a.personalize.LibraryChanged()
+		}
 		a.publishEvent(events.EventLibrarySyncCompleted, events.LibrarySyncCompletedPayload{
 			LibraryID:   libID,
 			LibraryName: libName,
@@ -582,17 +594,20 @@ func (a *App) onFavoriteEpisodeAired(eps []notify.DetectedEpisode) {
 // --- Viewer & Auth domain emitters ---
 
 func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
 		return
 	}
 	switch ev.Kind {
-	case "access_changed", "share_rules_changed":
+	case "joined", "access_changed", "share_rules_changed":
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
 	case "deactivated":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
 	case "merged":
 		a.removeViewerPluginShelfAdmission(context.Background(), ev.FromViewerID)
 		a.publishViewerPluginShelfAdmission(context.Background(), ev.IntoViewerID)
+	}
+	if a.eventBus == nil {
+		return
 	}
 	switch ev.Kind {
 	case "joined":
@@ -653,10 +668,13 @@ func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 }
 
 func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
 		return
 	}
 	a.publishViewerPluginShelfAdmission(context.Background(), userID)
+	if a.eventBus == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	username := a.lookupUsername(ctx, userID)

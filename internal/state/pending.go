@@ -85,6 +85,9 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	}
 	p.seq++
 	w.seq = p.seq
+	if w.progress.manual() {
+		w.progress.membershipSeq = p.seq
+	}
 	if !ok {
 		p.work.Add()
 	}

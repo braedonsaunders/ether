@@ -47,11 +47,12 @@ func (s *Service) NewEpisodeBatch(o frontend.EpisodeBatchOptions) frontend.Episo
 func (*Service) NewContinueDeck(o frontend.ContinueDeckOptions) frontend.ContinueDeck {
 	return &ContinueDeck{LoadStoredHome: o.LoadStoredHome, Load: o.Load, PrepareOrder: o.PrepareOrder, Order: o.Order, Hydrate: o.Hydrate, Unavailable: o.Unavailable, PrepareAvailability: o.PrepareAvailability, Fallback: o.Fallback}
 }
-func (*Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
+func (s *Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
 	c := Continue{
+		IndexedHome: o.IndexedHome, ownedEpisodeSources: s.ownedEpisodeSources,
 		ShowOnDeck: o.ShowOnDeck, PrepareShowOnDeck: o.PrepareShowOnDeck, PrefetchTitles: o.PrefetchTitles,
 		Filter: o.Filter, State: o.State, Now: o.Now, Grandchildren: o.Grandchildren,
-		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, PreloadRatings: o.PreloadRatings,
+		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, Listed: o.Listed, PrepareVisibility: o.PrepareVisibility, PreloadRatings: o.PreloadRatings,
 		SameDayUnavailable: o.SameDayUnavailable, PrepareAvailability: o.PrepareAvailability, GetTitles: o.GetTitles, SectionAllowed: o.SectionAllowed,
 		OnError: o.OnError, FavoriteShows: o.FavoriteShows, Unrestricted: o.Unrestricted,
 	}

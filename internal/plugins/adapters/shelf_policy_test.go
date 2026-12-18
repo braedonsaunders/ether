@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type shelfViewerPolicy struct {
@@ -124,7 +125,18 @@ func TestPluginShelfBatchAppliesViewerRulesAndPageExclusions(t *testing.T) {
 	if key == 0 {
 		t.Fatal("owner include fixture missing")
 	}
-	if _, err := h.db.ExecContext(ctx, "INSERT INTO catalog_owner_includes(key) VALUES(?)", key); err != nil {
+	tx, err := h.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, "INSERT INTO catalog_owner_includes(key) VALUES(?)", key); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(h.db), key); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
 	if got := newest()[0].Key; got != key {

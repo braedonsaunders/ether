@@ -693,7 +693,7 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		deferredIndex = catalog.ClientSortMigration
 	}
 	databaseOpened := a.startupStep("open database and apply schema updates")
-	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{
+	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(context.WithValue(dbCtx, arrMigrationDirectory{}, opts.DataDir), cfg.Catalog.Language), store.Options{
 		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
 		Logger: a.log.With("component", "store"), MigrationGate: gate,
 		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true, DeferPostgresIndexes: true,
@@ -1085,7 +1085,12 @@ func (a *App) applyConfig(c config.Config) {
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(sources)
+	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
 	a.catalog.UpdateConfig(c.Catalog)
+	if previousShelfPolicy.DigitalOnly != (c.Catalog.ReleaseMode == config.ModeDigital) ||
+		previousShelfPolicy.AllowUpcoming != c.Catalog.ShowUpcomingMovies {
+		a.republishPluginShelfPolicies(context.Background())
+	}
 	previousCache := a.runningCacheConfig()
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()

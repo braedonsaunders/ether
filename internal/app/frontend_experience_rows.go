@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -216,6 +217,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 
 // experienceContinue supplies the shared continue/next-up service with real app dependencies.
 func (a *App) experienceContinue(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility, limit int) ([]core.Title, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {
@@ -229,6 +231,7 @@ func (a *App) experienceContinue(ctx context.Context, viewer *core.User, librari
 }
 
 func (a *App) experienceContinueCandidates(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility) ([]experience.ContinueCandidate, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {

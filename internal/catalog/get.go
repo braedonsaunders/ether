@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1824,7 +1825,12 @@ func (c *Catalog) NextUnwatchedStoredEpisodes(ctx context.Context, uid int64, ep
 	return c.nextStoredEpisodes(ctx, episodes, &uid, nil)
 }
 
-func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.RatingKey, uid *int64, load func(context.Context, []core.RatingKey) ([]core.Title, error)) (map[core.RatingKey]*core.Title, error) {
+// HomeNextEpisodes seeks the next unfinished episode and preserves an active rewatch.
+func (c *Catalog) HomeNextEpisodes(ctx context.Context, userID int64, anchors []core.RatingKey) (map[core.RatingKey]*core.Title, error) {
+	return c.nextStoredEpisodes(ctx, anchors, &userID, nil, true)
+}
+
+func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.RatingKey, uid *int64, load func(context.Context, []core.RatingKey) ([]core.Title, error), allowResume ...bool) (map[core.RatingKey]*core.Title, error) {
 	out := map[core.RatingKey]*core.Title{}
 	if c == nil || c.db == nil {
 		return out, nil
@@ -1843,7 +1849,8 @@ func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.Rating
 	}
 	var anchors map[core.RatingKey]core.Title
 	var choices map[core.RatingKey]showOrder
-	if c.canProjectAlternateOrders() {
+	canProject := c.canProjectAlternateOrders()
+	if canProject || slices.ContainsFunc(keys, core.RatingKey.Allocated) {
 		filter, bind := c.keyMembership("key", false, keys)
 		rows, err := c.scanTitleKeys(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE `+filter, bind...)
 		if err != nil {
@@ -1855,9 +1862,11 @@ func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.Rating
 			shows = append(shows, t.ShowKey)
 			anchors[t.Key] = t
 		}
-		choices, err = c.readShowOrders(ctx, shows)
-		if err != nil {
-			return nil, err
+		if canProject {
+			choices, err = c.readShowOrders(ctx, shows)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	var windows [][]any
@@ -1879,7 +1888,7 @@ func (c *Catalog) nextStoredEpisodes(ctx context.Context, episodes []core.Rating
 	if len(windows) == 0 {
 		return out, nil
 	}
-	candidates, err := c.storedSuccessorWindows(ctx, windows, uid)
+	candidates, err := c.storedSuccessorWindows(ctx, windows, uid, len(allowResume) > 0 && allowResume[0])
 	if err != nil {
 		return nil, err
 	}

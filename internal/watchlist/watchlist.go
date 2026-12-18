@@ -112,11 +112,12 @@ type RowScope struct {
 }
 
 type Options struct {
-	HomeScopes   func(context.Context, *core.User, core.Row) []RowScope
-	Rows         func(context.Context, *core.User) []core.Row
-	User         func(context.Context, int64) (*core.User, error)
-	Availability func(context.Context, *core.Title) (ready, handled bool, err error)
-	OnAdded      func() // wakes the bounded intent consumer after membership commits
+	HomeMembership func(context.Context, core.LibraryID) (string, []any, error)
+	HomeScopes     func(context.Context, *core.User, core.Row) []RowScope
+	Rows           func(context.Context, *core.User) []core.Row
+	User           func(context.Context, int64) (*core.User, error)
+	Availability   func(context.Context, *core.Title) (ready, handled bool, err error)
+	OnAdded        func() // wakes the bounded intent consumer after membership commits
 
 	Community        *plextv.CommunityClient
 	OwnerToken       func(context.Context) (string, error)

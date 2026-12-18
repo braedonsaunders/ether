@@ -12,12 +12,13 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
 const (
-	ClientMaxBytes    = 262144
-	ClientMinInterval = 60 * time.Second
+	ClientMaxBytes    = core.ClientDiagnosticsMaxBytes
+	ClientMinInterval = core.ClientDiagnosticsMinInterval
 )
 
 var ErrInvalidClientReport = errors.New("invalid client diagnostics report")

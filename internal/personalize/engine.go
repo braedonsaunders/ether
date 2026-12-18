@@ -46,6 +46,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
@@ -180,10 +181,9 @@ type Options struct {
 	// it once every dependency the build callbacks read has been constructed.
 	Ready         <-chan struct{}
 	ColdWait      time.Duration // how long a request may wait for the first-ever model (default 1.5s)
-	OwnerRowsWait time.Duration // how long a request may wait for owner rows it has never fetched (default 1.5s)
 	SourceTimeout time.Duration // Trakt and owner collection calls (default 16s)
 	LLMTimeout    time.Duration // LLM themed rows during a build (default 60s)
-	BuildTimeout  time.Duration // one model build (default 3m)
+	BuildTimeout  time.Duration // per model build stage (default 3m)
 	// MinRowItems is the fewest titles an engine row may show (default 12;
 	// negative disables the floor). Continue Watching, Up Next and owner
 	// collections are exempt; Top 10 and smaller requested pages use their cap.
@@ -231,7 +231,6 @@ func (o *Options) defaults() {
 	def(&o.RebuildDebounce, 20*time.Second)
 	def(&o.Retention, 60*24*time.Hour)
 	def(&o.ColdWait, 1500*time.Millisecond)
-	def(&o.OwnerRowsWait, 1500*time.Millisecond)
 	def(&o.SourceTimeout, 10*time.Second)
 	def(&o.LLMTimeout, 60*time.Second)
 	def(&o.BuildTimeout, 3*time.Minute)
@@ -272,18 +271,18 @@ type Engine struct {
 	rec     *recorder
 	loc     *time.Location
 
-	mu           sync.Mutex
-	closed       bool
-	coldDeadline time.Time // non-zero after the first cold-model wait starts
-	models       map[int64]*userModel
-	pageModels   map[int64]pageModel
-	users        map[int64]core.User
-	lastCtx      map[int64]core.HubContext
-	flights      map[int64]*flight
-	work         lifecycle.Activity
-	modelRetries map[int64]time.Time
-	debounce     map[int64]*time.Timer
-	version      uint64
+	mu            sync.Mutex
+	closed        bool
+	coldDeadline  time.Time // non-zero after the first cold-model wait starts
+	models        map[int64]*userModel
+	pageModels    map[int64]pageModel
+	users         map[int64]core.User
+	lastCtx       map[int64]core.HubContext
+	flights       map[int64]*flight
+	work          lifecycle.Activity
+	modelRetries  map[int64]time.Time
+	debounce      map[int64]*time.Timer
+	debounceForce map[int64]bool
 	// pages are the saved Recommendations pages (pages.go); saveMu
 	// serializes page writes.
 	pages         map[core.PageKey]core.RowPage
@@ -292,6 +291,8 @@ type Engine struct {
 	rowKinds      *RowKindRegistry
 	layoutVer     uint64
 	ownerVer      uint64
+	ownerAttempt  uint64
+	ownerProgress uint64
 	owner         map[string]*ownerEntry
 	ownerGood     map[string]ownerGoodEntry
 
@@ -316,20 +317,21 @@ type Engine struct {
 	active      map[playKey]*activePlay
 	closedPlays map[playKey]closedPlay
 
-	statsMu sync.Mutex
-	stats   *statsSnapshot
+	statsMu          sync.Mutex
+	statsBuildMu     sync.Mutex
+	statsInvalidated time.Time
+	statsRefreshAt   time.Time
+	statsLoading     bool
 
 	invalMu sync.Mutex
 	inval   *clusterbus.Invalidator // nil on a standalone server
 
-	actMu         sync.Mutex
-	actAt         time.Time
-	actRes        *activityResult
-	viewerStatsMu sync.RWMutex
-	viewerStats   map[int64]core.ViewerStats
-	// The first cold owner read can wake the scheduler for one retry.
-	viewerStatsWake     chan struct{}
-	viewerStatsWakeOnce sync.Once
+	actMu  sync.Mutex
+	actAt  time.Time
+	actRes *activityResult
+	// Buffered so the first statistics read can wake its background refresh.
+	viewerStatsWake   chan struct{}
+	viewerStatsRepair atomic.Bool
 
 	rk *rankerState // learned ranker (ranker.go); nil when disabled
 
@@ -345,12 +347,14 @@ type Engine struct {
 
 type flight struct {
 	done chan struct{}
+	err  error // read after done closes
 	// started: a worker is building; again: a request arrived after the
 	// build read its inputs, so it must run once more (guarded by e.mu).
 	started, again bool
 	// fresh marks a cold viewer whose owner just saved a taste correction.
 	// Their first Home must see the rebuilt model instead of the generic one.
-	fresh bool
+	fresh       bool
+	requestedAt time.Time
 }
 
 var (
@@ -376,12 +380,12 @@ func New(opts Options) (*Engine, error) {
 		opts: opts, log: opts.Logger, catalog: opts.Catalog, state: opts.State, llm: opts.LLM, trakt: opts.Trakt,
 		store: st, loc: opts.Location, rowKinds: NewRowKindRegistry(),
 		models: map[int64]*userModel{}, users: map[int64]core.User{}, lastCtx: map[int64]core.HubContext{},
-		flights: map[int64]*flight{}, debounce: map[int64]*time.Timer{}, owner: map[string]*ownerEntry{}, ownerGood: map[string]ownerGoodEntry{},
+		flights: map[int64]*flight{}, debounce: map[int64]*time.Timer{}, debounceForce: map[int64]bool{}, owner: map[string]*ownerEntry{}, ownerGood: map[string]ownerGoodEntry{},
 		hubKinds: map[string]string{}, active: map[playKey]*activePlay{}, closedPlays: map[playKey]closedPlay{}, memo: map[memoKey]*memoEntry{},
 		queue: make(chan int64, 1024), events: make(chan state.Event, 4096), deliveries: make(chan deliveredPlay, 256), evSync: make(chan chan struct{}),
 	}
 	if opts.RefreshEvery > 0 {
-		e.viewerStatsWake = make(chan struct{})
+		e.viewerStatsWake = make(chan struct{}, 1)
 	}
 	e.rec = newRecorder(st, e.log, opts.ImpressionBuffer, opts.FlushEvery)
 	var err error
@@ -410,9 +414,6 @@ func New(opts Options) (*Engine, error) {
 	if opts.Events != nil {
 		e.unsub = opts.Events.Subscribe(e.onEvent)
 	}
-	// Seed the shared fallback independently of the periodic refresh. Workers
-	// still wait for Ready before reading the host's dependencies.
-	e.ensureModel(genericID)
 	if opts.RefreshEvery > 0 {
 		e.wg.Add(1)
 		go e.scheduler(e.ctx)
@@ -526,7 +527,7 @@ func (e *Engine) SectionHubs(ctx context.Context, user *core.User, t core.MediaT
 func (e *Engine) Related(ctx context.Context, user *core.User, key core.RatingKey, limit int) ([]core.Hub, error) {
 	ctx, cancel := core.WithDetailRowRead(core.WithCatalogViewer(ctx, user))
 	defer cancel()
-	m := e.readyViewerModel(user)
+	m := e.readyViewerModel(ctx, user)
 	excluded, signature, err := e.exclusions(ctx, user)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -799,29 +800,49 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	p := core.HomePreview{GeneratedAt: e.now(), Context: hc, Rows: []core.HomeRow{}}
 	excluded, exclusionSig, exclusionErr := e.exclusions(ctx, &u)
 	if exclusionErr != nil {
-		if core.HomeWaitsForModel(ctx) {
-			core.ReportHomeWorkPending(ctx)
-		}
 		e.log.Warn("personalize: recommendation exclusions unavailable", "user", u.ID, "err", exclusionErr)
 		return p
 	}
+	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
 	var m, shared *userModel
-	if !wait {
-		m, shared = e.modelForPage(ctx, &u, hc, exclusionSig)
-	} else {
-		m = e.modelFor(ctx, &u, wait)
-		e.mu.Lock()
-		shared = e.models[genericID]
-		e.mu.Unlock()
+	needsModel := pl.needsRecommendationModel(u.ID, hc)
+	if needsModel {
+		if !wait {
+			m, shared = e.modelForPage(ctx, &u, hc, exclusionSig)
+		} else {
+			m = e.modelFor(ctx, &u, wait)
+			e.mu.Lock()
+			shared = e.models[genericID]
+			e.mu.Unlock()
+		}
+		if m == nil {
+			reportRecommendationPending(ctx)
+		}
 	}
 	m, chartVersion := withSharedChart(m, shared)
-	m, libraryCandidates, libraryViewer := e.libraryCandidates(ctx, &u, section, hc, m)
-	if m == nil {
-		return p
+	var libraryCandidates uint64
+	var libraryViewer string
+	if inLibrary && needsModel {
+		m, libraryCandidates, libraryViewer = e.libraryCandidates(ctx, &u, section, hc, m)
 	}
-	stats := e.statsFor(ctx)
+	if m == nil {
+		m = &userModel{user: u, generic: true, taste: &Taste{}}
+	}
+	// Keep the saved placement even when no model is available. The Home
+	// composer fills this slot with the current native continuation items.
+	if !inLibrary && pl.listed[KindContinue] && !slices.ContainsFunc(m.rows, func(row *candRow) bool {
+		return row.kind == KindContinue
+	}) {
+		model := *m
+		model.rows = append(slices.Clone(m.rows), continueRow(nil))
+		m = &model
+	}
+	stats := &statsSnapshot{}
+	if needsModel {
+		stats = e.statsFor(ctx, u.ID)
+	}
 	var inprog []core.WatchStatus
-	if !inLibrary && !m.generic && e.state != nil {
+	if !inLibrary && (!m.generic || wait && pl.listed[KindContinue]) && e.state != nil {
 		var err error
 		inprog, err = reqmemo.Do(ctx, fmt.Sprintf("personalize:in-progress:%p:%d", e, u.ID), func() ([]core.WatchStatus, error) {
 			return e.state.InProgress(ctx, u.ID, 50)
@@ -830,10 +851,10 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			e.log.Debug("personalize: in progress failed", "err", err)
 		}
 	}
-	// Continuation depends on the current watch state, even while the taste
-	// model is reused. Include its ordered identities in the assembly memo.
+	// Next Up follows committed watch state immediately. Plex Home already
+	// supplies its continuation from the indexed native progress path.
 	var nextUp strings.Builder
-	if !inLibrary && u.ID > 0 && e.state != nil {
+	if !core.PublishedCollectionReads(ctx) && !inLibrary && u.ID > 0 && e.state != nil && (needsModel || pl.listed[KindUpNext]) {
 		model := *m
 		model.rows = make([]*candRow, 0, len(m.rows)+1)
 		for _, row := range m.rows {
@@ -855,7 +876,6 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		m = &model
 	}
 	layoutVer := e.layoutVersion()
-	pl := e.planFor(ctx, u.ID, e.sectionFor(section, hc))
 	observe := core.ObserveSkippedRowTitles(ctx)
 	var variants map[string]string
 	if preview, ok := previewKey(ctx); ok && preview == pl.key {
@@ -883,7 +903,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 		lead = e.homeLeadFor(ctx, &u, hc, libraryCardWindow, wait, allow)
 	}
 	key := memoKey{user: u.ID, page: pl.key, section: section, homeScoped: hc.HomeScoped, bucket: hc.Bucket(), day: day, hour: hc.Now.Hour(), limit: limit, model: m.version, chart: chartVersion,
-		libraryCandidates: libraryCandidates, layout: layoutVer, stats: stats.at.UnixNano(), owner: ownerVer, cw: progressSig(inprog), nextUp: nextUp.String(),
+		libraryCandidates: libraryCandidates, layout: layoutVer, stats: int64(stats.revision), owner: ownerVer, cw: progressSig(inprog, wait), nextUp: nextUp.String(),
 		limits: u.MaxContentRating + "|" + fmt.Sprint(u.AllowedLibraries, u.IsOwner) + libraryViewer, intent: intentVer, tuning: tune.key(), exclusions: exclusionSig}
 	// A section is one library: same-type libraries never share an assembly.
 	if inLibrary && hc.SectionID > 0 {
@@ -970,9 +990,6 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			}
 			members, revision, scoped, err := e.opts.LibraryMembers(ctx, key.library, poolKeys)
 			if err != nil {
-				if core.HomeWaitsForModel(ctx) {
-					core.ReportHomeWorkPending(ctx)
-				}
 				e.log.Warn("personalize: library membership unavailable", "library", key.library, "err", err)
 				return p
 			}
@@ -1003,7 +1020,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	assemblyKinds := assembly{plan: pl, section: section}
 	etherSpecs := e.etherCandidateFilters(ctx, &assemblyKinds, m.rows, owner)
-	if ent, ok := e.memoGet(key); ok && !draft && observe == nil && len(etherSpecs) == 0 {
+	if ent, ok := e.memoGet(key); ok && ownerVer >= 0 && !draft && observe == nil && len(etherSpecs) == 0 {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
 		if stableCardWindow {
@@ -1055,7 +1072,7 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 			variants[r.HubID] = r.Title
 		}
 	}
-	if !draft && observe == nil && len(etherSpecs) == 0 {
+	if ownerVer >= 0 && !draft && observe == nil && len(etherSpecs) == 0 {
 		e.memoPut(key, memoEntry{rows: p.Rows, deduped: p.HomeDeduped})
 	}
 	if stableCardWindow {
@@ -1222,19 +1239,21 @@ func (e *Engine) memoPut(k memoKey, ent memoEntry) {
 	e.memo[k] = &memoEntry{rows: rows, deduped: ent.deduped, at: now, bytes: size}
 }
 
-// progressSig summarises Continue Watching for the memo key.
-func progressSig(sts []core.WatchStatus) string {
+// Continue Watching is ordered by recency. Only the Designer preview uses
+// the exact position in its explanation for the row.
+func progressSig(sts []core.WatchStatus, preview bool) string {
 	var b strings.Builder
 	for _, ws := range sts {
 		b.WriteString(ws.Key.String())
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(ws.LastViewedAt.UnixNano(), 36))
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(int64(ws.ViewOffset), 36))
-		b.WriteByte(':')
-		b.WriteString(strconv.FormatInt(int64(ws.Duration), 36))
-		b.WriteByte(':')
-		b.WriteString(strconv.Itoa(ws.ViewCount))
+		if core.ReachedWatchedThreshold(ws.ViewOffset, ws.Duration) {
+			b.WriteByte('!')
+		}
+		if preview {
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(int64(ws.ViewOffset), 36))
+			b.WriteByte(':')
+			b.WriteString(strconv.FormatInt(int64(ws.Duration), 36))
+		}
 		b.WriteByte(',')
 	}
 	return b.String()
@@ -1299,8 +1318,8 @@ func (e *Engine) ownerVersion() uint64 {
 
 // ScoreTitles implements core.PersonalScorer: taste fit blended with
 // quality, roughly -0.7..1 (higher = better fit for this viewer).
-func (e *Engine) ScoreTitles(_ context.Context, user *core.User, titles []core.Title) (map[core.RatingKey]float64, error) {
-	m := e.readyViewerModel(user)
+func (e *Engine) ScoreTitles(ctx context.Context, user *core.User, titles []core.Title) (map[core.RatingKey]float64, error) {
+	m := e.readyViewerModel(ctx, user)
 	if m == nil || m.taste == nil {
 		return nil, nil
 	}

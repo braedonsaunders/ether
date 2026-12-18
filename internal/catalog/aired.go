@@ -118,7 +118,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 	// requests with overlapping subsets of shows. Share tallies per show for
 	// this short-lived request read so subsets never repeat the season/episode scans.
 	if reqmemo.Active(ctx) {
-		memo, err := reqmemo.Do(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
+		memo, err := reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
 			return &airedMemo{
 				now:     now,
 				loaded:  map[core.RatingKey]bool{},
@@ -131,12 +131,12 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		}
 		var missing []core.RatingKey
 		memo.mu.Lock()
+		defer memo.mu.Unlock()
 		for _, k := range showKeys {
 			if !memo.loaded[k] {
 				missing = append(missing, k)
 			}
 		}
-		memo.mu.Unlock()
 		var res airedResult
 		if len(missing) > 0 {
 			res, err = load(memo.now, missing)
@@ -144,7 +144,6 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 				return err
 			}
 		}
-		memo.mu.Lock()
 		for _, k := range missing {
 			memo.loaded[k] = true
 		}
@@ -155,7 +154,6 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			memo.shows[k] = sh
 		}
 		applyAiredResult(items, memo.seasons, memo.shows)
-		memo.mu.Unlock()
 		return nil
 	}
 
@@ -172,7 +170,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 // A cache miss gets its own indexed read and never waits for another build.
 func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, generation uint64) (airedResult, error) {
 	reader := c.metadataReader(ctx)
-	if c.airedCache == nil {
+	if c.airedCache == nil || pageTitleSnapshotsEnabled(ctx) {
 		return queryAiredCounts(ctx, c.db, reader, now, keys, c.indexedBy)
 	}
 	second := now.Unix()

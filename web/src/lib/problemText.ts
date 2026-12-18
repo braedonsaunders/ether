@@ -80,6 +80,8 @@ export const PROBLEM_TEXT: Record<string, (p: Params) => string> = {
   "problems.library.metadata.headline": (p) =>
     tn(count(p), "{name} couldn't fill in details for {count} title", "{name} couldn't fill in details for {count} titles", p),
   "problems.library.metadata.summary": (p) => t("Posters, descriptions or episode lists may be missing because {name} didn't answer.", p),
+  "problems.library.source_missing.headline": (p) => t("{name} is missing a Radarr or Sonarr connection", p),
+  "problems.library.source_missing.summary": (p) => t("Ether can't get titles from that connection for this library.", p),
   "problems.library.sync.done.kept": (p) => t("Kept everything already in the library", p),
   "problems.library.sync.done.next_update": (p) => t("Will try again on the next update", p),
   "problems.library.sync.fix.libraries": (p) => t("Open libraries", p),

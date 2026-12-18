@@ -1,8 +1,10 @@
 package catalog
 
 import (
+	"context"
 	"database/sql"
 	"strconv"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -91,4 +93,47 @@ func (c *Catalog) stepAsideCondition(heldColumn, itemColumn string, f core.Filte
 		args = append(args, keys...)
 	}
 	return cond, args
+}
+
+// HomeMembershipWhere compiles indexed catalogue membership for a caller's
+// correlated point lookup against catalog_titles t.
+func (c *Catalog) HomeMembershipWhere(f core.Filter) (string, []any, error) {
+	return c.browseWhereForCandidates(membershipFilter(f), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+}
+
+// CatchUpTitleAdmission checks a linked guide title and its parent under the
+// indexed viewer predicates. The guide query supplies the outer key expression.
+func (c *Catalog) CatchUpTitleAdmission(ctx context.Context, key string, filters []core.Filter) (string, []any, error) {
+	var conditions []string
+	var args []any
+	for _, f := range filters {
+		f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
+		child := f.Type == core.TypeEpisode || f.Type == core.TypeSeason
+		where, bind, err := c.browseWhereForCandidates(f, child, browseAllTiers, c.config(), c.now().Unix(), false, true)
+		if err != nil {
+			return "", nil, err
+		}
+		if child {
+			rules, ruleArgs := c.browseViewerRules(f)
+			if len(rules) != 0 {
+				where += " AND " + strings.Join(rules, " AND ")
+				bind = append(bind, ruleArgs...)
+			}
+			if f.Type == core.TypeEpisode {
+				where += " AND t.release_known=1 AND t.released_ts<=?"
+				bind = append(bind, c.now().Unix())
+			}
+		}
+		conditions = append(conditions, "("+where+")")
+		args = append(args, bind...)
+	}
+	if len(conditions) == 0 {
+		return "0=1", nil, nil
+	}
+	policy := "(" + strings.Join(conditions, " OR ") + ")"
+	const title = "SELECT 1 FROM catalog_titles t WHERE t.adult=0 AND "
+	return "EXISTS (SELECT 1 FROM catalog_titles linked WHERE linked.key=" + key +
+			" AND EXISTS (" + title + "t.key=linked.key AND " + policy + ")" +
+			" AND (linked.show_key=0 OR EXISTS (" + title + "t.key=linked.show_key AND " + policy + ")))",
+		append(append([]any(nil), args...), args...), nil
 }

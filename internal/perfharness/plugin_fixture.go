@@ -36,8 +36,9 @@ func pluginFixtureDecl() plugins.MediaKindMeta {
 		Levels:  []plugins.KindLevel{{Key: "clip", Label: "Clip", Playable: true}},
 		Fields: []plugins.KindField{
 			{Key: "genre", Type: "string", Label: "Genre", Indexed: true},
+			{Key: "length", Type: "int", Label: "Length", Indexed: true},
 		},
-		Browse: plugins.KindBrowseDecl{Sorts: []string{"title", "year", "rating", "released"}, Facets: []string{"genre"}, Search: true},
+		Browse: plugins.KindBrowseDecl{Sorts: []string{"title", "year", "rating", "released"}, Facets: []string{"length", "genre"}, Search: true},
 		Sync:   plugins.KindSyncDecl{Mode: plugins.KindSyncPull},
 	}
 	decl.Present.Plex = &core.PlexPresentation{Base: "movie"}
@@ -48,8 +49,8 @@ func pluginFixtureDecl() plugins.MediaKindMeta {
 
 // PublishPluginShelfFixture makes the existing plugin fixture visible to
 // frontends during the scaling gate, without a plugin process or sync call.
-func PublishPluginShelfFixture(ctx context.Context, catalog *adapters.KindCatalog, root string) error {
-	_, err := catalog.RegisterHostKind(ctx, adapters.HostKind{
+func PublishPluginShelfFixture(ctx context.Context, catalog *adapters.KindCatalog, root string) (core.Library, error) {
+	return catalog.RegisterHostKind(ctx, adapters.HostKind{
 		PluginID: pluginFixturePluginID,
 		Kind:     pluginFixtureDecl(),
 		Root:     func() string { return root },
@@ -57,14 +58,14 @@ func PublishPluginShelfFixture(ctx context.Context, catalog *adapters.KindCatalo
 			return nil, core.ErrSourceUnavailable
 		},
 	})
-	return err
 }
 
-func fixtureShelfRating(i int) int {
-	if i%8 < 6 {
-		return int(contentrating.Mature)
+func fixtureShelfRating(i, size int) int {
+	// Place the eligible rating bands at the far end of Added and Title rows.
+	if i >= size-max(1, size/125) {
+		return int(contentrating.Parental)
 	}
-	return int(contentrating.Parental)
+	return int(contentrating.Mature)
 }
 
 func fixtureShelfStudio(i int) string {
@@ -170,8 +171,12 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 		sortTitle := fmt.Sprintf("%s %07d", titles[i%len(titles)], i)
 		year := 1970 + (i % 55)
 		rating := float64((i % 100)) / 10
+		released := now - int64(i%365)*86400
+		if i < n/2 || i >= n-max(1, n/125) && i%2 == 0 {
+			released = 0
+		}
 		if err := g.insert("plugin_items", columns, ref, seq, pluginFixturePluginID, pluginFixtureKindKey, pluginFixtureLibraryID, extID,
-			"clip", title, sortTitle, year, rating, 1, now, now, now, now-int64(i%365)*86400, fmt.Sprintf(`{"genre":%q,"studio":%q}`, genres[i%len(genres)], fixtureShelfStudio(i)), fixtureShelfRating(i), trackOrder); err != nil {
+			"clip", title, sortTitle, year, rating, 1, now, now, now, released, fmt.Sprintf(`{"genre":%q,"studio":%q}`, genres[i%len(genres)], fixtureShelfStudio(i)), fixtureShelfRating(i, n), trackOrder); err != nil {
 			return fmt.Errorf("seed plugin item %d: %w", i, err)
 		}
 	}
@@ -193,6 +198,16 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_fields(item_ref,field,v_text,v_fold)
 		SELECT item_ref,'genre',`+genre+`,lower(`+genre+`) FROM plugin_items WHERE library_id=?`, pluginFixtureLibraryID); err != nil {
 		return fmt.Errorf("seed plugin shelf facets: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_fields(item_ref,field,v_int)
+		SELECT item_ref,'length',seq%125+1 FROM plugin_items WHERE library_id=? AND seq>?`,
+		pluginFixtureLibraryID, max(0, n-4000)); err != nil {
+		return fmt.Errorf("seed plugin numeric facet: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag)
+		SELECT ?+seq,'featured clips' FROM plugin_items WHERE library_id=? AND seq>?
+		ON CONFLICT DO NOTHING`, core.PluginKeyOffset, pluginFixtureLibraryID, n-max(1, n/125)); err != nil {
+		return fmt.Errorf("seed plugin share labels: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_item_field_tally(library_id,level,field,v_text,v_lower,v_fold,cnt,rep_ref)

@@ -99,6 +99,11 @@ func playlistLastViewed(pl frontend.Playlist, st frontend.WatchStatus, present b
 
 func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *frontend.Playlist, playlistType string, st frontend.WatchStatus, hasState bool, known map[frontend.RatingKey]frontend.Title) model.Metadata {
 	md := s.playlistMetadataOfType(ctx, pl, playlistType, known)
+	applyPlaylistListingWatch(&md, pl, st, hasState)
+	return md
+}
+
+func applyPlaylistListingWatch(md *model.Metadata, pl *frontend.Playlist, st frontend.WatchStatus, hasState bool) {
 	md.ViewCount = 1
 	md.LastViewedAt = playlistLastViewed(*pl, st, hasState)
 	if playlistHasWatchState(st, hasState) {
@@ -107,7 +112,6 @@ func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *front
 		md.UserRating = st.UserRating
 		md.LastRatedAt = unixOrZero(st.LastRatedAt)
 	}
-	return md
 }
 
 func parsePlaylistQuery(q url.Values, items bool) (playlistQuery, int) {

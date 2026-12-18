@@ -3,6 +3,7 @@ package usenet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -208,7 +209,10 @@ func (r *hedgeRace) wasted(n int64) {
 
 var errHedgeDialSkipped = errors.New("usenet: no spare handshake slot for hedge")
 
-var errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+var (
+	errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+	errPrimaryHedged   = fmt.Errorf("usenet: hedge overtook primary: %w", errBodyRaceSettled)
+)
 
 type hedgeResult struct {
 	part *yenc.Part
@@ -315,7 +319,7 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			primary, primaryErr, timerC = nil, r.err, nil
 		case r := <-hedged:
 			if r.err == nil {
-				pcancelCause(errBodyRaceSettled)
+				pcancelCause(errPrimaryHedged)
 				ok = true
 				return r.part, nil
 			}
@@ -448,6 +452,9 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 		for _, p := range demoteMissed(hint, pools, balanced) {
 			if p == primary || ((p.cfg.Backfill || p.cfg.Metered) && !backfill) || slices.Contains(known, p.key) {
 				continue
+			}
+			if hint != nil && hint.LacksWholeFile(p.key) {
+				continue // the sequential fallback still asks this provider
 			}
 			if p.reserveHedge(minSamples, blocksWindow) {
 				return p
@@ -609,7 +616,9 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		return nil, err
 	}
 	limit := articleDecodeLimit(ctx)
-	part, err := c.BodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
+	part, err := c.bodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)}, func() bool {
+		return ctx.Err() != nil || readCtx.Err() != nil
+	}, p.canDrainBody)
 	return part, articleDecodeError(err, p.o.MaxArticleSize, limit)
 }
 

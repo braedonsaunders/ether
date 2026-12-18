@@ -15,28 +15,36 @@ import (
 func (c *KindCatalog) HydrateShelfArtwork(ctx context.Context, rows []frontend.Row) error {
 	var keys []core.RatingKey
 	for _, row := range rows {
-		for _, title := range row.Items {
+		for _, entry := range row.Entries {
+			if entry.Title == nil {
+				continue
+			}
+			title := entry.Title
 			keys = append(keys, title.Key, title.ParentKey)
 			for _, parent := range title.MediaParents {
 				keys = append(keys, parent.Key)
 			}
 		}
 	}
-	items, err := c.items.GetByKeys(ctx, keys)
+	items, err := c.items.ShelfArtwork(ctx, keys)
 	if err != nil {
 		return err
 	}
 	for i := range rows {
-		for j := range rows[i].Items {
-			title := &rows[i].Items[j]
+		row := &rows[i]
+		visible := make(map[core.RatingKey]core.Title, len(row.Entries))
+		for j := range row.Entries {
+			entry := &row.Entries[j]
+			if entry.Title == nil {
+				continue
+			}
+			title := *entry.Title
 			item, ok := items[title.Key]
-			if !ok {
-				// Stored parts and synthetic playback keys inherit their
-				// artwork from the projected parent.
+			if !ok && (title.SelfChild || title.MediaRole == core.MediaRolePart) {
 				item, ok = items[title.ParentKey]
 			}
 			if ok {
-				pluginitems.ApplyArtwork(title, item.Item)
+				pluginitems.ApplyArtwork(&title, item)
 			}
 			title.MediaParents = slices.Clone(title.MediaParents)
 			for k := range title.MediaParents {
@@ -46,9 +54,16 @@ func (c *KindCatalog) HydrateShelfArtwork(ctx context.Context, rows []frontend.R
 				}
 				if item, ok := items[parent.Key]; ok {
 					var projected core.Title
-					pluginitems.ApplyArtwork(&projected, item.Item)
+					pluginitems.ApplyArtwork(&projected, item)
 					parent.BackdropPath = projected.BackdropPath
 				}
+			}
+			entry.Title = &title
+			visible[title.Key] = title
+		}
+		for j := range row.Items {
+			if title, ok := visible[row.Items[j].Key]; ok {
+				row.Items[j] = title
 			}
 		}
 	}

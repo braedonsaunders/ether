@@ -259,6 +259,11 @@ func (a *App) moveTitleBindings(ctx context.Context, old, next *core.Title, rang
 			return err
 		}
 	}
+	if old.Type == core.TypeShow && dialect == store.Postgres {
+		if _, err := store.LockCatalogueShows(ctx, tx, []int64{int64(old.Key), int64(next.Key)}, nil); err != nil {
+			return err
+		}
+	}
 
 	afterCommit, err := a.rekeyTitleBindings(ctx, tx, old, next, ranges, true)
 	if err != nil {

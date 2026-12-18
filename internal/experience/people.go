@@ -59,6 +59,7 @@ func (s *Service) readPeople(ctx context.Context, viewer *core.User, read func(*
 		return core.ErrNotAvailable
 	}
 	snapshot := *s
+	snapshot.peopleSnapshot = true
 	snapshot.d.Active = func(ctx context.Context, id int64) (*core.User, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err

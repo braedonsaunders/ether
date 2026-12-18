@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -118,6 +120,9 @@ func (b *joinBatch) flush(ctx context.Context, tx *sql.Tx, now int64) error {
 			}
 			delete(changed, k)
 		}
+	}
+	if b.postgres {
+		slices.SortFunc(keys, func(a, b any) int { return cmp.Compare(a.(int64), b.(int64)) })
 	}
 	for start := 0; start < len(keys); start += joinChunk {
 		part := keys[start:min(start+joinChunk, len(keys))]
@@ -436,6 +441,9 @@ func writeCredits(ctx context.Context, tx *sql.Tx, titles []core.Title, changed 
 				imdb[k.person] = w.imdb
 			}
 		}
+	}
+	if postgres {
+		slices.Sort(people)
 	}
 	var args []any
 	for _, p := range people {

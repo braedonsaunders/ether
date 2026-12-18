@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/disc"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -216,6 +218,10 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return ""
 		},
 		MediaLookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			app := core.LiveApp(ctx)
+			if reqmemo.PageSnapshot(ctx) && frontend.QuietIdentity(ctx) && (app == "jellyfin" || app == "emby") {
+				ctx = catalog.WithPageTitleSnapshots(ctx)
+			}
 			return a.admissionSessionTitle(ctx, v, key, visibility, true)
 		},
 		Playback: playback, Transcoder: tc, Progress: a.state, SourceHistory: a.state,

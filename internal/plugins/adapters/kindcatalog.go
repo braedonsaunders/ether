@@ -56,6 +56,7 @@ type KindCatalogDeps struct {
 	CachedAudioProbes func(context.Context, []core.RatingKey) map[core.RatingKey]core.MediaInfo
 	TitleInLibrary    func(context.Context, core.Library, core.RatingKey) (bool, error)
 	TitlesInLibrary   func(context.Context, core.Library, []core.RatingKey) (map[core.RatingKey]bool, error)
+	OnKindPublished   func(context.Context, *KindCatalog, core.Library)
 
 	Manager           *plugins.Manager
 	Libraries         *libraries.Service
@@ -110,6 +111,7 @@ type KindCatalog struct {
 	hostKinds         map[string]*HostKind
 	titleInLibrary    func(context.Context, core.Library, core.RatingKey) (bool, error)
 	titlesInLibrary   func(context.Context, core.Library, []core.RatingKey) (map[core.RatingKey]bool, error)
+	onKindPublished   func(context.Context, *KindCatalog, core.Library)
 
 	syncCtx           context.Context
 	mgr               *plugins.Manager
@@ -161,6 +163,7 @@ func AttachKindCatalog(syncCtx context.Context, deps KindCatalogDeps) *KindCatal
 		syncCtx:           syncCtx,
 		titleInLibrary:    deps.TitleInLibrary,
 		titlesInLibrary:   deps.TitlesInLibrary,
+		onKindPublished:   deps.OnKindPublished,
 		mgr:               deps.Manager,
 		libs:              deps.Libraries,
 		items:             deps.Items,
@@ -311,13 +314,20 @@ func (c *KindCatalog) syncPlugin(ctx context.Context, r plugins.Record) {
 		// sync pass releases kindLock after at most one chunk rather than
 		// blocking plugin install/upgrade/disable.
 		c.items.CancelKindSync(r.ID, k.Key)
-		if _, err := c.items.UpsertKind(ctx, r.ID, lib.ID, k, r.ReplaceLibraries); err != nil {
+		registered, err := c.items.UpsertKind(ctx, r.ID, lib.ID, k, r.ReplaceLibraries)
+		if err != nil {
 			queued = false
 			c.log.Warn("upsert plugin kind failed", "plugin", r.ID, "kind", k.Key, "err", err)
 			if c.mgr != nil {
 				c.mgr.RecordFailure(ctx, r.ID, err.Error())
 			}
 			continue
+		}
+		if active && c.onKindPublished != nil {
+			prior := slices.IndexFunc(existing, func(rec pluginitems.KindRecord) bool { return rec.KindKey == k.Key })
+			if prior < 0 || existing[prior].LibraryID != registered.LibraryID || existing[prior].DeclHash != registered.DeclHash {
+				c.onKindPublished(ctx, c, lib)
+			}
 		}
 		if active && k.Sync.Mode == plugins.KindSyncPull && (k.Sync.OnOpen == nil || strings.TrimSpace(k.Sync.Refresh) != "") {
 			interval := parseKindDuration(k.Sync.Refresh, defaultKindRefresh)
@@ -835,7 +845,7 @@ func (c *KindCatalog) BrowseBatch(ctx context.Context, lib core.Library, queries
 			Limit:            limit,
 		}
 		if shelf {
-			rank := pluginTitleRankPolicy(rec, lib, q, shelfPolicy)
+			rank := pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, shelfPolicy)
 			bq.MaxContentRating = shelfPolicy.RatingCap
 			bq.ShelfPolicy = &rank
 			bq.ViewerHistoryOnly = q.PluginViewerHistoryOnly
@@ -1077,7 +1087,7 @@ func (c *KindCatalog) browseQuery(ctx context.Context, lib core.Library, q front
 		Limit:            limit,
 	}
 	if shelfPolicy, shelf := experience.PluginShelfPolicy(ctx); shelf {
-		rank := pluginTitleRankPolicy(rec, lib, q, shelfPolicy)
+		rank := pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, shelfPolicy)
 		bq.MaxContentRating = shelfPolicy.RatingCap
 		bq.ShelfPolicy = &rank
 		bq.ViewerHistoryOnly = q.PluginViewerHistoryOnly

@@ -919,6 +919,30 @@ func (c *librariesConsole) handler() http.Handler {
 			libError(w, 400, "Choose a folder")
 			return
 		}
+		if arr {
+			attachFolders := attach
+			attach = func(tx *sql.Tx, lib core.Library) ([]string, error) {
+				ctx := r.Context()
+				if err := lockArrLibrarySources(ctx, tx); err != nil {
+					return nil, err
+				}
+				version := c.app.cfg.SharedVersion()
+				for _, source := range lib.Sources {
+					if core.IsArrCatalogueSource(source) {
+						if _, ok := c.app.arrConnection(source); !ok {
+							return nil, libraries.ErrInvalid
+						}
+					}
+				}
+				if err := c.app.checkArrSettingsVersion(ctx, tx, version); err != nil {
+					return nil, err
+				}
+				if attachFolders != nil {
+					return attachFolders(tx, lib)
+				}
+				return lib.Sources, nil
+			}
+		}
 		var restore core.MediaType
 		if attach == nil && body.CollectionID == 0 && len(body.Rules) == 0 && strings.TrimSpace(body.Name) != "" &&
 			body.CardShape == nil && body.Present == nil && body.Tabs == nil && body.MetadataSource == nil &&
@@ -948,7 +972,13 @@ func (c *librariesConsole) handler() http.Handler {
 			}
 			lib, err = c.app.libraries.CreateCollection(r.Context(), body.Name, body.CollectionID, media, present, options...)
 		} else {
+			if arr {
+				c.app.arrMu.Lock()
+			}
 			lib, err = c.app.libraries.CreateWithSources(r.Context(), body.Name, media, body.Rules, body.VisibilityDefault, present, attach, options...)
+			if arr {
+				c.app.arrMu.Unlock()
+			}
 		}
 		if err != nil {
 			if errors.Is(err, libraries.ErrSelfLibraryRule) {
@@ -984,6 +1014,9 @@ func (c *librariesConsole) handler() http.Handler {
 		c.app.publishLibrarySections()
 		if lib.ArrBacked() {
 			c.app.catalog.QueueLibraryMembershipRefresh(lib.Sources[0])
+		}
+		if lib.IsPluginBacked() {
+			c.app.publishPluginShelfAdmissionOnSync(context.WithoutCancel(r.Context()), lib.ID)
 		}
 		libJSON(w, http.StatusCreated, c.decorate(r.Context(), lib))
 	})
@@ -1221,6 +1254,10 @@ func (c *librariesConsole) handler() http.Handler {
 		if err != nil {
 			libError(w, libErrStatus(err), "Library not found")
 			return
+		}
+		if fresh.IsPluginBacked() && (body.CollectionID != nil || body.Rules != nil || body.VisibilityDefault != nil ||
+			body.Sources != nil || body.Present != nil || body.PresentApps != nil || body.Hidden != nil) {
+			c.app.publishPluginShelfAdmissionOnSync(context.WithoutCancel(ctx), fresh.ID)
 		}
 		libJSON(w, http.StatusOK, c.decorate(ctx, fresh))
 	})
@@ -2566,6 +2603,7 @@ func (c *librariesConsole) setupHandler() http.Handler {
 				libError(w, http.StatusBadRequest, "Could not initialize plugin library kind")
 				return
 			}
+			c.app.publishPluginShelfAdmissionOnSync(context.WithoutCancel(ctx), lib.ID)
 		}
 		if c.app.pluginsRT.kindCatalog != nil {
 			c.app.pluginsRT.kindCatalog.RefreshPlugin(ctx, rec)

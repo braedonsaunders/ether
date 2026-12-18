@@ -3,18 +3,34 @@ package debrid
 import (
 	"context"
 	"errors"
+	"fmt"
+	"net/url"
 	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// Keep add receipts.
+// Keep add receipts and the mutation boundary.
 //
 // AcquireForKeep reports what it did on every path (KeepReceipt): whether
 // an add request left, how the acquisition ended, the item it made or
 // used and the file the adapter returned. Nothing in production calls it
 // yet.
+//
+// The boundary: one admitted Keep add (one ticket) sends at most one add
+// request, for its own account and hash only, and selects files only on
+// the item that add created. Once admitted, the ticket decides the lane:
+// the ticketed context is Keep work for the life of the ticket (it carries
+// no explicit-Play mark and no inherited add permission, keepOwnLane). A request for another account or
+// hash is refused, never waved through. The rules are checked where every
+// provider mutation leaves (lastCheck in call(), and the plugin wrapper),
+// after pacing. The caller's Authorize runs once, after the checks and
+// before the add's sent claim is written; AuthorizeSelect runs before each
+// selection request. The last database work (the cluster read, the sent
+// claim) and both callbacks come before the final checks (finalCheck),
+// which read memory only; an add commits when the hash lock marks it
+// dispatched (beginDispatch). A refusal sends nothing.
 
 // KeepOutcome is how a Keep add ended.
 type KeepOutcome string
@@ -51,6 +67,28 @@ const (
 	// file). The item may still be on the account.
 	KeepFailed KeepOutcome = "failed"
 )
+
+// KeepDispatch describes the add request about to leave, for Authorize:
+// the admitted account, hash and purpose, and the operation's own claim
+// and cached-only mode.
+type KeepDispatch struct {
+	ProviderID   string
+	CredentialFP string // the account's credential fingerprint (KeepReceipt.CredentialFP)
+	ClaimID      string // the claims record row of this request; "" without one
+	InfoHash     string
+	Purpose      string
+	CachedOnly   bool // the request adds only what the provider holds cached
+}
+
+// KeepSelection describes the selection request about to leave, for
+// AuthorizeSelect: the item and the exact file ids it selects.
+type KeepSelection struct {
+	ProviderID   string
+	CredentialFP string
+	InfoHash     string
+	ItemID       string
+	FileIDs      []string
+}
 
 // KeepReceiptFile is the file the adapter returned: its path normalized
 // as Keep's inventory normalizes paths ("" when that reads as a link or is
@@ -91,9 +129,281 @@ type KeepReceipt struct {
 
 var (
 	// ErrKeepInvalid is a Keep add request that cannot be admitted as
-	// asked (a hash that is not a v1 info hash). Nothing was sent.
+	// asked (no authorization, a hash that is not a v1 info hash, an
+	// explicit Play context). Nothing was sent.
 	ErrKeepInvalid = errors.New("debrid: invalid Keep add")
+	// ErrKeepDenied is a mutation the boundary refused: the caller's
+	// Authorize or AuthorizeSelect said no (or panicked), a second add of
+	// one ticket, a request for another account or hash, a selection on an
+	// item the add did not create, or the Service closing. That request was
+	// not sent. AcquireForKeep's error carries it with its cause.
+	ErrKeepDenied = errors.New("debrid: Keep mutation not authorized")
+
+	errKeepSecondAdd   = errors.New("debrid: this Keep add already sent its add")
+	errKeepSelectOwner = errors.New("debrid: Keep selects files only on the item its add created")
+	errKeepSelectCap   = errors.New("debrid: this Keep add already sent its selections")
+	errKeepOtherOp     = errors.New("debrid: the request is not the admitted Keep add's (another account or hash)")
+	errKeepUnbound     = errors.New("debrid: a Keep ticket that names no account or hash")
+	errKeepNoClaim     = errors.New("debrid: a Keep add without its cluster add claim")
+	errKeepUnadmitted  = fmt.Errorf("debrid: a Keep add that was not admitted: %w", core.ErrNotAvailable)
 )
+
+// keepSelectCap is the most selection requests one Keep add may send on
+// its created item: the pack, then the chosen file alone after a denied
+// pack (realdebrid.go).
+const keepSelectCap = 2
+
+// Add slot states of a ticket (keepTicket.slot).
+const (
+	keepSlotFree  = iota
+	keepSlotHeld  // a request holds it, before its Authorize
+	keepSlotSpent // Authorize was called: the ticket's one add is used
+)
+
+// deny records why the boundary refused a mutation (the first cause) and
+// returns ErrKeepDenied. The cause stays on the ticket: the error that
+// travels back through the adapters and the answer cache wraps none of
+// their sentinels (a caller's cause might).
+func (t *keepTicket) deny(cause error) error {
+	t.mu.Lock()
+	if t.denied == nil {
+		t.denied = cause
+	}
+	t.mu.Unlock()
+	return ErrKeepDenied
+}
+
+// keepCallbackCtx is ctx as a caller's callback (Recheck, Authorize,
+// AuthorizeSelect) receives it: without the ticket, so nothing the
+// callback starts with it is the admitted add's own operation.
+func keepCallbackCtx(ctx context.Context) context.Context {
+	return context.WithValue(ctx, keepTicketKey{}, (*keepTicket)(nil))
+}
+
+// admittedHere checks that ctx is still the admitted add's own operation:
+// made by newKeepTicket for an account and a hash, and on that account and
+// hash (and cached-only mode) as the operation's own hash lock, claim and
+// cluster guard name them.
+func (t *keepTicket) admittedHere(ctx context.Context) error {
+	if t.providerID == "" || t.hash == "" {
+		return errKeepUnbound
+	}
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && (o.p != t.pacer || o.hash != t.hash) {
+		return errKeepOtherOp
+	}
+	if a := claimFrom(ctx); a != nil && a.scope != nil {
+		s := a.scope
+		if s.providerID != t.providerID || s.accountFP != t.credentialFP || s.hash != t.hash || t.cachedOnly && !s.cachedOnly {
+			return errKeepOtherOp
+		}
+	}
+	if g := clusterGuard(ctx); g != nil && (g.provider != t.providerID || g.hash != t.hash) {
+		return errKeepOtherOp
+	}
+	return nil
+}
+
+// claimAdd takes the ticket's one add slot for this request, atomically:
+// of two requests holding one ticket, one proceeds. A request refused
+// before Authorize gives the slot back (releaseAdd).
+func (t *keepTicket) claimAdd(ctx context.Context) error {
+	if err := t.admittedHere(ctx); err != nil {
+		return t.deny(err)
+	}
+	t.mu.Lock()
+	if t.slot != keepSlotFree {
+		t.mu.Unlock()
+		return t.deny(errKeepSecondAdd)
+	}
+	t.slot = keepSlotHeld
+	t.mu.Unlock()
+	return nil
+}
+
+func (t *keepTicket) releaseAdd() {
+	t.mu.Lock()
+	if t.slot == keepSlotHeld {
+		t.slot = keepSlotFree
+	}
+	t.mu.Unlock()
+}
+
+// localChecks are the checks before a callback, and a selection's checks
+// after it: the cluster claim is still this node's (a read, so first),
+// then finalCheck.
+func (t *keepTicket) localChecks(ctx context.Context) error {
+	if g := clusterGuard(ctx); g != nil && strings.HasPrefix(g.token, "keep/") && !g.current(ctx) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return core.ErrBudgetExhausted
+	}
+	return t.finalCheck(ctx)
+}
+
+// finalCheck is the mutation's last check, after its last database work
+// and its callbacks: the caller still waits, the Service is not closing,
+// the class is still switched on, no Play waits on the account and the
+// hash lock is still this add's. It reads memory only (the Play check takes
+// the account's locks, so the switch is read after it). An add then
+// commits at beginDispatch, which may still refuse a Play's takeover; a
+// Close after finalCheck does not stop the request.
+func (t *keepTicket) finalCheck(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := t.closed(); err != nil {
+		return err
+	}
+	waiting := t.waiting != nil && t.waiting()
+	if !t.sw.enabled(t.class) {
+		return ErrKeepAddsOff
+	}
+	if waiting {
+		return errKeepPlayWaiting
+	}
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil && !o.holds() {
+		return core.ErrBudgetExhausted
+	}
+	return ctx.Err()
+}
+
+// authorizeAdd runs the caller's Authorize, once per ticket: it is spent
+// even when it refuses. A panic is a refusal. The caller's context is
+// checked again after it.
+func (t *keepTicket) authorizeAdd(ctx context.Context, d KeepDispatch) error {
+	t.mu.Lock()
+	if t.slot != keepSlotHeld {
+		t.mu.Unlock()
+		return t.deny(errKeepSecondAdd)
+	}
+	t.slot = keepSlotSpent
+	authorize := t.authorize
+	t.mu.Unlock()
+	if authorize == nil {
+		return t.deny(ErrKeepInvalid)
+	}
+	err := callGuarded(func() error { return authorize(keepCallbackCtx(ctx), d) })
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr // the caller stopped waiting: a cancel, as before the request
+	}
+	if err != nil {
+		return t.deny(err)
+	}
+	return t.closed()
+}
+
+// closed refuses a mutation once the Service is closing (checked after
+// each callback, which may have waited across Close).
+func (t *keepTicket) closed() error {
+	if t.closing != nil && t.closing() {
+		return t.deny(errKeepClosed)
+	}
+	return nil
+}
+
+// callGuarded runs a caller's callback; a panic becomes its error.
+func callGuarded(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("debrid: Keep callback panicked: %v", r)
+		}
+	}()
+	return fn()
+}
+
+// dispatch describes the add request in ctx for Authorize.
+func (t *keepTicket) dispatch(ctx context.Context) KeepDispatch {
+	d := KeepDispatch{ProviderID: t.providerID, CredentialFP: t.credentialFP, InfoHash: t.hash, Purpose: t.purpose, CachedOnly: t.cachedOnly}
+	if a := claimFrom(ctx); a != nil {
+		d.ClaimID = a.id
+		if a.scope != nil {
+			d.CachedOnly = a.scope.cachedOnly
+		}
+	}
+	return d
+}
+
+// guardSelect is a selection request's last check for a Keep add: only on
+// the admitted add's account and hash, only on the item this add's own
+// answer created, at most keepSelectCap times, each after the caller's
+// AuthorizeSelect, then the cluster read and finalCheck (localChecks)
+// after it. A Play (no ticket) passes.
+func guardSelect(ctx context.Context, r apiRequest) error {
+	t := keepTicketOf(ctx)
+	if t == nil {
+		return nil
+	}
+	if err := t.admittedHere(ctx); err != nil {
+		return t.deny(err)
+	}
+	id, err := url.PathUnescape(strings.TrimPrefix(r.path, "/torrents/selectFiles/"))
+	if err != nil || id == "" {
+		return t.deny(errKeepSelectOwner)
+	}
+	t.mu.Lock()
+	var add *claimAttempt
+	if n := len(t.adds); n > 0 {
+		add = t.adds[n-1] // the ticket's one add
+	}
+	t.mu.Unlock()
+	if !createdBy(add, id) {
+		return t.deny(errKeepSelectOwner)
+	}
+	if err := t.localChecks(ctx); err != nil {
+		return keepSelectRefusal(ctx, t, err)
+	}
+	t.mu.Lock()
+	n, authorize := t.selects, t.authorizeSelect
+	if n < keepSelectCap {
+		t.selects++
+	}
+	t.mu.Unlock()
+	switch {
+	case n >= keepSelectCap:
+		return t.deny(errKeepSelectCap)
+	case authorize == nil:
+		return t.deny(ErrKeepInvalid)
+	}
+	sel := KeepSelection{ProviderID: t.providerID, CredentialFP: t.credentialFP, InfoHash: t.hash, ItemID: id}
+	if ids := r.form.Get("files"); ids != "" {
+		sel.FileIDs = strings.Split(ids, ",")
+	}
+	err = callGuarded(func() error { return authorize(keepCallbackCtx(ctx), sel) })
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr // a cancel, as at the selection request itself
+	}
+	if err != nil {
+		return t.deny(err)
+	}
+	if err := t.localChecks(ctx); err != nil {
+		return keepSelectRefusal(ctx, t, err)
+	}
+	return nil
+}
+
+// keepSelectRefusal is a selection's refusal at a local check: a cancel
+// stays a cancel (the adapter settles it as a cancel at the request); any
+// other cause is the boundary's.
+func keepSelectRefusal(ctx context.Context, t *keepTicket, err error) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if errors.Is(err, ErrKeepDenied) {
+		return err
+	}
+	return t.deny(err)
+}
+
+// createdBy reports that a's answer named id as an item the add created.
+func createdBy(a *claimAttempt, id string) bool {
+	if a == nil || id == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.itemID == id && a.itemKind == itemTorrent && a.origin == originCreated
+}
 
 // keepNoteResult ends one acquisition attempt of the admitted Keep add in
 // ctx (acquireUnderHash): it records the attempt's innermost result, before
@@ -277,7 +587,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 // guard or the lane refused a request, the caller stopped waiting, or a
 // Play took the hash over.
 func keepStoppedHere(err error, stopped bool) bool {
-	return errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errBackgroundUndecided) ||
+	return errors.Is(err, ErrKeepDenied) || errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, errBackgroundUndecided) ||
 		stopped && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded))
 }
 
@@ -286,7 +596,7 @@ func keepStoppedHere(err error, stopped bool) bool {
 // throttled request is not.
 func keepDefinite(err error) bool {
 	for _, open := range []error{context.Canceled, context.DeadlineExceeded, core.ErrBudgetExhausted, ErrTransport,
-		ErrRateLimited, ErrTransient, errKeepUnconfirmed, errRDAddUnconfirmed, core.ErrSourceUnavailable} {
+		ErrRateLimited, ErrTransient, errKeepUnconfirmed, errRDAddUnconfirmed, core.ErrSourceUnavailable, ErrKeepDenied} {
 		if errors.Is(err, open) {
 			return false
 		}
@@ -311,4 +621,9 @@ func isInfoHashV1(hash string) bool {
 		}
 	}
 	return true
+}
+
+// keepInvalid is ErrKeepInvalid with its reason.
+func keepInvalid(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrKeepInvalid, fmt.Sprintf(format, args...))
 }

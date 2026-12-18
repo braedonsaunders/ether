@@ -21,6 +21,7 @@ func (c *KindCatalog) RootTitleBrowseRank(ctx context.Context, lib core.Library,
 		return core.TitleBrowseRank{}, err
 	}
 	rank := pluginTitleRankPolicy(rec, lib, q, policy)
+	rank.ViewerID = core.CatalogViewerID(ctx)
 	return c.items.TitleBrowseRank(ctx, bq, q.Sort, rank.DurationFields(), q.Resumable, rank)
 }
 
@@ -46,5 +47,41 @@ func (c *KindCatalog) PublishViewerShelfAdmission(ctx context.Context, lib core.
 	if err != nil {
 		return err
 	}
-	return c.items.PublishShelfAdmission(ctx, viewer, rec.LibraryID, pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, policy))
+	source, err := c.collectionSourceLibrary(ctx, lib, rec)
+	if err != nil {
+		return err
+	}
+	libraryPolicy, err := c.items.LibraryPolicy(ctx, source)
+	if err != nil {
+		return err
+	}
+	rank := pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, policy)
+	rank.LibraryPolicy = libraryPolicy
+	if lib.Source == core.LibraryCollection {
+		rank.CollectionID = lib.CollectionID
+		rank.ScopePolicy, err = c.items.CompilePolicy(ctx, rec.LibraryID, lib.Rules, lib.VisibilityDefault)
+		if err != nil {
+			return err
+		}
+	}
+	return c.items.PublishShelfAdmission(ctx, viewer, rec.LibraryID, lib.ID, rank)
+}
+
+// CollectionCardRank compiles the same viewer predicates as a plugin title page.
+// Its caller probes plugin_items by the saved member's item reference.
+func (c *KindCatalog) CollectionCardRank(ctx context.Context, lib core.Library, policy libraryfilter.PluginTitlePolicy) (string, []any, error) {
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil {
+		return "", nil, err
+	}
+	return c.items.CollectionCardRank(pluginTitleRankPolicy(rec, lib, frontend.ItemQuery{}, policy))
+}
+
+func (c *KindCatalog) CollectionCardLibraryPolicy(ctx context.Context, lib core.Library) (string, []any, error) {
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil {
+		return "", nil, err
+	}
+	lib.ID = rec.LibraryID
+	return c.items.CollectionCardLibraryPolicy(ctx, lib)
 }

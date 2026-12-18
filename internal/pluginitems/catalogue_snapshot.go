@@ -105,11 +105,15 @@ ON CONFLICT(id) DO UPDATE SET revision = excluded.revision`, rev)
 }
 
 func (s *Service) commitCatalogueWrite(ctx context.Context, tx *sql.Tx) error {
-	return commitCatalogueChange(ctx, tx, false)
+	if err := commitCatalogueChange(ctx, tx, store.DialectOf(s.db), false); err != nil {
+		return err
+	}
+	s.wakeShelfAdmissionClock()
+	return nil
 }
 
-func commitCatalogueChange(ctx context.Context, tx *sql.Tx, schemaChanged bool) error {
-	if err := maintainShelfAdmissions(ctx, tx); err != nil {
+func commitCatalogueChange(ctx context.Context, tx *sql.Tx, d store.Dialect, schemaChanged bool) error {
+	if err := maintainShelfAdmissions(ctx, tx, d); err != nil {
 		return err
 	}
 	if err := advanceCatalogueRevision(ctx, tx, schemaChanged); err != nil {

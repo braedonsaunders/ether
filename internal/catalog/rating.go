@@ -248,6 +248,7 @@ func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64
 	}
 	defer rows.Close()
 	var args []any
+	var keys []core.RatingKey
 	for rows.Next() {
 		var display, enforcement string
 		var oldRank int
@@ -257,6 +258,7 @@ func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64
 		count++
 		if rank := titleRatingRank(display, enforcement); rank != oldRank {
 			args = append(args, last, display, enforcement, rank)
+			keys = append(keys, core.RatingKey(last))
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -269,7 +271,7 @@ func (c *Catalog) rankRatingsBatch(ctx context.Context, first int64) (last int64
 	// Match the labels observed by the read so a concurrent rating write
 	// keeps the rank it derived from its new labels.
 	values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT),CAST(? AS INTEGER)),", len(args)/4), ",")
-	res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `WITH changed(key, display, enforcement, rank) AS (VALUES `+values+`)
+	res, err := c.execTitleUpdate(ctx, keys, nil, `WITH changed(key, display, enforcement, rank) AS (VALUES `+values+`)
 		UPDATE catalog_titles AS t SET content_rating_rank=changed.rank FROM changed
 		WHERE t.key BETWEEN ? AND ? AND t.key=changed.key
 			AND t.content_rating=changed.display AND t.enforcement_rating=changed.enforcement
@@ -345,6 +347,17 @@ func (c *Catalog) childRatingsBatch(ctx context.Context, after int64) (int, int6
 		return 0, 0, err
 	}
 	defer tx.Rollback()
+	if store.DialectOf(c.db) == store.Postgres {
+		shows := make([]int64, 0, len(batch))
+		for _, s := range batch {
+			if s.rating != "" || s.enf != "" || s.certs != "" {
+				shows = append(shows, s.key)
+			}
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, shows, nil); err != nil {
+			return 0, 0, err
+		}
+	}
 	var changed int64
 	for _, s := range batch {
 		if s.rating == "" && s.enf == "" && s.certs == "" {
@@ -576,7 +589,11 @@ func (c *Catalog) storeRating(ctx context.Context, key core.RatingKey, show bool
 		args = append(args, enf)
 	}
 	args = append(args, certsJSON, certsJSON)
-	res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, q, args...)
+	var shows []int64
+	if show {
+		shows = []int64{int64(key)}
+	}
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, shows, q, args...)
 	if err != nil {
 		return err
 	}

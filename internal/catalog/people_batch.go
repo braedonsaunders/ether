@@ -218,15 +218,12 @@ func (c *Catalog) CachedPeopleParents(ctx context.Context, keys []core.RatingKey
 }
 
 func (c *Catalog) cachedPeopleVisibility(ctx context.Context, keys []core.RatingKey, cfg config.Catalog, now time.Time, facts core.TitleFacts, needsAvailabilityFacts func(core.Title) bool, parentPolicy bool) (map[core.RatingKey]core.Title, error) {
-	filter := c.visibilityFilter()
-	digital := cfg.ReleaseMode == config.ModeDigital
-	facts |= c.policyFacts(filter)
-	if parentPolicy || digital {
+	facts |= c.policyFacts(c.visibilityFilter())
+	if parentPolicy || cfg.ReleaseMode == config.ModeDigital {
 		facts |= core.FactHomeRelease
 	}
-	out := make(map[core.RatingKey]core.Title, len(keys))
 	if len(keys) == 0 {
-		return out, nil
+		return map[core.RatingKey]core.Title{}, nil
 	}
 	args := make([]any, len(keys))
 	for i, key := range keys {
@@ -236,6 +233,13 @@ func (c *Catalog) cachedPeopleVisibility(ctx context.Context, keys []core.Rating
 	if err != nil {
 		return nil, err
 	}
+	return c.peopleVisibilityFromRows(ctx, items, cfg, now, facts, needsAvailabilityFacts, parentPolicy)
+}
+
+func (c *Catalog) peopleVisibilityFromRows(ctx context.Context, items []core.Title, cfg config.Catalog, now time.Time, facts core.TitleFacts, needsAvailabilityFacts func(core.Title) bool, parentPolicy bool) (map[core.RatingKey]core.Title, error) {
+	filter := c.visibilityFilter()
+	digital := cfg.ReleaseMode == config.ModeDigital
+	out := make(map[core.RatingKey]core.Title, len(items))
 	if err := c.hydratePeopleAvailability(ctx, items, facts, needsAvailabilityFacts); err != nil {
 		return nil, err
 	}

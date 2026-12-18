@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/homepublish"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -53,10 +54,7 @@ func (e *Engine) PreviewHome(ctx context.Context, user *core.User, hc core.HubCo
 	wctx, cancel := context.WithTimeout(ctx, previewWait)
 	defer cancel()
 	_, pagePreview := previewKey(ctx)
-	// Everyone has no viewer build to wait for. Give the shared catalog
-	// model time to publish on the first preview, just as a new viewer uses
-	// it once it is ready.
-	p := e.home(wctx, user, hc, section, limit, !pagePreview || user.ID == 0)
+	p := e.home(wctx, user, hc, section, limit, !pagePreview)
 	if limit <= 0 {
 		limit = 12
 	}
@@ -669,17 +667,31 @@ func prepareCandidateItems(ctx context.Context, user *core.User, items []candIte
 
 func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t core.MediaType, sectionID, limit int, skip map[core.RatingKey]bool, allow func(context.Context, *core.User, *core.Title) bool) []candItem {
 	ctx = core.WithCatalogViewer(ctx, user)
-	fetchLimit := limit + len(skip)
+	prefix := limit + len(skip)
+	fetchLimit := prefix
 	if sectionID > 0 && e.opts.LibraryMembers != nil {
-		fetchLimit = max(fetchLimit*4, 50)
+		fetchLimit = max(prefix*4, 50)
+	}
+	pool, scoped := e.scopedLibraryPool(ctx, core.LibraryID(sectionID), t, false)
+	if scoped && pool == nil {
+		return nil
+	}
+	var personal []core.Title
+	if sectionID > 0 && e.opts.PersonalRecent != nil {
+		var err error
+		personal, err = e.opts.PersonalRecent(ctx, user, core.LibraryID(sectionID), fetchLimit)
+		if err != nil {
+			personal = nil
+		}
+	}
+	if !scoped && allow == nil && len(personal) == 0 && prefix > 0 && e.opts.BrowsePageLibrary != nil {
+		// The catalogue already applies the library and rating predicates.
+		// Only the known Home overlaps can consume positions in this window.
+		fetchLimit = prefix
 	}
 	q := core.BrowseQuery{Filter: core.Filter{Type: t, KnownAddedDate: true, MaxContentRating: user.MaxContentRating}, Sort: core.SortAdded, Desc: true, Limit: fetchLimit, NoTotal: true}
-	pool, scoped := e.scopedLibraryPool(ctx, core.LibraryID(sectionID), t, false)
 	var titles []core.Title
 	if scoped {
-		if pool == nil {
-			return nil
-		}
 		titles = pool.recent
 	} else {
 		var page core.Page
@@ -715,13 +727,11 @@ func (e *Engine) recentlyAddedForSection(ctx context.Context, user *core.User, t
 	} else {
 		out = e.filterLibraryCandItems(ctx, sectionID, out)
 	}
-	if sectionID > 0 && e.opts.PersonalRecent != nil {
-		if personal, perr := e.opts.PersonalRecent(ctx, user, core.LibraryID(sectionID), fetchLimit); perr == nil && len(personal) > 0 {
-			for _, it := range personal {
-				out = append(out, candItem{t: it})
-			}
-			slices.SortStableFunc(out, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
+	if len(personal) > 0 {
+		for _, it := range personal {
+			out = append(out, candItem{t: it})
 		}
+		slices.SortStableFunc(out, func(a, b candItem) int { return b.t.AddedAt.Compare(a.t.AddedAt) })
 	}
 	removedOverlap := false
 	policyCtx := prepareCandidateItems(ctx, user, out)
@@ -788,17 +798,16 @@ func (e *Engine) Taste(ctx context.Context, user *core.User) (*core.TasteProfile
 	if user == nil {
 		return nil, fmt.Errorf("personalize: no user")
 	}
-	e.mu.Lock()
-	var ts *Taste
-	if m := e.models[user.ID]; m != nil {
-		ts = m.taste
-	}
-	e.mu.Unlock()
+	ts := e.detailedTaste(ctx, e.readyViewerModel(ctx, user))
 	if ts == nil {
-		var err error
-		if ts, _, err = e.buildTaste(ctx, *user); err != nil {
+		e.ensureModel(user.ID)
+		// The editor still needs the saved corrections to compute its
+		// conditional-write token while the taste publication is pending.
+		overrides, err := e.store.overrides(ctx, user.ID)
+		if err != nil {
 			return nil, err
 		}
+		ts = &Taste{UserID: user.ID, Overrides: overrides}
 	}
 	return ts.Profile(e.opts.ImageURL), nil
 }
@@ -1034,34 +1043,62 @@ func (e *Engine) Activity(ctx context.Context, days int) ([]core.ActivityDay, er
 // ViewerStats returns a snapshot for the requested viewers. Refreshing the
 // aggregate never queries history on this path. A cold read signals the
 // scheduler and returns the usual empty totals while the snapshot is built.
+const viewerStatsOutputKind = "viewer-stats-v1"
+
+// ViewerStats reads the last published aggregates by viewer. On first use,
+// the scheduler refreshes missing or stale statistics off the request path.
 func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]core.ViewerStats, error) {
-	if err := ctx.Err(); err != nil {
+	var present bool
+	stamp, err := homepublish.Read(ctx, e.opts.DB, viewerStatsOutputKind, "", 0, &present)
+	if err != nil {
 		return nil, err
 	}
-	e.viewerStatsMu.RLock()
-	snapshot := e.viewerStats
-	e.viewerStatsMu.RUnlock()
-	if snapshot == nil && e.viewerStatsWake != nil {
-		e.viewerStatsWakeOnce.Do(func() { close(e.viewerStatsWake) })
-	}
+	stale := !present || e.now().Sub(stamp.At) >= e.opts.RefreshEvery
+	repair := stamp.Invalid
 	out := make(map[int64]core.ViewerStats, len(userIDs))
 	for _, id := range userIDs {
-		st := snapshot[id]
-		st.UserID = id
-		out[id] = st
+		var stats core.ViewerStats
+		scoped, err := homepublish.Read(ctx, e.opts.DB, viewerStatsOutputKind, modelOutputScope(id), 0, &stats)
+		if err != nil {
+			return nil, err
+		}
+		repair = repair || scoped.Invalid
+		stats.UserID = id
+		out[id] = stats
+	}
+	if repair {
+		e.viewerStatsRepair.Store(true)
+	}
+	if e.viewerStatsWake != nil && (stale || repair) {
+		select {
+		case e.viewerStatsWake <- struct{}{}:
+		default:
+		}
 	}
 	return out, nil
 }
 
 func (e *Engine) refreshViewerStats(ctx context.Context) error {
-	stats, err := e.collectViewerStats(store.WithBackgroundDB(ctx))
+	ctx = store.WithBackgroundDB(ctx)
+	unlock, acquired, err := store.TrySessionLock(ctx, e.opts.DB, "home-viewer-stats")
+	if err != nil || !acquired {
+		return err
+	}
+	if unlock != nil {
+		defer unlock()
+	}
+	stats, err := e.collectViewerStats(ctx)
 	if err != nil {
 		return err
 	}
-	e.viewerStatsMu.Lock()
-	e.viewerStats = stats
-	e.viewerStatsMu.Unlock()
-	return nil
+	artifacts := make([]homepublish.Artifact, 0, len(stats)+1)
+	artifacts = append(artifacts, homepublish.Artifact{Kind: viewerStatsOutputKind, Value: true})
+	for id, snapshot := range stats {
+		artifacts = append(artifacts, homepublish.Artifact{Kind: viewerStatsOutputKind, Scope: modelOutputScope(id),
+			Value: snapshot, ViewerID: id})
+	}
+	_, err = homepublish.ReplaceKind(ctx, e.opts.DB, viewerStatsOutputKind, e.now(), artifacts...)
+	return err
 }
 
 func (e *Engine) collectViewerStats(ctx context.Context) (map[int64]core.ViewerStats, error) {

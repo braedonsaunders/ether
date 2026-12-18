@@ -100,6 +100,7 @@ type Service struct {
 	images              *artwork.Images
 	catCfg              func() config.Catalog
 	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
+	pluginCardPolicy    func(context.Context, *core.User) (string, []any, error)
 	pluginMemberAccess  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType
 	homeNetworkNames    func() []string
@@ -116,14 +117,15 @@ type Service struct {
 	buildBudget            time.Duration
 	maxPluginBuildsPerTick int
 
-	mu            sync.Mutex
-	airGate       chan struct{} // context-aware admission to serialized air-date refreshes
-	remoteGate    chan struct{} // bounds concurrent background remote-list builds
-	members       map[int64]*memberSet
-	failed        map[buildKey]time.Time
-	pluginRetries map[int64]pluginRefreshRetry
-	flights       flight.Group[buildKey, *buildFlightResult]
-	personal      map[string]personalEntry
+	mu              sync.Mutex
+	airGate         chan struct{} // context-aware admission to serialized air-date refreshes
+	remoteGate      chan struct{} // bounds concurrent background remote-list builds
+	members         map[int64]*memberSet
+	failed          map[buildKey]time.Time
+	pluginRetries   map[int64]pluginRefreshRetry
+	providerRefresh map[string]time.Time
+	flights         flight.Group[buildKey, *buildFlightResult]
+	personal        map[string]personalEntry
 
 	invalMu       sync.Mutex
 	inval         *clusterbus.Invalidator // nil on a standalone server

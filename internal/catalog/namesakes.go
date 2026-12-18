@@ -203,7 +203,7 @@ func (c *Catalog) UpdateRuntime(ctx context.Context, key core.RatingKey, runtime
 	if key == 0 || sec <= 0 {
 		return nil
 	}
-	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND runtime_before_consensus_sec=0 AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles SET runtime_sec=? WHERE key=? AND runtime_sec<>? AND runtime_before_consensus_sec=0 AND manual_type='' AND NOT EXISTS (SELECT 1 FROM catalog_title_overrides WHERE key=catalog_titles.key AND field='runtimeMinutes')`, sec, key, sec)
 	if err != nil {
 		return err
 	}
@@ -223,7 +223,7 @@ func (c *Catalog) UpdateReleaseConsensusRuntime(ctx context.Context, key core.Ra
 	if key == 0 || sec <= 0 {
 		return nil
 	}
-	res, err := c.db.ExecContext(ctx, `UPDATE catalog_titles
+	res, err := c.execTitleUpdate(ctx, []core.RatingKey{key}, nil, `UPDATE catalog_titles
 SET runtime_before_consensus_sec=CASE WHEN runtime_before_consensus_sec>0 THEN runtime_before_consensus_sec ELSE runtime_sec END,
     runtime_sec=?
 WHERE key=? AND runtime_sec>0 AND runtime_sec<>? AND manual_type=''

@@ -18,7 +18,6 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/sockerr"
 	"github.com/braedonsaunders/ether/internal/startup"
@@ -94,12 +93,6 @@ func newFrontDoorWithProxyAuth(tracker *startup.Tracker, log *slog.Logger, proxy
 	f.gate = &startup.Gate{
 		Tracker:        f.tracker,
 		DatabaseOutage: f.dbOutage.Load,
-		WaitForOpen: func(r *http.Request) time.Duration {
-			if r.Method == http.MethodGet && plexHubOverview("plex", r) {
-				return frontend.HomeFirstPaintBudget
-			}
-			return 0
-		},
 		Shell:          admin.Shell(),
 		Console:        f.consoleNetwork,
 		DisableConsole: func() bool { return !f.consoleOnMain.Load() },

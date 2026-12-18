@@ -49,15 +49,29 @@ import (
 // conversation shows the old code a file its chooser refuses).
 //
 // The expected traces, testdata/keep_parity.golden.json, were recorded by
-// this file, copied alone onto a clean checkout of commit
-// 250973d209f6fac503f24431abd872e81303cce7 (the parent of the receipt
+// this file, copied onto a clean checkout of commit
+// 250973d209f6fac503f24431abd872e81303cce7 (the commit before the receipt
 // change), with:
 //
 //	go test ./internal/debrid -run '^TestKeepAddMatchesBase$' -keep-parity-record
 //
 // On that commit AcquireForKeep returned the payload; the add here
 // discards what it returns besides the error, and the file holds its own
-// helpers, so it compiles on both.
+// helpers. The rows marked refused also need parityRefuse and
+// keepAuthorized, which this file does not define: here they are the add's
+// Authorize saying no (and the check that it ran once and its refusal
+// came back) and the allowing callbacks (keep_boundary_test.go); on that
+// commit recording adds a second test file with
+//
+//	var parityRefuse = func(s *Service, _ *KeepAdd) func(error) error {
+//		s.keepBeforeSend = func() { s.keepAdds.set(false, keepClass(s.active()[0].config().Kind)) }
+//		return func(error) error { return nil }
+//	}
+//
+//	func keepAuthorized(req KeepAdd) KeepAdd { return req }
+//
+// which switches the account's Keep class off at the add's last check (the
+// refusal that commit had there) and adds no callbacks.
 var keepParityRecord = flag.Bool("keep-parity-record", false, "record testdata/keep_parity.golden.json from this code (run on the base commit only)")
 
 const parityGolden = "testdata/keep_parity.golden.json"
@@ -78,7 +92,8 @@ type parityRow struct {
 	listed             bool   // the account's listing already holds the item
 	private            bool   // the release is marked private
 	upload             bool   // the release's source is a torrent file
-	special            string // "regone": Real-Debrid item found listed, gone at its selection, re-added
+	special            string // "regone": Real-Debrid item found listed, gone at its selection, re-added; "recreated": the item the add created, gone at its selection (no add again in the same add)
+	refused            bool   // the add request is refused at its last check (parityRefuse)
 }
 
 func (r parityRow) name() string {
@@ -105,6 +120,9 @@ func (r parityRow) name() string {
 	}
 	if r.upload {
 		what += "+upload"
+	}
+	if r.refused {
+		what += "+refused"
 	}
 	return fmt.Sprintf("%s/%s/%s/%s", r.kind, mode, what, strings.Join(r.states, ">"))
 }
@@ -153,6 +171,9 @@ func parityRows() []parityRow {
 				// the old code is shown its own chooser refusing.
 				parityRow{kind: kind, download: download, episode: true, files: []string{"Show.Special.Feature.mkv"}, filesBefore: []string{"Show.S01E05.mkv"}, states: states},
 				parityRow{kind: kind, download: download, files: film, states: privateStates[kind], private: true})
+			// The add request refused at its last check: here by the add's
+			// Authorize, on the base by Keep switched off at that check.
+			rows = append(rows, parityRow{kind: kind, download: download, files: film, states: []string{ready}, refused: true})
 			if kind != "torbox" { // TorBox adds without reading its listing first
 				rows = append(rows, parityRow{kind: kind, download: download, files: film, states: []string{ready}, listed: true})
 			}
@@ -165,7 +186,8 @@ func parityRows() []parityRow {
 			if kind == "realdebrid" {
 				rows = append(rows,
 					parityRow{kind: kind, download: download, episode: true, files: []string{"Show.S01E01.mkv", "Show.S01E02.mkv", "Show.S01E03.mkv", "Show.S01E02.nfo"}, states: states},
-					parityRow{kind: kind, download: download, files: film, states: []string{"waiting_files_selection", "downloading"}, special: "regone"})
+					parityRow{kind: kind, download: download, files: film, states: []string{"waiting_files_selection", "downloading"}, special: "regone"},
+					parityRow{kind: kind, download: download, files: film, states: []string{"waiting_files_selection", "downloading"}, special: "recreated"})
 			}
 		}
 	}
@@ -394,10 +416,10 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 			} else {
 				fmt.Fprint(w, "[]")
 			}
-		case row.special == "regone" && r.URL.Path == "/torrents/selectFiles/77":
+		case row.special != "" && r.URL.Path == "/torrents/selectFiles/77":
 			http.NotFound(w, r)
 			item = "78"
-		case row.special == "regone" && r.URL.Path == "/torrents/addMagnet":
+		case row.special != "" && r.URL.Path == "/torrents/addMagnet":
 			f.adds.Add(1)
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprintf(w, `{"id":"%s"}`, item)
@@ -458,11 +480,21 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 		rel.SetTorrentSource(bareMagnet(meta.InfoHash), data)
 	}
 	for add := 0; ; add++ {
-		err := keepAdd(t.Context(), s, s.active()[0].config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: row.download})
+		req := KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: row.download}
+		var refusal func(error) error
+		if row.refused {
+			refusal = parityRefuse(s, &req)
+		}
+		err := keepAdd(t.Context(), s, s.active()[0].config().ID, req)
+		if refusal != nil {
+			if rerr := refusal(err); rerr != nil {
+				t.Error(rerr)
+			}
+		}
 		flushClaims(t, s.claims)
 		mu.Lock()
 		trace.Steps = append(trace.Steps, snapshot("add returned", parityErrClass(err)))
-		done := reads >= len(row.states)
+		done := reads >= len(row.states) || parityDeviations[row.name()] != "" || row.refused
 		mu.Unlock()
 		if done {
 			break
@@ -545,6 +577,10 @@ func TestKeepAddMatchesBase(t *testing.T) {
 				t.Fatal("no recorded trace")
 			}
 			got := runParity(t, row, false, parityKeepAdd)
+			if refused := parityDeviations[row.name()]; refused != "" {
+				checkDeviation(t, got, w, refused)
+				return
+			}
 			for i := range max(len(got.Steps), len(w.Steps)) {
 				var g, e parityStep
 				if i < len(got.Steps) {
@@ -553,11 +589,48 @@ func TestKeepAddMatchesBase(t *testing.T) {
 				if i < len(w.Steps) {
 					e = w.Steps[i]
 				}
+				if row.refused && g.Request == "add returned" {
+					// The refusal's own error differs by design: the base's
+					// was Keep switched off; here it is the add's denial
+					// (checked by parityRefuse). Everything else is compared.
+					if e.Err != "not-available,keep-off" {
+						t.Fatalf("the base's refusal: %q", e.Err)
+					}
+					g.Err, e.Err = "", ""
+				}
 				if g != e {
 					t.Fatalf("step %d differs from the base:\n got  %+v\n want %+v", i, g, e)
 				}
 			}
 		})
+	}
+}
+
+// parityDeviations are the conversations where a Keep add here stops at a
+// request the base sent, by the one-add boundary's rules: the row's name
+// and the request refused.
+var parityDeviations = map[string]string{
+	// A selection on an item the add did not create (found listed).
+	"realdebrid/download/regone/waiting_files_selection>downloading":    "POST /torrents/selectFiles/77",
+	"realdebrid/cached-only/regone/waiting_files_selection>downloading": "POST /torrents/selectFiles/77",
+}
+
+// checkDeviation checks a conversation the boundary stops: the same as the
+// base up to the refused request, which does not leave; the add then
+// returns with nothing more sent, written or removed.
+func checkDeviation(t *testing.T, got, want parityTrace, refused string) {
+	t.Helper()
+	k := slices.IndexFunc(want.Steps, func(st parityStep) bool { return strings.HasPrefix(st.Request, refused) })
+	if k < 0 {
+		t.Fatalf("the base never sent %q", refused)
+	}
+	if len(got.Steps) != k+1 || !slices.Equal(got.Steps[:k], want.Steps[:k]) {
+		t.Fatalf("steps differ from the base before the refused request:\n got  %+v\n want %+v", got.Steps, want.Steps[:k])
+	}
+	end, before := got.Steps[k], want.Steps[k]
+	if end.Request != "add returned" || end.Answers != before.Answers || end.Torrents != before.Torrents ||
+		end.Learned != before.Learned || end.Known != before.Known || end.Removes != before.Removes {
+		t.Fatalf("after the refused request:\n got  %+v\n want the state before it %+v", end, before)
 	}
 }
 
@@ -593,9 +666,10 @@ func recordParity(t *testing.T, rows []parityRow) {
 	}
 }
 
-// parityKeepAdd is a Keep add as this code makes it.
+// parityKeepAdd is a Keep add as this code makes it, its add and
+// selection authorized.
 func parityKeepAdd(ctx context.Context, s *Service, id string, req KeepAdd) error {
-	_, err := s.AcquireForKeep(ctx, id, req)
+	_, err := s.AcquireForKeep(ctx, id, keepAuthorized(req))
 	return err
 }
 

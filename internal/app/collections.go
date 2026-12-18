@@ -66,6 +66,7 @@ func (a *App) collectionOptions(cfg config.Config) []collections.Option {
 		collections.WithArtwork(renderer, a.images),
 		collections.WithPluginCatalog(appPluginCatalog{app: a}),
 		collections.WithPluginMemberAccess(a.collectionPluginMemberAccess),
+		collections.WithPluginCardPolicy(a.collectionCardPluginPolicy),
 		collections.WithPluginMemberPoster(func(ctx context.Context, key core.RatingKey) string {
 			_, _, img, err := memberArt.pluginPoster(ctx, key)
 			if err != nil {
@@ -171,4 +172,85 @@ func (a *App) collectionScopeMembers(ctx context.Context, id core.LibraryID, key
 		return nil, nil
 	}
 	return a.catalog.TitlesInFilter(core.WithoutCatalogViewer(ctx), libraryScopeFilter(lib, core.Filter{}), keys)
+}
+
+func (a *App) collectionCardPluginPolicy(ctx context.Context, viewer *core.User) (string, []any, error) {
+	if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+		return "0=1", nil, nil
+	}
+	adapter := a.pluginsRT.kindCatalog
+	libs, err := adapter.Libraries(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	published := func(lib core.Library) bool {
+		if app := core.LiveApp(ctx); app != "" {
+			_, _, ok := presentLibraryForProtocol(lib.Present, core.Protocol(app), adapter.RootMediaType(ctx, lib))
+			return ok
+		}
+		return true
+	}
+	policy := (surfaceViewerPolicy{app: a}).PluginTitleCataloguePolicy(viewer)
+	policy.RatingCap = viewer.MaxContentRating
+	if a.safety != nil {
+		policy.BlockedGenres, _ = a.safety.BrowseBlocks(viewer)
+		policy.Movie = a.safety.BrowseShareFilter(viewer, core.TypeMovie)
+		policy.Show = a.safety.BrowseShareFilter(viewer, core.TypeShow)
+	}
+	var clauses []string
+	var args []any
+	for _, lib := range libs {
+		if lib.Source != core.LibraryPlugin || lib.Hidden || !adapter.IsPluginLibraryActive(ctx, lib) {
+			continue
+		}
+		libraryVisible, visibilityArgs, err := adapter.CollectionCardLibraryPolicy(ctx, lib)
+		if err != nil {
+			return "", nil, err
+		}
+		var grants []string
+		var grantArgs []any
+		if viewer.IsOwner || viewer.AllowsLibrary(lib.ID) && published(lib) {
+			grants = append(grants, "1=1")
+		} else {
+			for _, grant := range libs {
+				if grant.Source != core.LibraryCollection || grant.CollectionID <= 0 || grant.Hidden ||
+					grant.PluginID != lib.PluginID || grant.KindKey != lib.KindKey ||
+					!viewer.AllowsLibrary(grant.ID) || !published(grant) {
+					continue
+				}
+				grantVisible, bind, err := adapter.CollectionCardLibraryPolicy(core.WithDiscoverabilityRules(ctx), grant)
+				if err != nil {
+					return "", nil, err
+				}
+				grants = append(grants, "("+grantVisible+` AND EXISTS (
+					WITH RECURSIVE parents(ref,parent,depth) AS (
+					 SELECT i.item_ref,i.parent_ref,0
+					 UNION ALL SELECT item.item_ref,item.parent_ref,parents.depth+1
+					 FROM parents JOIN plugin_items item ON item.item_ref=parents.parent
+					 WHERE parents.depth<5 AND item.library_id=i.library_id
+					)
+					SELECT 1 FROM collections_plugin_members gm
+					WHERE gm.spec_id=? AND gm.shared=1 AND gm.plugin_id=i.plugin_id AND gm.kind_key=i.kind_key
+					AND (gm.token=p.token OR gm.token IN (SELECT ref FROM parents))))`)
+				grantArgs = append(grantArgs, bind...)
+				grantArgs = append(grantArgs, grant.CollectionID)
+			}
+		}
+		if len(grants) == 0 {
+			continue
+		}
+		rank, bind, err := adapter.CollectionCardRank(ctx, lib, policy)
+		if err != nil {
+			return "", nil, err
+		}
+		clauses = append(clauses, "(i.library_id=? AND ("+libraryVisible+") AND ("+strings.Join(grants, " OR ")+") AND ("+rank+"))")
+		args = append(args, lib.ID)
+		args = append(args, visibilityArgs...)
+		args = append(args, grantArgs...)
+		args = append(args, bind...)
+	}
+	if len(clauses) == 0 {
+		return "0=1", nil, nil
+	}
+	return "(" + strings.Join(clauses, " OR ") + ")", args, nil
 }

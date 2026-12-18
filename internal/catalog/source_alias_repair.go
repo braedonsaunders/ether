@@ -35,19 +35,95 @@ type sourceAliasWrite struct {
 	after     func()
 }
 
-func (c *Catalog) reconcilePackedWrites(ctx context.Context, tx *sql.Tx, keys []core.RatingKey) ([]sourceAliasWrite, error) {
+type sourceAliasPair struct{ old, next core.RatingKey }
+
+var errAliasLockScopeChanged = errors.New("catalog: alias candidates changed the title lock scope")
+
+// Packed writes discover aliases from the final stored IDs. When they find
+// a new candidate, roll back before locking any alias rows and retry with
+// both the upsert keys and every candidate locked together before writing.
+type sourceAliasLocks map[core.RatingKey]struct{}
+
+// Use a stable view on a replay so a candidate whose title row was absent
+// at lock time cannot become an unlocked title write later in that attempt.
+func beginAliasLockSnapshot(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`)
+	return err
+}
+
+func (l *sourceAliasLocks) include(pairs []sourceAliasPair) bool {
+	if len(pairs) == 0 {
+		return false
+	}
+	if *l == nil {
+		*l = make(sourceAliasLocks)
+	}
+	before := len(*l)
+	for _, pair := range pairs {
+		(*l)[pair.old] = struct{}{}
+		(*l)[pair.next] = struct{}{}
+	}
+	return len(*l) != before
+}
+
+func (l sourceAliasLocks) appendKeys(keys []int64) []int64 {
+	for key := range l {
+		keys = append(keys, int64(key))
+	}
+	return keys
+}
+
+// planned is nil only for the dedicated repair transaction, which finds and
+// locks its complete set of candidates before its first write.
+func (c *Catalog) reconcilePackedWrites(ctx context.Context, tx *sql.Tx, keys []core.RatingKey, planned *sourceAliasLocks) ([]sourceAliasWrite, error) {
+	postgres := store.DialectOf(c.db) == store.Postgres
+	var pairs []sourceAliasPair
 	var writes []sourceAliasWrite
 	for batch := range slices.Chunk(keys, 500) {
-		found, err := c.reconcilePackedBatch(ctx, tx, batch)
+		found, err := findPackedAliasPairs(ctx, tx, batch)
 		if err != nil {
 			return nil, err
 		}
-		writes = append(writes, found...)
+		if postgres {
+			pairs = append(pairs, found...)
+		} else {
+			reconciled, err := c.reconcilePackedPairs(ctx, tx, found)
+			if err != nil {
+				return nil, err
+			}
+			writes = append(writes, reconciled...)
+		}
+	}
+	if !postgres {
+		return writes, nil
+	}
+	if planned == nil {
+		var locks sourceAliasLocks
+		locks.include(pairs)
+		if _, err := store.LockCatalogueTitles(ctx, tx, locks.appendKeys(nil), nil, nil); err != nil {
+			return nil, err
+		}
+	} else if planned.include(pairs) {
+		return nil, errAliasLockScopeChanged
+	}
+	return c.reconcilePackedPairs(ctx, tx, pairs)
+}
+
+func (c *Catalog) reconcilePackedPairs(ctx context.Context, tx *sql.Tx, pairs []sourceAliasPair) ([]sourceAliasWrite, error) {
+	var writes []sourceAliasWrite
+	for _, pair := range pairs {
+		write, err := c.reconcilePackedPair(ctx, tx, pair.old, pair.next)
+		if err != nil {
+			return nil, err
+		}
+		if write.old.Key != 0 {
+			writes = append(writes, write)
+		}
 	}
 	return writes, nil
 }
 
-func (c *Catalog) reconcilePackedBatch(ctx context.Context, tx *sql.Tx, keys []core.RatingKey) ([]sourceAliasWrite, error) {
+func findPackedAliasPairs(ctx context.Context, tx *sql.Tx, keys []core.RatingKey) ([]sourceAliasPair, error) {
 	args := make([]any, len(keys))
 	for i, key := range keys {
 		args[i] = int64(key)
@@ -76,42 +152,21 @@ func (c *Catalog) reconcilePackedBatch(ctx context.Context, tx *sql.Tx, keys []c
 	if err != nil {
 		return nil, err
 	}
-	type pair struct{ old, next core.RatingKey }
-	var pairs []pair
+	defer rows.Close()
+	var pairs []sourceAliasPair
 	for rows.Next() {
-		var p pair
+		var p sourceAliasPair
 		if err := rows.Scan(&p.old, &p.next); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		pairs = append(pairs, p)
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	var writes []sourceAliasWrite
-	for _, p := range pairs {
-		write, err := c.reconcilePackedPair(ctx, tx, p.old, p.next)
-		if err != nil {
-			return nil, err
-		}
-		if write.old.Key != 0 {
-			writes = append(writes, write)
-		}
-	}
-	return writes, nil
+	return pairs, rows.Err()
 }
 
 func (c *Catalog) reconcilePackedPair(ctx context.Context, tx *sql.Tx, from, to core.RatingKey) (sourceAliasWrite, error) {
 	var skip sourceAliasWrite
-	// Acquire title rows in canonical/allocated order, including on upgrade.
-	pg := store.DialectOf(c.db) == store.Postgres
-	if _, _, err := lockTitleRow(ctx, tx, to, pg); err != nil {
-		return skip, err
-	}
-	if _, manual, err := lockTitleRow(ctx, tx, from, pg); err != nil || manual != "" {
+	if _, manual, err := lockTitleRow(ctx, tx, from, false); err != nil || manual != "" {
 		return skip, err
 	}
 	if key, err := sourceAliasKey(ctx, tx, from); err != nil || key != from {
@@ -206,7 +261,11 @@ func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 	for {
 		var writes []sourceAliasWrite
 		done := false
-		_, err := c.runWriteChunk(ctx, 0, func(ctx context.Context, tx *sql.Tx) error {
+		var opts *sql.TxOptions
+		if store.DialectOf(c.db) == store.Postgres {
+			opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+		}
+		_, err := c.runWriteChunkWithOptions(ctx, 0, opts, func(ctx context.Context, tx *sql.Tx) error {
 			if err := store.LockKey(ctx, store.DialectOf(c.db), tx, "catalog-alias-repair"); err != nil {
 				return err
 			}
@@ -236,7 +295,7 @@ func (c *Catalog) RepairSourceAliases(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			writes, err = c.reconcilePackedWrites(ctx, tx, keys)
+			writes, err = c.reconcilePackedWrites(ctx, tx, keys, nil)
 			if err != nil {
 				return err
 			}

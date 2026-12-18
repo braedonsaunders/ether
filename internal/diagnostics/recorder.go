@@ -63,6 +63,7 @@ type capture struct {
 	started            time.Time
 	deadline           time.Time
 	finished           time.Time
+	retainUntil        time.Time
 	state              string
 	discover           []DeviceInfo
 	discoveryRingStart uint64
@@ -590,27 +591,29 @@ func (r *Recorder) expireLocked() {
 	now := r.now()
 	r.history.expire(now)
 	for id, c := range r.captures {
-		if c.state == "finished" && !c.building && !now.Before(c.finished.Add(15*time.Minute)) {
+		if c.state == "finished" && !c.building && !now.Before(c.retainUntil) {
 			delete(r.captures, id)
 			continue
 		}
 		if c.state == "recording" && !now.Before(c.deadline) {
-			r.finishLocked(c, c.deadline)
+			r.finishLocked(c, now)
 			c.autoFinished = true
 		}
 	}
 	r.pruneDevicesLocked(now)
 }
 
-func (r *Recorder) finishLocked(c *capture, at time.Time) {
+func (r *Recorder) finishLocked(c *capture, now time.Time) {
 	if c.state != "recording" || c.frozen {
 		return
 	}
-	if at.After(c.deadline) {
-		at = c.deadline
-	}
 	c.state = "finished"
-	c.finished = at
+	c.finished = now
+	if now.After(c.deadline) {
+		c.finished = c.deadline
+	}
+	// A delayed finish still gets a full retention window after the state transition.
+	c.retainUntil = now.Add(15 * time.Minute)
 	c.frozen = true
 	c.coal = nil
 	r.rememberDeviceSnap(c)

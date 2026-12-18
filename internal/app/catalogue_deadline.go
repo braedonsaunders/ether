@@ -8,6 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
@@ -67,12 +69,9 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	regular := withDeadline(admission, nil)
 	authenticated := withDeadline(nil, nil)
 	bulk := withDeadline(sqliteBulkAdmission, sqliteBulkRender)
-	var smallHome, plexHome http.Handler
+	var smallHome http.Handler
 	if (surface == "plex" || surface == "jellyfin" || surface == "emby") && smallCatalogueHost() {
-		smallHome = homeResponseHandler(surface, serve(nil, nil), true, false)
-	}
-	if surface == "plex" {
-		plexHome = homeResponseHandler(surface, serve(nil, nil), smallHome != nil, true)
+		smallHome = homeResponseHandler(surface, serve(nil, nil), true)
 	}
 	var reserve *semaphore.Weighted
 	if len(reserves) != 0 {
@@ -118,7 +117,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		hubOverview := plexHome != nil && plexHubOverview(surface, r)
+		hubOverview := plexHubOverview(surface, r)
 		floorHome := smallHome != nil && smallHostHomeRoute(surface, r)
 		if !hubOverview && !floorHome && !catalogueDeadlineRoute(surface, r) {
 			// Direct metadata and queue responses render viewer state outside
@@ -178,11 +177,14 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		} else if sqliteReadGate != nil {
 			ctx = sqliteReadGate.ReaderContext(sqliteReadGate.Context(ctx))
 		}
-		if hubOverview {
-			plexHome.ServeHTTP(w, r.WithContext(ctx))
-			return
+		if catalogueRowSnapshotRoute(surface, r.URL.Path) {
+			ctx = catalog.WithPageTitleSnapshots(ctx)
+			ctx = availability.WithDiscoveryMemo(frontend.WithPublishedAvailability(ctx))
 		}
-		if floorHome {
+		if hubOverview && smallHome != nil {
+			ctx = frontend.WithSmallHostHomeRead(ctx)
+		}
+		if floorHome && !hubOverview {
 			smallHome.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
@@ -292,6 +294,24 @@ func jellyfinReadLeaseRoute(path string) bool {
 
 func mediaBrowserLatestPath(path string) bool {
 	return path == "items/latest" || strings.HasPrefix(path, "users/") && strings.HasSuffix(path, "/items/latest")
+}
+
+// Keep row assembly, admission and artwork on the same title set.
+func catalogueRowSnapshotRoute(surface, path string) bool {
+	switch surface {
+	case "silo":
+		path = strings.TrimPrefix(path, "/silo")
+		return strings.HasPrefix(path, "/api/v2/home/sections") ||
+			strings.HasPrefix(path, "/api/v2/library/") && strings.Contains(path, "/sections")
+	case "vela":
+		path = strings.TrimPrefix(path, "/vela/v0")
+		return path == "/bootstrap" || path == "/rows" || strings.HasPrefix(path, "/rows/") ||
+			strings.HasPrefix(path, "/libraries/") && strings.HasSuffix(path, "/rows")
+	case "stremio":
+		parts := strings.SplitN(strings.TrimPrefix(strings.TrimPrefix(path, "/stremio/"), "/"), "/", 5)
+		return len(parts) >= 4 && parts[1] == "catalog" && strings.TrimSuffix(parts[3], ".json") == "ether-continue"
+	}
+	return false
 }
 
 // Catalogue home reads can use the capacity reserved from long listings.

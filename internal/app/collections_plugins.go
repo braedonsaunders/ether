@@ -68,7 +68,7 @@ func (p appPluginCatalog) LegacyKindSections(ctx context.Context) (map[int]core.
 
 func (p appPluginCatalog) ReplaceCollectionPicksTx(ctx context.Context, tx *sql.Tx, id int64, picks []core.CollectionItemPick) error {
 	if items := p.app.pluginItemsStore(); items != nil {
-		return items.ReplaceCollectionPicksTx(ctx, tx, id, picks)
+		return items.StageCollectionPicksTx(ctx, tx, id, picks)
 	}
 	return nil
 }
