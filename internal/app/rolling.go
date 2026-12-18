@@ -235,6 +235,7 @@ func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
 		gate = startupMigrationsGate(a.cluster.Self().ID, a.cfg.Get().Database.DeferMigrations, clusterLiveAfter, time.Now)
 	}
 	store.RunDeferredPostgresIndexes(ctx, a.db, gate, a.log)
+	a.catalog.RunPostgresPersonTitleRank(ctx)
 }
 
 // startupMigrationsGate defers migrations with incompatible data changes

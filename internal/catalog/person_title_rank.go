@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -76,6 +77,14 @@ CREATE TABLE catalog_person_title_rank (
 	PRIMARY KEY (key, person_tmdb)
 );
 
+CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
+CREATE TABLE catalog_person_title_rank_progress (
+	id BIGINT PRIMARY KEY CHECK (id=1),
+	last_key BIGINT NOT NULL DEFAULT 0,
+	ready BOOLEAN NOT NULL DEFAULT FALSE
+);
+INSERT INTO catalog_person_title_rank_progress (id) VALUES (1);
+
 CREATE FUNCTION catalog_project_person_credit(title_key BIGINT, person_id BIGINT) RETURNS VOID
 LANGUAGE plpgsql AS $$
 DECLARE
@@ -108,9 +117,6 @@ BEGIN
 	RETURN NULL;
 END;
 $$;
-CREATE TRIGGER catalog_person_title_rank_credit
-AFTER INSERT OR DELETE OR UPDATE OF key,person_tmdb ON catalog_credits
-FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_credit();
 
 CREATE FUNCTION catalog_person_title_rank_title() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -134,14 +140,17 @@ $$;
 CREATE TRIGGER catalog_person_title_rank_title
 AFTER INSERT OR DELETE OR UPDATE OF key,type,popularity,adult ON catalog_titles
 FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_title();
-`+personTitleRankBackfill)
+CREATE TRIGGER catalog_person_title_rank_credit
+AFTER INSERT OR DELETE OR UPDATE OF key,person_tmdb ON catalog_credits
+FOR EACH ROW EXECUTE FUNCTION catalog_person_title_rank_credit();
+`)
 	store.RegisterAfter("catalog_person_credit_order", "catalog")
 	store.Register("catalog_person_credit_order", 1, `
 CREATE INDEX catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);
 DROP INDEX catalog_person_title_rank_top;`)
-	store.RegisterDialect("catalog_person_credit_order", 1, store.Postgres, `
-CREATE INDEX IF NOT EXISTS catalog_person_title_rank_order ON catalog_person_title_rank(person_tmdb,type,popularity DESC,key);`)
+	store.RegisterDialect("catalog_person_credit_order", 1, store.Postgres, "")
 	store.RegisterLocalTable("catalog_person_title_rank")
+	store.RegisterLocalTable("catalog_person_title_rank_progress")
 	store.RegisterRestore("catalog_person_title_rank", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		if store.RestoreDialect(ctx) == store.Postgres {
 			return func(ctx context.Context, tx *sql.Tx) error {
@@ -179,4 +188,84 @@ func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (strin
 	}
 	// An item below the page in its own type cannot reach the merged page.
 	return strings.Join(sources, " UNION ALL ") + " ORDER BY popularity DESC,key LIMIT ?", append(args, limit)
+}
+
+// RunPostgresPersonTitleRank fills the derived index after public readiness.
+// Readers use the credit index until the last batch commits. The progress row
+// serializes batches on shared databases and makes interrupted work resumable.
+func (c *Catalog) RunPostgresPersonTitleRank(ctx context.Context) {
+	if store.DialectOf(c.db) != store.Postgres {
+		return
+	}
+	for ctx.Err() == nil {
+		ready, err := c.backfillPersonTitleRankBatch(ctx)
+		if ready {
+			c.personRankReady.Store(true)
+			return
+		}
+		delay := 25 * time.Millisecond
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			c.log.Warn("catalog: person title rank backfill", "err", err)
+			delay = 30 * time.Second
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+}
+
+func (c *Catalog) backfillPersonTitleRankBatch(ctx context.Context) (bool, error) {
+	tx, err := c.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	var last int64
+	var ready bool
+	err = tx.QueryRowContext(ctx, `SELECT last_key,ready FROM catalog_person_title_rank_progress
+		WHERE id=1 FOR UPDATE SKIP LOCKED`).Scan(&last, &ready)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if ready {
+		return true, nil
+	}
+	var end sql.NullInt64
+	err = tx.QueryRowContext(ctx, `
+		WITH batch AS MATERIALIZED (
+			SELECT key,type,popularity,adult FROM catalog_titles
+			WHERE key>? ORDER BY key LIMIT 500 FOR NO KEY UPDATE
+		), inserted AS (
+			INSERT INTO catalog_person_title_rank (person_tmdb,key,type,popularity)
+			SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
+			FROM batch t JOIN catalog_credits cr ON cr.key=t.key
+			WHERE t.adult=0 AND cr.person_tmdb>0
+			ON CONFLICT (key,person_tmdb) DO NOTHING
+		)
+		SELECT MAX(key) FROM batch`, last).Scan(&end)
+	if err != nil {
+		return false, err
+	}
+	if end.Valid {
+		_, err = tx.ExecContext(ctx, `UPDATE catalog_person_title_rank_progress SET last_key=? WHERE id=1`, end.Int64)
+	} else {
+		_, err = tx.ExecContext(ctx, `UPDATE catalog_person_title_rank_progress SET ready=TRUE WHERE id=1`)
+	}
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return !end.Valid, nil
 }

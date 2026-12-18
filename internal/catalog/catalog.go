@@ -294,6 +294,7 @@ type Catalog struct {
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
 	pgSearchReady            atomic.Bool
+	personRankReady          atomic.Bool
 	db                       *sql.DB
 	metadataReadDB           *sql.DB
 	catalogueReadDB          *sql.DB

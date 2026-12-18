@@ -399,6 +399,13 @@ func (c *Catalog) PersonCreditKeys(ctx context.Context, person int64, types []co
 		return nil, nil
 	}
 	q, args := personCreditKeysSQL(person, types, limit)
+	if store.DialectOf(c.db) == store.Postgres && !c.personRankReady.Load() {
+		in, values := personTypeArgs(person, types)
+		q = `SELECT DISTINCT t.key,t.popularity FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+			WHERE cr.person_tmdb=? AND t.adult=0 AND ` + searchWithoutAlias("t.key") + ` AND t.type IN (` + in + `)
+			ORDER BY t.popularity DESC,t.key LIMIT ?`
+		args = append(values, limit)
+	}
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
