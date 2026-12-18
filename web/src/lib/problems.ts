@@ -135,6 +135,12 @@ export const problemsApi = {
       method: "POST",
     });
   },
+  /** Resolves the selected problems that are still open; answers how many. */
+  resolveSelected: (ids: string[]) =>
+    apiFetch<{ resolved: number }>("/problems/resolve-all", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    }),
   reopen: (id: string) =>
     apiFetch<Pick<Problem, "status">>(`/problems/${enc(id)}/reopen`, { method: "POST" }),
   mute: (id: string) =>

@@ -508,7 +508,14 @@ type Query struct {
 	Area     string
 	Limit    int
 	Cursor   string
+	// IDs, when not nil, limits a bulk resolve to these problems. An empty
+	// list matches nothing, so a selection that lost its rows never widens
+	// to every open problem.
+	IDs []string
 }
+
+// MaxResolveIDs bounds the problems one selected resolve names.
+const MaxResolveIDs = 1000
 
 // List returns one page, newest activity first.
 func (s *Service) List(ctx context.Context, q Query) (Page, error) {
@@ -613,6 +620,13 @@ func problemFilters(q Query, where []string, args []any) ([]string, []any) {
 // IDs for the timeline writes. The JSON set keeps the number of parameters
 // fixed even when the console resolves thousands of problems.
 func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*record, error) {
+	if q.IDs != nil && len(q.IDs) == 0 {
+		return nil, nil
+	}
+	idRows := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		idRows = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -621,6 +635,14 @@ func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*re
 
 	where, args := problemSearch(q, []string{"status=?"}, []any{StatusOpen})
 	where, args = problemFilters(q, where, args)
+	if q.IDs != nil {
+		selected, err := json.Marshal(q.IDs)
+		if err != nil {
+			return nil, err
+		}
+		where = append(where, "id IN ("+idRows+")")
+		args = append(args, string(selected))
+	}
 	rows, err := tx.QueryContext(ctx, `UPDATE problems SET status=?, resolved_at=?, resolved_by=?
 		WHERE `+strings.Join(where, " AND ")+`
 		RETURNING id,type,severity,headline,subject_kind,subject_id,subject_name,occurrences`,
@@ -649,10 +671,6 @@ func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*re
 	idJSON, err := json.Marshal(ids)
 	if err != nil {
 		return nil, err
-	}
-	idRows := "SELECT value FROM json_each(?)"
-	if store.DialectOf(s.db) == store.Postgres {
-		idRows = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
 	}
 	resolvedIDs := "WITH resolved_ids(id) AS (" + idRows + ") "
 	if _, err := tx.ExecContext(ctx, resolvedIDs+`

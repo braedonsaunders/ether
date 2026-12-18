@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -41,7 +42,26 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, s.Summary(ctx))
 	case "/api/problems/resolve-all":
 		q := r.URL.Query()
-		n, err := s.ResolveAll(ctx, Query{Q: q.Get("q"), Type: q.Get("type"), Severity: q.Get("severity"), Area: q.Get("area")})
+		query := Query{Q: q.Get("q"), Type: q.Get("type"), Severity: q.Get("severity"), Area: q.Get("area")}
+		// A JSON body naming ids resolves the owner's selection. No body
+		// keeps the filter form.
+		var body struct {
+			IDs *[]string `json:"ids"`
+		}
+		if r.ContentLength != 0 {
+			if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				writeError(w, http.StatusBadRequest, "Something went wrong. Try again.")
+				return
+			}
+		}
+		if body.IDs != nil {
+			if len(*body.IDs) > MaxResolveIDs {
+				writeError(w, http.StatusBadRequest, "Something went wrong. Try again.")
+				return
+			}
+			query.IDs = append([]string{}, *body.IDs...)
+		}
+		n, err := s.ResolveAll(ctx, query)
 		if s.fail(w, err) {
 			return
 		}

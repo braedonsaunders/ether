@@ -74,6 +74,37 @@ describe("Problems", () => {
     expect(screen.queryByRole("button", { name: "More actions" })).toBeNull();
   });
 
+  it("resolves only the problems the owner selects", async () => {
+    const { fake } = renderApp("/problems/open", { problemsEmpty: false });
+    expect(await screen.findByText(TV, {}, WAIT)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Select" }));
+    const boxes = await screen.findAllByRole("checkbox", { name: /^Select / }, WAIT);
+    expect(boxes.length).toBeGreaterThan(2);
+    const second = boxes[1]!.getAttribute("aria-label")!.replace(/^Select /, "");
+    fireEvent.click(screen.getByRole("checkbox", { name: `Select ${TV}` }));
+    // A row click toggles its checkbox instead of opening the drawer.
+    fireEvent.click(screen.getByText(second));
+    expect(screen.queryByRole("dialog", { name: second })).toBeNull();
+    fireEvent.click(await screen.findByRole("button", { name: "2 selected" }, WAIT));
+    fireEvent.click(await screen.findByText("Resolve (2)", {}, WAIT));
+    await waitFor(
+      () =>
+        expect(confirmDialog).toHaveBeenCalledWith(
+          expect.objectContaining({ title: "Resolve the selected problems?" }),
+        ),
+      WAIT,
+    );
+    await waitFor(() => expect(calls(fake, "POST", "/problems/resolve-all")).toHaveLength(1), WAIT);
+    const call = calls(fake, "POST", "/problems/resolve-all")[0]!;
+    expect(call.path).toBe("/problems/resolve-all");
+    expect((call.body as { ids: string[] }).ids).toHaveLength(2);
+    await waitFor(() => expect(screen.queryByText(TV)).toBeNull(), WAIT);
+    expect(screen.queryByText(second)).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Select" }).length).toBeGreaterThan(0);
+    expect(screen.queryAllByRole("checkbox", { name: /^Select / })).toHaveLength(0);
+    expect(screen.queryByText("No open problems")).toBeNull();
+  });
+
   it("shows the reference, returns, raw error, related problems and asks Ether", async () => {
     renderApp("/problems/open", { problemsEmpty: false });
     fireEvent.click(await screen.findByText(TV, {}, WAIT));

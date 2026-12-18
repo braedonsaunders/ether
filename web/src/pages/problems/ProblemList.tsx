@@ -1,15 +1,29 @@
 import {
   Badge,
   Button,
+  Checkbox,
   EmptyState,
   Input,
   SearchSelect,
   Select,
   cn,
+  confirmDialog,
+  toast,
+  type ContextMenuEntry,
 } from "@braedonsaunders/appkit-ui";
-import { ArrowDown, ArrowUp, CheckCircle2, History, Search, SlidersHorizontal } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  History,
+  ListChecks,
+  Search,
+  SlidersHorizontal,
+} from "lucide-react";
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "react-router-dom";
+import { ActionMenu } from "../../components/ActionMenu";
 import { Drawer } from "../../components/Drawer";
 import { PagedTable, type PagedTableSort } from "../../components/PagedTable";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
@@ -26,6 +40,7 @@ import {
   STATUS_LABEL,
   problemHeadline,
   problemsApi,
+  refreshProblemSummary,
   severityLevel,
   useProblemsChanged,
   type ProblemArea,
@@ -90,6 +105,11 @@ export function ProblemList({
   const [error, setError] = useState<unknown>(null);
   const [more, setMore] = useState(false);
   const [openId, setOpenId] = useProblemParam();
+  // Selection mode: the rows the owner ticked to resolve together.
+  const [selection, setSelection] = useState<Set<string> | null>(null);
+  const [resolving, setResolving] = useState(false);
+  const selectable = status === "open" && canChange;
+  useEffect(() => setSelection(null), [status, canChange]);
 
   const request = useRef<AbortController | null>(null);
   const filters = useMemo(() => {
@@ -170,6 +190,96 @@ export function ProblemList({
 
   const phoneFilterActive = filter !== "" || sort !== null;
 
+  // Only rows still listed count, so a problem that resolved itself while
+  // selected is not sent.
+  const selected = selection ? (items ?? []).filter((p) => selection.has(p.id)) : [];
+  const toggle = (id: string) =>
+    setSelection((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  const resolveSelected = async () => {
+    const ids = selected.map((p) => p.id);
+    if (!ids.length || resolving) return;
+    if (
+      !(await confirmDialog({
+        title: t("Resolve the selected problems?"),
+        message: t("They move to Resolved. If one happens again, Ether reopens it."),
+        confirmLabel: t("Resolve"),
+      }))
+    )
+      return;
+    setResolving(true);
+    try {
+      const r = await problemsApi.resolveSelected(ids);
+      toast.success(tn(r.resolved, "{count} problem resolved", "{count} problems resolved"));
+      setSelection(null);
+      void load();
+      void refreshProblemSummary();
+    } catch (e) {
+      toast.error(t("That didn't work"), { description: errorMessage(e) });
+    } finally {
+      setResolving(false);
+    }
+  };
+  const selectBox = (p: ProblemSummary) => (
+    <Checkbox
+      className="shrink-0 self-center"
+      aria-label={t("Select {title}", { title: problemHeadline(p) })}
+      checked={selection?.has(p.id) ?? false}
+      onClick={(e) => e.stopPropagation()}
+      onChange={() => toggle(p.id)}
+    />
+  );
+  const selectionItems: ContextMenuEntry[] = [
+    {
+      key: "select-all",
+      label: t("Select all"),
+      onSelect: () => setSelection(new Set((items ?? []).map((p) => p.id))),
+    },
+    ...(selected.length
+      ? [
+          {
+            key: "resolve",
+            label: `${t("Resolve")} (${formatNumber(selected.length)})`,
+            onSelect: () => void resolveSelected(),
+          },
+        ]
+      : []),
+    { key: "separator", separator: true },
+    { key: "clear", label: t("Clear selection"), onSelect: () => setSelection(null) },
+  ];
+  const selectControl =
+    selectable && (selection || items?.length) ? (
+      selection ? (
+        <ActionMenu
+          items={selectionItems}
+          label={tn(selected.length, "{count} selected", "{count} selected")}
+          variant="outline"
+          size="sm"
+          className={cn("shrink-0", isPhone && "h-10")}
+          disabled={resolving}
+        >
+          {tn(selected.length, "{count} selected", "{count} selected")}
+          <ChevronDown size={14} aria-hidden />
+        </ActionMenu>
+      ) : (
+        <Button
+          type="button"
+          size={isPhone ? "icon" : "sm"}
+          variant="outline"
+          className={cn("shrink-0", isPhone && "size-10")}
+          aria-label={isPhone ? t("Select") : undefined}
+          onClick={() => setSelection(new Set())}
+        >
+          <ListChecks size={14} aria-hidden />
+          {isPhone ? null : t("Select")}
+        </Button>
+      )
+    ) : null;
+
   return (
     <section aria-label={STATUS_LABEL[status]} className="space-y-3">
       {isPhone ? (
@@ -203,6 +313,7 @@ export function ProblemList({
               <SlidersHorizontal size={14} aria-hidden />
               {t("Filter")}
             </Button>
+            {selectControl}
           </div>
           <Drawer
             open={filterOpen}
@@ -304,6 +415,7 @@ export function ProblemList({
               aria-label={t("Search problems")}
             />
           </div>
+          {selectControl}
           <div className="w-full sm:ml-auto sm:w-auto">
             <SearchSelect
               {...searchSelectLabels()}
@@ -328,7 +440,7 @@ export function ProblemList({
             rows={items}
             rowKey={(p) => p.id}
             pageSize={25}
-            onRowClick={(p) => setOpenId(p.id)}
+            onRowClick={(p) => (selection ? toggle(p.id) : setOpenId(p.id))}
             sort={isPhone ? sort : undefined}
             onSortChange={isPhone ? setSort : undefined}
             hideMobileControls={isPhone}
@@ -349,15 +461,20 @@ export function ProblemList({
                 mobileRole: "meta",
                 mobileLabel: t("Severity"),
                 sortValue: (p) => SEVERITY_RANK[p.severity] ?? 3,
-                cell: (p) => (
-                  <span
-                    className="inline-flex items-center gap-1.5"
-                    title={SEVERITY_LABEL[p.severity]}
-                  >
-                    <StatusDot level={severityLevel(p.severity)} />
-                    <span className="md:sr-only">{SEVERITY_LABEL[p.severity]}</span>
-                  </span>
-                ),
+                // On desktop the checkbox takes the severity dot's column, so
+                // selecting leaves the headline its width.
+                cell: (p) =>
+                  selection && !isPhone ? (
+                    selectBox(p)
+                  ) : (
+                    <span
+                      className="inline-flex items-center gap-1.5"
+                      title={SEVERITY_LABEL[p.severity]}
+                    >
+                      <StatusDot level={severityLevel(p.severity)} />
+                      <span className="md:sr-only">{SEVERITY_LABEL[p.severity]}</span>
+                    </span>
+                  ),
               },
               {
                 key: "headline",
@@ -366,6 +483,7 @@ export function ProblemList({
                 sortValue: (p) => problemHeadline(p),
                 cell: (p) => (
                   <span className="flex min-w-0 items-baseline gap-2" title={problemHeadline(p)}>
+                    {selection && isPhone ? selectBox(p) : null}
                     {p.ref ? (
                       <span className="shrink-0 font-mono text-xs text-fg-subtle">{p.ref}</span>
                     ) : null}

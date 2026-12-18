@@ -586,7 +586,8 @@ func (s *Service) Resolve(ctx context.Context, id string) error {
 }
 
 // ResolveAll marks every open problem that matches q fixed by the owner, as
-// Resolve would one at a time, and returns how many it resolved. A burst of
+// Resolve would one at a time, and returns how many it resolved. With q.IDs
+// set it resolves only the problems the owner selected that are still open. A burst of
 // problems (after a power cut, say) is cleared in one go, so it sends no
 // "Fixed" notification per problem; the console and the flows still see each
 // one resolve.

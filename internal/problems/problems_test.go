@@ -354,6 +354,83 @@ func TestResolveAllClearsTheMatchingOpenProblemsQuietly(t *testing.T) {
 	}
 }
 
+func TestResolveAllResolvesOnlyTheSelectedProblems(t *testing.T) {
+	ctx := context.Background()
+	var notes []string
+	s, c := newTestService(t, Options{
+		Notify: func(_ context.Context, kind, title, _, _ string) { notes = append(notes, kind+" "+title) },
+	})
+	outage := func(id, name string) events.IndexerServiceOutagePayload {
+		return events.IndexerServiceOutagePayload{IndexerID: id, IndexerName: name, ConsecutiveFailures: 3, Error: "timeout"}
+	}
+	for _, idx := range []string{"idx-1", "idx-2", "idx-3"} {
+		s.HandleEvent(ctx, envelope(t, events.EventIndexerServiceOutage, c.t, outage(idx, "Indexer "+idx)))
+	}
+	page, _ := s.List(ctx, Query{})
+	if len(page.Items) != 3 {
+		t.Fatalf("open page %+v", page)
+	}
+	first, second, third := page.Items[0].ID, page.Items[1].ID, page.Items[2].ID
+
+	// An empty selection resolves nothing, not every open problem.
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{}}); err != nil || n != 0 {
+		t.Fatalf("empty selection = %d, %v", n, err)
+	}
+	c.t = c.t.Add(time.Minute)
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{first, second, "no-such-problem"}}); err != nil || n != 2 {
+		t.Fatalf("resolve selection = %d, %v", n, err)
+	}
+	page, _ = s.List(ctx, Query{})
+	if len(page.Items) != 1 || page.Items[0].ID != third || page.Counts.Open != 1 || page.Counts.Resolved != 2 {
+		t.Fatalf("after selection %+v", page)
+	}
+	for _, id := range []string{first, second} {
+		p, err := s.Get(ctx, id)
+		if err != nil || p.Status != StatusResolved || p.Timeline[len(p.Timeline)-1].Text != "Marked fixed" {
+			t.Fatalf("%s: %+v, %v", id, p, err)
+		}
+	}
+	// A problem that is already resolved is not counted again.
+	if n, err := s.ResolveAll(ctx, Query{IDs: []string{first}}); err != nil || n != 0 {
+		t.Fatalf("resolved again = %d, %v", n, err)
+	}
+	for _, note := range notes {
+		if strings.HasPrefix(note, "problem.resolved") {
+			t.Fatalf("bulk resolve notified %q", notes)
+		}
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/problems/resolve-all", s)
+	post := func(body string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/problems/resolve-all", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := post(`{"ids":[]}`); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"resolved":0}` {
+		t.Fatalf("empty ids %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"ids":"not-a-list"}`); rec.Code != 400 {
+		t.Fatalf("bad ids %d %s", rec.Code, rec.Body)
+	}
+	tooMany := make([]string, MaxResolveIDs+1)
+	for i := range tooMany {
+		tooMany[i] = third
+	}
+	body, _ := json.Marshal(map[string][]string{"ids": tooMany})
+	if rec := post(string(body)); rec.Code != 400 {
+		t.Fatalf("too many ids %d", rec.Code)
+	}
+	if page, _ = s.List(ctx, Query{}); page.Counts.Open != 1 {
+		t.Fatalf("a refused request resolved problems %+v", page)
+	}
+	if rec := post(`{"ids":["` + third + `"]}`); rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"resolved":1}` {
+		t.Fatalf("http %d %s", rec.Code, rec.Body)
+	}
+}
+
 func TestQuietProblemsResolveAndRetentionPrunes(t *testing.T) {
 	ctx := context.Background()
 	s, c := newTestService(t, Options{})
