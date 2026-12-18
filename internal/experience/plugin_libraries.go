@@ -2218,7 +2218,7 @@ func (s *Service) searchPluginLibraryPage(ctx context.Context, v *core.User, lib
 		}
 		peopleTitles = result.items
 	}
-	filtered = mergeRankedSearchTitles(filtered, peopleTitles)
+	filtered = mergeRankedSearchTitles(ctx, filtered, peopleTitles)
 	confident := namesTitle(query, filtered) || (len(filtered) > 0 && filtered[0].SearchScore >= pluginNamedScore)
 	if q.Sort.IsLastViewed() {
 		s.sortTitlesByLastViewed(ctx, v, filtered, q.Desc)
@@ -2496,7 +2496,7 @@ func (s *Service) pluginSearchItems(ctx context.Context, v *core.User, query str
 		}
 		hits = append(hits, result.items)
 	}
-	items = mergeRankedSearchTitles(hits...)
+	items = mergeRankedSearchTitles(ctx, hits...)
 	if len(items) > 0 {
 		best = items[0].SearchScore
 	}

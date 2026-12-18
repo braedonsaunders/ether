@@ -51,8 +51,8 @@ const (
 // A fixed cutoff keeps the fallback policy the same on subsequent pages.
 const searchFullMatchCutoff = 10
 
-func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
-	items := mergeRankedSearchTitles(titles, pluginHits)
+func mergeKeywordSearch(ctx context.Context, query string, titles, pluginHits []core.Title) []core.Title {
+	items := mergeRankedSearchTitles(ctx, titles, pluginHits)
 	matchTitle := catalog.MultiTermTitleMatch(query)
 	if matchTitle == nil || len(items) == 0 {
 		return items
@@ -255,7 +255,7 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		out.Described[t.Key] = true
 	}
 	titles := page.Page.Items
-	merged := mergeAIAndKeyword(described.Page.Items, titles)
+	merged := mergeAIAndKeyword(ctx, described.Page.Items, titles)
 	if len(merged) > limit {
 		merged = merged[:limit]
 	}

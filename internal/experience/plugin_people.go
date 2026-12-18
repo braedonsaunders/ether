@@ -142,7 +142,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		for _, m := range matches {
 			candidates = append(candidates, m.Titles...)
 		}
-		visible, err := s.filterPluginTitles(ctx, v, mergeRankedSearchTitles(candidates), subQ)
+		visible, err := s.filterPluginTitles(ctx, v, mergeRankedSearchTitles(ctx, candidates), subQ)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -185,7 +185,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		}
 	}
 
-	titles = mergeRankedSearchTitles(titles)
+	titles = mergeRankedSearchTitles(ctx, titles)
 	if len(byID) == 0 {
 		return nil, titles, nil
 	}

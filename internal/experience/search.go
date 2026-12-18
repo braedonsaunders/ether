@@ -219,7 +219,7 @@ func (s Search) withViewer(ctx context.Context, viewer *core.User) context.Conte
 
 // mergeRankedSearchTitles keeps the entire winning row for each scoped key.
 // Source order breaks ties between otherwise equally ranked rows for one key.
-func mergeRankedSearchTitles(groups ...[]core.Title) []core.Title {
+func mergeRankedSearchTitles(ctx context.Context, groups ...[]core.Title) []core.Title {
 	var out []core.Title
 	at := make(map[core.RatingKey]int)
 	for _, group := range groups {
@@ -235,7 +235,7 @@ func mergeRankedSearchTitles(groups ...[]core.Title) []core.Title {
 		}
 	}
 	slices.SortFunc(out, compareRankedSearchTitles)
-	out, _ = frontend.MergeSearchTitleIdentities(nil, out)
+	out, _ = mergeSearchSources(ctx, nil, out)
 	return out
 }
 
@@ -331,7 +331,7 @@ func (s Search) Find(ctx context.Context, viewer *core.User, query string, types
 	if len(found) == 0 && err != nil {
 		return items, err
 	}
-	items, _ = frontend.MergeSearchTitleIdentities(found, items)
+	items, _ = mergeSearchSources(ctx, found, items)
 	if limit > 0 {
 		items = items[:min(len(items), limit)]
 	}
@@ -438,7 +438,7 @@ func (s Search) findTitles(ctx context.Context, viewer *core.User, query string,
 			})
 		}
 	}
-	items := mergeRankedSearchTitles(local.items, credited.items)
+	items := mergeRankedSearchTitles(ctx, local.items, credited.items)
 	if !externalID {
 		catalog.RankTitleNames(query, items)
 	}
@@ -542,12 +542,12 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			if ai.handled {
 				out.Collection = ai.collection
 				out.CollectionSearch = true
-				out.Items, out.AIItems = frontend.MergeSearchTitleIdentities(ai.items, keyword)
+				out.Items, out.AIItems = mergeSearchSources(ctx, ai.items, keyword)
 			}
 		}
 		if natural != nil {
 			items := frontend.ReadSearchResult(ctx, natural)
-			out.Items, _ = frontend.MergeSearchTitleIdentities(out.Items, items)
+			out.Items, _ = mergeSearchSources(ctx, out.Items, items)
 		}
 		return out, nil
 	}
@@ -576,7 +576,7 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			if err == nil && namesExactTitle(query, items) {
 				vibe.items = items
 			}
-			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
+			vibe.items, _ = mergeSearchSources(ctx, nil, vibe.items)
 			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
@@ -587,7 +587,7 @@ func (s Search) Resolve(ctx context.Context, viewer *core.User, query string, ty
 			return SearchResults{}, vibe.err
 		}
 		if vibe.handled {
-			vibe.items, _ = frontend.MergeSearchTitleIdentities(nil, vibe.items)
+			vibe.items, _ = mergeSearchSources(ctx, nil, vibe.items)
 			return SearchResults{Collection: vibe.collection, Items: vibe.items, CollectionSearch: true}, nil
 		}
 	}
@@ -628,7 +628,7 @@ func (s Search) Keyword(ctx context.Context, viewer *core.User, query string, ty
 		return keyword, nil
 	}
 
-	merged := mergeAIAndKeyword(aiItems, keyword)
+	merged := mergeAIAndKeyword(ctx, aiItems, keyword)
 	if limit > 0 && len(merged) > limit {
 		merged = merged[:limit]
 	}
@@ -775,8 +775,8 @@ func (s Search) resolveDescriptive(ctx context.Context, viewer *core.User, query
 	}
 }
 
-func mergeAIAndKeyword(ai, keyword []core.Title) []core.Title {
-	out, _ := frontend.MergeSearchTitleIdentities(ai, keyword)
+func mergeAIAndKeyword(ctx context.Context, ai, keyword []core.Title) []core.Title {
+	out, _ := mergeSearchSources(ctx, ai, keyword)
 	return out
 }
 

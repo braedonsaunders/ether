@@ -50,11 +50,12 @@ type LibraryPageExclusions struct {
 
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
-	ResolveTitleAliases func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
-	ResolveTitleAlias   func(context.Context, core.RatingKey) (core.RatingKey, error)
-	CollectionLayout    CollectionLayoutDesigner
-	WatchOrderEdge      func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
-	WatchOrderAvailable func(context.Context, core.RatingKey) (bool, bool)
+	ResolveSearchIdentities func(context.Context, []core.Title) (map[core.RatingKey]core.RatingKey, error)
+	ResolveTitleAliases     func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	ResolveTitleAlias       func(context.Context, core.RatingKey) (core.RatingKey, error)
+	CollectionLayout        CollectionLayoutDesigner
+	WatchOrderEdge          func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
+	WatchOrderAvailable     func(context.Context, core.RatingKey) (bool, bool)
 	// ActivityScopeTitles reads bounded history candidates before library admission.
 	ActivityScopeTitles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// ContinueCandidates returns the bounded TV continuation selection for the viewer.
@@ -2985,6 +2986,9 @@ func (s *Service) Search(ctx context.Context, viewer *core.Viewer, device core.D
 	// Client search reads the published gate. Matching and publishing new
 	// release evidence belongs to the availability workers.
 	ctx = core.WithPublishedAvailability(core.WithLocalResponse(ctx))
+	if (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby") && s.d.ResolveSearchIdentities != nil {
+		ctx = context.WithValue(ctx, canonicalSearchKey{}, true)
+	}
 	page, _, err := s.search(ctx, viewer, device, query, q, false)
 	return page, err
 }
@@ -3214,7 +3218,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			if err != nil {
 				return frontend.SearchPage{}, false, err
 			}
-			candidates = mergeRankedSearchTitles(parents, candidates)
+			candidates = mergeRankedSearchTitles(ctx, parents, candidates)
 		}
 		items, err = s.filterTitleCandidates(ctx, v, candidates, q)
 		if err != nil {
@@ -3249,7 +3253,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			return frontend.SearchPage{}, false, err
 		}
 	}
-	items = mergeKeywordSearch(query, items, plugin.items)
+	items = mergeKeywordSearch(ctx, query, items, plugin.items)
 	confident := plugin.best >= pluginNamedScore || namesTitle(query, items)
 	var aiItems []core.Title
 	if externalID {
@@ -3311,7 +3315,16 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			return frontend.SearchPage{}, false, err
 		}
 	}
-	items = mergeAIAndKeyword(aiItems, items)
+	if usesCanonicalSearch(ctx) {
+		candidates := append(slices.Clone(aiItems), items...)
+		canonical, err := s.d.ResolveSearchIdentities(ctx, candidates)
+		if err != nil {
+			return frontend.SearchPage{}, false, err
+		}
+		items, _ = mergeCanonicalSearchTitles(aiItems, items, canonical)
+	} else {
+		items = mergeAIAndKeyword(ctx, aiItems, items)
+	}
 	if personID {
 		window = min(window, catalog.PersonSearchLimit)
 	}
