@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
@@ -16,7 +17,10 @@ import (
 // live matches of a kind whose search does not expand people or containers.
 func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery,
 	viewer libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error) {
-	if lib.Source == core.LibraryCollection || q.Sort != "" {
+	if lib.Source == core.LibraryCollection {
+		return c.storedCollectionSearchRanks(ctx, lib, query, q, viewer)
+	}
+	if q.Sort != "" {
 		return core.StoredPluginSearchRank{}, nil, false, nil
 	}
 	rec, err := c.kindForLibrary(ctx, lib)
@@ -63,4 +67,57 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 		}
 	}
 	return rank, projected, true, err
+}
+
+func (c *KindCatalog) storedCollectionSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery, viewer libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error) {
+	if q.SearchView == "" || (q.Sort != "" && q.Sort != core.SortTitle) {
+		return core.StoredPluginSearchRank{}, nil, false, nil
+	}
+	ctx = core.WithExplicitSearch(ctx)
+	rec, browse, matched, err := c.browseQuery(ctx, lib, q, "", 1)
+	if err != nil || !matched {
+		return core.StoredPluginSearchRank{}, nil, true, err
+	}
+	if q.Role != "" || q.Level != "" {
+		levels, ok := searchLevelsForQuery(rec.Decl, lib.Present, q)
+		if !ok {
+			return core.StoredPluginSearchRank{}, nil, true, nil
+		}
+		if len(levels) > 0 {
+			for i := len(levels) - 1; i >= 0; i-- {
+				if (browse.Level != "" && levels[i] != browse.Level) || (len(browse.Levels) > 0 && !slices.Contains(browse.Levels, levels[i])) {
+					levels = slices.Delete(levels, i, i+1)
+				}
+			}
+			if len(levels) == 0 {
+				return core.StoredPluginSearchRank{}, nil, true, nil
+			}
+			browse.Levels, browse.Level = levels, ""
+		}
+	}
+	browse.Policy, browse.ScopePolicy, browse.TabPolicy = browse.Policy.ForSearch(), browse.ScopePolicy.ForSearch(), browse.TabPolicy.ForSearch()
+	rank, err := c.items.StoredCollectionSearchRanks(ctx, query, browse, pluginTitleRankPolicy(rec, lib, q, viewer), q.Resumable)
+	return rank, nil, true, err
+}
+
+func (c *KindCatalog) StoredSearchCollectionTitles(ctx context.Context, lib core.Library, q frontend.ItemQuery, keys []core.RatingKey) (map[core.RatingKey]experience.PluginItemView, error) {
+	rec, err := c.kindForLibrary(ctx, lib)
+	if err != nil {
+		return nil, err
+	}
+	items, err := c.items.StoredSearchCollectionItems(ctx, lib.CollectionID, rec.LibraryID, keys)
+	if err != nil {
+		return nil, err
+	}
+	projection := lib
+	projection.ID = rec.LibraryID
+	titles, err := c.projectIndexedPage(ctx, rec, projection, q, items)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[core.RatingKey]experience.PluginItemView, len(titles))
+	for _, title := range titles {
+		out[title.Key] = experience.PluginItemView{Library: projection, Title: title}
+	}
+	return out, nil
 }

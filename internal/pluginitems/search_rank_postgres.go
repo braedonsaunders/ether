@@ -85,6 +85,10 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 	if global {
 		score = "LEAST(1," + score + ")*0.82"
 	}
+	var member string
+	if q.CollectionID != 0 {
+		member = "t.member_ref,"
+	}
 	sql := `WITH candidates AS MATERIALIZED (` + candidates + `),
 		input AS (
 			SELECT CAST(? AS TEXT) AS query,CAST(? AS TEXT) AS sort_title,CAST(? AS TEXT) AS words,
@@ -107,7 +111,7 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 					replace(regexp_replace(t.name_words,'^(the|a|an) ',''),' ','') ELSE '' END AS no_article
 			FROM terms t
 		)
-		SELECT t.key,t.popularity,
+		SELECT t.key,t.popularity,t.sort_title,` + member + `
 			CASE WHEN q.joined='' THEN 0
 				WHEN t.joined=q.joined AND (q.whole<>0 OR t.name_words=q.name_words) THEN 2
 				WHEN q.whole<>0 AND (t.no_article=q.joined OR (q.no_article<>'' AND q.no_article IN (t.joined,t.no_article))) THEN 1

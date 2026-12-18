@@ -162,17 +162,21 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
-				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity FROM ("+source.SQL+") p")
+				title, identity := "''", "''"
+				if source.TitleOrder {
+					title, identity = "p.sort_title", "p.member_ref"
+				}
+				sources = append(sources, "SELECT p.key,p.name_rank,p.score,p.popularity,"+title+" AS sort_title,"+identity+" AS member_ref FROM ("+source.SQL+") p")
 			}
 			plugins := strings.Join(sources, " UNION ALL ")
 			if len(sources) > 1 {
 				// Multiple published views can admit the same backing plugin
 				// item. Retain the first rank for its stable item key.
-				plugins = "SELECT key,name_rank,score,popularity FROM (SELECT matches.*," +
-					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC) AS pick FROM (" +
+				plugins = "SELECT key,name_rank,score,popularity,sort_title,member_ref FROM (SELECT matches.*," +
+					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC,sort_title,member_ref) AS pick FROM (" +
 					plugins + ") matches) ranked WHERE pick=1"
 			}
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,'','',0,NULL,0 FROM (" + plugins + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,p.sort_title,p.member_ref,0,NULL,0 FROM (" + plugins + ") p"
 		}
 		sql := prefix + ", admitted AS MATERIALIZED (" + union + ")"
 		if creditYear == 0 {

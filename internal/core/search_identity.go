@@ -26,6 +26,7 @@ type SearchPageOrder struct {
 	Desc                 bool
 	SeriesTitleSort      bool
 	EpisodeTitleTieBreak bool
+	CollectionTitleOrder bool
 	StartAt, AdjacentTo  RatingKey
 }
 
@@ -44,8 +45,9 @@ func (o SearchPageOrder) Indexed() bool {
 // Each row has key, name_rank, score and popularity columns. The source has
 // already applied the viewer and library's eligibility predicates.
 type StoredPluginSearchRank struct {
-	SQL  string
-	Args []any
+	SQL        string
+	Args       []any
+	TitleOrder bool
 }
 
 // SearchProviderLimit bounds each provider contribution independently of

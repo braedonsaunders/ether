@@ -75,7 +75,7 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 			collation = ` COLLATE "C"`
 		}
 		terms := "sort_title" + collation + dir
-		if order.EpisodeTitleTieBreak {
+		if order.EpisodeTitleTieBreak || order.CollectionTitleOrder {
 			terms += ",sort_title_secondary" + collation + dir
 		}
 		return terms + ",key"

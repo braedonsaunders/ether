@@ -23,6 +23,10 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		order.Sort, order.Desc = "", false
 	}
 	pluginScope := scope.IsPluginBacked()
+	if pluginScope && scope.Source == core.LibraryCollection && (q.Sort == "" || q.Sort == core.SortTitle) {
+		order.CollectionTitleOrder = true
+		order.Sort = core.SortTitle
+	}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) ||
 		!storedSearchFilterSupported(q.Filter) {
@@ -254,7 +258,20 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 	}
 	if len(pluginKeys) > 0 {
-		views, err := s.d.PluginLibraries.ItemsMany(core.WithNoContainerExpand(ctx), pluginKeys)
+		hydrate := core.WithNoContainerExpand(ctx)
+		var views map[core.RatingKey]PluginItemView
+		var err error
+		if order.CollectionTitleOrder {
+			source, ok := s.d.PluginLibraries.(interface {
+				StoredSearchCollectionTitles(context.Context, core.Library, frontend.ItemQuery, []core.RatingKey) (map[core.RatingKey]PluginItemView, error)
+			})
+			if !ok {
+				return frontend.SearchPage{}, false, false, nil
+			}
+			views, err = source.StoredSearchCollectionTitles(hydrate, scope, q, pluginKeys)
+		} else {
+			views, err = s.d.PluginLibraries.ItemsMany(hydrate, pluginKeys)
+		}
 		if err != nil {
 			return frontend.SearchPage{}, false, false, err
 		}

@@ -258,11 +258,10 @@ func refreshSQLiteCollectionPostings(ctx context.Context, tx *sql.Tx, ref core.I
 
 // Collection searches are ordered by posting title and stable member key.
 // Remaining words and visibility predicates are tested before LIMIT.
-func (s *Service) searchCollection(ctx context.Context, q SearchQuery, tokens []string, limit int) (BrowsePage, error) {
-	isPG := store.DialectOf(s.db) == store.Postgres
+func collectionSearchTokens(tokens []string, pg bool) {
 	for i, token := range tokens {
 		prefix := searchTokenPrefix(token, i, len(tokens))
-		if !isPG {
+		if !pg {
 			token = foldSearchText(token)
 		}
 		if prefix {
@@ -271,6 +270,11 @@ func (s *Service) searchCollection(ctx context.Context, q SearchQuery, tokens []
 			tokens[i] = "=" + token
 		}
 	}
+}
+
+func (s *Service) searchCollection(ctx context.Context, q SearchQuery, tokens []string, limit int) (BrowsePage, error) {
+	isPG := store.DialectOf(s.db) == store.Postgres
+	collectionSearchTokens(tokens, isPG)
 	view := BrowseQuery{LibraryID: q.LibraryID, CollectionID: q.CollectionID, AnyLevel: true, Level: q.Level, Levels: q.Levels, ViewerID: q.ViewerID,
 		Policy: q.Policy, ScopePolicy: q.ScopePolicy, TabPolicy: q.TabPolicy, Hidden: q.Hidden, PersonID: q.PersonID,
 		Facets: q.Facets, AllFacets: q.AllFacets, ExcludeFacets: q.ExcludeFacets, AnyGroups: q.AnyGroups, Empty: q.Empty, ExcludeQuery: q.ExcludeQuery,
