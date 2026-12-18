@@ -171,9 +171,9 @@ func personCreditKeysSQL(person int64, types []core.MediaType, limit int) (strin
 		}
 		seen = append(seen, typ)
 		sources = append(sources, `SELECT * FROM (
-			SELECT r.key,r.popularity FROM catalog_person_title_rank r
-			WHERE r.person_tmdb=? AND r.type=? AND `+searchWithoutAlias("r.key")+`
-			ORDER BY r.popularity DESC,r.key LIMIT ?
+			SELECT r.canonical_key AS key,r.popularity FROM catalog_search_credits r
+			WHERE r.person_tmdb=? AND r.type=? AND `+searchWithoutAlias("r.canonical_key")+`
+			ORDER BY r.popularity DESC,r.canonical_key LIMIT ?
 		) AS typed_credits`)
 		args = append(args, person, string(typ), limit)
 	}
