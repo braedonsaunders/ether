@@ -127,7 +127,7 @@ func GeneratePostgresFixture(ctx context.Context, db *sql.DB, s Scale, now time.
 // generation) would dominate the load. Generate sets them aside and
 // rebuilds what they maintain once, from the same rows; the history
 // triggers stay on, they cost little.
-var fixtureTriggerTables = []string{"catalog_titles", "catalog_genres", "catalog_countries", "catalog_credits", "catalog_person_names", "catalog_keywords", "catalog_alt_titles", "catalog_studios", "catalog_studio_names", "catalog_collections", "catalog_franchises", "catalog_home_release"}
+var fixtureTriggerTables = []string{"catalog_titles", "catalog_genres", "catalog_countries", "catalog_credits", "catalog_person_names", "catalog_person_title_rank", "catalog_keywords", "catalog_alt_titles", "catalog_studios", "catalog_studio_names", "catalog_collections", "catalog_franchises", "catalog_home_release"}
 
 // Network presence and section revisions count changes as they happen.
 // Keep their triggers and the show-date updates that advance section revisions.
@@ -226,6 +226,13 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		`INSERT INTO catalog_person_names(person_tmdb,name,credits) SELECT person_tmdb, MAX(name), COUNT(*) FROM catalog_credits WHERE person_tmdb>0 GROUP BY person_tmdb`,
 		personSearchTerms,
 		`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
+		// The credit and title triggers also maintain the ranked person/title
+		// pairs used to establish visibility in people search.
+		`DELETE FROM catalog_person_title_rank`,
+		`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity)
+		SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
+		FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+		WHERE cr.person_tmdb>0 AND t.adult=0`,
 		`INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts) VALUES('rebuild')`,
 		// The studio vocabulary and its search index.
 		`DELETE FROM catalog_studio_names`,
