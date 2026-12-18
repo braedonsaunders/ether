@@ -136,9 +136,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	args := append([]any{string(raw)}, creditArgs...)
 	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	now := c.now()
-	admitted := func(sortNumber, sortSecondary, sortTitle, affinity string) string {
+	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
 		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
-			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
+			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_tier,r.credit_ceiling,0 AS plugin" + nativeMatch
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
@@ -152,7 +152,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 					"ROW_NUMBER() OVER (PARTITION BY key ORDER BY name_rank DESC,score DESC,popularity DESC) AS pick FROM (" +
 					plugins + ") matches) ranked WHERE pick=1"
 			}
-			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,'',0,NULL,NULL,1 FROM (" + plugins + ") p"
+			union += " UNION ALL SELECT p.key,p.name_rank,p.score,NULL,p.popularity,0.0,0,'','',0,NULL,NULL,1 FROM (" + plugins + ") p"
 		}
 		// Weak credits fill a short title result. Coverage is query-wide:
 		// later pages and count-only reads make the same decision.
@@ -198,7 +198,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		countArgs = append(countArgs, bound...)
 		dest = append(dest, &matchedLive)
 	}
-	if err := db.QueryRowContext(ctx, admitted("0.0", "0", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
+	if err := db.QueryRowContext(ctx, admitted("0.0", "0", "''", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
 		return page, err
 	}
 	page.Named = named != 0
@@ -241,19 +241,19 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if store.DialectOf(c.db) == store.Postgres {
 		minimum = "LEAST"
 	}
-	sortNumber, sortSecondary, sortTitle, sortArgs := c.searchOrderProjection(order, now)
+	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs := c.searchOrderProjection(order, now)
 	if order.Sort == core.SortRandom {
 		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
 	}
-	pageSQL := admitted(sortNumber, sortSecondary, sortTitle, affinitySQL) + `, scored AS (
-			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,
+	pageSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
+			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,
 			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
 				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
 				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
 			FROM eligible
 		)
-		SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,` + score + ` AS score FROM scored
+		SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,` + score + ` AS score FROM scored
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
 	args = append(args, sortArgs...)
 	args = append(args, affinityArgs...)
@@ -268,7 +268,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	var stored []rootSearchRank
 	for rows.Next() {
 		var row rootSearchRank
-		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortSecondary, &row.sortTitle, &row.score); err != nil {
+		if err := rows.Scan(&row.key, &row.nameRank, &row.popularity, &row.sortNumber, &row.sortSecondary, &row.sortTitle, &row.sortTitleSecondary, &row.score); err != nil {
 			rows.Close()
 			return page, err
 		}
@@ -322,14 +322,15 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 }
 
 type rootSearchRank struct {
-	key           core.RatingKey
-	nameRank      core.TitleNameRank
-	popularity    float64
-	sortNumber    float64
-	sortSecondary int
-	sortTitle     string
-	score         float64
-	live          *core.Title
+	key                core.RatingKey
+	nameRank           core.TitleNameRank
+	popularity         float64
+	sortNumber         float64
+	sortSecondary      int
+	sortTitle          string
+	sortTitleSecondary string
+	score              float64
+	live               *core.Title
 }
 
 func compareRootSearchRank(a, b rootSearchRank) int {

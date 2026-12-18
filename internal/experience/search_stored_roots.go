@@ -13,7 +13,9 @@ import (
 
 func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query string, types []core.MediaType, scope core.Library, q frontend.ItemQuery, unified bool) (frontend.SearchPage, bool, bool, error) {
 	ctx, pending := core.WithSearchPending(ctx)
-	order := core.SearchPageOrder{Sort: q.Sort, Desc: q.Desc}
+	order := core.SearchPageOrder{
+		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
+	}
 	switch order.Sort {
 	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
 		// These sorts retain relevance in the shared search contract.
@@ -21,7 +23,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	pluginScope := scope.IsPluginBacked()
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || !order.Indexed() || q.SeriesTitleSort || q.EpisodeTitleTieBreak || (!pluginScope && (q.Level != "" || q.Role != "")) || q.Season != nil ||
+		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) || q.Season != nil ||
 		q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil

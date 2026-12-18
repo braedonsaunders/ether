@@ -11,11 +11,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title string, args []any) {
-	number, secondary, title = "0.0", "0", "''"
+func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Time) (number, secondary, title, secondaryTitle string, args []any) {
+	number, secondary, title, secondaryTitle = "0.0", "0", "''", "''"
 	switch order.Sort {
 	case core.SortTitle:
 		title = "t.sort_title"
+		if order.SeriesTitleSort {
+			title = `CASE WHEN t.type='episode' THEN COALESCE(NULLIF(
+				(SELECT s.sort_title FROM catalog_titles s WHERE s.key=t.show_key),''),t.sort_title)
+				ELSE t.sort_title END`
+		}
+		if order.EpisodeTitleTieBreak {
+			secondaryTitle = "t.sort_title"
+		}
 	case core.SortYear, core.SortRating, core.SortPopularity, core.SortReleased, core.SortContentRating:
 		number = sortColumn("t", order.Sort)
 	case core.SortAdded:
@@ -30,7 +38,7 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 	case core.SortEpisodeSequence:
 		number, secondary = "t.season", "t.episode"
 	}
-	return number, secondary, title, args
+	return number, secondary, title, secondaryTitle, args
 }
 
 // A random search has a stable start in the catalogue's indexed shuffle
@@ -67,7 +75,11 @@ func searchPageOrderSQL(order core.SearchPageOrder, dialect store.Dialect) strin
 		if dialect == store.Postgres {
 			collation = ` COLLATE "C"`
 		}
-		return "sort_title" + collation + dir + ",key"
+		terms := "sort_title" + collation + dir
+		if order.EpisodeTitleTieBreak {
+			terms += ",sort_title_secondary" + collation + dir
+		}
+		return terms + ",key"
 	case core.SortYear, core.SortRating, core.SortPopularity, core.SortDuration, core.SortAdded, core.SortContentRating:
 		return "CASE WHEN sort_num=0 THEN 1 ELSE 0 END,sort_num" + dir + ",key"
 	case core.SortReleased:
@@ -86,6 +98,12 @@ func (r *rootSearchRank) liveSortValues(order core.SearchPageOrder, now time.Tim
 	switch order.Sort {
 	case core.SortTitle:
 		r.sortTitle = core.EffectiveSortTitle(t.Title, t.SortTitle)
+		if order.EpisodeTitleTieBreak {
+			r.sortTitleSecondary = r.sortTitle
+		}
+		if order.SeriesTitleSort && t.Type == core.TypeEpisode && t.ShowTitle != "" {
+			r.sortTitle = core.EffectiveSortTitle(t.ShowTitle, "")
+		}
 	case core.SortYear:
 		r.sortNumber = float64(t.Year)
 	case core.SortRating:
@@ -135,7 +153,7 @@ func compareSearchOrder(order core.SearchPageOrder, a, b rootSearchRank) int {
 	case core.SortKey:
 		value = cmp.Compare(a.key, b.key)
 	case core.SortTitle:
-		value = strings.Compare(a.sortTitle, b.sortTitle)
+		value = cmp.Or(strings.Compare(a.sortTitle, b.sortTitle), strings.Compare(a.sortTitleSecondary, b.sortTitleSecondary))
 	case core.SortRandom:
 		value = cmp.Compare(a.sortNumber, b.sortNumber)
 		if value == 0 {

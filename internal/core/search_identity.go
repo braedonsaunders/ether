@@ -20,8 +20,10 @@ type TitleSearchKey struct {
 // SearchPageOrder identifies an explicit order applied within each name
 // match tier. The default keeps relevance ordering.
 type SearchPageOrder struct {
-	Sort SortOrder
-	Desc bool
+	Sort                 SortOrder
+	Desc                 bool
+	SeriesTitleSort      bool
+	EpisodeTitleTieBreak bool
 }
 
 // Indexed reports whether both stored search ranks and live search results
