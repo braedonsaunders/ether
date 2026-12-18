@@ -2337,6 +2337,20 @@ func (c *Catalog) hydrateTitleRows(ctx context.Context, out []core.Title, gen ui
 			if err == nil {
 				err = c.hydrateFacts(ctx, need, core.TitleFacts(facts))
 			}
+			if candidate := core.SearchCandidatesFrom(ctx); err == nil && candidate != nil && candidate.Detail != nil && factsVisibility&^facts != 0 {
+				var details []core.Title
+				var positions []int
+				for i, title := range need {
+					if candidate.Detail(title) {
+						details = append(details, title)
+						positions = append(positions, i)
+					}
+				}
+				err = c.hydrateFacts(ctx, details, core.TitleFacts(factsVisibility&^facts))
+				for i, at := range positions {
+					need[at] = details[i]
+				}
+			}
 			if err == nil {
 				err = c.hydrateShowPolicy(ctx, need)
 			}

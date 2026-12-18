@@ -1197,10 +1197,12 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 	if unfiltered {
 		return c.queryTitlesUnfiltered(ctx, q, args...)
 	}
-	if core.SearchSummaryFacts(ctx) && core.SearchCandidatesFrom(ctx) != nil {
+	if candidate := core.SearchCandidatesFrom(ctx); core.SearchSummaryFacts(ctx) && candidate != nil {
 		// Card and hint searches need episode ancestry and policy facts,
 		// but do not render credits, trailers or alternative titles.
-		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility)
+		facts := candidate.Facts | c.viewerPolicyFacts(ctx) | c.policyFacts(c.visibilityFor(ctx))
+		// Inherited episode policy uses the child's keywords when present.
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts|core.FactKeywords))
 	}
 	return c.queryTitlesRows(ctx, false, partial, q, args...)
 }
@@ -2083,8 +2085,15 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	if memoRatings {
 		columns += ", " + storedEnforcementSQL("catalog_titles")
 	}
-	q := `SELECT ` + columns + ` FROM catalog_titles WHERE ` + filter + ` AND ` + searchWithoutAlias("catalog_titles.key")
+	q := `SELECT ` + columns + ` FROM catalog_titles WHERE ` + filter + ` AND adult=0 AND ` + searchWithoutAlias("catalog_titles.key")
 	if !unfiltered {
+		// This projection reads raw title rows, before home release facts
+		// are hydrated. Match the raw release check in querySearchRows.
+		q += ` AND (
+			((released_ts<>0 OR release_epoch=1) AND (released_ts<=? OR (type='movie' AND ?<>0)))
+			OR (released_ts=0 AND release_epoch<>1 AND manual_type<>'')
+		)`
+		args = append(args, c.now().Unix(), flagInt(c.config().ShowUpcomingMovies))
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
