@@ -59,34 +59,39 @@ func TitleSearchScore(title, sortTitle, query string, popularity float64) (score
 // StoredSearchRanks shares the FTS match and visibility policies with the
 // regular plugin reader. It supplies only keys and ordering facts.
 func (s *Service) StoredSearchRanks(ctx context.Context, q SearchQuery, policy TitleRankPolicy, resumable bool) (core.StoredPluginSearchRank, bool, error) {
-	if store.DialectOf(s.db) != store.SQLite || q.CollectionID != 0 {
+	if q.CollectionID != 0 {
 		return core.StoredPluginSearchRank{}, false, nil
 	}
 	tokens := tokenizeSearchQuery(q.Query)
 	if len(tokens) == 0 {
 		return core.StoredPluginSearchRank{}, true, nil
 	}
-	sel, err := s.storedSearchSelection(ctx, q, tokens, false)
+	dialect := store.DialectOf(s.db)
+	pg := dialect == store.Postgres
+	sel, err := s.storedSearchSelection(ctx, q, tokens, pg)
 	if err != nil || sel.empty {
 		return core.StoredPluginSearchRank{}, true, err
 	}
 	key := pluginRatingKeySQL("i.seq")
-	popularity := "CAST(COALESCE(" + positiveRankField(false, []string{"popularity", "fans", "listeners"}, false) + ",0) AS DOUBLE PRECISION)"
-	predicate, args := policy.predicate(store.SQLite, key, popularity, positiveRankField(false, policy.DurationFields(), true))
+	popularity := "CAST(COALESCE(" + positiveRankField(pg, []string{"popularity", "fans", "listeners"}, false) + ",0) AS DOUBLE PRECISION)"
+	predicate, args := policy.predicate(dialect, key, popularity, positiveRankField(pg, policy.DurationFields(), true))
 	if predicate == "0=1" {
 		return core.StoredPluginSearchRank{}, true, nil
 	}
 	where := sel.where + " AND (" + predicate + ")"
-	bind := append([]any{q.Query, q.Query}, sel.args...)
-	bind = append(bind, args...)
+	bind := append(sel.args, args...)
 	if resumable {
 		where += " AND EXISTS (SELECT 1 FROM state_watch w WHERE w.user_id=? AND w.rating_key=" + key + " AND w.view_offset_ns>0)"
 		bind = append(bind, sel.viewerID)
+	}
+	if pg {
+		candidates := "SELECT " + key + " AS key,i.title,i.sort_title," + popularity + " AS popularity FROM " + sel.from + " WHERE " + where
+		return postgresStoredSearchRanks(q, candidates, bind), true, nil
 	}
 	return core.StoredPluginSearchRank{
 		SQL: "SELECT " + key + " AS key,ether_search_name_rank(?,i.title,i.year) AS name_rank," +
 			"ether_plugin_title_score(i.title,i.sort_title,?," + popularity + ") AS score," + popularity +
 			" AS popularity FROM " + sel.from + " WHERE " + where,
-		Args: bind,
+		Args: append([]any{q.Query, q.Query}, bind...),
 	}, true, nil
 }
