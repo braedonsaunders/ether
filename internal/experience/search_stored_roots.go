@@ -110,7 +110,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			}
 			policy, ok := s.rootPluginTitlePolicy(ctx, v, policyQuery, exclusions)
 			if !ok {
-				return frontend.SearchPage{}, false, false, nil
+				return frontend.SearchPage{}, false, true, core.ErrLibraryPageUnavailable
 			}
 			rank, live, supported, err := source.StoredPluginSearchRanks(core.WithCatalogViewer(ctx, v), lib, query, q, policy)
 			if err != nil || !supported {
@@ -148,8 +148,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 				}
 				exclusions[typ] = ex
 			}
-			if !ex.AvailabilityInSQL {
-				return frontend.SearchPage{}, false, false, nil
+			if !ex.AvailabilityInSQL && (s.d.Visibility.FilterAvailable != nil || s.d.FilterAvailable != nil) {
+				return frontend.SearchPage{}, false, true, core.ErrLibraryPageUnavailable
 			}
 			base := s.libraryBrowseFilter(ctx, v, lib, q.Filter)
 			if core.IsBuiltinLibrary(lib.ID) && q.SearchView == "" {
@@ -170,8 +170,11 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 					} else {
 						seasons, fallback, err = s.d.Visibility.IndexedSeasonFilter(ctx)
 					}
-					if err != nil || fallback {
-						return frontend.SearchPage{}, false, false, err
+					if err != nil {
+						return frontend.SearchPage{}, false, true, err
+					}
+					if fallback {
+						return frontend.SearchPage{}, false, true, core.ErrLibraryPageUnavailable
 					}
 					if q.Season != nil || q.RegularEpisodesOnly {
 						positions := core.IndexedSeasonFilter{ShowSpecials: true}

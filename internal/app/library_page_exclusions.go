@@ -17,9 +17,13 @@ func newLibraryPageExclusionsFor(a *App, stepAside *experience.StepAside, protoc
 
 func libraryPageExclusions(ctx context.Context, a *App, stepAside *experience.StepAside, protocol core.Protocol, viewer *core.User, typ core.MediaType, readRecordingCopies bool) experience.LibraryPageExclusions {
 	var out experience.LibraryPageExclusions
+	if a != nil {
+		// The app declares the catalogue's SQL policy even when the
+		// availability service is disabled. Step Aside is compiled below.
+		out.AvailabilityInSQL = true
+	}
 	if a != nil && a.availability != nil {
 		out.Availability, out.Err = a.availability.PagingFilter(ctx, core.Filter{Type: typ})
-		out.AvailabilityInSQL = true
 		if viewer != nil && a.playback != nil {
 			for _, session := range a.playback.Sessions() {
 				if session != nil && session.UserID == viewer.ID {
