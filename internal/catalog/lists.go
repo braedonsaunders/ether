@@ -748,16 +748,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			scores, exact = indexScores, exactNames
 			doneLexicon()
 			if useRanked && !promoted {
-				ranked := make([]core.Title, len(keys))
-				for i, key := range keys {
-					typ := core.TypeMovie
-					if key.Kind() == core.KindShow {
-						typ = core.TypeShow
-					}
-					ranked[i] = core.Title{Key: key, Type: typ, SearchScore: scores[key]}
-				}
-				applySearchAffinity(ctx, ranked)
-				local, err = c.readRankedRoots(ctx, ranked, limit)
+				local, err = c.readRankedRoots(ctx, keys, scores, limit)
 				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
 					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
 				if rankedRoots {

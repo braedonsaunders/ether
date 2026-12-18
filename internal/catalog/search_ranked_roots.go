@@ -10,20 +10,25 @@ import (
 )
 
 // readRankedRoots applies the raw catalogue release and published availability
-// predicates before the page cut. Its input scores already include affinity.
-func (c *Catalog) readRankedRoots(ctx context.Context, ranked []core.Title, limit int) ([]core.Title, error) {
-	if len(ranked) == 0 {
+// predicates before the page cut. Only keys and search scores enter the
+// selection query; catalogue display rows are read from its selected keys.
+func (c *Catalog) readRankedRoots(ctx context.Context, keys []core.RatingKey, scores map[core.RatingKey]float64, limit int) ([]core.Title, error) {
+	if len(keys) == 0 {
 		return nil, nil
 	}
 	type hit struct {
 		Key   core.RatingKey `json:"key"`
 		Score float64        `json:"score"`
 	}
-	input := make([]hit, len(ranked))
-	scores := make(map[core.RatingKey]float64, len(ranked))
-	for i, title := range ranked {
-		input[i] = hit{Key: title.Key, Score: title.SearchScore}
-		scores[title.Key] = title.SearchScore
+	doneAffinity := core.MeasureSearch(ctx, "affinity")
+	var known map[core.RatingKey]int
+	if affinity := core.SearchAffinity(ctx); affinity != nil {
+		known = affinity(ctx, keys)
+	}
+	doneAffinity()
+	input := make([]hit, len(keys))
+	for i, key := range keys {
+		input[i] = hit{Key: key, Score: searchScoreWithAffinity(scores[key], known[key])}
 	}
 	data, err := json.Marshal(input)
 	if err != nil {
@@ -62,7 +67,8 @@ func (c *Catalog) readRankedRoots(ctx context.Context, ranked []core.Title, limi
 	}
 	c.rememberSearchShowEvidence(ctx, gen, titles)
 	for i := range titles {
-		titles[i].SearchScore = scores[titles[i].Key]
+		key := titles[i].Key
+		titles[i].SearchScore = searchScoreWithAffinity(scores[key], known[key])
 	}
 	return titles, nil
 }

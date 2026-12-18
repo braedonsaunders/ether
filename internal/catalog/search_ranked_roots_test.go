@@ -18,7 +18,13 @@ func TestRankedRootsApplyEligibilityBeforeCut(t *testing.T) {
 	if err := c.upsertMany(ctx, titles, upsertOpts{browsable: true, detail: true}); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.readRankedRoots(ctx, titles, 1)
+	keys := make([]core.RatingKey, len(titles))
+	scores := make(map[core.RatingKey]float64, len(titles))
+	for i, title := range titles {
+		keys[i] = title.Key
+		scores[title.Key] = title.SearchScore
+	}
+	got, err := c.readRankedRoots(ctx, keys, scores, 1)
 	if err != nil || len(got) != 1 || got[0].Key != titles[2].Key || got[0].SearchScore != titles[2].SearchScore {
 		t.Fatalf("wanted the most popular eligible result, got %v, error %v", got, err)
 	}

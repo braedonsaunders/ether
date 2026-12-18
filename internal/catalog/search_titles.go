@@ -110,15 +110,21 @@ func applySearchAffinity(ctx context.Context, items []core.Title) {
 	}
 	known := fn(ctx, keys)
 	for i := range items {
-		if items[i].SearchScore <= 0 {
-			continue
-		}
-		switch known[items[i].Key] {
-		case core.AffinityViewer:
-			items[i].SearchScore += searchAffinityBoost
-		case core.AffinityServer:
-			items[i].SearchScore += searchServerBoost
-		}
+		items[i].SearchScore = searchScoreWithAffinity(items[i].SearchScore, known[items[i].Key])
+	}
+}
+
+func searchScoreWithAffinity(score float64, affinity int) float64 {
+	if score <= 0 {
+		return score
+	}
+	switch affinity {
+	case core.AffinityViewer:
+		return score + searchAffinityBoost
+	case core.AffinityServer:
+		return score + searchServerBoost
+	default:
+		return score
 	}
 }
 

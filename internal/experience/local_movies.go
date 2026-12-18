@@ -59,6 +59,9 @@ func (s *Service) localMovieTitles(ctx context.Context, v *core.User, keys []cor
 }
 
 func (s *Service) readLocalMovies(ctx context.Context, v *core.User, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
 	ctx = core.WithCatalogViewer(ctx, v)
 	filter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: core.TypeMovie, MaxContentRating: v.MaxContentRating})
 	filter.Type = core.TypeMovie
