@@ -304,6 +304,21 @@ func scorePersonWords(qWords, pWords []string) personMatchTier {
 	return personTierNone
 }
 
+// personSearchBand keeps credits below exact title matches and places
+// partial names below ordinary title words.
+func personSearchBand(tier personMatchTier) (base, weight, rankPenalty, ceiling float64) {
+	switch tier {
+	case personTierExact:
+		return 0.946, 0.009, 0.0015, 0.9558
+	case personTierNearExact:
+		return 0.935, 0.006, 0.0010, 0.9558
+	case personTierWord:
+		return 0.420, 0.065, 0.0050, 0.490
+	default:
+		return 0.320, 0.065, 0.0050, 0.490
+	}
+}
+
 // creditRoleWeight weights a credit by billing importance so starring roles
 // and directed features rank ahead of cameos, talk-show "Self" appearances,
 // and minor crew credits.
@@ -629,30 +644,15 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 
 	for _, e := range entries {
 		normLead := min(max(e.leadRank, 0), 1.0)
-		var score float64
-		switch e.tier {
-		case personTierExact:
-			// Right after exact/article title matches (TitleMatchScore = 0.96).
-			score = 0.946 + 0.009*normLead - float64(e.personRank)*0.0015
-		case personTierNearExact:
-			score = 0.935 + 0.006*normLead - float64(e.personRank)*0.0010
-		case personTierWord:
-			// Below any title match (>= 0.50) so title search is never pushed down.
-			score = 0.420 + 0.065*normLead - float64(e.personRank)*0.0050
-		default:
-			score = 0.320 + 0.065*normLead - float64(e.personRank)*0.0050
-		}
+		base, weight, rankPenalty, ceiling := personSearchBand(e.tier)
+		score := base + weight*normLead - float64(e.personRank)*rankPenalty
 		switch affinity[e.title.Key] {
 		case core.AffinityViewer:
 			score += 0.0006
 		case core.AffinityServer:
 			score += 0.0003
 		}
-		if e.tier >= personTierNearExact {
-			score = min(score, 0.9558)
-		} else {
-			score = min(score, 0.490)
-		}
+		score = min(score, ceiling)
 		if !c.inLibrary(e.title.Key) {
 			score = outsideScore(score)
 		}

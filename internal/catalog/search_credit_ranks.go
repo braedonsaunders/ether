@@ -1,0 +1,69 @@
+package catalog
+
+import (
+	"context"
+	"strings"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// searchCreditRanks supplies key and relevance columns to the title-page
+// union. People-name candidates are bounded by the existing name index.
+func (c *Catalog) searchCreditRanks(ctx context.Context, query string) (string, []any, error) {
+	matches, err := c.peopleSearchMatches(ctx, parseSearchQuery(query), false)
+	if err != nil || len(matches) == 0 {
+		return "", nil, err
+	}
+	var sources []string
+	var args []any
+	for i, m := range matches {
+		if i == maxPeopleForTitles || i != 0 && !m.exactOrNear() || i != 0 && !matches[0].exactOrNear() {
+			break
+		}
+		base, weight, penalty, ceiling := personSearchBand(m.tier)
+		sources = append(sources, `SELECT cr.key,CAST(? AS INTEGER) AS person_rank,
+			CAST(? AS INTEGER) AS tier,cr.kind,cr.ord,cr.role,
+			CAST(? AS DOUBLE PRECISION) AS base,CAST(? AS DOUBLE PRECISION) AS scale,
+			CAST(? AS DOUBLE PRECISION) AS penalty,CAST(? AS DOUBLE PRECISION) AS ceiling
+			FROM catalog_credits cr WHERE cr.person_tmdb=?`)
+		args = append(args, i, int(m.tier), base, weight, penalty, ceiling, m.TMDB)
+	}
+	// LOG is base ten in both engines. Scalar min/max vary by dialect.
+	minimum, maximum := "MIN", "MAX"
+	if store.DialectOf(c.db) == store.Postgres {
+		minimum, maximum = "LEAST", "GREATEST"
+	}
+	popularity := minimum + "(1,LOG(1+" + maximum + "(0,t.popularity))/2.5)*0.02+" +
+		minimum + "(1,LOG(1+" + maximum + "(0,t.vote_count))/4.6)*0.08"
+	lead := "(" + popularity + ")*7.0+0.30"
+	role := "LOWER(TRIM(role))"
+	roleWeight := `CASE kind
+		WHEN 'director' THEN 1.00
+		WHEN 'writer' THEN 0.86
+		WHEN 'crew' THEN 0.70
+		WHEN 'cast' THEN CASE
+			WHEN ` + role + ` IN ('self','himself','herself','themselves')
+				OR ` + role + ` LIKE 'self -%' OR ` + role + ` LIKE 'self (%'
+				OR ` + role + ` LIKE 'himself -%' OR ` + role + ` LIKE 'himself (%'
+				OR ` + role + ` LIKE 'herself -%' OR ` + role + ` LIKE 'herself (%'
+				OR ` + role + ` LIKE '%archive footage%' OR ` + role + ` LIKE '%uncredited%' THEN 0.15
+			WHEN ord<=2 THEN 1.00-` + maximum + `(ord,0)*0.03
+			WHEN ord<=7 THEN 0.82-(ord-3)*0.04
+			WHEN ord<=15 THEN 0.48 ELSE 0.20 END
+		ELSE 0.40 END`
+	sql := `credit_hits AS (
+		` + strings.Join(sources, " UNION ALL ") + `
+	), credit_roles AS (
+		SELECT key,person_rank,tier,base,scale,penalty,ceiling,MAX(` + roleWeight + `) AS weight
+		FROM credit_hits GROUP BY key,person_rank,tier,base,scale,penalty,ceiling
+	), credit_winners AS (
+		SELECT credit_roles.*,
+			ROW_NUMBER() OVER (PARTITION BY key ORDER BY tier DESC,person_rank) AS pick
+		FROM credit_roles
+	), credit_ranks AS (
+		SELECT w.key, CAST(0 AS INTEGER) AS name_rank,
+			` + minimum + `(w.ceiling,w.base+w.scale*w.weight*(` + lead + `)-w.person_rank*w.penalty) AS score
+		FROM credit_winners w JOIN catalog_titles t ON t.key=w.key WHERE w.pick=1
+	)`
+	return sql, args, nil
+}

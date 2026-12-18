@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"slices"
 	"strings"
 
@@ -61,44 +62,60 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 
 func (c *Catalog) orderedSearchKeysSQL() string {
 	if store.DialectOf(c.db) == store.Postgres {
-		return `SELECT CAST(value AS BIGINT) AS key, ordinal FROM
-			json_array_elements_text(CAST(? AS JSON)) WITH ORDINALITY AS wanted(value, ordinal)`
+		return `SELECT CAST(value->>0 AS BIGINT) AS key, CAST(value->>1 AS INTEGER) AS name_rank,
+			CAST(value->>2 AS DOUBLE PRECISION) AS score FROM json_array_elements(CAST(? AS JSON))`
 	}
-	return "SELECT value AS key, key+1 AS ordinal FROM json_each(?)"
+	return "SELECT value->>0 AS key,value->>1 AS name_rank,value->>2 AS score FROM json_each(?)"
 }
 
-// ReadSearchRootPage applies admission to ranked keys before reading any
-// display metadata. Ordinality survives admission and is the page order.
-func (c *Catalog) ReadSearchRootPage(ctx context.Context, keys []core.TitleSearchKey, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, error) {
+// readSearchRootPage applies admission to ranked keys before reading any
+// display metadata. Native and credited rows share one key and one rank.
+func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, filters []core.Filter, offset, limit int) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
-	if len(keys) == 0 || len(filters) == 0 {
+	if len(filters) == 0 {
 		return page, nil
 	}
-	where, args, err := c.searchRootAdmission(ctx, filters)
+	where, policyArgs, err := c.searchRootAdmission(ctx, filters)
 	if err != nil {
 		return page, err
 	}
-	ids := make([]core.RatingKey, len(keys))
-	exactThrough := 0
-	for i, key := range keys {
-		ids[i] = key.Key
-		if i == exactThrough && key.NameRank == core.ExactTitleName {
-			exactThrough++
-		}
+	input := make([][3]any, len(keys))
+	for i, row := range keys {
+		input[i] = [3]any{row.Key, row.NameRank, row.Score}
 	}
-	args = append([]any{ratingKeyJSON(ids)}, args...)
-	match := " FROM (" + c.orderedSearchKeysSQL() + ") r JOIN catalog_titles t ON t.key=r.key WHERE " + where
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return page, err
+	}
+	credits, creditArgs, err := c.searchCreditRanks(ctx, query)
+	if err != nil {
+		return page, err
+	}
+	if len(keys) == 0 && credits == "" {
+		return page, nil
+	}
+	prefix := "WITH native AS (" + c.orderedSearchKeysSQL() + ")"
+	union := "SELECT key,name_rank,score FROM native"
+	if credits != "" {
+		prefix += ", " + credits
+		union += " UNION ALL SELECT key,name_rank,score FROM credit_ranks"
+	}
+	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score FROM hits GROUP BY key) "
+	args := append([]any{string(raw)}, creditArgs...)
+	match := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	db := c.metadataReader(ctx)
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*),COUNT(CASE WHEN r.ordinal<=? THEN 1 END)"+match,
-		append([]any{exactThrough}, args...)...).Scan(&page.Total, &page.ExactTitlePrefix); err != nil {
+	countArgs := append(slices.Clone(args), int(core.ExactTitleName))
+	countArgs = append(countArgs, policyArgs...)
+	if err := db.QueryRowContext(ctx, prefix+"SELECT COUNT(*),COUNT(CASE WHEN r.name_rank=? THEN 1 END)"+match,
+		countArgs...).Scan(&page.Total, &page.ExactTitlePrefix); err != nil {
 		return page, err
 	}
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
 	}
-	// Keep the ordinal for looking up the relevance already attached to a
-	// key. A result can match multiple grants and still appears only once.
-	rows, err := store.QueryRead(ctx, db, "SELECT t.key,r.ordinal"+match+" ORDER BY r.ordinal LIMIT ? OFFSET ?",
+	args = append(args, policyArgs...)
+	rows, err := store.QueryRead(ctx, db, prefix+"SELECT t.key,r.score"+match+
+		" ORDER BY r.name_rank DESC,r.score DESC,t.popularity DESC,t.key LIMIT ? OFFSET ?",
 		append(args, limit, max(0, offset))...)
 	if err != nil {
 		return page, err
@@ -107,13 +124,13 @@ func (c *Catalog) ReadSearchRootPage(ctx context.Context, keys []core.TitleSearc
 	scores := make(map[core.RatingKey]float64)
 	for rows.Next() {
 		var key core.RatingKey
-		var ordinal int
-		if err := rows.Scan(&key, &ordinal); err != nil {
+		var score float64
+		if err := rows.Scan(&key, &score); err != nil {
 			rows.Close()
 			return page, err
 		}
 		selected = append(selected, key)
-		scores[key] = keys[ordinal-1].Score
+		scores[key] = score
 	}
 	err = rows.Err()
 	rows.Close()
@@ -142,10 +159,6 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if !ready {
 		return core.CanonicalSearchPage{}, false, nil
 	}
-	people, err := c.peopleSearchMatches(ctx, parseSearchQuery(query), false)
-	if err != nil || len(people) > 0 {
-		return core.CanonicalSearchPage{}, false, err
-	}
 	if affinity := core.SearchAffinity(ctx); affinity != nil && len(keys) > 0 {
 		ids := make([]core.RatingKey, len(keys))
 		for i, row := range keys {
@@ -162,6 +175,6 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 			return cmp.Compare(b.Score, a.Score)
 		})
 	}
-	page, err := c.ReadSearchRootPage(ctx, keys, filters, offset, limit)
+	page, err := c.readSearchRootPage(ctx, query, keys, filters, offset, limit)
 	return page, true, err
 }
