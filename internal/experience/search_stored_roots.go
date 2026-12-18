@@ -28,7 +28,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		order.Sort = core.SortTitle
 	}
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
-		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) ||
+		unified || !order.Indexed() ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -94,7 +94,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			source, ok := s.d.PluginLibraries.(interface {
 				StoredPluginSearchRanks(context.Context, core.Library, string, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error)
 			})
-			if !ok || !reflect.DeepEqual(q.Filter, core.Filter{}) {
+			if !ok {
 				return frontend.SearchPage{}, false, false, nil
 			}
 			if q.Favorite != nil && *q.Favorite {
@@ -109,18 +109,23 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			if !ok {
 				return frontend.SearchPage{}, false, true, core.ErrLibraryPageUnavailable
 			}
-			rank, live, supported, err := source.StoredPluginSearchRanks(core.WithCatalogViewer(ctx, v), lib, query, q, policy)
+			pluginQuery := q
+			pluginQuery.Filter.Query = ""
+			rank, live, supported, err := source.StoredPluginSearchRanks(core.WithCatalogViewer(ctx, v), lib, query, pluginQuery, policy)
 			if err != nil || !supported {
 				return frontend.SearchPage{}, false, false, err
 			}
 			if rank.SQL != "" {
 				pluginRanks = append(pluginRanks, rank)
 			}
-			live, err = s.filterPluginTitles(ctx, v, live, q)
+			live, err = s.filterPluginTitles(ctx, v, live, pluginQuery)
 			if err != nil {
 				return frontend.SearchPage{}, false, false, err
 			}
 			pluginLive = append(pluginLive, live...)
+			continue
+		}
+		if q.Level != "" || q.Role != "" {
 			continue
 		}
 		if lib.RulesBroken {
@@ -402,7 +407,9 @@ func storedSearchFilterSupported(f core.Filter) bool {
 		ReleasedFilters: f.ReleasedFilters, ExcludeKeys: f.ExcludeKeys,
 		Collection: f.Collection, Collections: f.Collections, ExcludeCollections: f.ExcludeCollections,
 		Person: f.Person, Credits: f.Credits, Query: f.Query, TitleFilters: f.TitleFilters,
-		Group: f.Group,
+		Group: f.Group, Facets: f.Facets, TabRules: f.TabRules, TabFallback: f.TabFallback,
+		Tags: f.Tags, FirstCharacter: f.FirstCharacter, NameStartsWith: f.NameStartsWith,
+		NameStartsWithOrGreater: f.NameStartsWithOrGreater, NameLessThan: f.NameLessThan,
 	}
 	return reflect.DeepEqual(f, sql)
 }

@@ -47,7 +47,7 @@ func (s *Service) StoredContainerSearchRanks(ctx context.Context, q SearchQuery,
 	dialect := store.DialectOf(s.db)
 	pg := dialect == store.Postgres
 	view := BrowseQuery{LibraryID: q.LibraryID, Policy: q.Policy, TabPolicy: q.TabPolicy, ViewerID: q.ViewerID,
-		Levels: q.Levels, AnyLevel: true, Watched: q.Watched, Facets: q.Facets, ExcludeFacets: q.ExcludeFacets}
+		Levels: q.Levels, AnyLevel: true, Watched: q.Watched, PersonID: q.PersonID, ExcludeKeys: q.ExcludeKeys, Facets: q.Facets, ExcludeFacets: q.ExcludeFacets}
 	view.seek = true
 	plan, err := s.buildBrowsePlan(ctx, view, "", "", "idx", "int", false, false, 1, browseTallyInfo{})
 	if err != nil || plan.empty {

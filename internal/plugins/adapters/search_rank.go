@@ -2,6 +2,7 @@ package adapters
 
 import (
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -16,6 +17,12 @@ import (
 // live matches of a kind whose search does not expand people or containers.
 func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Library, query string, q frontend.ItemQuery,
 	viewer libraryfilter.PluginTitlePolicy) (core.StoredPluginSearchRank, []core.Title, bool, error) {
+	if !storedPluginSearchFilter(q.Filter) {
+		return core.StoredPluginSearchRank{}, nil, false, nil
+	}
+	if q.Filter.Person != 0 && !core.IsPluginPersonID(q.Filter.Person) {
+		return core.StoredPluginSearchRank{}, nil, true, nil
+	}
 	if lib.Source == core.LibraryCollection {
 		return c.storedCollectionSearchRanks(ctx, lib, query, q, viewer)
 	}
@@ -48,18 +55,29 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	plan := pluginitems.SearchQuery{
 		NoTotal: true, Query: strings.TrimSpace(query), Policy: policy, LibraryID: rec.LibraryID,
 		ViewerID: core.CatalogViewerID(ctx), Levels: levels, Watched: q.Watched,
+		PersonID: q.Filter.Person, ExcludeKeys: q.Filter.ExcludeKeys,
 		Facets: mapFilterToFacets(rec.Decl, q.Filter), Limit: min(core.SearchProviderLimit, pluginitems.MaxBrowseLimit),
 	}
 	global := q.SearchView == ""
+	if len(q.Filter.TabRules) > 0 || q.Filter.TabFallback != "" {
+		tab, err := c.items.CompilePolicy(ctx, rec.LibraryID, q.Filter.TabRules, q.Filter.TabFallback)
+		if err != nil {
+			return core.StoredPluginSearchRank{}, nil, true, err
+		}
+		plan.TabPolicy = tab.ForSearch()
+	}
 	rankPolicy := pluginSearchTitleRankPolicy(rec, lib, q, viewer)
 	rank, ok, err := c.items.StoredSearchRanks(ctx, plan, rankPolicy, q.Resumable, global)
 	if err != nil || !ok {
 		return rank, nil, ok, err
 	}
-	people, err := c.items.StoredPeopleSearchRanks(ctx, plan, rankPolicy, q.Resumable, global,
-		experience.PluginPeopleTitleSearchScore, experience.PersonMatchScore)
-	if err != nil {
-		return core.StoredPluginSearchRank{}, nil, true, err
+	var people core.StoredPluginSearchRank
+	if len(q.Filter.Facets) == 0 && len(q.Filter.TabRules) == 0 && q.Filter.TabFallback == "" {
+		people, err = c.items.StoredPeopleSearchRanks(ctx, plan, rankPolicy, q.Resumable, global,
+			experience.PluginPeopleTitleSearchScore, experience.PersonMatchScore)
+		if err != nil {
+			return core.StoredPluginSearchRank{}, nil, true, err
+		}
 	}
 	activeLive := rec.Decl.Browse.LiveSearch && c.mgr != nil && c.IsPluginLibraryActive(ctx, lib)
 	var children core.StoredPluginSearchRank
@@ -141,6 +159,15 @@ func (c *KindCatalog) StoredSearchCollectionTitles(ctx context.Context, lib core
 func pluginSearchTitleRankPolicy(rec pluginitems.KindRecord, lib core.Library, q frontend.ItemQuery, viewer libraryfilter.PluginTitlePolicy) pluginitems.TitleRankPolicy {
 	policy := pluginTitleRankPolicy(rec, lib, q, viewer)
 	policy.SearchSeason, policy.SearchRegular = q.Season, q.RegularEpisodesOnly
+	policy.SearchFilter, _ = core.SplitPluginTitleFilter(q.Filter)
+	policy.SearchCollection = lib.CollectionID
+	if q.Filter.Type != "" {
+		for typ := range policy.LevelTypes {
+			if typ != q.Filter.Type {
+				delete(policy.LevelTypes, typ)
+			}
+		}
+	}
 	flat := flatAudioQuery(rec.Decl, lib.Present, q)
 	policy.SearchFlatAudio = flat
 	for _, level := range rec.Decl.Levels {
@@ -187,4 +214,11 @@ func (c *KindCatalog) StoredSearchTitles(ctx context.Context, q frontend.ItemQue
 		}
 	}
 	return views, nil
+}
+
+func storedPluginSearchFilter(f core.Filter) bool {
+	_, rest := core.SplitPluginTitleFilter(f)
+	rest.Type, rest.Person, rest.Query, rest.Group = "", 0, "", nil
+	rest.ExcludeKeys, rest.Facets, rest.TabRules, rest.TabFallback = nil, nil, nil, ""
+	return reflect.DeepEqual(rest, core.Filter{})
 }
