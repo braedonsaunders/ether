@@ -769,7 +769,10 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				}
 				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
 			}
-		} else {
+		}
+		if ix == nil || (err == nil && len(local) == 0 && year > 0) {
+			// A year retry must still find an admitted title when the
+			// popularity-ranked lexicon cut held only future titles.
 			var roots []string
 			if wantMovie {
 				roots = append(roots, "'movie'")
@@ -1193,6 +1196,13 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			gateWhere = " AND " + gc
 			gateArgs = ga
+		}
+		if year > 0 {
+			// Both literal root legs must discard unreleased titles
+			// before they pick their preferred-year/popularity prefix.
+			release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+			gateWhere += " AND " + release
+			gateArgs = append(gateArgs, releaseArgs...)
 		}
 	}
 	var q string
