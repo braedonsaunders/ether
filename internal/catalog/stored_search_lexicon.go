@@ -117,7 +117,7 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	}
 	var high core.RatingKey
 	err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(key),0) FROM (
-		SELECT key FROM catalog_titles WHERE key>? ORDER BY key LIMIT ?
+		SELECT t.key FROM catalog_titles t WHERE t.key>? ORDER BY t.key LIMIT ?
 	) AS next_keys`, last, storedLexiconBatch).Scan(&high)
 	if err != nil {
 		return false, err
@@ -137,18 +137,18 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	if dialect == store.Postgres {
 		locked, collation = " FOR NO KEY UPDATE", postgresLexemeCollation
 	}
-	batch := "WITH wanted AS MATERIALIZED (SELECT key FROM catalog_titles WHERE key>? AND key<=? ORDER BY key" + locked + ") "
+	batch := "WITH wanted AS MATERIALIZED (SELECT t.key FROM catalog_titles t WHERE t.key>? AND t.key<=? ORDER BY t.key" + locked + ") "
 	if _, err := tx.ExecContext(ctx, batch+lexemeInsertSQL("t.key IN (SELECT key FROM wanted)", "a.key IN (SELECT key FROM wanted)", collation), last, high); err != nil {
 		return false, err
 	}
 	// The same rows are locked until this transaction publishes their
 	// lexemes, postings, and progress together.
-	bound := fmt.Sprintf("key>%d AND key<=%d", last, high)
-	titleKeys := " IN (SELECT key FROM catalog_titles WHERE " + bound + ")"
-	franchiseKeys := " IN (SELECT collection_id FROM catalog_titles WHERE " + bound + " AND collection_id>0)"
+	bound := fmt.Sprintf("t.key>%d AND t.key<=%d", last, high)
+	titleKeys := " IN (SELECT t.key FROM catalog_titles t WHERE " + bound + ")"
+	franchiseKeys := " IN (SELECT t.collection_id FROM catalog_titles t WHERE " + bound + " AND t.collection_id>0)"
 	pg := dialect == store.Postgres
-	members := "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT key,collection_id FROM catalog_titles WHERE " +
-		bound + " AND type='movie' AND adult=0 AND collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;\n"
+	members := "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT t.key,t.collection_id FROM catalog_titles t WHERE " +
+		bound + " AND t.type='movie' AND t.adult=0 AND t.collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;\n"
 	if _, err := tx.ExecContext(ctx, members+rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
 		return false, err
 	}

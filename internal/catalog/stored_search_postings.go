@@ -222,15 +222,15 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)` + collation + `=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
 			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
 	}
-	projected := "SELECT " + gram + " AS gram,n.key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," +
+	projected := "SELECT " + gram + " AS gram,n.key AS key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," +
 		impact + " AS impact," + popularity + " AS popularity FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
 	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
-		" AND (key,gram" + collation + ") NOT IN (SELECT key,gram" + collation + " FROM (" + projected + ") next_postings);\n" +
+		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings);\n" +
 		"INSERT INTO catalog_search_postings(gram,key,tier,kind,year,impact,popularity) " + projected +
-		" ORDER BY gram,key ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year," +
+		" ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year," +
 		"impact=excluded.impact,popularity=excluded.popularity WHERE " +
 		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.impact,catalog_search_postings.popularity)" +
 		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.impact,excluded.popularity);\n"
@@ -245,7 +245,7 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON cata
   movies=catalog_search_frequency.movies+excluded.movies,shows=catalog_search_frequency.shows+excluded.shows,
   seasons=catalog_search_frequency.seasons+excluded.seasons,episodes=catalog_search_frequency.episodes+excluded.episodes;
  INSERT INTO catalog_search_spellings(signature,word)
- SELECT value,substr(NEW.gram,3) FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3)))
+ SELECT signature.value,substr(NEW.gram,3) FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3))) AS signature
  WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 26
  AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
  ON CONFLICT(signature,word) DO NOTHING;
@@ -342,7 +342,7 @@ BEGIN
   RETURNING documents INTO remaining;
   IF remaining=1 AND substr(NEW.gram,1,2) COLLATE "C"='v:' AND length(NEW.gram) BETWEEN 5 AND 26 THEN
    INSERT INTO catalog_search_spellings(signature,word)
-   SELECT term,substr(NEW.gram,3) FROM ether_lexeme_signatures(substr(NEW.gram,3)) AS signatures(term)
+   SELECT signatures.term,substr(NEW.gram,3) FROM ether_lexeme_signatures(substr(NEW.gram,3)) AS signatures(term)
    ON CONFLICT(signature,word) DO NOTHING;
   END IF;
  ELSIF TG_OP='DELETE' THEN
