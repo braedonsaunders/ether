@@ -212,6 +212,16 @@ func (n *Namespace) AddAliases(ref Ref, keys []string, displayName ...string) er
 // damaged and expired targets can be replaced. An imported alias can itself
 // be expired under the destination quota, just as after a directory rename.
 func (n *Namespace) mergeAliasesLocked(ctx context.Context, entry *blobEntry, keys map[string]int64, name string, retained bool) error {
+	if n.pendingBlobs[entry.Hash] {
+		return ErrFileInUse
+	}
+	if n.cache.options.Shared {
+		lease, err := n.lease("read", entry.Hash, false)
+		if err != nil {
+			return err
+		}
+		defer lease.Close()
+	}
 	type aliasState struct {
 		hash    string
 		created int64

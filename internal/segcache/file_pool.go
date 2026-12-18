@@ -11,10 +11,11 @@ import (
 )
 
 // FileCandidate is an idle whole file or a resumable partial. Evict rechecks
-// the object's lease and returns the bytes it actually reclaimed.
+// the object's lease and returns the bytes it reclaimed or selected for unlink.
 type FileCandidate struct {
 	LastUsed time.Time
 	Evict    func() (int64, error)
+	Deferred bool // The file pool must unlink selected files and retry admission.
 }
 
 // FileCandidates lists the oldest eligible files first. It is called only
@@ -22,6 +23,10 @@ type FileCandidate struct {
 type FileCandidates func() ([]FileCandidate, error)
 
 var ErrPoolFull = errors.New("media cache has insufficient evictable space")
+
+// ErrFileUnlinkPending asks the file pool to finish queued unlinks and retry
+// with current accounting before admitting a write.
+var ErrFileUnlinkPending = errors.New("media files selected for unlink")
 
 // FilePool supplies reservations and eviction for whole plugin files.
 type FilePool interface {
@@ -105,7 +110,7 @@ type roomPolicy struct {
 	admission   bool
 }
 
-func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, policy roomPolicy) error {
+func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates FileCandidates, policy roomPolicy) (roomErr error) {
 	if accounted < 0 || unwritten < 0 || additional < 0 || unwritten > accounted {
 		return errors.New("invalid media allocation")
 	}
@@ -149,6 +154,12 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	// Walk the sorted file list. At each boundary, evict only playback
 	// segments ranked older than that file. Its whole size is reclaimed
 	// only if the older eligible segments did not meet the shortfall.
+	selected := false
+	defer func() {
+		if selected && (roomErr == nil || errors.Is(roomErr, ErrPoolFull)) {
+			roomErr = ErrFileUnlinkPending
+		}
+	}()
 	for _, file := range files {
 		if used > 0 {
 			reclaimed, err := c.evictSegmentsBefore(shortage, file.LastUsed, policy.admission)
@@ -162,6 +173,7 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 			return nil
 		}
 		reclaimed, err := file.Evict()
+		selected = selected || file.Deferred && reclaimed > 0
 		if err != nil {
 			return err
 		}

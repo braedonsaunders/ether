@@ -840,10 +840,11 @@ type putFlight struct {
 
 // Namespace is one library's isolated blob cache directory and index.
 type Namespace struct {
-	cache      *Cache
-	key        string
-	libraryKey string
-	dir        string
+	pendingBlobs map[string]bool // protected by mu
+	cache        *Cache
+	key          string
+	libraryKey   string
+	dir          string
 
 	mu                  sync.Mutex
 	declared            Quota
@@ -1405,6 +1406,16 @@ func verifyBlobBytes(ctx context.Context, r io.Reader, size int64, digest string
 func (n *Namespace) publishBlobLocked(ctx context.Context, staged, hash string, size int64) (reused bool, err error) {
 	path := n.blobPath(hash)
 	if n.isOpenLocked(hash) {
+		if n.pendingBlobs[hash] {
+			return false, ErrFileInUse
+		}
+		if n.cache.options.Shared {
+			lease, err := n.lease("read", hash, false)
+			if err != nil {
+				return false, err
+			}
+			defer lease.Close()
+		}
 		verified, err := verifiedBlobTarget(ctx, path, size, hash)
 		if err != nil {
 			return false, err
@@ -1506,6 +1517,10 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 	nowNs := now.UnixNano()
 
 	n.mu.Lock()
+	if n.pendingBlobs[hash] {
+		n.mu.Unlock()
+		return nil, ErrFileInUse
+	}
 	e := n.blobs[hash]
 	if e == nil {
 		n.mu.Unlock()
@@ -1614,7 +1629,7 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 }
 
 func (n *Namespace) isOpenLocked(hash string) bool {
-	return n.openCounts[hash] > 0 || n.remoteBusy("read", hash)
+	return n.pendingBlobs[hash] || n.openCounts[hash] > 0 || n.remoteBusy("read", hash)
 }
 
 func (n *Namespace) releaseOpen(hash string) {
@@ -1701,7 +1716,7 @@ func (n *Namespace) removeFile(hash string, retained bool) (int64, error) {
 	if entry == nil {
 		return 0, ErrNotFound
 	}
-	if entry.Retained != retained || n.openCounts[hash] > 0 {
+	if entry.Retained != retained || n.pendingBlobs[hash] || n.openCounts[hash] > 0 {
 		return 0, ErrFileInUse
 	}
 	busy, err := n.remoteLeaseBusy("read", hash)

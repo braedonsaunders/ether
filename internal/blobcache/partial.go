@@ -603,6 +603,12 @@ func unwrittenBytes(admitted, resident int64) int64 {
 // be freed, staged bytes and any prior reservation are preserved and
 // ErrQuotaFull (matching ErrTooLarge) is returned.
 func (p *Partial) Reserve(total int64) error {
+	return p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
+		return p.reserve(total, pass)
+	})
+}
+
+func (p *Partial) reserve(total int64, pass *evictionPass) error {
 	if p.closed || p.committed {
 		return ErrClosed
 	}
@@ -671,7 +677,7 @@ func (p *Partial) Reserve(total int64) error {
 		}
 	}
 	p.n.mu.Unlock()
-	if err := p.admit(delta); err != nil {
+	if err := p.admit(delta, pass); err != nil {
 		return err
 	}
 	p.n.mu.Lock()
@@ -719,7 +725,7 @@ func (p *Partial) Reserve(total int64) error {
 
 // admitVerifiedPut converts transient staging space into the net pool charge.
 // It runs under the allocation lock after all verification has succeeded.
-func (p *Partial) admitVerifiedPut(hash string, size int64) error {
+func (p *Partial) admitVerifiedPut(hash string, size int64, pass *evictionPass) error {
 	n, c := p.n, p.n.cache
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
@@ -749,7 +755,7 @@ func (p *Partial) admitVerifiedPut(hash string, size int64) error {
 	if makeRoom := c.options.MakeFileRoom; makeRoom != nil {
 		accounted, unwritten := c.usage()
 		err := makeRoom(accounted-credit+net, unwritten-promised, 0, func() ([]segcache.FileCandidate, error) {
-			return c.fileCandidatesExcept(n, hash)
+			return pass.fileCandidatesExcept(n, hash)
 		})
 		if errors.Is(err, segcache.ErrPoolFull) {
 			return ErrQuotaFull
@@ -767,14 +773,14 @@ func (p *Partial) admitVerifiedPut(hash string, size int64) error {
 
 // admit runs under the allocation lock. The disk floor charges sparse
 // ranges for unwritten holes even after a high-offset write extends the file.
-func (p *Partial) admit(delta int64) error {
+func (p *Partial) admit(delta int64, pass *evictionPass) error {
 	c := p.n.cache
 	makeRoom := c.options.MakeFileRoom
-	candidates := c.fileCandidates
+	candidates := pass.fileCandidates
 	if p.verifiedPut {
 		makeRoom = c.options.MakeStagingRoom
 		candidates = func() ([]segcache.FileCandidate, error) {
-			return c.fileCandidatesExcept(p.n, p.expectedDigest)
+			return pass.fileCandidatesExcept(p.n, p.expectedDigest)
 		}
 	}
 	if makeRoom != nil {
@@ -802,15 +808,18 @@ func (p *Partial) ensureSpace(add int64) error {
 			// External processes may consume disk or the owner may change the
 			// budget while a large transfer is underway.
 			if p.sinceCapCheck >= 32<<20 {
-				unlock, err := p.n.cache.guard(context.Background())
+				err := p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
+					unlock, err := p.n.cache.guard(context.Background())
+					if err != nil {
+						return err
+					}
+					defer unlock()
+					if p.reserved > p.n.cache.EffectiveSharedCap() {
+						return ErrQuotaFull
+					}
+					return p.admit(0, pass)
+				})
 				if err != nil {
-					return err
-				}
-				defer unlock()
-				if p.reserved > p.n.cache.EffectiveSharedCap() {
-					return ErrQuotaFull
-				}
-				if err := p.admit(0); err != nil {
 					return err
 				}
 				p.sinceCapCheck = 0
@@ -1105,30 +1114,36 @@ func (p *Partial) commit(ctx context.Context, key, mime string, streamed *Stat, 
 	if hashed != p.size {
 		return CommitResult{}, fmt.Errorf("blobcache: partial size mismatch: got %d bytes, want %d", hashed, p.size)
 	}
-	unlock, err := p.n.cache.guard(ctx)
-	if err != nil {
-		return CommitResult{}, err
-	}
-	defer unlock()
-	if p.verifiedPut {
-		if err := p.admitVerifiedPut(digest, hashed); err != nil {
-			return CommitResult{}, err
+	err := p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
+		unlock, err := p.n.cache.guard(ctx)
+		if err != nil {
+			return err
 		}
-	}
-	overNamespace, err := p.n.publish(ctx, key, mime, dataPath, p.id, stat, retained, imported)
+		defer unlock()
+		if p.verifiedPut {
+			if err := p.admitVerifiedPut(digest, hashed, pass); err != nil {
+				return err
+			}
+		}
+		overNamespace, err := p.n.publish(ctx, key, mime, dataPath, p.id, stat, retained, imported)
+		if err != nil {
+			return err
+		}
+		_ = os.Remove(p.n.partialMetaPath(p.id))
+		p.reserved = 0
+		if overNamespace {
+			p.n.sweep(0, digest)
+		}
+		p.n.cache.enforceGlobalLimitProtected(0, p.n, digest)
+		if p.lease != nil {
+			_ = os.Remove(filepath.Join(p.n.partialsDir(), p.id+".claim"))
+		}
+		p.committed = true
+		return nil
+	})
 	if err != nil {
 		return CommitResult{}, err
 	}
-	_ = os.Remove(p.n.partialMetaPath(p.id))
-	p.reserved = 0
-	if overNamespace {
-		p.n.sweep(0, digest)
-	}
-	p.n.cache.enforceGlobalLimitProtected(0, p.n, digest)
-	if p.lease != nil {
-		_ = os.Remove(filepath.Join(p.n.partialsDir(), p.id+".claim"))
-	}
-	p.committed = true
 	return CommitResult{
 		Ref:   Ref("blob:" + digest),
 		Size:  hashed,

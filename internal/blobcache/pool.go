@@ -622,6 +622,12 @@ func (c *Cache) usage() (accounted, reserved int64) {
 }
 
 func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) error) error {
+	return c.runEvictionPasses(func(pass *evictionPass) error {
+		return c.withAllocation(fn, pass)
+	})
+}
+
+func (c *Cache) withAllocation(fn func(int64, int64, segcache.FileCandidates) error, pass *evictionPass) error {
 	unlock, err := c.lockPool(context.Background())
 	if err != nil {
 		return err
@@ -629,7 +635,7 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 	defer unlock()
 	if !c.options.Shared {
 		a, r := c.usage()
-		return fn(a, r, c.fileCandidates)
+		return fn(a, r, pass.fileCandidates)
 	}
 	// In steady-state, segment fills require one small counter read regardless
 	// of the number of indexed items or libraries on the volume.
@@ -640,7 +646,7 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 				if err := c.refreshForMutation(); err != nil {
 					return nil, err
 				}
-				return c.fileCandidates()
+				return pass.fileCandidates()
 			})
 		}
 	} else if !os.IsNotExist(err) {
@@ -670,51 +676,8 @@ func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) er
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
-		return c.fileCandidates()
+		return pass.fileCandidates()
 	})
-}
-
-// fileCandidates snapshots only when an admission needs eviction. Callers
-// retain the allocation lock while merging these entries with segment ages.
-func (c *Cache) fileCandidates() ([]segcache.FileCandidate, error) {
-	return c.fileCandidatesExcept(nil, "")
-}
-
-// An unknown digest may match any completed blob in its namespace.
-func (c *Cache) fileCandidatesExcept(protect *Namespace, digest string) ([]segcache.FileCandidate, error) {
-	var candidates []segcache.FileCandidate
-	for _, n := range c.listNamespaces() {
-		n.mu.Lock()
-		busy := n.busyReadersLocked()
-		for h, e := range n.blobs {
-			if (n == protect && (digest == "" || h == digest)) || fileDisposition(e, busy[h]) != fileIdle || e.Size == 0 {
-				continue
-			}
-			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, e.LastOpen), Evict: func() (int64, error) {
-				n.mu.Lock()
-				size, err := n.removeFileLocked(h)
-				n.mu.Unlock()
-				if errors.Is(err, ErrFileInUse) || errors.Is(err, ErrNotFound) {
-					return 0, nil
-				}
-				if err != nil {
-					return 0, err
-				}
-				return size, n.saveIndex()
-			}})
-		}
-		for id, pe := range n.partials {
-			if n.partialDispositionLocked(id) != fileIdle {
-				continue
-			}
-			candidates = append(candidates, segcache.FileCandidate{LastUsed: time.Unix(0, pe.UpdatedAt), Evict: func() (int64, error) {
-				return n.evictPartial(id), nil
-			}})
-		}
-		n.mu.Unlock()
-	}
-	sort.Slice(candidates, func(i, j int) bool { return candidates[i].LastUsed.Before(candidates[j].LastUsed) })
-	return candidates, nil
 }
 
 func (n *Namespace) applyQuotaLocked() {
