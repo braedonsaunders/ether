@@ -1,9 +1,9 @@
 package catalog
 
 import (
-	"cmp"
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -60,7 +60,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 	return "t.adult=0 AND " + searchWithoutAlias("t.key") + " AND (" + strings.Join(alternatives, " OR ") + ")", args, nil
 }
 
-func (c *Catalog) orderedSearchKeysSQL() string {
+func (c *Catalog) searchRootKeySourceSQL() string {
 	if store.DialectOf(c.db) == store.Postgres {
 		return `SELECT CAST(value->>0 AS BIGINT) AS key, CAST(value->>1 AS INTEGER) AS name_rank,
 			CAST(value->>2 AS DOUBLE PRECISION) AS score FROM json_array_elements(CAST(? AS JSON))`
@@ -94,13 +94,14 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if len(keys) == 0 && credits == "" {
 		return page, nil
 	}
-	prefix := "WITH native AS (" + c.orderedSearchKeysSQL() + ")"
-	union := "SELECT key,name_rank,score FROM native"
+	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
+	union := "SELECT key,name_rank,score,0 AS credited FROM native"
 	if credits != "" {
 		prefix += ", " + credits
-		union += " UNION ALL SELECT key,name_rank,score FROM credit_ranks"
+		union += " UNION ALL SELECT key,name_rank,score,1 FROM credit_ranks"
 	}
-	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank,MAX(score) AS score FROM hits GROUP BY key) "
+	prefix += ", hits AS (" + union + "), ranks AS (SELECT key,MAX(name_rank) AS name_rank," +
+		"MAX(CASE WHEN credited=0 THEN score END) AS native_score,MAX(CASE WHEN credited=1 THEN score END) AS credit_score FROM hits GROUP BY key) "
 	args := append([]any{string(raw)}, creditArgs...)
 	match := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
 	db := c.metadataReader(ctx)
@@ -113,10 +114,26 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if limit <= 0 || offset >= page.Total {
 		return page, nil
 	}
+	viewer := int64(0)
+	if core.SearchAffinity(ctx) != nil {
+		viewer = core.CatalogViewerID(ctx)
+	}
+	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
+	ranking := `SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity,` + affinitySQL + ` AS affinity` + match
+	score := `CASE WHEN native_score IS NULL THEN credited WHEN credit_score IS NULL THEN native
+		WHEN native>credited THEN native ELSE credited END`
+	pageSQL := prefix + `, admitted AS MATERIALIZED (` + ranking + `),
+		scored AS (
+			SELECT key,name_rank,popularity,native_score,credit_score,
+			native_score+CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END AS native,
+			credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END AS credited
+			FROM admitted
+		)
+		SELECT key,` + score + ` AS score FROM scored
+		ORDER BY name_rank DESC,score DESC,popularity DESC,key LIMIT ? OFFSET ?`
+	args = append(args, affinityArgs...)
 	args = append(args, policyArgs...)
-	rows, err := store.QueryRead(ctx, db, prefix+"SELECT t.key,r.score"+match+
-		" ORDER BY r.name_rank DESC,r.score DESC,t.popularity DESC,t.key LIMIT ? OFFSET ?",
-		append(args, limit, max(0, offset))...)
+	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, limit, max(0, offset))...)
 	if err != nil {
 		return page, err
 	}
@@ -159,22 +176,37 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if !ready {
 		return core.CanonicalSearchPage{}, false, nil
 	}
-	if affinity := core.SearchAffinity(ctx); affinity != nil && len(keys) > 0 {
-		ids := make([]core.RatingKey, len(keys))
-		for i, row := range keys {
-			ids[i] = row.Key
-		}
-		known := affinity(ctx, ids)
-		for i := range keys {
-			keys[i].Score = searchScoreWithAffinity(keys[i].Score, known[keys[i].Key])
-		}
-		slices.SortStableFunc(keys, func(a, b core.TitleSearchKey) int {
-			if byName := cmp.Compare(b.NameRank, a.NameRank); byName != 0 {
-				return byName
-			}
-			return cmp.Compare(b.Score, a.Score)
-		})
-	}
+
 	page, err := c.readSearchRootPage(ctx, query, keys, filters, offset, limit)
 	return page, true, err
+}
+
+// searchPageAffinitySQL uses the watch-state indexes for the same affinity
+// tiers as Familiar. A show inherits activity from its packed or allocated
+// episodes, not from its own title key.
+func searchPageAffinitySQL(viewer int64) (string, []any) {
+	if viewer <= 0 {
+		return "0", nil
+	}
+	packedShow := fmt.Sprintf("t.type='show' AND t.key>=%d AND t.key<%d",
+		core.ShowKey(0), core.ShowKey(100_000_000))
+	episodeStart := fmt.Sprintf("(%d+(CASE WHEN %s THEN t.key-%d ELSE 0 END)*%d)",
+		core.EpisodeKey(0, 0, 0), packedShow, core.ShowKey(0), core.EpisodeKey(1, 0, 0)-core.EpisodeKey(0, 0, 0))
+	episodeStride := core.EpisodeKey(1, 0, 0) - core.EpisodeKey(0, 0, 0)
+	touched := "(w.view_count>0 OR w.view_offset_ns>0 OR w.user_rating>0)"
+	activity := func(viewerOnly bool) string {
+		filter := ""
+		if viewerOnly {
+			filter = " AND w.user_id=?"
+		}
+		return fmt.Sprintf(`EXISTS (SELECT 1 FROM state_watch w WHERE ((t.type='movie' AND w.rating_key=t.key)
+			OR (%s AND w.rating_key>=%s AND w.rating_key<%s+%d))
+			AND %s%s
+			UNION ALL
+			SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
+			WHERE t.type='show' AND a.show_key=t.key AND a.kind=%d AND %s%s)`,
+			packedShow, episodeStart, episodeStart, episodeStride,
+			touched, filter, core.KindEpisode, touched, filter)
+	}
+	return "CASE WHEN " + activity(true) + " THEN 2 WHEN " + activity(false) + " THEN 1 ELSE 0 END", []any{viewer, viewer}
 }

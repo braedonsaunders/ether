@@ -12,7 +12,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		unified || len(types) == 0 || q.Sort != "" || q.Level != "" || q.Role != "" || q.Season != nil ||
 		q.FilterByProviderIDs || q.Filter.Group != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
-		!reflect.DeepEqual(q.Filter, core.Filter{}) {
+		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
 	for _, typ := range types {
@@ -60,7 +60,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		for _, typ := range types {
-			if media != "" && typ != media {
+			if (media != "" && typ != media) || (q.Filter.Type != "" && typ != q.Filter.Type) {
 				continue
 			}
 			ex, ok := exclusions[typ]
@@ -111,5 +111,30 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			return frontend.SearchPage{}, false, false, err
 		}
 	}
-	return canonicalSearchWindowPage(page, q, false), namesTitle(query, page.Items), true, nil
+	confident := namesTitle(query, page.Items)
+	if !confident && len(core.FoldSearchWords(query)) >= 2 {
+		// Multiword searches may have an existing descriptive answer.
+		return frontend.SearchPage{}, false, false, nil
+	}
+	result := canonicalSearchWindowPage(page, q, false)
+	result.TotalExact, result.Page.TotalExact = true, true
+	return result, confident, true, nil
+}
+
+// Only fields whose browse predicates match search's request semantics
+// belong here. Any additional field goes through the general query path.
+func storedSearchFilterSupported(f core.Filter) bool {
+	sql := core.Filter{
+		Type: f.Type, YearFrom: f.YearFrom, YearTo: f.YearTo,
+		Years: f.Years, ExcludeYears: f.ExcludeYears,
+		MinRating: f.MinRating, MaxRating: f.MaxRating, ExcludeRatings: f.ExcludeRatings,
+		MinRuntime: f.MinRuntime, MaxRuntime: f.MaxRuntime, ExcludeRuntimes: f.ExcludeRuntimes,
+		Genres: f.Genres, ExcludeGenres: f.ExcludeGenres, Languages: f.Languages,
+		Countries: f.Countries, ExcludeCountries: f.ExcludeCountries,
+		Studio: f.Studio, Studios: f.Studios, StudioFilters: f.StudioFilters,
+		ContentRatings: f.ContentRatings, ExcludeContentRatings: f.ExcludeContentRatings,
+		MinContentRating: f.MinContentRating, MaxContentRating: f.MaxContentRating,
+		ReleasedFilters: f.ReleasedFilters, ExcludeKeys: f.ExcludeKeys,
+	}
+	return reflect.DeepEqual(f, sql)
 }
