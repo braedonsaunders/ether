@@ -66,7 +66,11 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 	}
 	query = strings.TrimSpace(query)
 	rankData := "rank_data"
-	aggregate := "json_group_array(json_object('Field',field,'Name',name))"
+	queryArg := "CAST(? AS TEXT)"
+	topLexemes := "SELECT n.field,n.name,n.words,n.id FROM catalog_search_lexemes n" +
+		" WHERE n.key=t.key AND n.field<4 ORDER BY n.field,n.id LIMIT " + fmt.Sprint(searchMaxNames)
+	names := "(SELECT json_group_array(json_object('Field',field,'Name',name,'Words',words)) FROM (" + topLexemes + ") names)"
+	joinNames := ""
 	if store.DialectOf(c.db) == store.Postgres {
 		rankData = "CAST(rank_data AS JSONB)"
 		data := newLexemeRankQuery(query, parsed)
@@ -75,20 +79,23 @@ func (c *Catalog) storedLexemeRanks(ctx context.Context, query string, types []c
 			return storedLexemeRankSource{}, err
 		}
 		query = string(encoded)
-		aggregate = "COALESCE(json_agg(json_build_object('Field',field,'Name',name) ORDER BY field,id)::text,'[]')"
+		queryArg += postgresLexemeCollation
+		names = "lexemes.names"
+		joinNames = ` CROSS JOIN LATERAL (
+			SELECT COALESCE(json_agg(json_build_object('Field',field,'Name',name,'Words',words COLLATE "C")
+				ORDER BY field,id)::text,'[]') AS names
+			FROM (` + topLexemes + `) title_names
+		) lexemes`
 	}
 	args = append(args, query, flagInt(scoped))
 	return storedLexemeRankSource{
 		sql: `WITH found AS MATERIALIZED (` + source + `),
 		scores AS MATERIALIZED (
-			SELECT t.key,t.type,t.vote_count,ether_stored_title_rank(CAST(? AS TEXT),t.type,CAST(t.year AS INTEGER),CAST(t.popularity AS DOUBLE PRECISION),CAST(t.vote_count AS INTEGER),
-				CASE WHEN f.member_count>=2 THEN COALESCE(NULLIF(t.collection_name,''),f.name) ELSE '' END,
-				(SELECT ` + aggregate + ` FROM (
-					SELECT n.field,n.name,n.id FROM catalog_search_lexemes n
-					WHERE n.key=t.key AND n.field<4 ORDER BY n.field,n.id LIMIT 24
-				) names), CAST(? AS INTEGER)) AS rank_data
-			FROM found JOIN catalog_titles t ON t.key=found.key
-			LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND t.type='movie'
+			SELECT t.key,t.type,t.vote_count,ether_stored_title_rank(` + queryArg + `,t.type,CAST(t.year AS INTEGER),CAST(t.popularity AS DOUBLE PRECISION),CAST(t.vote_count AS INTEGER),
+				CASE WHEN f.collection_id IS NOT NULL THEN COALESCE(NULLIF(t.collection_name,''),f.name) ELSE '' END,
+				` + names + `, CAST(? AS INTEGER)) AS rank_data
+			FROM found JOIN catalog_titles t ON t.key=found.key` + joinNames + `
+			LEFT JOIN catalog_franchises f ON f.collection_id=t.collection_id AND t.type='movie' AND f.member_count>=2
 			WHERE t.adult=0 AND ` + searchWithoutAlias("t.key") + `
 		), decoded AS MATERIALIZED (
 			SELECT key,type,vote_count,CAST(` + rankData + `->>0 AS DOUBLE PRECISION) AS native_score,

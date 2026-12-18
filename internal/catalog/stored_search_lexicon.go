@@ -86,6 +86,8 @@ func init() {
 	store.RegisterDialect(storedLexiconComponent, 2, store.Postgres, postgresStoredSearchScorer())
 	store.Register(storedLexiconComponent, 3, "")
 	store.RegisterDialect(storedLexiconComponent, 3, store.Postgres, postgresLexiconTriggers())
+	store.Register(storedLexiconComponent, 4, "")
+	store.RegisterDialect(storedLexiconComponent, 4, store.Postgres, postgresStoredSearchScorer())
 	store.RegisterLocalTable("catalog_search_lexemes")
 	store.RegisterLocalTable("catalog_search_lexeme_grams")
 	store.RegisterLocalTable("catalog_search_lexicon_progress")

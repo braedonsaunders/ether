@@ -27,12 +27,15 @@ func sqliteStoredTitleRank(_ *sqlite.FunctionContext, args []driver.Value) (driv
 	var rawNames []struct {
 		Field int
 		Name  string
+		Words string
 	}
 	if err := json.Unmarshal([]byte(raw), &rawNames); err != nil {
 		return nil, err
 	}
 	lexeme := core.Title{Year: int(year), Popularity: pop, VoteCount: int(votes)}
+	wordsByName := make(map[string][]string, len(rawNames))
 	for _, item := range rawNames {
+		wordsByName[item.Name] = strings.Fields(item.Words)
 		switch item.Field {
 		case 0:
 			lexeme.Title = item.Name
@@ -74,7 +77,7 @@ func sqliteStoredTitleRank(_ *sqlite.FunctionContext, args []driver.Value) (driv
 		nameScores := func(q searchQuery) (float64, float64) {
 			var best, primary float64
 			for i, name := range names[:min(len(names), searchMaxNames)] {
-				words := searchWords(name)
+				words := wordsByName[name]
 				score := scoreName(q, words, &scratch)
 				if score == 1 {
 					result[2] = float64(ExactTitleName)
@@ -123,12 +126,12 @@ func sqliteStoredTitleRank(_ *sqlite.FunctionContext, args []driver.Value) (driv
 				content++
 			}
 		}
-		if content >= 2 && titleBegins(q, searchWords(names[0])) {
+		if content >= 2 && titleBegins(q, wordsByName[names[0]]) {
 			result[5] = 1
 		}
 		if scoped != 0 && len(q.words) == 1 && slices.ContainsFunc(q.runes, isUnspacedSearchRune) &&
 			slices.ContainsFunc(names, func(name string) bool {
-				return slices.ContainsFunc(searchWords(name), func(word string) bool { return strings.Contains(word, q.join) })
+				return slices.ContainsFunc(wordsByName[name], func(word string) bool { return strings.Contains(word, q.join) })
 			}) {
 			result[6] = 0.50 + prior
 		}

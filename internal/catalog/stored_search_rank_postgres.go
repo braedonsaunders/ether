@@ -26,22 +26,30 @@ LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE
  n integer := char_length(b);
  m integer := char_length(a);
- prev2 integer[] := array_fill(0,ARRAY[n+1],ARRAY[0]);
- prev integer[] := prev2;
- cur integer[] := prev2;
+ edge integer := max_dist+1;
+ prev2 integer[];
+ prev integer[];
+ cur integer[];
  spare integer[];
- a_chars text[] := string_to_array(a,NULL);
- b_chars text[] := string_to_array(b,NULL);
+ a_chars text[];
+ b_chars text[];
+ first_cell integer;
+ last_cell integer;
  row_best integer;
  cost integer;
  v integer;
 BEGIN
- IF abs(m-n)>max_dist THEN RETURN max_dist+1; END IF;
- FOR j IN 0..n LOOP prev[j]:=j; END LOOP;
+ IF abs(m-n)>max_dist THEN RETURN edge; END IF;
+ a_chars:=string_to_array(a,NULL); b_chars:=string_to_array(b,NULL);
+ prev2:=array_fill(edge,ARRAY[n+1],ARRAY[0]); prev:=prev2; cur:=prev2;
+ FOR j IN 0..least(n,max_dist) LOOP prev[j]:=j; END LOOP;
  FOR i IN 1..m LOOP
-  cur[0]:=i;
-  row_best:=i;
-  FOR j IN 1..n LOOP
+  first_cell:=greatest(1,i-max_dist); last_cell:=least(n,i+max_dist);
+  cur[0]:=least(i,edge);
+  row_best:=cur[0];
+  IF first_cell>1 THEN cur[first_cell-1]:=edge; END IF;
+  IF last_cell<n THEN cur[last_cell+1]:=edge; END IF;
+  FOR j IN first_cell..last_cell LOOP
    cost:=CASE WHEN a_chars[i]=b_chars[j] THEN 0 ELSE 1 END;
    v:=least(prev[j]+1,cur[j-1]+1,prev[j-1]+cost);
    IF i>1 AND j>1 AND a_chars[i]=b_chars[j-1] AND a_chars[i-1]=b_chars[j] THEN
@@ -220,11 +228,11 @@ DECLARE
  year_delta double precision := CASE WHEN (q->>'Year')::integer=title_year THEN 0.03 ELSE -0.15 END;
  seen text[] := ARRAY[]::text[];
 BEGIN
- FOR item IN SELECT value->>'Name' AS name,(value->>'Field')::integer AS field
+ FOR item IN SELECT value->>'Name' AS name,value->>'Words' AS folds,(value->>'Field')::integer AS field
    FROM jsonb_array_elements(raw_names::jsonb) WITH ORDINALITY AS elements(value,pos) ORDER BY pos LOOP
   IF item.name=ANY(seen) THEN CONTINUE; END IF;
   seen:=array_append(seen,item.name);
-  words:=string_to_array(ether_lexeme_words(item.name),' ');
+  words:=string_to_array(item.folds COLLATE "C",' ');
   IF cardinality(words)=0 THEN CONTINUE; END IF;
   joined:=array_to_string(words,'');
   without_article:='';
@@ -295,11 +303,11 @@ BEGIN
   IF best>0 THEN best:=best+prior;
   ELSIF (q->>'Relax')::boolean THEN
    seen:=ARRAY[]::text[];
-   FOR item IN SELECT value->>'Name' AS name,(value->>'Field')::integer AS field
+   FOR item IN SELECT value->>'Name' AS name,value->>'Words' AS folds,(value->>'Field')::integer AS field
      FROM jsonb_array_elements(raw_names::jsonb) WITH ORDINALITY AS elements(value,pos) ORDER BY pos LOOP
     IF item.name=ANY(seen) THEN CONTINUE; END IF;
     seen:=array_append(seen,item.name);
-    words:=string_to_array(ether_lexeme_words(item.name),' ');
+    words:=string_to_array(item.folds COLLATE "C",' ');
     score:=ether_rank_name(q,words,true,true);
     IF score=1 THEN name_rank:=2; END IF;
     alt:=CASE WHEN item.field=0 THEN score ELSE score*CASE WHEN score>=0.96 THEN 0.97 ELSE 0.88 END END;
