@@ -98,7 +98,14 @@ func (c *Catalog) searchRootKeySourceSQL() string {
 // display metadata. Native and credited rows share one key and one rank.
 func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []core.TitleSearchKey, live []core.Title, filters []core.Filter, pluginRanks []core.StoredPluginSearchRank, order core.SearchPageOrder, offset, limit int) (core.CanonicalSearchPage, error) {
 	var page core.CanonicalSearchPage
+	anchor := order.StartAt
+	if order.AdjacentTo != 0 {
+		anchor = order.AdjacentTo
+	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(live) == 0 {
+		if anchor != 0 {
+			return page, core.ErrNotFound
+		}
 		return page, nil
 	}
 	where, policyArgs, err := c.searchRootAdmission(ctx, filters)
@@ -122,6 +129,9 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		}
 	}
 	if len(keys) == 0 && credits == "" && len(live) == 0 && len(pluginRanks) == 0 {
+		if anchor != 0 {
+			return page, core.ErrNotFound
+		}
 		return page, nil
 	}
 	prefix := "WITH native AS (" + c.searchRootKeySourceSQL() + ")"
@@ -172,6 +182,11 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if err != nil {
 		return page, err
 	}
+	if anchor != 0 {
+		scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		return c.readAnchoredSearchPage(ctx, scoredSQL, bind, liveRanks, order, anchor, offset, limit)
+	}
+
 	countArgs := append(slices.Clone(args), policyArgs...)
 	for _, source := range pluginRanks {
 		countArgs = append(countArgs, source.Args...)
@@ -230,38 +245,10 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	if len(liveRanks) > 0 {
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
-	viewer := int64(0)
-	if core.SearchAffinity(ctx) != nil {
-		viewer = core.CatalogViewerID(ctx)
-	}
-	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
-	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
-		WHEN native>credited THEN native ELSE credited END`
-	minimum := "MIN"
-	if store.DialectOf(c.db) == store.Postgres {
-		minimum = "LEAST"
-	}
-	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs := c.searchOrderProjection(order, now)
-	if order.Sort == core.SortRandom {
-		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
-	}
-	pageSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
-			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,
-			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
-				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
-			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
-				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
-			FROM eligible
-		)
-		SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,` + score + ` AS score FROM scored
+	scoredSQL, bind := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+	pageSQL := scoredSQL + `SELECT * FROM stored_scored
 		ORDER BY name_rank DESC,` + searchPageOrderSQL(order, store.DialectOf(c.db)) + ` LIMIT ? OFFSET ?`
-	args = append(args, sortArgs...)
-	args = append(args, affinityArgs...)
-	args = append(args, policyArgs...)
-	for _, source := range pluginRanks {
-		args = append(args, source.Args...)
-	}
-	rows, err := store.QueryRead(ctx, db, pageSQL, append(args, sqlLimit, sqlOffset)...)
+	rows, err := store.QueryRead(ctx, db, pageSQL, append(bind, sqlLimit, sqlOffset)...)
 	if err != nil {
 		return page, err
 	}
@@ -296,6 +283,48 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		ranked = ranked[start:min(len(ranked), start+min(limit, math.MaxInt-start))]
 	}
 
+	return c.hydrateSearchRanks(ctx, page, ranked)
+}
+
+func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,
+	admitted func(string, string, string, string, string) string, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
+) (string, []any) {
+	viewer := int64(0)
+	if core.SearchAffinity(ctx) != nil {
+		viewer = core.CatalogViewerID(ctx)
+	}
+	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
+	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
+		WHEN native>credited THEN native ELSE credited END`
+	minimum := "MIN"
+	if store.DialectOf(c.db) == store.Postgres {
+		minimum = "LEAST"
+	}
+	sortNumber, sortSecondary, sortTitle, sortTitleSecondary, sortArgs := c.searchOrderProjection(order, now)
+	if order.Sort == core.SortRandom {
+		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
+	}
+	scoredSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
+			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,
+			native_score+CASE WHEN native_score<=0 THEN 0 ELSE
+				CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END AS native,
+			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
+				eligible_credit_score+CASE affinity WHEN 2 THEN 0.0006 WHEN 1 THEN 0.0003 ELSE 0 END) END AS credited
+			FROM eligible
+		), stored_scored AS (
+			SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,` + score + ` AS score FROM scored
+		) `
+	args = append(args, sortArgs...)
+	args = append(args, affinityArgs...)
+	args = append(args, policyArgs...)
+	for _, source := range pluginRanks {
+		args = append(args, source.Args...)
+	}
+
+	return scoredSQL, args
+}
+
+func (c *Catalog) hydrateSearchRanks(ctx context.Context, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {
 	selected := make([]core.RatingKey, 0, len(ranked))
 	for _, row := range ranked {
 		if row.live == nil && !row.key.IsPluginKey() {

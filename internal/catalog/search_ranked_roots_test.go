@@ -1,6 +1,7 @@
 package catalog
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -175,5 +176,32 @@ func TestStoredSearchSortsBeforePaging(t *testing.T) {
 		if page.Items[0].Key != expected.Key {
 			t.Fatalf("random page %d = %v, want %v", i, page.Items[0].Key, expected.Key)
 		}
+	}
+}
+
+func TestStoredSearchAnchorUsesAdmittedOrderIncludingLiveHits(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-time.Hour)
+	first := core.Title{Key: core.MovieKey(161), Type: core.TypeMovie, Title: "Fixture A", Released: released}
+	hidden := core.Title{Key: core.MovieKey(162), Type: core.TypeMovie, Title: "Fixture B", Released: released}
+	last := core.Title{Key: core.MovieKey(164), Type: core.TypeMovie, Title: "Fixture D", Released: released}
+	if err := c.upsertMany(ctx, []core.Title{first, hidden, last}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	keys := []core.TitleSearchKey{{Key: first.Key, Score: 0.9}, {Key: hidden.Key, Score: 0.9}, {Key: last.Key, Score: 0.9}}
+	live := []core.Title{{Key: core.MovieKey(163), Type: core.TypeMovie, Title: "Fixture C", Released: released, SearchScore: 0.9}}
+	filters := []core.Filter{{Type: core.TypeMovie, ExcludeKeys: []core.RatingKey{hidden.Key}}}
+	order := core.SearchPageOrder{Sort: core.SortKey, AdjacentTo: live[0].Key}
+	page, err := c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 3)
+	if err != nil || page.Total != 3 || len(page.Items) != 3 ||
+		page.Items[0].Key != first.Key || page.Items[1].Key != live[0].Key || page.Items[2].Key != last.Key {
+		t.Fatalf("anchored page = %+v, %v; want the live anchor between the two admitted titles", page, err)
+	}
+	order.AdjacentTo = 0
+	order.StartAt = hidden.Key
+	_, err = c.readSearchRootPage(ctx, "Fixture", keys, live, filters, nil, order, 0, 1)
+	if !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("hidden anchor error = %v, want %v", err, core.ErrNotFound)
 	}
 }

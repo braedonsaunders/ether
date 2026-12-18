@@ -24,6 +24,7 @@ type SearchPageOrder struct {
 	Desc                 bool
 	SeriesTitleSort      bool
 	EpisodeTitleTieBreak bool
+	StartAt, AdjacentTo  RatingKey
 }
 
 // Indexed reports whether both stored search ranks and live search results

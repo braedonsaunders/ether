@@ -15,16 +15,16 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	ctx, pending := core.WithSearchPending(ctx)
 	order := core.SearchPageOrder{
 		Sort: q.Sort, Desc: q.Desc, SeriesTitleSort: q.SeriesTitleSort, EpisodeTitleTieBreak: q.EpisodeTitleTieBreak,
+		StartAt: q.StartAt, AdjacentTo: q.AdjacentTo,
 	}
 	switch order.Sort {
 	case core.SortPlayed, core.SortLastViewed, core.SortUpdated:
 		// These sorts retain relevance in the shared search contract.
-		order = core.SearchPageOrder{}
+		order.Sort, order.Desc = "", false
 	}
 	pluginScope := scope.IsPluginBacked()
 	if s.d.StoredRootSearchPage == nil || s.d.PageExclusions == nil || s.d.Search.Natural != nil ||
 		unified || !order.Indexed() || (!pluginScope && (q.Level != "" || q.Role != "")) || q.Season != nil ||
-		q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!storedSearchFilterSupported(q.Filter) {
 		return frontend.SearchPage{}, false, false, nil
 	}
@@ -172,6 +172,9 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
 		if pluginScope {
+			if q.StartAt != 0 || q.AdjacentTo != 0 {
+				return frontend.SearchPage{}, false, true, core.ErrNotFound
+			}
 			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, pending.Pending())
 			result.TotalExact, result.Page.TotalExact = true, true
 			return result, false, true, nil
