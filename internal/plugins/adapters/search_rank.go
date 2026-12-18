@@ -30,12 +30,14 @@ func (c *KindCatalog) StoredPluginSearchRanks(ctx context.Context, lib core.Libr
 	if !matched {
 		return core.StoredPluginSearchRank{}, nil, true, nil
 	}
+	if flatAudioQuery(rec.Decl, lib.Present, q) {
+		return core.StoredPluginSearchRank{}, nil, false, nil
+	}
 	for _, level := range rec.Decl.Levels {
 		if len(levels) != 0 && !slices.Contains(levels, level.Key) {
 			continue
 		}
-		media, _ := pluginitems.ResolveMediaClassAndRole(level.Key, rec.Decl, lib.Present)
-		if media == core.MediaClassMusic || rec.Decl.Browse.LiveSearch && rec.Decl.Browse.Expand.ExpandsLevel(level.Key) {
+		if rec.Decl.Browse.LiveSearch && rec.Decl.Browse.Expand.ExpandsLevel(level.Key) {
 			return core.StoredPluginSearchRank{}, nil, false, nil
 		}
 	}

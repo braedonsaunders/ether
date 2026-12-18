@@ -82,6 +82,10 @@ func postgresStoredSearchRanks(q SearchQuery, candidates string, candidateArgs [
 							WHERE starts_with(word.word,wanted.word))) THEN 0.85
 					WHEN strpos(q.words,' ')>0 THEN 0.35
 					ELSE 0.60 END + 0.08*LEAST(1,LOG(1+t.popularity)/6)`
+	if q.CollectionID == 0 {
+		score = "(" + score + `+CASE WHEN q.query<>'' AND (t.folded=q.query OR (q.sort_title<>'' AND t.sort_title=q.sort_title))
+			THEN t.music_bonus ELSE 0 END)`
+	}
 	if global {
 		score = "LEAST(1," + score + ")*0.82"
 	}

@@ -22,6 +22,7 @@ type TitleRankPolicy struct {
 	CollectionID     int64
 	Decl             plugins.MediaKindMeta
 	LevelTypes       map[core.MediaType][]string
+	MusicLevels      map[core.MediaRole][]string
 	ProbeGenreByItem bool
 	CollectionCard   bool
 }
