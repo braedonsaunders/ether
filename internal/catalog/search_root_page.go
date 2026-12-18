@@ -37,6 +37,36 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 				}
 			}
 		}
+		if f.Type == core.TypeSeason || f.Type == core.TypeEpisode {
+			parent := core.Filter{
+				Type: core.TypeShow, CatalogViewerID: f.CatalogViewerID,
+				MaxContentRating: f.MaxContentRating, MinContentRating: f.MinContentRating,
+				ContentRatings: f.ContentRatings, ExcludeContentRatings: f.ExcludeContentRatings,
+				ExcludeGenres: f.ExcludeGenres, ExcludeKeywords: f.ExcludeKeywords,
+				RequireViewerTags: f.RequireViewerTags, ExcludeTags: f.ExcludeTags,
+			}
+			parentWhere, parentArgs, err := c.browseWhereForCandidates(parent, true, browseAllTiers, cfg, now, false, true)
+			if err != nil {
+				return "", nil, err
+			}
+			parentWhere += " AND t.adult=0"
+			if rules := c.libraryViewerPolicy(parent, f.CatalogViewerID, true); !rules.Passive() {
+				shown, shownArgs := c.policySQLShown(parent, rules)
+				parentWhere += " AND " + shown
+				parentArgs = append(parentArgs, shownArgs...)
+				if c.strictViewer(f.CatalogViewerID, core.CatalogViewerRestricted(ctx)) {
+					if unknown := rules.ForDialect(store.DialectOf(c.db)).SQLUndecidable(); unknown != "0=1" {
+						parentWhere += " AND NOT (t.detail=0 AND " + unknown + ")"
+					}
+				}
+			}
+			conds = append(conds, "EXISTS (SELECT 1 FROM catalog_titles parent WHERE parent.key=t.show_key AND "+
+				"EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=parent.key AND "+parentWhere+"))")
+			values = append(values, parentArgs...)
+			if f.Type == core.TypeSeason {
+				conds = append(conds, "(t.child_count>0 OR t.manual_type='season')")
+			}
+		}
 		if !ownedLibrarySource(f) {
 			released, releaseArgs := c.searchRootReleaseSQL("t")
 			conds = append(conds, released)
@@ -294,6 +324,10 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 	if c.tail.cur.Load() != nil ||
 		len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return core.CanonicalSearchPage{}, false, nil
+	}
+	c.requestSearchIndex()
+	if slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode) {
+		c.WarmChildSearch()
 	}
 	keys, ready := c.RankedSearchRootKeys(query, types)
 	if !ready {

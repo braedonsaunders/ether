@@ -16,7 +16,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		return frontend.SearchPage{}, false, false, nil
 	}
 	for _, typ := range types {
-		if typ != core.TypeMovie && typ != core.TypeShow {
+		if typ != core.TypeMovie && typ != core.TypeShow && typ != core.TypeSeason && typ != core.TypeEpisode {
 			return frontend.SearchPage{}, false, false, nil
 		}
 	}
@@ -60,12 +60,16 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		for _, typ := range types {
-			if (media != "" && typ != media) || (q.Filter.Type != "" && typ != q.Filter.Type) {
+			if !searchScopeType(media, typ) || (q.Filter.Type != "" && typ != q.Filter.Type) {
 				continue
 			}
 			ex, ok := exclusions[typ]
 			if !ok {
-				ex = s.d.PageExclusions(ctx, v, typ)
+				visibilityType := typ
+				if typ == core.TypeEpisode || typ == core.TypeSeason {
+					visibilityType = core.TypeShow
+				}
+				ex = s.d.PageExclusions(ctx, v, visibilityType)
 				if ex.Err != nil {
 					return frontend.SearchPage{}, false, false, ex.Err
 				}
@@ -100,7 +104,8 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	if q.CountOnly {
 		limit = 0
 	}
-	ctx = s.d.Search.withViewer(ctx, v)
+	ctx, cancel := frontend.SearchBudget(s.d.Search.withViewer(ctx, v))
+	defer cancel()
 	authorizeLive := func(ctx context.Context, hits []core.Title) ([]core.Title, error) {
 		allowed, err := s.visibleCandidates(ctx, v, hits)
 		if err != nil {
@@ -117,6 +122,9 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, max(0, q.Offset), limit, q.Limit, authorizeLive)
 	if err != nil || !ok || page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
+	}
+	if limit > 0 && len(page.Items) != min(limit, max(0, page.Total-q.Offset)) {
+		return frontend.SearchPage{}, false, false, nil
 	}
 	if len(page.Items) > 0 {
 		allowed, err := s.visibleCandidates(ctx, v, page.Items)

@@ -129,18 +129,23 @@ func searchScoreWithAffinity(score float64, affinity int) float64 {
 }
 
 type searchIndexState struct {
-	ix atomic.Pointer[titleIndex]
+	ix       atomic.Pointer[titleIndex]
+	children atomic.Pointer[childSearchLexicon]
 	// Writes compact immutable segments outside the lock used by readers.
-	freshWrite sync.Mutex
-	freshMu    sync.RWMutex
-	fresh      []*searchSegment
-	freshSeq   uint64
-	latest     map[int64]uint64
-	mu         sync.Mutex
-	gen        uint64    // catalogue write generation the index reflects
-	at         time.Time // when the last build finished
-	next       time.Time // earliest next build after a failure
-	building   chan struct{}
+	freshWrite    sync.Mutex
+	freshMu       sync.RWMutex
+	fresh         []*searchSegment
+	freshSeq      uint64
+	latest        map[int64]uint64
+	mu            sync.Mutex
+	gen           uint64    // catalogue write generation the index reflects
+	at            time.Time // when the last build finished
+	next          time.Time // earliest next build after a failure
+	building      chan struct{}
+	childrenGen   uint64
+	childrenAt    time.Time
+	childrenNext  time.Time
+	childrenBuild bool
 }
 
 // WarmSearch opens the saved, file-backed tail after the listener is ready.

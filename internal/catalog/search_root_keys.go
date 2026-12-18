@@ -3,6 +3,7 @@ package catalog
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -19,18 +20,22 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 	}
 	wantMovie := slices.Contains(types, core.TypeMovie)
 	wantShow := slices.Contains(types, core.TypeShow)
-	if !wantMovie && !wantShow {
-		return nil, true
+	wantChildren := slices.Contains(types, core.TypeSeason) || slices.Contains(types, core.TypeEpisode)
+	query = strings.TrimSpace(query)
+	if wantChildren && len(query) < 3 {
+		return nil, false
 	}
 
 	st := &c.searchIx
 	st.freshMu.RLock()
-	defer st.freshMu.RUnlock()
 	ix := st.ix.Load()
-	if ix == nil {
+	childNames := st.children.Load()
+	if ix == nil || wantChildren && childNames == nil {
+		st.freshMu.RUnlock()
 		return nil, false
 	}
 	hits := st.rankedLexiconHits(ix, parseSearchQuery(query), wantMovie, wantShow, 0, true)
+	st.freshMu.RUnlock()
 	match := TitleNameMatcher(query)
 	keys := make([]core.TitleSearchKey, 0, len(hits))
 	seen := make(map[core.RatingKey]bool, len(hits))
@@ -45,6 +50,10 @@ func (c *Catalog) RankedSearchRootKeys(query string, types []core.MediaType) ([]
 			nameRank = max(nameRank, match(core.Title{Title: h.ix.name(i), Year: int(h.ix.years[h.title])}))
 		}
 		keys = append(keys, core.TitleSearchKey{Key: key, Score: h.score, NameRank: nameRank})
+	}
+	if wantChildren {
+		namedRoot := slices.ContainsFunc(keys, func(row core.TitleSearchKey) bool { return row.NameRank != UnmatchedTitleName })
+		keys = append(keys, childNames.search(query, types, namedRoot)...)
 	}
 	// The lexicon already orders scores by popularity and key. Keep that
 	// order within each title-name tier.
