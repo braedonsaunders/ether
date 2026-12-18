@@ -484,7 +484,10 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 					return core.CanonicalSearchPage{}, true, err
 				}
 			}
-			live = c.liveSearchRoots(ctx, query, types)
+			live, err = c.liveSearchRoots(ctx, query, types)
+			if err != nil {
+				return core.CanonicalSearchPage{}, true, err
+			}
 		}
 	}
 	var err error

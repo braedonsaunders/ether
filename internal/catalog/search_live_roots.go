@@ -8,56 +8,70 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []core.MediaType) []core.Title {
+func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []core.MediaType) ([]core.Title, error) {
 	const limit = core.SearchProviderLimit
 	movie := slices.Contains(types, core.TypeMovie)
 	show := slices.Contains(types, core.TypeShow)
 	if !movie && !show {
-		return nil
+		return nil, nil
 	}
 	sq := parseSearchQuery(query)
 	tail, tailScores := c.searchTail(sq, movie, show, limit)
 	out := make([]core.Title, 0, len(tail))
-	tailAt := make(map[core.RatingKey]int, len(tail))
 	for _, entry := range tail {
 		row := entry.Title
-		if c.inLibrary(row.Key) || !entry.DateUnknown && !row.IsReleased(c.now()) {
+		if !entry.DateUnknown && !row.IsReleased(c.now()) {
 			continue
 		}
 		row.SearchScore = outsideScore(tailScores[row.Key])
-		tailAt[row.Key] = len(out)
 		out = append(out, row)
 	}
-	if core.IsShortSearch(query) || core.SearchLocalOnly(ctx) {
-		return c.FilterVisibility(ctx, out)
-	}
-	language := c.config().Language
 	var rows []core.Title
-	if c.TMDBConfigured() {
-		key := fmt.Sprintf("indexed-tmdb-title:%t%t:%s:%q", movie, show, language, strings.ToLower(query))
-		wait := 250 * time.Millisecond
-		if noReadWait(ctx) || tailAnswers(out, tailScores) {
-			wait = 0
+	if !core.IsShortSearch(query) && !core.SearchLocalOnly(ctx) {
+		language := c.config().Language
+		if c.TMDBConfigured() {
+			key := fmt.Sprintf("indexed-tmdb-title:%t%t:%s:%q", movie, show, language, strings.ToLower(query))
+			wait := 250 * time.Millisecond
+			if noReadWait(ctx) || tailAnswers(out, tailScores) {
+				wait = 0
+			}
+			rows, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
+				return c.fetchTitleSearch(work, query, movie, show, limit, 1)
+			})
 		}
-		rows, _ = c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
-			return c.fetchTitleSearch(work, query, movie, show, limit, 1)
-		})
+		if sources := c.sourceSearches(movie, show); len(sources) > 0 {
+			var sourceIDs []string
+			for _, source := range sources {
+				sourceIDs = append(sourceIDs, string(source.ID()))
+			}
+			key := fmt.Sprintf("indexed-live:%t%t:%s:%q:%s", movie, show, language, strings.ToLower(query), strings.Join(sourceIDs, "|"))
+			found, _ := c.cachedExplicitTMDBSearch(ctx, key, 0, func(work context.Context) ([]core.Title, error) {
+				return c.searchSourceRows(work, sources, core.MetadataSearch{Title: query, Language: language}, movie, show, limit), nil
+			})
+			rows = append(slices.Clone(rows), found...)
+		}
 	}
-	if sources := c.sourceSearches(movie, show); len(sources) > 0 {
-		var sourceIDs []string
-		for _, source := range sources {
-			sourceIDs = append(sourceIDs, string(source.ID()))
+	rows = c.reloadSearchRows(ctx, rows)
+	keys := make([]core.RatingKey, 0, len(out)+len(rows))
+	for _, group := range [][]core.Title{out, rows} {
+		for _, title := range group {
+			keys = append(keys, title.Key)
 		}
-		key := fmt.Sprintf("indexed-live:%t%t:%s:%q:%s", movie, show, language, strings.ToLower(query), strings.Join(sourceIDs, "|"))
-		found, _ := c.cachedExplicitTMDBSearch(ctx, key, 0, func(work context.Context) ([]core.Title, error) {
-			return c.searchSourceRows(work, sources, core.MetadataSearch{Title: query, Language: language}, movie, show, limit), nil
-		})
-		rows = append(slices.Clone(rows), found...)
+	}
+	local, err := c.storedSearchLibraryKeys(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	out = slices.DeleteFunc(out, func(title core.Title) bool { return local[title.Key] })
+	tailAt := make(map[core.RatingKey]int, len(out))
+	for i, title := range out {
+		tailAt[title.Key] = i
 	}
 	remoteCount := 0
-	for _, row := range c.reloadSearchRows(ctx, rows) {
+	for _, row := range rows {
 		if row.Key == 0 || row.Adult || !row.IsReleased(c.now()) && !c.upcomingMovie(&row) {
 			continue
 		}
@@ -65,7 +79,7 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 		if row.SearchScore == 0 {
 			row.SearchScore = searchRemoteOnly + popularityPrior(row.Popularity, row.VoteCount)
 		}
-		if !c.inLibrary(row.Key) {
+		if !local[row.Key] {
 			row.SearchScore = outsideScore(row.SearchScore)
 		}
 		if at, fromTail := tailAt[row.Key]; fromTail {
@@ -79,5 +93,29 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 			break
 		}
 	}
-	return c.FilterVisibility(ctx, out)
+	return c.FilterVisibility(ctx, out), nil
+}
+
+// This is bounded by the provider contributions. It avoids using the old
+// heap lexicon's membership when ranking a live reply after a restart.
+func (c *Catalog) storedSearchLibraryKeys(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	where, args := c.keyMembership("t.key", false, keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT t.key FROM catalog_titles t WHERE "+where+
+		" AND t.adult=0 AND t.type IN ('movie','show') AND "+searchWithoutAlias("t.key"), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	local := make(map[core.RatingKey]bool, len(keys))
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		local[key] = true
+	}
+	return local, rows.Err()
 }
