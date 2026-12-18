@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
@@ -67,7 +68,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 			continue
 		}
 		if lib.IsPluginBacked() {
-			if q.CatalogueOnly || q.FilterByProviderIDs || s.pluginTitlesHidden(v) || (!pluginScope && !s.PluginInGlobalSearch(ctx, lib.PluginID)) {
+			if q.CatalogueOnly || q.FilterByProviderIDs || !pluginScope && catalog.IsExternalTitleSearch(query) || s.pluginTitlesHidden(v) || (!pluginScope && !s.PluginInGlobalSearch(ctx, lib.PluginID)) {
 				continue
 			}
 			check, ok := s.d.PluginLibraries.(interface {
@@ -172,6 +173,11 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		}
 	}
 	if len(filters) == 0 && len(pluginRanks) == 0 && len(pluginLive) == 0 {
+		if pluginScope {
+			result := canonicalSearchWindowPage(core.CanonicalSearchPage{}, q, core.SearchPendingFrom(ctx).Pending())
+			result.TotalExact, result.Page.TotalExact = true, true
+			return result, false, true, nil
+		}
 		return frontend.SearchPage{}, false, false, nil
 	}
 
@@ -200,7 +206,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		return s.filterTitleCandidates(ctx, v, allowed, q)
 	}
 	page, ok, err := s.d.StoredRootSearchPage(ctx, query, types, filters, order, max(0, q.Offset), limit, pluginRanks, pluginLive, authorizeLive)
-	if err != nil || !ok || !pluginScope && page.Total == 0 {
+	if err != nil || !ok || !pluginScope && !catalog.IsStoredTitleIDSearch(query) && page.Total == 0 {
 		return frontend.SearchPage{}, false, false, err
 	}
 	var pluginKeys []core.RatingKey
@@ -229,7 +235,7 @@ func (s *Service) searchStoredRoots(ctx context.Context, v *core.User, query str
 		page.Items = items
 	}
 	confident := page.Named
-	if !pluginScope && !confident && len(core.FoldSearchWords(query)) >= 2 {
+	if !pluginScope && !catalog.IsStoredTitleIDSearch(query) && !confident && len(core.FoldSearchWords(query)) >= 2 {
 		// Multiword searches may have an existing descriptive answer.
 		return frontend.SearchPage{}, false, false, nil
 	}

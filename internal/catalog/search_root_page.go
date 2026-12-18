@@ -115,7 +115,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	var credits string
 	var creditArgs []any
-	if len(filters) > 0 {
+	if len(filters) > 0 && !IsStoredTitleIDSearch(query) {
 		credits, creditArgs, err = c.searchCreditRanks(ctx, query)
 		if err != nil {
 			return page, err
@@ -346,9 +346,6 @@ func (c *Catalog) rankLiveSearchRoots(ctx context.Context, query string, live []
 	}), nil
 }
 
-// StoredRootSearchPage uses the key-only reader when this request can be
-// answered by the stored title lexicon. The caller keeps the general search
-// entry point for sources and query modes not represented by these keys.
 func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, types []core.MediaType) ([]core.TitleSearchKey, bool) {
 	if len(c.sourceSearches(slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))) > 0 {
 		return nil, false
@@ -383,17 +380,31 @@ func (c *Catalog) storedNativeSearchKeys(ctx context.Context, query string, type
 	return c.RankedSearchRootKeys(query, types)
 }
 
+// StoredRootSearchPage merges ranked catalogue keys with admitted plugin
+// sources before reading display metadata for a single page.
 func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types []core.MediaType, filters []core.Filter, order core.SearchPageOrder, offset, limit int,
 	pluginRanks []core.StoredPluginSearchRank, pluginLive []core.Title, authorizeLive func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error) {
 	var keys []core.TitleSearchKey
 	var live []core.Title
 	if len(filters) > 0 {
-		var ready bool
-		keys, ready = c.storedNativeSearchKeys(ctx, query, types)
-		if !ready {
-			return core.CanonicalSearchPage{}, false, ctx.Err()
+		if IsStoredTitleIDSearch(query) {
+			hits, err := c.searchByTitleID(ctx, parseSearchTitleID(query),
+				slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow))
+			if err != nil {
+				return core.CanonicalSearchPage{}, true, err
+			}
+			for i := range hits {
+				hits[i].SearchScore = 1
+			}
+			live = c.FilterVisibility(ctx, hits)
+		} else {
+			var ready bool
+			keys, ready = c.storedNativeSearchKeys(ctx, query, types)
+			if !ready {
+				return core.CanonicalSearchPage{}, false, ctx.Err()
+			}
+			live = c.liveSearchRoots(ctx, query, types)
 		}
-		live = c.liveSearchRoots(ctx, query, types)
 	}
 	var err error
 	if len(live) > 0 && authorizeLive != nil {
