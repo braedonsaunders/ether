@@ -37,7 +37,7 @@ func (c *Catalog) liveSearchRoots(ctx context.Context, query string, types []cor
 	}
 	key := fmt.Sprintf("explicit-title:%t%t:%s:%q", movie, show, c.config().Language, strings.ToLower(query))
 	wait := 250 * time.Millisecond
-	if noReadWait(ctx) || tailAnswers(tail, tailScores) {
+	if noReadWait(ctx) || tailAnswers(out, tailScores) {
 		wait = 0
 	}
 	rows, _ := c.cachedExplicitTMDBSearch(ctx, key, wait, func(work context.Context) ([]core.Title, error) {
