@@ -47,11 +47,12 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 	if !c.options.Shared {
 		return c.poolMu.Unlock, nil
 	}
-	f, err := os.OpenFile(filepath.Join(c.dir, ".allocation.lock"), os.O_RDWR, 0)
-	if err != nil {
+	f := c.allocationFile
+	if f == nil {
 		c.poolMu.Unlock()
-		return nil, err
+		return nil, ErrClosed
 	}
+	var err error
 	for {
 		ok, e := tryFileLock(f, true)
 		if ok {
@@ -71,13 +72,24 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 		}
 	}
 
-	if err == nil && c.options.CheckVolume != nil {
-		err = c.options.CheckVolume()
-	}
-	unlock := func() { f.Close(); c.poolMu.Unlock() }
 	if err != nil {
-		unlock()
+		c.poolMu.Unlock()
 		return nil, err
+	}
+	unlock := func() {
+		if err := unlockFile(f); err != nil {
+			// Close releases the kernel lock even when explicit unlock fails.
+			f.Close()
+			c.allocationFile = nil
+			c.logger.Error("unlock media allocation", "err", err)
+		}
+		c.poolMu.Unlock()
+	}
+	if c.options.CheckVolume != nil {
+		if err := c.options.CheckVolume(); err != nil {
+			unlock()
+			return nil, err
+		}
 	}
 	return unlock, nil
 }

@@ -142,8 +142,9 @@ type Options struct {
 
 // Cache manages per-library blob namespaces under a root directory.
 type Cache struct {
-	poolMu  sync.Mutex
-	options Options
+	poolMu         sync.Mutex
+	allocationFile *os.File // guarded by poolMu
+	options        Options
 
 	dir                 string
 	logger              *slog.Logger
@@ -168,7 +169,7 @@ type Cache struct {
 }
 
 // Open opens or creates a blob cache rooted at dir.
-func Open(dir string, opts ...Options) (*Cache, error) {
+func Open(dir string, opts ...Options) (_ *Cache, openErr error) {
 	if strings.TrimSpace(dir) == "" {
 		return nil, errors.New("blobcache: empty root directory")
 	}
@@ -216,13 +217,20 @@ func Open(dir string, opts ...Options) (*Cache, error) {
 		return nil, fmt.Errorf("blobcache: mkdir %s: %w", dir, err)
 	}
 	if o.Shared {
-		for _, name := range []string{".allocation.lock", ".staging.lock"} {
-			f, err := os.OpenFile(filepath.Join(dir, name), os.O_CREATE|os.O_RDWR, 0600)
-			if err != nil {
-				return nil, err
-			}
-			f.Close()
+		f, err := os.OpenFile(filepath.Join(dir, ".staging.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
 		}
+		f.Close()
+		c.allocationFile, err = os.OpenFile(filepath.Join(dir, ".allocation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+		if err != nil {
+			return nil, err
+		}
+		defer func() {
+			if openErr != nil && c.allocationFile != nil {
+				c.allocationFile.Close()
+			}
+		}()
 	}
 	if o.Unified {
 		unlock, err := c.lockPool(context.Background())
@@ -303,6 +311,13 @@ func (c *Cache) Close() error {
 			continue
 		}
 		ns.flushIndex()
+	}
+	c.poolMu.Lock()
+	defer c.poolMu.Unlock()
+	if c.allocationFile != nil {
+		err := c.allocationFile.Close()
+		c.allocationFile = nil
+		return err
 	}
 	return nil
 }
