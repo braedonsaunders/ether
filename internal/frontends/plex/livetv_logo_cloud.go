@@ -82,9 +82,32 @@ func (s *Server) withGuideLogos(r *http.Request, channels []frontend.LiveTVChann
 	if len(missing) <= 1 {
 		return r
 	}
+	// A caller that already batched a superset (every Live TV shelf of a
+	// hubs response at once) keeps that batch: one logo read per response.
+	if covered, ok := ctx.Value(guideLogosCoveredKey{}).(map[string]bool); ok {
+		all := true
+		for _, c := range missing {
+			if !covered[c.ID] {
+				all = false
+				break
+			}
+		}
+		if all {
+			return r
+		}
+	}
 	logos := s.svc().liveTV.GuideChannelLogos(ctx, missing)
-	return r.WithContext(context.WithValue(ctx, guideLogosKey{}, logos))
+	covered := make(map[string]bool, len(missing))
+	for _, c := range missing {
+		covered[c.ID] = true
+	}
+	ctx = context.WithValue(ctx, guideLogosKey{}, logos)
+	return r.WithContext(context.WithValue(ctx, guideLogosCoveredKey{}, covered))
 }
+
+// guideLogosCoveredKey lists the channels the batched guideLogosKey map was
+// read for, including those that have no guide logo.
+type guideLogosCoveredKey struct{}
 
 func (s *Server) withProgrammeGuideLogos(r *http.Request, programmes []frontend.LiveTVProgramme, byID map[string]frontend.LiveTVChannel) *http.Request {
 	if !cloudGuideLogoClient(FromContext(r.Context())) {

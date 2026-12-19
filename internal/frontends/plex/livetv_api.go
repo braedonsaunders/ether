@@ -1094,22 +1094,75 @@ func (s *Server) liveCategoryHubs(r *http.Request) []model.Hub {
 		return nil
 	}
 	out := []model.Hub{}
+	// The number of category shelves follows the genres in the guide (up to
+	// liveDiscoveryBucketsMax), so one policy pass per shelf made the
+	// statement count grow with the lineup. Check every shelf's candidates in
+	// one pass: the viewer's verdict on an airing does not depend on which
+	// shelf it was offered on, so each shelf keeps exactly what its own pass
+	// kept, in its own order.
+	const shelfCandidates = 96
+	type shelf struct {
+		bucket     liveDiscoveryBucket
+		candidates []frontend.LiveTVProgramme
+	}
+	var shelves []shelf
+	var union []frontend.LiveTVProgramme
+	seen := map[string]bool{}
 	for _, b := range snapshot.buckets {
 		if b.id == "all" {
 			continue
 		}
-		items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, b.id, 96)
-		if err != nil || len(items) == 0 {
+		candidates := b.items[:min(shelfCandidates, len(b.items))]
+		if len(candidates) == 0 {
+			continue
+		}
+		shelves = append(shelves, shelf{bucket: b, candidates: candidates})
+		for _, p := range candidates {
+			if key := liveDiscoveryItemKey(p); !seen[key] {
+				seen[key] = true
+				union = append(union, p)
+			}
+		}
+	}
+	if len(union) == 0 {
+		return out
+	}
+	allowed, channels, err := s.filterLiveDiscovery(r, union)
+	if err != nil || len(allowed) == 0 {
+		return out
+	}
+	kept := make(map[string]bool, len(allowed))
+	for _, p := range allowed {
+		kept[liveDiscoveryItemKey(p)] = true
+	}
+	// One logo batch for every shelf; each shelf's own batch then reuses it.
+	r = s.withProgrammeGuideLogos(r, allowed, channels)
+	for _, sh := range shelves {
+		items := make([]frontend.LiveTVProgramme, 0, len(sh.candidates))
+		for _, p := range sh.candidates {
+			if kept[liveDiscoveryItemKey(p)] {
+				items = append(items, p)
+			}
+		}
+		if len(items) == 0 {
 			continue
 		}
 		_, md := s.liveDiscoveryHubCards(r, items, channels)
 		if len(md) == 0 {
 			continue
 		}
+		b := sh.bucket
 		out = append(out, model.Hub{Key: b.key, Title: b.title, Type: "mixed", HubIdentifier: "livetv." + b.id, Context: "hub.livetv." + b.id, Size: len(md), Style: "shelf", Metadata: md})
 	}
 	return out
 }
+
+// liveDiscoveryItemKey identifies one discovery candidate: an airing, or a
+// channel with no airing.
+func liveDiscoveryItemKey(p frontend.LiveTVProgramme) string {
+	return p.ChannelID + "\x00" + p.ID
+}
+
 func (s *Server) liveSessionMetadata(r *http.Request, info frontend.LiveTVSessionInfo) model.Metadata {
 	return s.liveSessionMetadataWithLogo(info, s.liveGuideLogo(r, info.Channel))
 }

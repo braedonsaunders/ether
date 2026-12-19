@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // redactedSecret is what the owner API shows in place of a stored secret.
@@ -769,6 +770,23 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 		}
 		return entry, nil
 	}
+	if reqmemo.Active(ctx) {
+		// A read request reads each source it consults once, and never
+		// through the shared cache below. That cache is filled by whichever
+		// caller misses first, often a background loop (the health sweep,
+		// a guide refresh), so going through it made the same cold listing
+		// cost one statement more or less depending on startup timing.
+		e, err := reqmemo.Do(ctx, "livetv-source:"+id, func() (authEntry, error) {
+			return s.loadSourceEntry(ctx, id)
+		})
+		if err != nil {
+			return authEntry{}, err
+		}
+		if e.disabled {
+			return authEntry{}, core.ErrNotAvailable
+		}
+		return e, nil
+	}
 	c := &s.authCache
 	c.mu.Lock()
 	e, ok := c.m[id]
@@ -791,6 +809,26 @@ func (s *Service) sourceEntry(ctx context.Context, id string) (authEntry, error)
 	if e.disabled {
 		return authEntry{}, core.ErrNotAvailable
 	}
+	return e, nil
+}
+
+// loadSourceEntry reads one source for a read request. The fresh row also
+// refreshes the shared cache, under the same generation fence and health
+// revision rules as any other fill; the request keeps what it read.
+func (s *Service) loadSourceEntry(ctx context.Context, id string) (authEntry, error) {
+	c := &s.authCache
+	c.mu.Lock()
+	gen := c.gen
+	c.mu.Unlock()
+	src, err := s.storedSourceByID(ctx, id)
+	if errors.Is(err, core.ErrNotFound) {
+		src, err = Source{}, nil
+	}
+	if err != nil {
+		return authEntry{}, err
+	}
+	e := authEntryFromSource(src, s.o.Now())
+	s.cacheSourceEntry(id, gen, e)
 	return e, nil
 }
 

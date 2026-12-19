@@ -112,7 +112,7 @@ func New(db *sql.DB, o Options) (*Service, error) {
 	if store.DialectOf(db) == store.Postgres {
 		ttl = 5 * time.Second
 	}
-	return &Service{
+	s := &Service{
 		onlineRoots:            clusterbus.NewSnapshot[bool](o.Bus, onlineRootsInvalidation, ttl),
 		db:                     db,
 		nodeID:                 o.NodeID,
@@ -126,7 +126,19 @@ func New(db *sql.DB, o Options) (*Service, error) {
 		dataDir:                o.DataDir,
 		linkPaths:              o.LinkPaths,
 		appliedSinceCount:      map[int64]int64{},
-	}, nil
+	}
+	s.primeOnlineRoots()
+	return s, nil
+}
+
+// primeOnlineRoots loads the online-root flag outside any client request: at
+// start and right after a local root's availability changes. The flag gates
+// every release read, and loading it lazily left the first client request
+// paying for it or not depending on which background job happened to ask
+// first. It reads only local_roots, so it does not grow with the library. An
+// invalidation from another node still loads on the next read.
+func (s *Service) primeOnlineRoots() {
+	_, _ = s.hasOnlineReleaseRoots(context.Background())
 }
 
 func (s *Service) notifyMembershipChanged(id core.LibraryID) {
@@ -644,6 +656,7 @@ func (s *Service) Close() { s.onlineRoots.Close() }
 
 func (s *Service) notifyAvailabilityChanged(id core.LibraryID) {
 	s.onlineRoots.Changed()
+	s.primeOnlineRoots()
 	if s.onAvailabilityChanged != nil {
 		s.onAvailabilityChanged(id)
 	}
