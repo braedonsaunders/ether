@@ -56,7 +56,9 @@ func keepDLRows(data []byte) ([]keepDLRow, bool) {
 // status that is negative or not an integer, is Unknown (no failure is
 // invented). Then Play's completion rule, dlFinished, decides Finished: a
 // status of 100 or more whatever the progress, or a progress of 100 or
-// more. Otherwise a progress from 0 to under 100 is moving, and anything
+// more. Otherwise a progress above 0 and under 100 is moving; no progress
+// at all is Unknown, as before (Debrid-Link documents no end for an item
+// that never starts, so it never holds a title as moving); and anything
 // else (not a number, below 0, or under 100 but 100 once rounded) is
 // Unknown. A missing or null status or progress reads as absent, as Play
 // reads it (0).
@@ -76,10 +78,16 @@ func keepDLState(srvMaint bool, status, percent json.RawMessage) ObservedState {
 	if dlFinished(st, pct) { // pct is 0 when not ok: the status alone decides
 		return ObservedFinished
 	}
-	if !ok {
+	if !ok || !keepDLStarted(percent) {
 		return ObservedUnknown
 	}
 	return ObservedTransfer
+}
+
+// keepDLStarted reports a progress above 0 (exactly; absent reads as 0).
+func keepDLStarted(raw json.RawMessage) bool {
+	p, ok := keepNumber(raw)
+	return !keepJSONAbsent(raw) && ok && p.Sign() > 0
 }
 
 // keepDLPercent reads a Debrid-Link progress exactly, for dlFinished: 0 when

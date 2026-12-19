@@ -32,7 +32,6 @@ func TestDebridLinkCompletionShared(t *testing.T) {
 		{4, 40, false},
 		{4, 100, true}, // progress alone
 		{0, 100, true},
-		{0, 0, false},
 	} {
 		play := dlComplete(&dlTorrent{Status: c.status, DownloadPercent: c.percent})
 		var r keepDLRow
@@ -64,14 +63,14 @@ func TestKeepDebridLinkStateTable(t *testing.T) {
 		status string
 		want   string // one letter per progress above
 	}{
-		{false, "", "TTTTTFFFFFUUUUUUUU"},
-		{false, `"status":null`, "TTTTTFFFFFUUUUUUUU"},
+		{false, "", "UUUTTFFFFFUUUUUUUU"},
+		{false, `"status":null`, "UUUTTFFFFFUUUUUUUU"},
 		{false, `"status":-1`, "UUUUUUUUUUUUUUUUUU"},
-		{false, `"status":0`, "TTTTTFFFFFUUUUUUUU"},
-		{false, `"status":1`, "TTTTTFFFFFUUUUUUUU"},
-		{false, `"status":4`, "TTTTTFFFFFUUUUUUUU"},
-		{false, `"status":8`, "TTTTTFFFFFUUUUUUUU"},
-		{false, `"status":99`, "TTTTTFFFFFUUUUUUUU"},
+		{false, `"status":0`, "UUUTTFFFFFUUUUUUUU"},
+		{false, `"status":1`, "UUUTTFFFFFUUUUUUUU"},
+		{false, `"status":4`, "UUUTTFFFFFUUUUUUUU"},
+		{false, `"status":8`, "UUUTTFFFFFUUUUUUUU"},
+		{false, `"status":99`, "UUUTTFFFFFUUUUUUUU"},
 		{false, `"status":"4"`, "UUUUUUUUUUUUUUUUUU"},
 		{false, `"status":4.5`, "UUUUUUUUUUUUUUUUUU"},
 		{false, `"status":1e2`, "UUUUUUUUUUUUUUUUUU"},
@@ -748,9 +747,9 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		incomplete bool
 		items      map[string][]KeepItem
 	}{
-		{"Debrid-Link 0% row offered as pending", config.DebridDebridLink, func(*http.Request) string {
+		{"Debrid-Link 0% row is unknown", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":0`))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Debrid-Link fractional progress offered", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":12.5`))
 		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
@@ -765,7 +764,7 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Debrid-Link repeated id: 0%, then the finished row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(dlRow("1", testHash, `"status":4,"downloadPercent":0`), held)
-		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Debrid-Link unreadable progress concerns its own row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":"unknown"`), dlRow("3", strings.Repeat("ef", 20), `"status":100,"downloadPercent":"x"`))
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}, strings.Repeat("ef", 20): {{"3", false}}}},
@@ -785,9 +784,9 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 			}
 			return oc(append(rows, ocRow("1", mag(other), "downloaded"))...)
 		}, true, map[string][]KeepItem{}},
-		{"Offcloud stalled offered as pending", config.DebridOffcloud, func(*http.Request) string {
+		{"Offcloud stalled row is failed", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", mag(other), "stalled"))
-		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Offcloud other scheme without an info hash skipped", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "downloaded"), ocRow("2", "ftp://example.invalid/f", "downloaded"))
 		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
@@ -808,7 +807,7 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Offcloud repeated id: a stall, then the finished row", config.DebridOffcloud, func(*http.Request) string {
 			return oc(ocRow("1", mag(testHash), "stalled"), ocRow("1", mag(testHash), "downloaded"))
-		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
+		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Real-Debrid dot id not offered", config.DebridRealDebrid, func(*http.Request) string {
 			return `[{"id":"1","hash":"` + testHash + `","status":"downloaded"},{"id":".","hash":"` + other + `","status":"downloaded"}]`
 		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},

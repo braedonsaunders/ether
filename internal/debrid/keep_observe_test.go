@@ -411,8 +411,8 @@ func obsRowProviders() []obsRowProvider {
 			// Written by hand; the full table is TestKeepDebridLinkStateTable.
 			states: map[string]ObservedState{
 				`"status":100`: ObservedFinished, `"status":104`: ObservedFinished, `"downloadPercent":100`: ObservedFinished,
-				`"status":4,"downloadPercent":50`: ObservedTransfer, `"status":0,"downloadPercent":0`: ObservedTransfer,
-				`"downloadPercent":0`: ObservedTransfer, `"status":4`: ObservedTransfer,
+				`"status":4,"downloadPercent":50`: ObservedTransfer, `"status":0,"downloadPercent":0`: ObservedUnknown,
+				`"downloadPercent":0`: ObservedUnknown, `"status":4`: ObservedUnknown,
 				`"status":-1`: ObservedUnknown, `"srvMaint":true,"status":100`: ObservedUnknown, `"status":4,"downloadPercent":1e400`: ObservedUnknown,
 			}},
 		{kind: config.DebridOffcloud, badIDs: []string{" ", ".", "..", " .. ", strings.Repeat("a", 257)},
@@ -423,8 +423,8 @@ func obsRowProviders() []obsRowProvider {
 			},
 			states: map[string]ObservedState{
 				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
-				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer, "stalled": ObservedTransfer, "Stalled": ObservedTransfer,
-				"error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
+				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
 				"other": ObservedUnknown, "": ObservedUnknown,
 			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
