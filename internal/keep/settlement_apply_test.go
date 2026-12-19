@@ -474,6 +474,48 @@ func TestSettleChargesOnceAcrossRounds(t *testing.T) {
 	}
 }
 
+// An item of the content with no link to the add, seen after an uncertain
+// send, is followed: the row stays open and pending with the item
+// recorded, charged once. The next reading of the same item awaiting its
+// file selection is still followed read-only, never resumed or marked
+// created, and a later complete reading without it closes the row with no
+// second charge.
+func TestSettleFollowsUnlinkedItem(t *testing.T) {
+	s, db, clock := newTestStore(t)
+	ctx := t.Context()
+	j, d := openAdd(t, s, clock, 402)
+	clock.db = testEpoch.Add(61 * time.Second)
+	j = renew(t, s, clock, j)
+	in := Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptUncertain}, Reading: complete(clock.db, ItemTransfer, "T1")}
+	first := must(s.SettleDispatch(ctx, inline(j), in, park))
+	row, open := openRow(t, db, d.ID)
+	if dec := first.Decision; dec.Action != DispatchFollow || dec.Ours || dec.Created || !first.Charged {
+		t.Fatalf("first reading: %+v", first)
+	}
+	if !open || row.State != DispatchPending || row.ItemID != "T1" || row.SelectCount != 0 || !row.Charged || must(s.Job(ctx, j.ID)).Adds != 1 {
+		t.Fatalf("after the first reading: open=%v %+v", open, row)
+	}
+
+	clock.db = row.ReadAt.Add(time.Second)
+	second := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemSelect, "T1")}, park))
+	row, open = openRow(t, db, d.ID)
+	if dec := second.Decision; dec.Action != DispatchFollow || dec.Created || second.Charged {
+		t.Fatalf("second reading: %+v", second)
+	}
+	if !open || row.State != DispatchPending || row.ItemID != "T1" || row.SelectCount != 0 || must(s.Job(ctx, j.ID)).Adds != 1 {
+		t.Fatalf("after the second reading: open=%v %+v", open, row)
+	}
+
+	clock.db = row.ReadAt.Add(time.Second)
+	third := must(s.SettleDispatch(ctx, leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemAbsent, "")}, park))
+	if third.Decision.Action != DispatchClose || third.Charged || must(s.Job(ctx, j.ID)).Adds != 1 {
+		t.Fatalf("third reading: %+v", third)
+	}
+	if _, open := openRow(t, db, d.ID); open {
+		t.Fatal("row open after a complete reading without the item")
+	}
+}
+
 // Reading deadlines. A wait never moves the row's deadline earlier, never
 // falls at or before the settlement's time, never before authorization +
 // 60 s, the provider's retry time or the send bound + 60 s; otherwise it
