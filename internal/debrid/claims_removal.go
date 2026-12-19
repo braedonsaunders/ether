@@ -33,6 +33,11 @@ const (
 	removeKept     = "kept"     // a removal decision kept the item; never swept
 )
 
+// removalTimeout bounds a removal decision and the delete it sends: every
+// recorded delete leaves under it (cleanupAdded, deferRemoval,
+// finishClaimCleanup, TorBox's queued trial).
+const removalTimeout = 10 * time.Second
+
 // A recorded removal's intent (remove_state), with Keep's protection
 // installed:
 //
@@ -156,7 +161,7 @@ func (r AcquireRequest) deferRemoval(ctx context.Context, att *claimAttempt, rea
 			defer s.removals.Done()
 			defer end()
 			defer done()
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, removalTimeout)
 			defer cancel()
 			snap, err := removeProviderItem(ctx, att, reason, id, r.enabledNow(s.svc), inUse, remove)
 			// A later proof write is queued again: the item is kept, and
@@ -757,7 +762,7 @@ ORDER BY sent_at, claim_id`,
 			lease := s.mayRemove(d.provider)
 			return lease == nil || lease(ctx, id)
 		}
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		rctx, cancel := context.WithTimeout(ctx, removalTimeout)
 		snap, err := removeProviderItem(rctx, a, reasonUncachedTrial, d.item, s.Config().RemoveUncached, inUse, e.p.Remove)
 		cancel()
 		j.done()
