@@ -448,33 +448,27 @@ func TestPluginByteSourceDirectPlayRangesSuffixAndParallel(t *testing.T) {
 	}
 }
 
-type goalTakingSource struct {
-	goal     [2]int64
-	paused   []bool
-	released int
-}
+type leadTakingSource struct{ lead int64 }
 
-func (s *goalTakingSource) SetReadAheadGoal(from, end int64) bool {
-	s.goal = [2]int64{from, end}
+func (s *leadTakingSource) SetReadAheadLead(n int64) bool {
+	s.lead = n
 	return true
 }
 
-func (s *goalTakingSource) SetPlaybackPaused(p bool) { s.paused = append(s.paused, p) }
-func (s *goalTakingSource) ReleasePausedBuffers()    { s.released++ }
-
-func TestKindMediaSourceForwardsTheGoalAndPause(t *testing.T) {
-	inner := &goalTakingSource{}
-	if !(&kindMediaSource{inner: inner}).SetReadAheadGoal(5, 9) || inner.goal != [2]int64{5, 9} {
-		t.Fatalf("goal not forwarded: %v", inner.goal)
+func TestKindMediaSourceForwardsTheReadAheadLead(t *testing.T) {
+	inner := &leadTakingSource{}
+	if !(&kindMediaSource{inner: inner}).SetReadAheadLead(9) || inner.lead != 9 {
+		t.Fatalf("lead not forwarded: %v", inner.lead)
 	}
-	if (&kindMediaSource{inner: struct{}{}}).SetReadAheadGoal(5, 9) {
-		t.Fatal("a source without a read-ahead goal reported taking one")
+	if (&kindMediaSource{inner: struct{}{}}).SetReadAheadLead(9) {
+		t.Fatal("a source without a read-ahead lead reported taking one")
 	}
-	k := &kindMediaSource{inner: inner}
-	k.SetPlaybackPaused(true)
-	k.SetPlaybackPaused(false)
-	k.ReleasePausedBuffers()
-	if len(inner.paused) != 2 || !inner.paused[0] || inner.paused[1] || inner.released != 1 {
-		t.Fatalf("pause not forwarded: paused %v, released %d", inner.paused, inner.released)
+	// Pause is not forwarded: a wrapped debrid source sees no new call.
+	var k any = &kindMediaSource{inner: inner}
+	if _, ok := k.(interface{ SetPlaybackPaused(bool) }); ok {
+		t.Fatal("the wrapper forwards pause")
+	}
+	if _, ok := k.(interface{ ReleasePausedBuffers() }); ok {
+		t.Fatal("the wrapper forwards the release of paused buffers")
 	}
 }

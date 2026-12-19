@@ -695,6 +695,9 @@ func (s *session) setViewerStateLocked(state string, now time.Time) {
 		s.resetSpeedEvidenceLocked()
 		s.speedMu.Unlock()
 	}
+	if (state == "paused" || state == "stopped") && s.cur != nil && !s.cur.sharedWithOthers() {
+		s.withdrawReadAheadLeadLocked() // before unpausing wakes the fill; other viewers keep theirs
+	}
 	if state == "paused" {
 		if s.viewerState != "paused" || s.pausedAt.IsZero() {
 			s.pausedAt = now
@@ -706,9 +709,6 @@ func (s *session) setViewerStateLocked(state string, now time.Time) {
 	} else {
 		s.pausedAt = time.Time{}
 		s.awayReleased = false
-		if state == "stopped" {
-			s.withdrawReadAheadGoalLocked() // before unpausing wakes the fill
-		}
 		s.setSourcePausedLocked(false)
 	}
 	s.viewerState = state

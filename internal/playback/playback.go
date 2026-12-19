@@ -972,7 +972,7 @@ func (m *Manager) SetConfig(cfg config.Config) {
 	}
 	m.mu.Unlock()
 	for _, s := range sessions {
-		s.stopReadAhead()
+		s.reserve.stop()
 	}
 }
 
@@ -2653,7 +2653,6 @@ func (m *Manager) setSurfacePrepared(id string, prepared bool) bool {
 		s.stoppedBySurface = true
 		s.cancelReadAheadPreparationLocked()
 		s.reserve.stop()
-		s.withdrawReadAheadGoalLocked()
 	} else {
 		s.stoppedBySurface = false
 		s.openedAt = now
@@ -2983,7 +2982,7 @@ func (m *Manager) finishSessionStop(s *session, g *generation) {
 		s.exp.failure = cmp.Or(s.inputFailureReason, AppStoppedWaiting)
 	}
 	s.mu.Unlock()
-	s.stopReadAhead()
+	s.reserve.stop()
 	// Announce detach before source/transcoder cleanup so open consoles and
 	// cluster peers drop the ended stream immediately even if Close blocks.
 	m.reg.poke()
@@ -3117,7 +3116,7 @@ func (m *Manager) SetVelaOpeningDecision(id string, d core.Decision, opening cor
 		}
 		s.decision, s.explicit = d.Kind, true
 		if d.Kind != core.DecisionDirectPlay {
-			s.withdrawReadAheadGoalLocked() // an encoder reads the source now
+			s.withdrawReadAheadLeadLocked() // an encoder reads the source now
 		}
 		if prev := s.deliveryDecision; prev == nil || prev.Kind != d.Kind || prev.VideoCopy != d.VideoCopy ||
 			prev.VideoCodec != d.VideoCodec || prev.MaxHeight != d.MaxHeight || prev.BitrateKbps != d.BitrateKbps ||
@@ -3344,7 +3343,7 @@ func (m *Manager) releaseAwaySession(s *session) {
 	s.releaseSourcePausedBuffersLocked()
 	id := s.id
 	s.mu.Unlock()
-	s.stopReadAhead()
+	s.reserve.stop()
 	if m.deps.HLSLookup != nil {
 		if hls, ok := m.deps.HLSLookup(id); ok && hls != nil {
 			if releaser, ok := hls.(core.AwayResourceReleaser); ok {

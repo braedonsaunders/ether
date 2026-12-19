@@ -10,8 +10,6 @@ import (
 	"errors"
 	"math"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // FileCandidate is an idle whole file or a resumable partial. Evict rechecks
@@ -26,14 +24,7 @@ type FileCandidate struct {
 // when a write or maintenance pass needs to reclaim space.
 type FileCandidates func() ([]FileCandidate, error)
 
-var ErrPoolFull error = refusal("media cache has insufficient evictable space")
-
-// refusal is an admission refusal: errors.Is also matches
-// core.ErrCacheRefused, the one classification callers outside the cache use.
-type refusal string
-
-func (r refusal) Error() string { return string(r) }
-func (refusal) Unwrap() error   { return core.ErrCacheRefused }
+var ErrPoolFull = errors.New("media cache has insufficient evictable space")
 
 // ErrFileUnlinkPending asks the file pool to finish queued unlinks and retry
 // with current accounting before admitting a write.

@@ -117,6 +117,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			}
 			winner.hold.refs++
 			m.sharedMu.Unlock()
+			withdrawReadAheadLead(winner.inner) // until a direct-play report republishes it
 			return &sharedSource{inner: winner.inner, hold: winner.hold, m: m, key: key}, nil
 		}
 		h := m.shared[key]
@@ -132,6 +133,7 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 			}
 			h.refs++
 			m.sharedMu.Unlock()
+			withdrawReadAheadLead(h.src) // until a direct-play report republishes it
 			return &sharedSource{inner: h.src, hold: h, m: m, key: key}, nil
 		}
 		var competing *sharedHold
@@ -194,6 +196,17 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 		m.sharedMu.Unlock()
 		return &sharedSource{inner: src, hold: h, m: m, key: key}, nil
 	}
+}
+
+// sharedWithOthers reports whether another holder shares g's backend.
+func (g *generation) sharedWithOthers() bool {
+	ss, ok := g.share.(*sharedSource)
+	if !ok || ss.hold == nil {
+		return false
+	}
+	ss.m.sharedMu.Lock()
+	defer ss.m.sharedMu.Unlock()
+	return ss.hold.refs > 1
 }
 
 // quarantineShared stops a new open from joining src once its last holder has

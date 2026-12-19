@@ -2,10 +2,7 @@ package segcache
 
 import (
 	"context"
-	"errors"
 	"testing"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // checkRoomPublished fails when the published room differs from the room
@@ -266,25 +263,45 @@ func TestAdmissibleRoomCountsPendingUnlinks(t *testing.T) {
 	}
 }
 
-// Both admission refusals, and only they, carry the one classification
-// callers outside the cache match.
-func TestAdmissionRefusalsShareOneClassification(t *testing.T) {
-	for _, err := range []error{ErrPoolFull, ErrTooLarge} {
-		if !errors.Is(err, core.ErrCacheRefused) {
-			t.Errorf("%v is not a refusal", err)
-		}
-	}
-	if errors.Is(ErrTooLarge, ErrPoolFull) || errors.Is(ErrPoolFull, ErrTooLarge) {
-		t.Error("the two refusals match each other")
-	}
-	if errors.Is(ErrClosed, core.ErrCacheRefused) || errors.Is(errors.New("write: input/output error"), core.ErrCacheRefused) {
-		t.Error("an ordinary error counts as a refusal")
-	}
-	c := openT(t, t.TempDir(), 100)
-	if err := c.Account(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := c.Put("a", 0, payload("a", 0, 1, 200)); !errors.Is(err, core.ErrCacheRefused) {
-		t.Errorf("a segment larger than the budget: %v, want a refusal", err)
+// A failed volume or usage measurement makes the room unknown and changes
+// nothing UsageLimit reads: the 500-byte admission sample still caps it.
+func TestFailedMeasurementLeavesTheUsageLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		fail func(t *testing.T, c *Cache)
+	}{
+		{"admission measurement", func(t *testing.T, c *Cache) {
+			if _, err := c.PrepareFileRoom(1); err == nil {
+				t.Fatal("fixture: the measurement did not fail")
+			}
+		}},
+		{"free-space measurement", func(t *testing.T, c *Cache) {
+			c.floorCap(func() (int64, error) { used, _ := c.Usage(); return used, nil }, true)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := openT(t, t.TempDir(), 2000)
+			if err := c.Account(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			vol := &fakeVolume{total: 1000}
+			vol.cache = func() int64 { used, _ := c.Usage(); return used }
+			vol.other.Store(450)
+			c.SetFilePool(&fixedFilePool{})
+			c.SetDiskUsage(vol.usage)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100)) // measures 500
+			if got := c.UsageLimit(); got != 500 {
+				t.Fatalf("fixture: limit %d, want the 500-byte sample", got)
+			}
+			vol.fail.Store(true)
+			tc.fail(t, c)
+			checkRoomPublished(t, c, "failed")
+			if got := c.AdmissibleRoom(); got != 0 {
+				t.Errorf("room after a failed measurement %d, want 0", got)
+			}
+			if got := c.UsageLimit(); got != 500 {
+				t.Errorf("limit after a failed measurement %d, want 500 as before", got)
+			}
+		})
 	}
 }

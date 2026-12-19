@@ -52,9 +52,6 @@ type cursor struct {
 	// Playback read-ahead (playahead.go).
 	consumed int64 // sequential bytes this reader has read
 	playNext int64 // playback read-ahead covered up to here
-	// kept: with a goal, the disk cache was confirmed to hold [next, kept)
-	// (playahead.go advanceKept); BufferedAhead reports only that.
-	kept int64
 
 	// Of consumed, bytes whose reads completed, each counted once; spans are
 	// those reads, sorted and disjoint.
@@ -107,8 +104,7 @@ type source struct {
 	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
 	playRunning     bool               // protected by mu
 
-	// Direct-play goal from playback (playahead.go); nil without one.
-	playGoal atomic.Pointer[readAheadGoal]
+	playLead atomic.Int64 // direct-play lead in bytes from playback (playahead.go); 0: none
 
 	meter      deliveryMeter // network delivery for this source (delivery.go)
 	throughput playbackThroughput
@@ -297,23 +293,10 @@ func (s *source) ReadAtContext(ctx context.Context, p []byte, off int64) (int, e
 }
 
 // BufferedAhead reports contiguous bytes completed ahead of the most recent
-// reader, bounded by playback read-ahead coverage. With a goal it reports
-// only what the disk cache was confirmed to hold from that reader on.
+// reader, bounded by playback read-ahead coverage.
 func (s *source) BufferedAhead() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.playGoal.Load() != nil {
-		var c *cursor
-		for _, cur := range s.cursors {
-			if c == nil || cur.used.After(c.used) {
-				c = cur
-			}
-		}
-		if c == nil {
-			return 0
-		}
-		return max(0, min(c.kept, s.plan.size)-c.next)
-	}
 	var c *cursor
 	for _, cur := range s.cursors {
 		if cur.playNext <= cur.next {
@@ -1160,9 +1143,6 @@ type rangeOpts struct {
 	// retries the range after backing off.
 	failFast bool
 	missing  func(begin, end int64) bool // affected media range in playback read-ahead
-	// stored: a segment the cache refuses (core.ErrCacheRefused) fails the
-	// range with errNotStored, as failFast does with other failures.
-	stored bool
 }
 
 // prefetchRangeN is prefetchRange as o says.
@@ -1268,22 +1248,10 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) &&
 				e.beginCacheWrite(rel, releaseID) {
 				defer e.endCacheWrite(rel, releaseID)
-				perr := e.putSegment(releaseID, global, seg)
-				if perr != nil {
+				if perr := e.putSegment(releaseID, global, seg); perr != nil {
 					if debuggate.Enabled(rctx, e.log) {
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))
 					}
-				}
-				if o.stored && errors.Is(perr, core.ErrCacheRefused) {
-					// Refused by admission: fetching more of it is wasted.
-					// Other write errors are left as they always were.
-					mu.Lock()
-					if failed == nil && rctx.Err() == nil {
-						failed = errNotStored
-						stop()
-					}
-					mu.Unlock()
-					return
 				}
 			}
 			core.AddPrefetchBytes(rctx, len(seg.data))

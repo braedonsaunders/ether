@@ -45,16 +45,6 @@ func (c *Cache) PrepareFileRoom(incoming int64) (PreparedFileRoom, error) {
 	}, nil
 }
 
-// noteMeasureLocked records the outcome of a volume or usage measurement: a
-// failure makes AdmissibleRoom unknown, and drops the last admission sample,
-// until the next good measurement of either kind.
-func (c *Cache) noteMeasureLocked(failed bool) {
-	c.measureFailed = failed
-	if failed {
-		c.measuredFloor = diskLimit{}
-	}
-}
-
 func (c *Cache) measureFileRoom(disk DiskUsageFunc, files FilePool, separate bool) (diskLimit, error) {
 	resident, _, err := files.FileUsage()
 	if err != nil {
@@ -85,7 +75,7 @@ func (c *Cache) prepareFileRoom(incoming int64, remoteBudget bool) (*Cache, disk
 	}
 	limit, err := c.measureFileRoom(disk, files, separate)
 	c.mu.Lock()
-	c.noteMeasureLocked(err != nil)
+	c.measureFailed = err != nil
 	if err == nil && !separate {
 		c.measuredFloor = limit
 	}

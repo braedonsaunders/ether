@@ -415,19 +415,9 @@ func (k *kindMediaSource) SetPlaybackRate(bytesPerSecond int64) {
 		ps.SetPlaybackRate(bytesPerSecond)
 	}
 }
-func (k *kindMediaSource) SetReadAheadGoal(from, end int64) bool {
-	gs, ok := k.inner.(core.ReadAheadGoalSetter)
-	return ok && gs.SetReadAheadGoal(from, end)
-}
-func (k *kindMediaSource) SetPlaybackPaused(paused bool) {
-	if p, ok := k.inner.(interface{ SetPlaybackPaused(bool) }); ok {
-		p.SetPlaybackPaused(paused)
-	}
-}
-func (k *kindMediaSource) ReleasePausedBuffers() {
-	if r, ok := k.inner.(interface{ ReleasePausedBuffers() }); ok {
-		r.ReleasePausedBuffers()
-	}
+func (k *kindMediaSource) SetReadAheadLead(n int64) bool {
+	ls, ok := k.inner.(core.ReadAheadLeadSetter)
+	return ok && ls.SetReadAheadLead(n)
 }
 func (k *kindMediaSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := k.inner.(core.DamageReporter); ok {
