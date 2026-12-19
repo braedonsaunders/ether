@@ -92,6 +92,19 @@ func (s *Server) metadataKeys(ctx context.Context, raw string) ([]frontend.Ratin
 				}
 				continue
 			}
+			if k.Kind() == frontend.KindEpisode || k.Kind() == frontend.KindSeason {
+				if published, ok := s.catalog().(interface {
+					IsPublishedChild(context.Context, frontend.RatingKey) (bool, error)
+				}); ok {
+					active, err := published.IsPublishedChild(ctx, k)
+					if err != nil {
+						return nil, err
+					}
+					if !active {
+						continue
+					}
+				}
+			}
 			keys = append(keys, k)
 		}
 		if len(keys) == 0 {
@@ -873,7 +886,7 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	if guidSrc == nil || t == nil || md == nil {
 		return
 	}
-	cold := frontend.ColdDetail(ctx, t.Key)
+	cold := !frontend.PublishedMetadata(ctx) && frontend.ColdDetail(ctx, t.Key)
 	ctx, cancel := frontend.WithDetailEnrichment(ctx)
 	defer cancel()
 	var keys []frontend.RatingKey
@@ -910,7 +923,7 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	if strings.HasPrefix(md.GUID, "plex://") && t.Type != frontend.TypeSeason {
 		if credSrc := s.libraryCredits(); credSrc != nil {
 			credits, ok := credSrc.CachedCredits(ctx, t.Key, md.GUID)
-			if !ok {
+			if !ok && !frontend.PublishedMetadata(ctx) {
 				credits, ok = credSrc.ResolveCreditsBounded(ctx, t.Key, md.GUID, 0)
 			}
 			if ok {

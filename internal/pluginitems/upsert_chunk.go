@@ -122,6 +122,7 @@ func (s *Service) writeUpsertChunk(ctx context.Context, kind KindRecord, pluginI
 			}
 			(*observer)(ctx, keys)
 		}
+		s.notifyEpisodeOrderLinks(ctx, kind, chunk, plan.changed)
 	}
 	return res, nil
 }

@@ -189,14 +189,14 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) (int, 
 		if named == nil || !named.Configured() || job.policy.Order == tvdbAired {
 			return 4, 0, nil
 		}
-		_, err := c.resolveProviderShow(ctx, show, named, false)
+		ref, err := c.resolveProviderShow(ctx, show, named, false)
 		if errors.Is(err, core.ErrNotFound) || errors.Is(err, core.ErrMetadataIdentity) {
 			return 4, 0, nil
 		}
 		if err != nil {
 			return 0, 0, err
 		}
-		return 3, firstOrderJobSeason, c.refreshOrderManifest(ctx, show, tvdbAired, named)
+		return 3, firstOrderJobSeason, c.refreshOrderManifest(context.WithValue(ctx, publishedShowRefKey{}, ref), show, tvdbAired, named)
 	case 3:
 		more, cursor, err := c.publishOrderJobSeason(ctx, show, tvdbAired, job.before)
 		if more || err != nil {

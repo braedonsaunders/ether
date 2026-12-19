@@ -59,6 +59,7 @@ func (i *instance) directoryKey(ctx context.Context, viewer *frontend.Viewer, de
 }
 
 func (i *instance) buildDirectory(r *http.Request, viewer *frontend.Viewer, device frontend.Device, node resource) (*directoryIndex, error) {
+	r = r.WithContext(frontend.WithPublishedMetadata(r.Context()))
 	entries, err := i.listChildren(r, viewer, device, node)
 	if err != nil {
 		return nil, err

@@ -22,6 +22,7 @@ func init() {
 // show index and a fixed row limit, independent of the library's size. It
 // neither fetches missing episodes nor schedules background work.
 func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, order core.EpisodeOrder, season, episode int, names []string) (core.EpisodeIdentity, error) {
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(core.MetadataPlex))
 	if len(names) > 8 {
 		names = names[:8]
 	}
@@ -33,6 +34,7 @@ func (c *Catalog) EpisodeIdentity(ctx context.Context, show core.RatingKey, orde
 	}
 	key.WriteString(strconv.Quote(string(order.Source)))
 	key.WriteString(strconv.Quote(order.Kind))
+	key.WriteString(strconv.Quote(orderAccountScope(ctx)))
 	for _, name := range names {
 		key.WriteString(strconv.Quote(name))
 	}
@@ -242,9 +244,19 @@ func (c *Catalog) episodeIdentitySeasons(ctx context.Context, show core.RatingKe
 		WHERE show_key=? AND type='season' ORDER BY season LIMIT 128`
 	args := []any{show}
 	if order.Source != "" && order != manualAired && (order != tmdbAired || show.Allocated()) {
-		query = `SELECT season, title FROM catalog_order_seasons
-			WHERE show_key=? AND provider=? AND order_kind=? ORDER BY season LIMIT 128`
+		query = `SELECT s.season, s.title FROM catalog_order_seasons s
+			JOIN catalog_order_manifest m USING(show_key,provider,order_kind)
+			WHERE s.show_key=? AND s.provider=? AND s.order_kind=? AND m.account_scope=?
+			ORDER BY s.season LIMIT 128`
 		args = append(args, order.Source, order.Kind)
+		scope := ""
+		if order.Source == core.MetadataPlex {
+			scope = orderAccountScope(ctx)
+			if scope == "" {
+				return nil
+			}
+		}
+		args = append(args, scope)
 	}
 	rows, err := c.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -259,7 +271,10 @@ func (c *Catalog) episodeIdentitySeasons(ctx context.Context, show core.RatingKe
 		}
 		seasons[n] = title
 	}
-	return rows.Err()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	return c.checkOrderAccount(ctx, order.Source)
 }
 
 type episodeTitleReadsKey struct{}
@@ -267,6 +282,7 @@ type episodeTitleReadsKey struct{}
 type episodeTitleReadKey struct {
 	catalog *Catalog
 	show    core.RatingKey
+	scope   string
 }
 
 type episodeTitleReads struct {
@@ -297,8 +313,9 @@ func WithEpisodeTitleReads(ctx context.Context) context.Context {
 // Provider order rows use the same canonical keys as the episode mirror.
 // Treat the returned map as read-only.
 func (c *Catalog) StoredEpisodeTitles(ctx context.Context, show core.RatingKey) (map[core.RatingKey][]string, error) {
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(core.MetadataPlex))
 	if reads, ok := ctx.Value(episodeTitleReadsKey{}).(*episodeTitleReads); ok {
-		key := episodeTitleReadKey{catalog: c, show: show}
+		key := episodeTitleReadKey{catalog: c, show: show, scope: orderAccountScope(ctx)}
 		reads.mu.Lock()
 		defer reads.mu.Unlock()
 		if read, ok := reads.byShow[key]; ok {
@@ -323,8 +340,11 @@ func (c *Catalog) storedEpisodeTitles(ctx context.Context, show core.RatingKey) 
 	UNION ALL SELECT key, original_title FROM episodes WHERE original_title<>''
 	UNION ALL SELECT key, english_title FROM episodes WHERE english_title<>''
 	UNION ALL SELECT e.key, a.title FROM episodes e JOIN catalog_alt_titles a ON a.key=e.key
-	UNION ALL SELECT episode_key, title FROM catalog_order_episodes WHERE show_key=? AND title<>''
-	LIMIT ?`, show, maxTitles+1, show, maxTitles+1)
+	UNION ALL SELECT e.episode_key, e.title FROM catalog_order_episodes e
+	 JOIN catalog_order_manifest m USING(show_key,provider,order_kind)
+	 WHERE e.show_key=? AND e.title<>'' AND
+	  (e.provider<>'plex' AND m.account_scope='' OR e.provider='plex' AND m.account_scope=? AND m.account_scope<>'')
+	LIMIT ?`, show, maxTitles+1, show, orderAccountScope(ctx), maxTitles+1)
 	if err != nil {
 		return nil, err
 	}
@@ -344,5 +364,11 @@ func (c *Catalog) storedEpisodeTitles(ctx context.Context, show core.RatingKey) 
 			titles[key] = append(titles[key], title)
 		}
 	}
-	return titles, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := c.checkOrderAccount(ctx, core.MetadataPlex); err != nil && orderAccountScope(ctx) != "" {
+		return nil, err
+	}
+	return titles, nil
 }

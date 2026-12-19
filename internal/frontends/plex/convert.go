@@ -2554,7 +2554,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	if !batched {
 		s.finishSlotPage(ctx, pr, o.slotPage)
 	}
-	if guidSrc != nil && len(missingGUIDs) > 0 && !o.storedOnly {
+	if guidSrc != nil && len(missingGUIDs) > 0 && !o.storedOnly && !frontend.PublishedMetadata(ctx) {
 		guidSrc.Schedule(missingGUIDs...)
 	}
 	if !o.detail && !o.skipLeafCounts {

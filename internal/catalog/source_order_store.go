@@ -195,15 +195,18 @@ func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, or
 		if err != nil || c.orderFresh(current) && !core.MetadataRefreshRequested(ctx) {
 			return struct{}{}, err
 		}
-		ref, err := c.resolveProviderShow(ctx, show, source, true)
-		if err != nil {
-			return struct{}{}, err
+		ref, provided := ctx.Value(publishedShowRefKey{}).(core.ProviderRef)
+		if !provided || ref.Source != source.ID() {
+			ref, err = c.resolveProviderShow(ctx, show, source, false)
+			if err != nil {
+				return struct{}{}, err
+			}
 		}
 		rows, err := source.Seasons(ctx, ref, order)
 		if err != nil {
 			return struct{}{}, err
 		}
-		return struct{}{}, c.storeOrderManifest(ctx, show, order, rows)
+		return struct{}{}, c.storeOrderManifest(context.WithValue(ctx, publishedShowRefKey{}, ref), show, order, rows)
 	})
 	return err
 }

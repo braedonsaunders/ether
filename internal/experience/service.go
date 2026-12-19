@@ -2537,6 +2537,7 @@ func (s *Service) LocalEpisodes(ctx context.Context, viewer *core.Viewer, key co
 }
 
 func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core.Device, key core.RatingKey, q frontend.ItemQuery) (core.Page, error) {
+	ctx = core.WithPublishedMetadata(ctx)
 	ctx = s.NoProviderWait(ctx)
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	if q.StartAt != 0 && q.AdjacentTo != 0 {
@@ -3014,6 +3015,9 @@ func (s *Service) Search(ctx context.Context, viewer *core.Viewer, device core.D
 	// Client search reads the published gate. Matching and publishing new
 	// release evidence belongs to the availability workers.
 	ctx = core.WithPublishedAvailability(core.WithLocalResponse(ctx))
+	if core.PublishedMetadata(ctx) {
+		ctx = core.WithSearchLocalOnly(ctx)
+	}
 	page, _, err := s.search(ctx, viewer, device, query, q, false)
 	return page, err
 }

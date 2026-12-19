@@ -536,6 +536,9 @@ type Options struct {
 	OnSyncEvent func(SyncEvent)
 	// OnPushCatalogueWrite publishes host viewer policy after a push mutation commits.
 	OnPushCatalogueWrite func(context.Context, core.LibraryID)
+	// OnEpisodeOrderLinks observes explicit external show IDs after a
+	// metadata batch commits. The plugin's own hierarchy stays authoritative.
+	OnEpisodeOrderLinks func(context.Context, []core.IDs)
 	// DisableWriteChunkBudget lets fixtures use the caller's context for
 	// SQLite writes when they are exercising behavior outside the write budget.
 	DisableWriteChunkBudget bool
@@ -561,19 +564,20 @@ const maxPinCacheEntries = 16384
 // Service manages plugin kinds, items, browse, search, sync, projections,
 // matches and resolutions.
 type Service struct {
-	db                *sql.DB
-	log               *slog.Logger
-	now               func() time.Time
-	caller            Caller
-	health            HealthReporter
-	jobs              SyncJobTracker
-	isLeader          func() bool
-	onAttention       func(ctx context.Context, pluginID, reason string)
-	onSyncEvent       func(SyncEvent)
-	onPushWrite       func(context.Context, core.LibraryID)
-	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
-	maxPluginItems    int
-	maxPluginItemsFor func(pluginID string) int
+	db                  *sql.DB
+	log                 *slog.Logger
+	now                 func() time.Time
+	caller              Caller
+	health              HealthReporter
+	jobs                SyncJobTracker
+	isLeader            func() bool
+	onAttention         func(ctx context.Context, pluginID, reason string)
+	onSyncEvent         func(SyncEvent)
+	onPushWrite         func(context.Context, core.LibraryID)
+	onEpisodeOrderLinks func(context.Context, []core.IDs)
+	metadataObserver    atomic.Pointer[func(context.Context, []core.RatingKey)]
+	maxPluginItems      int
+	maxPluginItemsFor   func(pluginID string) int
 
 	disableWriteChunkBudget bool
 
@@ -644,39 +648,40 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	}
 	bgCtx, bgCancel := context.WithCancel(store.WithBackgroundDB(context.Background()))
 	s := &Service{
-		db:                db,
-		log:               o.Logger.With("component", "pluginitems"),
-		now:               o.Now,
-		caller:            o.Caller,
-		health:            o.Health,
-		jobs:              o.Jobs,
-		isLeader:          o.IsLeader,
-		onAttention:       o.OnAttention,
-		onSyncEvent:       o.OnSyncEvent,
-		onPushWrite:       o.OnPushCatalogueWrite,
-		maxPluginItems:    o.MaxPluginItems,
-		maxPluginItemsFor: o.MaxPluginItemsFor,
-		kindCacheGen:      pluginItemsRestoreGen.Load(),
-		kindByLib:         map[core.LibraryID]KindRecord{},
-		kindByKey:         map[string]KindRecord{},
-		countCache:        map[string]cachedBrowseCount{},
-		kindLocks:         map[string]*sync.Mutex{},
-		syncLocks:         map[string]*sync.Mutex{},
-		bgCtx:             bgCtx,
-		bgCancel:          bgCancel,
-		shelfClockWake:    make(chan struct{}, 1),
-		shelfClockDone:    make(chan struct{}),
-		personRepairGate:  make(chan struct{}, 1),
-		workers:           map[string]*syncWorker{},
-		manualSyncs:       map[string]*syncWorker{},
-		draining:          map[string]chan struct{}{},
-		reindexers:        map[string]*syncWorker{},
-		syncProgress:      map[string]syncProgress{},
-		lastOutcome:       map[string]SyncOutcome{},
-		pinSeen:           map[core.ItemRef]struct{}{},
-		pinPending:        map[core.ItemRef]struct{}{},
-		pinCh:             make(chan core.ItemRef, 256),
-		pinDone:           make(chan struct{}),
+		db:                  db,
+		log:                 o.Logger.With("component", "pluginitems"),
+		now:                 o.Now,
+		caller:              o.Caller,
+		health:              o.Health,
+		jobs:                o.Jobs,
+		isLeader:            o.IsLeader,
+		onAttention:         o.OnAttention,
+		onSyncEvent:         o.OnSyncEvent,
+		onPushWrite:         o.OnPushCatalogueWrite,
+		onEpisodeOrderLinks: o.OnEpisodeOrderLinks,
+		maxPluginItems:      o.MaxPluginItems,
+		maxPluginItemsFor:   o.MaxPluginItemsFor,
+		kindCacheGen:        pluginItemsRestoreGen.Load(),
+		kindByLib:           map[core.LibraryID]KindRecord{},
+		kindByKey:           map[string]KindRecord{},
+		countCache:          map[string]cachedBrowseCount{},
+		kindLocks:           map[string]*sync.Mutex{},
+		syncLocks:           map[string]*sync.Mutex{},
+		bgCtx:               bgCtx,
+		bgCancel:            bgCancel,
+		shelfClockWake:      make(chan struct{}, 1),
+		shelfClockDone:      make(chan struct{}),
+		personRepairGate:    make(chan struct{}, 1),
+		workers:             map[string]*syncWorker{},
+		manualSyncs:         map[string]*syncWorker{},
+		draining:            map[string]chan struct{}{},
+		reindexers:          map[string]*syncWorker{},
+		syncProgress:        map[string]syncProgress{},
+		lastOutcome:         map[string]SyncOutcome{},
+		pinSeen:             map[core.ItemRef]struct{}{},
+		pinPending:          map[core.ItemRef]struct{}{},
+		pinCh:               make(chan core.ItemRef, 256),
+		pinDone:             make(chan struct{}),
 
 		disableWriteChunkBudget: o.DisableWriteChunkBudget,
 	}

@@ -437,6 +437,10 @@ func WithPublishedMetadata(ctx context.Context) context.Context {
 	return core.WithPublishedMetadata(ctx)
 }
 
+func PublishedMetadata(ctx context.Context) bool {
+	return core.PublishedMetadata(ctx)
+}
+
 // WithColdPublicationWait caps the time a direct open can wait for publication.
 func WithColdPublicationWait(ctx context.Context, wait time.Duration) context.Context {
 	return core.WithColdPublicationWait(ctx, wait)

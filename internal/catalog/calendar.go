@@ -104,7 +104,8 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 		source = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT),
 			value->>3,value->>4,CAST(value->>5 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
 	}
-	rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(source), string(raw))
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(core.MetadataPlex))
+	rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(source, orderAccountScope(ctx)), string(raw), orderAccountScope(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -117,10 +118,24 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 		}
 		out[key] = size
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if c.checkOrderAccount(ctx, core.MetadataPlex) != nil {
+		for _, t := range episodes {
+			if chosen[t.ShowKey].order.Source == core.MetadataPlex {
+				delete(out, t.ParentKey)
+			}
+		}
+	}
+	return out, nil
 }
 
-func (c *Catalog) seasonSizesQuery(source string) string {
+func (c *Catalog) seasonSizesQuery(source string, scope ...string) string {
+	claim := `m.account_scope='' AND s.provider<>'plex'`
+	if len(scope) != 0 {
+		claim = `(m.account_scope='' AND s.provider<>'plex' OR m.account_scope=? AND m.account_scope<>'' AND s.provider='plex')`
+	}
 	return `WITH target_seasons(show_key,season_key,season,provider,order_kind,uses_layout) AS (` + source + `)
 	SELECT x.season_key, COALESCE(CASE WHEN x.uses_layout=0 THEN (
 		SELECT e.episode FROM catalog_titles e` + c.indexedBy("catalog_titles_show") + `
@@ -135,9 +150,9 @@ func (c *Catalog) seasonSizesQuery(source string) string {
 			  AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=e.episode_key LIMIT 1 OFFSET 0)
 			ORDER BY e.episode DESC LIMIT 1
 		))
-		FROM catalog_order_seasons s
+		FROM catalog_order_seasons s JOIN catalog_order_manifest m USING(show_key,provider,order_kind)
 		WHERE s.season_key=x.season_key AND s.show_key=x.show_key
-		  AND s.provider=x.provider AND s.order_kind=x.order_kind AND s.season>0
+		  AND s.provider=x.provider AND s.order_kind=x.order_kind AND s.season>0 AND ` + claim + `
 	) END, 0) FROM target_seasons x`
 }
 

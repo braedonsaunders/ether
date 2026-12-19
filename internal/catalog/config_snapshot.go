@@ -40,6 +40,7 @@ func cloneCatalogConfig(cfg config.Catalog) config.Catalog {
 	// The catalogue works with the effective bars: Off is the floor.
 	cfg.MinPopularity, cfg.MinVotes = cfg.Bars()
 	cfg.Exclusions = cloneExclusionSlice(cfg.Exclusions)
+	cfg.MetadataFallbacks = slices.Clone(cfg.MetadataFallbacks)
 	return cfg
 }
 

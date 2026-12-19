@@ -64,7 +64,7 @@ func (s *Server) attachPlexMeta(ctx context.Context, keys []frontend.RatingKey, 
 		return ctx
 	}
 	batch.guids = guids
-	if !schedule {
+	if !schedule || frontend.PublishedMetadata(ctx) {
 		return context.WithValue(ctx, plexMetaCtxKey{}, batch)
 	}
 	now := s.now()
