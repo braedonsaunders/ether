@@ -107,14 +107,21 @@ func (s *Service) infoHashRelease(ctx context.Context, key core.RatingKey, t *co
 	}
 	if targetTitle != nil && s != nil {
 		sreq := s.cachedSearchRequest(targetTitle)
+		if key.Kind() == core.KindEpisode {
+			// A cached search can predate an authoritative renumbering.
+			// Build the target from this key's current published evidence.
+			sreq = s.numberedRequest(ctx, s.titleSearchRequest(targetTitle), true)
+			if sreq.EpisodeCrosswalk != nil && !rel.Info.FullSeason && len(rel.Info.Episodes) > 0 &&
+				!crosswalkEpisodeMatches(rel, sreq) {
+				return core.Release{}, false
+			}
+		}
 		rel = withTarget(rel, sreq)
 		if key.Kind() == core.KindEpisode {
-			var target core.ReleaseTarget
-			if rel.Target != nil {
-				target = *rel.Target
-			} else {
-				target = core.ReleaseTarget{Season: sreq.Season, Episode: sreq.Episode}
+			if rel.Target == nil {
+				return core.Release{}, false
 			}
+			target := *rel.Target
 			target.PackID = baseID
 			rel.Target = &target
 			rel.ID = core.TargetReleaseID(baseID, target)

@@ -287,6 +287,7 @@ type Catalog struct {
 	orderFlights             flight.Group[orderFetchKey, struct{}]
 	orderPublicationWake     atomic.Pointer[chan struct{}]
 	orderPublicationLease    func(context.Context) (func(), error)
+	orderPublicationFence    func(context.Context, *sql.Tx) error
 	crosswalkFlights         flight.Group[orderFetchKey, releaseCrosswalk]
 	metadataMu               sync.RWMutex
 	metadataProviders        map[string]*metadataRegistration

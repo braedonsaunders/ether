@@ -109,7 +109,13 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 		}
 		out[st.t.Key] = choice
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if claim != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return nil, core.ErrNotAvailable
+	}
+	return out, nil
 }
 
 func uniqueRatingKeys(keys []core.RatingKey) []core.RatingKey {
@@ -300,6 +306,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 func (c *Catalog) applyPublishedShowFields(t *core.Title, choice showOrder) {
 	if choice.legacyPlex {
 		t.Title, t.Summary, t.Tagline = t.OriginalTitle, "", ""
+		t.PosterPath, t.BackdropPath, t.LogoPath, t.StillPath = "", "", "", ""
 	}
 	if choice.order.Source != core.MetadataPlex || choice.scope == "" || choice.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
 		return

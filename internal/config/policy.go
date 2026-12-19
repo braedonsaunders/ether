@@ -2,6 +2,7 @@ package config
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"reflect"
 )
@@ -77,4 +78,29 @@ func (s *Store) acquirePolicy(ctx context.Context) (func(), error) {
 		}
 	}
 	return s.policyMu.RUnlock, nil
+}
+
+// FenceSharedPolicy keeps another node's settings or claim change out until
+// the corresponding catalogue publication commits.
+func (s *Store) FenceSharedPolicy(ctx context.Context, tx *sql.Tx) error {
+	s.mu.RLock()
+	b, version := s.shared, s.sharedVer
+	s.mu.RUnlock()
+	if b == nil {
+		return nil
+	}
+	locker, ok := b.(interface {
+		LockSharedVersion(context.Context, *sql.Tx) (int64, error)
+	})
+	if !ok {
+		return errPolicyLag
+	}
+	current, err := locker.LockSharedVersion(ctx, tx)
+	if err != nil {
+		return err
+	}
+	if current != version {
+		return errPolicyLag
+	}
+	return nil
 }

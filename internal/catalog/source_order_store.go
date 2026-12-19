@@ -232,7 +232,7 @@ func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sq
 		err = core.ErrNotFound
 	}
 	if err == nil {
-		err = fenceOrderJob(ctx, tx)
+		err = c.fenceOrderJob(ctx, tx)
 	}
 
 	if err != nil {

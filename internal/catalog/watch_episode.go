@@ -10,8 +10,9 @@ import (
 )
 
 var (
-	ErrWatchIdentityConflict  = errors.New("episode identifiers disagree")
-	ErrWatchIdentityAmbiguous = errors.New("episode evidence identifies several episodes")
+	ErrWatchIdentityConflict   = errors.New("episode identifiers disagree")
+	ErrWatchIdentityAmbiguous  = errors.New("episode evidence identifies several episodes")
+	ErrWatchIdentityUnverified = errors.New("published episodes do not verify the observation")
 )
 
 // WatchEpisode identifies a remote observation. Its coordinates are not
@@ -154,6 +155,9 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 			}
 		}
 	}
+	if entry.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return 0, nil
+	}
 	if exact != 0 {
 		return exact, nil
 	}
@@ -162,6 +166,9 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 	}
 	if ambiguousDateTitle {
 		return 0, ErrWatchIdentityAmbiguous
+	}
+	if byDateTitle == 0 && complete {
+		return 0, ErrWatchIdentityUnverified
 	}
 	return byDateTitle, nil
 }

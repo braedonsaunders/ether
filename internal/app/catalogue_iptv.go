@@ -202,7 +202,9 @@ func (a *App) syncIPTVCatalogue(ctx context.Context, id, providerID string) erro
 	}
 	defer tx.Rollback()
 	key := core.CatalogueSourceStorageKey(id)
-	inserted, deleted, err := syncCatalogueMemberKeys(writeCtx, tx, key, keys)
+	inserted, deleted, err := syncCatalogueMemberKeys(writeCtx, tx, key, keys, func(changed []core.RatingKey) error {
+		return a.catalog.RecordOrderPublication(writeCtx, tx, changed...)
+	})
 	if err != nil {
 		return err
 	}
@@ -216,7 +218,7 @@ func (a *App) syncIPTVCatalogue(ctx context.Context, id, providerID string) erro
 	}
 	if (inserted > 0 || deleted > 0) && a.catalog != nil {
 		a.catalog.CatalogueSourcesChanged()
-		return a.catalog.QueueOrderPublication(writeCtx, keys...)
+		a.catalog.WakeOrderPublication()
 	}
 	return nil
 }
@@ -224,7 +226,7 @@ func (a *App) syncIPTVCatalogue(ctx context.Context, id, providerID string) erro
 // syncCatalogueMemberKeys incrementally reconciles libraries_catalogue_members
 // for sourceID, deleting removed keys and inserting newly added keys in chunks
 // without rewriting unchanged rows.
-func syncCatalogueMemberKeys(ctx context.Context, tx *sql.Tx, sourceID string, keys []core.RatingKey) (inserted int, deleted int, err error) {
+func syncCatalogueMemberKeys(ctx context.Context, tx *sql.Tx, sourceID string, keys []core.RatingKey, record ...func([]core.RatingKey) error) (inserted int, deleted int, err error) {
 	rows, err := tx.QueryContext(ctx, `SELECT key FROM libraries_catalogue_members WHERE source_id=?`, sourceID)
 	if err != nil {
 		return 0, 0, err
@@ -296,6 +298,11 @@ func syncCatalogueMemberKeys(ctx context.Context, tx *sql.Tx, sourceID string, k
 		}
 		b.WriteString(` ON CONFLICT DO NOTHING`)
 		if _, err := tx.ExecContext(ctx, b.String(), args...); err != nil {
+			return 0, 0, err
+		}
+	}
+	if len(record) != 0 && (len(toInsert) != 0 || len(toDelete) != 0) {
+		if err := record[0](append(slices.Clone(toInsert), toDelete...)); err != nil {
 			return 0, 0, err
 		}
 	}

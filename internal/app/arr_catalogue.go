@@ -207,6 +207,12 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 	if err := insertArrBatch(writeCtx, tx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES `, arrMappingConflict(a.db, true), incompleteMappings); err != nil {
 		return false, err
 	}
+	changedShows := make([]core.RatingKey, 0, len(titles))
+	for _, title := range titles {
+		if current, mapped := snapshotKeys[title.Key]; !mapped || current {
+			changedShows = append(changedShows, title.Key)
+		}
+	}
 	refreshed := int64(arrCatalogueSyncing)
 	if complete {
 		for arrID, title := range pass.liveItems {
@@ -215,7 +221,9 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 				pass.keys[title] = true
 			}
 		}
-		if err := pruneArrCatalogue(writeCtx, tx, "libraries_catalogue_members", "key", key, pass.keys); err != nil {
+		if err := pruneArrCatalogue(writeCtx, tx, "libraries_catalogue_members", "key", key, pass.keys, func(removed core.RatingKey) {
+			changedShows = append(changedShows, removed)
+		}); err != nil {
 			return false, err
 		}
 		if err := pruneArrCatalogue(writeCtx, tx, "arr_titles", "arr_id", key, pass.arrIDs); err != nil {
@@ -229,21 +237,16 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 	if _, err := tx.ExecContext(writeCtx, `UPDATE libraries_catalogue_state SET refreshed=?,item_count=?,listed=?,last_error='' WHERE source_id=?`, refreshed, matched, len(pass.items), key); err != nil {
 		return false, err
 	}
+	if err := a.catalog.RecordOrderPublication(writeCtx, tx, changedShows...); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
 	if len(members) > 0 || len(mappings) > 0 || len(incompleteMappings) > 0 || complete {
 		a.catalog.QueueLibraryMembershipRefresh(key)
 	}
-	changedShows := make([]core.RatingKey, 0, len(titles))
-	for _, title := range titles {
-		if current, mapped := snapshotKeys[title.Key]; !mapped || current {
-			changedShows = append(changedShows, title.Key)
-		}
-	}
-	if err := a.catalog.QueueOrderPublication(writeCtx, changedShows...); err != nil {
-		return true, err
-	}
+	a.catalog.WakeOrderPublication()
 	return true, nil
 }
 
@@ -281,7 +284,7 @@ func insertArrBatch(ctx context.Context, tx *sql.Tx, prefix, suffix string, rows
 	return err
 }
 
-func pruneArrCatalogue[K ~int | ~int64](ctx context.Context, tx *sql.Tx, table, column, source string, keep map[K]bool) error {
+func pruneArrCatalogue[K ~int | ~int64](ctx context.Context, tx *sql.Tx, table, column, source string, keep map[K]bool, record ...func(K)) error {
 	rows, err := tx.QueryContext(ctx, "SELECT "+column+" FROM "+table+" WHERE source_id=?", source)
 	if err != nil {
 		return err
@@ -295,11 +298,15 @@ func pruneArrCatalogue[K ~int | ~int64](ctx context.Context, tx *sql.Tx, table, 
 		}
 		if !keep[id] {
 			stale = append(stale, id)
+			if len(record) != 0 {
+				record[0](id)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	rows.Close()
 	for batch := range slices.Chunk(stale, 250) {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE source_id=? AND "+column+" IN ("+store.Placeholders(len(batch))+")", append([]any{source}, batch...)...); err != nil {
 			return err

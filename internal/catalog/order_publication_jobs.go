@@ -47,8 +47,9 @@ type orderJobKey struct{}
 
 // StartOrderPublication runs one consumer of the durable write-side queue.
 // Restart drains already recorded jobs; it does not walk the catalogue.
-func (c *Catalog) StartOrderPublication(ctx context.Context, acquire func(context.Context) (func(), error)) <-chan struct{} {
+func (c *Catalog) StartOrderPublication(ctx context.Context, acquire func(context.Context) (func(), error), fence func(context.Context, *sql.Tx) error) <-chan struct{} {
 	c.orderPublicationLease = acquire
+	c.orderPublicationFence = fence
 	wake := make(chan struct{}, 1)
 	c.orderPublicationWake.Store(&wake)
 	done := make(chan struct{})
@@ -80,6 +81,15 @@ func (c *Catalog) QueueOrderPublication(ctx context.Context, keys ...core.Rating
 	}
 	c.WakeOrderPublication()
 	return nil
+}
+
+// RecordOrderPublication commits the job alongside the originating write.
+// WakeOrderPublication is called only after that transaction commits.
+func (c *Catalog) RecordOrderPublication(ctx context.Context, tx *sql.Tx, keys ...core.RatingKey) error {
+	if c == nil || c.orderPublicationWake.Load() == nil {
+		return nil
+	}
+	return c.recordOrderPublication(ctx, tx, keys)
 }
 
 type orderJobWriter interface {
@@ -293,7 +303,12 @@ func (c *Catalog) acquireOrderPublication(ctx context.Context, provider core.Met
 	return release, nil
 }
 
-func fenceOrderJob(ctx context.Context, tx *sql.Tx) error {
+func (c *Catalog) fenceOrderJob(ctx context.Context, tx *sql.Tx) error {
+	if c.orderPublicationFence != nil && (ctx.Value(orderJobKey{}) != nil || orderAccountScope(ctx) != "") {
+		if err := c.orderPublicationFence(ctx, tx); err != nil {
+			return err
+		}
+	}
 	job, _ := ctx.Value(orderJobKey{}).(*orderJob)
 	if job == nil {
 		return nil

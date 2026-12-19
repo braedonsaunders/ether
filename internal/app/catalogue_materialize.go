@@ -351,6 +351,26 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		}
 		defer tx.Rollback()
 		key := core.CatalogueSourceStorageKey(id)
+		var removed []core.RatingKey
+		rows, err := tx.QueryContext(writeCtx, `SELECT key FROM libraries_catalogue_members WHERE source_id=?`, key)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var old core.RatingKey
+			if err := rows.Scan(&old); err != nil {
+				rows.Close()
+				return err
+			}
+			if old.Kind() == core.KindShow && !seen[old] {
+				removed = append(removed, old)
+			}
+		}
+		if err = rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
 		err = replaceCatalogueMembers(writeCtx, tx, store.DialectOf(a.db), key, unique)
 		if err != nil {
 			return err
@@ -358,13 +378,17 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		if _, err = tx.ExecContext(writeCtx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error,listed,item_limit) VALUES(?,?,?,'',?,?) ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,item_count=excluded.item_count,last_error='',listed=excluded.listed,item_limit=excluded.item_limit`, key, time.Now().Unix(), len(unique), res.Listed, ref.limit); err != nil {
 			return err
 		}
+		for _, title := range unique {
+			if title.Type == core.TypeShow {
+				removed = append(removed, title.Key)
+			}
+		}
+		if err = a.catalog.RecordOrderPublication(writeCtx, tx, removed...); err != nil {
+			return err
+		}
 		if err = tx.Commit(); err == nil {
 			a.catalog.CatalogueSourcesChanged()
-			keys := make([]core.RatingKey, 0, len(unique))
-			for _, title := range unique {
-				keys = append(keys, title.Key)
-			}
-			err = a.catalog.QueueOrderPublication(writeCtx, keys...)
+			a.catalog.WakeOrderPublication()
 		}
 		return err
 	}

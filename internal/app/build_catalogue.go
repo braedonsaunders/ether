@@ -160,7 +160,7 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.catalog.SetSourceIdentityRekey(func(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange) (func(), error) {
 		return a.rekeyTitleBindings(ctx, tx, old, next, ranges, false)
 	})
-	orderDone = a.catalog.StartOrderPublication(a.catalogJobs, a.cfg.AcquirePolicy)
+	orderDone = a.catalog.StartOrderPublication(a.catalogJobs, a.cfg.AcquirePolicy, a.cfg.FenceSharedPolicy)
 	return a.wireLibraryEpisodeOrders(ctx, cfg)
 }
 

@@ -56,7 +56,7 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 	if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
 		return 0, nil
 	}
-	if err != nil || key != 0 {
+	if (err != nil && !errors.Is(err, catalog.ErrWatchIdentityUnverified)) || key != 0 {
 		return key, err
 	}
 	if remote.PlexGUID != "" && s.guid != nil {

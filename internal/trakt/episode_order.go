@@ -53,7 +53,8 @@ func (c *Client) matchEpisode(ctx context.Context, show, episode traktIDs, seaso
 		// default aired mirror, never on a selected alternate layout.
 		Order: core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired},
 	}, refresh)
-	if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
+	if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) ||
+		errors.Is(err, catalog.ErrWatchIdentityUnverified) {
 		return 0, nil
 	}
 	return matched, err
