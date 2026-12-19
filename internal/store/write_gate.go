@@ -296,6 +296,7 @@ func WithoutSQLiteWriterWait(ctx context.Context) context.Context {
 }
 
 type sqliteWriterTurnKey struct{}
+type preemptibleSQLiteIndexKey struct{}
 
 // WithSQLiteWriterTurn keeps an independent background write in the FIFO
 // queue until it gets a turn or its owner cancels. SQLite still enforces its
@@ -308,7 +309,7 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	start := time.Now()
 	select {
 	case g.slot <- struct{}{}:
-		g.held(ctx)
+		g.held(ctx, false)
 		return nil
 	default:
 	}
@@ -326,10 +327,13 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
 	g.mu.Unlock()
+	queued := true
 	defer func() {
-		g.mu.Lock()
-		g.waiters--
-		g.mu.Unlock()
+		if queued {
+			g.mu.Lock()
+			g.waiters--
+			g.mu.Unlock()
+		}
 	}()
 	var deadline <-chan time.Time
 	var timer *time.Timer
@@ -341,7 +345,8 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	for {
 		select {
 		case g.slot <- struct{}{}:
-			g.held(ctx)
+			g.held(ctx, true)
+			queued = false
 			wait := time.Since(start)
 			args := []any{"wait", wait}
 			if prior != "" && !priorStart.IsZero() {
@@ -384,7 +389,7 @@ func (g *writeGate) pause(ctx context.Context, until time.Time) (release func(),
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	g.held(ctx)
+	g.held(ctx, false)
 	g.extendHeld(until)
 	return func() {
 		g.mu.Lock()
@@ -394,7 +399,7 @@ func (g *writeGate) pause(ctx context.Context, until time.Time) (release func(),
 	}, nil
 }
 
-func (g *writeGate) held(ctx context.Context) {
+func (g *writeGate) held(ctx context.Context, queued bool) {
 	var pcs [32]uintptr
 	n := runtime.Callers(3, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
@@ -416,6 +421,9 @@ func (g *writeGate) held(ctx context.Context) {
 	id, _, _ := bytes.Cut(header[:nHeader], []byte(" ["))
 	started := time.Now()
 	g.mu.Lock()
+	if queued {
+		g.waiters--
+	}
 	g.preempt, _ = ctx.Value(preemptibleSQLiteIndexKey{}).(context.CancelFunc)
 	if g.preempt != nil && g.waiters != 0 {
 		// A writer can arrive after taking the slot but before publishing

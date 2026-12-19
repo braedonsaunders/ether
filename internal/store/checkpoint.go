@@ -220,7 +220,7 @@ func tryReclaimWAL(ctx context.Context, conn *sql.Conn, version int64) (bool, er
 	}()
 	select {
 	case gate.slot <- struct{}{}:
-		gate.held(ctx)
+		gate.held(ctx, false)
 		defer gate.release()
 	default:
 		return false, nil

@@ -40,8 +40,6 @@ func sqliteIndexesReady(ctx context.Context, db *sql.DB, indexes []SQLiteIndex) 
 	return count == len(names), err
 }
 
-type preemptibleSQLiteIndexKey struct{}
-
 func DeferredSQLiteIndexesReady(ctx context.Context, db *sql.DB, component string) (bool, error) {
 	for _, m := range registered() {
 		if m.component == component && m.version == 1 && len(m.sqliteIndexes) != 0 {
@@ -67,15 +65,7 @@ func ApplyDeferredIndex(ctx context.Context, db *sql.DB, component string) error
 			if exists {
 				continue
 			}
-			build, cancel := context.WithCancel(ctx)
-			build = context.WithValue(WithoutSQLiteWriterWait(build), preemptibleSQLiteIndexKey{}, cancel)
-			err = CreateIndexAnalyzed(build, db, index.Name, index.DDL)
-			interrupted := build.Err()
-			cancel()
-			if interrupted != nil {
-				return interrupted
-			}
-			if err != nil {
+			if err := CreateIndexAnalyzed(WithoutSQLiteWriterWait(ctx), db, index.Name, index.DDL); err != nil {
 				return err
 			}
 		}

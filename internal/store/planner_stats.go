@@ -216,8 +216,10 @@ func connGate(conn *sql.Conn) *writeGate {
 // (SQLite assumes about ten rows per leading value) for as long as it
 // stays that way: a type-leading index then wins "the latest episode of
 // this show" over the show's own index and walks every episode, a row
-// lookup each. The write lock is held for the build and one scan of the
-// new index. On PostgreSQL it runs create alone.
+// lookup each. SQLite cannot split a native CREATE INDEX, so a queued
+// writer interrupts the build or analysis and the transaction rolls back.
+// The caller can retry the same index on its normal maintenance cadence.
+// On PostgreSQL it runs create alone.
 func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) error {
 	if DialectOf(db) == Postgres {
 		_, err := db.ExecContext(ctx, create)
@@ -228,21 +230,27 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 		return err
 	}
 	defer conn.Close()
-	return withFullAnalysis(ctx, conn, func() error {
-		tx, err := conn.BeginTx(ctx, nil)
+	build, cancel := context.WithCancel(ctx)
+	defer cancel()
+	build = context.WithValue(build, preemptibleSQLiteIndexKey{}, cancel)
+	err = withFullAnalysis(build, conn, func() error {
+		tx, err := conn.BeginTx(build, nil)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, create); err != nil {
-			tx.Rollback()
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(build, create); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteIdent(name)); err != nil {
-			tx.Rollback()
+		if _, err := tx.ExecContext(build, `ANALYZE `+quoteIdent(name)); err != nil {
 			return fmt.Errorf("store: analyze %s: %w", name, err)
 		}
 		return tx.Commit()
 	})
+	if err != nil && build.Err() != nil {
+		return build.Err()
+	}
+	return err
 }
 
 // staleTables lists the tables PRAGMA optimize would analyse, checking
