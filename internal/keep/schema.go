@@ -204,4 +204,5 @@ CREATE INDEX keep_dispatches_read ON keep_dispatches(read_at,id);
 CREATE INDEX keep_dispatches_keep ON keep_dispatches(keep_id,id);
 CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>'';
 `)
+	store.Register("keep", 6, `ALTER TABLE keep_routes ADD COLUMN claim_id TEXT;`)
 }
