@@ -101,13 +101,9 @@ func (s *Service) infoHashRelease(ctx context.Context, key core.RatingKey, t *co
 		Info:      info,
 	}
 	targetTitle := t
-	if targetTitle == nil && key.Kind() == core.KindEpisode {
-		targetTitle = &core.Title{
-			Key:     key,
-			Type:    core.TypeEpisode,
-			Season:  key.Season(),
-			Episode: key.Episode(),
-		}
+	if key.Kind() == core.KindEpisode &&
+		(targetTitle == nil || targetTitle.Key != key || targetTitle.EpisodeOrder.Source == "") {
+		return core.Release{}, false
 	}
 	if targetTitle != nil && s != nil {
 		sreq := s.cachedSearchRequest(targetTitle)

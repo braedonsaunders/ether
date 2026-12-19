@@ -119,6 +119,21 @@ func TestColdSeasonDiscoverySharesFailure(t *testing.T) {
 	}
 }
 
+type countedColdOrderSource struct {
+	layoutSource
+	calls int
+}
+
+func (s *countedColdOrderSource) Seasons(ctx context.Context, ref core.ProviderRef, order core.EpisodeOrder) ([]core.SeasonSummary, error) {
+	s.calls++
+	return s.layoutSource.Seasons(ctx, ref, order)
+}
+
+func (s *countedColdOrderSource) Episodes(ctx context.Context, ref core.ProviderRef, order core.EpisodeOrder, season int) ([]core.EpisodeDetail, error) {
+	s.calls++
+	return s.layoutSource.Episodes(ctx, ref, order, season)
+}
+
 func TestColdOrderedShowWhenSeasonQueueIsFull(t *testing.T) {
 	ctx := t.Context()
 	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
@@ -126,7 +141,8 @@ func TestColdOrderedShowWhenSeasonQueueIsFull(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(c.Close)
-	c.MetadataSources().Register(layoutSource{})
+	source := &countedColdOrderSource{}
+	c.MetadataSources().Register(source)
 	order := core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
 	c.SetEpisodeOrderDefault(func(context.Context, *core.Title) (EffectiveEpisodeOrder, error) {
 		return EffectiveEpisodeOrder{LibraryDefault: order, LibraryID: 1}, nil
@@ -137,21 +153,26 @@ func TestColdOrderedShowWhenSeasonQueueIsFull(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	items, err := c.Children(ctx, show)
+	if items, err := c.Children(WithPublishedMetadata(ctx), show); err != nil || len(items) != 0 || source.calls != 0 {
+		t.Fatalf("unpublished order = %+v, %v; provider calls %d", items, err, source.calls)
+	}
+	if err := c.RefreshEpisodeOrder(ctx, show); err != nil {
+		t.Fatal(err)
+	}
+	calls := source.calls
+	read, pending := core.WithDetailPending(WithPublishedMetadata(ctx), show)
+	items, err := c.Children(read, show)
 	if err != nil || len(items) != 1 || !items[0].SeasonSummaryOnly {
-		t.Fatalf("cold order manifest = %+v, %v", items, err)
-	}
-	// Seed both occupied slots so admission stays saturated throughout the read.
-	c.orderedSeasonLoads = map[orderFetchKey]*hydration{
-		{core.ShowKey(71), order, -1}: {done: make(chan struct{})},
-		{core.ShowKey(72), order, -1}: {done: make(chan struct{})},
-	}
-	ctx, pending := core.WithDetailPending(core.WithColdDetail(WithReadWaitBudget(ctx, 0), show), show)
-	if items, err := c.Grandchildren(ctx, show); len(items) != 0 || !errors.Is(err, core.ErrNotAvailable) {
-		t.Errorf("saturated ordered episodes = %+v, %v, want unavailable", items, err)
+		t.Fatalf("published order manifest = %+v, %v", items, err)
 	}
 	if fields := pending.Fields(); len(fields) != 0 {
-		t.Errorf("unadmitted publication reported pending fields %v", fields)
+		t.Errorf("published headers reported pending fields %v", fields)
+	}
+	if items, err := c.Grandchildren(read, show); err != nil || len(items) != 0 || source.calls != calls {
+		t.Errorf("unpublished episodes = %+v, %v; provider calls %d, want %d", items, err, source.calls, calls)
+	}
+	if fields := pending.Fields(); len(fields) != 1 || fields[0] != "episodes" {
+		t.Errorf("pending fields = %v, want only episodes", fields)
 	}
 }
 

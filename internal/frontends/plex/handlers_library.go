@@ -2453,11 +2453,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
 	hideSpecials, seasonExceptions := vis.IndexedSeasonPolicy(ctx)
-	canonical := true
-	if ordered, ok := s.catalog().(interface{ CanonicalOnDeckPaging() bool }); ok {
-		canonical = ordered.CanonicalOnDeckPaging()
-	}
-	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && canonical && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
+	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
 		_, size := pr.pageOf(0)
 		filter, _, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{}, "", false)
 		if err != nil {
@@ -2493,6 +2489,18 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		}
 		epChild := epFilter
 		epFilter.ChildVisibility = &epChild
+		if ordered, ok := s.catalog().(interface {
+			CanonicalOnDeckPaging(context.Context, int64, frontend.Filter) (bool, error)
+		}); ok && episodeAllowed {
+			canonical, err := ordered.CanonicalOnDeckPaging(ctx, pr.User.ID, epFilter)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			if !canonical {
+				goto sharedSuccessors
+			}
+		}
 		filter.ChildVisibility = &epChild
 		filter.MovieFilter = &movieFilter
 		filter.EpisodeFilter = &epFilter
@@ -2531,6 +2539,7 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, mc)
 		return
 	}
+sharedSuccessors:
 	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", 200)
 	if r.URL.Path == "/hubs/home/onDeck" {
 		episodes := items[:0]

@@ -94,9 +94,6 @@ func payloadFor(t *core.Title) (kind string, payload map[string]any) {
 			return "episode", map[string]any{"episode": map[string]any{"ids": idsOf(t.IDs)}}
 		}
 		season, episode := t.Season, t.Episode
-		if season == 0 && episode == 0 && t.Key.Kind() == core.KindEpisode {
-			season, episode = t.Key.Season(), t.Key.Episode()
-		}
 		showIDs := t.ShowIDs
 		if showIDs.TMDB == 0 && t.Key.Kind() == core.KindEpisode {
 			showIDs.TMDB = t.Key.TMDB()
@@ -106,10 +103,6 @@ func payloadFor(t *core.Title) (kind string, payload map[string]any) {
 			"episode": map[string]any{"season": season, "number": episode, "ids": idsOf(t.IDs)},
 		}
 	case core.KindSeason:
-		season := t.Season
-		if season == 0 && t.Key.Kind() == core.KindSeason {
-			season = t.Key.Season()
-		}
 		// Season rows carry the TMDB season id in t.IDs; Trakt's nested
 		// shows[].seasons[] payload expects the show's ids.
 		showIDs := t.ShowIDs
@@ -122,7 +115,7 @@ func payloadFor(t *core.Title) (kind string, payload map[string]any) {
 		}
 		return "season", map[string]any{
 			"show":   show,
-			"season": map[string]any{"number": season},
+			"season": map[string]any{"number": t.Season},
 		}
 	case core.KindShow:
 		ids := t.IDs
@@ -146,7 +139,34 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 	if !isRatableTraktKey(key) {
 		return nil, core.ErrNotFound
 	}
-	if cat := c.episodeCatalogue(); cat != nil && key.Kind() == core.KindEpisode {
+	if key.Kind() == core.KindSeason {
+		mapper, ok := c.episodeCatalogue().(interface {
+			ProviderSeasonNumber(context.Context, core.RatingKey, core.MetadataSourceID) (int, error)
+		})
+		if !ok || c.catalog == nil {
+			return nil, core.ErrNotFound
+		}
+		ctx = core.WithPublishedMetadata(ctx)
+		t, err := c.catalog.Get(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if t == nil {
+			return nil, core.ErrNotFound
+		}
+		season, err := mapper.ProviderSeasonNumber(ctx, key, core.MetadataTVDB)
+		if err != nil {
+			return nil, err
+		}
+		out := *t
+		out.Season = season
+		return &out, nil
+	}
+	if key.Kind() == core.KindEpisode {
+		cat := c.episodeCatalogue()
+		if cat == nil {
+			return nil, core.ErrNotFound
+		}
 		t, err := cat.WatchEpisodeTitle(ctx, key)
 		if err != nil {
 			return nil, err
@@ -173,10 +193,6 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 		return &core.Title{Key: key, Type: core.TypeMovie, IDs: core.IDs{TMDB: key.TMDB()}}, nil
 	case core.KindShow:
 		return &core.Title{Key: key, Type: core.TypeShow, IDs: core.IDs{TMDB: key.TMDB()}}, nil
-	case core.KindSeason:
-		return &core.Title{Key: key, Type: core.TypeSeason, ShowKey: core.ShowKey(key.TMDB()), ShowIDs: core.IDs{TMDB: key.TMDB()}, Season: key.Season()}, nil
-	case core.KindEpisode:
-		return &core.Title{Key: key, Type: core.TypeEpisode, ShowKey: core.ShowKey(key.TMDB()), ShowIDs: core.IDs{TMDB: key.TMDB()}, Season: key.Season(), Episode: key.Episode()}, nil
 	default:
 		return nil, core.ErrNotFound
 	}

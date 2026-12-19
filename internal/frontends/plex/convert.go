@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	clientcaps "github.com/braedonsaunders/ether/internal/frontend/kit/caps"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/language"
@@ -112,12 +113,15 @@ func guidFor(t *frontend.Title) string {
 			return tmdbAgentGUID(strconv.FormatInt(t.IDs.TMDB, 10))
 		}
 	case frontend.TypeSeason:
-		if t.ShowIDs.TMDB > 0 && !t.Key.Allocated() {
-			return tmdbAgentGUID(fmt.Sprintf("%d/%d", t.ShowIDs.TMDB, t.Key.Season()))
+		if t.ShowIDs.TMDB > 0 && t.EpisodeOrder.Source == core.MetadataTMDB && t.EpisodeOrder.Kind == core.OrderAired {
+			return tmdbAgentGUID(fmt.Sprintf("%d/%d", t.ShowIDs.TMDB, t.Season))
 		}
 	case frontend.TypeEpisode:
-		if t.ShowIDs.TMDB > 0 && !t.Key.Allocated() {
-			return tmdbAgentGUID(fmt.Sprintf("%d/%d/%d", t.ShowIDs.TMDB, t.Key.Season(), t.Key.Episode()))
+		if t.ShowIDs.TMDB > 0 && t.EpisodeOrder.Source == core.MetadataTMDB && t.EpisodeOrder.Kind == core.OrderAired {
+			return tmdbAgentGUID(fmt.Sprintf("%d/%d/%d", t.ShowIDs.TMDB, t.Season, t.Episode))
+		}
+		if t.IDs.TMDB > 0 && t.IDs.TMDB != t.ShowIDs.TMDB {
+			return "tmdb://" + strconv.FormatInt(t.IDs.TMDB, 10)
 		}
 	}
 	if t.IDs.TVDB > 0 {

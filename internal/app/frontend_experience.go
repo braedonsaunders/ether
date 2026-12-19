@@ -934,17 +934,15 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 			if err != nil || !handled {
 				return next, handled, err
 			}
-			if from.Kind() == core.KindEpisode && !from.IsPluginKey() {
-				active, err := a.catalog.IsPublishedChild(ctx, from)
-				if err != nil || !active {
-					return 0, false, err
-				}
+			active, err := a.catalog.PublishedEpisodes(ctx, from, next)
+			if err != nil {
+				return 0, false, err
 			}
-			if next.Kind() == core.KindEpisode && !next.IsPluginKey() {
-				active, err := a.catalog.IsPublishedChild(ctx, next)
-				if err != nil || !active {
-					return 0, true, err
-				}
+			if from.Kind() == core.KindEpisode && !from.IsPluginKey() && !active[from] {
+				return 0, false, nil
+			}
+			if next.Kind() == core.KindEpisode && !next.IsPluginKey() && !active[next] {
+				return 0, true, nil
 			}
 			return next, true, nil
 		}

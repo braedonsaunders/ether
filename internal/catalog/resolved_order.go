@@ -336,6 +336,34 @@ func (c *Catalog) IsPublishedChild(ctx context.Context, key core.RatingKey) (boo
 	return found, err
 }
 
+// PublishedEpisodes checks both ends of a handoff in one membership query.
+func (c *Catalog) PublishedEpisodes(ctx context.Context, keys ...core.RatingKey) (map[core.RatingKey]bool, error) {
+	active := make(map[core.RatingKey]bool, len(keys))
+	args := make([]any, 0, len(keys))
+	for _, key := range keys {
+		if key.Kind() == core.KindEpisode && !key.IsPluginKey() {
+			args = append(args, key)
+		}
+	}
+	if len(args) == 0 {
+		return active, nil
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE t.key IN (`+
+		strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+`) AND `+c.effectiveChildSQL("t", true, ""), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		active[key] = true
+	}
+	return active, rows.Err()
+}
+
 func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, override, primary core.EpisodeOrder, tree bool) error {
 	ctx = core.WithMetadataRefresh(ctx)
 	ctx = context.WithValue(ctx, publishedOrderPrimaryKey{}, primary)

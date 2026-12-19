@@ -347,24 +347,23 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 						// A file range is expressed in PMS numbering. Its
 						// first episode may match by identity across orders;
 						// the remaining numbers need a shared order.
-						if t.EpisodeOrder == pmsMetadataOrder(md) {
-							for _, ep := range spannedEpisodes(md, t.Season, t.Episode) {
-								extra, err := cat.MatchWatchEpisode(ctx, t.ShowKey, catalog.WatchEpisode{
-									Order: t.EpisodeOrder, Number: core.EpisodeNumber{Season: t.Season, Episode: ep},
-								}, false)
-								if err != nil {
+						if rangeReader, ok := cat.(interface {
+							HeldEpisodeRange(context.Context, core.RatingKey, core.RatingKey, core.EpisodeOrder, int, int, []int) (map[int]core.RatingKey, error)
+						}); ok {
+							season, first := int(md.ParentIndex), int(md.Index)
+							extras, err := rangeReader.HeldEpisodeRange(ctx, t.ShowKey, key, pmsMetadataOrder(md), season, first, spannedEpisodes(md, season, first))
+							if err != nil {
+								return err
+							}
+							for ep, extra := range extras {
+								if err := add(pmsHeldRow{ratingKey: extra, showKey: t.ShowKey, season: season, episode: ep}); err != nil {
 									return err
-								}
-								if extra != 0 {
-									if err := add(pmsHeldRow{ratingKey: extra, showKey: t.ShowKey, season: t.Season, episode: ep}); err != nil {
-										return err
-									}
 								}
 							}
 						}
 						break
 					}
-					showKey, parent, season, episode, err := store.ChildCoordinates(ctx, s.db, key)
+					showKey, _, season, episode, err := store.ChildCoordinates(ctx, s.db, key)
 					if err != nil {
 						return err
 					}
@@ -376,18 +375,6 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 					}
 					if err := add(pmsHeldRow{ratingKey: showKey, showKey: showKey}); err != nil {
 						return err
-					}
-					// A combined file can hold more than one episode.
-					for _, ep := range spannedEpisodes(md, season, episode) {
-						extra, err := episodeAt(ctx, s.db, showKey, parent, season, ep, key.Allocated())
-						if err != nil {
-							return err
-						}
-						if extra != 0 {
-							if err := add(pmsHeldRow{ratingKey: extra, showKey: showKey, season: season, episode: ep}); err != nil {
-								return err
-							}
-						}
 					}
 					matchedShows[showKey] = struct{}{}
 				}

@@ -98,13 +98,22 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 	for i, term := range q.SortTerms {
 		target := alias
 		typ := q.Filter.Type
+		if alias == "e" {
+			typ = core.TypeEpisode
+		} else if alias == "s" {
+			typ = core.TypeSeason
+		}
 		switch {
 		case term.Scope == core.TypeShow && alias != "t":
 			target, typ = "t", core.TypeShow
 		case term.Scope == core.TypeSeason && alias == "e":
 			target, typ = "sn", core.TypeSeason
 			if !hasSeason {
-				result.from += " LEFT JOIN catalog_titles sn ON sn.show_key=e.show_key AND sn.season=e.season AND sn.type='season'"
+				parent := "sn.show_key=e.show_key AND sn.season=e.season AND sn.type='season'"
+				if c.canProjectAlternateOrders() {
+					parent = "sn.key=" + c.selectedChildFieldSQL("e", true, "parent", "(3000000000000000+e.show_tmdb*10000+e.season)")
+				}
+				result.from += " LEFT JOIN catalog_titles sn ON " + parent
 				hasSeason = true
 			}
 		}
@@ -120,8 +129,14 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 		case core.SortIndex:
 			if typ == core.TypeSeason {
 				value = target + ".season"
+				if c.canProjectAlternateOrders() {
+					value = c.selectedChildFieldSQL(target, false, "season", value)
+				}
 			} else if typ == core.TypeEpisode {
 				value = target + ".episode"
+				if c.canProjectAlternateOrders() {
+					value = c.selectedChildFieldSQL(target, true, "episode", value)
+				}
 			} else {
 				value = target + ".key"
 			}
@@ -145,6 +160,13 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 			if typ == core.TypeSeason {
 				value = "COALESCE(" + c.seasonDates(target, now).premiere + ",0)"
 			}
+			if c.canProjectAlternateOrders() {
+				if typ == core.TypeSeason {
+					value = c.selectedChildFieldSQL(target, false, "date", value)
+				} else if typ == core.TypeEpisode {
+					value = "COALESCE(" + c.selectedEpisodeAirSQL(target) + ",0)"
+				}
+			}
 		case core.SortAdded:
 			if libID, ok := parseLocalLibrarySource(localLibrarySource(q.Filter)); ok && q.Filter.LocalFileAdded && alias == "t" {
 				value = localRootAddedSQL(target, libID)
@@ -163,6 +185,13 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 				fallthrough
 			default:
 				value = fmt.Sprintf("CASE WHEN %[1]s.release_known=1 AND %[1]s.released_ts<=%[2]d THEN %[1]s.released_ts ELSE 0 END", target, now)
+			}
+			if c.canProjectAlternateOrders() && (typ == core.TypeEpisode || typ == core.TypeSeason) {
+				stamp := c.selectedEpisodeAirSQL(target)
+				if typ == core.TypeSeason {
+					stamp = c.selectedChildFieldSQL(target, false, "date", value)
+				}
+				value = fmt.Sprintf("CASE WHEN %[1]s<=%[2]d THEN %[1]s ELSE 0 END", stamp, now)
 			}
 		}
 		if term.MissingLast && term.Sort != core.SortLastViewed {
@@ -288,7 +317,7 @@ func (c *Catalog) browseSortTermPage(ctx context.Context, q core.BrowseQuery, al
 	if len(q.SortTerms) == 1 && first.Sort == core.SortRandom && first.Scope == "" {
 		return c.browseShufflePage(ctx, q, alias, c.sortPageFrom(alias, shuffleIndex), where, args, offset, limit)
 	}
-	if sort := indexedBrowseSort(q, alias); sort.index != "" {
+	if sort := indexedBrowseSort(q, alias); sort.index != "" && !c.effectiveChildSort(q, alias) {
 		return c.readIndexedSortPage(ctx, alias, where, args, sort, offset, limit)
 	}
 	if alias == "t" && yearHistoryOrder(q) {
@@ -298,6 +327,81 @@ func (c *Catalog) browseSortTermPage(ctx context.Context, q core.BrowseQuery, al
 	// viewer state) have no common index and a tie group may span the whole
 	// library. Keep the requested order even when it requires a full sort.
 	return c.readBrowseSortTerms(ctx, q, alias, from, where, args, offset, limit)
+}
+
+func (c *Catalog) effectiveChildSort(q core.BrowseQuery, alias string) bool {
+	if alias == "t" || !c.canProjectAlternateOrders() {
+		return false
+	}
+	for _, term := range q.SortTerms {
+		if term.Scope == core.TypeShow {
+			continue
+		}
+		switch term.Sort {
+		case core.SortIndex, core.SortEpisodeSequence, core.SortAdded, core.SortReleased:
+			return true
+		}
+		if term.Scope == core.TypeSeason {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Catalog) effectiveChildBrowseQuery(q core.BrowseQuery, alias string) core.BrowseQuery {
+	if !c.canProjectAlternateOrders() {
+		return q
+	}
+	terms := q.SortTerms
+	if len(terms) == 0 {
+		if q.SortLastViewed {
+			terms = []core.BrowseSortTerm{{Sort: core.SortLastViewed, Desc: q.Desc}}
+		} else if q.Sort != "" {
+			terms = []core.BrowseSortTerm{{Sort: q.Sort, Desc: q.Desc, MissingLast: q.Sort == core.SortReleased}}
+		}
+		for _, t := range q.SecondarySorts {
+			terms = append(terms, core.BrowseSortTerm{Sort: t.Sort, Desc: t.Desc})
+		}
+	}
+	check := q
+	check.SortTerms = terms
+	if !c.effectiveChildSort(check, alias) {
+		return q
+	}
+	q.SortTerms = nil
+	for _, term := range terms {
+		if term.Sort == core.SortEpisodeSequence {
+			term.Sort = core.SortIndex
+			if alias == "e" {
+				season := term
+				season.Scope = core.TypeSeason
+				q.SortTerms = append(q.SortTerms, season)
+			}
+		}
+		q.SortTerms = append(q.SortTerms, term)
+	}
+	return q
+}
+
+func (c *Catalog) selectedChildFieldSQL(alias string, episode bool, field, fallback string) string {
+	selected := c.alternateOrderSQL(alias + ".show_key")
+	match := "n.season_key"
+	from := "catalog_order_seasons n"
+	value := "n.season"
+	if episode {
+		match = "n.episode_key"
+		from = `catalog_order_episodes n JOIN catalog_order_seasons os
+ ON os.show_key=n.show_key AND os.provider=n.provider AND os.order_kind=n.order_kind AND os.season=n.season`
+		value = "n.episode"
+	}
+	if field == "parent" {
+		value = "os.season_key"
+	} else if field == "date" {
+		value = "COALESCE(" + c.scheduleDateSQL("n.air_date") + ",0)"
+	}
+	return "COALESCE((SELECT " + value + " FROM (" + selected + ") chosen JOIN " + from +
+		" ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind WHERE " +
+		match + "=" + alias + ".key LIMIT 1)," + fallback + ")"
 }
 
 func (c *Catalog) readBrowseSortTerms(ctx context.Context, q core.BrowseQuery, alias, from, where string, args []any, offset, limit int) ([]core.Title, error) {

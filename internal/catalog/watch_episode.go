@@ -154,13 +154,39 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 			}
 		}
 	}
-	if exact != 0 || guidKey != 0 {
+	if exact != 0 {
 		return exact, nil
+	}
+	if guidKey != 0 {
+		return 0, ErrWatchIdentityConflict
 	}
 	if ambiguousDateTitle {
 		return 0, ErrWatchIdentityAmbiguous
 	}
 	return byDateTitle, nil
+}
+
+// HeldEpisodeRange is inventory, not identity matching. The first file
+// coordinate must already be tied to the exact active key and named order.
+func (c *Catalog) HeldEpisodeRange(ctx context.Context, show, anchor core.RatingKey, order core.EpisodeOrder, season, first int, numbers []int) (map[int]core.RatingKey, error) {
+	entry, err := c.watchEpisodeLayout(ctx, show)
+	if err != nil {
+		return nil, err
+	}
+	if order.Source == "" || order != entry.layout.Order || entry.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return nil, nil
+	}
+	start, ok := entry.layout.EpisodeAt(season, first)
+	if !ok || start.Key != anchor {
+		return nil, nil
+	}
+	found := make(map[int]core.RatingKey, len(numbers))
+	for _, number := range numbers {
+		if member, ok := entry.layout.EpisodeAt(season, number); ok {
+			found[number] = member.Key
+		}
+	}
+	return found, nil
 }
 
 func watchLayoutComplete(layout EpisodeLayout) bool {

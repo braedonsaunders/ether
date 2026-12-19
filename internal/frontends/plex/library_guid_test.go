@@ -45,7 +45,14 @@ func TestLibraryGUIDLookup(t *testing.T) {
 	f := newFixture()
 	f.srv.setPlexGUID(pg)
 	defer f.srv.Close()
+	moved := bbE2
+	moved.Episode = 3
+	moved.EpisodeOrder = core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}
+	f.catalog.titles[moved.Key] = moved
 	f.srv.setCatalog(guidCatalog{f.catalog})
+	if got := guidFor(&moved); got != tmdbAgentGUID("1396/1/3") {
+		t.Fatalf("moved episode emitted %q", got)
+	}
 	for _, tc := range []struct {
 		path string
 		want []core.RatingKey
@@ -73,9 +80,12 @@ func TestLibraryGUIDLookup(t *testing.T) {
 		{"/library/all?guid=thetvdb://81189", []core.RatingKey{breakingBad.Key}},
 		{"/library/all?guid=" + url.QueryEscape("com.plexapp.agents.thetvdb://81189?lang=en"), []core.RatingKey{breakingBad.Key}},
 		{"/library/sections/2/all?guid=" + url.QueryEscape("com.plexapp.agents.thetvdb://81189/1/1?lang=en"), []core.RatingKey{breakingBad.Key}},
-		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape("com.plexapp.agents.thetvdb://81189/1/1?lang=en"), []core.RatingKey{bbE1.Key}},
+		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape("com.plexapp.agents.thetvdb://81189/1/1?lang=en"), nil},
+		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape("com.plexapp.agents.thetvdb://81189/7/9?lang=en"), []core.RatingKey{bbE1.Key}},
 		{"/library/sections/2/all?type=3&guid=" + url.QueryEscape("com.plexapp.agents.themoviedb://1396/1?lang=en"), []core.RatingKey{bbS1.Key}},
 		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape("com.plexapp.agents.themoviedb://1396/1/1?lang=en"), []core.RatingKey{bbE1.Key}},
+		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(guidFor(&moved)), []core.RatingKey{moved.Key}},
+		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(tmdbAgentGUID("1396/1/2")), nil},
 		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(epGUID), []core.RatingKey{bbE1.Key}},
 		{"/library/sections/1/all?type=4&guid=" + url.QueryEscape(epGUID), nil},
 	} {
@@ -117,15 +127,21 @@ func (c guidCatalog) ByExternalID(ctx context.Context, source, id string) (*core
 	return nil, core.ErrNotFound
 }
 
-func (c guidCatalog) ResolveEpisode(ctx context.Context, show core.RatingKey, season, episode int) (core.RatingKey, error) {
-	episodes, err := c.Grandchildren(ctx, show)
-	if err != nil {
-		return 0, err
+func (c guidCatalog) ResolveProviderEpisode(_ context.Context, provider core.MetadataSourceID, id string, season, episode int) (core.RatingKey, error) {
+	switch {
+	case provider == core.MetadataTVDB && id == "81189" && season == 7 && episode == 9:
+		return bbE1.Key, nil
+	case provider == core.MetadataTMDB && id == "1396" && season == 1 && episode == 1:
+		return bbE1.Key, nil
+	case provider == core.MetadataTMDB && id == "1396" && season == 1 && episode == 3:
+		return bbE2.Key, nil
 	}
-	for _, title := range episodes {
-		if title.Season == season && title.Episode == episode {
-			return title.Key, nil
-		}
+	return 0, core.ErrNotFound
+}
+
+func (c guidCatalog) ResolveProviderSeason(_ context.Context, provider core.MetadataSourceID, id string, season int) (core.RatingKey, error) {
+	if provider == core.MetadataTMDB && id == "1396" && season == 1 {
+		return bbS1.Key, nil
 	}
 	return 0, core.ErrNotFound
 }
@@ -218,14 +234,26 @@ func TestLibraryGUIDColdLookup(t *testing.T) {
 	f := newFixture()
 	f.srv.setPlexGUID(pg)
 	defer f.srv.Close()
+	path := "/library/all?guid=" + url.QueryEscape(guid)
+	cold := f.get(t, path, jsonAccept...)
+	if cold.Code != 200 || strings.Contains(cold.Body.String(), fightClub.Key.String()) {
+		t.Fatalf("unpublished GUID: %d %s", cold.Code, cold.Body.String())
+	}
+	detail := f.get(t, "/library/metadata/"+url.PathEscape(guid), jsonAccept...)
+	if detail.Code != http.StatusNotFound || calls.Load() != 0 {
+		t.Fatalf("unpublished detail: %d, provider calls=%d", detail.Code, calls.Load())
+	}
+	if err := storeVerifiedGUID(db, fightClub.Key, guid, 550, "Fjord Harbor", 1999); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
-		rec := f.get(t, "/library/all?guid="+url.QueryEscape(guid), jsonAccept...)
+		rec := f.get(t, path, jsonAccept...)
 		if rec.Code != 200 || !strings.Contains(rec.Body.String(), fightClub.Key.String()) || !strings.Contains(rec.Body.String(), guid) || strings.Contains(rec.Body.String(), alien.Key.String()) {
 			t.Fatalf("cold lookup: %s", rec.Body.String())
 		}
 	}
-	if calls.Load() != 1 {
-		t.Fatalf("cache missed: %d", calls.Load())
+	if calls.Load() != 0 {
+		t.Fatalf("metadata read contacted provider: %d", calls.Load())
 	}
 	rec := f.get(t, "/library/sections/1/all?guid=plex://movie/5d7768265af944001f1f6977", jsonAccept...)
 	if rec.Code != 200 || strings.Contains(rec.Body.String(), fightClub.Key.String()) {

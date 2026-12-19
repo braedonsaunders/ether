@@ -19,19 +19,32 @@ func TestReleaseCrosswalkIdenticalCoordinatesWithoutPairedMetadata(t *testing.T)
 		{Season: 1, Episode: 2, Title: "Серия 2"},
 	}
 	walk := buildReleaseCrosswalk(shown, scene, true)
-	if walk.Different || len(walk.Episodes) != len(shown) {
-		t.Fatalf("expected identical numbering, got %+v", walk)
+	if !walk.Different || len(walk.Episodes) != len(shown) {
+		t.Fatalf("expected unpaired numbering, got %+v", walk)
 	}
 	for _, row := range walk.Episodes {
-		if row.Scene != row.Number {
+		if row.Scene != (core.EpisodeNumber{}) {
 			t.Errorf("episode %v paired with %v", row.Number, row.Scene)
 		}
+		assertUnknownCrosswalk(t, walk, row.Number)
 	}
 
 	scene[1].Title = shown[0].Title
 	walk = buildReleaseCrosswalk(shown, scene, true)
+	assertUnknownCrosswalk(t, walk, numberOf(shown[0]))
+	shown[0].IDs.TVDB, scene[1].IDs.TVDB = 100, 100
+	walk = buildReleaseCrosswalk(shown, scene, true)
 	if !walk.Different || walk.Episodes[0].Scene != numberOf(scene[1]) {
-		t.Fatalf("matching title should preserve the remap, got %+v", walk)
+		t.Fatalf("shared episode identity should prove the remap, got %+v", walk)
+	}
+}
+
+func assertUnknownCrosswalk(t *testing.T, walk releaseCrosswalk, number core.EpisodeNumber) {
+	t.Helper()
+	n := walk.numbering(core.SearchRequest{Season: number.Season, Episode: number.Episode})
+	if !n.Explicit || !n.PackTargetsKnown || n.Crosswalk == nil ||
+		len(n.Aliases)+len(n.PackTargets)+len(n.Crosswalk.Safe)+len(n.Crosswalk.Possible) != 0 {
+		t.Fatalf("numbering for %v is not explicitly unknown: %+v", number, n)
 	}
 }
 
@@ -54,6 +67,9 @@ func TestReleaseCrosswalkRenumberedEpisode(t *testing.T) {
 	}
 	if !slices.Equal(n.Crosswalk.Safe, []core.EpisodeNumber{wantDisplay}) {
 		t.Fatalf("safe numbers = %v", n.Crosswalk.Safe)
+	}
+	if !slices.Equal(n.Crosswalk.Possible, []core.EpisodeNumber{wantScene, wantDisplay}) {
+		t.Fatalf("possible numbers = %v", n.Crosswalk.Possible)
 	}
 	if n.Crosswalk.AirDate != "" || n.Crosswalk.Title != "The Sea Dragons" {
 		t.Fatalf("episode evidence = %+v", n.Crosswalk)
@@ -83,11 +99,14 @@ func TestReleaseCrosswalkSameNumbersWithoutSharedEvidence(t *testing.T) {
 	}
 	scene[0].AirDate = "2026-07-07"
 	walk := buildReleaseCrosswalk(shown, scene, true)
-	if walk.Different {
-		t.Fatalf("identical numbering reported as different: %+v", walk.Episodes)
+	if !walk.Different {
+		t.Fatalf("unpaired numbering reported as equal: %+v", walk.Episodes)
 	}
-	if n := walk.numbering(core.SearchRequest{Season: 1, Episode: 11}); n.Crosswalk != nil {
-		t.Fatalf("numbering = %+v", n)
+	assertUnknownCrosswalk(t, walk, core.EpisodeNumber{Season: 1, Episode: 11})
+	shown[10].IDs.TVDB, scene[10].IDs.TVDB = 111, 111
+	walk = buildReleaseCrosswalk(shown, scene, true)
+	if n := walk.numbering(core.SearchRequest{Season: 1, Episode: 11}); n.Crosswalk != nil || walk.Episodes[10].Scene != numberOf(scene[10]) {
+		t.Fatalf("proven equal numbering = %+v, pair = %+v", n, walk.Episodes[10])
 	}
 }
 
@@ -98,8 +117,8 @@ func TestReleaseCrosswalkShiftedDatesInSameSeason(t *testing.T) {
 		movedTitle string
 		moved      bool
 	}{
-		{name: "eleven same-number joins outweigh one date-only move", first: 1},
-		{name: "one same-number join ties one date-only move", first: 14, moved: true},
+		{name: "eleven equal numbers do not prove a date-only move", first: 1},
+		{name: "one equal number does not prove a date-only move", first: 14},
 		{name: "matching title confirms move", first: 1, movedTitle: "Finale", moved: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -123,20 +142,25 @@ func TestReleaseCrosswalkShiftedDatesInSameSeason(t *testing.T) {
 			shown[17-tc.first].Title, scene[15-tc.first].Title = tc.movedTitle, tc.movedTitle
 
 			walk := buildReleaseCrosswalk(shown, scene, true)
-			if walk.Different != tc.moved {
-				t.Fatalf("Different = %v, want %v (episodes: %+v)", walk.Different, tc.moved, walk.Episodes)
+			if !walk.Different {
+				t.Fatalf("unpaired numbering reported as equal: %+v", walk.Episodes)
 			}
 			if tc.moved {
 				n := walk.numbering(core.SearchRequest{Season: 1, Episode: 17})
 				if !slices.Equal(n.Aliases, []core.EpisodeNumber{{Season: 1, Episode: 15}}) {
 					t.Fatalf("aliases = %v, want S01E15", n.Aliases)
 				}
+				moved := core.EpisodeNumber{Season: 1, Episode: 15}
+				if n.Crosswalk == nil || !slices.Contains(n.Crosswalk.Possible, moved) || slices.Contains(n.Crosswalk.Safe, moved) || slices.Contains(n.PackTargets, moved) {
+					t.Fatalf("proven alias must require release evidence: %+v", n)
+				}
 				return
 			}
 			for _, row := range walk.Episodes {
-				if row.Scene != row.Number {
+				if row.Scene != (core.EpisodeNumber{}) {
 					t.Errorf("episode %v paired with %v", row.Number, row.Scene)
 				}
+				assertUnknownCrosswalk(t, walk, row.Number)
 			}
 		})
 	}
@@ -162,8 +186,8 @@ func TestReleaseCrosswalkSameNumbersKeepsMovedSeasonUnmatched(t *testing.T) {
 	}
 }
 
-// One provider may lack a later season. The seasons both list identically
-// keep their plain coordinates.
+// Neither a missing season nor identical coordinates without evidence
+// establish an identity.
 func TestReleaseCrosswalkSameNumbersPerSeason(t *testing.T) {
 	shown := []core.EpisodeDetail{
 		{Season: 1, Episode: 1, Title: "Episode 1"},
@@ -175,10 +199,14 @@ func TestReleaseCrosswalkSameNumbersPerSeason(t *testing.T) {
 		{Season: 1, Episode: 2, Title: "Серия 2"},
 	}
 	walk := buildReleaseCrosswalk(shown, scene, false)
-	if n := walk.numbering(core.SearchRequest{Season: 1, Episode: 2}); n.Crosswalk != nil {
-		t.Fatalf("season one numbering = %+v", n)
-	}
+	assertUnknownCrosswalk(t, walk, core.EpisodeNumber{Season: 1, Episode: 2})
 	if n := walk.numbering(core.SearchRequest{Season: 2, Episode: 1}); n.Crosswalk == nil {
 		t.Fatalf("season two numbering = %+v", n)
+	}
+	assertUnknownCrosswalk(t, walk, core.EpisodeNumber{Season: 2, Episode: 1})
+	shown[1].IDs.TVDB, scene[1].IDs.TVDB = 202, 202
+	walk = buildReleaseCrosswalk(shown, scene, false)
+	if n := walk.numbering(core.SearchRequest{Season: 1, Episode: 2}); n.Crosswalk != nil || walk.Episodes[1].Scene != numberOf(scene[1]) {
+		t.Fatalf("proven equal numbering = %+v, pair = %+v", n, walk.Episodes[1])
 	}
 }

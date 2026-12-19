@@ -363,26 +363,16 @@ func (c *Catalog) ResolveEpisodeAt(ctx context.Context, show core.RatingKey, sea
 // ResolveProviderEpisode translates the named provider's committed coordinate
 // to an identity before admitting that identity in the active order.
 func (c *Catalog) ResolveProviderEpisode(ctx context.Context, provider core.MetadataSourceID, id string, season, episode int) (core.RatingKey, error) {
-	shows, err := c.KeysByProviderID(ctx, string(provider), id, []core.MediaType{core.TypeShow})
+	show, err := c.providerGUIDShow(ctx, provider, id)
 	if err != nil {
 		return 0, err
 	}
-	var linked core.RatingKey
-	err = c.db.QueryRowContext(ctx, `SELECT key FROM catalog_identity WHERE provider=? AND provider_id=? AND kind=?`, provider, id, core.KindShow).Scan(&linked)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
-	}
-	if linked != 0 && !slices.Contains(shows, linked) {
-		shows = append(shows, linked)
-	}
-	if len(shows) != 1 {
-		return 0, core.ErrNotFound
-	}
+	shows := []core.RatingKey{show}
 	selected, err := c.readShowOrders(ctx, shows)
 	if err != nil {
 		return 0, err
 	}
-	choice := selected[shows[0]]
+	choice := selected[show]
 	if choice.title.Key == 0 {
 		return 0, core.ErrNotFound
 	}
@@ -396,8 +386,8 @@ func (c *Catalog) ResolveProviderEpisode(ctx context.Context, provider core.Meta
 	} else {
 		identity = `SELECT e.episode_key FROM catalog_order_episodes e JOIN catalog_order_manifest m
  ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
- WHERE e.show_key=? AND e.season=? AND e.episode=? AND e.provider=? AND e.order_kind=? AND m.account_scope=''`
-		args = append(args, choice.title.Key, season, episode, provider, named.Kind)
+ WHERE e.show_key=? AND e.season=? AND e.episode=? AND e.provider=? AND e.order_kind=? AND m.account_scope=?`
+		args = append(args, choice.title.Key, season, episode, provider, named.Kind, metadataScope(c.metadataSources.Get(provider)))
 	}
 	rows, err := c.db.QueryContext(ctx, scope+`SELECT member.key FROM scoped_episodes member WHERE member.key IN (`+identity+`) LIMIT 2`, args...)
 	if err != nil {
@@ -420,6 +410,156 @@ func (c *Catalog) ResolveProviderEpisode(ctx context.Context, provider core.Meta
 		return 0, core.ErrNotFound
 	}
 	return key, nil
+}
+
+func (c *Catalog) providerGUIDShow(ctx context.Context, provider core.MetadataSourceID, id string) (core.RatingKey, error) {
+	shows, err := c.KeysByProviderID(ctx, string(provider), id, []core.MediaType{core.TypeShow})
+	if err != nil {
+		return 0, err
+	}
+	var linked core.RatingKey
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(provider))
+	if c.checkOrderAccount(ctx, provider) != nil {
+		return 0, core.ErrNotFound
+	}
+	err = c.db.QueryRowContext(ctx, `SELECT key FROM catalog_identity WHERE provider=? AND provider_id=? AND kind=?`, provider, scopedProviderID(ctx, provider, id), core.KindShow).Scan(&linked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if linked != 0 && !slices.Contains(shows, linked) {
+		shows = append(shows, linked)
+	}
+	if len(shows) != 1 || c.checkOrderAccount(ctx, provider) != nil {
+		return 0, core.ErrNotFound
+	}
+	return shows[0], nil
+}
+
+// ResolveProviderSeason maps a named provider season to selected membership.
+func (c *Catalog) ResolveProviderSeason(ctx context.Context, provider core.MetadataSourceID, id string, season int) (core.RatingKey, error) {
+	show, err := c.providerGUIDShow(ctx, provider, id)
+	if err != nil {
+		return 0, err
+	}
+	named, selected, err := c.seasonMappingLayouts(ctx, show, provider)
+	if err != nil {
+		return 0, err
+	}
+	number, ok := mapPublishedSeason(named, selected, season)
+	if !ok {
+		return 0, core.ErrNotFound
+	}
+	return selected.Seasons[number], nil
+}
+
+func (c *Catalog) seasonMappingLayouts(ctx context.Context, key core.RatingKey, provider core.MetadataSourceID) (EpisodeLayout, EpisodeLayout, error) {
+	var named, selected EpisodeLayout
+	show, err := c.storedTitle(ctx, key)
+	if err != nil {
+		return named, selected, err
+	}
+	order, err := c.effectiveEpisodeOrder(ctx, show)
+	if err != nil {
+		return named, selected, err
+	}
+	selected, _, err = c.readEpisodeLayout(ctx, show, order.Order)
+	if err != nil {
+		return named, selected, err
+	}
+	requested := core.EpisodeOrder{Source: provider, Kind: core.OrderAired}
+	if requested == selected.Order {
+		return selected, selected, nil
+	}
+	named, _, err = c.readEpisodeLayout(ctx, show, requested)
+	return named, selected, err
+}
+
+// ProviderSeasonNumber translates the selected season identity back to the
+// named provider. A changed grouping stays pending unless all members agree.
+func (c *Catalog) ProviderSeasonNumber(ctx context.Context, key core.RatingKey, provider core.MetadataSourceID) (int, error) {
+	t, err := c.storedTitle(ctx, key)
+	if err != nil {
+		return 0, err
+	}
+	named, selected, err := c.seasonMappingLayouts(ctx, t.ShowKey, provider)
+	if err != nil {
+		return 0, err
+	}
+	for season, candidate := range selected.Seasons {
+		if candidate == key {
+			if number, ok := mapPublishedSeason(selected, named, season); ok {
+				return number, nil
+			}
+		}
+	}
+	return 0, core.ErrNotFound
+}
+
+// ProviderEpisodeNumber reads the named provider's membership for a stable
+// key, independently of both its packed ancestry and its active numbering.
+func (c *Catalog) ProviderEpisodeNumber(ctx context.Context, show, key core.RatingKey, provider core.MetadataSourceID) (core.EpisodeNumber, error) {
+	order := core.EpisodeOrder{Source: provider, Kind: core.OrderAired}
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(provider))
+	if c.checkOrderAccount(ctx, provider) != nil {
+		return core.EpisodeNumber{}, core.ErrNotFound
+	}
+	var number core.EpisodeNumber
+	var err error
+	if order == tmdbAired && !show.Allocated() {
+		err = c.db.QueryRowContext(ctx, `SELECT t.season,t.episode FROM catalog_titles t
+ WHERE t.key=? AND t.show_key=? AND t.type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t"), key, show).
+			Scan(&number.Season, &number.Episode)
+	} else {
+		err = c.db.QueryRowContext(ctx, `SELECT e.season,e.episode FROM catalog_order_episodes e JOIN catalog_order_manifest m
+ ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
+ WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND e.episode_key=? AND m.account_scope=?`,
+			show, provider, order.Kind, key, orderAccountScope(ctx)).Scan(&number.Season, &number.Episode)
+	}
+	if errors.Is(err, sql.ErrNoRows) || c.checkOrderAccount(ctx, provider) != nil {
+		return core.EpisodeNumber{}, core.ErrNotFound
+	}
+	return number, err
+}
+
+func mapPublishedSeason(from, to EpisodeLayout, season int) (int, bool) {
+	key := from.Seasons[season]
+	if key == 0 {
+		return 0, false
+	}
+	if from.Order == to.Order && to.Seasons[season] == key {
+		return season, true
+	}
+	if !from.Complete[season] {
+		return 0, false
+	}
+	members := map[core.RatingKey]bool{}
+	for _, episode := range from.Episodes {
+		if episode.Season == season {
+			members[episode.Key] = true
+		}
+	}
+	if len(members) == 0 {
+		return 0, false
+	}
+	target, total := -1, 0
+	for _, episode := range to.Episodes {
+		if members[episode.Key] {
+			if target >= 0 && target != episode.Season {
+				return 0, false
+			}
+			target = episode.Season
+			total++
+		}
+	}
+	if target < 0 || !to.Complete[target] || total != len(members) {
+		return 0, false
+	}
+	for _, episode := range to.Episodes {
+		if episode.Season == target && !members[episode.Key] {
+			return 0, false
+		}
+	}
+	return target, true
 }
 
 // BroadcastEpisodes reads the selected order's local schedule within two days

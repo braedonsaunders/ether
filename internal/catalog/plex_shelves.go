@@ -99,14 +99,24 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 	return c.OnDeckPageSince(ctx, uid, offset, limit, f, episodesOnly, time.Time{})
 }
 
-// CanonicalOnDeckPaging reports when the canonical SQL below represents
-// the catalogue's ordering. Otherwise Plex uses the shared successor walk.
-func (c *Catalog) CanonicalOnDeckPaging() bool {
+// CanonicalOnDeckPaging checks only this viewer's eligible watched episodes,
+// never the global manifest inventory.
+func (c *Catalog) CanonicalOnDeckPaging(ctx context.Context, viewer int64, episode core.Filter) (bool, error) {
+	if !c.canProjectAlternateOrders() {
+		return true, nil
+	}
+	episode.Type = core.TypeEpisode
+	where, args, err := c.storedEpisodesWhere(c.viewerPaging(ctx, episode))
+	if err != nil {
+		return false, err
+	}
 	var alternate bool
-	err := c.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM catalog_order_manifest m
- WHERE EXISTS (SELECT 1 FROM (` + c.alternateOrderSQL("m.show_key") + `) chosen
- WHERE chosen.provider=m.provider AND chosen.order_kind=m.order_kind))`).Scan(&alternate)
-	return err == nil && !alternate
+	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(
+ SELECT 1 FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
+ WHERE w.user_id=? AND (w.view_offset_ns>0 OR w.view_count>0)
+ AND e.key=w.rating_key AND t.key=e.show_key AND (`+where+`)
+ AND EXISTS (`+c.alternateOrderSQL("e.show_key")+`))`, append([]any{viewer}, args...)...).Scan(&alternate)
+	return !alternate, err
 }
 
 // OnDeckPageSince is PlexOnDeckPage within a window (PMS's

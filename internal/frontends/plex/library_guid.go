@@ -154,6 +154,9 @@ func (s *Server) guidKeys(ctx context.Context, guid string, typ frontend.MediaTy
 		if typ == frontend.TypeEpisode {
 			return s.providerEpisodeGUIDKeys(ctx, "tmdb", id)
 		}
+		if typ == frontend.TypeSeason {
+			return s.providerSeasonGUIDKeys(ctx, "tmdb", id)
+		}
 		return tmdbGUIDKeys(id, typ)
 	case "imdb", "com.plexapp.agents.imdb":
 		if !strings.HasPrefix(id, "tt") {
@@ -227,13 +230,11 @@ func tmdbGUIDKeys(id string, typ frontend.MediaType) ([]frontend.RatingKey, erro
 		return keys, nil
 	case 2:
 		showID, ok1 := parsePositiveTMDBID(parts[0])
-		seasonNum, ok2 := parseChildNumber(parts[1])
+		_, ok2 := parseChildNumber(parts[1])
 		if !ok1 || !ok2 {
 			return nil, frontend.ErrNotFound
 		}
 		switch typ {
-		case frontend.TypeSeason:
-			return []frontend.RatingKey{frontend.SeasonKey(showID, seasonNum)}, nil
 		case "", frontend.TypeShow:
 			return []frontend.RatingKey{frontend.ShowKey(showID)}, nil
 		default:
@@ -241,14 +242,12 @@ func tmdbGUIDKeys(id string, typ frontend.MediaType) ([]frontend.RatingKey, erro
 		}
 	case 3:
 		showID, ok1 := parsePositiveTMDBID(parts[0])
-		seasonNum, ok2 := parseChildNumber(parts[1])
+		_, ok2 := parseChildNumber(parts[1])
 		_, ok3 := parseChildNumber(parts[2])
 		if !ok1 || !ok2 || !ok3 {
 			return nil, frontend.ErrNotFound
 		}
 		switch typ {
-		case frontend.TypeSeason:
-			return []frontend.RatingKey{frontend.SeasonKey(showID, seasonNum)}, nil
 		case "", frontend.TypeShow:
 			return []frontend.RatingKey{frontend.ShowKey(showID)}, nil
 		default:
@@ -261,7 +260,13 @@ func tmdbGUIDKeys(id string, typ frontend.MediaType) ([]frontend.RatingKey, erro
 
 func (s *Server) tvdbGUIDKeys(ctx context.Context, id string, typ frontend.MediaType) ([]frontend.RatingKey, error) {
 	if typ == frontend.TypeEpisode {
+		if !strings.Contains(id, "/") {
+			return s.storedGUIDKeys(ctx, "tvdb", id, typ)
+		}
 		return s.providerEpisodeGUIDKeys(ctx, "tvdb", id)
+	}
+	if typ == frontend.TypeSeason && strings.Contains(id, "/") {
+		return s.providerSeasonGUIDKeys(ctx, "tvdb", id)
 	}
 	parts := strings.Split(id, "/")
 	if len(parts) < 1 || len(parts) > 3 {
@@ -272,10 +277,8 @@ func (s *Server) tvdbGUIDKeys(ctx context.Context, id string, typ frontend.Media
 	if err != nil || n <= 0 || strings.ContainsAny(showRaw, "+- /") || strconv.FormatInt(n, 10) != showRaw {
 		return nil, frontend.ErrNotFound
 	}
-	var seasonNum int
 	if len(parts) >= 2 {
-		var ok bool
-		if seasonNum, ok = parseChildNumber(parts[1]); !ok {
+		if _, ok := parseChildNumber(parts[1]); !ok {
 			return nil, frontend.ErrNotFound
 		}
 	}
@@ -303,22 +306,39 @@ func (s *Server) tvdbGUIDKeys(ctx context.Context, id string, typ frontend.Media
 		return nil, frontend.ErrNotFound
 	}
 	switch typ {
-	case frontend.TypeSeason:
-		seasons, err := s.catalog().Children(ctx, t.Key)
-		if err != nil {
-			return nil, err
-		}
-		for _, season := range seasons {
-			if season.Type == frontend.TypeSeason && season.Season == seasonNum {
-				return []frontend.RatingKey{season.Key}, nil
-			}
-		}
-		return nil, frontend.ErrNotFound
 	case "", frontend.TypeShow:
 		return []frontend.RatingKey{t.Key}, nil
 	default:
 		return nil, frontend.ErrNotFound
 	}
+}
+
+func (s *Server) providerSeasonGUIDKeys(ctx context.Context, provider core.MetadataSourceID, id string) ([]frontend.RatingKey, error) {
+	parts := strings.Split(id, "/")
+	if len(parts) < 2 || len(parts) > 3 {
+		return nil, frontend.ErrNotFound
+	}
+	showID, err := strconv.ParseInt(parts[0], 10, 64)
+	season, ok := parseChildNumber(parts[1])
+	if err != nil || showID <= 0 || strconv.FormatInt(showID, 10) != parts[0] || !ok {
+		return nil, frontend.ErrNotFound
+	}
+	if len(parts) == 3 {
+		if _, ok := parseChildNumber(parts[2]); !ok {
+			return nil, frontend.ErrNotFound
+		}
+	}
+	resolver, ok := s.catalog().(interface {
+		ResolveProviderSeason(context.Context, core.MetadataSourceID, string, int) (frontend.RatingKey, error)
+	})
+	if !ok {
+		return nil, frontend.ErrNotFound
+	}
+	key, err := resolver.ResolveProviderSeason(ctx, provider, parts[0], season)
+	if err != nil {
+		return nil, err
+	}
+	return []frontend.RatingKey{key}, nil
 }
 
 func (s *Server) providerEpisodeGUIDKeys(ctx context.Context, provider core.MetadataSourceID, id string) ([]frontend.RatingKey, error) {

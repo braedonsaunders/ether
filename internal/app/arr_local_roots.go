@@ -590,20 +590,36 @@ func (a *App) migrateArrFileTable(ctx context.Context, svc *localmedia.Service, 
 // then a single candidate. Anything ambiguous is left alone.
 func (a *App) localReplacementForArrRelease(ctx context.Context, svc *localmedia.Service, key core.RatingKey, old core.Release) (core.Release, bool) {
 	ids := old.TitleIDs
-	if tmdb := key.TMDB(); tmdb > 0 {
+	if tmdb := key.TMDB(); tmdb > 0 && key.Kind() == core.KindMovie {
 		ids.TMDB = tmdb
-	}
-	if ids.TMDB == 0 && ids.IMDB == "" && ids.TVDB == 0 {
-		return core.Release{}, false
 	}
 	var id localmedia.TitleIdentity
 	season, episode := -1, 0
 	switch key.Kind() {
 	case core.KindMovie:
+		if ids == (core.IDs{}) {
+			return core.Release{}, false
+		}
 		id = localmedia.IdentityFromIDs(ids, "movie")
 	case core.KindEpisode:
-		id = localmedia.IdentityFromIDs(ids, "episode")
-		season, episode = key.Season(), key.Episode()
+		if a.catalog == nil {
+			return core.Release{}, false
+		}
+		t, err := a.catalog.WatchEpisodeTitle(ctx, key)
+		if err != nil || t.ShowIDs.TMDB <= 0 ||
+			(ids.TMDB > 0 && ids.TMDB != t.ShowIDs.TMDB) ||
+			(ids.TVDB > 0 && t.ShowIDs.TVDB > 0 && ids.TVDB != t.ShowIDs.TVDB) ||
+			(ids.IMDB != "" && t.ShowIDs.IMDB != "" && ids.IMDB != t.ShowIDs.IMDB) {
+			return core.Release{}, false
+		}
+		number, err := a.catalog.ProviderEpisodeNumber(ctx, t.ShowKey, key, core.MetadataTMDB)
+		if err != nil {
+			return core.Release{}, false
+		}
+		// Local scanner maps files in TMDB aired order. Match that named
+		// coordinate for this stable episode, not its current display number.
+		id = localmedia.IdentityFromIDs(core.IDs{TMDB: t.ShowIDs.TMDB}, "episode")
+		season, episode = number.Season, number.Episode
 	default:
 		return core.Release{}, false
 	}

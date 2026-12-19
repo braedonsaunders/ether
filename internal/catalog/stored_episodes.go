@@ -842,7 +842,8 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	}
 	q.Filter = c.viewerPaging(ctx, q.Filter)
 	q = useIndexedSort(q)
-	if source, args := c.studioReleaseCandidates(ctx, q); source != "" {
+	q = c.effectiveChildBrowseQuery(q, "e")
+	if source, args := c.studioReleaseCandidates(ctx, q); source != "" && !c.effectiveChildSort(q, "e") {
 		return c.browseStudioChildren(ctx, q, source, args)
 	}
 	limit := q.Limit
@@ -982,7 +983,7 @@ func (c *Catalog) BrowseStoredEpisodes(ctx context.Context, q core.BrowseQuery) 
 	}
 
 	if len(q.SortTerms) != 0 {
-		if sort := indexedBrowseSort(q, "e"); sort.index != "" && (!ownedLibrarySource(q.Filter) || q.Filter.EpisodeShowKey != 0) && q.Filter.IncludeKeys == nil {
+		if sort := indexedBrowseSort(q, "e"); sort.index != "" && !c.effectiveChildSort(q, "e") && (!ownedLibrarySource(q.Filter) || q.Filter.EpisodeShowKey != 0) && q.Filter.IncludeKeys == nil {
 			where, args, err := c.storedEpisodesProbeWhere(q.Filter)
 			if err != nil {
 				return core.Page{}, err
@@ -1606,7 +1607,8 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 		return core.Page{}, err
 	}
 	q.Filter = c.viewerPaging(ctx, q.Filter)
-	if source, args := c.studioReleaseCandidates(ctx, q); source != "" {
+	q = c.effectiveChildBrowseQuery(q, "s")
+	if source, args := c.studioReleaseCandidates(ctx, q); source != "" && !c.effectiveChildSort(q, "s") {
 		return c.browseStudioChildren(ctx, q, source, args)
 	}
 	if len(q.SortTerms) == 0 && !q.SortLastViewed && (q.Sort == core.SortAdded || q.Sort == core.SortReleased) {
@@ -1615,7 +1617,9 @@ func (c *Catalog) BrowseStoredSeasons(ctx context.Context, q core.BrowseQuery) (
 			q.SortTerms = append(q.SortTerms, core.BrowseSortTerm{Sort: term.Sort, Desc: term.Desc})
 		}
 	}
-	q = useIndexedSort(q)
+	if !c.effectiveChildSort(q, "s") {
+		q = useIndexedSort(q)
+	}
 	limit := q.Limit
 	if limit <= 0 {
 		limit = 50
