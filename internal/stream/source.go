@@ -51,10 +51,10 @@ type cursor struct {
 
 	// Playback read-ahead (playahead.go).
 	consumed int64 // sequential bytes this reader has read
-	playNext int64 // playback read-ahead scheduled up to here
-	// playGaps: starts of articles missing at the source that the
-	// read-ahead passed, sorted; BufferedAhead stops at the first one ahead.
-	playGaps []int64
+	playNext int64 // playback read-ahead covered up to here
+	// kept: with a goal, the disk cache was confirmed to hold [next, kept)
+	// (playahead.go advanceKept); BufferedAhead reports only that.
+	kept int64
 
 	// Of consumed, bytes whose reads completed, each counted once; spans are
 	// those reads, sorted and disjoint.
@@ -107,10 +107,8 @@ type source struct {
 	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
 	playRunning     bool               // protected by mu
 
-	// Direct-play goal from playback, and 1 + the cache's room when a write
-	// toward it was refused (0 = none); playahead.go.
-	playGoal    atomic.Pointer[readAheadGoal]
-	playRefused atomic.Int64
+	// Direct-play goal from playback (playahead.go); nil without one.
+	playGoal atomic.Pointer[readAheadGoal]
 
 	meter      deliveryMeter // network delivery for this source (delivery.go)
 	throughput playbackThroughput
@@ -299,11 +297,23 @@ func (s *source) ReadAtContext(ctx context.Context, p []byte, off int64) (int, e
 }
 
 // BufferedAhead reports contiguous bytes completed ahead of the most recent
-// reader, bounded by playback read-ahead coverage and stopping at the first
-// article ahead that was missing at the source.
+// reader, bounded by playback read-ahead coverage. With a goal it reports
+// only what the disk cache was confirmed to hold from that reader on.
 func (s *source) BufferedAhead() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.playGoal.Load() != nil {
+		var c *cursor
+		for _, cur := range s.cursors {
+			if c == nil || cur.used.After(c.used) {
+				c = cur
+			}
+		}
+		if c == nil {
+			return 0
+		}
+		return max(0, min(c.kept, s.plan.size)-c.next)
+	}
 	var c *cursor
 	for _, cur := range s.cursors {
 		if cur.playNext <= cur.next {
@@ -316,14 +326,7 @@ func (s *source) BufferedAhead() int64 {
 	if c == nil {
 		return 0
 	}
-	end := min(c.playNext, s.plan.size)
-	for _, g := range c.playGaps {
-		if g >= c.next {
-			end = min(end, g)
-			break
-		}
-	}
-	return max(0, end-c.next)
+	return max(0, min(c.playNext, s.plan.size)-c.next)
 }
 
 // ReadAtPrefetchContext reads without speculative read-ahead and yields to
@@ -1157,9 +1160,6 @@ type rangeOpts struct {
 	// retries the range after backing off.
 	failFast bool
 	missing  func(begin, end int64) bool // affected media range in playback read-ahead
-	// gap is told where an article missing at the source (after repair)
-	// starts in the media.
-	gap func(begin int64)
 	// stored: a segment the cache refuses (core.ErrCacheRefused) fails the
 	// range with errNotStored, as failFast does with other failures.
 	stored bool
@@ -1228,35 +1228,25 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			defer wg.Done()
 			defer func() { <-sem }()
 			fo := fo
-			// media is the article's affected range in the media.
-			media := func() (begin, end int64, ok bool) {
-				begin, end, _ = j.pf.rangeOf(j.i)
-				begin, end = max(begin, j.pc.off), min(end, j.pc.off+j.pc.n)
-				if begin >= end {
-					return 0, 0, false
-				}
-				begin, end = base+j.pc.bufOff+begin-j.pc.off, base+j.pc.bufOff+end-j.pc.off
-				if p.encrypted != nil {
-					// Missing ciphertext affects its block and the next block.
-					encOff := p.encrypted.Encryption.Offset
-					begin -= (begin + encOff) % 16
-					end += (16-(end+encOff)%16)%16 + 16
-				}
-				return max(offset, begin), min(offset+length, end), true
-			}
 			if o.missing != nil {
 				fo.onMissing = func() bool {
-					begin, end, ok := media()
-					return ok && o.missing(begin, end)
+					begin, end, _ := j.pf.rangeOf(j.i)
+					begin, end = max(begin, j.pc.off), min(end, j.pc.off+j.pc.n)
+					if begin >= end {
+						return false
+					}
+					begin, end = base+j.pc.bufOff+begin-j.pc.off, base+j.pc.bufOff+end-j.pc.off
+					if p.encrypted != nil {
+						// Missing ciphertext affects its block and the next block.
+						encOff := p.encrypted.Encryption.Offset
+						begin -= (begin + encOff) % 16
+						end += (16-(end+encOff)%16)%16 + 16
+					}
+					return o.missing(max(offset, begin), min(offset+length, end))
 				}
 			}
 			seg, err := e.segment(rctx, rel, j.pf, j.i, core.PriorityPrefetch, fo)
 			if err != nil {
-				if o.gap != nil && isMissing(err) && rctx.Err() == nil {
-					if begin, _, ok := media(); ok {
-						o.gap(begin)
-					}
-				}
 				mu.Lock()
 				switch {
 				case o.failFast && !isMissing(err):

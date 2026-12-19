@@ -3,8 +3,8 @@ package stream
 import (
 	"context"
 	"errors"
-	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -27,14 +27,19 @@ import (
 // batch or chunk, and Close cancels it. All playing sources together keep at
 // most a quarter of the cache's limit (budget or free-space floor) ahead.
 //
-// For direct play, playback publishes a goal (SetReadAheadGoal): the byte
-// range from the playhead to the read-ahead target, sized with the title's
-// time map. A goal that reaches further than the depth above extends the
-// fill toward it, by no more new bytes than this source's share of the room
-// the cache can admit without evicting (core.SegmentCacheRoom), so a cache
-// whose room is unknown or used up fills exactly as without a goal. While a
-// goal applies, a cache write that is refused stops this source's fill
-// until the cache reports more room than it had then.
+// For direct play, playback keeps a goal up to date (SetReadAheadGoal): the
+// byte range from the playhead to the read-ahead target, sized with the
+// title's time map. For a reader inside it the goal caps the fill, and the
+// part beyond the depth above (the extension) is bounded by this source's
+// share of the room the cache can admit without evicting
+// (core.SegmentCacheRoom): planned end = min(goal end, max(depth end,
+// uncovered start + room share)). Unknown or no room leaves the depth as it
+// is; the depth itself is admitted as always. A write refused by admission
+// (core.ErrCacheRefused) during the extension stops the extension for that
+// goal until the cache reports more room than it had then. A reader inside a
+// goal needs no minimum consumption to start, and a source holding a goal
+// reports as buffered only what the disk cache was confirmed to hold,
+// contiguous from the reader (advanceKept).
 //
 // With the default streaming parallelism (usenet.readAheadParallel and
 // prefetchParallel left untouched) it fetches in batches (playAheadBatch):
@@ -91,17 +96,27 @@ const (
 	playBackoff = 10 * time.Second
 )
 
-// readAheadGoal is the direct-play goal playback published: fill to end while
-// the reader is inside [from, end).
-type readAheadGoal struct{ from, end int64 }
+// readAheadGoal is the direct-play goal playback keeps up to date. One
+// object lives from the first goal until playback withdraws it: span moves
+// with each report, and refused holds 1 + the room when the cache refused
+// the extension (0: none) for that lifetime.
+type readAheadGoal struct {
+	span    atomic.Pointer[goalSpan]
+	refused atomic.Int64
+}
 
-// errNotStored ends a fill toward a goal when the cache did not keep a
-// segment it was given.
-var errNotStored = errors.New("stream: segment not stored by the cache")
+// goalSpan: fill to end while the reader is inside [from, end).
+type goalSpan struct{ from, end int64 }
+
+func (g *goalSpan) holds(off int64) bool { return g != nil && g.from <= off && off < g.end }
+
+// errNotStored ends an extension the cache's admission refused.
+var errNotStored = errors.New("stream: segment refused by the cache")
 
 // SetReadAheadGoal implements core.ReadAheadGoalSetter. from is the
-// playhead's offset and end the goal's; end <= from clears the goal. It
-// reports false when there is no cache to fill.
+// playhead's offset and end the goal's; end <= from withdraws the goal, and
+// running work toward it stops within playReplan. It reports false when
+// there is no cache to fill.
 func (s *source) SetReadAheadGoal(from, end int64) bool {
 	if s.e.cache == nil {
 		return false
@@ -110,7 +125,16 @@ func (s *source) SetReadAheadGoal(from, end int64) bool {
 		s.playGoal.Store(nil)
 		return true
 	}
-	if old := s.playGoal.Swap(&readAheadGoal{from: max(from, 0), end: end}); old == nil || end > old.end {
+	span := &goalSpan{from: max(from, 0), end: end}
+	g := s.playGoal.Load()
+	if g == nil {
+		g = &readAheadGoal{}
+		g.span.Store(span)
+		s.playGoal.Store(g)
+		s.kickPlayAhead()
+		return true
+	}
+	if old := g.span.Swap(span); old == nil || end > old.end {
 		s.kickPlayAhead()
 	}
 	return true
@@ -267,7 +291,8 @@ func (s *source) playAheadLoop() {
 				return
 			}
 			if errors.Is(err, errNotStored) {
-				// Room is the cache's to report; playTarget waits for it.
+				// Room is the cache's to report; the depth goes on at the
+				// next wake.
 				break
 			}
 			if err != nil {
@@ -301,11 +326,15 @@ func (s *source) playAheadLoop() {
 // there is no target any more, so a stalled article of the old position
 // does not keep the new one from being filled.
 func (s *source) playAheadBatch() (again bool, err error) {
-	c, from, to, ok := s.playPlan()
+	t, ok := s.playPlan()
 	if !ok {
 		return false, nil
 	}
-	s.logGoalShortfall(c, to)
+	c, from, to := t.c, t.from, t.to
+	s.logGoalShortfall(t)
+	if from < t.ext {
+		to = t.ext // the depth, then the extension in batches of its own
+	}
 	to = min(to, from+playBatch)
 	parallel := max(1, min(s.e.prefetchParallel(), s.raLimit()/2))
 	batchCtx, cancel, ok := s.beginPlayAheadContext()
@@ -313,7 +342,8 @@ func (s *source) playAheadBatch() (again bool, err error) {
 		return false, nil
 	}
 	defer cancel()
-	moved := make(chan bool, 1) // the target moved: whether to start again
+	plan := t
+	moved := make(chan bool, 1) // the target moved or the goal was withdrawn: whether to start again
 	watched := make(chan struct{})
 	go func() {
 		defer close(watched)
@@ -324,7 +354,8 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			case <-batchCtx.Done():
 				return
 			case <-t.C:
-				if cur, _, _, ok := s.playTarget(); !ok || cur != c {
+				s.advanceKept(c)
+				if cur, ok := s.playTarget(); !ok || cur.c != c || cur.goal != plan.goal {
 					moved <- ok
 					cancel()
 					return
@@ -332,9 +363,10 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			}
 		}
 	}()
-	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, s.playAheadFetchOpts(batchCtx, c, parallel))
+	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, s.playAheadFetchOpts(batchCtx, c, parallel, t.goal != nil && from >= t.ext))
 	cancel()
 	<-watched
+	s.advanceKept(c)
 	if s.ctx.Err() != nil {
 		return false, s.ctx.Err()
 	}
@@ -347,7 +379,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 		return false, nil
 	}
 	if errors.Is(err, errNotStored) {
-		s.noteRefused()
+		s.noteRefused(t.goal)
 		return false, err
 	}
 	if err != nil && !isMissing(err) {
@@ -389,11 +421,12 @@ type playSpan struct {
 //     it, the loop backs off, and coverage stops before that chunk so it is
 //     retried once providers recover.
 func (s *source) playAheadRun() (again bool, err error) {
-	c, from, to, ok := s.playPlan()
+	plan, ok := s.playPlan()
 	if !ok {
 		return false, nil
 	}
-	s.logGoalShortfall(c, to)
+	c, from := plan.c, plan.from
+	s.logGoalShortfall(plan)
 	runCtx, cancelRun, ok := s.beginPlayAheadContext()
 	if !ok {
 		return false, nil
@@ -431,13 +464,15 @@ func (s *source) playAheadRun() (again bool, err error) {
 	minChunk := max(1, min(int64(playChunk), int64(playLowWater), s.playAheadBytes()/8))
 	next := from
 	for {
-		cur, pfrom, pto, ok := s.playTarget()
+		s.advanceKept(c)
+		tg, ok := s.playTarget()
 		if !ok {
 			return false, s.ctx.Err()
 		}
-		if cur != c {
-			return true, nil
+		if tg.c != c || tg.goal != plan.goal {
+			return true, nil // a seek, or the goal was withdrawn
 		}
+		pfrom, pto := tg.from, tg.to
 		s.mu.Lock()
 		reader := c.next
 		s.mu.Unlock()
@@ -448,7 +483,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 				return false, nil
 			}
 			if errors.Is(failed, errNotStored) {
-				s.noteRefused()
+				s.noteRefused(plan.goal)
 			}
 			return false, failed
 		}
@@ -482,6 +517,10 @@ func (s *source) playAheadRun() (again bool, err error) {
 		} else if busy < max(1, min(s.e.prefetchParallel(), s.raLimit()/2)) && pending < s.e.playMaxSpans {
 			chunkCtx, cancel := context.WithCancel(runCtx)
 			sp := &playSpan{from: next, to: min(next+playChunk, to), cancel: cancel}
+			if next < tg.ext {
+				sp.to = min(sp.to, tg.ext) // a chunk is all depth or all extension
+			}
+			stored := tg.goal != nil && sp.from >= tg.ext
 			next = sp.to
 			mu.Lock()
 			spans = append(spans, sp)
@@ -493,7 +532,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 				defer cancel()
 				// failFast: a failure ends the chunk (and the run) at once,
 				// even with a stalled article after it in the chunk.
-				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, s.playAheadFetchOpts(chunkCtx, c, 1))
+				ferr := s.e.prefetchRangeN(chunkCtx, s.rel, s.plan, s.fo.cacheID, sp.from, sp.to-sp.from, s.playAheadFetchOpts(chunkCtx, c, 1, stored))
 				mu.Lock()
 				inflight--
 				switch {
@@ -529,60 +568,87 @@ func (s *source) playAheadRun() (again bool, err error) {
 	}
 }
 
-func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int) rangeOpts {
+// playAheadFetchOpts: stored marks extension work, which a refusal by the
+// cache's admission ends (errNotStored); the depth handles writes as always.
+func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int, stored bool) rangeOpts {
 	return rangeOpts{
 		parallel: parallel, meter: &s.meter, drain: true, failFast: true,
 		missing: func(begin, end int64) bool { return s.reportReadAheadGap(ctx, c, begin, end) },
-		gap:     func(begin int64) { s.noteGap(c, begin) },
-		// Unknown room (0) is today's play-ahead, refusals included.
-		stored: s.playGoal.Load() != nil && s.admissibleRoom() > 0,
+		stored:  stored,
 	}
 }
 
-// noteGap records an article missing at the source at begin, ahead of c's
-// reader: the fill moves past it, but BufferedAhead stops there. The list
-// keeps the nearest playMaxSpans gaps.
-func (s *source) noteGap(c *cursor, begin int64) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	c.playGaps = slices.DeleteFunc(c.playGaps, func(g int64) bool { return g < c.next })
-	if begin < c.next {
-		return
-	}
-	i, found := slices.BinarySearch(c.playGaps, begin)
-	if !found {
-		c.playGaps = slices.Insert(c.playGaps, i, begin)
-	}
-	if len(c.playGaps) > playMaxSpans {
-		c.playGaps = c.playGaps[:playMaxSpans]
+// noteRefused stops g's extension until the cache reports more room than it
+// does now (playTarget).
+func (s *source) noteRefused(g *readAheadGoal) {
+	if g != nil {
+		g.refused.Store(s.admissibleRoom() + 1)
 	}
 }
 
-// noteRefused stops the fill toward the goal until the cache reports more
-// room than it does now (playTarget).
-func (s *source) noteRefused() {
+// advanceKept moves c's verified end over the articles the disk cache holds,
+// contiguous from the reader, up to what the far or near read-ahead has
+// scheduled (so the layout there is known). Demand and near reads write
+// through to the cache, so the near window counts once it is on disk. It
+// runs in the play-ahead loop only, and only for a source holding a goal.
+func (s *source) advanceKept(c *cursor) {
 	if s.playGoal.Load() == nil {
 		return
 	}
-	s.playRefused.Store(s.admissibleRoom() + 1)
+	s.mu.Lock()
+	from := max(c.kept, c.next)
+	to := min(max(c.playNext, min(c.frontier, c.scheduled)), s.plan.size)
+	s.mu.Unlock()
+	end := s.keptEnd(from, s.plan.beforeRARGap(from, to))
+	s.mu.Lock()
+	c.kept = max(end, c.kept)
+	s.mu.Unlock()
+}
+
+// keptEnd is where the run of articles the disk cache holds, from from on,
+// ends; at most to.
+func (s *source) keptEnd(from, to int64) int64 {
+	hc, ok := s.e.cache.(hasCache)
+	if !ok || from >= to {
+		return from
+	}
+	pieces, base := s.plan.fetchPiecesAt(from, to-from)
+	for _, pc := range pieces {
+		pf := s.plan.vols[pc.vol]
+		for _, i := range pf.slotsFor(pc.off, pc.n) {
+			if hc.Has(s.fo.cacheID, pf.cacheSlot(i)) {
+				continue
+			}
+			b, _, _ := pf.rangeOf(i)
+			at := base + pc.bufOff + max(b, pc.off) - pc.off
+			if p := s.plan.encrypted; p != nil {
+				at -= (at + p.Encryption.Offset) % 16 // the block it starts in
+			}
+			return min(max(at, from), to)
+		}
+	}
+	return to
 }
 
 // logGoalShortfall logs, once per run or batch, a goal the room cut short.
-func (s *source) logGoalShortfall(c *cursor, to int64) {
-	g := s.playGoal.Load()
-	if g == nil || g.end <= to || !debuggate.Enabled(s.ctx, s.e.log) {
+func (s *source) logGoalShortfall(t playRange) {
+	if t.goal == nil || !debuggate.Enabled(s.ctx, s.e.log) {
+		return
+	}
+	span := t.goal.span.Load()
+	if span == nil {
+		return
+	}
+	end := min(span.end, s.plan.size)
+	if end <= t.to {
 		return
 	}
 	s.mu.Lock()
-	next := c.next
+	next := t.c.next
 	s.mu.Unlock()
-	end := min(g.end, s.plan.size)
-	if end <= to || g.from > next || next >= g.end {
-		return
-	}
 	s.e.log.Debug("playback read-ahead goal limited by cache room",
 		"release_ref", logredact.Fingerprint(s.fo.cacheID),
-		"wantedBytes", max(0, end-next), "plannedBytes", max(0, to-next), "shortBytes", end-to)
+		"wantedBytes", max(0, end-next), "plannedBytes", max(0, t.to-next), "shortBytes", end-t.to)
 }
 
 // playAheadBytes is the byte depth for one source: the configured media time
@@ -620,38 +686,49 @@ func (e *Engine) activePlayers() int64 {
 	return n
 }
 
+// playRange is one plan: the reader, the uncovered part of its target
+// [from, to), and for a reader inside a goal, the goal and ext, where the
+// extension beyond the depth starts (to when there is none).
+type playRange struct {
+	c             *cursor
+	from, to, ext int64
+	goal          *readAheadGoal
+}
+
 // playPlan picks the reader to read ahead of (the most recently active one
-// that is playing) and the range [from, to) a new run starts on. It waits
-// until the target has moved a low-water mark past the coverage, so a reader
-// does not start a run for every article it consumes.
-func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
-	c, from, to, ok = s.playTarget()
-	if !ok || to-from < min(playLowWater, s.playAheadBytes()/8) && to < s.plan.size || from >= to {
-		return nil, 0, 0, false
+// that is playing) and the range a new run starts on. It waits until the
+// target has moved a low-water mark past the coverage, so a reader does not
+// start a run for every article it consumes.
+func (s *source) playPlan() (playRange, bool) {
+	t, ok := s.playTarget()
+	if !ok || t.to-t.from < min(playLowWater, s.playAheadBytes()/8) && t.to < s.plan.size || t.from >= t.to {
+		return playRange{}, false
 	}
-	return c, from, to, true
+	return t, true
 }
 
 // playTarget is the reader to read ahead of and the uncovered part of its
-// target, [from, to); from may reach to.
-func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
+// target; from may reach to.
+func (s *source) playTarget() (t playRange, ok bool) {
 	if s.playPaused.Load() {
-		return nil, 0, 0, false
+		return playRange{}, false
 	}
 	depth := s.playAheadBytes()
 	if depth <= 0 {
-		return nil, 0, 0, false
+		return playRange{}, false
 	}
 	goal := s.playGoal.Load()
-	if refused := s.playRefused.Load(); goal != nil && refused > 0 {
-		if r, ok := s.e.cache.(core.SegmentCacheRoom); !ok || r.AdmissibleRoom() < refused {
-			return nil, 0, 0, false
-		}
-		s.playRefused.CompareAndSwap(refused, 0)
-	}
+	var span *goalSpan
 	var room int64
 	if goal != nil {
-		room = s.goalRoom()
+		span, room = goal.span.Load(), s.goalRoom()
+		if r := goal.refused.Load(); r > 0 {
+			if s.admissibleRoom() < r {
+				room = 0 // refused: no extension until more room shows
+			} else {
+				goal.refused.CompareAndSwap(r, 0)
+			}
+		}
 	}
 	minConsumed := min(int64(playMinConsumed), max(int64(playMinMedia.Seconds()*float64(s.playRate.Load())), 1))
 	now := time.Now()
@@ -659,29 +736,36 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, 0, 0, false
+		return playRange{}, false
 	}
+	var c *cursor
 	for _, cur := range s.cursors {
-		if cur.consumed >= minConsumed && now.Sub(cur.used) < playIdle && (c == nil || cur.used.After(c.used)) {
+		// A reader inside a goal is playing: it needs no minimum consumption.
+		if (cur.consumed >= minConsumed || span.holds(cur.next)) && now.Sub(cur.used) < playIdle && (c == nil || cur.used.After(c.used)) {
 			c = cur
 		}
 	}
 	if c == nil {
-		return nil, 0, 0, false
+		return playRange{}, false
 	}
 	// The in-memory window right after the reader is the near read-ahead's.
-	from = max(c.playNext, c.next)
+	from := max(c.playNext, c.next)
 	if c.used.After(cutoff) {
 		from = max(from, c.next+min(c.window, share))
 	}
-	to = min(c.next+depth, s.plan.size)
-	if goal != nil && goal.from <= c.next && c.next < goal.end && goal.end > to {
-		// Toward the goal, by no more new bytes than the room admits.
-		to = min(goal.end, s.plan.size, max(to, from+room))
+	to := min(c.next+depth, s.plan.size)
+	ext := to
+	if span.holds(c.next) {
+		// The goal caps; beyond the depth, no more new bytes than the room.
+		end := min(span.end, s.plan.size)
+		ext = min(to, end)
+		to = min(end, max(to, from+room))
+	} else {
+		goal = nil
 	}
 	if end := s.plan.beforeRARGap(c.next, to); end < to {
 		to = end
 		from = min(from, to)
 	}
-	return c, from, to, true
+	return playRange{c: c, from: from, to: to, ext: min(ext, to), goal: goal}, true
 }
