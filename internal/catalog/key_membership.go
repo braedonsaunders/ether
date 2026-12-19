@@ -85,7 +85,7 @@ func (c *Catalog) stepAsideCondition(heldColumn, itemColumn string, f core.Filte
 	if f.StepAsideProtocol == "" {
 		return "", nil
 	}
-	cond := "NOT EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=" + heldColumn + ")"
+	cond := "NOT EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=" + heldColumn + " LIMIT 1 OFFSET 0)"
 	args := []any{f.StepAsideProtocol}
 	if len(f.StepAsideSessionKeys) > 0 {
 		keep, keys := c.keyMembership(itemColumn, false, f.StepAsideSessionKeys)
@@ -133,7 +133,7 @@ func (c *Catalog) CatchUpTitleAdmission(ctx context.Context, key string, filters
 	policy := "(" + strings.Join(conditions, " OR ") + ")"
 	const title = "SELECT 1 FROM catalog_titles t WHERE t.adult=0 AND "
 	return "EXISTS (SELECT 1 FROM catalog_titles linked WHERE linked.key=" + key +
-			" AND EXISTS (" + title + "t.key=linked.key AND " + policy + ")" +
-			" AND (linked.show_key=0 OR EXISTS (" + title + "t.key=linked.show_key AND " + policy + ")))",
+			" AND EXISTS (" + title + "t.key=linked.key AND " + policy + " LIMIT 1 OFFSET 0)" +
+			" AND (linked.show_key=0 OR EXISTS (" + title + "t.key=linked.show_key AND " + policy + " LIMIT 1 OFFSET 0)) LIMIT 1 OFFSET 0)",
 		append(append([]any(nil), args...), args...), nil
 }

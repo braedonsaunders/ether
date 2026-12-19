@@ -141,5 +141,5 @@ func (c *Catalog) searchCreditFilter(credit core.CreditFilter) (string, []any) {
 	if credit.Exclude {
 		op = "NOT EXISTS"
 	}
-	return op + " (SELECT 1 FROM catalog_credits cr WHERE " + where + ")", args
+	return op + " (SELECT 1 FROM catalog_credits cr WHERE " + where + " LIMIT 1 OFFSET 0)", args
 }

@@ -124,7 +124,7 @@ CREATE INDEX catalog_titles_type_browse_count ON catalog_titles(type, browsable,
 
 // Keep stale index entries and SQL fallback results from returning a redirect.
 func searchWithoutAlias(keyColumn string) string {
-	return "NOT EXISTS (SELECT 1 FROM catalog_identity_alias a WHERE a.old_key=" + keyColumn + ")"
+	return "NOT EXISTS (SELECT 1 FROM catalog_identity_alias a WHERE a.old_key=" + keyColumn + " LIMIT 1 OFFSET 0)"
 }
 
 // titleMatch is the substring match of query against a title's name,

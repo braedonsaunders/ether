@@ -233,7 +233,7 @@ func (c *Catalog) childFilterConds(alias string, f core.Filter, childExclude []c
 		}
 	}
 	if alias == "e" && !ownedLibrarySource(f) && f.HiddenEpisodeSeq != 0 {
-		clause := "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=" + alias + ".key)"
+		clause := "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=" + alias + ".key LIMIT 1 OFFSET 0)"
 		args = append(args, f.HiddenEpisodeSeq, f.HiddenEpisodeSeq)
 		if len(f.AvailabilityKeepKeys) > 0 {
 			clause = "(" + clause + " OR " + alias + ".key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + "))"
@@ -459,7 +459,14 @@ func (c *Catalog) storedEpisodesWhere(f core.Filter) (string, []any, error) {
 // hashing or scanning catalog_titles t.
 func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error) {
 	show, childExclude := splitStoredFilter(f, core.KindEpisode)
-	where, args, err := c.browseWhere(show)
+	var where string
+	var args []any
+	var err error
+	if f.SearchVisibility {
+		where, args, err = c.browseWhereForCandidates(show, false, browseAllTiers, c.config(), c.now().Unix(), false, true)
+	} else {
+		where, args, err = c.browseWhere(show)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -497,6 +504,9 @@ func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error)
 	}
 	visibility, visibilityArgs := c.childVisibilityConds(f.ChildVisibility)
 	showCond := "t.key=e.show_key AND " + where
+	if f.SearchVisibility && store.DialectOf(c.db) == store.Postgres {
+		showCond = "t.key=e.show_key AND t.adult=0 AND CAST(t.key AS NUMERIC)>0 AND " + where
+	}
 	probeArgs := append([]any{}, args...)
 	if len(visibility) > 0 {
 		showCond += " AND " + strings.Join(visibility, " AND ")
@@ -1368,7 +1378,14 @@ func (c *Catalog) storedSeasonParentJoin(f core.Filter) string {
 // projection for listability. Owned libraries use their source membership.
 func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, []any, error) {
 	show, childExclude := splitStoredFilter(f, core.KindSeason)
-	where, args, err := c.browseWhere(show)
+	var where string
+	var args []any
+	var err error
+	if f.SearchVisibility && probeParent {
+		where, args, err = c.browseWhereForCandidates(show, false, browseAllTiers, c.config(), c.now().Unix(), false, true)
+	} else {
+		where, args, err = c.browseWhere(show)
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -1385,6 +1402,8 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 	}
 	if !f.SearchVisibility {
 		conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd))
+	} else if probeParent {
+		conds = append(conds, "s.show_key<>0")
 	}
 	cConds, cArgs := c.childFilterConds("s", f, childExclude)
 	conds = append(conds, cConds...)
@@ -1398,12 +1417,19 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 		outArgs = append(outArgs, seasonArgs...)
 	}
 	if f.SearchVisibility {
-		visibility, args := c.childVisibilityCondsOn(f.ChildVisibility, childCols{
+		visibility, visArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{
 			rating: "s.content_rating", rank: "s.content_rating_rank", collection: "s.collection_name", key: "s.key",
 		})
-		conds = append(conds, visibility...)
-		outArgs = append(outArgs, args...)
-		// The caller supplies the parent join so both aliases are in scope.
+		if probeParent {
+			if len(visibility) > 0 {
+				where += " AND " + strings.Join(visibility, " AND ")
+				args = append(args, visArgs...)
+			}
+		} else {
+			conds = append(conds, visibility...)
+			outArgs = append(outArgs, visArgs...)
+			// The caller supplies the parent join so both aliases are in scope.
+		}
 	}
 
 	if f.Group != nil {
@@ -1415,7 +1441,11 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 		args = append(args, a...)
 	}
 	if probeParent {
-		where = "EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=s.show_key AND " + where + " LIMIT 1 OFFSET 0)"
+		parentHead := "t.key=s.show_key"
+		if f.SearchVisibility && store.DialectOf(c.db) == store.Postgres {
+			parentHead += " AND t.adult=0 AND CAST(t.key AS NUMERIC)>0"
+		}
+		where = "EXISTS(SELECT 1 FROM catalog_titles t WHERE " + parentHead + " AND " + where + " LIMIT 1 OFFSET 0)"
 	}
 	return strings.Join(append(conds, where), " AND "), append(outArgs, args...), nil
 }

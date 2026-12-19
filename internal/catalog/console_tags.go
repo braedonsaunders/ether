@@ -67,7 +67,7 @@ func ownerTagMatch(tags []string, keys ...string) (string, []any) {
 		if key == "" {
 			continue
 		}
-		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+")")
+		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+" LIMIT 1 OFFSET 0)")
 		for _, tag := range tags {
 			args = append(args, strings.ToLower(strings.TrimSpace(tag)))
 		}

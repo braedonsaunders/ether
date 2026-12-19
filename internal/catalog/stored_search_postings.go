@@ -67,7 +67,7 @@ CREATE INDEX IF NOT EXISTS catalog_search_root_release_scope
 // The CAST(key AS NUMERIC)>0 predicate isolates this index to search
 // admission probes so it never competes with catalog_titles_pkey elsewhere.
 const postgresStoredSearchAdmissionIndexDef = `catalog_titles(key)
- INCLUDE (type,browsable,release_known,released_ts,release_epoch,manual_type,manual_library,detail,show_key,season,episode,child_count,year,rating,vote_count,runtime_sec,language,content_rating_rank,content_rating,enforcement_rating,collection_id,collection_name)
+ INCLUDE (type,browsable,release_known,released_ts,release_epoch,last_air_ts,manual_type,manual_library,detail,show_key,season,episode,tvdb,child_count,leaf_count,year,rating,vote_count,runtime_sec,language,content_rating_rank,content_rating,enforcement_rating,collection_id,collection_name,title,season_title,status,added_at,fetched_at)
  WHERE adult=0 AND CAST(key AS NUMERIC)>0`
 
 const storedShortPrefixRunes = 3

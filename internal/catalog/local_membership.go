@@ -89,7 +89,7 @@ func localChildMatched(alias string, kind core.MediaType) string {
 		match += " AND lfe.episode=" + alias + ".episode"
 	}
 	return "EXISTS (SELECT 1 FROM local_files lf JOIN local_roots lr ON lr.id=lf.root_id JOIN local_file_episodes lfe ON lfe.file_id=lf.id" +
-		" WHERE lr.library_id=? AND lf.match_state='matched' AND lf.title_key<>0 AND lf.title_key=" + alias + ".show_key AND " + match + ")"
+		" WHERE lr.library_id=? AND lf.match_state='matched' AND lf.title_key<>0 AND lf.title_key=" + alias + ".show_key AND " + match + " LIMIT 1 OFFSET 0)"
 }
 
 func (c *Catalog) localStoredChildCondition(alias string, f core.Filter, kind core.MediaType) (string, []any, bool) {
@@ -98,7 +98,7 @@ func (c *Catalog) localStoredChildCondition(alias string, f core.Filter, kind co
 	if !ok {
 		return "", nil, false
 	}
-	if f.IncludeKeys != nil {
+	if f.IncludeKeys != nil || f.SearchVisibility {
 		return localChildMatched(alias, kind), []any{libID}, true
 	}
 	storageKey := core.CatalogueSourceStorageKey(core.LocalCatalogueSource(core.LibraryID(libID)))
@@ -221,7 +221,7 @@ func (c *Catalog) ownedShowEpisodeSQL(source string, shows []core.RatingKey) (st
 			return "SELECT e.show_key, e.season, e.key FROM files af CROSS JOIN catalog_titles e WHERE " + match
 		}
 		query = head + branch(epBase+"af.tvdb>0 AND e.tvdb>0 AND e.tvdb=af.tvdb") +
-			" UNION " + branch(epBase+"e.season=af.season AND e.episode=af.episode AND (e.tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1"+arrEpisodeIdentity+")")
+			" UNION " + branch(epBase+"e.season=af.season AND e.episode=af.episode AND (e.tvdb=0 OR af.tvdb=0) AND NOT EXISTS (SELECT 1"+arrEpisodeIdentity+" LIMIT 1 OFFSET 0)")
 	} else {
 		return "", nil
 	}

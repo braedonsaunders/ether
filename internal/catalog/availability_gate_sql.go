@@ -103,7 +103,7 @@ func gateEvidenceSQL(key string, f core.Filter) (string, []any) {
 	if f.GateSeedCutoff == 0 {
 		return published, args
 	}
-	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
+	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=? LIMIT 1 OFFSET 0) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
 		key + " AND ap.last_seen>=? AND ap.state='verified' LIMIT 1 OFFSET 0)"
 	provisional += " AND " + store.AvailabilityGateNotClosedSQL(key)
 	args = append(args, f.GatePolicy, f.GateSeedCutoff, f.GatePolicy)
@@ -348,7 +348,7 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 		{"episode", f.HiddenEpisodeSeq},
 	} {
 		if hidden.seq != 0 {
-			parts = append(parts, "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key="+alias+".key)")
+			parts = append(parts, "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key="+alias+".key LIMIT 1 OFFSET 0)")
 			args = append(args, hidden.kind, hidden.seq, hidden.seq)
 		}
 	}
@@ -420,7 +420,7 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 		if f.DigitalDateEvidence || f.DigitalDiscovery {
 			admitted = gate
 			args = append(args, gateArgs...)
-			home = "h.key IS NOT NULL,COALESCE(h.earliest_ts,0),EXISTS (SELECT 1 FROM catalog_home_release_sources hsrc WHERE hsrc.key=requested.key)"
+			home = "h.key IS NOT NULL,COALESCE(h.earliest_ts,0),EXISTS (SELECT 1 FROM catalog_home_release_sources hsrc WHERE hsrc.key=requested.key LIMIT 1 OFFSET 0)"
 			join = " LEFT JOIN catalog_home_release h ON h.key=requested.key AND h.checked=1"
 			where = ""
 		}

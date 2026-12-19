@@ -114,7 +114,7 @@ func (c *Catalog) childVisibilityCondsOn(p *core.Filter, e childCols) ([]string,
 			folded[i] = strings.ToLower(strings.TrimSpace(v))
 		}
 		pred, fArgs := store.FoldInSQL(d, "TRIM(cv."+part.column+")", folded)
-		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND "+pred+")")
+		conds = append(conds, "NOT EXISTS (SELECT 1 FROM "+part.table+" cv WHERE cv.key="+e.key+" AND "+pred+" LIMIT 1 OFFSET 0)")
 		args = append(args, fArgs...)
 	}
 	return conds, args

@@ -29,7 +29,7 @@ func OwnerCollectionMatchSQL(d store.Dialect, keySQL string, labels []string) (s
 	return `EXISTS (
 		SELECT 1 FROM collections_members cm JOIN collections_specs cs ON cs.id=cm.spec_id
 		WHERE cm.key=` + keySQL + ` AND cm.shared=1
-		AND cs.owner_user_id=0 AND cs.builtin=0 AND ` + match + ")", args
+		AND cs.owner_user_id=0 AND cs.builtin=0 AND ` + match + " LIMIT 1 OFFSET 0)", args
 }
 
 func collectionMatchSQL(d store.Dialect, name string, labels []string) (string, []any) {
@@ -89,5 +89,5 @@ func OwnerTagMatchSQL(keys []string, labels []string) (string, []any) {
 	for _, label := range labels {
 		args = append(args, strings.ToLower(strings.TrimSpace(label)))
 	}
-	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + ")", args
+	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + " LIMIT 1 OFFSET 0)", args
 }

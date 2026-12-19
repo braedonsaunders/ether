@@ -294,7 +294,7 @@ func TestStoredSearchUsesFrequencyOnlyWhenTheScopeAdmitsEveryPosting(t *testing.
 	scope := []core.Filter{{Type: core.TypeMovie}}
 	var count core.CanonicalSearchPage
 	frequency, err := c.readStoredFrequencyTotal(ctx, countArms, nil, scope, &count)
-	if err != nil || frequency.coverage != "s:alpha" || count.Total != 2 || count.ExactTitlePrefix != 1 {
+	if err != nil || frequency.coverage != "v:alpha" || count.Total != 2 || count.ExactTitlePrefix != 1 {
 		t.Fatalf("unrestricted scope: frequency = %+v, count = %+v, error = %v", frequency, count, err)
 	}
 	scope[0].ExcludeKeys = []core.RatingKey{first}
@@ -343,4 +343,144 @@ func TestStoredFrequencyAppliesAliasAndReleaseTransitions(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(1)
+}
+
+func TestStoredPostingsCompactFootprintAndDistinctSpellings(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-24 * time.Hour)
+	triple := core.MovieKey(12400)
+	peer := core.MovieKey(12401)
+	if err := c.upsertMany(ctx, []core.Title{
+		{
+			Key:           triple,
+			Type:          core.TypeMovie,
+			Title:         "The Big Bang Theory",
+			OriginalTitle: "Big Bang Chronicles",
+			EnglishTitle:  "The Big Bang International",
+			Released:      released,
+		},
+		{
+			Key:      peer,
+			Type:     core.TypeMovie,
+			Title:    "Bang",
+			Released: released,
+		},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	var postings, longPrefixes int
+	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN substr(gram,1,2) IN ('w:','h:') AND length(gram)>5 THEN 1 END) FROM catalog_search_postings WHERE key=?`, triple).Scan(&postings, &longPrefixes); err != nil {
+		t.Fatal(err)
+	}
+	if postings == 0 || postings > 40 || longPrefixes != 0 {
+		t.Fatalf("3-name movie postings = %d (long prefixes = %d), want compact set <= 40 with zero >3-char edge prefixes", postings, longPrefixes)
+	}
+	var badSpellings int
+	if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_spellings s WHERE NOT EXISTS (SELECT 1 FROM catalog_search_frequency f WHERE f.gram='v:'||s.word)`).Scan(&badSpellings); err != nil {
+		t.Fatal(err)
+	}
+	if badSpellings != 0 {
+		t.Fatalf("spellings contain %d non-vocabulary entries", badSpellings)
+	}
+}
+
+func TestStoredPostingsSkipWithinBandPopularityUpdatesAndCrossBands(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-24 * time.Hour)
+	first, second := core.MovieKey(12501), core.MovieKey(12502)
+	if quantizeSearchImpactBand(10, 100) != quantizeSearchImpactBand(15, 100) {
+		t.Fatal("expected popularity 10 and 15 at 100 votes to share a quantized band")
+	}
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: first, Type: core.TypeMovie, Title: "Supernova", Released: released, Popularity: 10, VoteCount: 100},
+		{Key: second, Type: core.TypeMovie, Title: "Supernova", Released: released, Popularity: 12, VoteCount: 100},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `
+		CREATE TEMP TABLE posting_write_tally(updates INTEGER NOT NULL);
+		INSERT INTO posting_write_tally(updates) VALUES (0);
+		CREATE TEMP TRIGGER tally_posting_updates AFTER UPDATE ON catalog_search_postings BEGIN
+			UPDATE posting_write_tally SET updates = updates + 1;
+		END;
+	`); err != nil {
+		t.Fatal(err)
+	}
+	// Within-band daily popularity update must perform zero posting writes while
+	// still flipping the live final tie-break order from catalog_titles.
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET popularity=15 WHERE key=?`, first); err != nil {
+		t.Fatal(err)
+	}
+	var updates int
+	if err := c.db.QueryRowContext(ctx, `SELECT updates FROM posting_write_tally`).Scan(&updates); err != nil {
+		t.Fatal(err)
+	}
+	if updates != 0 {
+		t.Fatalf("within-band popularity update rewrote %d posting rows, want 0", updates)
+	}
+	types := []core.MediaType{core.TypeMovie}
+	scope := []core.Filter{{Type: core.TypeMovie}}
+	page, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "supernova", types, scope, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
+	if err != nil || len(page.Items) != 2 || page.Items[0].Key != first || page.Items[1].Key != second {
+		t.Fatalf("live tie-break after within-band popularity change = %+v, error = %v", page, err)
+	}
+	// Crossing an impact band updates stored band metadata cleanly.
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET vote_count=50000, popularity=250 WHERE key=?`, second); err != nil {
+		t.Fatal(err)
+	}
+	var band int64
+	if err := c.db.QueryRowContext(ctx, `SELECT band FROM catalog_search_postings WHERE key=? AND gram='v:supernova'`, second).Scan(&band); err != nil {
+		t.Fatal(err)
+	}
+	if want := quantizeSearchImpactBand(250, 50000); band != want || updates != 0 && band <= quantizeSearchImpactBand(12, 100) {
+		t.Fatalf("band after crossing = %d, want %d", band, want)
+	}
+}
+
+func TestStoredSearchBTreePrefixAndRestrictedBigBangAdmission(t *testing.T) {
+	c := newChunkTestCatalog(t)
+	ctx := t.Context()
+	released := c.now().Add(-72 * time.Hour)
+	interstellar := core.MovieKey(12600)
+	pgMovie := core.MovieKey(12601)
+	rMovie := core.MovieKey(12602)
+	show := core.ShowKey(12610)
+	season := core.SeasonKey(12610, 1)
+	episode := core.EpisodeKey(12610, 1, 1)
+	if err := c.upsertMany(ctx, []core.Title{
+		{Key: interstellar, Type: core.TypeMovie, Title: "Interstellar", ContentRating: "PG-13", Released: released, Popularity: 80, VoteCount: 20000},
+		{Key: pgMovie, Type: core.TypeMovie, Title: "Big Bang Adventure", ContentRating: "PG", Released: released, Popularity: 30, VoteCount: 500},
+		{Key: rMovie, Type: core.TypeMovie, Title: "Big Bang Noir", ContentRating: "R", Released: released, Popularity: 90, VoteCount: 5000},
+		{Key: show, Type: core.TypeShow, Title: "The Big Bang Theory", ContentRating: "TV-PG", Released: released, Popularity: 120, VoteCount: 15000},
+		{Key: season, ShowKey: show, Type: core.TypeSeason, Title: "Big Bang Season 1", Season: 1, ChildCount: 1, ContentRating: "TV-PG", Released: released},
+		{Key: episode, ShowKey: show, Type: core.TypeEpisode, Title: "The Big Bang Hypothesis", Season: 1, Episode: 1, ContentRating: "TV-PG", Released: released},
+	}, upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	movieTypes := []core.MediaType{core.TypeMovie}
+	prefixPage, _, err := c.StoredRootSearchPage(core.WithSearchLocalOnly(ctx), "interstel", movieTypes, []core.Filter{{Type: core.TypeMovie}}, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
+	if err != nil || prefixPage.Total != 1 || len(prefixPage.Items) != 1 || prefixPage.Items[0].Key != interstellar {
+		t.Fatalf("4+ rune B-tree prefix page = %+v, error = %v", prefixPage, err)
+	}
+
+	viewerCtx := core.WithSearchLocalOnly(core.WithCatalogViewer(ctx, &core.User{ID: 7, MaxContentRating: "PG-13"}))
+	types := []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
+	filters := []core.Filter{
+		{Type: core.TypeMovie, MaxContentRating: "PG-13", ExcludeGenres: []string{"Horror"}},
+		{Type: core.TypeShow, MaxContentRating: "PG-13", ExcludeGenres: []string{"Horror"}},
+		{Type: core.TypeSeason, MaxContentRating: "PG-13", ExcludeGenres: []string{"Horror"}},
+		{Type: core.TypeEpisode, MaxContentRating: "PG-13", ExcludeGenres: []string{"Horror"}, SearchRegularEpisodes: true},
+	}
+	page, _, err := c.StoredRootSearchPage(viewerCtx, "big bang", types, filters, core.SearchPageOrder{}, 0, 10, nil, nil, nil, nil)
+	if err != nil || page.Total != 4 || len(page.Items) != 4 {
+		t.Fatalf("restricted 'big bang' page = %+v, error = %v; want 4 admitted items (movie, show, season, episode)", page, err)
+	}
+	for _, item := range page.Items {
+		if item.Key == rMovie {
+			t.Fatalf("restricted viewer admitted R-rated movie %v", rMovie)
+		}
+	}
 }

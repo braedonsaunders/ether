@@ -16,14 +16,35 @@ import (
 
 // searchRootAdmission compiles the ordinary catalogue predicates against a
 // key-driven relation of search hits. A root can match any granted library.
+// Grouping clauses by t.type in a CASE expression ensures each candidate only
+// evaluates its own media type's subqueries rather than a cross-type OR.
 func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter, rankedKey string) (string, []any, error) {
 	if len(filters) == 0 {
 		return "1=0", nil, nil
 	}
 	cfg, now := c.config(), c.now().Unix()
-	var alternatives []string
-	var args []any
-	for _, requested := range filters {
+	type typeBucket struct {
+		typ     core.MediaType
+		clauses []string
+		args    []any
+	}
+	order := []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode}
+	buckets := make([]typeBucket, len(order))
+	for i, typ := range order {
+		buckets[i].typ = typ
+	}
+	bucketIndex := func(typ core.MediaType) int {
+		for i, candidate := range order {
+			if candidate == typ {
+				return i
+			}
+		}
+		return -1
+	}
+	var fallbackClauses []string
+	var fallbackArgs []any
+
+	addFilter := func(requested core.Filter) error {
 		f := c.viewerPaging(ctx, requested)
 		f.SearchVisibility = true
 		f.SearchRestricted = core.CatalogViewerRestricted(ctx)
@@ -31,11 +52,12 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 		case core.TypeEpisode, core.TypeSeason:
 			condition, values, err := c.searchChildAdmission(f, rankedKey)
 			if err != nil {
-				return "", nil, err
+				return err
 			}
-			alternatives = append(alternatives, condition)
-			args = append(args, values...)
-			continue
+			idx := bucketIndex(f.Type)
+			buckets[idx].clauses = append(buckets[idx].clauses, condition)
+			buckets[idx].args = append(buckets[idx].args, values...)
+			return nil
 		}
 		// Search credit-name conditions use the displayed credit. Browse's
 		// person-wide name index can admit credits under other names.
@@ -46,7 +68,7 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 		}
 		where, values, err := c.browseWhereForCandidates(f, false, browseAllTiers, cfg, now, false, true)
 		if err != nil {
-			return "", nil, err
+			return err
 		}
 		conds := []string{where}
 		for _, credit := range credits {
@@ -56,14 +78,88 @@ func (c *Catalog) searchRootAdmission(ctx context.Context, filters []core.Filter
 				values = append(values, bind...)
 			}
 		}
-		alternatives = append(alternatives, "("+strings.Join(conds, " AND ")+")")
-		args = append(args, values...)
+		clause := "(" + strings.Join(conds, " AND ") + ")"
+		if idx := bucketIndex(f.Type); idx >= 0 {
+			buckets[idx].clauses = append(buckets[idx].clauses, clause)
+			buckets[idx].args = append(buckets[idx].args, values...)
+		} else {
+			fallbackClauses = append(fallbackClauses, clause)
+			fallbackArgs = append(fallbackArgs, values...)
+		}
+		return nil
 	}
-	return "t.adult=0 AND " + searchWithoutAlias("t.key") + " AND (" + strings.Join(alternatives, " OR ") + ")", args, nil
+
+	for _, requested := range filters {
+		if requested.Type == "" {
+			movie := requested
+			movie.Type = core.TypeMovie
+			if err := addFilter(movie); err != nil {
+				return "", nil, err
+			}
+			show := requested
+			show.Type = core.TypeShow
+			if err := addFilter(show); err != nil {
+				return "", nil, err
+			}
+			continue
+		}
+		if err := addFilter(requested); err != nil {
+			return "", nil, err
+		}
+	}
+
+	var active []typeBucket
+	for _, b := range buckets {
+		if len(b.clauses) > 0 {
+			active = append(active, b)
+		}
+	}
+	if len(active) == 0 && len(fallbackClauses) == 0 {
+		return "1=0", nil, nil
+	}
+
+	prefix := "t.adult=0"
+	if store.DialectOf(c.db) == store.Postgres {
+		prefix += " AND CAST(t.key AS NUMERIC)>0"
+	}
+	prefix += " AND " + searchWithoutAlias("t.key")
+
+	var args []any
+	var body string
+	if len(active) == 1 && len(fallbackClauses) == 0 {
+		b := active[0]
+		body = "t.type='" + string(b.typ) + "' AND (" + strings.Join(b.clauses, " OR ") + ")"
+		args = append(args, b.args...)
+	} else if len(fallbackClauses) == 0 {
+		var sb strings.Builder
+		sb.WriteString("CASE t.type")
+		for _, b := range active {
+			sb.WriteString(" WHEN '")
+			sb.WriteString(string(b.typ))
+			sb.WriteString("' THEN CASE WHEN ")
+			sb.WriteString(strings.Join(b.clauses, " OR "))
+			sb.WriteString(" THEN 1 ELSE 0 END")
+			args = append(args, b.args...)
+		}
+		sb.WriteString(" ELSE 0 END=1")
+		body = sb.String()
+	} else {
+		var parts []string
+		for _, b := range active {
+			parts = append(parts, "(t.type='"+string(b.typ)+"' AND ("+strings.Join(b.clauses, " OR ")+"))")
+			args = append(args, b.args...)
+		}
+		parts = append(parts, fallbackClauses...)
+		args = append(args, fallbackArgs...)
+		body = "(" + strings.Join(parts, " OR ") + ")"
+	}
+	return prefix + " AND " + body, args, nil
 }
 
 // searchChildAdmission uses the same parent split, inherited visibility,
-// source membership and child watch-state compiler as episode/season browse.
+// source membership and child watch-state compiler as episode/season browse,
+// compiled as correlated point probes (LIMIT 1 OFFSET 0) against the child key
+// and its parent show_key.
 func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string, []any, error) {
 	if f.ChildVisibility == nil {
 		policy := f
@@ -74,16 +170,19 @@ func (c *Catalog) searchChildAdmission(f core.Filter, rankedKey string) (string,
 	var args []any
 	var err error
 	if f.Type == core.TypeEpisode {
-		where, args, err = c.storedEpisodesWhere(f)
+		where, args, err = c.storedEpisodesProbeWhere(f)
 	} else {
 		alias = "s"
-		where, args, err = c.storedSeasonsWhere(f, false)
+		where, args, err = c.storedSeasonsWhere(f, true)
 	}
 	if err != nil {
 		return "", nil, err
 	}
-	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " WHERE " + alias + ".key=" + rankedKey +
-		" AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=" + alias + ".show_key AND " + where + "))", args, nil
+	head := alias + ".key=" + rankedKey
+	if store.DialectOf(c.db) == store.Postgres {
+		head += " AND " + alias + ".adult=0 AND CAST(" + alias + ".key AS NUMERIC)>0"
+	}
+	return "EXISTS (SELECT 1 FROM catalog_titles " + alias + " WHERE " + head + " AND " + where + " LIMIT 1 OFFSET 0)", args, nil
 }
 
 func (c *Catalog) searchRootKeySourceSQL() string {
@@ -133,6 +232,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			return page, err
 		}
 	}
+	hasCredits := credits != ""
 	storedArms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
 	countArms := consolidateSingleTermPostings(parseSearchQuery(query), storedArms)
 	storedSource := renderStoredPostingRanks(countArms, "", nil, 0, true)
@@ -180,6 +280,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		return prefix, bind
 	}
 	prefix, args := rankSQL(storedSource)
+	nativeAdmitted := false
 	setPageRank := func(bounded bool) {
 		if len(storedArms) == 0 {
 			return
@@ -192,12 +293,17 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			window = postingPagePrefix(offset, limit)
 		}
 		prefix, args = rankSQL(renderStoredPostingRanks(storedArms, postingPolicy, postingPolicyArgs, window, false))
+		nativeAdmitted = credits == "" && episodeParents.sql == "" && len(keys) == 0
 	}
-	nativeMatch := " FROM ranks r JOIN catalog_titles t ON t.key=r.key WHERE " + where
+	nativeJoin := " FROM ranks r JOIN catalog_titles t ON t.key=r.key"
 	now := c.now()
-	admitted := func(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string) string {
-		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score,t.popularity," + sortNumber +
-			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year,CAST(0 AS BIGINT) AS collection_library" + nativeMatch
+	admitted := func(popularity, sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinity string, applyPolicy bool) string {
+		nativeFrom := nativeJoin
+		if applyPolicy {
+			nativeFrom += " WHERE " + where
+		}
+		union := "SELECT t.key,r.name_rank,r.native_score,r.credit_score," + popularity + " AS popularity," + sortNumber +
+			" AS sort_num," + sortSecondary + " AS sort_secondary," + sortTitle + " AS sort_title," + sortTitleSecondary + " AS sort_title_secondary," + affinity + " AS affinity,r.credit_ceiling,t.year AS year,CAST(0 AS BIGINT) AS collection_library" + nativeFrom
 		if len(pluginRanks) > 0 {
 			var sources []string
 			for _, source := range pluginRanks {
@@ -250,7 +356,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 	}
 	if anchor != 0 && leading == nil {
 		setPageRank(false)
-		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
 		}
@@ -302,7 +408,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 			countArgs = append(countArgs, bound...)
 			dest = append(dest, &matchedLive)
 		}
-		if err := db.QueryRowContext(ctx, admitted("0.0", "0", "''", "''", "0")+countSQL+match, countArgs...).Scan(dest...); err != nil {
+		if err := db.QueryRowContext(ctx, admitted("CAST(0 AS DOUBLE PRECISION)", "0.0", "0", "''", "''", "0", true)+countSQL+match, countArgs...).Scan(dest...); err != nil {
 			return page, err
 		}
 		page.Total += count
@@ -345,7 +451,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 				return page, err
 			}
 			setPageRank(false)
-			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+			scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 			if err != nil {
 				return page, err
 			}
@@ -357,7 +463,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 
 	if anchor != 0 {
 		setPageRank(false)
-		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+		scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 		if err != nil {
 			return page, err
 		}
@@ -371,7 +477,7 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 		sqlOffset, sqlLimit = 0, limit+min(max(0, offset), math.MaxInt-limit)
 	}
 	setPageRank(true)
-	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, args, policyArgs, pluginRanks)
+	scoredSQL, bind, err := c.storedSearchScored(ctx, order, now, pivot, admitted, nativeAdmitted, hasCredits, args, policyArgs, pluginRanks)
 	if err != nil {
 		return page, err
 	}
@@ -416,19 +522,23 @@ func (c *Catalog) readSearchRootPage(ctx context.Context, query string, keys []c
 }
 
 func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageOrder, now time.Time, pivot int64,
-	admitted func(string, string, string, string, string) string, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
+	admitted func(string, string, string, string, string, string, bool) string, nativeAdmitted, hasCredits bool, args, policyArgs []any, pluginRanks []core.StoredPluginSearchRank,
 ) (string, []any, error) {
 	viewer := int64(0)
 	if core.SearchAffinity(ctx) != nil {
 		viewer = core.CatalogViewerID(ctx)
 	}
-	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
 	nativeAffinity := `CASE WHEN native_score<=0 THEN 0 ELSE CASE affinity WHEN 2 THEN 0.06 WHEN 1 THEN 0.04 ELSE 0 END END`
-	if arms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm); len(arms) > 0 {
+	arms, _ := ctx.Value(storedLexemeSourceKey{}).([]storedPostingArm)
+	if len(arms) > 0 {
 		// Impact ranks are the index order. Viewer affinity still applies
 		// to credited and live results as those sources are merged.
 		nativeAffinity = "0"
+		if !hasCredits {
+			viewer = 0
+		}
 	}
+	affinitySQL, affinityArgs := searchPageAffinitySQL(viewer)
 	score := `CASE WHEN native_score IS NULL THEN credited WHEN eligible_credit_score IS NULL THEN native
 		WHEN native>credited THEN native ELSE credited END`
 	minimum := "MIN"
@@ -442,7 +552,7 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 	if order.Sort == core.SortRandom {
 		sortNumber = fmt.Sprintf("((%s)-%d+%d)%%%d", sortNumber, randomPivot(pivot, order.Desc), shuffleRange, shuffleRange)
 	}
-	scoredSQL := admitted(sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL) + `, scored AS (
+	scoredSQL := admitted("t.popularity", sortNumber, sortSecondary, sortTitle, sortTitleSecondary, affinitySQL, !nativeAdmitted) + `, scored AS (
 			SELECT key,name_rank,popularity,native_score,eligible_credit_score,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,
 			native_score+` + nativeAffinity + ` AS native,
 			CASE WHEN eligible_credit_score IS NOT NULL THEN ` + minimum + `(credit_ceiling,
@@ -451,14 +561,17 @@ func (c *Catalog) storedSearchScored(ctx context.Context, order core.SearchPageO
 		), stored_scored AS (
 			SELECT key,name_rank,popularity,sort_num,sort_secondary,sort_title,sort_title_secondary,collection_library,` + score + ` AS score FROM scored
 		) `
-	args = append(args, sortArgs...)
-	args = append(args, affinityArgs...)
-	args = append(args, policyArgs...)
+	bind := slices.Clone(args)
+	bind = append(bind, sortArgs...)
+	bind = append(bind, affinityArgs...)
+	if !nativeAdmitted {
+		bind = append(bind, policyArgs...)
+	}
 	for _, source := range pluginRanks {
-		args = append(args, source.Args...)
+		bind = append(bind, source.Args...)
 	}
 
-	return scoredSQL, args, nil
+	return scoredSQL, bind, nil
 }
 
 func (c *Catalog) hydrateSearchRanks(ctx context.Context, query string, page core.CanonicalSearchPage, ranked []rootSearchRank) (core.CanonicalSearchPage, error) {
@@ -678,7 +791,7 @@ func searchPageAffinitySQL(viewer int64) (string, []any) {
 			AND %s%s
 			UNION ALL
 			SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
-			WHERE t.type='show' AND a.show_key=t.key AND a.kind=%d AND %s%s)`,
+			WHERE t.type='show' AND a.show_key=t.key AND a.kind=%d AND %s%s LIMIT 1 OFFSET 0)`,
 			packedShow, episodeStart, episodeStart, episodeStride,
 			touched, filter, core.KindEpisode, touched, filter)
 	}

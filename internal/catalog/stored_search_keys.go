@@ -595,7 +595,7 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 		gramPred, gramBind := arm.gramWhere("p")
 		tailWhere := []string{kind + " IN (" + arm.kinds + ")"}
 		var tailArgs []any
-		if !count {
+		if !count && visible == "" {
 			tailWhere = append(tailWhere, "t.adult=0", searchWithoutAlias("t.key"))
 		}
 		if arm.where != "" {
