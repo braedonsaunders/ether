@@ -117,7 +117,7 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 			item.order = manualAired
 		} else if item.order.Source == "" {
 			if batch != nil {
-				item.order = normalizeLibraryEpisodeOrder(&item.title, defaults[item.title.Key]).LibraryDefault
+				item.order = c.normalizeLibraryEpisodeOrder(&item.title, defaults[item.title.Key]).LibraryDefault
 			} else {
 				cfg, err := c.episodeLibraryDefault(ctx, &item.title)
 				if err != nil {

@@ -129,8 +129,15 @@ func (a *App) libraryMetadataSource(ctx context.Context, title *core.Title) (cor
 
 func (a *App) libraryEpisodeOrder(ctx context.Context, show *core.Title) (catalog.EffectiveEpisodeOrder, error) {
 	lib, err := a.metadataLibrary(ctx, show)
-	if err != nil || lib.ID == 0 {
+	if err != nil {
 		return catalog.EffectiveEpisodeOrder{}, err
+	}
+	if lib.ID == 0 {
+		// No library claims the show (search, discovery and watch-sync
+		// contexts resolve shows outside libraries). Resolve through the
+		// server's configured default source instead of leaving the
+		// order unset, so every context follows the same setup.
+		return a.episodeOrderForLibrary(core.Library{MediaType: core.TypeShow}), nil
 	}
 	return a.episodeOrderForLibrary(lib), nil
 }
@@ -143,6 +150,11 @@ func (a *App) libraryEpisodeOrders(ctx context.Context, titles []core.Title) (ma
 	out := make(map[core.RatingKey]catalog.EffectiveEpisodeOrder, len(libs))
 	for key, lib := range libs {
 		out[key] = a.episodeOrderForLibrary(lib)
+	}
+	for _, title := range titles {
+		if _, claimed := out[title.Key]; !claimed {
+			out[title.Key] = a.episodeOrderForLibrary(core.Library{MediaType: core.TypeShow})
+		}
 	}
 	return out, nil
 }

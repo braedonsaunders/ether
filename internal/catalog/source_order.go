@@ -157,6 +157,26 @@ func (c *Catalog) EffectiveEpisodeOrder(ctx context.Context, show core.RatingKey
 	return c.effectiveEpisodeOrder(ctx, t)
 }
 
+// effectiveEpisodeOrder is the one ordering resolver every consumer reads
+// through (season and episode lists in every frontend, watch state and
+// Next Up successors, release matching, and watch-sync mapping). The order
+// for a show is resolved from the server's own metadata setup, never from a
+// hard-coded provider:
+//
+//  1. a manual show always uses its manual aired order;
+//  2. a per-show override stored in catalog_episode_order (owner choice for
+//     that show, validated against the chosen source's declared orders);
+//  3. the library default: the metadata source configured for the first
+//     library containing the show (app.libraryEpisodeOrder), with that
+//     source's aired order;
+//  4. the server default: the first configured metadata source, in
+//     registration order, that serves shows in aired order and can identify
+//     this show from its stored external ids;
+//  5. TMDB aired order, the canonical mirror's own order.
+//
+// Viewer episode-group preferences (episodeorder_preferences) are a
+// presentation layer on top of this order; they never change canonical
+// identity or release coordinates.
 func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
 	if show.ManualType == "show" {
 		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
@@ -198,10 +218,10 @@ func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (
 			return selected, err
 		}
 	}
-	return normalizeLibraryEpisodeOrder(show, selected), nil
+	return c.normalizeLibraryEpisodeOrder(show, selected), nil
 }
 
-func normalizeLibraryEpisodeOrder(show *core.Title, selected EffectiveEpisodeOrder) EffectiveEpisodeOrder {
+func (c *Catalog) normalizeLibraryEpisodeOrder(show *core.Title, selected EffectiveEpisodeOrder) EffectiveEpisodeOrder {
 	if show.ManualType == "show" {
 		selected.LibraryDefault = manualAired
 		return selected
@@ -210,12 +230,36 @@ func normalizeLibraryEpisodeOrder(show *core.Title, selected EffectiveEpisodeOrd
 		selected.LibraryDefault = selected.Order
 	}
 	if selected.LibraryDefault.Source == "" {
-		selected.LibraryDefault = tmdbAired
+		selected.LibraryDefault = c.serverEpisodeOrder(show)
 	}
 	if show.IDs.TMDB == 0 && show.IDs.TVDB > 0 && selected.LibraryDefault == tmdbAired && (show.Key.Allocated() || selected.LibraryID == 0) {
 		selected.LibraryDefault.Source = core.MetadataTVDB
 	}
 	return selected
+}
+
+// serverEpisodeOrder is resolver step 4: the first configured metadata
+// source, in registration order, that serves shows in aired order and can
+// identify this show from its stored external ids. It applies only when no
+// library or override has chosen an order, so a server whose only configured
+// show source is TVDB (or a plugin source) does not silently fall back to an
+// unconfigured TMDB. Sources whose external-id lookup semantics are unknown
+// here are not guessed at; providerShow verifies identity strictly before
+// any order rows are fetched.
+func (c *Catalog) serverEpisodeOrder(show *core.Title) core.EpisodeOrder {
+	if show.IDs.TMDB == 0 && show.IDs.TVDB == 0 && show.IDs.IMDB == "" {
+		return tmdbAired
+	}
+	for _, source := range c.metadataSources.Configured() {
+		if source.ID() != core.MetadataTMDB && source.ID() != core.MetadataTVDB {
+			continue
+		}
+		if !source.Capabilities().Shows || !validSourceOrder(source, core.OrderAired) {
+			continue
+		}
+		return core.EpisodeOrder{Source: source.ID(), Kind: core.OrderAired}
+	}
+	return tmdbAired
 }
 
 func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) error {
