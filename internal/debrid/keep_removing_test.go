@@ -267,7 +267,7 @@ func TestKeepRemovingUsesIndex(t *testing.T) {
 			db := store.OpenTest(t)
 			ctx := t.Context()
 			if from == "upgrade" {
-				for _, q := range []string{`DROP INDEX IF EXISTS debrid_claims_removing`, `DELETE FROM schema_migrations WHERE component='debrid' AND version=12`} {
+				for _, q := range []string{`DROP INDEX IF EXISTS debrid_claims_removing`, `DROP INDEX IF EXISTS debrid_claims_queued`, `DELETE FROM schema_migrations WHERE component='debrid' AND version=12`} {
 					if _, err := db.ExecContext(ctx, q); err != nil {
 						t.Fatal(err)
 					}
@@ -321,6 +321,40 @@ func TestKeepRemovingUsesIndex(t *testing.T) {
 				t.Fatalf("%d records, %v; want 3", n, err)
 			}
 		})
+	}
+}
+
+// Step 12's indexes are built after the server listens, so every read they
+// serve must be correct before they exist: with both dropped, removing
+// records are paged and settled, and a queued entry's started removal is
+// found by its queue id, exactly as with them.
+func TestKeepReadsWithoutStep12Indexes(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx := t.Context()
+	for _, q := range []string{`DROP INDEX debrid_claims_removing`, `DROP INDEX debrid_claims_queued`} {
+		if _, err := db.ExecContext(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, requests := recoveryService(t, db, map[string]lookupAnswer{"/torrents/info/2": {404, `{"error":"unknown_ressource","error_code":7}`}})
+	acct := s.entryByID("rd").accountFP()
+	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	clock := func(context.Context) (time.Time, error) { return now, nil }
+	insertClaim(t, db, removingClaim{id: "a-gone", provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash,
+		install: claimTestInstall, itemKind: itemTorrent, item: "2", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
+	insertClaim(t, db, removingClaim{id: "b-queued", provider: "tb", kind: config.DebridTorBox, account: acct, hash: testHash,
+		install: "another", itemKind: itemQueued, state: removeStarting, started: now.UnixMilli()})
+	if _, err := db.ExecContext(ctx, `UPDATE debrid_claims SET alt_id='77' WHERE claim_id='b-queued'`); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.RecoverKeepRemovals(ctx, clock, "", 10)
+	if err != nil || page.Removed != 1 || fmt.Sprint(requests()) != "[GET /torrents/info/2]" {
+		t.Fatalf("page %+v, %v", page, err)
+	}
+	for id, want := range map[string]bool{"77": true, "78": false} {
+		if got, err := s.RemovalStarted(ctx, acct, id); err != nil || got != want {
+			t.Errorf("RemovalStarted(queue id %s) = %v, %v; want %v", id, got, err, want)
+		}
 	}
 }
 

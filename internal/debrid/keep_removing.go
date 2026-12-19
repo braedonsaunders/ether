@@ -13,8 +13,13 @@ import (
 // Removing records a delete may have left from, read and settled for Keep
 // (the decision that wrote one stopped before its answer was recorded).
 
+// Step 12 holds plain indexes only, so it is built after the server
+// listens: on PostgreSQL by the deferred index builder (it is on its list),
+// on SQLite by the upgrade's index-only path where that path exists. Every
+// read below is correct, only slower, while an index is missing.
 func init() {
-	store.Register("debrid", 12, `CREATE INDEX debrid_claims_removing ON debrid_claims(claim_id) WHERE `+keepRemovingRows+`;`)
+	store.Register("debrid", 12, `CREATE INDEX debrid_claims_removing ON debrid_claims(claim_id) WHERE `+keepRemovingRows+`;
+CREATE INDEX debrid_claims_queued ON debrid_claims(account_fp, alt_id, item_kind, item_id) WHERE `+removalQueuedRows+`;`)
 }
 
 // keepRemovingRows is a removing record, spelled with literals as the
