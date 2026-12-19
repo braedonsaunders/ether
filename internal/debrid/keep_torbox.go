@@ -97,6 +97,25 @@ func keepTorBoxState(r tbTorrent) ObservedState {
 	return ObservedUnknown
 }
 
+// keepQueueLimit is the explicit size of Keep's queue read, the page size
+// of its list read. Whether getqueued honours a limit is not measured, so an
+// answer of that many rows or more is never taken as the whole queue.
+const keepQueueLimit = 1000
+
+// keepQueue is Keep's one read of the TorBox queue: get (its method and
+// reply) with the queue's path and query, decoded by keepTorBoxQueue.
+func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]tbQueued, error) {
+	get.path = "/queued/getqueued"
+	get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}, "limit": {strconv.Itoa(keepQueueLimit)}}
+	data, err := p.do(ctx, get)
+	if err != nil {
+		return nil, err
+	}
+	return keepTorBoxQueue(data)
+}
+
+// keepTorBoxQueue decodes a queue answer. A full page (the limit or more)
+// keeps its rows and is incomplete.
 func keepTorBoxQueue(data []byte) ([]tbQueued, error) {
 	if data == nil {
 		return nil, ErrListIncomplete // an answer without its data field
@@ -107,6 +126,9 @@ func keepTorBoxQueue(data []byte) ([]tbQueued, error) {
 	}
 	if len(rows) == 0 && bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
 		return nil, ErrListIncomplete
+	}
+	if len(rows) >= keepQueueLimit {
+		return rows, ErrListIncomplete
 	}
 	return rows, nil
 }

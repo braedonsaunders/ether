@@ -227,14 +227,9 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		// admitted after the list's, so the order and the row bound are the
 		// list's first. A queued transfer exists only in getqueued; its id
 		// is a namespace of its own. A real error on either read ends the
-		// listing so its retry time survives.
-		get.path = "/queued/getqueued"
-		get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}}
-		data, err := p.do(ctx, get)
-		if err != nil {
-			return err
-		}
-		queued, queueErr := keepTorBoxQueue(data)
+		// listing so its retry time survives. A full queue page keeps its
+		// rows but is not the whole queue: QueueRead stays false.
+		queued, queueErr := p.keepQueue(ctx, get)
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
