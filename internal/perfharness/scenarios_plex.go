@@ -46,7 +46,7 @@ func plexLibrarySteps(page string) []Step {
 		{Name: "movies country filter list", Class: classBrowse, Path: "/library/sections/{movieSection}/country?type=1"},
 		// Franchises: the section's collection listing, one franchise and
 		// its titles.
-		{Name: "movies collections type=18", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=18&X-Plex-Container-Start=0&X-Plex-Container-Size=50", Discover: func(vars map[string]string, body []byte) {
+		{Name: "movies collections type=18", Class: classBrowse, RowsBound: movieCollectionsRowsBound, Path: "/library/sections/{movieSection}/all?type=18&X-Plex-Container-Start=0&X-Plex-Container-Size=50", Discover: func(vars map[string]string, body []byte) {
 			discoverPlexItem("collectionKey", "collection")(vars, body)
 			setOnce(vars, "collectionId", vars["collectionKey"])
 		}},

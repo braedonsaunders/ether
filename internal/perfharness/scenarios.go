@@ -44,6 +44,17 @@ const searchRowsBound = 1500
 // must not grow with the plugin library or the collection.
 const showCollectionsRowsBound = 1000
 
+// movieCollectionsRowsBound caps a Movies library's collection listing,
+// including the owner's cold pass with no collection membership cached. The
+// fixture's mixed collection holds only plugin clips, so the Movies section
+// of it is empty; the cold pass once read its whole membership to find that
+// out (5,113 member rows on the small library, about 51k on the large). A
+// card needs its section's released prefix and count, so the listing reads
+// its specs, a bounded art prefix per card and one count row each (about
+// 430 rows for Vela's 100-card page, 120 for Plex's 50), however large any
+// collection grows.
+const movieCollectionsRowsBound = 1000
+
 type Step struct {
 	Name  string
 	Class string
@@ -854,7 +865,7 @@ func vela() Client {
 			{Name: "bootstrap", Class: classHome, Path: "/bootstrap"},
 			{Name: "libraries", Class: classHome, Path: "/libraries", Discover: discoverVelaLibraries},
 			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100"},
-			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
+			{Name: "library movies collections", Class: classBrowse, RowsBound: movieCollectionsRowsBound, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},
 			{Name: "library shows collections", Class: classBrowse, RowsBound: showCollectionsRowsBound, Path: "/libraries/{seriesLibrary}/collections?limit=100"},
 		},
