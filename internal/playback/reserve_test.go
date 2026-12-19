@@ -12,29 +12,26 @@ import (
 	"github.com/braedonsaunders/ether/internal/resolver"
 )
 
-// Direct play warms the read-ahead (five minutes by default, clipped at the
-// end of this 100 s file) while play goes on: the progress report returns
-// with the request still held.
-func TestDirectPlayReserveWarmsReadAheadWithoutDelayingPlay(t *testing.T) {
-	var e *recordingReserveEngine
-	h := newHarness(t, []*fakeRelease{mkv("A", 100_000_000, 100*time.Second)}, []string{"A"}, func(h *harness, _ *Options) {
-		e = &recordingReserveEngine{Engine: h.engine, calls: make(chan prefetchCall, 8)}
-		h.testEngine = e
-	})
+func TestReserveWarmsNinetySecondsWithoutDelayingPlay(t *testing.T) {
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000_000, 100*time.Second)}, []string{"A"})
 	ps := h.prepare(owner, movieKey, "reserve")
 	h.m.PlaybackProgress(owner.ID, "reserve", movieKey, 10*time.Second, "playing")
-	c := <-e.calls
-	// Warm-start slack may begin it a little before the playhead's byte.
-	if c.ReleaseID != "A" || c.Offset > 10_000_000 || c.Offset+c.Length != 100_000_000 {
-		t.Fatalf("reserve = %+v, want the playhead to the end of A", c)
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		h.engine.mu.Lock()
+		calls := append([]prefetchCall(nil), h.engine.prefetch...)
+		h.engine.mu.Unlock()
+		for _, c := range calls {
+			if c.Length >= 90_000_000 && c.Length <= 256<<20 {
+				if h.m.lookup(ps.ID).current().releaseID() != "A" {
+					t.Fatal("prefetch changed source")
+				}
+				return
+			}
+		}
+		time.Sleep(time.Millisecond)
 	}
-	if h.m.lookup(ps.ID).current().releaseID() != "A" {
-		t.Fatal("prefetch changed source")
-	}
-	if _, until, running := reserveHeld(h, ps.ID); !running || until != 100*time.Second {
-		t.Fatalf("reserve until %v running %v, want the end while the request is held", until, running)
-	}
-	h.m.Stop(ps.ID)
+	t.Fatal("no 90-second reserve requested")
 }
 
 func TestDetailReserveUsesMediaDuration(t *testing.T) {

@@ -1,0 +1,267 @@
+package playback
+
+import (
+	"context"
+	"math"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
+
+const (
+	mbps20 = 2_500_000  // bytes per second
+	mbps80 = 10_000_000 // bytes per second
+)
+
+// cbrMap is a constant-bitrate two-hour file.
+func cbrMap(bytesPerSecond int64) TimeMap {
+	return TimeMap{Size: bytesPerSecond * 7200, Duration: 2 * time.Hour}
+}
+
+// vbrMap runs at 10 MB/s to 600 s, 40 MB/s to 700 s, then 5 MB/s to the end.
+// Its whole-file average (about 5.9 MB/s) is far from the scene at 600 s.
+func vbrMap() TimeMap {
+	return TimeMap{Size: 10_000_000_000 + 6500*5_000_000, Duration: 2 * time.Hour, Points: []IndexPoint{
+		{Offset: 6_000_000_000, Time: 600 * time.Second},
+		{Offset: 10_000_000_000, Time: 700 * time.Second},
+	}}
+}
+
+// The direct-play goal is the time-map delta from the playhead to
+// max(floor, read-ahead) later; a lead past the end of the media takes the
+// rest of the file. Expected bytes are worked out by hand from each map.
+func TestDirectPlayGoalFromTime(t *testing.T) {
+	const floor = 90 * time.Second
+	for _, tc := range []struct {
+		name               string
+		tm                 TimeMap
+		duration           time.Duration // 0: the map's
+		pos, readAhead     time.Duration
+		floor              time.Duration // 0: 90 s
+		wantFrom, wantSize int64
+	}{
+		{name: "80 Mbit/s default 5 min", tm: cbrMap(mbps80), pos: 600 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 6_000_000_000, wantSize: 3_000_000_000},
+		{name: "20 Mbit/s default 5 min", tm: cbrMap(mbps20), pos: 600 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 1_500_000_000, wantSize: 750_000_000},
+		{name: "1 min read-ahead keeps the 90 s floor", tm: cbrMap(mbps80), pos: 600 * time.Second, readAhead: time.Minute,
+			wantFrom: 6_000_000_000, wantSize: 900_000_000},
+		{name: "a 2 min floor", tm: cbrMap(mbps80), pos: 600 * time.Second, readAhead: time.Minute, floor: 2 * time.Minute,
+			wantFrom: 6_000_000_000, wantSize: 1_200_000_000},
+		{name: "30 min maximum", tm: cbrMap(mbps80), pos: 600 * time.Second, readAhead: 30 * time.Minute,
+			wantFrom: 6_000_000_000, wantSize: 18_000_000_000},
+		{name: "VBR high-bitrate scene", tm: vbrMap(), pos: 600 * time.Second, readAhead: time.Minute,
+			wantFrom: 6_000_000_000, wantSize: 3_600_000_000},
+		{name: "VBR scene boundary", tm: vbrMap(), pos: 650 * time.Second, readAhead: time.Minute,
+			wantFrom: 8_000_000_000, wantSize: 2_200_000_000},
+		{name: "lead past the end", tm: cbrMap(mbps80), pos: 7100 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 71_000_000_000, wantSize: 1_000_000_000},
+		{name: "media shorter than the map", tm: cbrMap(mbps80), duration: 7000 * time.Second, pos: 6900 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 69_000_000_000, wantSize: 3_000_000_000},
+		{name: "media longer than the map", tm: cbrMap(mbps80), duration: 7300 * time.Second, pos: 6950 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 69_500_000_000, wantSize: 2_500_000_000},
+		{name: "negative position plans from the start", tm: cbrMap(mbps80), pos: -5 * time.Second, readAhead: 5 * time.Minute,
+			wantFrom: 0, wantSize: 3_000_000_000},
+		{name: "largest read-ahead", tm: cbrMap(mbps80), pos: 600 * time.Second, readAhead: math.MaxInt64,
+			wantFrom: 6_000_000_000, wantSize: 66_000_000_000},
+		{name: "playhead at the end", tm: cbrMap(mbps80), pos: 2 * time.Hour, readAhead: 5 * time.Minute,
+			wantFrom: 72_000_000_000, wantSize: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			duration := tc.duration
+			if duration == 0 {
+				duration = tc.tm.Duration
+			}
+			f := tc.floor
+			if f == 0 {
+				f = floor
+			}
+			from, end := directPlayGoal(tc.tm, duration, tc.pos, max(f, tc.readAhead))
+			if from != tc.wantFrom || end-from != tc.wantSize {
+				t.Fatalf("goal [%d, %d) = %d bytes, want %d bytes from %d", from, end, end-from, tc.wantSize, tc.wantFrom)
+			}
+		})
+	}
+}
+
+type goalCall struct {
+	release   string
+	from, end int64
+	accepted  bool
+}
+
+// goalEngine opens sources whose read-ahead takes a goal, recording every
+// goal published.
+type goalEngine struct {
+	*fakeEngine
+	refuse bool
+	goals  chan goalCall
+}
+
+func (e *goalEngine) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
+	src, err := e.fakeEngine.Open(ctx, releaseID, nzb)
+	if err != nil {
+		return nil, err
+	}
+	return &goalFakeSource{fakeSource: src.(*fakeSource), e: e}, nil
+}
+
+type goalFakeSource struct {
+	*fakeSource
+	e *goalEngine
+}
+
+func (s *goalFakeSource) SetReadAheadGoal(from, end int64) bool {
+	select {
+	case s.e.goals <- goalCall{release: s.rel.ID, from: from, end: end, accepted: !s.e.refuse}:
+	default:
+		panic("goal calls not drained")
+	}
+	return !s.e.refuse
+}
+
+// limitCache counts reads of the cache's limit and room.
+type limitCache struct {
+	*fakeCache
+	reads atomic.Int32
+}
+
+func (c *limitCache) UsageLimit() int64     { c.reads.Add(1); return 1 << 40 }
+func (c *limitCache) AdmissibleRoom() int64 { c.reads.Add(1); return 1 << 40 }
+
+func goalHarness(t *testing.T, refuse bool, rels ...*fakeRelease) (*harness, *goalEngine, *limitCache) {
+	t.Helper()
+	var e *goalEngine
+	var cache *limitCache
+	if len(rels) == 0 {
+		rels = []*fakeRelease{mkv("A", 100_000_000, 100*time.Second)}
+	}
+	h := newHarness(t, rels, []string{rels[0].ID}, func(h *harness, _ *Options) {
+		e = &goalEngine{fakeEngine: h.engine, refuse: refuse, goals: make(chan goalCall, 64)}
+		h.testEngine = e
+		cache = &limitCache{fakeCache: h.cache}
+		h.testCache = cache
+	})
+	return h, e, cache
+}
+
+// nextGoal returns the next goal published, failing rather than waiting
+// when there is none: goals are published inside the progress report.
+func nextGoal(t *testing.T, e *goalEngine) goalCall {
+	t.Helper()
+	select {
+	case g := <-e.goals:
+		return g
+	default:
+		t.Fatal("the progress report published no goal")
+		return goalCall{}
+	}
+}
+
+func drainGoals(e *goalEngine) {
+	for {
+		select {
+		case <-e.goals:
+		default:
+			return
+		}
+	}
+}
+
+// reserveStarted reports whether playback's own reserve holds or runs a
+// window for the session's current source.
+func reserveStarted(h *harness, id string) bool {
+	s := h.m.lookup(id)
+	g := s.current()
+	s.reserve.mu.Lock()
+	defer s.reserve.mu.Unlock()
+	return g != nil && s.reserve.generation == g
+}
+
+// Direct play hands the lead to a source that takes a goal: the goal runs
+// from the playhead to five minutes later (to the end of this 100 s file),
+// playback starts no reserve of its own, and the report reads nothing from
+// the cache.
+func TestDirectPlayPublishesTheGoalAndStartsNoReserve(t *testing.T) {
+	h, e, cache := goalHarness(t, false)
+	ps := h.prepare(owner, movieKey, "goal")
+	drainGoals(e)
+	reads := cache.reads.Load()
+	h.m.PlaybackProgress(owner.ID, "goal", movieKey, 10*time.Second, "playing")
+	g := nextGoal(t, e)
+	if g.release != "A" || g.from != 10_000_000 || g.end != 100_000_000 {
+		t.Fatalf("goal %+v, want [10 MB, end of file) of A", g)
+	}
+	if reserveStarted(h, ps.ID) {
+		t.Fatal("playback started its own reserve for a source that took the goal")
+	}
+	if n := cache.reads.Load() - reads; n != 0 {
+		t.Fatalf("the progress report read the cache %d times", n)
+	}
+	// A later report moves the goal with the playhead.
+	h.m.PlaybackProgress(owner.ID, "goal", movieKey, 20*time.Second, "playing")
+	if g := nextGoal(t, e); g.from != 20_000_000 || g.end != 100_000_000 {
+		t.Fatalf("goal after 10 s of play %+v", g)
+	}
+}
+
+// An encoder session clears the goal and keeps the reserve exactly as
+// before; so does a direct play whose source does not take the goal.
+func TestGoalOnlyForDirectPlayOnSourcesThatTakeIt(t *testing.T) {
+	t.Run("encoder session", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		ps := h.prepare(owner, movieKey, "remux")
+		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
+		drainGoals(e)
+		h.m.PlaybackProgress(owner.ID, "remux", movieKey, 10*time.Second, "playing")
+		if g := nextGoal(t, e); g.end > g.from {
+			t.Fatalf("an encoder session kept a goal %+v", g)
+		}
+		if !reserveStarted(h, ps.ID) {
+			t.Fatal("an encoder session lost its reserve")
+		}
+		// Back to direct play: the goal returns and the reserve stops.
+		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+		h.m.PlaybackProgress(owner.ID, "remux", movieKey, 12*time.Second, "playing")
+		if g := nextGoal(t, e); g.end <= g.from {
+			t.Fatalf("direct play again published %+v", g)
+		}
+		if reserveStarted(h, ps.ID) {
+			t.Fatal("the encoder reserve survived the return to direct play")
+		}
+	})
+	t.Run("source refuses the goal", func(t *testing.T) {
+		h, e, _ := goalHarness(t, true)
+		ps := h.prepare(owner, movieKey, "refused")
+		drainGoals(e)
+		h.m.PlaybackProgress(owner.ID, "refused", movieKey, 10*time.Second, "playing")
+		if g := nextGoal(t, e); g.accepted {
+			t.Fatal("fixture: the goal was taken")
+		}
+		if !reserveStarted(h, ps.ID) {
+			t.Fatal("a source that refused the goal got no reserve")
+		}
+	})
+}
+
+// The manager sizes the goal from the owner's read-ahead above the handoff
+// floor: 1 minute keeps the 90 s floor, 10 minutes is 10 minutes.
+func TestDirectPlayGoalFollowsTheReadAheadAboveTheFloor(t *testing.T) {
+	for _, tc := range []struct {
+		minutes  int
+		wantSize int64
+	}{{1, 90_000_000}, {5, 300_000_000}, {10, 600_000_000}} {
+		h, e, _ := goalHarness(t, false, mkv("A", 1_000_000_000, 1000*time.Second))
+		minutes := tc.minutes
+		h.cfg.Cache.PlaybackReadAheadMinutes = &minutes
+		h.m.SetConfig(h.cfg)
+		h.prepare(owner, movieKey, "floor")
+		drainGoals(e)
+		h.m.PlaybackProgress(owner.ID, "floor", movieKey, 100*time.Second, "playing")
+		if g := nextGoal(t, e); g.from != 100_000_000 || g.end-g.from != tc.wantSize {
+			t.Fatalf("%d min read-ahead: goal [%d, %d), want %d bytes from 100 MB", tc.minutes, g.from, g.end, tc.wantSize)
+		}
+	}
+}

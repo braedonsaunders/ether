@@ -350,10 +350,6 @@ type Manager struct {
 	remoteDelivery       atomic.Pointer[func(RemoteDeliveryEvent)]
 	articlePrefix        atomic.Bool // config Usenet.ServeArticlePrefix
 
-	// reserveTimeout makes a reserve run's context (context.WithTimeout
-	// when nil). Tests install one they expire by ordering, not by a timer.
-	reserveTimeout func(context.Context, time.Duration) (context.Context, context.CancelFunc)
-
 	cfgMu sync.RWMutex
 	cfg   config.Config
 
@@ -2722,15 +2718,10 @@ func (m *Manager) addReserved(s *session, ps *core.PlaySession) {
 		}
 	}
 	g := s.current()
-	direct := s.decidesDirectPlay() // no encoder session: returned above
 	r := &s.reserve
 	r.mu.Lock()
-	from, until := r.from, r.until
-	// Only a finished window for the current source, built under the
-	// policy the session still plays with, and holding the playhead. A
-	// direct-play window must also have been confirmed on disk; an
-	// unconfirmed one is left to the source's own buffered figure.
-	done := !r.running && r.generation == g && g != nil && r.direct == direct && (!direct || r.confirmed)
+	until := r.until
+	done := !r.running && r.generation == g && g != nil
 	r.mu.Unlock()
 	if !done || until <= ps.BufferedUntil {
 		return
@@ -2739,7 +2730,7 @@ func (m *Manager) addReserved(s *session, ps *core.PlaySession) {
 	if ps.ViewOffset != nil {
 		pos = time.Duration(*ps.ViewOffset) * time.Millisecond
 	}
-	if pos < from || until <= pos {
+	if until <= pos {
 		return
 	}
 	ps.BufferedUntil = until
