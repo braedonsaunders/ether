@@ -1,0 +1,368 @@
+package debrid
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// recoveryService is a Service on db with one Real-Debrid account ("rd")
+// answering by path from answers (500 otherwise); seen records each
+// request's method and path.
+func recoveryService(t *testing.T, db *sql.DB, answers map[string]lookupAnswer) (*Service, func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var seen []string
+	opts := keepReadOptions(func(r *http.Request) (int, string) {
+		mu.Lock()
+		seen = append(seen, r.Method+" "+r.URL.Path)
+		mu.Unlock()
+		if a, ok := answers[r.URL.Path]; ok {
+			return a.status, a.body
+		}
+		return http.StatusInternalServerError, `{}`
+	})
+	cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: testKey, Enabled: true}}}
+	s := NewService(cfg, Options{DB: db, InstallID: claimTestInstall, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+		NewProvider: func(_ config.DebridProvider, o ProviderOptions) (Provider, error) {
+			o.BaseURL, o.HTTPClient = opts.BaseURL, opts.HTTPClient
+			return newRealDebrid(testKey, o), nil
+		}})
+	s.cleanups.Wait()
+	t.Cleanup(func() { s.Close() })
+	return s, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		out := seen
+		seen = nil
+		return out
+	}
+}
+
+// removingClaim is one claims row for the recovery tests.
+type removingClaim struct {
+	id, provider, kind, account, hash, install, itemKind, item, state string
+	started, removed                                                  int64
+}
+
+func insertClaim(t *testing.T, db *sql.DB, c removingClaim) {
+	t.Helper()
+	if _, err := db.ExecContext(t.Context(), `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at,
+ item_id, item_kind, origin, proof, outcome, remove_state, remove_started_at, removed_at) VALUES (?, ?, ?, ?, ?, ?, 'trial', 'acked', 1, 1, ?, ?, 'created', 'strong', 'not-cached', ?, ?, ?)`,
+		c.id, c.provider, c.kind, c.account, c.hash, c.install, c.item, c.itemKind, c.state, c.started, c.removed); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func claimRemoveState(t *testing.T, db *sql.DB, id string) (state string, removedAt int64, confirmed int) {
+	t.Helper()
+	if err := db.QueryRowContext(t.Context(), `SELECT remove_state, removed_at, remove_confirmed FROM debrid_claims WHERE claim_id=?`, id).Scan(&state, &removedAt, &confirmed); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+// A removing record is decided only once the cleanup timeout and its
+// margin have passed since its stamp, by the clock given (the database's),
+// and then by one by-id lookup of its own item: gone settles it removed,
+// present with its hash settles it kept and reports it as a leftover,
+// anything else leaves it removing and tries again after a backoff. A
+// record of another installation, another account or another kind, or not
+// removing, is never asked about. No delete is ever sent.
+func TestKeepRemovalRecovery(t *testing.T) {
+	db := store.OpenTest(t)
+	other := strings.Repeat("cd", 20)
+	s, requests := recoveryService(t, db, map[string]lookupAnswer{
+		"/torrents/info/2": {404, `{"error":"unknown_ressource","error_code":7}`},
+		"/torrents/info/3": {200, `{"id":"3","hash":"` + strings.ToUpper(testHash) + `","status":"downloaded"}`},
+		"/torrents/info/4": {200, `{"id":"4","hash":"` + other + `","status":"downloaded"}`},
+		"/torrents/info/5": {503, `{}`},
+	})
+	acct := s.entryByID("rd").accountFP()
+	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	clock := func(context.Context) (time.Time, error) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now, nil
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		now = now.Add(d)
+		clockMu.Unlock()
+	}
+	// The age floor, written out: 60 s after the stamp is decided, 59 s is not.
+	old := now.Add(-60 * time.Second).UnixMilli()
+	young := now.Add(-59 * time.Second).UnixMilli()
+	rd := func(id, item string, started int64) removingClaim {
+		return removingClaim{id: id, provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: claimTestInstall,
+			itemKind: itemTorrent, item: item, state: removeStarting, started: started}
+	}
+	rows := []removingClaim{
+		rd("a-young", "1", young),
+		rd("b-gone", "2", old),
+		rd("c-present", "3", old),
+		rd("d-other-hash", "4", old),
+		rd("e-unknown", "5", old),
+	}
+	for _, c := range []struct {
+		id  string
+		set func(*removingClaim)
+	}{
+		{"f-other-account", func(c *removingClaim) { c.account = "another" }},
+		{"g-other-kind", func(c *removingClaim) { c.kind = config.DebridTorBox }},
+		{"h-unconfigured", func(c *removingClaim) { c.provider = "gone-provider" }},
+		{"i-no-lookup", func(c *removingClaim) { c.itemKind = itemTransfer }},
+	} {
+		r := rd(c.id, "6", old)
+		c.set(&r)
+		rows = append(rows, r)
+	}
+	notRead := []removingClaim{
+		func() removingClaim { r := rd("j-other-install", "7", old); r.install = "another"; return r }(),
+		func() removingClaim { r := rd("k-kept", "7", old); r.state = removeKept; return r }(),
+		func() removingClaim { r := rd("l-due", "7", old); r.state = removeDue; return r }(),
+		func() removingClaim { r := rd("m-removed", "7", old); r.removed = 1; return r }(),
+	}
+	for _, r := range append(append([]removingClaim{}, rows...), notRead...) {
+		insertClaim(t, db, r)
+	}
+
+	page, err := s.RecoverKeepRemovals(t.Context(), clock, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/2 GET /torrents/info/3 GET /torrents/info/4 GET /torrents/info/5]" {
+		t.Fatalf("requests %v", got)
+	}
+	if page.Removed != 1 || len(page.Leftovers) != 1 || page.Next != "" {
+		t.Fatalf("page %+v", page)
+	}
+	if l := page.Leftovers[0]; l != (KeepLeftover{ClaimID: "c-present", ProviderID: "rd", CredentialFP: acct, InfoHash: testHash, ItemID: "3", State: ObservedFinished}) {
+		t.Fatalf("leftover %+v", l)
+	}
+	want := map[string]string{"a-young": removeStarting, "b-gone": "removed", "c-present": removeKept, "d-other-hash": removeStarting,
+		"e-unknown": removeStarting, "f-other-account": removeStarting, "g-other-kind": removeStarting, "h-unconfigured": removeStarting,
+		"i-no-lookup": removeStarting, "j-other-install": removeStarting, "k-kept": removeKept, "l-due": removeDue}
+	for id, w := range want {
+		if got, _, _ := claimRemoveState(t, db, id); got != w {
+			t.Errorf("%s: remove_state %q, want %q", id, got, w)
+		}
+	}
+	if _, at, confirmed := claimRemoveState(t, db, "b-gone"); at != now.UnixMilli() || confirmed != 1 {
+		t.Errorf("removed at %d confirmed %d", at, confirmed)
+	}
+	// The young record is due when its age is reached; nothing else sooner.
+	if wantNext := now.Add(time.Second); !page.NextAt.Equal(wantNext) {
+		t.Fatalf("next at %v, want %v", page.NextAt, wantNext)
+	}
+	// What adoption reads follows: the kept item may be adopted, the
+	// removed and the undecided ones may not.
+	for item, started := range map[string]bool{"1": true, "2": true, "3": false, "5": true} {
+		if got, err := s.RemovalStarted(t.Context(), acct, item); err != nil || got != started {
+			t.Errorf("RemovalStarted(%s) = %v, %v; want %v", item, got, err, started)
+		}
+	}
+
+	// Before the backoff ends only the young record becomes due.
+	advance(2 * time.Second)
+	if _, err := s.RecoverKeepRemovals(t.Context(), clock, "", 100); err != nil {
+		t.Fatal(err)
+	}
+	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/1]" {
+		t.Fatalf("requests before the backoff %v", got)
+	}
+	// Five minutes after the first pass the undecided records are asked
+	// about once more; the young one, undecided 2 s later, is next.
+	advance(5*time.Minute - 2*time.Second)
+	page, err = s.RecoverKeepRemovals(t.Context(), clock, "", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/4 GET /torrents/info/5]" {
+		t.Fatalf("requests after the backoff %v", got)
+	}
+	if wantNext := now.Add(2 * time.Second); !page.NextAt.Equal(wantNext) {
+		t.Fatalf("next at %v, want %v", page.NextAt, wantNext)
+	}
+}
+
+// Past the bound on remembered backoffs an undecided record still gets the
+// five-minute deadline for the pass; it is not remembered, so the next pass
+// asks again.
+func TestKeepRemovalRecoveryBackoffBound(t *testing.T) {
+	db := store.OpenTest(t)
+	s, requests := recoveryService(t, db, map[string]lookupAnswer{"/torrents/info/5": {503, `{}`}})
+	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	clock := func(context.Context) (time.Time, error) { return now, nil }
+	insertClaim(t, db, removingClaim{id: "e-unknown", provider: "rd", kind: config.DebridRealDebrid, account: s.entryByID("rd").accountFP(),
+		hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "5", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
+	s.keepRetries = map[string]time.Time{}
+	for i := range keepRemovingRetries {
+		s.keepRetries[fmt.Sprint("other-", i)] = now.Add(time.Hour)
+	}
+	for range 2 {
+		page, err := s.RecoverKeepRemovals(t.Context(), clock, "", 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := now.Add(5 * time.Minute); !page.NextAt.Equal(want) {
+			t.Fatalf("next at %v, want %v", page.NextAt, want)
+		}
+	}
+	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/5 GET /torrents/info/5]" || len(s.keepRetries) != keepRemovingRetries {
+		t.Fatalf("requests %v, %d remembered", got, len(s.keepRetries))
+	}
+}
+
+// Records are read in pages by claim id; a full page names the cursor of
+// the next, the last page none. A record settled between pages does not
+// move the others.
+func TestKeepRemovalRecoveryPages(t *testing.T) {
+	db := store.OpenTest(t)
+	s, requests := recoveryService(t, db, map[string]lookupAnswer{})
+	acct := s.entryByID("rd").accountFP()
+	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
+	clock := func(context.Context) (time.Time, error) { return now, nil }
+	for i := range 5 {
+		insertClaim(t, db, removingClaim{id: fmt.Sprintf("c%d", i), provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash,
+			install: claimTestInstall, itemKind: itemTorrent, item: fmt.Sprint(i), state: removeStarting, started: now.UnixMilli()})
+	}
+	var cursors []string
+	after := ""
+	for range 4 {
+		page, err := s.RecoverKeepRemovals(t.Context(), clock, after, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cursors = append(cursors, page.Next)
+		if after = page.Next; after == "" {
+			break
+		}
+	}
+	if fmt.Sprint(cursors) != "[c1 c3 ]" || len(requests()) != 0 {
+		t.Fatalf("cursors %q", cursors)
+	}
+	if _, err := s.RecoverKeepRemovals(t.Context(), nil, "", 2); err == nil {
+		t.Fatal("no clock: want an error")
+	}
+}
+
+// The read of removing records searches their own partial index, not the
+// claims kept for retention, on a fresh database and on one migrated from
+// the previous debrid version with the claims already written.
+func TestKeepRemovingUsesIndex(t *testing.T) {
+	for _, from := range []string{"fresh", "upgrade"} {
+		t.Run(from, func(t *testing.T) {
+			db := store.OpenTest(t)
+			ctx := t.Context()
+			if from == "upgrade" {
+				for _, q := range []string{`DROP INDEX IF EXISTS debrid_claims_removing`, `DELETE FROM schema_migrations WHERE component='debrid' AND version=12`} {
+					if _, err := db.ExecContext(ctx, q); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for i := range 1200 {
+				state, started := removeKept, int64(0)
+				if i%400 == 0 {
+					state, started = removeStarting, 5
+				}
+				insertClaim(t, db, removingClaim{id: fmt.Sprintf("c%04d", i), provider: "rd", kind: config.DebridRealDebrid, account: "acct",
+					hash: fmt.Sprintf("%040x", i), install: claimTestInstall, itemKind: itemTorrent, item: fmt.Sprint(i), state: state, started: started})
+			}
+			if from == "upgrade" {
+				if err := store.Migrate(ctx, db); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.ExecContext(ctx, `ANALYZE`); err != nil {
+				t.Fatal(err)
+			}
+			args := []any{claimTestInstall, "", 100}
+			explain := `EXPLAIN QUERY PLAN `
+			if store.DialectOf(db) == store.Postgres {
+				explain = `EXPLAIN `
+			}
+			rows, err := db.QueryContext(ctx, explain+keepRemovingQuery, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan []string
+			for rows.Next() {
+				cols, _ := rows.Columns()
+				vals := make([]any, len(cols))
+				for i := range vals {
+					vals[i] = new(any)
+				}
+				if err := rows.Scan(vals...); err != nil {
+					t.Fatal(err)
+				}
+				plan = append(plan, fmt.Sprint(*vals[len(vals)-1].(*any)))
+			}
+			rows.Close()
+			joined := strings.Join(plan, "\n")
+			t.Logf("plan:\n%s", joined)
+			if !strings.Contains(joined, "debrid_claims_removing") {
+				t.Fatalf("plan %q, want a search of debrid_claims_removing", joined)
+			}
+			var n int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM (`+keepRemovingQuery+`) q`, args...).Scan(&n); err != nil || n != 3 {
+				t.Fatalf("%d records, %v; want 3", n, err)
+			}
+		})
+	}
+}
+
+// One claim read for Keep: found only when it is this installation's
+// claim for the provider, the credentials and the hash named (the hash in
+// either case); no row is an answer, not an error; any other row, or a
+// failed read, is an error and never an empty claim.
+func TestKeepClaimRead(t *testing.T) {
+	db := store.OpenTest(t)
+	s, _ := recoveryService(t, db, nil)
+	acct := s.entryByID("rd").accountFP()
+	insertClaim(t, db, removingClaim{id: "c1", provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: claimTestInstall,
+		itemKind: itemQueued, item: "", state: ""})
+	if _, err := db.ExecContext(t.Context(), `UPDATE debrid_claims SET alt_id='q9', lane='keep-add' WHERE claim_id='c1'`); err != nil {
+		t.Fatal(err)
+	}
+	insertClaim(t, db, removingClaim{id: "c2", provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: "another",
+		itemKind: itemTorrent, item: "7"})
+	c, ok, err := s.ReadKeepClaim(t.Context(), "c1", "rd", acct, strings.ToUpper(testHash))
+	if err != nil || !ok {
+		t.Fatalf("read %v %v", ok, err)
+	}
+	if want := (KeepClaim{ClaimID: "c1", InstallID: claimTestInstall, ProviderID: "rd", CredentialFP: acct, InfoHash: testHash, Lane: "keep-add",
+		State: "acked", Origin: "created", Proof: "strong", ItemKind: itemQueued, QueueID: "q9"}); c != want {
+		t.Fatalf("claim %+v, want %+v", c, want)
+	}
+	if c, ok, err := s.ReadKeepClaim(t.Context(), "none", "rd", acct, testHash); err != nil || ok || c != (KeepClaim{}) {
+		t.Fatalf("no row: %+v %v %v", c, ok, err)
+	}
+	for _, tc := range []struct{ name, id, provider, acct, hash string }{
+		{"other installation", "c2", "rd", acct, testHash},
+		{"other provider", "c1", "rd2", acct, testHash},
+		{"other credentials", "c1", "rd", "another", testHash},
+		{"other hash", "c1", "rd", acct, strings.Repeat("cd", 20)},
+		{"no claim id", "", "rd", acct, testHash},
+	} {
+		if c, ok, err := s.ReadKeepClaim(t.Context(), tc.id, tc.provider, tc.acct, tc.hash); err == nil || ok || c != (KeepClaim{}) {
+			t.Errorf("%s: %+v %v %v, want an error", tc.name, c, ok, err)
+		}
+	}
+	db.Close()
+	if c, ok, err := s.ReadKeepClaim(t.Context(), "c1", "rd", acct, testHash); err == nil || ok || c != (KeepClaim{}) {
+		t.Fatalf("failed read: %+v %v %v", c, ok, err)
+	}
+}

@@ -1,0 +1,221 @@
+package debrid
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+// Removing records a delete may have left from, read and settled for Keep
+// (the decision that wrote one stopped before its answer was recorded).
+
+func init() {
+	store.Register("debrid", 12, `CREATE INDEX debrid_claims_removing ON debrid_claims(claim_id) WHERE `+keepRemovingRows+`;`)
+}
+
+// keepRemovingRows is a removing record, spelled with literals as the
+// partial index and every read of it must be: SQLite uses a partial index
+// only for the same literal terms.
+const keepRemovingRows = `remove_state='removing' AND removed_at=0`
+
+// keepRemovingQuery reads one page of an installation's removing records
+// in claim id order.
+const keepRemovingQuery = `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_kind, item_id, alt_id, remove_started_at FROM debrid_claims
+WHERE ` + keepRemovingRows + ` AND install_id=? AND claim_id>? ORDER BY claim_id LIMIT ?`
+
+const (
+	// keepRemovingAge is how long after its stamp a removing record may be
+	// decided. Every recorded delete leaves within the 10 s cleanup timeout
+	// its decision runs under (cleanupAdded, deferRemoval,
+	// finishClaimCleanup, TorBox's queued trial); the rest is a margin for
+	// the node clock that wrote the stamp against the database clock it is
+	// compared with, and for a request that left just before that timeout.
+	keepRemovingAge = 10*time.Second + 50*time.Second
+	// keepRemovingBackoff is the wait after a lookup of a record that
+	// decided nothing.
+	keepRemovingBackoff = 5 * time.Minute
+	// keepRemovingRetries bounds the records whose backoff is remembered.
+	keepRemovingRetries = 4096
+)
+
+// KeepRemovalPage is one page of removing records RecoverKeepRemovals worked.
+type KeepRemovalPage struct {
+	Removed   int            // settled removed: the provider no longer has the item
+	Leftovers []KeepLeftover // settled kept: the item is still on the account
+	Next      string         // the cursor of the next page; "" after the last
+	// NextAt is the earliest moment, on the clock given, at which a record
+	// this page left removing may be decided; zero when it left none.
+	NextAt time.Time
+}
+
+// KeepLeftover is an item a removal began on that the provider still holds.
+type KeepLeftover struct {
+	ClaimID, ProviderID, CredentialFP, InfoHash, ItemID string
+	State                                               ObservedState
+}
+
+// RecoverKeepRemovals works one page, of at most limit records after the
+// claim id after, of this installation's removing records, for the leader.
+// clock must be the database clock. A record is decided only once
+// keepRemovingAge has passed since its stamp, and then by one by-id lookup
+// of its own item on its own account: gone settles it removed; present
+// with the record's hash settles it kept and reports it as a leftover; any
+// other answer, or a provider that is no longer the record's account and
+// kind, leaves it removing until its backoff ends. It never sends a delete
+// and never asks about another item.
+func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int) (KeepRemovalPage, error) {
+	var page KeepRemovalPage
+	if s == nil || s.db == nil || s.claims == nil || s.opts.InstallID == "" || clock == nil || limit <= 0 {
+		return page, errors.New("debrid: removal recovery needs a database, an installation id, a clock and a page size")
+	}
+	now, err := clock(ctx)
+	if err != nil {
+		return page, err
+	}
+	rows, err := s.db.QueryContext(ctx, keepRemovingQuery, s.opts.InstallID, after, limit)
+	if err != nil {
+		return page, err
+	}
+	type record struct {
+		claim, provider, kind, account, hash, itemKind, item, alt string
+		started                                                   int64
+	}
+	var all []record
+	for rows.Next() {
+		var r record
+		if err := rows.Scan(&r.claim, &r.provider, &r.kind, &r.account, &r.hash, &r.itemKind, &r.item, &r.alt, &r.started); err != nil {
+			rows.Close()
+			return page, err
+		}
+		all = append(all, r)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return page, err
+	}
+	if len(all) == limit {
+		page.Next = all[limit-1].claim
+	}
+	for _, r := range all {
+		due := time.UnixMilli(r.started).Add(keepRemovingAge)
+		s.keepRetryMu.Lock()
+		if retry := s.keepRetries[r.claim]; retry.After(due) {
+			due = retry
+		}
+		s.keepRetryMu.Unlock()
+		if now.Before(due) {
+			page.NextAt = earliest(page.NextAt, due)
+			continue
+		}
+		kind, id := ObservedTorrent, r.item
+		if r.itemKind == itemQueued {
+			kind, id = ObservedQueue, r.alt
+		}
+		res := KeepLookup{Answer: KeepUnsupported}
+		switch e := s.entryByID(r.provider); {
+		case e == nil || e.config().Kind != r.kind:
+			res = KeepLookup{Err: errKeepLookupAccount}
+		case r.itemKind == itemTorrent || r.itemKind == itemQueued:
+			res = s.LookupKeepItem(ctx, r.provider, r.account, kind, id)
+		}
+		if res.Answer == KeepGone || res.Answer == KeepPresent && strings.EqualFold(res.Hash, r.hash) {
+			changed, err := s.settleRemoving(ctx, r.claim, r.started, res.Answer == KeepGone, now)
+			if err == nil {
+				s.keepRetryMu.Lock()
+				delete(s.keepRetries, r.claim)
+				s.keepRetryMu.Unlock()
+				switch {
+				case changed && res.Answer == KeepGone:
+					page.Removed++
+				case changed:
+					page.Leftovers = append(page.Leftovers, KeepLeftover{r.claim, r.provider, r.account, strings.ToLower(r.hash), id, res.State})
+				}
+				continue
+			}
+		}
+		page.NextAt = earliest(page.NextAt, s.keepBackoff(r.claim, now))
+	}
+	return page, nil
+}
+
+// keepBackoff returns when claim's record, which a lookup left undecided,
+// may be looked up again, and remembers it while fewer than
+// keepRemovingRetries are remembered. Beyond that bound the deadline is not
+// remembered: it is only this pass's NextAt.
+func (s *Service) keepBackoff(claim string, now time.Time) time.Time {
+	at := now.Add(keepRemovingBackoff)
+	s.keepRetryMu.Lock()
+	defer s.keepRetryMu.Unlock()
+	if _, ok := s.keepRetries[claim]; ok || len(s.keepRetries) < keepRemovingRetries {
+		if s.keepRetries == nil {
+			s.keepRetries = map[string]time.Time{}
+		}
+		s.keepRetries[claim] = at
+	}
+	return at
+}
+
+func earliest(a, b time.Time) time.Time {
+	if a.IsZero() || b.Before(a) {
+		return b
+	}
+	return a
+}
+
+// settleRemoving ends a removing record through the claims writer, only
+// while it is still the record read (same stamp): removed, at now, when
+// the provider no longer has the item; kept otherwise. false: another
+// write ended it first.
+func (s *Service) settleRemoving(ctx context.Context, claim string, started int64, gone bool, now time.Time) (bool, error) {
+	state, at, by, confirmed := removeKept, int64(0), "", 0
+	if gone {
+		state, at, by, confirmed = "removed", now.UnixMilli(), "recovered", 1
+	}
+	var n int64
+	done := make(chan error, 1)
+	s.claims.enqueue(claimOp{kind: "recover", query: `UPDATE debrid_claims SET remove_state=?, removed_at=?, removed_by=?, remove_confirmed=?, cleanup_due=0, revision=revision+1
+WHERE claim_id=? AND ` + keepRemovingRows + ` AND remove_started_at=?`, args: []any{state, at, by, confirmed, claim, started},
+		rows: func(k int64) { n = k }, after: func(err error) { done <- err }})
+	select {
+	case err := <-done:
+		return n == 1, err
+	case <-ctx.Done():
+		return false, ctx.Err()
+	}
+}
+
+// KeepClaim is one claims record as Keep reads it to link an add to the
+// item it made.
+type KeepClaim struct {
+	ClaimID, InstallID, ProviderID, CredentialFP, InfoHash string
+	Lane, State, Origin, Proof                             string
+	ItemKind, ItemID                                       string
+	QueueID                                                string // TorBox: the queue entry (alt id), its own namespace
+}
+
+var errKeepClaimOther = errors.New("debrid: not this installation's claim for the account and hash named")
+
+// ReadKeepClaim reads claim claimID: ok false, with no error, when there
+// is no such row; an error when the read fails or when the row is not this
+// installation's claim for providerID, credentialFP and hash (any case).
+func (s *Service) ReadKeepClaim(ctx context.Context, claimID, providerID, credentialFP, hash string) (_ KeepClaim, ok bool, _ error) {
+	if s == nil || s.db == nil || s.opts.InstallID == "" || claimID == "" || providerID == "" || credentialFP == "" {
+		return KeepClaim{}, false, errKeepClaimOther
+	}
+	var c KeepClaim
+	err := s.db.QueryRowContext(ctx, `SELECT claim_id, install_id, provider_id, account_fp, info_hash, lane, state, origin, proof, item_kind, item_id, alt_id
+FROM debrid_claims WHERE claim_id=?`, claimID).Scan(&c.ClaimID, &c.InstallID, &c.ProviderID, &c.CredentialFP, &c.InfoHash, &c.Lane, &c.State,
+		&c.Origin, &c.Proof, &c.ItemKind, &c.ItemID, &c.QueueID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		return KeepClaim{}, false, nil
+	case err != nil:
+		return KeepClaim{}, false, err
+	case c.InstallID != s.opts.InstallID || c.ProviderID != providerID || c.CredentialFP != credentialFP || !strings.EqualFold(c.InfoHash, hash):
+		return KeepClaim{}, false, errKeepClaimOther
+	}
+	return c, true, nil
+}

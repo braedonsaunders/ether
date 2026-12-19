@@ -193,29 +193,8 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 		o.Absence = policy.absence
 		current := func() bool { return s.entryByID(cfg.ID) == e }
 		o.Current = current
-		// read runs fn under the reading's refusals; paused receives what is
-		// known about a pause that stopped it.
 		read := func(ctx context.Context, paused *time.Time, fn func(context.Context) error) error {
-			if !current() || core.ExplicitPlay(ctx) {
-				return ErrListIncomplete
-			}
-			ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
-			defer cancel()
-			if until, err := keepBlocked(e, s.now()); err != nil {
-				*paused = until
-				return err
-			}
-			if err := e.acquire(ctx); err != nil {
-				return err
-			}
-			defer e.release()
-			err := e.withCooldown(fn(ctx))
-			// Seen only when the answer's body reached the provider code: a
-			// rate limit with a Retry-After header is classified before it.
-			if dlCode(err) == "floodDetected" {
-				*paused = s.now().Add(keepFloodWait)
-			}
-			return err
+			return s.readForKeep(ctx, e, current, paused, fn)
 		}
 		started := false
 		switch {
@@ -259,6 +238,33 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 		out = append(out, o)
 	}
 	return out
+}
+
+// readForKeep runs fn on e under a Keep reading's refusals (e no longer
+// current, explicit Play, a pause, a busy account), on the kept background
+// lane, within 20 s; paused receives what is known about a pause that
+// stopped it.
+func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, paused *time.Time, fn func(context.Context) error) error {
+	if !current() || core.ExplicitPlay(ctx) {
+		return ErrListIncomplete
+	}
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
+	defer cancel()
+	if until, err := keepBlocked(e, s.now()); err != nil {
+		*paused = until
+		return err
+	}
+	if err := e.acquire(ctx); err != nil {
+		return err
+	}
+	defer e.release()
+	err := e.withCooldown(fn(ctx))
+	// Seen only when the answer's body reached the provider code: a
+	// rate limit with a Retry-After header is classified before it.
+	if dlCode(err) == "floodDetected" {
+		*paused = s.now().Add(keepFloodWait)
+	}
+	return err
 }
 
 const keepQueuedPrefix = "queued:"

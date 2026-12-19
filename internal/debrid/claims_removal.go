@@ -42,11 +42,14 @@ const (
 //	removing --refused before the request was sent--> removing, as without
 //	          the protection on a recorded delete
 //	removing --interrupted (ctx ended, Close, a crash) at any point--> removing
+//	removing --keepRemovingAge after its stamp, a lookup by id--> removed
+//	          (gone) or kept (still there): RecoverKeepRemovals
 //
-// A removing record is never sent again; reconciling it with the account
-// is not done here. Only the decision that committed removing (its owner)
-// moves the row out of it; any other decision moves only '' or due to
-// kept (settleKept). Without the protection the rows move as before.
+// A removing record is never sent again. Only the decision that committed
+// removing (its owner) moves the row out of it while that decision could
+// still send; after keepRemovingAge only RecoverKeepRemovals does, from a
+// lookup of the item. Any other decision moves only '' or due to kept
+// (settleKept). Without the protection the rows move as before.
 
 // keepClaimWait is how long Keep work, never Play, may wait for its
 // claim's writes before a removal decision.

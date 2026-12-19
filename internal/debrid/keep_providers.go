@@ -180,11 +180,12 @@ func keepCloudHash(link string) (hash string, skip bool) {
 
 // keepInfo is Real-Debrid's detail read for Keep: the request Play's info
 // sends, through the same pacer, without do's forget of a torrent reported
-// gone, so Play's list cache is left as it was.
-func (p *realDebrid) keepInfo(ctx context.Context, id string) (_ *rdInfo, retErr error) {
+// gone, so Play's list cache is left as it was. reply, when set, receives
+// the answer.
+func (p *realDebrid) keepInfo(ctx context.Context, id string, reply *apiReply) (_ *rdInfo, retErr error) {
 	defer scrubProviderError(ctx, &retErr, p.key)
 	var info rdInfo
-	r := apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}
+	r := apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}
 	_, err := pacedCall(ctx, p.pace, r, false, func(ctx context.Context, r apiRequest) (struct{}, error) {
 		return struct{}{}, p.request(ctx, r, &info)
 	})
@@ -192,14 +193,14 @@ func (p *realDebrid) keepInfo(ctx context.Context, id string) (_ *rdInfo, retErr
 }
 
 // keepJob is Torrin's job read for Keep: Play's job without its forget of a
-// job reported gone.
-func (p *torrin) keepJob(ctx context.Context, id string) (torrinJob, error) {
+// job reported gone. reply, when set, receives the answer.
+func (p *torrin) keepJob(ctx context.Context, id string, reply *apiReply) (torrinJob, error) {
 	var job torrinJob
 	path := torrinJobPath(id)
 	if path == "" {
 		return job, ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path}, &job)
+	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &job)
 	if err == nil && job.ID != id {
 		return job, ErrTransient
 	}
