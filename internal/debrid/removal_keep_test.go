@@ -1154,18 +1154,19 @@ func TestKeepOverlappingStartsKeepOwnerRecord(t *testing.T) {
 // copyClaim inserts a copy of claim from as claim id, with set changed.
 func copyClaim(t *testing.T, db *sql.DB, from, id string, set map[string]any) {
 	t.Helper()
-	rows, err := db.Query(`SELECT name FROM pragma_table_info('debrid_claims')`)
+	// The columns as both databases name them in a result.
+	rows, err := db.Query(`SELECT * FROM debrid_claims WHERE 1=0`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cols, sel []string
+	cols, err := rows.Columns()
+	rows.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sel []string
 	var args []any
-	for rows.Next() {
-		var c string
-		if err := rows.Scan(&c); err != nil {
-			t.Fatal(err)
-		}
-		cols = append(cols, c)
+	for _, c := range cols {
 		switch v, ok := set[c]; {
 		case c == "claim_id":
 			sel, args = append(sel, "?"), append(args, id)
@@ -1175,7 +1176,6 @@ func copyClaim(t *testing.T, db *sql.DB, from, id string, set map[string]any) {
 			sel = append(sel, c)
 		}
 	}
-	rows.Close()
 	if _, err := db.Exec(`INSERT INTO debrid_claims (`+strings.Join(cols, ", ")+`) SELECT `+strings.Join(sel, ", ")+` FROM debrid_claims WHERE claim_id=?`, append(args, from)...); err != nil {
 		t.Fatal(err)
 	}
