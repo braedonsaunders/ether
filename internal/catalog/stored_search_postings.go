@@ -298,9 +298,7 @@ func storedPostingsProjectedSQL(keys string, franchise, postgres bool) string {
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 }
 
-// Replace one title's postings after its lexemes have been kept in sync.
-// A franchise has its own namespace and is joined to its members on reads.
-func rebuildStoredPostings(keys string, franchise, postgres bool) string {
+func storedPostingsRebuildSQL(keys string, franchise, postgres bool) (string, string) {
 	scope := "substr(gram,1,2)<>'f:'"
 	if franchise {
 		scope = "substr(gram,1,2)='f:'"
@@ -312,13 +310,21 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 	projected := storedPostingsProjectedSQL(keys, franchise, postgres)
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
-	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
-		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings);\n" +
-		"INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " + projected +
+	deleteSQL := "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
+		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings)"
+	insertSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " + projected +
 		" ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year,undated=excluded.undated," +
 		"band=excluded.band WHERE " +
 		"(catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.band)" +
-		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band);\n"
+		" IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band)"
+	return deleteSQL, insertSQL
+}
+
+// Replace one title's postings after its lexemes have been kept in sync.
+// A franchise has its own namespace and is joined to its members on reads.
+func rebuildStoredPostings(keys string, franchise, postgres bool) string {
+	deleteSQL, insertSQL := storedPostingsRebuildSQL(keys, franchise, postgres)
+	return deleteSQL + ";\n" + insertSQL + ";\n"
 }
 
 // An undated catalogue row with no manual source is not released by the
@@ -340,9 +346,11 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON cata
   undated_movies=catalog_search_frequency.undated_movies+excluded.undated_movies,
   undated_shows=catalog_search_frequency.undated_shows+excluded.undated_shows;
  INSERT INTO catalog_search_spellings(signature,word)
- SELECT signature.value,substr(NEW.gram,3) FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3))) AS signature
+ SELECT signature.value,substr(NEW.gram,3)
+ FROM json_each(CASE WHEN substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
+  AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
+  THEN ether_lexeme_signatures(substr(NEW.gram,3)) ELSE '[]' END) AS signature
  WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
- AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
  ON CONFLICT(signature,word) DO NOTHING;
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_postings_delete AFTER DELETE ON catalog_search_postings BEGIN

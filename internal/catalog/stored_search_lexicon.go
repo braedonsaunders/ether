@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
-	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -181,7 +180,13 @@ func BackfillSQLiteStoredSearch(ctx context.Context, db *sql.DB) error {
 			_ = tx.Rollback()
 			return err
 		}
-		if err := tx.Commit(); err != nil || done {
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
+		if _, err := store.TruncateWAL(ctx, db, 0); err != nil {
 			return err
 		}
 	}
@@ -227,13 +232,27 @@ func fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialect store.Diale
 	}
 	// The same rows are locked until this transaction publishes their
 	// lexemes, postings, and progress together.
-	bound := fmt.Sprintf("t.key>%d AND t.key<=%d", last, high)
-	titleKeys := " IN (SELECT t.key FROM catalog_titles t WHERE " + bound + ")"
-	franchiseKeys := " IN (SELECT t.collection_id FROM catalog_titles t WHERE " + bound + " AND t.collection_id>0)"
+	const bound = "t.key>? AND t.key<=?"
+	const titleKeys = " IN (SELECT t.key FROM catalog_titles t WHERE " + bound + ")"
+	const franchiseKeys = " IN (SELECT t.collection_id FROM catalog_titles t WHERE " + bound + " AND t.collection_id>0)"
+	const members = "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT t.key,t.collection_id FROM catalog_titles t WHERE " +
+		bound + " AND t.type='movie' AND t.adult=0 AND t.collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id"
+	if _, err := tx.ExecContext(ctx, members, last, high); err != nil {
+		return false, err
+	}
 	pg := dialect == store.Postgres
-	members := "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT t.key,t.collection_id FROM catalog_titles t WHERE " +
-		bound + " AND t.type='movie' AND t.adult=0 AND t.collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;\n"
-	if _, err := tx.ExecContext(ctx, members+rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
+	deleteTitles, insertTitles := storedPostingsRebuildSQL(titleKeys, false, pg)
+	if _, err := tx.ExecContext(ctx, deleteTitles, last, high, last, high); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, insertTitles, last, high); err != nil {
+		return false, err
+	}
+	deleteFranchises, insertFranchises := storedPostingsRebuildSQL(franchiseKeys, true, pg)
+	if _, err := tx.ExecContext(ctx, deleteFranchises, last, high, last, high); err != nil {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, insertFranchises, last, high); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=? WHERE id=1", high)

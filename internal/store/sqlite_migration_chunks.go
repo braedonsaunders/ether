@@ -5,16 +5,31 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"time"
 )
 
 func migrateSQLiteChunks(ctx context.Context, db *sql.DB, m migration) error {
 	if _, err := db.ExecContext(ctx, createMigrationProgress); err != nil {
 		return err
 	}
+	gate := gateOfDB(ctx, db)
+	path, _ := sqlitePath(ctx, db)
 	for {
+		gate.extendMaintenance(time.Now().Add(maintenanceHold))
 		done, err := migrateSQLiteChunk(ctx, db, m)
-		if err != nil || done {
+		if err != nil {
 			return err
+		}
+		if path != "" {
+			if st, err := os.Stat(path + "-wal"); err == nil && st.Size() > journalSizeLimit {
+				if _, err := TruncateWAL(ctx, db, 0); err != nil {
+					return err
+				}
+			}
+		}
+		if done {
+			return nil
 		}
 	}
 }

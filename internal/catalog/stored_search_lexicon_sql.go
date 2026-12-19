@@ -27,7 +27,7 @@ func franchiseLexemeRows(where string) string {
 }
 
 func lexemeInsertSQL(titles, alternatives, collation string) string {
-	franchises := franchiseLexemeRows("EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (" + titles + ") LIMIT 1 OFFSET 0)")
+	franchises := franchiseLexemeRows("f.collection_id IN (SELECT t.collection_id FROM catalog_titles t WHERE (" + titles + ") AND t.collection_id>0)")
 	return insertLexemeRows(titleLexemeRows(titles)+" UNION ALL "+alternateLexemeRows(alternatives)+" UNION ALL "+franchises, collation)
 }
 
