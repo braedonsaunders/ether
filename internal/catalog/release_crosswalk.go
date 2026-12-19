@@ -55,7 +55,7 @@ func crosswalkOrder(order core.EpisodeOrder) bool {
 // jobs can replace it.
 func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, req core.SearchRequest, _ bool) (core.ReleaseNumbering, error) {
 	order := req.EffectiveEpisodeOrder()
-	if !crosswalkOrder(order) || showKey.Kind() != core.KindShow || req.ManualQuery != "" {
+	if !crosswalkOrder(order) || req.ManualQuery != "" {
 		return core.ReleaseNumbering{}, nil
 	}
 	scene := c.metadataSources.Get(core.MetadataTVDB)
@@ -63,7 +63,7 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	if order != tmdbAired {
 		unknown = core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
 	}
-	if scene == nil || !scene.Configured() {
+	if showKey.Kind() != core.KindShow || scene == nil || !scene.Configured() {
 		return unknown, nil
 	}
 	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
@@ -74,7 +74,16 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	if err != nil || walk.Version != releaseCrosswalkVersion || len(walk.Episodes) == 0 {
 		return unknown, err
 	}
-	return walk.numbering(req), err
+	numbering := walk.numbering(req)
+	if order != tmdbAired && numbering.Crosswalk == nil {
+		for _, ep := range walk.Episodes {
+			if ep.Number == (core.EpisodeNumber{Season: req.Season, Episode: req.Episode}) && ep.Scene == ep.Number {
+				return numbering, nil
+			}
+		}
+		return unknown, nil
+	}
+	return numbering, nil
 }
 
 func (c *Catalog) readReleaseCrosswalk(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) (releaseCrosswalk, bool, error) {
@@ -115,8 +124,17 @@ func (c *Catalog) ensureReleaseCrosswalk(ctx context.Context, show *core.Title, 
 		case err != nil:
 			return walk, err
 		default:
-			aired, err := crosswalkEpisodes(ctx, scene, sceneRef, tvdbAired)
+			aired, seasons, bySeason, err := crosswalkEpisodes(ctx, scene, sceneRef, tvdbAired)
 			if err != nil {
+				return walk, err
+			}
+			// Publish the independently named TVDB layout without changing
+			// the selected order. A TVDB GUID then joins the identity by
+			// key; it does not rely on the release crosswalk's date/title.
+			named := c.bindOrderAccount(ctx, scene)
+			named = context.WithValue(named, publishResolvedOrderKey{}, nil)
+			named = context.WithValue(named, editOrderOverrideKey{}, nil)
+			if err := c.storeOrderTree(named, show, tvdbAired, seasons, bySeason); err != nil {
 				return walk, err
 			}
 			layout, exists, err := c.readEpisodeLayout(ctx, show, order)
@@ -151,22 +169,24 @@ func (c *Catalog) ensureReleaseCrosswalk(ctx context.Context, show *core.Title, 
 	})
 }
 
-func crosswalkEpisodes(ctx context.Context, source core.MetadataSource, ref core.ProviderRef, order core.EpisodeOrder) ([]core.EpisodeDetail, error) {
+func crosswalkEpisodes(ctx context.Context, source core.MetadataSource, ref core.ProviderRef, order core.EpisodeOrder) ([]core.EpisodeDetail, []core.SeasonSummary, map[int][]core.EpisodeDetail, error) {
 	seasons, err := source.Seasons(ctx, ref, order)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, err
 	}
 	var out []core.EpisodeDetail
+	bySeason := make(map[int][]core.EpisodeDetail, len(seasons))
 	numbers := map[core.EpisodeNumber]bool{}
 	for _, season := range seasons {
 		episodes, err := core.MetadataSeasonEpisodes(ctx, source, ref, order, season)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
+		bySeason[season.Season] = episodes
 		for _, ep := range episodes {
 			n := numberOf(ep)
 			if n.Season != season.Season || numbers[n] {
-				return nil, core.ErrMetadataIdentity
+				return nil, nil, nil, core.ErrMetadataIdentity
 			}
 			numbers[n] = true
 			out = append(out, ep)
@@ -178,7 +198,7 @@ func crosswalkEpisodes(ctx context.Context, source core.MetadataSource, ref core
 		}
 		return a.Episode - b.Episode
 	})
-	return out, nil
+	return out, seasons, bySeason, nil
 }
 
 func numberOf(ep core.EpisodeDetail) core.EpisodeNumber {
@@ -379,7 +399,6 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 	}
 	coordinates := []core.EpisodeNumber{target.Number}
 	if target.Scene.Episode > 0 && target.Scene != target.Number {
-		out.Aliases = []core.EpisodeNumber{target.Scene}
 		coordinates = append([]core.EpisodeNumber{target.Scene}, coordinates...)
 	}
 	sceneNumbers, displayNumbers := map[core.EpisodeNumber]bool{}, map[core.EpisodeNumber]bool{}
@@ -423,6 +442,9 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 		if (n == target.Scene || !sceneNumbers[n]) && (n == target.Number || !displayNumbers[n]) {
 			rules.Safe = append(rules.Safe, n)
 			rules.Possible = append(rules.Possible, n)
+			if n != target.Number {
+				out.Aliases = append(out.Aliases, n)
+			}
 		}
 		if n == target.Scene && n == target.Number ||
 			n == target.Scene && !displaySeasons[n.Season] ||

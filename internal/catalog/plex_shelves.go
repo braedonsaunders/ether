@@ -99,7 +99,7 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 	return c.OnDeckPageSince(ctx, uid, offset, limit, f, episodesOnly, time.Time{})
 }
 
-// CanonicalOnDeckPaging reports when the packed-key SQL below represents
+// CanonicalOnDeckPaging reports when the canonical SQL below represents
 // the catalogue's ordering. Otherwise Plex uses the shared successor walk.
 func (c *Catalog) CanonicalOnDeckPaging() bool {
 	var alternate bool
@@ -167,18 +167,25 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
    WHERE sibling.user_id=? AND (` + store.LegacyWatchEntitySQL("sibling.rating_key") + `)=(` + entityOf + `)
     AND (sibling.view_offset_ns>0 OR sibling.view_count>0)
     AND sibling.rating_key>=4000000000000000 AND sibling.rating_key<5000000000000000`
+		allocatedSibling := `SELECT 1 FROM catalog_titles ae JOIN state_watch aw ON aw.rating_key=ae.key
+ WHERE ae.show_key=(` + entityOf + `) AND ae.type='episode' AND ae.key>=5000000000000000
+ AND ` + canonicalEpisode("ae") + ` AND aw.user_id=w.user_id AND (aw.view_offset_ns>0 OR aw.view_count>0)
+ AND (aw.last_viewed_at<=0 OR aw.last_viewed_at>=?) LIMIT 1 OFFSET 0`
 		active = `WITH active AS (
  SELECT w.*,` + entityOf + ` AS entity FROM state_watch w
  WHERE w.user_id=? AND ` + watchable + ` AND (
   w.last_viewed_at<=0 OR w.last_viewed_at>=?
   OR EXISTS(SELECT 1 FROM catalog_titles` + c.indexedBy("plex_deck_premieres_by_entity") + `
-   WHERE (` + deckPremiereEntity + `)= (` + entityOf + `) AND released_ts>=? AND ` + deckPremierePredicate + ` LIMIT 1 OFFSET 0)
+   WHERE (` + deckPremiereEntity + `)= (` + entityOf + `) AND released_ts>=? AND ` + deckPremierePredicate + ` AND ` + canonicalEpisode("catalog_titles") + ` LIMIT 1 OFFSET 0)
+  OR EXISTS(SELECT 1 FROM catalog_titles p WHERE p.show_key=(` + entityOf + `) AND p.type='episode' AND p.key>=5000000000000000
+   AND p.episode=1 AND p.season>1 AND p.release_known=1 AND p.released_ts>=? AND ` + canonicalEpisode("p") + ` LIMIT 1 OFFSET 0)
+  OR EXISTS(` + allocatedSibling + `)
   OR (w.rating_key>=4000000000000000 AND (
    EXISTS(` + sibling + ` AND sibling.last_viewed_at<=0 LIMIT 1 OFFSET 0)
    OR EXISTS(` + sibling + ` AND sibling.last_viewed_at>=? LIMIT 1 OFFSET 0)))
  ) AND ` + visible + `
 )`
-		args = append([]any{uid, since.UnixNano(), since.Unix(), uid, uid, since.UnixNano()}, visibleArgs...)
+		args = append([]any{uid, since.UnixNano(), since.Unix(), since.Unix(), since.UnixNano(), uid, uid, since.UnixNano()}, visibleArgs...)
 	}
 	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
 	rest := `, ranked AS (

@@ -419,7 +419,7 @@ func (c *Catalog) storedEpisodesWhere(f core.Filter) (string, []any, error) {
 		conds = append(conds, cond)
 		outArgs = append(outArgs, localArgs...)
 	} else {
-		conds = append(conds, c.orPlaybackPin("e", "(e.release_known=1 AND e.released_ts<=?)"))
+		conds = append(conds, c.orPlaybackPin("e", c.selectedEpisodeAirSQL("e")+"<=?"))
 		outArgs = append(outArgs, c.now().Unix())
 	}
 	cConds, cArgs := c.childFilterConds("e", f, childExclude)
@@ -479,7 +479,7 @@ func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error)
 		conds = append(conds, cond)
 		outArgs = append(outArgs, localArgs...)
 	} else {
-		conds = append(conds, c.orPlaybackPin("e", "(e.release_known=1 AND e.released_ts<=?)"))
+		conds = append(conds, c.orPlaybackPin("e", c.selectedEpisodeAirSQL("e")+"<=?"))
 		outArgs = append(outArgs, c.now().Unix())
 	}
 	conds = append(conds, "e.show_key<>0")
@@ -1390,11 +1390,11 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 		conds = []string{"s.type='season'", "s.adult=0", cond}
 		outArgs = localArgs
 	} else {
-		conds = []string{"s.type='season'", "s.adult=0", "(" + c.seasonDates("s", c.now().Unix()).listable + ")"}
+		conds = []string{"s.type='season'", "s.adult=0", c.selectedSeasonListableSQL("s", c.now().Unix())}
 	}
 	if !f.SearchVisibility {
 		conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd), c.effectiveChildSQL("s", false, ""))
-	} else if probeParent {
+	} else {
 		conds = append(conds, "s.show_key<>0", c.effectiveChildSQL("s", false, ""))
 	}
 	cConds, cArgs := c.childFilterConds("s", f, childExclude)

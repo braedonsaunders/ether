@@ -75,7 +75,7 @@ func writeResolvedOrder(ctx context.Context, tx *sql.Tx, show core.RatingKey, or
 	return err
 }
 
-func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
+func writeOrderSelection(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
 	if override, ok := ctx.Value(editOrderOverrideKey{}).(core.EpisodeOrder); ok {
 		if override.Source == "" {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_episode_order WHERE show_key=?`, show); err != nil {
@@ -88,9 +88,14 @@ func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show c
 		}
 	}
 	if ctx.Value(publishResolvedOrderKey{}) != nil {
-		if err := writeResolvedOrder(ctx, tx, show, order); err != nil {
-			return err
-		}
+		return writeResolvedOrder(ctx, tx, show, order)
+	}
+	return nil
+}
+
+func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
+	if err := writeOrderSelection(ctx, tx, show, order); err != nil {
+		return err
 	}
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return err
@@ -239,6 +244,34 @@ func (c *Catalog) storedEpisodeAdmission(f core.Filter) string {
 	return c.effectiveChildSQL("e", true, season)
 }
 
+func (c *Catalog) selectedEpisodeAirSQL(alias string) string {
+	selected := c.alternateOrderSQL(alias + ".show_key")
+	raw := `CASE WHEN ` + alias + `.release_known=1 THEN ` + alias + `.released_ts END`
+	date := `CASE WHEN chosen.provider='manual' OR EXISTS(SELECT 1 FROM catalog_title_overrides d WHERE d.key=` +
+		alias + `.key AND d.field='releaseDate') THEN ` + raw + ` ELSE ` + c.scheduleDateSQL("n.air_date") + ` END`
+	return `(CASE WHEN EXISTS(` + selected + `) THEN (SELECT ` + date + ` FROM (` + selected + `) chosen
+ JOIN catalog_order_episodes n ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind
+ WHERE n.episode_key=` + alias + `.key LIMIT 1) ELSE ` + raw + ` END)`
+}
+
+func (c *Catalog) selectedSeasonListableSQL(alias string, now int64) string {
+	selected := c.alternateOrderSQL(alias + ".show_key")
+	return `(CASE WHEN EXISTS(` + selected + `) THEN EXISTS(SELECT 1 FROM (` + selected + `) chosen
+ JOIN catalog_order_seasons n ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind
+ WHERE n.season_key=` + alias + `.key AND (n.episode_count<>0 OR chosen.provider='manual')
+ AND (n.air_date='' OR ` + c.scheduleDateSQL("n.air_date") + `<=` + strconv.FormatInt(now, 10) + `))
+ ELSE (` + c.seasonDates(alias, now).listable + `) END)`
+}
+
+// IsPublishedChild separates metadata discovery from direct playback/history,
+// which may still look up a retained key.
+func (c *Catalog) IsPublishedChild(ctx context.Context, key core.RatingKey) (bool, error) {
+	var found bool
+	err := c.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=? AND `+
+		c.effectiveChildSQL("t", key.Kind() == core.KindEpisode, "")+`)`, key).Scan(&found)
+	return found, err
+}
+
 func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, orders []core.EpisodeOrder, tree bool) error {
 	ctx = core.WithMetadataRefresh(ctx)
 	var unavailable error
@@ -246,8 +279,8 @@ func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, or
 		source := c.metadataSources.Get(order.Source)
 		work := c.bindOrderAccount(ctx, source)
 		work = context.WithValue(work, publishResolvedOrderKey{}, true)
-		if tree && order == tmdbAired && !show.Key.Allocated() && show.IDs.TMDB > 0 {
-			_, err := c.refreshTitle(context.WithValue(work, canonicalTreeRefreshKey{}, true), show.Key, true, true)
+		if order == tmdbAired && !show.Key.Allocated() && show.IDs.TMDB > 0 {
+			_, err := c.refreshTitle(context.WithValue(work, canonicalTreeRefreshKey{}, true), show.Key, true, tree)
 			if err == nil {
 				return nil
 			}
@@ -295,4 +328,21 @@ func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, or
 		unavailable = errors.Join(unavailable, err)
 	}
 	return errors.Join(core.ErrNotAvailable, unavailable)
+}
+
+// RefreshEpisodeOrder publishes season headers during an explicit library
+// refresh. RefreshTitleTree is the full-show operation.
+func (c *Catalog) RefreshEpisodeOrder(ctx context.Context, show core.RatingKey) error {
+	t, err := c.storedTitle(ctx, show)
+	if err != nil {
+		return err
+	}
+	if t.Type != core.TypeShow || t.ManualType == "show" {
+		return nil
+	}
+	effective, err := c.effectiveEpisodeOrder(ctx, t)
+	if err != nil {
+		return err
+	}
+	return c.refreshSelectedOrder(ctx, t, c.orderCandidates(effective.Override, effective.LibraryDefault), false)
 }

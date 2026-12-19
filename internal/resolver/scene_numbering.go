@@ -36,7 +36,11 @@ func (s *Service) crosswalkRequest(ctx context.Context, req core.SearchRequest, 
 	if s.episodeCrosswalk == nil || req.Type != core.TypeEpisode || req.EpisodeCrosswalk != nil {
 		return req
 	}
-	if numbering, err := s.episodeCrosswalk(ctx, req, cachedOnly); err == nil && numbering.Crosswalk != nil {
+	numbering, err := s.episodeCrosswalk(ctx, req, cachedOnly)
+	if err != nil {
+		core.NoteKeepEvidenceGap(ctx)
+	}
+	if numbering.Crosswalk != nil {
 		req = applyReleaseNumbering(req, numbering)
 		if len(numbering.Crosswalk.Safe) == 0 && numbering.Crosswalk.AirDate != "" && req.CanSearchByAirDate() {
 			req.Daily = true

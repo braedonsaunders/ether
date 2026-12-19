@@ -2086,10 +2086,12 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 	if lib.Source != core.LibraryPlugin {
 		if lib.ArrBacked() {
 			c.app.requestArrSync(w, r, lib.Sources[0])
+			c.queueEpisodeOrderRefresh(lib)
 			return
 		}
 		if len(lib.Sources) == 1 && core.IsIPTVCatalogueSource(lib.Sources[0]) {
 			c.app.requestIPTVSync(w, r, lib.Sources[0])
+			c.queueEpisodeOrderRefresh(lib)
 			return
 		}
 		if len(lib.Sources) > 0 && c.app.catalog != nil {
@@ -2119,6 +2121,7 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			if len(immediate) == 0 {
+				c.queueEpisodeOrderRefresh(lib)
 				libJSON(w, http.StatusAccepted, map[string]bool{"running": true})
 				return
 			}
@@ -2126,7 +2129,12 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 				libError(w, 502, err.Error())
 				return
 			}
+			c.queueEpisodeOrderRefresh(lib)
 			libJSON(w, 200, map[string]int{"upserted": 0, "deleted": 0, "skipped": 0})
+			return
+		}
+		if lib.MediaType == core.TypeShow && c.queueEpisodeOrderRefresh(lib) {
+			libJSON(w, http.StatusAccepted, map[string]bool{"running": true})
 			return
 		}
 		libError(w, http.StatusConflict, "Only plugin libraries sync from a plugin")
@@ -2224,6 +2232,15 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 	case <-r.Context().Done():
 		return
 	}
+}
+
+func (c *librariesConsole) queueEpisodeOrderRefresh(lib core.Library) bool {
+	if c.app.catalog == nil || lib.MediaType != core.TypeShow {
+		return false
+	}
+	return c.app.background.Start(func(ctx context.Context) {
+		c.app.logMediaScanError(ctx, c.app.refreshLibraryEpisodeOrders(ctx, lib))
+	})
 }
 
 // pluginTextToken is a plugin "$t:key" text reference inside a label.

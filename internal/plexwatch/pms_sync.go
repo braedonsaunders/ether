@@ -1327,14 +1327,10 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 			return 0, false, err
 		}
 	}
-	if guid == "" && s.guid != nil {
-		guid, err = s.guid.Resolve(ctx, key)
-		if ctx.Err() != nil {
-			return 0, false, ctx.Err()
-		}
-		if err != nil {
-			guid = ""
-		}
+	if cached, ok := s.guid.(interface {
+		Cached(context.Context, core.RatingKey) string
+	}); guid == "" && ok {
+		guid = cached.Cached(ctx, key)
 	}
 	wantGUID := "plex://movie/"
 	section, libType := "movie", 1

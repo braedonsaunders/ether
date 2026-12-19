@@ -257,7 +257,7 @@ func (c *Catalog) seasonsFromStoredEpisodes(ctx context.Context, show core.Title
 		MAX(CASE WHEN ep.release_known=1 AND ep.released_ts<=? THEN ep.released_ts END),
 		MAX(NULLIF(ep.added_at,0))
 		FROM catalog_titles AS ep` + c.indexedBy("catalog_titles_show") + `
-		WHERE ep.show_key=? AND ep.type='episode' AND ep.key<5000000000000000 AND ep.adult=0
+		WHERE ep.show_key=? AND ep.type='episode' AND ` + canonicalEpisode("ep") + ` AND ` + canonicalSeasonMembership("ep") + ` AND ep.adult=0
 		AND ep.season>=0 AND ep.season<1000 AND ` + c.orPlaybackPin("ep", "(ep.release_known=1 AND ep.released_ts<=?)") + `
 		AND NOT EXISTS (SELECT 1 FROM catalog_titles s WHERE s.show_key=ep.show_key AND s.season=ep.season AND s.type='season')`
 	args := []any{now.Unix(), show.Key, now.Unix()}
@@ -567,11 +567,6 @@ func (c *Catalog) writeSeasonPage(ctx context.Context, key core.RatingKey) error
 		return err
 	}
 	signalHydrationPublication(ctx)
-	// Prepare scene numbering as on the regular season refresh path, so
-	// Play can use the cached crosswalk as soon as it has been built.
-	if !core.MetadataRefreshRequested(ctx) {
-		c.cacheReleaseCrosswalk(ctx, &show, tmdbAired)
-	}
 	return nil
 }
 

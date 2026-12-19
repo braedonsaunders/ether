@@ -56,11 +56,6 @@ func (c *Catalog) EpisodeLayout(ctx context.Context, show core.RatingKey) (Episo
 	if err != nil {
 		return EpisodeLayout{}, err
 	}
-	if providerLayout(t, effective.Order) {
-		if _, err := c.ensureOrderManifest(ctx, t, effective.Order); err != nil {
-			return EpisodeLayout{}, err
-		}
-	}
 	layout, _, err := c.readEpisodeLayout(ctx, t, effective.Order)
 	return layout, err
 }
@@ -77,7 +72,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	 FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
  LEFT JOIN catalog_episode_release evidence ON evidence.key=t.key
- WHERE t.show_key=? AND t.type='episode' AND `+canonicalEpisode("t")+` ORDER BY t.season,t.episode,t.key`, show.Key)
+ WHERE t.show_key=? AND t.type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t")+` ORDER BY t.season,t.episode,t.key`, show.Key)
 		if err != nil {
 			return out, false, err
 		}
@@ -87,17 +82,6 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 			var stamp int64
 			if err := rows.Scan(&ep.Key, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Season, &ep.Episode, &ep.Title, &stamp); err != nil {
 				return out, false, err
-			}
-			// Seasons and episodes must come from one order: when the
-			// stored season rows are known, an episode mirrored under a
-			// season number that no longer exists (a provider renumbering
-			// not yet repaired by a show refresh) is not part of the
-			// layout. Season lists already read the season rows, so
-			// presenting the orphan here would make release matching,
-			// Next Up and episode lists disagree with them. A headerless
-			// mirror (no season rows at all) keeps every episode.
-			if ep.Season > 0 && len(legacy.Seasons) > 0 && !legacy.Seasons[ep.Season] {
-				continue
 			}
 			if stamp != 0 {
 				ep.AirDate = time.Unix(stamp, 0).UTC()
@@ -113,8 +97,17 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 			}
 		}
 		out.Complete = legacy.Complete
-		return out, len(out.Seasons) > 0, rows.Err()
+		if err := rows.Err(); err != nil {
+			return out, false, err
+		}
+		rows.Close()
+		if len(out.Seasons) == 0 {
+			_, stamp, err := c.orderManifest(ctx, show.Key, order)
+			return out, stamp != 0, err
+		}
+		return out, true, nil
 	}
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
 	seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
 	if err != nil || stamp == 0 {
 		return out, false, err
@@ -126,8 +119,9 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,COALESCE(NULLIF(e.title,''),t.title),
  CASE WHEN d.key IS NOT NULL THEN t.released_ts ELSE 0 END, COALESCE(d.key,0)
  FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
+ JOIN catalog_order_manifest m ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
  LEFT JOIN catalog_title_overrides d ON d.key=t.key AND d.field='releaseDate'
- WHERE e.show_key=? AND e.provider=? AND e.order_kind=? ORDER BY e.season,e.episode`, show.Key, order.Source, order.Kind)
+ WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND m.account_scope=? ORDER BY e.season,e.episode`, show.Key, order.Source, order.Kind, orderAccountScope(ctx))
 	if err != nil {
 		return out, false, err
 	}
@@ -151,6 +145,9 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	rows.Close()
 	if err != nil {
 		return out, false, err
+	}
+	if c.checkOrderAccount(ctx, order.Source) != nil {
+		return EpisodeLayout{Order: order}, false, nil
 	}
 	return out, true, nil
 }
@@ -212,7 +209,14 @@ func (c *Catalog) EpisodeGap(ctx context.Context, show core.RatingKey) ([]Episod
 		if err != nil {
 			return nil, err
 		}
-		if stamp != 0 {
+		if order == tmdbAired && !show.Allocated() {
+			var n int
+			err = c.db.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(child_count),0) FROM catalog_titles s WHERE show_key=? AND type='season' AND `+canonicalSeason("s"), show).Scan(&n, &item.Count)
+			if err != nil {
+				return nil, err
+			}
+			item.Known = n > 0 || stamp != 0
+		} else if stamp != 0 {
 			item.Known = true
 			for _, season := range seasons {
 				if season.EpisodeCount < 0 {
@@ -221,13 +225,6 @@ func (c *Catalog) EpisodeGap(ctx context.Context, show core.RatingKey) ([]Episod
 				}
 				item.Count += season.EpisodeCount
 			}
-		} else if order == tmdbAired && !show.Allocated() {
-			var n int
-			err = c.db.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(child_count),0) FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+` WHERE show_key=? AND type='season'`, show).Scan(&n, &item.Count)
-			if err != nil {
-				return nil, err
-			}
-			item.Known = n > 0
 		}
 		if !item.Known {
 			item.Count = 0
@@ -240,8 +237,8 @@ func (c *Catalog) EpisodeGap(ctx context.Context, show core.RatingKey) ([]Episod
 	return out, nil
 }
 
-// EpisodeMatchRanges maps known children by external identity, then by their
-// effective coordinates. Each identity is assigned at most once.
+// EpisodeMatchRanges moves episode history only when external IDs prove a
+// unique identity in both layouts.
 func (c *Catalog) EpisodeMatchRanges(ctx context.Context, from, to core.RatingKey) ([]core.TitleKeyRange, error) {
 	out := []core.TitleKeyRange{{First: int64(from), Last: int64(from), Delta: int64(to - from)}}
 	if from == to || from.Kind() != core.KindShow || to.Kind() != core.KindShow {
@@ -267,32 +264,42 @@ func appendEpisodeMatchRanges(out []core.TitleKeyRange, old, next EpisodeLayout)
 	for n, key := range old.Seasons {
 		appendPair(key, next.Seasons[n])
 	}
-	used := map[core.RatingKey]bool{}
-	mapped := map[core.RatingKey]bool{}
+	oldCounts := map[episodeMatchFact]int{}
 	facts := map[episodeMatchFact][]EpisodeCoordinate{}
+	for _, ep := range old.Episodes {
+		for _, fact := range episodeFacts(ep.IDs, "", "") {
+			oldCounts[fact]++
+		}
+	}
 	for _, ep := range next.Episodes {
 		for _, fact := range episodeFacts(ep.IDs, "", "") {
 			facts[fact] = append(facts[fact], ep)
 		}
 	}
+	proposed := map[core.RatingKey]core.RatingKey{}
+	targetCounts := map[core.RatingKey]int{}
 	for _, ep := range old.Episodes {
+		var target core.RatingKey
+		disputed := false
 		for _, fact := range episodeFacts(ep.IDs, "", "") {
 			matches := facts[fact]
-			if len(matches) != 1 || used[matches[0].Key] || !compatibleEpisodeIDs(ep.IDs, matches[0].IDs) {
+			if len(matches) == 0 {
 				continue
 			}
-			appendPair(ep.Key, matches[0].Key)
-			mapped[ep.Key], used[matches[0].Key] = true, true
-			break
+			if len(matches) != 1 || oldCounts[fact] != 1 || !compatibleEpisodeIDs(ep.IDs, matches[0].IDs) || target != 0 && target != matches[0].Key {
+				disputed = true
+				break
+			}
+			target = matches[0].Key
+		}
+		if !disputed && target != 0 {
+			proposed[ep.Key] = target
+			targetCounts[target]++
 		}
 	}
-	for _, ep := range old.Episodes {
-		if mapped[ep.Key] {
-			continue
-		}
-		if target, ok := next.EpisodeAt(ep.Season, ep.Episode); ok && !used[target.Key] {
-			appendPair(ep.Key, target.Key)
-			used[target.Key] = true
+	for from, to := range proposed {
+		if targetCounts[to] == 1 {
+			appendPair(from, to)
 		}
 	}
 	sort.Slice(out[1:], func(i, j int) bool { return out[i+1].First < out[j+1].First })
@@ -302,39 +309,13 @@ func appendEpisodeMatchRanges(out []core.TitleKeyRange, old, next EpisodeLayout)
 // HydrateEpisodeLayout loads the selected layout on explicit use, including
 // the destination tree of a user-requested match correction.
 func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey) (EpisodeLayout, error) {
-	ctx = core.WithMetadataRefresh(ctx)
 	if show.Kind() != core.KindShow {
 		return EpisodeLayout{}, core.ErrNotFound
 	}
-	t, err := c.storedTitle(ctx, show)
-	if err != nil {
+	if _, err := c.RefreshTitleTree(ctx, show); err != nil {
 		return EpisodeLayout{}, err
 	}
-	effective, err := c.effectiveEpisodeOrder(ctx, t)
-	if err != nil {
-		return EpisodeLayout{}, err
-	}
-	if !providerLayout(t, effective.Order) {
-		seasons, err := c.seasonsOfShow(ctx, t.IDs.TMDB)
-		if err != nil {
-			return EpisodeLayout{}, err
-		}
-		if _, err := c.loadSeasons(ctx, t.IDs.TMDB, seasons); err != nil {
-			return EpisodeLayout{}, err
-		}
-	} else {
-		seasons, err := c.ensureOrderManifest(ctx, t, effective.Order)
-		if err != nil {
-			return EpisodeLayout{}, err
-		}
-		for _, season := range seasons {
-			if err := c.ensureOrderSeason(ctx, t, effective.Order, season); err != nil {
-				return EpisodeLayout{}, err
-			}
-		}
-	}
-	layout, _, err := c.readEpisodeLayout(ctx, t, effective.Order)
-	return layout, err
+	return c.EpisodeLayout(ctx, show)
 }
 
 // ResolveEpisodeAt joins a displayed coordinate to committed membership.

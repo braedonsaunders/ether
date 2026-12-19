@@ -308,6 +308,9 @@ func (l appFlowLibraries) RefreshLibrary(ctx context.Context, libraryID string, 
 		if _, err := l.app.collections.Rebuild(ctx, collID); err != nil {
 			return actions.RefreshResult{}, err
 		}
+		if err := l.app.refreshLibraryEpisodeOrders(ctx, lib); err != nil {
+			return actions.RefreshResult{}, err
+		}
 		return actions.RefreshResult{
 			Target: collID,
 			Kind:   "collection_library",
@@ -316,6 +319,9 @@ func (l appFlowLibraries) RefreshLibrary(ctx context.Context, libraryID string, 
 	default:
 		if len(lib.Sources) > 0 && l.app.catalog != nil {
 			if err := l.app.catalog.BrowseSourceLibrary(ctx, lib.Sources); err != nil {
+				return actions.RefreshResult{}, err
+			}
+			if err := l.app.refreshLibraryEpisodeOrders(ctx, lib); err != nil {
 				return actions.RefreshResult{}, err
 			}
 			return actions.RefreshResult{
@@ -327,6 +333,9 @@ func (l appFlowLibraries) RefreshLibrary(ctx context.Context, libraryID string, 
 			return actions.RefreshResult{}, errors.New("catalog unavailable")
 		}
 		if err := l.app.catalog.Sync(ctx); err != nil {
+			return actions.RefreshResult{}, err
+		}
+		if err := l.app.refreshLibraryEpisodeOrders(ctx, lib); err != nil {
 			return actions.RefreshResult{}, err
 		}
 		return actions.RefreshResult{

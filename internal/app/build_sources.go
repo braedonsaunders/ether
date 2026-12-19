@@ -267,8 +267,32 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		}
 		if a.episodeorder != nil && show.Kind() == core.KindShow {
 			pref, err := a.episodeorder.ReleasePreference(ctx, show)
-			if err != nil || pref.Mode == "tmdb" || pref.Mode == "group" {
-				return core.ReleaseNumbering{}, err
+			if err != nil {
+				out, _ := a.catalog.ReleaseCrosswalk(ctx, 0, req, true)
+				return out, err
+			}
+			if pref.Mode == "tmdb" || pref.Mode == "group" {
+				order := req.EffectiveEpisodeOrder()
+				if order.Source == core.MetadataTMDB && order.Kind == core.OrderAired && !show.Allocated() {
+					return core.ReleaseNumbering{}, nil
+				}
+				out := core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
+				n, err := a.catalog.CanonicalEpisodeNumber(ctx, show, req.ItemKey)
+				if err != nil || n.Episode <= 0 {
+					return out, err
+				}
+				out.Crosswalk.Safe = []core.EpisodeNumber{n}
+				if pref.Mode == "group" {
+					sn, en, err := a.episodeorder.SearchNumbering(ctx, show, n.Season, n.Episode, true)
+					if err != nil {
+						return out, err
+					}
+					if sn > 0 && en > 0 && (sn != n.Season || en != n.Episode) {
+						out.Crosswalk.Safe = append(out.Crosswalk.Safe, core.EpisodeNumber{Season: sn, Episode: en})
+					}
+				}
+				out.Aliases, out.PackTargets = out.Crosswalk.Safe, out.Crosswalk.Safe
+				return out, nil
 			}
 		}
 		return a.catalog.ReleaseCrosswalk(ctx, show, req, cachedOnly)

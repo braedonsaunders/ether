@@ -54,12 +54,21 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 		if err := c.removeMissingChildren(ctx, tx, show.Key, nil, seasons); err != nil {
 			return err
 		}
+		if err := writeCanonicalManifest(ctx, tx, show.Key, c.now().Unix()); err != nil {
+			return err
+		}
 		return writeResolvedOrder(ctx, tx, show.Key, tmdbAired)
 	}); err != nil {
 		return err
 	}
 	c.cacheReleaseCrosswalk(core.WithMetadataRefresh(ctx), &show, tmdbAired)
 	return nil
+}
+
+func writeCanonicalManifest(ctx context.Context, tx *sql.Tx, show core.RatingKey, stamp int64) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at,account_scope)
+ VALUES(?,'tmdb','aired',?,'') ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at`, show, stamp)
+	return err
 }
 
 // Withdraw canonical membership, preserving the row for history and other orders.

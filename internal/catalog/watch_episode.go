@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -30,6 +31,8 @@ type watchEpisodeLayout struct {
 	show   *core.Title
 	layout EpisodeLayout
 	plex   map[string]core.RatingKey
+	scope  string
+	gen    uint64
 }
 
 // WithWatchEpisodeBatch memoizes only the shows referenced by one sequential
@@ -40,7 +43,9 @@ func WithWatchEpisodeBatch(ctx context.Context) context.Context {
 
 func (c *Catalog) watchEpisodeLayout(ctx context.Context, key core.RatingKey) (watchEpisodeLayout, error) {
 	batch, _ := ctx.Value(watchEpisodeBatchKey{}).(map[core.RatingKey]watchEpisodeLayout)
-	if found, ok := batch[key]; ok {
+	scope := metadataScope(c.metadataSources.Get(core.MetadataPlex))
+	gen := c.writeGen.Load()
+	if found, ok := batch[key]; ok && found.scope == scope && found.gen == gen {
 		return found, nil
 	}
 	show, err := c.storedTitle(ctx, key)
@@ -55,7 +60,7 @@ func (c *Catalog) watchEpisodeLayout(ctx context.Context, key core.RatingKey) (w
 		return watchEpisodeLayout{}, err
 	}
 	layout, _, err := c.readEpisodeLayout(ctx, show, effective.Order)
-	entry := watchEpisodeLayout{show: show, layout: layout}
+	entry := watchEpisodeLayout{show: show, layout: layout, scope: scope, gen: gen}
 	if err == nil && batch != nil {
 		if len(batch) >= 48 {
 			clear(batch)
@@ -66,12 +71,12 @@ func (c *Catalog) watchEpisodeLayout(ctx context.Context, key core.RatingKey) (w
 }
 
 func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, entry *watchEpisodeLayout) error {
-	if entry.plex != nil {
+	if entry.plex != nil || entry.scope == "" {
 		return nil
 	}
 	rows, err := c.db.QueryContext(ctx, `SELECT i.provider_id,t.key FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
 		CROSS JOIN catalog_identity i WHERE t.show_key=? AND t.type='episode'
-		AND i.key=t.key AND i.provider=? AND i.kind=?`, entry.show.Key, core.MetadataPlex, core.KindEpisode)
+		AND i.key=t.key AND i.provider=? AND i.kind=? AND i.provider_id LIKE ?`, entry.show.Key, core.MetadataPlex, core.KindEpisode, entry.scope+"/%")
 	if err != nil {
 		return err
 	}
@@ -83,7 +88,7 @@ func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, 
 		if err := rows.Scan(&id, &key); err != nil {
 			return err
 		}
-		ids[id] = key
+		ids[strings.TrimPrefix(id, entry.scope+"/")] = key
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -104,6 +109,9 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 	}
 	if err != nil {
 		return 0, err
+	}
+	if entry.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return 0, nil
 	}
 	show := entry.show
 	remote.IDs = episodeIDsOnly(show.IDs, remote.IDs)
@@ -208,11 +216,15 @@ func (c *Catalog) WatchEpisodeTitle(ctx context.Context, key core.RatingKey) (*c
 // WatchEpisodePlexGUID is the verified episode identity stored by the Plex
 // order publisher, independent of the optional Plex frontend GUID worker.
 func (c *Catalog) WatchEpisodePlexGUID(ctx context.Context, key core.RatingKey) (string, error) {
-	var guid string
-	err := c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? ORDER BY seq LIMIT 1`,
-		key, core.MetadataPlex, core.KindEpisode).Scan(&guid)
-	if errors.Is(err, sql.ErrNoRows) {
+	scope := metadataScope(c.metadataSources.Get(core.MetadataPlex))
+	if scope == "" {
 		return "", nil
 	}
-	return guid, err
+	var guid string
+	err := c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? AND provider_id LIKE ? ORDER BY seq LIMIT 1`,
+		key, core.MetadataPlex, core.KindEpisode, scope+"/%").Scan(&guid)
+	if errors.Is(err, sql.ErrNoRows) || scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return "", nil
+	}
+	return strings.TrimPrefix(guid, scope+"/"), err
 }

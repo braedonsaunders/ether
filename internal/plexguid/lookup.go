@@ -20,11 +20,24 @@ var ErrAmbiguous = errors.New("plexguid: ambiguous identity")
 // It does not call Plex and it does not derive an episode from a show's
 // TMDB id. A miss is core.ErrNotFound.
 func (s *Service) ExactKey(ctx context.Context, guid string) (core.RatingKey, error) {
+	return s.exactKey(ctx, guid, true)
+}
+
+// ExactKeyCommitted checks current proof without scheduling verification.
+func (s *Service) ExactKeyCommitted(ctx context.Context, guid string) (core.RatingKey, error) {
+	return s.exactKey(ctx, guid, false)
+}
+
+func (s *Service) exactKey(ctx context.Context, guid string, repair bool) (core.RatingKey, error) {
 	kind, ok := guidKind(guid)
 	if !ok {
 		return 0, core.ErrNotFound
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM plexguid_mappings WHERE guid=? LIMIT 2`, guid)
+	query := `SELECT rating_key FROM plexguid_mappings m WHERE guid=?`
+	if !repair {
+		query += ` AND ` + identityVerified + ` AND ` + identityCurrent
+	}
+	rows, err := s.db.QueryContext(ctx, query+` LIMIT 2`, guid)
 	if err != nil {
 		return 0, err
 	}
@@ -47,6 +60,9 @@ func (s *Service) ExactKey(ctx context.Context, guid string) (core.RatingKey, er
 	}
 	if n != 1 || !found.Valid() || found.Kind() != kind {
 		return 0, ErrAmbiguous
+	}
+	if !repair {
+		return found, nil
 	}
 	// A legacy row on a namesake title is not a usable identity: withhold it
 	// and let the priority repair prove or drop it.

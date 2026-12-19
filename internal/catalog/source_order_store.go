@@ -104,7 +104,9 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 
 func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
 	if order.Source == core.MetadataPlex {
-		ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+		if orderAccountScope(ctx) == "" {
+			ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+		}
 		if c.checkOrderAccount(ctx, order.Source) != nil {
 			return nil, 0, nil
 		}
@@ -122,7 +124,10 @@ func readOrderManifest(ctx context.Context, db identityQueryDB, show core.Rating
 	if err != nil {
 		return nil, 0, err
 	}
-	rows, err := store.QueryRead(ctx, db, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id,COALESCE(t.manual_artwork,0) FROM catalog_order_seasons s LEFT JOIN catalog_titles t ON t.key=s.season_key WHERE s.show_key=? AND s.provider=? AND s.order_kind=? ORDER BY s.season`, show, order.Source, order.Kind)
+	rows, err := store.QueryRead(ctx, db, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id,COALESCE(t.manual_artwork,0)
+ FROM catalog_order_seasons s LEFT JOIN catalog_titles t ON t.key=s.season_key
+ JOIN catalog_order_manifest m ON m.show_key=s.show_key AND m.provider=s.provider AND m.order_kind=s.order_kind
+ WHERE s.show_key=? AND s.provider=? AND s.order_kind=? AND m.account_scope=? ORDER BY s.season`, show, order.Source, order.Kind, orderAccountScope(ctx))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -175,6 +180,7 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 }
 
 func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder, source core.MetadataSource) error {
+	ctx = c.bindOrderAccount(ctx, source)
 	_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, func(ctx context.Context) (struct{}, error) {
 		_, current, err := readOrderManifest(ctx, c.db, show.Key, order)
 		if err != nil || c.orderFresh(current) && !core.MetadataRefreshRequested(ctx) {
@@ -305,7 +311,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			}
 		}
 		if key == 0 {
-			if order.Source != core.MetadataPlex && order.Kind == core.OrderAired && row.Season < 1000 && show.IDs.TMDB > 0 && !show.Key.Allocated() {
+			if order == tmdbAired && row.Season < 1000 && show.IDs.TMDB > 0 && !show.Key.Allocated() {
 				key = core.SeasonKey(show.IDs.TMDB, row.Season)
 			} else {
 				id := fmt.Sprintf("%s:%s:%d", show.Key, order.Kind, row.Season)
@@ -319,6 +325,9 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			}
 		}
 		t := orderedSeasonTitle(show, order, orderSeason{SeasonSummary: row, key: key})
+		if order.Source == core.MetadataPlex {
+			t.Title, t.SeasonTitle, t.Summary, t.PosterPath, t.Released, t.ChildCount, t.LeafCount = "", "", "", "", time.Time{}, 0, 0
+		}
 		var exists int
 		err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_titles WHERE key=?`, key).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -381,125 +390,6 @@ func (c *Catalog) commitOrderWrite(tx *sql.Tx) error {
 		return err
 	}
 	c.writeGen.Add(1)
-	return nil
-}
-
-func (c *Catalog) loadOrderedSeasonsLater(ctx context.Context, show *core.Title, order core.EpisodeOrder, seasons []orderSeason) error {
-	pending := c.pendingOrderedSeasons(order, seasons)
-	if len(pending) == 0 {
-		return nil
-	}
-	job := c.startOrderedSeasonLoad(store.WithBackgroundDB(ctx), show, order, pending)
-	for _, season := range pending {
-		if season.fetched <= 0 {
-			if job == nil {
-				return core.ErrNotAvailable
-			}
-			select {
-			case <-job.done:
-				return job.err
-			default:
-				core.ReportPendingEpisodeList(ctx, show.Key)
-				return nil
-			}
-		}
-	}
-	return nil
-}
-
-func (c *Catalog) pendingOrderedSeasons(order core.EpisodeOrder, seasons []orderSeason) []orderSeason {
-	source := c.metadataSources.Get(order.Source)
-	if source == nil || !source.Configured() {
-		return nil
-	}
-	var pending []orderSeason
-	for _, season := range seasons {
-		if d := metadataDate(season.AirDate); !d.IsZero() && d.After(c.now()) {
-			continue
-		}
-		if !c.orderFresh(season.fetched) {
-			pending = append(pending, season)
-		}
-	}
-	return pending
-}
-
-func (c *Catalog) startOrderedSeasonLoad(ctx context.Context, show *core.Title, order core.EpisodeOrder, pending []orderSeason) *hydration {
-	key := orderFetchKey{show.Key, order, -1}
-	c.hydrateMu.Lock()
-	if job := c.orderedSeasonLoads[key]; job != nil {
-		c.hydrateMu.Unlock()
-		return job
-	}
-	if len(c.orderedSeasonLoads) >= 2 || ctx.Err() != nil || !c.beginBackground() {
-		c.hydrateMu.Unlock()
-		return nil
-	}
-	if c.orderedSeasonLoads == nil {
-		c.orderedSeasonLoads = make(map[orderFetchKey]*hydration)
-	}
-	job := &hydration{done: make(chan struct{})}
-	c.orderedSeasonLoads[key] = job
-	c.hydrateMu.Unlock()
-	storedShow := cloneTitle(*show)
-	bg, cancel := c.publicationContext(ctx)
-	go func() {
-		defer c.background.Done()
-		defer cancel()
-		defer func() {
-			c.hydrateMu.Lock()
-			delete(c.orderedSeasonLoads, key)
-			close(job.done)
-			c.hydrateMu.Unlock()
-		}()
-		// The orchestrator owns a bounded background slot and joins each
-		// order flight directly, without taking a global hydration slot.
-		worker := core.WithColdDetail(bg, 0)
-		for _, season := range pending {
-			if worker.Err() != nil {
-				job.err = worker.Err()
-				return
-			}
-			job.err = errors.Join(job.err, c.ensureOrderSeason(worker, &storedShow, order, season))
-		}
-		if err := worker.Err(); err != nil {
-			job.err = err
-		}
-	}()
-	return job
-}
-
-func (c *Catalog) waitOrderedSeasons(ctx context.Context, show *core.Title, order core.EpisodeOrder, seasons []orderSeason) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	pending := c.pendingOrderedSeasons(order, seasons)
-	if len(pending) == 0 {
-		return nil
-	}
-	cold := false
-	for _, season := range pending {
-		if season.fetched <= 0 {
-			cold = true
-			break
-		}
-	}
-	loadCtx := ctx
-	if !cold || core.ColdPublicationWait(ctx) <= 0 || noReadWait(ctx) {
-		loadCtx = store.WithBackgroundDB(ctx)
-	}
-	job := c.startOrderedSeasonLoad(loadCtx, show, order, pending)
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	for _, season := range pending {
-		if season.fetched <= 0 {
-			if job == nil {
-				return core.ErrNotAvailable
-			}
-			return waitSeasonLoad(ctx, job)
-		}
-	}
 	return nil
 }
 
@@ -588,9 +478,6 @@ func (c *Catalog) refreshOrderSeason(ctx context.Context, show *core.Title, orde
 			return core.ErrNotFound
 		}
 		err = c.storeOrderSeasons(ctx, show, order, batch)
-	}
-	if err == nil {
-		c.cacheReleaseCrosswalk(ctx, show, order)
 	}
 	return err
 }
@@ -759,15 +646,6 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	mapped := make(map[core.RatingKey]bool, len(rows))
 	for i, row := range rows {
 		preferred := assigned[i]
-		if preferred == 0 && order.Source == core.MetadataTMDB && row.Aired != nil && !show.Key.Allocated() &&
-			show.IDs.TMDB > 0 && show.IDs.TMDB < 100_000_000 && episodeKeyFits(row.Aired.Season, row.Aired.Episode) {
-			packed := core.EpisodeKey(show.IDs.TMDB, row.Aired.Season, row.Aired.Episode)
-			if !used[packed] && !mapped[packed] {
-				if _, exists := episodeByKey[packed]; !exists {
-					preferred = packed
-				}
-			}
-		}
 		key := providerKeys[i]
 		if key == 0 {
 			key, err = putSourceIdentity(ctx, tx, core.KindEpisode, order.Source, scopedProviderID(ctx, order.Source, row.Ref.ID), preferred, now)
@@ -802,6 +680,9 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			}
 			t := core.Title{Key: key, Type: core.TypeEpisode, IDs: row.IDs, ShowKey: show.Key, ShowIDs: show.IDs, ShowTitle: show.Title, ShowEpisodeCount: show.LeafCount, SeasonTitle: season.Title,
 				Season: sn, Episode: en, Title: row.Title, Summary: row.Summary, StillPath: row.StillPath, Released: metadataDate(row.AirDate), Runtime: time.Duration(row.RuntimeMinutes) * time.Minute}
+			if order.Source == core.MetadataPlex {
+				t.Title, t.SeasonTitle, t.Summary, t.StillPath, t.Released, t.Runtime = "", "", "", "", time.Time{}, 0
+			}
 			if err := upsertOne(ctx, tx, t, upsertOpts{detail: true, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
 				return err
 			}

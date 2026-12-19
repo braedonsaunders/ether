@@ -65,9 +65,9 @@ func usesEpisodeLayout(choice showOrder) int {
 // A known canonical season list is authoritative, but old headerless
 // mirrors still have valid episode rows.
 func canonicalSeasonMembership(alias string) string {
-	return `(` + alias + `.season<=0
- OR EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND ` + canonicalSeason("s") + ` AND s.season=` + alias + `.season)
- OR NOT EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND s.key<3900000000000000 AND s.season>0))`
+	return `(EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND ` + canonicalSeason("s") + ` AND s.season=` + alias + `.season)
+ OR (NOT EXISTS(SELECT 1 FROM catalog_order_manifest m WHERE m.show_key=` + alias + `.show_key AND m.provider='tmdb' AND m.order_kind='aired')
+ AND (` + alias + `.season<=0 OR NOT EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND s.key<3900000000000000 AND s.season>0))))`
 }
 
 func episodeScopeSQL(selected string) string {

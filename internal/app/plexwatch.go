@@ -195,9 +195,16 @@ func (g lazyPlexGUID) Resolve(ctx context.Context, key core.RatingKey) (string, 
 
 func (g lazyPlexGUID) ExactKey(ctx context.Context, guid string) (core.RatingKey, error) {
 	if s := g.service(); s != nil {
-		return s.ExactKey(ctx, guid)
+		return s.ExactKeyCommitted(ctx, guid)
 	}
 	return 0, core.ErrNotFound
+}
+
+func (g lazyPlexGUID) Cached(ctx context.Context, key core.RatingKey) string {
+	if s := g.service(); s != nil {
+		return s.PeekCached(ctx, key)
+	}
+	return ""
 }
 
 // plexServersAdmin narrows *plexwatch.Servers to admin.PlexServers so internal/admin

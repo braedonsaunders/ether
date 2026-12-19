@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"time"
@@ -46,7 +47,7 @@ func (c *Catalog) ReleaseEpisodeLayout(ctx context.Context, show core.RatingKey)
 
 func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.RatingKey) (core.EpisodeLayout, error) {
 	out := core.EpisodeLayout{Numbers: map[core.EpisodeNumber]int{}, Seasons: map[int]bool{}, Complete: map[int]bool{}}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count FROM catalog_titles WHERE show_key=? AND type='season' AND key<3900000000000000 AND season>0 ORDER BY season LIMIT 1001`, show)
+	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count FROM catalog_titles s WHERE show_key=? AND type='season' AND `+canonicalSeason("s")+` ORDER BY season LIMIT 1001`, show)
 	if err != nil {
 		return out, err
 	}
@@ -71,7 +72,7 @@ func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.R
 		out.Seasons = nil
 		return out, nil
 	}
-	rows, err = c.db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles WHERE show_key=? AND type='episode' AND key<5000000000000000 AND season>0 ORDER BY season,episode LIMIT 20001`, show)
+	rows, err = c.db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles t WHERE show_key=? AND type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t")+` ORDER BY season,episode LIMIT 20001`, show)
 	if err != nil {
 		return out, err
 	}
@@ -88,6 +89,10 @@ func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.R
 			out.Seasons = nil
 			out.Numbers = nil
 			return out, nil
+		}
+		seen[season]++
+		if season == 0 {
+			continue
 		}
 		absolute := episode
 		if season > 1 {
@@ -108,12 +113,24 @@ func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.R
 			}
 		}
 		out.Numbers[core.EpisodeNumber{Season: season, Episode: episode}] = absolute
-		seen[season]++
 	}
 	for season, count := range counts {
-		out.Complete[season] = count > 0 && seen[season] == count
+		out.Complete[season] = count >= 0 && seen[season] == count
 	}
 	return out, rows.Err()
+}
+
+// CanonicalEpisodeNumber resolves a release preference by stable membership,
+// never by reinterpreting a displayed provider's coordinates.
+func (c *Catalog) CanonicalEpisodeNumber(ctx context.Context, show, item core.RatingKey) (core.EpisodeNumber, error) {
+	var n core.EpisodeNumber
+	err := c.db.QueryRowContext(ctx, `SELECT t.season,t.episode FROM catalog_titles t
+	WHERE t.key=? AND t.show_key=? AND t.type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t"),
+		item, show).Scan(&n.Season, &n.Episode)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return n, err
 }
 
 // LocalReleaseSeasonSplit compares the displayed TVDB season with mirrored

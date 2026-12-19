@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -229,6 +228,9 @@ func (c *Catalog) RefreshStoredTitle(ctx context.Context, key core.RatingKey) (*
 func (c *Catalog) get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 	if publishedMetadata(ctx) {
 		t, err := c.storedTitle(ctx, key)
+		if errors.Is(err, core.ErrNotFound) && key.Kind() == core.KindSeason && !key.Allocated() {
+			t, err = c.seasonTitleFromMirror(ctx, key)
+		}
 		if errors.Is(err, core.ErrNotFound) {
 			core.ReportDetailPending(ctx, key, "metadata")
 		}
@@ -468,7 +470,13 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		if err := writeProviderEpisodeAir(ctx, tx, items); err != nil {
 			return err
 		}
-		return c.removeMissingChildren(ctx, tx, t.Key, nil, keep)
+		if err := c.removeMissingChildren(ctx, tx, t.Key, nil, keep); err != nil {
+			return err
+		}
+		if err := writeCanonicalManifest(ctx, tx, t.Key, c.now().Unix()); err != nil {
+			return err
+		}
+		return writeOrderSelection(ctx, tx, t.Key, tmdbAired)
 	}); err != nil {
 		return err
 	}
@@ -874,7 +882,6 @@ func (c *Catalog) refreshSeason(ctx context.Context, showID int64, show *core.Ti
 			c.clearRefreshMiss(seasonRefreshKey(showID, season))
 		}
 		signalHydrationPublication(ctx)
-		c.cacheReleaseCrosswalk(ctx, show, tmdbAired)
 		return nil
 	}
 	refresh := seasonRefreshKey(showID, season)
@@ -1253,6 +1260,13 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 			}
 		}
 		items, _, err := c.showSeasonsFromMirror(ctx, resolved, false)
+		if err == nil && publishedMetadata(ctx) && len(items) == 0 {
+			if _, stamp, readErr := c.orderManifest(ctx, key, order); readErr != nil {
+				return nil, readErr
+			} else if stamp == 0 {
+				core.ReportDetailPending(ctx, key, "seasons")
+			}
+		}
 		return items, err
 	case core.KindSeason:
 		if publishedMetadata(ctx) {
@@ -1287,15 +1301,14 @@ func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core
 		}
 		return nil, fmt.Errorf("%w: key %s", core.ErrNotFound, key)
 	}
-	complete := core.CompleteEpisodeList(ctx, key)
-	if !complete && core.LocalResponse(ctx) && !noReadWait(ctx) {
-		ctx = WithReadWaitBudget(ctx, 0)
-	}
 	_, show, order, err := c.orderForParent(ctx, key)
 	if err != nil {
 		return nil, err
 	}
-	if show != nil && providerLayout(show, order) {
+	if show == nil {
+		return nil, core.ErrNotFound
+	}
+	if providerLayout(show, order) {
 		seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
 		if err != nil {
 			return nil, err
@@ -1310,103 +1323,9 @@ func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core
 		if pending {
 			core.ReportPendingEpisodeList(ctx, key)
 		}
-		page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
-		return page.Items, err
 	}
-	if publishedMetadata(ctx) && show != nil {
-		page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
-		return page.Items, err
-	}
-
-	cold := core.ColdDetail(ctx, key) && !noReadWait(ctx)
-	gen := c.writeGen.Load()
-	minute := c.minuteBucket()
-	c.cacheMu.RLock()
-	if ent, ok := c.grandCache[key]; ok && !complete && !cold && ent.gen == gen && ent.minute == minute {
-		items := make([]core.Title, len(ent.page.Items))
-		for i := range ent.page.Items {
-			items[i] = cloneTitle(ent.page.Items[i])
-		}
-		c.cacheMu.RUnlock()
-		return items, nil
-	}
-	c.cacheMu.RUnlock()
-	var seasons []core.Title
-	if c.TMDBConfigured() && (complete || core.ColdDetail(ctx, key)) {
-		title, err := c.Get(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		if !key.Allocated() && title.ManualType == "" {
-			return c.canonicalShowEpisodeList(ctx, key)
-		}
-	}
-	if (complete || cold) && c.TMDBConfigured() {
-		// Unknown season premieres can be established by their first dated
-		// episode. Future seasons are outside the aired episode listing.
-		seasons, err = c.scanTitleKeys(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+
-			` WHERE type='season' AND show_key=? AND released_ts<=? ORDER BY season`, int64(key), c.now().Unix())
-	} else {
-		seasons, err = c.Children(ctx, key)
-	}
-	if err != nil {
-		return nil, err
-	}
-	if len(seasons) == 0 {
-		if !c.TMDBConfigured() {
-			var seasonRows int
-			if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key=?`, int64(key)).Scan(&seasonRows); err == nil && seasonRows == 0 {
-				out, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND show_key=? ORDER BY season ASC, episode ASC`, int64(key))
-				if out == nil && err == nil {
-					out = []core.Title{}
-				}
-				return out, err
-			}
-		} else if err := c.reportIncompleteShowEpisodes(ctx, key); err != nil {
-			return nil, err
-		}
-		return []core.Title{}, nil
-	}
-	cacheable, err := c.loadSeasons(ctx, key.TMDB(), seasons)
-	if err != nil {
-		if !errors.Is(err, core.ErrDetailPending) || !core.ReportPendingEpisodeList(ctx, key) {
-			return nil, err
-		}
-		cacheable = false
-	}
-	if !cacheable && !noReadWait(ctx) {
-		if err := c.reportIncompleteShowEpisodes(ctx, key); err != nil {
-			return nil, err
-		}
-	}
-	// One membership bind keeps statement count fixed even for a series
-	// with more seasons than SQLite's ordinary placeholder window.
-	numbers := make([]core.RatingKey, len(seasons))
-	for i, s := range seasons {
-		numbers[i] = core.RatingKey(s.Season)
-	}
-	membership, args := c.keyMembership("season", false, numbers)
-	args = append([]any{int64(key)}, args...)
-	out, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND show_key=? AND `+canonicalEpisode("catalog_titles")+` AND `+membership+` ORDER BY season ASC, episode ASC`, args...)
-	if err != nil {
-		return nil, err
-	}
-	if out == nil {
-		out = []core.Title{}
-	}
-	if cacheable && c.writeGen.Load() == gen {
-		stored := make([]core.Title, len(out))
-		for i := range out {
-			stored[i] = cloneTitle(out[i])
-		}
-		c.cacheMu.Lock()
-		if len(c.grandCache) >= 256 {
-			c.grandCache = map[core.RatingKey]cachedBrowse{}
-		}
-		c.grandCache[key] = cachedBrowse{completeEpisodes: complete, page: core.Page{Items: stored, Total: len(stored)}, gen: gen, minute: minute}
-		c.cacheMu.Unlock()
-	}
-	return out, nil
+	page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
+	return page.Items, err
 }
 
 // ShowEpisodeListReady reports whether an indexed show page can use the

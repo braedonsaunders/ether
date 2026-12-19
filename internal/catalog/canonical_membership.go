@@ -59,11 +59,14 @@ func canonicalEpisodeKeys(ctx context.Context, tx *sql.Tx, show *core.Title, row
 		return err
 	}
 	used := map[core.RatingKey]bool{}
+	coordinates := map[core.EpisodeNumber]bool{}
 	for i := range rows {
 		t := &rows[i]
-		if t.IDs.TMDB <= 0 || t.IDs.TMDB == show.IDs.TMDB {
+		number := core.EpisodeNumber{Season: t.Season, Episode: t.Episode}
+		if t.IDs.TMDB <= 0 || t.IDs.TMDB == show.IDs.TMDB || coordinates[number] {
 			return core.ErrMetadataIdentity
 		}
+		coordinates[number] = true
 		id := strconv.FormatInt(t.IDs.TMDB, 10)
 		preferred := t.Key
 		if occupied[preferred] {
@@ -71,6 +74,16 @@ func canonicalEpisodeKeys(ctx context.Context, tx *sql.Tx, show *core.Title, row
 		}
 		if matches := byID[t.IDs.TMDB]; len(matches) == 1 {
 			preferred = matches[0]
+		}
+		if preferred != 0 && !occupied[preferred] {
+			var referenced bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM state_watch WHERE rating_key=?)
+ OR EXISTS(SELECT 1 FROM state_history WHERE rating_key=?)`, preferred, preferred).Scan(&referenced); err != nil {
+				return err
+			}
+			if referenced {
+				preferred = 0
+			}
 		}
 		key, err := putSourceIdentity(ctx, tx, core.KindEpisode, core.MetadataTMDB, id, preferred, now)
 		if err != nil {

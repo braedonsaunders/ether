@@ -66,6 +66,20 @@ func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Sect
 				continue
 			}
 			seen[key] = true
+			if key.Kind() == frontend.KindEpisode || key.Kind() == frontend.KindSeason {
+				if published, ok := s.catalog().(interface {
+					IsPublishedChild(context.Context, frontend.RatingKey) (bool, error)
+				}); ok {
+					active, err := published.IsPublishedChild(ctx, key)
+					if err != nil {
+						s.writeErr(w, r, err)
+						return
+					}
+					if !active {
+						continue
+					}
+				}
+			}
 			title, err := s.catalog().Get(ctx, key)
 			if errors.Is(err, frontend.ErrNotFound) {
 				continue
@@ -121,7 +135,11 @@ func (s *Server) guidKeys(ctx context.Context, guid string, typ frontend.MediaTy
 			return nil, frontend.ErrNotFound
 		}
 		resolve := guidSrc.Lookup
-		if strings.HasPrefix(cleanGUID, "plex://season/") || strings.HasPrefix(cleanGUID, "plex://episode/") {
+		if committed, ok := guidSrc.(interface {
+			ExactKeyCommitted(context.Context, string) (frontend.RatingKey, error)
+		}); ok {
+			resolve = committed.ExactKeyCommitted
+		} else if strings.HasPrefix(cleanGUID, "plex://season/") || strings.HasPrefix(cleanGUID, "plex://episode/") {
 			resolve = guidSrc.ExactKey
 		}
 		k, err := resolve(ctx, cleanGUID)

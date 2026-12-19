@@ -40,8 +40,9 @@ func (c *Catalog) readShowOrders(ctx context.Context, keys []core.RatingKey) (ma
 	}
 	// Projection, inherited policy and receipt admission can all ask for the
 	// same order. Fetch only misses, in a batch, and keep facts for this read.
-	key := fmt.Sprintf("catalog:show-orders:%p:%d:%d:%t:%t", c, c.writeGen.Load(),
-		core.CatalogViewerID(ctx), core.CatalogViewerRestricted(ctx), core.DiscoveryRulesWaived(ctx))
+	key := fmt.Sprintf("catalog:show-orders:%p:%d:%d:%t:%t:%s", c, c.writeGen.Load(),
+		core.CatalogViewerID(ctx), core.CatalogViewerRestricted(ctx), core.DiscoveryRulesWaived(ctx),
+		metadataScope(c.metadataSources.Get(core.MetadataPlex)))
 	memo, _ := reqmemo.Do(ctx, key, func() (*requestShowOrders, error) {
 		return &requestShowOrders{byKey: make(map[core.RatingKey]showOrder)}, nil
 	})
@@ -213,7 +214,8 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 				FROM json_array_elements(CAST(? AS JSON))`
 		}
 	}
-	rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(source), args...)
+	plexScope := metadataScope(c.metadataSources.Get(core.MetadataPlex))
+	rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(source, plexScope), args...)
 	if err != nil {
 		return err
 	}
@@ -229,6 +231,9 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		e.AirDate = metadataDate(date)
 		for _, i := range incoming[e.Key] {
 			t := &titles[i]
+			if t.EpisodeOrder.Source == core.MetadataPlex && plexScope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+				continue
+			}
 			if isSeason == 1 {
 				t.Season, t.SeasonTitle, t.Title, t.Summary, t.PosterPath = e.Season, name, name, summary, poster
 				t.ChildCount, t.LeafCount, t.Released = max(count, 0), max(count, 0), e.AirDate
@@ -281,7 +286,19 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 // (key, provider, order kind) rows. Each branch starts at chosen and reaches the
 // catalogue by key: CROSS JOIN pins that order, because SQLite otherwise walks
 // every episode in catalog_titles by type and probes chosen for each one.
-func episodeProjectionQuery(source string) string {
+func episodeProjectionQuery(source string, account ...string) string {
+	allowed := func(row string) string {
+		scope := ""
+		if len(account) != 0 {
+			scope = account[0]
+		}
+		if scope == "" {
+			return row + ".provider<>'plex'"
+		}
+		return `(` + row + `.provider<>'plex' OR EXISTS(SELECT 1 FROM catalog_order_manifest m
+ WHERE m.show_key=` + row + `.show_key AND m.provider=` + row + `.provider AND m.order_kind=` + row + `.order_kind
+ AND m.account_scope='` + strings.ReplaceAll(scope, "'", "''") + `'))`
+	}
 	return `WITH chosen(key,provider,order_kind) AS (` + source + `),
  order_shows AS (
   SELECT DISTINCT e.show_key,x.provider,x.order_kind FROM chosen x CROSS JOIN catalog_order_episodes e WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
@@ -310,12 +327,12 @@ func episodeProjectionQuery(source string) string {
  LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
  LEFT JOIN catalog_title_overrides v ON v.key=t.key AND v.field='summary'
  LEFT JOIN catalog_title_overrides r ON r.key=t.key AND r.field='runtimeMinutes'
- WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
+ WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind AND ` + allowed("e") + `
  UNION ALL
  SELECT s.season_key,s.season,0,0,s.air_date,s.season_key,s.title,s.summary,s.poster,
  CASE WHEN s.episode_count<0 THEN 0 ELSE s.episode_count END,1,'','','',0,s.provider_id,0,0,0,0
  FROM chosen x CROSS JOIN catalog_order_seasons s
- WHERE s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind`
+ WHERE s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind AND ` + allowed("s")
 }
 
 func applyEpisodeCoordinate(t *core.Title, e EpisodeCoordinate) {
