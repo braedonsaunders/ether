@@ -31,6 +31,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/perfharness"
@@ -723,7 +724,9 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 				}
 			}
 		}
-		if err := placePerfPluginHomeFacets(ctx, a, lib); err != nil {
+		// The plugin list stays on the page while its source is not loaded;
+		// the restarted App that replays registers and reads it.
+		if err := placePerfPluginHomeRows(ctx, a, lib); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -779,6 +782,11 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		if _, err := perfharness.PublishPluginShelfFixture(ctx, a.pluginsRT.kindCatalog, dir); err != nil {
 			t.Fatal(err)
 		}
+		kept, err := warmPerfPluginList(ctx, a, viewers[0].ID)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		t.Logf("%s: the Home plugin list row keeps %d titles on its first page", name, kept)
 	}
 	if perfAppStarted != nil {
 		perfAppStarted(a)
@@ -840,6 +848,23 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 							}
 							return portraits == 2
 						}
+					}
+				}
+			}
+		}
+	}
+	if scale.PluginItems > 0 {
+		// The Plex Home's cold samples must serve the placed plugin list row
+		// from the kept list, or they would not measure it at either size.
+		for _, client := range cs {
+			if client.Name != "plex-appletv" {
+				continue
+			}
+			for n, step := range client.Steps {
+				if step.ColdHome && step.Name == "/hubs/promoted cold Home" {
+					accept := step.Accept
+					client.Steps[n].Accept = func(body []byte) bool {
+						return (accept == nil || accept(body)) && perfHomeServesPluginList(body)
 					}
 				}
 			}
@@ -1018,10 +1043,92 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 	return rows
 }
 
+// perfListSize is how many titles the fixture's plugin list names: a plugin
+// list row's whole kept list (collections keeps at most 100 per row).
+const perfListSize = 100
+
+// perfListKind is a plugin list source (a plugin's list or an add-on
+// catalogue) naming the shared catalogue's first movies by TMDB id, so it
+// is the same list at both sizes and resolves without a provider. A day's
+// minimum refresh keeps a long replay from reading it again.
+type perfListKind struct{}
+
+func (perfListKind) ID() string { return extend.PluginID("community.example.perflists", "picks") }
+func (perfListKind) Describe() collections.KindDescribe {
+	return collections.KindDescribe{MediaTypes: []string{"movie"}}
+}
+func (perfListKind) Validate(*collections.ValidationError, string, core.CollectionSource) {}
+func (perfListKind) MinRefresh() time.Duration                                            { return 24 * time.Hour }
+func (perfListKind) Gather(g *collections.Gather) {
+	refs := make([]collections.ExternalRef, perfListSize)
+	for i := range refs {
+		refs[i] = collections.ExternalRef{TMDB: int64(i + 1), Type: "movie"}
+	}
+	g.ResolveExternal("", refs, 0)
+}
+
+var perfListRowID = core.PluginListRowID(perfListKind{}.ID(), nil)
+
+// warmPerfPluginList registers the fixture's plugin list on the restarted
+// App and reads it once, as a running server keeps it after the list's
+// first Home. The kept list lives in memory, so without this the first
+// cold Home would race the list's first read. It returns how many titles
+// the row's first page serves.
+func warmPerfPluginList(ctx context.Context, a *App, viewer int64) (int, error) {
+	if err := a.collections.RegisterSourceKind(perfListKind{}); err != nil {
+		return 0, err
+	}
+	owner, err := a.users.ActiveUser(ctx, viewer)
+	if err != nil {
+		return 0, err
+	}
+	hc := core.HubContext{Now: perfGateNow()}
+	// The first read starts the list's background read and serves nothing.
+	if _, err := a.collections.LayoutRow(ctx, owner, hc, perfListRowID); err != nil {
+		return 0, err
+	}
+	// Startup work on the restarted App drains first; the bound only
+	// reports a stalled read, it does not measure one.
+	if !a.quiesce(ctx, 10*time.Minute) {
+		return 0, errors.New("the fixture plugin list read did not finish")
+	}
+	row, err := a.collections.LayoutRow(ctx, owner, hc, perfListRowID)
+	if err != nil {
+		return 0, err
+	}
+	if row == nil || len(row.Hub.Items) == 0 {
+		return 0, errors.New("the fixture plugin list row kept no titles")
+	}
+	return len(row.Hub.Items), nil
+}
+
+// perfHomeServesPluginList reports whether a Plex Home response carries the
+// fixture's plugin list row with titles.
+func perfHomeServesPluginList(body []byte) bool {
+	var response struct {
+		MediaContainer struct {
+			Hubs []struct {
+				ID   string `json:"hubIdentifier"`
+				Size int    `json:"size"`
+			} `json:"Hub"`
+		}
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return false
+	}
+	for _, hub := range response.MediaContainer.Hubs {
+		if (hub.ID == perfListRowID || strings.HasPrefix(hub.ID, perfListRowID+"@")) && hub.Size > 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // The promoted endpoint serves the Home page, whose default catalogue
-// suggestions do not place a plugin library's facet shelves. Place the
-// fixture's eligible facet producers through the same page save as Designer.
-func placePerfPluginHomeFacets(ctx context.Context, a *App, lib core.Library) error {
+// suggestions do not place a plugin library's facet shelves or a plugin
+// list. Place the fixture's eligible facet producers, and its plugin list
+// pinned first, through the same page save as Designer.
+func placePerfPluginHomeRows(ctx context.Context, a *App, lib core.Library) error {
 	page, _ := a.personalize.Page(ctx, core.PageHome)
 	var rows []core.Row
 	for _, field := range []string{"genre", "length"} {
@@ -1040,6 +1147,10 @@ func placePerfPluginHomeFacets(ctx context.Context, a *App, lib core.Library) er
 			})
 		}
 	}
+	rows = append(rows, core.Row{
+		Name: "Fixture Picks", Source: core.RowSource{Kind: perfListKind{}.ID()},
+		Placement: core.RowPlacement{Mode: core.PlacementPinned, Position: 1, Audience: core.Audience{Mode: core.AudienceEveryone}},
+	})
 	page.Rows = append(rows, page.Rows...)
 	_, err := a.personalize.SavePage(ctx, page)
 	return err
