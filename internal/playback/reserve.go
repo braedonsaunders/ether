@@ -124,7 +124,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if info.Duration <= 0 {
 		return
 	}
-	if m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead()) {
+	if m.publishReadAheadLead(g, info.Duration, position, cfg.PlaybackReadAhead()) {
 		s.reserve.stop()
 		return
 	}
@@ -250,13 +250,13 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // media, turned into bytes with the time map around the playhead; the source
 // fills it in the background within its share of the room its cache can
 // admit. It reports whether the source took the lead, in which case no
-// reserve runs for it. Nothing here reads or waits on the cache. Outside
-// direct play, or while a session on the backend is not direct play, no lead
-// is published (the change that ended it withdrew it) and the reserve
-// applies as before.
-func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) bool {
+// reserve runs for it. Nothing here reads or waits on the cache. While a
+// session on the backend, this one included, is not direct play, no lead is
+// published (the change that ended it withdrew it) and the reserve applies
+// as before.
+func (m *Manager) publishReadAheadLead(g *generation, duration, position, readAhead time.Duration) bool {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
-	if !ok || !directPlay(s) || m.encoderHolds(g.src) {
+	if !ok || m.encoderHolds(g.src) {
 		return false
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
@@ -270,6 +270,7 @@ func directPlay(s *session) bool {
 }
 
 // encoderHolds reports whether a session reading src is not direct play.
+// The sessions' decisions are in memory.
 func (m *Manager) encoderHolds(src core.MediaSource) bool {
 	m.mu.Lock()
 	sessions := slices.Collect(maps.Values(m.sessions))
