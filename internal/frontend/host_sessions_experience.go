@@ -576,7 +576,9 @@ type HomeRevision struct {
 	// ViewerVisibility tracks viewer rules independently of watch state and
 	// personalization. Empty means the source only provides the Viewer stamp.
 	ViewerVisibility string
-	// AvailabilityRows tracks the evidence used by Newly Available Home rows.
+	// AvailabilityRows tracks the evidence Home rows are selected from:
+	// newly available titles and, on Vela, Live TV's On Now and live rows.
+	// A source that sets it also appends "."+AvailabilityRows to Listing.
 	AvailabilityRows string
 	Listing          string
 	Ranking          string
@@ -590,6 +592,12 @@ func (r HomeRevision) MembershipStamp() string {
 		return r.Listing
 	}
 	return r.Viewer
+}
+
+// ViewerListing is Listing without the Home rows evidence appended to it:
+// the viewer's own watch, list, hidden and rule membership.
+func (r HomeRevision) ViewerListing() string {
+	return strings.TrimSuffix(r.Listing, "."+r.AvailabilityRows)
 }
 
 // ApplyMetadataDisplay applies a cached Plex metadata overlay's display

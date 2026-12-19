@@ -293,34 +293,67 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		// without caching it under a revision it may not reflect.
 		revisionMoved := false
 		refreshRows := retryBootstrap(buildErr)
+		// A visit that reported pending Home work (a Live TV guide still
+		// warming, a source still filling) is served but never retained.
+		lease.partial = lease.partial || pendingWork.Load() || expiry.Partial()
+		// changed names what made an attempt stale. It is only logged.
+		changed := ""
+		if refreshRows {
+			changed = "assembly"
+		}
 		// Validate with fresh request reads, independent from assembly and
 		// previous attempts. Share those reads across the revision and rows.
 		finalCtx := bootstrapReadContext(request.Context())
 		if buildErr == nil && cacheable {
 			after, available, revisionErr := source.HomeRevision(finalCtx, v)
 			afterSpoilerFree, sfErr := i.viewerSpoilerFree(finalCtx, v)
-			if revisionErr != nil {
+			switch {
+			case revisionErr != nil:
 				buildErr = revisionErr
-			} else if sfErr != nil {
+			case sfErr != nil:
 				buildErr = sfErr
-			} else if !available || freshness != i.bootstrapFreshness() || screensGeneration != i.screensGeneration() || afterSpoilerFree != spoilerFree || i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed {
-				buildErr = frontend.ErrRowViewStale
-			} else if before != after {
-				revisionMoved = before.Listing != "" && before.Listing == after.Listing && before.Policy == after.Policy
+			case !available:
+				buildErr, changed = frontend.ErrRowViewStale, "home_unavailable"
+			case freshness != i.bootstrapFreshness():
+				buildErr, changed = frontend.ErrRowViewStale, "settings"
+			case screensGeneration != i.screensGeneration():
+				buildErr, changed = frontend.ErrRowViewStale, "screens"
+			case afterSpoilerFree != spoilerFree:
+				buildErr, changed = frontend.ErrRowViewStale, "spoiler_free"
+			case i.plexHomeSwitchAllowed(v) != plexHomeSwitchAllowed:
+				buildErr, changed = frontend.ErrRowViewStale, "plex_home_switch"
+			case before != after:
+				// The work a partial visit reported pending lands while it
+				// is assembled: a warming Live TV guide fills On Now, and the
+				// check its read started moves the Home rows evidence. That is
+				// the change the visit already declared, not a new one. Its
+				// rows are validated against current policy below, so serve
+				// it uncached instead of assembling the whole Home again.
+				sameViewer := before.Listing != "" && before.Policy == after.Policy
+				revisionMoved = sameViewer && (before.Listing == after.Listing ||
+					lease.partial && before.ViewerListing() == after.ViewerListing())
 				if !revisionMoved {
-					buildErr = frontend.ErrRowViewStale
+					buildErr, changed = frontend.ErrRowViewStale, "home_rows"
+					if before.Policy != after.Policy {
+						changed = "policy"
+					} else if before.ViewerListing() != after.ViewerListing() {
+						changed = "viewer_listing"
+					}
 				}
 			}
 		}
 		if buildErr == nil {
 			buildErr = i.validateBootstrapRows(finalCtx, lease.rows, lease.expires)
 			refreshRows = retryBootstrap(buildErr)
+			if refreshRows {
+				changed = "rows"
+			}
 		}
 		until, checks := expiry.Until(), expiry.DeliveryChecks()
-		lease.partial = lease.partial || pendingWork.Load() || expiry.Partial()
 		if buildErr == nil && temporalCacheable && (!responseexpiry.Valid(until, i.host.BrowseClock()) || !checks.Valid(finalCtx)) {
 			buildErr = frontend.ErrRowViewStale
 			refreshRows = true
+			changed = "deadline"
 		}
 		if pending != nil {
 			i.bootstrapMu.Lock()
@@ -346,6 +379,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			i.bootstrapMu.Unlock()
 		}
 		if retryBootstrap(buildErr) {
+			slog.DebugContext(request.Context(), "Vela bootstrap changed while loading", "attempt", attempt+1, "changed", changed, "partial", lease.partial)
 			if attempt+1 == bootstrapAttempts && fallback != nil && i.bootstrapEntryLive(fallback) && fallback.checks.Valid(finalCtx) &&
 				i.validateBootstrapRows(finalCtx, fallback.rows, fallback.expires) == nil {
 				ctx := bootstrapReadContext(request.Context())

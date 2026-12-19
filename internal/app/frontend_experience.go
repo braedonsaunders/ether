@@ -1020,9 +1020,8 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 				rows := a.homeRowsRevision(ctx, u, protocol)
 				revision.Listing += "." + rows
 				revision.Ranking = ranking
-				if protocol == "plex" {
-					revision.AvailabilityRows = rows
-				} else {
+				revision.AvailabilityRows = rows
+				if protocol == "vela" {
 					// Vela serves its Home snapshot until the row membership changes.
 					revision.Viewer = revision.Listing
 				}
