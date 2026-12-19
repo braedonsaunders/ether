@@ -36,8 +36,9 @@ INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1) O
 
 // Pending queues hold the keys a writer without the per-connection
 // TEMP sync triggers changed (see sqliteLexiconPersistentTriggers).
-// catalog_search_lexicon_live is the always-empty persisted table a
-// live connection shadows with a one-row TEMP table.
+// The done tables are the within-statement handshake between the TEMP
+// triggers and the persisted invalidation triggers; they are empty
+// between statements.
 const storedLexiconPendingSchema = `
 CREATE TABLE IF NOT EXISTS catalog_search_lexicon_pending (
 	key BIGINT PRIMARY KEY
@@ -45,15 +46,19 @@ CREATE TABLE IF NOT EXISTS catalog_search_lexicon_pending (
 CREATE TABLE IF NOT EXISTS catalog_search_franchise_pending (
 	collection_id BIGINT PRIMARY KEY
 );
-CREATE TABLE IF NOT EXISTS catalog_search_lexicon_live (
-	marker INTEGER
+CREATE TABLE IF NOT EXISTS catalog_search_lexicon_done (
+	key BIGINT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS catalog_search_franchise_done (
+	collection_id BIGINT PRIMARY KEY
 );
 `
 
 var storedLexiconPendingTables = []string{
 	"catalog_search_lexicon_pending",
 	"catalog_search_franchise_pending",
-	"catalog_search_lexicon_live",
+	"catalog_search_lexicon_done",
+	"catalog_search_franchise_done",
 }
 
 const storedLexiconCovering = `
@@ -105,6 +110,8 @@ func init() {
 				DELETE FROM catalog_search_lexemes;
 				DELETE FROM catalog_search_lexicon_pending;
 				DELETE FROM catalog_search_franchise_pending;
+				DELETE FROM catalog_search_lexicon_done;
+				DELETE FROM catalog_search_franchise_done;
 				INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1)
 				ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key,pending=excluded.pending`); err != nil {
 				return err
@@ -186,7 +193,7 @@ func installSQLiteStoredLexiconRollbackChunk(ctx context.Context, tx *sql.Tx, _ 
 }
 
 // installSQLiteStoredLexiconSession installs this connection's TEMP
-// sync triggers and its one-row TEMP live marker. It reports not-ready
+// sync triggers. It reports not-ready
 // until the lexicon tables exist, so connections opened before the
 // migration (or to other SQLite databases) stay untouched.
 func installSQLiteStoredLexiconSession(ctx context.Context, session store.SQLiteSession) (bool, error) {
@@ -196,10 +203,7 @@ func installSQLiteStoredLexiconSession(ctx context.Context, session store.SQLite
 	if err != nil || !ready {
 		return ready, err
 	}
-	err = session.ExecContext(ctx, `
-CREATE TEMP TABLE IF NOT EXISTS catalog_search_lexicon_live(marker INTEGER);
-INSERT INTO catalog_search_lexicon_live(marker) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM catalog_search_lexicon_live);
-`+sqliteLexiconTempTriggers()+sqliteTempSpellingTrigger)
+	err = session.ExecContext(ctx, sqliteLexiconTempTriggers()+sqliteTempSpellingTrigger)
 	return err == nil, err
 }
 
@@ -232,6 +236,14 @@ func drainSQLiteStoredLexiconPending(ctx context.Context, db *sql.DB) error {
 	}
 	var exists bool
 	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_search_lexicon_pending')`).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	// A done row surviving to startup means its handshake never
+	// completed; rebuild those keys rather than trust them.
+	if _, err := db.ExecContext(ctx, `INSERT OR IGNORE INTO catalog_search_lexicon_pending(key) SELECT key FROM catalog_search_lexicon_done;
+		DELETE FROM catalog_search_lexicon_done;
+		INSERT OR IGNORE INTO catalog_search_franchise_pending(collection_id) SELECT collection_id FROM catalog_search_franchise_done;
+		DELETE FROM catalog_search_franchise_done`); err != nil {
 		return err
 	}
 	for {
