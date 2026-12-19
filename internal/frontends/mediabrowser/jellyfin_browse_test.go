@@ -698,6 +698,24 @@ func TestJellyfinEpisodeParentsComeFromTheTitle(t *testing.T) {
 	}
 }
 
+func TestJellyfinResumePercentFallsBackToRuntime(t *testing.T) {
+	i := &instance{protocol: "jellyfin"}
+	movie := frontend.Title{Key: core.MovieKey(3), Type: "movie", Title: "Film", Runtime: 100 * time.Minute}
+	for _, c := range []struct {
+		state frontend.WatchStatus
+		want  float64
+	}{
+		{frontend.WatchStatus{ViewOffset: 25 * time.Minute}, 25},
+		{frontend.WatchStatus{ViewOffset: 25 * time.Minute, Duration: 50 * time.Minute}, 50},
+		{frontend.WatchStatus{}, 0},
+	} {
+		data, _ := i.itemDTO(nil, movie, c.state)["UserData"].(map[string]any)
+		if got, _ := data["PlayedPercentage"].(float64); got < c.want-0.01 || got > c.want+0.01 {
+			t.Fatalf("%+v: PlayedPercentage = %v, want %v", c.state, data["PlayedPercentage"], c.want)
+		}
+	}
+}
+
 func TestJellyfinSeasonListOmitsUnrequestedFields(t *testing.T) {
 	season := frontend.Title{Key: core.SeasonKey(42, 1), Type: "season", ShowKey: core.ShowKey(42), ShowTitle: "Show", Season: 1, Title: "Season 1", Summary: "secret", Studios: []string{"A24"}}
 	inst := mountJellyfin(t, frontendtest.Experience{ChildrenFunc: func(context.Context, *frontend.Viewer, frontend.Device, frontend.RatingKey, frontend.ItemQuery) (core.Page, error) {

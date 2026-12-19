@@ -169,6 +169,12 @@ func (i *instance) itemDTO(r *http.Request, t frontend.Title, state frontend.Wat
 		responseexpiry.Note(ctx, boundary)
 	}
 	kind := mbItemType(t)
+	if state.Duration <= 0 && state.ViewOffset > 0 && t.Runtime > 0 {
+		// A resume point saved without the media's duration (older watch
+		// state, or a client that reported none) still has a percentage:
+		// Jellyfin Web draws its progress bar from PlayedPercentage alone.
+		state.Duration = t.Runtime
+	}
 	m := map[string]any{"Id": ids.RatingKeyGUID(t.Key), "Name": t.Title, "Type": kind, "LocationType": "FileSystem", "IsFolder": mbIsFolder(t), "Overview": summary, "ProductionYear": t.Year, "RunTimeTicks": t.Runtime.Nanoseconds() / 100, "UserData": i.userDataDTO(ids.RatingKeyGUID(t.Key), state)}
 	if added := t.DateAdded(now); !added.IsZero() {
 		m["DateCreated"] = wireTime(added)
