@@ -418,7 +418,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
  VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind,season) DO UPDATE SET
  season_key=excluded.season_key,title=excluded.title,summary=excluded.summary,poster=excluded.poster,
  air_date=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.air_date<>'') THEN excluded.air_date ELSE catalog_order_seasons.air_date END,
- fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at<=0 THEN catalog_order_seasons.fetched_at WHEN ? THEN `+strconv.Itoa(orderSeasonDue)+` ELSE catalog_order_seasons.fetched_at END,
+ fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at<=0 THEN catalog_order_seasons.fetched_at WHEN ?=1 THEN `+strconv.Itoa(orderSeasonDue)+` ELSE catalog_order_seasons.fetched_at END,
  episode_count=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.episode_count>=0) THEN excluded.episode_count ELSE catalog_order_seasons.episode_count END,provider_id=excluded.provider_id`,
 			show.Key, order.Source, order.Kind, row.Season, key, row.Title, row.Summary, row.PosterPath, row.AirDate, row.EpisodeCount, row.Ref.ID, due)
 		if err != nil {
