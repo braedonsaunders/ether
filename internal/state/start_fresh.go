@@ -171,8 +171,12 @@ WITH possible AS (
  SELECT f.key,c.key,CASE WHEN f.key=c.key THEN 4 ELSE 3 END
  FROM state_fresh_titles f JOIN catalog_titles c
   ON (f.leaf_tmdb>0 AND f.leaf_tmdb=c.tmdb_id OR f.leaf_tvdb>0 AND f.leaf_tvdb=c.tvdb OR f.leaf_imdb<>'' AND f.leaf_imdb=c.imdb)
- JOIN catalog_titles p ON p.key=c.show_key AND p.type='show' AND (`+external+`)
+ JOIN catalog_titles p ON p.key=c.show_key AND p.type='show'
+  AND ((`+external+`) OR (f.tmdb=0 AND f.tvdb=0 AND f.imdb=''))
  WHERE ((f.kind=3 AND c.type='season') OR (f.kind=4 AND c.type='episode'))
+   AND (f.leaf_tmdb>0 AND f.leaf_tmdb=c.tmdb_id AND c.tmdb_id<>p.tmdb_id
+     OR f.leaf_tvdb>0 AND f.leaf_tvdb=c.tvdb AND c.tvdb<>p.tvdb
+     OR f.leaf_imdb<>'' AND f.leaf_imdb=c.imdb AND c.imdb<>p.imdb)
    AND (f.leaf_tmdb=0 OR c.tmdb_id=0 OR f.leaf_tmdb=c.tmdb_id)
    AND (f.leaf_tvdb=0 OR c.tvdb=0 OR f.leaf_tvdb=c.tvdb)
    AND (f.leaf_imdb='' OR c.imdb='' OR f.leaf_imdb=c.imdb)

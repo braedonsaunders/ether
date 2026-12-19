@@ -31,16 +31,19 @@ INSERT INTO catalog_order_publication_jobs(show_key)
  UNION SELECT show_key FROM catalog_order_manifest WHERE provider<>'tmdb' OR order_kind<>'aired'
  UNION SELECT show_key FROM catalog_release_crosswalk;
 `)
+	store.Register("catalog", 115, `ALTER TABLE catalog_order_publication_jobs ADD COLUMN priority_season INTEGER NOT NULL DEFAULT -1;`)
 }
 
 type orderJob struct {
-	show       core.RatingKey
-	generation int64
-	phase      int
-	before     int
-	policy     EffectiveEpisodeOrder
-	candidates []core.EpisodeOrder
-	plexScope  string
+	show         core.RatingKey
+	generation   int64
+	phase        int
+	before       int
+	priority     int
+	nextPriority int
+	policy       EffectiveEpisodeOrder
+	candidates   []core.EpisodeOrder
+	plexScope    string
 }
 
 type orderJobKey struct{}
@@ -106,7 +109,7 @@ func (c *Catalog) recordOrderPublication(ctx context.Context, db orderJobWriter,
 		values := strings.Repeat("(?,?),", len(args)/2)
 		_, err := db.ExecContext(ctx, `INSERT INTO catalog_order_publication_jobs(show_key,position) VALUES `+strings.TrimSuffix(values, ",")+`
  ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
- position=excluded.position, phase=0, before_season=2147483647, failures=0`, args...)
+ position=excluded.position, phase=0, before_season=2147483647, priority_season=-1, failures=0`, args...)
 		args = args[:0]
 		return err
 	}
@@ -129,9 +132,9 @@ func (c *Catalog) recordOrderPublication(ctx context.Context, db orderJobWriter,
 func (c *Catalog) runOrderPublication(ctx context.Context, wake <-chan struct{}) {
 	for ctx.Err() == nil {
 		job := orderJob{}
-		err := c.db.QueryRowContext(ctx, `SELECT show_key,generation,phase,before_season
+		err := c.db.QueryRowContext(ctx, `SELECT show_key,generation,phase,before_season,priority_season
  FROM catalog_order_publication_jobs WHERE failures<3 AND phase>=0 ORDER BY position,show_key LIMIT 1`).
-			Scan(&job.show, &job.generation, &job.phase, &job.before)
+			Scan(&job.show, &job.generation, &job.phase, &job.before, &job.priority)
 		if err == nil {
 			err = c.runOrderJob(ctx, job)
 			if err == nil {
@@ -149,20 +152,24 @@ func (c *Catalog) runOrderPublication(ctx context.Context, wake <-chan struct{})
 }
 
 func (c *Catalog) runOrderJob(ctx context.Context, job orderJob) error {
+	job.nextPriority = job.priority
 	phase, before, err := c.publishOrderJobStep(ctx, &job)
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	switch {
 	case errors.Is(err, core.ErrNotFound) || (err == nil && phase < 0):
-		_, err = c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET phase=-1 WHERE show_key=? AND generation=? AND phase=? AND before_season=?`, job.show, job.generation, job.phase, job.before)
+		_, err = c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET phase=-1 WHERE show_key=? AND generation=? AND phase=? AND before_season=? AND priority_season=?`, job.show, job.generation, job.phase, job.before, job.priority)
 	case err != nil:
 		c.log.Debug("catalog: episode order still pending", "show", job.show, "phase", job.phase, "err", err)
 		_, err = c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET failures=failures+1,position=?
- WHERE show_key=? AND generation=? AND phase=? AND before_season=?`, c.now().UnixNano(), job.show, job.generation, job.phase, job.before)
+ WHERE show_key=? AND generation=? AND phase=? AND before_season=? AND priority_season=?`, c.now().UnixNano(), job.show, job.generation, job.phase, job.before, job.priority)
 	default:
-		_, err = c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET phase=?,before_season=?,failures=0,position=?
- WHERE show_key=? AND generation=? AND phase=? AND before_season=?`, phase, before, c.now().UnixNano(), job.show, job.generation, job.phase, job.before)
+		if phase != job.phase {
+			job.nextPriority = -1
+		}
+		_, err = c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET phase=?,before_season=?,priority_season=?,failures=0,position=?
+ WHERE show_key=? AND generation=? AND phase=? AND before_season=? AND priority_season=?`, phase, before, job.nextPriority, c.now().UnixNano(), job.show, job.generation, job.phase, job.before, job.priority)
 	}
 	return err
 }
@@ -190,7 +197,7 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) (int, 
 		ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, job.policy.Override)
 		return 1, firstOrderJobSeason, c.refreshSelectedOrder(ctx, show, job.policy.Override, job.policy.LibraryDefault, false)
 	case 1:
-		more, cursor, err := c.publishOrderJobSeason(ctx, show, job.policy.Order, job.before)
+		more, cursor, err := c.publishOrderJobSeason(ctx, show, job.policy.Order, job)
 		if more || err != nil {
 			return 1, cursor, err
 		}
@@ -208,7 +215,7 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) (int, 
 		}
 		return 3, firstOrderJobSeason, c.refreshOrderManifest(context.WithValue(ctx, publishedShowRefKey{}, ref), show, tvdbAired, named)
 	case 3:
-		more, cursor, err := c.publishOrderJobSeason(ctx, show, tvdbAired, job.before)
+		more, cursor, err := c.publishOrderJobSeason(ctx, show, tvdbAired, job)
 		if more || err != nil {
 			return 3, cursor, err
 		}
@@ -218,15 +225,32 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) (int, 
 	}
 }
 
-func (c *Catalog) publishOrderJobSeason(ctx context.Context, show *core.Title, order core.EpisodeOrder, before int) (bool, int, error) {
+func (c *Catalog) publishOrderJobSeason(ctx context.Context, show *core.Title, order core.EpisodeOrder, job *orderJob) (bool, int, error) {
 	if order.Source == "" {
 		return false, 0, nil
 	}
+	first := job.before == firstOrderJobSeason && job.priority == -1
+	next := func(season int) int {
+		if first {
+			job.nextPriority = season
+			return firstOrderJobSeason
+		}
+		return season
+	}
 	if order == tmdbAired && !show.Key.Allocated() {
 		var season int
-		err := c.db.QueryRowContext(ctx, `SELECT t.season FROM catalog_titles t
- WHERE t.show_key=? AND t.type='season' AND t.season<? AND `+canonicalSeason("t")+`
- ORDER BY t.season DESC LIMIT 1`, show.Key, before).Scan(&season)
+		query := `SELECT t.season FROM catalog_titles t
+ WHERE t.show_key=? AND t.type='season' AND t.season<? AND t.season<>? AND ` + canonicalSeason("t")
+		args := []any{show.Key, job.before, job.priority}
+		if first {
+			query += ` ORDER BY CASE WHEN t.season>0 AND t.released_ts<=? AND t.detail=0 THEN 0
+ WHEN t.season>0 AND t.released_ts<=? THEN 1 ELSE 2 END, t.season DESC LIMIT 1`
+			now := c.now().Unix()
+			args = append(args, now, now)
+		} else {
+			query += ` ORDER BY t.season DESC LIMIT 1`
+		}
+		err := c.db.QueryRowContext(ctx, query, args...).Scan(&season)
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, 0, nil
 		}
@@ -250,7 +274,7 @@ func (c *Catalog) publishOrderJobSeason(ctx context.Context, show *core.Title, o
 		if details == nil || details.SeasonNumber != season {
 			return false, 0, core.ErrMetadataIdentity
 		}
-		return true, season, c.storeSeasonDetails(ctx, show, details, false)
+		return true, next(season), c.storeSeasonDetails(ctx, show, details, false)
 	}
 	source := c.metadataSources.Get(order.Source)
 	if source == nil || !source.Configured() {
@@ -261,18 +285,39 @@ func (c *Catalog) publishOrderJobSeason(ctx context.Context, show *core.Title, o
 	if err != nil {
 		return false, 0, err
 	}
-	for i := len(seasons) - 1; i >= 0; i-- {
-		season := seasons[i]
-		if season.Season >= before {
-			continue
-		}
+	if season, found := nextOrderJobSeason(seasons, job, c.now(), first); found {
 		ref, err := c.resolveProviderShow(ctx, show, source, false)
 		if err != nil {
 			return false, 0, err
 		}
-		return true, season.Season, c.refreshOrderSeason(ctx, show, order, season, source, ref)
+		return true, next(season.Season), c.refreshOrderSeason(ctx, show, order, season, source, ref)
 	}
 	return false, 0, nil
+}
+
+func nextOrderJobSeason(seasons []orderSeason, job *orderJob, now time.Time, first bool) (orderSeason, bool) {
+	var best orderSeason
+	rank := 3
+	for i := len(seasons) - 1; i >= 0; i-- {
+		season := seasons[i]
+		if season.Season >= job.before || season.Season == job.priority {
+			continue
+		}
+		if !first {
+			return season, true
+		}
+		r := 2
+		if season.Season > 0 && !metadataDate(season.AirDate).After(now) {
+			r = 1
+			if season.fetched <= 0 {
+				r = 0
+			}
+		}
+		if r < rank {
+			best, rank = season, r
+		}
+	}
+	return best, rank < 3
 }
 
 func (c *Catalog) acquireOrderPublication(ctx context.Context, provider core.MetadataSourceID) (func(), error) {
@@ -314,7 +359,9 @@ func (c *Catalog) fenceOrderJob(ctx context.Context, tx *sql.Tx) error {
 		return nil
 	}
 	// A no-op update locks the same row used by enqueue on both backends.
-	result, err := tx.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET generation=generation WHERE show_key=? AND generation=? AND phase=? AND before_season=?`, job.show, job.generation, job.phase, job.before)
+	result, err := tx.ExecContext(ctx, `UPDATE catalog_order_publication_jobs SET generation=generation
+ WHERE show_key=? AND generation=? AND phase=? AND before_season=? AND priority_season=?`,
+		job.show, job.generation, job.phase, job.before, job.priority)
 	if err != nil {
 		return err
 	}
@@ -415,7 +462,7 @@ func (c *Catalog) QueueOrderProviderChanges(ctx context.Context, providers ...co
  UNION SELECT show_key FROM catalog_episode_order`+overrides+`
  UNION SELECT show_key FROM catalog_order_publication_jobs WHERE phase>=0`+legacy+`) affected WHERE 1=1
  ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
- position=excluded.position, phase=0,before_season=`+strconv.Itoa(firstOrderJobSeason)+`,failures=0`, args...)
+ position=excluded.position, phase=0,before_season=`+strconv.Itoa(firstOrderJobSeason)+`,priority_season=-1,failures=0`, args...)
 	if err == nil {
 		c.WakeOrderPublication()
 	}
