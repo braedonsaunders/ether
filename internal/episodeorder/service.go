@@ -367,7 +367,7 @@ func (s *Service) Save(ctx context.Context, user int64, show core.RatingKey, p P
 		if !valid {
 			return fmt.Errorf("episode group does not belong to show")
 		}
-		if _, e = s.group(ctx, p.GroupID, false); e != nil {
+		if _, e = s.group(core.WithoutLocalResponse(ctx), p.GroupID, false); e != nil {
 			return e
 		}
 	}
@@ -379,6 +379,39 @@ func (s *Service) Reset(ctx context.Context, user int64, show core.RatingKey) er
 	defer s.changed()
 	_, e := s.db.ExecContext(ctx, `DELETE FROM episodeorder_preferences WHERE user_id=? AND show_key=?`, user, int64(show))
 	return e
+}
+
+// RefreshSavedGroups is called by the explicit title refresh, never by browse.
+func (s *Service) RefreshSavedGroups(ctx context.Context, show core.RatingKey) error {
+	if show.Kind() != core.KindShow || !s.groupsConfigured() {
+		return nil
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT group_id FROM episodeorder_preferences WHERE show_key=? AND group_id<>''
+ UNION SELECT group_id FROM episodeorder_release_preferences WHERE show_key=? AND group_id<>''`, show, show)
+	if err != nil {
+		return err
+	}
+	var groups []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		groups = append(groups, id)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	ctx = core.WithMetadataRefresh(core.WithoutLocalResponse(ctx))
+	for _, id := range groups {
+		if _, refreshErr := s.group(ctx, id, false); refreshErr != nil {
+			err = errors.Join(err, refreshErr)
+		}
+	}
+	return err
 }
 
 // MetadataGroup reads the shared group cache after verifying show ownership.
@@ -402,6 +435,9 @@ func (s *Service) MetadataGroupMapping(ctx context.Context, id int64, groupID st
 func (s *Service) metadataGroup(ctx context.Context, id int64, groupID string) (groupSnapshot, error) {
 	if s.source == nil || id <= 0 {
 		return groupSnapshot{}, core.ErrUnsupported
+	}
+	if core.PublishedMetadata(ctx) {
+		return groupSnapshot{}, core.ErrNotAvailable
 	}
 	groups, err := s.source.EpisodeGroups(ctx, id)
 	if err != nil {
@@ -517,7 +553,7 @@ func (s *Service) group(ctx context.Context, id string, cachedOnly bool) (groupS
 	body, at := row.body, row.at
 	cached := s.decodeGroup(id, body)
 	force := core.MetadataRefreshRequested(ctx)
-	if cachedOnly || (cached.mapping != nil && !force && time.Since(time.Unix(at, 0)) < 24*time.Hour) {
+	if cachedOnly || core.PublishedMetadata(ctx) && !force || (cached.mapping != nil && !force && time.Since(time.Unix(at, 0)) < 24*time.Hour) {
 		return cached, nil
 	}
 	raw, err := s.source.EpisodeGroup(ctx, id)
@@ -707,7 +743,7 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	if e != nil || st == nil || !allowsViewerOrder(*st) {
 		return nil, Preference{}, e
 	}
-	g, e := s.group(ctx, p.GroupID, ctx.Value(homeOrderReadKey{}) != nil)
+	g, e := s.group(ctx, p.GroupID, true)
 	if errors.Is(e, tmdb.ErrNoKey) {
 		return nil, p, nil
 	}
@@ -723,10 +759,8 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	}
 	eps := snapshot.items
 	out := &layout{positions: map[core.RatingKey]position{}, preference: p, partial: snapshot.partial}
-	byKey := map[core.RatingKey]core.Title{}
 	byID := map[int64]core.Title{}
 	for _, ep := range eps {
-		byKey[ep.Key] = ep
 		if ep.IDs.TMDB > 0 {
 			byID[ep.IDs.TMDB] = ep
 		}
@@ -753,11 +787,7 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		for ep := range group.Episodes() {
 			t, ok := byID[ep.ID]
 			if !ok {
-				key := core.EpisodeKey(show.TMDB(), ep.Aired.Season, ep.Aired.Episode)
-				t, ok = byKey[key]
-				if !ok || (ep.ID > 0 && t.IDs.TMDB > 0 && ep.ID != t.IDs.TMDB) {
-					continue
-				}
+				continue
 			}
 			if _, seen := out.positions[t.Key]; seen || (t.Season == 0 && p.Specials == "hidden") {
 				continue

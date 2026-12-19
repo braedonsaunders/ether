@@ -134,7 +134,7 @@ func (s *countedColdOrderSource) Episodes(ctx context.Context, ref core.Provider
 	return s.layoutSource.Episodes(ctx, ref, order, season)
 }
 
-func TestColdOrderedShowWhenSeasonQueueIsFull(t *testing.T) {
+func TestColdOrderedShowBrowseReadsOnlyPublishedHeadersAndLeaves(t *testing.T) {
 	ctx := t.Context()
 	c, err := New(store.OpenTest(t), nil, config.Catalog{}, nil)
 	if err != nil {

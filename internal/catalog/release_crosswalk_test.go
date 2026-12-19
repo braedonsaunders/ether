@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 func TestReleaseCrosswalkIdenticalCoordinatesWithoutPairedMetadata(t *testing.T) {
@@ -170,19 +171,27 @@ func TestReleaseCrosswalkShiftedDatesInSameSeason(t *testing.T) {
 // title match shows an episode at another coordinate.
 func TestReleaseCrosswalkSameNumbersKeepsMovedSeasonUnmatched(t *testing.T) {
 	shown := []core.EpisodeDetail{
-		{Season: 1, Episode: 1, Title: "The Lost Reef"},
+		{Season: 1, Episode: 1, Title: "The Lost Reef", IDs: core.IDs{TVDB: 101}},
 		{Season: 1, Episode: 2, Title: "Episode 2"},
-		{Season: 1, Episode: 3, Title: "The Sea Dragons"},
+		{Season: 1, Episode: 3, Title: "The Sea Dragons", IDs: core.IDs{TVDB: 103}},
 	}
 	scene := []core.EpisodeDetail{
-		{Season: 1, Episode: 1, Title: "The Sea Dragons"},
+		{Season: 1, Episode: 1, Title: "The Sea Dragons", IDs: core.IDs{TVDB: 103}},
 		{Season: 1, Episode: 2, Title: "Серия 2"},
-		{Season: 1, Episode: 3, Title: "The Lost Reef"},
+		{Season: 1, Episode: 3, Title: "The Lost Reef", IDs: core.IDs{TVDB: 101}},
 	}
 	walk := buildReleaseCrosswalk(shown, scene, false)
-	n := walk.numbering(core.SearchRequest{Season: 1, Episode: 2})
+	if !walk.Different || walk.Episodes[0].Scene != numberOf(scene[2]) || walk.Episodes[2].Scene != numberOf(scene[0]) {
+		t.Fatalf("fixture did not establish the swap: %+v", walk.Episodes)
+	}
+	req := core.SearchRequest{Type: core.TypeEpisode, Season: 1, Episode: 2}
+	n := walk.numbering(req)
 	if n.Crosswalk == nil || len(n.Crosswalk.Safe) != 0 {
 		t.Fatalf("numbering = %+v, crosswalk = %+v", n, n.Crosswalk)
+	}
+	req.EpisodeCrosswalk = n.Crosswalk
+	if releaseparse.EpisodeMatchesRequest(releaseparse.Parse("Octonauts.S01E02.1080p.WEB-DL"), req) {
+		t.Fatal("bare S01E02 admitted in a proven moved layout")
 	}
 }
 

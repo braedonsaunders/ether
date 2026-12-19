@@ -37,14 +37,7 @@ func (s surfaceIdentity) Resolve(ctx context.Context, credential string) (*core.
 		return nil, core.ErrUnauthorized
 	}
 	viewer, err := s.resolver.Resolve(ctx, string(s.surface), credential)
-	s.observeTraktUse(ctx, viewer, err)
 	return viewer, identityLookupErr(err)
-}
-
-func (s surfaceIdentity) observeTraktUse(ctx context.Context, viewer *core.Viewer, err error) {
-	if s.app != nil && err == nil && viewer != nil && !viewer.Delegated && !frontend.QuietIdentity(ctx) {
-		s.app.trakt.CheckProgress(viewer.ID, false)
-	}
 }
 
 func (s surfaceIdentity) ResolveAPIKey(ctx context.Context, key string) (*core.Viewer, frontend.APIKeyInfo, error) {
@@ -80,9 +73,7 @@ func (s surfaceIdentity) Accept(ctx context.Context, token string) (*core.Viewer
 		return nil, frontend.CredentialAcceptance{}, core.ErrUnauthorized
 	}
 	if acc, ok := s.users.(frontend.CredentialAcceptor); ok {
-		viewer, receipt, err := acc.Accept(ctx, token)
-		s.observeTraktUse(ctx, viewer, err)
-		return viewer, receipt, err
+		return acc.Accept(ctx, token)
 	}
 	u, err := s.Resolve(ctx, token)
 	return u, frontend.CredentialAcceptance{}, err
@@ -181,7 +172,6 @@ func (s surfaceIdentity) ResolveDevice(ctx context.Context, credential string, d
 		return nil, time.Time{}, core.ErrUnauthorized
 	}
 	viewer, expires, err := s.grants.ResolveDevice(ctx, string(s.surface), credential, device)
-	s.observeTraktUse(ctx, viewer, err)
 	return viewer, expires, identityLookupErr(err)
 }
 

@@ -59,7 +59,13 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	}
 	scene := c.metadataSources.Get(core.MetadataTVDB)
 	display := c.metadataSources.Get(order.Source)
-	unknown := core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
+	unknownOrder := core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
+	unknown := unknownOrder
+	// With no published comparison, a canonical TMDB request is not a
+	// cross-order request. Retain normal TMDB, XEM, and pack handling.
+	if order == tmdbAired {
+		unknown = core.ReleaseNumbering{}
+	}
 	if showKey.Kind() != core.KindShow || scene == nil || !scene.Configured() || display == nil || !display.Configured() {
 		return unknown, nil
 	}
@@ -81,7 +87,7 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 				return numbering, nil
 			}
 		}
-		return unknown, nil
+		return unknownOrder, nil
 	}
 	return numbering, nil
 }

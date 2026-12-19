@@ -176,7 +176,7 @@ func (c *Catalog) CachedGet(ctx context.Context, key core.RatingKey) (*core.Titl
 	if !c.visibleTitleAt(ctx, t) && !c.hasPinnedChild(ctx, t) && !c.ArrLibraryDownloaded(ctx, t.Key) {
 		return nil, core.ErrNotFound
 	}
-	if !noReadWait(ctx) {
+	if !noReadWait(ctx) && !publishedMetadata(ctx) {
 		c.kickMovieYears([]core.Title{*t})
 	}
 	return t, nil
@@ -481,6 +481,16 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		}
 		if err := c.removeMissingChildren(ctx, tx, t.Key, nil, keep); err != nil {
 			return err
+		}
+		if core.MetadataRefreshRequested(ctx) {
+			// Don't certify the retained leaves against a freshly fetched
+			// header until the authoritative season payload has committed.
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET detail=0,detail_at=0 WHERE show_key=? AND type='season'`, t.Key); err != nil {
+				return err
+			}
+			if err := invalidateReleaseCrosswalk(ctx, tx, t.Key, tmdbAired); err != nil {
+				return err
+			}
 		}
 		if err := writeCanonicalManifest(ctx, tx, t.Key, c.now().Unix()); err != nil {
 			return err

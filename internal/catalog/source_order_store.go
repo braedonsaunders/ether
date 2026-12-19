@@ -323,11 +323,19 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 		var key core.RatingKey
 		var previousID string
 		var previousCount int
-		err := tx.QueryRowContext(ctx, `SELECT season_key,provider_id,episode_count FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, row.Season).Scan(&key, &previousID, &previousCount)
+		var previousTitle, previousSummary, previousPoster, previousDate string
+		err := tx.QueryRowContext(ctx, `SELECT season_key,provider_id,episode_count,title,summary,poster,air_date FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, row.Season).
+			Scan(&key, &previousID, &previousCount, &previousTitle, &previousSummary, &previousPoster, &previousDate)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		changed = changed || key == 0 || previousID != row.Ref.ID || (row.EpisodeCount >= 0 && row.EpisodeCount != previousCount)
+		// Header identity and count alone don't prove the leaves still match:
+		// an authoritative refresh can move episodes without changing either.
+		incomplete := core.MetadataRefreshRequested(ctx) || key == 0 || previousID != row.Ref.ID ||
+			(row.EpisodeCount >= 0 && row.EpisodeCount != previousCount) ||
+			previousTitle != row.Title || previousSummary != row.Summary || previousPoster != row.PosterPath ||
+			(row.AirDate != "" && previousDate != row.AirDate)
+		changed = changed || incomplete
 		if key != 0 && previousID != row.Ref.ID {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_order_episodes WHERE show_key=? AND provider=? AND order_kind=? AND season=?`,
 				show.Key, order.Source, order.Kind, row.Season); err != nil {
@@ -374,9 +382,9 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
  VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind,season) DO UPDATE SET
  season_key=excluded.season_key,title=excluded.title,summary=excluded.summary,poster=excluded.poster,
  air_date=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.air_date<>'') THEN excluded.air_date ELSE catalog_order_seasons.air_date END,
- fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at=-1 THEN -1 WHEN excluded.episode_count>=0 AND catalog_order_seasons.episode_count<>excluded.episode_count THEN 0 ELSE catalog_order_seasons.fetched_at END,
+ fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at=-1 THEN -1 WHEN ? THEN 0 ELSE catalog_order_seasons.fetched_at END,
  episode_count=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.episode_count>=0) THEN excluded.episode_count ELSE catalog_order_seasons.episode_count END,provider_id=excluded.provider_id`,
-			show.Key, order.Source, order.Kind, row.Season, key, row.Title, row.Summary, row.PosterPath, row.AirDate, row.EpisodeCount, row.Ref.ID)
+			show.Key, order.Source, order.Kind, row.Season, key, row.Title, row.Summary, row.PosterPath, row.AirDate, row.EpisodeCount, row.Ref.ID, incomplete)
 		if err != nil {
 			return err
 		}

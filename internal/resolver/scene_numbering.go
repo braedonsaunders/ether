@@ -14,12 +14,14 @@ func applyReleaseNumbering(req core.SearchRequest, numbering core.ReleaseNumberi
 	candidate.AltSeason, candidate.AltEpisode = 0, 0
 	candidate.ReleaseAliases = numbering.Aliases
 	candidate.EpisodeCrosswalk = numbering.Crosswalk
-	req.EpisodeCrosswalk = numbering.Crosswalk
+	if numbering.Crosswalk != nil {
+		req.EpisodeCrosswalk = numbering.Crosswalk
+	}
 	aliases := core.EpisodeAliases(candidate)
 	if len(aliases) > 0 || numbering.PackTargetsKnown {
 		req.ReleaseAliases = aliases
 		req.ReleasePackTargets = numbering.PackTargets
-		req.ReleaseNumberingKnown = true
+		req.ReleaseNumberingKnown = numbering.Crosswalk == nil || numbering.Configured
 		req.AltSeason, req.AltEpisode = 0, 0
 		if len(aliases) > 0 {
 			req.AltSeason, req.AltEpisode = aliases[0].Season, aliases[0].Episode
@@ -30,6 +32,35 @@ func applyReleaseNumbering(req core.SearchRequest, numbering core.ReleaseNumberi
 
 func numberedShow(req core.SearchRequest) bool {
 	return req.IDs.TMDB > 0 || (req.EpisodeSource == core.MetadataTVDB && req.ArrTitleKey.Kind() == core.KindShow)
+}
+
+// Configured translators resolve identity independently of the display
+// crosswalk. Keep the crosswalk admission gate, adding only proven targets.
+func applyConfiguredNumbering(req core.SearchRequest, numbering core.ReleaseNumbering) core.SearchRequest {
+	if req.EpisodeCrosswalk == nil {
+		return applyReleaseNumbering(req, numbering)
+	}
+	if len(numbering.Aliases) == 0 && !numbering.PackTargetsKnown && len(numbering.PackTargets) == 0 {
+		return req
+	}
+	appendDistinct := func(dst, src []core.EpisodeNumber) []core.EpisodeNumber {
+		dst = slices.Clone(dst)
+		for _, n := range src {
+			if !slices.Contains(dst, n) {
+				dst = append(dst, n)
+			}
+		}
+		return dst
+	}
+	rules := *req.EpisodeCrosswalk
+	rules.Safe = appendDistinct(rules.Safe, numbering.Aliases)
+	rules.Possible = appendDistinct(rules.Possible, numbering.Aliases)
+	rules.Possible = appendDistinct(rules.Possible, numbering.PackTargets)
+	numbering.Crosswalk = &rules
+	numbering.Aliases = appendDistinct(numbering.Aliases, req.ReleaseAliases)
+	numbering.PackTargets = appendDistinct(req.ReleasePackTargets, numbering.PackTargets)
+	numbering.PackTargetsKnown, numbering.Configured = true, true
+	return applyReleaseNumbering(req, numbering)
 }
 
 func (s *Service) crosswalkRequest(ctx context.Context, req core.SearchRequest, cachedOnly bool) core.SearchRequest {
@@ -51,7 +82,7 @@ func (s *Service) crosswalkRequest(ctx context.Context, req core.SearchRequest, 
 
 func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, cachedOnly bool) core.SearchRequest {
 	req = s.crosswalkRequest(ctx, req, true)
-	if req.EpisodeCrosswalk != nil {
+	if req.ReleaseNumberingKnown {
 		return req
 	}
 	if s.episodeNumbering == nil || req.Type != core.TypeEpisode || !numberedShow(req) {
@@ -61,8 +92,8 @@ func (s *Service) numberedRequest(ctx context.Context, req core.SearchRequest, c
 	req.DisableSeasonSplits = req.DisableSeasonSplits || numbering.Explicit || numbering.CanonicalOnly
 	if err != nil {
 		core.NoteKeepEvidenceGap(ctx)
-	} else if req.EpisodeSource != core.MetadataTVDB {
-		req = applyReleaseNumbering(req, numbering)
+	} else {
+		req = applyConfiguredNumbering(req, numbering)
 	}
 	return req
 }
@@ -90,7 +121,7 @@ func (s *Service) explicitNumberedRequest(ctx context.Context, req core.SearchRe
 			return req
 		}
 	}
-	return applyReleaseNumbering(req, numbering)
+	return applyConfiguredNumbering(req, numbering)
 }
 
 // Canonical discovery gets the first chance to settle automatic numbering:
@@ -193,6 +224,9 @@ func canonicalNumberingMatch(rel core.Release, req core.SearchRequest) bool {
 	}
 	if rel.Info.FullSeason {
 		return packCoversSeasonCour(rel.Info, req)
+	}
+	if req.EpisodeCrosswalk != nil && !crosswalkEpisodeMatches(rel, req) {
+		return false
 	}
 	return releaseparse.EpisodeMatches(rel.Info, req.Season, req.Episode)
 }

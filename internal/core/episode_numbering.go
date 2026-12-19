@@ -34,6 +34,9 @@ type ReleaseNumbering struct {
 	Crosswalk   *EpisodeCrosswalkMatch
 	Aliases     []EpisodeNumber
 	PackTargets []EpisodeNumber
+	// Configured distinguishes an applied owner choice from crosswalk
+	// evidence that must not suppress the configured numbering lookup.
+	Configured bool
 	// PackTargetsKnown preserves a scene conflict even when no alias survives.
 	PackTargetsKnown bool
 	// Explicit reports an owner-chosen episode ordering ("group" mode) that

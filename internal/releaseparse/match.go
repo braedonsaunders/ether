@@ -861,8 +861,7 @@ func EpisodeMatchesRequest(info core.ReleaseInfo, req core.SearchRequest) bool {
 			return CrosswalkEpisodeEvidence(info, "", rules)
 		}
 		_, ok := CrosswalkEpisodeNumber(info, rules.Safe)
-		return ok || req.Anime && len(info.Seasons) == 0 && EpisodeMatchesAbsolute(info, rules.Absolute) ||
-			unmatchedCrosswalkEpisode(info, req, rules)
+		return ok || req.Anime && len(info.Seasons) == 0 && EpisodeMatchesAbsolute(info, rules.Absolute)
 	}
 	if date, reason := broadcastMatch(info, req); !date.IsZero() {
 		return reason == ""

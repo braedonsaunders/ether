@@ -1292,11 +1292,12 @@ func (c *Catalog) upsertSummaryChunks(ctx context.Context, items []upsertItem, a
 
 // upsertItem is one title and its write options.
 type upsertItem struct {
-	t          core.Title
-	o          upsertOpts
-	committed  func(core.Title, refreshOutcome, bool)
-	orderDelta bool
+	t         core.Title
+	o         upsertOpts
+	committed func(core.Title, refreshOutcome, bool)
 }
+
+type syncOrderDeltasKey struct{}
 
 // upsertItems stores items in one transaction, each with its own options,
 // then runs after (more writes of the same transaction).
@@ -1547,10 +1548,12 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			}
 		}
 		var orderShows []core.RatingKey
-		for i, item := range items {
-			if item.orderDelta && item.t.Type == core.TypeShow &&
-				(outcomes[i] != refreshUnchanged || changed[i] || core.MetadataRefreshRequested(ctx)) {
-				orderShows = append(orderShows, item.t.Key)
+		if ctx.Value(syncOrderDeltasKey{}) != nil {
+			for i, item := range items {
+				if item.committed != nil && item.t.Type == core.TypeShow &&
+					(outcomes[i] != refreshUnchanged || changed[i] || core.MetadataRefreshRequested(ctx)) {
+					orderShows = append(orderShows, item.t.Key)
+				}
 			}
 		}
 		if len(orderShows) != 0 {

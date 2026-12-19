@@ -288,6 +288,10 @@ func WithExplicitSearch(ctx context.Context) context.Context {
 	return core.WithExplicitSearch(ctx)
 }
 
+func WithSearchDiscovery(ctx context.Context) context.Context {
+	return core.WithSearchDiscovery(ctx)
+}
+
 // WithDirectLookup marks a request that opens one known title by key, so
 // browsing-only catalogue rules do not hide it (see core.WithDirectLookup).
 func WithDirectLookup(ctx context.Context) context.Context {

@@ -27,6 +27,9 @@ func WithSearchOffers(ctx context.Context) (context.Context, *SearchOffers) {
 }
 
 func CollectSearchOffer(ctx context.Context, offer SearchOffer) {
+	if committedSearch(ctx) {
+		return
+	}
 	if o, ok := ctx.Value(searchOffersKey{}).(*SearchOffers); ok {
 		o.mu.Lock()
 		defer o.mu.Unlock()
@@ -35,7 +38,7 @@ func CollectSearchOffer(ctx context.Context, offer SearchOffer) {
 }
 
 func WantsSearchOffers(ctx context.Context) bool {
-	return ctx.Value(searchOffersKey{}) != nil
+	return ctx.Value(searchOffersKey{}) != nil && !committedSearch(ctx)
 }
 
 func (o *SearchOffers) Offers() []SearchOffer {

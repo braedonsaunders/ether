@@ -445,12 +445,12 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		}
 		items := make([]upsertItem, 0, n)
 		for _, t := range w.show {
-			items = append(items, upsertItem{t: t, o: upsertOpts{browsable: true}, committed: committed, orderDelta: true})
+			items = append(items, upsertItem{t: t, o: upsertOpts{browsable: true}, committed: committed})
 		}
 		for _, t := range w.hide {
-			items = append(items, upsertItem{t: t, committed: committed, orderDelta: true})
+			items = append(items, upsertItem{t: t, committed: committed})
 		}
-		err := w.c.upsertSummaryChunks(ctx, items)
+		err := w.c.upsertSummaryChunks(context.WithValue(ctx, syncOrderDeltasKey{}, true), items)
 		w.show, w.hide = w.show[:0], w.hide[:0]
 		if w.report {
 			w.c.setProgress(func(p *SyncProgress) {

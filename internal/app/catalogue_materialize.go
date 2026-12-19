@@ -609,7 +609,7 @@ func recordSourceOrderDeltas(ctx context.Context, tx *sql.Tx, dialect store.Dial
 		if title.Type != core.TypeShow {
 			continue
 		}
-		ids := fmt.Sprintf("%d:%s:%d", title.IDs.TMDB, title.IDs.IMDb, title.IDs.TVDB)
+		ids := fmt.Sprintf("%d:%s:%d", title.IDs.TMDB, title.IDs.IMDB, title.IDs.TVDB)
 		previous, existed := old[title.Key]
 		delete(old, title.Key)
 		if !existed || previous != ids {

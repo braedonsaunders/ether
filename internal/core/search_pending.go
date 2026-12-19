@@ -12,6 +12,17 @@ type searchLocalOnlyKey struct{}
 type scopedSearchKey struct{}
 type searchLibraryFilterKey struct{}
 type coldSearchKey struct{}
+type searchDiscoveryKey struct{}
+
+// WithSearchDiscovery is set by an interactive search action, not by a
+// metadata listing that happens to use the search index.
+func WithSearchDiscovery(ctx context.Context) context.Context {
+	return context.WithValue(ctx, searchDiscoveryKey{}, true)
+}
+
+func committedSearch(ctx context.Context) bool {
+	return PublishedMetadata(ctx) && ctx.Value(searchDiscoveryKey{}) != true && !SearchOfferWork(ctx)
+}
 
 // WithColdSearch lets the catalogue briefly check for missing search results
 // while the rest of the request keeps its local-response budget.
@@ -21,7 +32,7 @@ func WithColdSearch(ctx context.Context) context.Context {
 
 func ColdSearch(ctx context.Context) bool {
 	allowed, _ := ctx.Value(coldSearchKey{}).(bool)
-	return allowed
+	return allowed && !committedSearch(ctx)
 }
 
 // WithSearchLocalOnly lets a search use only locally held catalogue results.
@@ -32,7 +43,7 @@ func WithSearchLocalOnly(ctx context.Context) context.Context {
 
 func SearchLocalOnly(ctx context.Context) bool {
 	localOnly, _ := ctx.Value(searchLocalOnlyKey{}).(bool)
-	return localOnly
+	return localOnly || committedSearch(ctx)
 }
 
 // WithScopedSearch includes the literal substring matches of a library's search.

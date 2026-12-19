@@ -23,7 +23,7 @@ func (s *Service) SearchTypeAhead(ctx context.Context, v *core.Viewer, d core.De
 	ctx = core.WithCatalogViewer(core.WithExplicitSearch(s.NoProviderWait(ctx)), v)
 	var offers *core.SearchOffers
 	if q.SearchSupplements && offset == 0 {
-		ctx, offers = core.WithSearchOffers(ctx)
+		ctx, offers = core.WithSearchOffers(core.WithSearchDiscovery(ctx))
 	}
 	page, confident, err := s.search(ctx, v, d, query, q, true)
 	if err != nil {

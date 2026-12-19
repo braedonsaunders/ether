@@ -276,7 +276,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 				if order.Source == core.MetadataTMDB && order.Kind == core.OrderAired && !show.Allocated() {
 					return core.ReleaseNumbering{}, nil
 				}
-				out := core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
+				out := core.ReleaseNumbering{Explicit: true, Configured: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
 				n, err := a.catalog.CanonicalEpisodeNumber(ctx, show, req.ItemKey)
 				if err != nil || n.Episode <= 0 {
 					return out, err
@@ -291,6 +291,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 						out.Crosswalk.Safe = append(out.Crosswalk.Safe, core.EpisodeNumber{Season: sn, Episode: en})
 					}
 				}
+				out.Crosswalk.Possible = out.Crosswalk.Safe
 				out.Aliases, out.PackTargets = out.Crosswalk.Safe, out.Crosswalk.Safe
 				return out, nil
 			}
@@ -301,7 +302,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return core.ReleaseNumbering{}, nil
 		}
 		show := core.ShowKey(req.IDs.TMDB)
-		if req.EpisodeSource == core.MetadataTVDB && req.ArrTitleKey.Kind() == core.KindShow {
+		if req.ArrTitleKey.Kind() == core.KindShow {
 			show = req.ArrTitleKey
 		}
 		pref, err := a.episodeorder.ReleasePreference(ctx, show)
@@ -323,8 +324,18 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			}
 			return out, err
 		default:
-			if req.EpisodeSource == core.MetadataTVDB {
-				return core.ReleaseNumbering{}, nil
+			if order := req.EffectiveEpisodeOrder(); order != (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) {
+				if req.IDs.TMDB <= 0 {
+					return core.ReleaseNumbering{}, nil
+				}
+				// XEM translates from the TMDB order used by its layout
+				// validation, not from whatever the viewer is shown.
+				n, err := a.catalog.CanonicalEpisodeNumber(ctx, show, req.ItemKey)
+				if err != nil || n.Episode <= 0 {
+					return core.ReleaseNumbering{}, err
+				}
+				req.Season, req.Episode = n.Season, n.Episode
+				req.AbsoluteEpisode = 0
 			}
 			if cachedOnly {
 				return sceneNumbers.LookupCached(req, func() (core.EpisodeLayout, error) { return a.catalog.ReleaseEpisodeLayout(ctx, show) })

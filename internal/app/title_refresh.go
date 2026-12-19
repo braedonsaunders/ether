@@ -128,6 +128,11 @@ func (a *App) appTitleRefresher() *titleRefresher {
 			if _, err := a.catalog.RefreshTitleTree(ctx, key); err != nil {
 				return err
 			}
+			if a.episodeorder != nil {
+				if err := a.episodeorder.RefreshSavedGroups(ctx, key); err != nil {
+					return err
+				}
+			}
 			current, err := a.catalog.TitleTreeArtwork(ctx, key)
 			if a.images != nil {
 				a.images.InvalidateTMDB(append(paths, current...))
