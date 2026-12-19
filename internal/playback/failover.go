@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"slices"
@@ -5217,6 +5218,13 @@ func (m *Manager) resumePointForTitle(ctx context.Context, userID int64, key cor
 		return rec.point(nil), nil // the track view reads no keyframes either
 	}
 	nzb, err := m.resume.readResumeNZB(ctx, rec)
+	if errors.Is(err, fs.ErrNotExist) {
+		// In a cluster the resume row is shared, but its NZB stays on the
+		// node that saved it. Another node has no stored point to offer, so
+		// it resolves afresh, as Prepare does, instead of failing every
+		// resume warm and list view of the title.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
