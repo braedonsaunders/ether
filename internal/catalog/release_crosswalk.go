@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -17,7 +16,7 @@ import (
 
 var tvdbAired = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
 
-const releaseCrosswalkVersion = 3
+const releaseCrosswalkVersion = 4
 
 func init() {
 	// Keep this derived cache separate from episode identities and rating keys.
@@ -60,10 +59,21 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 		return core.ReleaseNumbering{}, nil
 	}
 	scene := c.metadataSources.Get(core.MetadataTVDB)
+	unknown := core.ReleaseNumbering{}
+	if order != tmdbAired {
+		unknown = core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
+	}
 	if scene == nil || !scene.Configured() {
-		return core.ReleaseNumbering{}, nil
+		return unknown, nil
+	}
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return unknown, nil
 	}
 	walk, _, err := c.readReleaseCrosswalk(ctx, showKey, order)
+	if err != nil || walk.Version != releaseCrosswalkVersion || len(walk.Episodes) == 0 {
+		return unknown, err
+	}
 	return walk.numbering(req), err
 }
 
@@ -72,7 +82,7 @@ func (c *Catalog) readReleaseCrosswalk(ctx context.Context, show core.RatingKey,
 	var payload string
 	var stamp int64
 	err := c.db.QueryRowContext(ctx, `SELECT fetched_at,payload FROM catalog_release_crosswalk
- WHERE show_key=? AND provider=? AND order_kind=?`, show, order.Source, order.Kind).Scan(&stamp, &payload)
+ WHERE show_key=? AND provider=? AND order_kind=? AND account_scope=?`, show, order.Source, order.Kind, orderAccountScope(ctx)).Scan(&stamp, &payload)
 	if errors.Is(err, sql.ErrNoRows) {
 		return walk, false, nil
 	}
@@ -109,24 +119,34 @@ func (c *Catalog) ensureReleaseCrosswalk(ctx context.Context, show *core.Title, 
 			if err != nil {
 				return walk, err
 			}
-			displayRef, err := c.providerShow(ctx, show, display)
+			layout, exists, err := c.readEpisodeLayout(ctx, show, order)
 			if err != nil {
 				return walk, err
 			}
-			shown, err := crosswalkEpisodes(ctx, display, displayRef, order)
-			if err != nil {
-				return walk, err
+			if exists && watchLayoutComplete(layout) {
+				shown := make([]core.EpisodeDetail, 0, len(layout.Episodes))
+				for _, ep := range layout.Episodes {
+					date := ""
+					if !ep.AirDate.IsZero() {
+						date = ep.AirDate.Format(time.DateOnly)
+					}
+					shown = append(shown, core.EpisodeDetail{IDs: ep.IDs, Season: ep.Season, Episode: ep.Episode,
+						Absolute: ep.Absolute, Title: ep.Title, AirDate: date})
+				}
+				walk = buildReleaseCrosswalk(shown, aired, order == tmdbAired)
 			}
-			walk = buildReleaseCrosswalk(shown, aired, order == tmdbAired)
 		}
 		walk.Version = releaseCrosswalkVersion
 		payload, err := json.Marshal(walk)
 		if err != nil {
 			return releaseCrosswalk{}, err
 		}
-		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload)
- VALUES(?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload`,
-			show.Key, order.Source, order.Kind, c.now().Unix(), string(payload))
+		if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+			return releaseCrosswalk{}, err
+		}
+		_, err = c.db.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload,account_scope)
+ VALUES(?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload,account_scope=excluded.account_scope`,
+			show.Key, order.Source, order.Kind, c.now().Unix(), string(payload), orderAccountScope(ctx))
 		return walk, err
 	})
 }
@@ -219,78 +239,6 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, inferAbsolute bool
 		return ""
 	}
 	match(func(i int) string { return dateAndName(shown[i]) }, func(j int) string { return dateAndName(aired[j]) }, compatible)
-	// Two episodes sometimes share one premiere date. A title that points
-	// to a different episode keeps a date-only join from stealing its slot.
-	shownNames, airedNames := map[string]bool{}, map[string]bool{}
-	for _, ep := range shown {
-		shownNames[name(ep)] = true
-	}
-	for _, ep := range aired {
-		airedNames[name(ep)] = true
-	}
-	beforeDate := maps.Clone(matched)
-	match(func(i int) string { return day(shown[i]) }, func(j int) string { return day(aired[j]) }, func(i, j int) bool {
-		a, b := name(shown[i]), name(aired[j])
-		return compatible(i, j) && (a == b || !(a != "" && airedNames[a] || b != "" && shownNames[b]))
-	})
-	dateOnly := map[int]bool{}
-	for i := range matched {
-		if _, alreadyMatched := beforeDate[i]; !alreadyMatched {
-			dateOnly[i] = true
-		}
-	}
-	match(func(i int) string { return name(shown[i]) }, func(j int) string { return name(aired[j]) }, compatible)
-	// TMDB aired episodes have no explicit absolute number. Infer a shared
-	// ordinal only when the complete regular lists have equal lengths and
-	// the stronger matches corroborate that ordering.
-	shownAbs, airedAbs := crosswalkAbsolute(shown, inferAbsolute), crosswalkAbsolute(aired, inferAbsolute)
-	if inferAbsolute {
-		aligned := len(matched) > 0 && regularCount(shown) == regularCount(aired)
-		first, last := len(shown), -1
-		for i, j := range matched {
-			if shown[i].Season > 0 && aired[j].Season > 0 {
-				if shownAbs[i] != airedAbs[j] {
-					aligned = false
-				}
-				first, last = min(first, i), max(last, i)
-			}
-		}
-		for i := range shownAbs {
-			if shown[i].Absolute <= 0 && (!aligned || i < first || i > last) {
-				shownAbs[i] = ""
-			}
-		}
-		if !aligned {
-			airedAbs = crosswalkAbsolute(aired, false)
-		}
-	}
-	match(func(i int) string { return shownAbs[i] }, func(j int) string { return airedAbs[j] }, func(i, j int) bool {
-		a, b := shown[i], aired[j]
-		return compatible(i, j) && (name(a) == "" || name(b) == "" || name(a) == name(b)) &&
-			(day(a) == "" || day(b) == "" || day(a) == day(b))
-	})
-	// Providers often list a season identically while sharing no evidence:
-	// translated or placeholder titles, absent or shifted dates. Episodes
-	// still unmatched in such a season keep their shared coordinate.
-	matchSameSeasonNumbers(shown, aired, matched, dateOnly, compatible)
-	// Both lists are sorted by season and episode. Identical coordinates
-	// establish a shared order unless a stronger match points elsewhere
-	// or the episodes at those coordinates have conflicting provider IDs.
-	sameOrder := len(shown) == len(aired)
-	if sameOrder {
-		for i := range shown {
-			j, paired := matched[i]
-			if numberOf(shown[i]) != numberOf(aired[i]) || !compatible(i, i) || paired && j != i {
-				sameOrder = false
-				break
-			}
-		}
-	}
-	if sameOrder {
-		for i := range shown {
-			matched[i] = i
-		}
-	}
 	for i, ep := range shown {
 		row := crosswalkEpisode{Number: numberOf(ep), Title: ep.Title, Date: day(ep)}
 		if j, ok := matched[i]; ok {
@@ -426,6 +374,9 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 		// layouts. Independent anime and daily naming still applies.
 		return core.ReleaseNumbering{}
 	}
+	if target.Scene.Episode <= 0 {
+		return out
+	}
 	coordinates := []core.EpisodeNumber{target.Number}
 	if target.Scene.Episode > 0 && target.Scene != target.Number {
 		out.Aliases = []core.EpisodeNumber{target.Scene}
@@ -469,9 +420,9 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 		rules.AirDate = target.Date
 	}
 	for _, n := range coordinates {
-		rules.Possible = append(rules.Possible, n)
 		if (n == target.Scene || !sceneNumbers[n]) && (n == target.Number || !displayNumbers[n]) {
 			rules.Safe = append(rules.Safe, n)
+			rules.Possible = append(rules.Possible, n)
 		}
 		if n == target.Scene && n == target.Number ||
 			n == target.Scene && !displaySeasons[n.Season] ||

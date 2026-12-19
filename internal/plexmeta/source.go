@@ -2,12 +2,12 @@ package plexmeta
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"net/url"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plexprovider"
@@ -31,7 +31,31 @@ func (s *Source) Close()                  { s.client.Close() }
 func (*Source) ID() core.MetadataSourceID { return core.MetadataPlex }
 func (*Source) Name() string              { return "Plex" }
 func (s *Source) Configured() bool {
-	return s.client.o.Token != nil && strings.TrimSpace(s.client.o.Token()) != ""
+	_, token := s.claim()
+	return token != ""
+}
+
+func (s *Source) claim() (string, string) {
+	if s.client.o.Claim != nil {
+		scope, token := s.client.o.Claim()
+		return scope, strings.TrimSpace(token)
+	}
+	if s.client.o.Token != nil {
+		token := strings.TrimSpace(s.client.o.Token())
+		if token != "" {
+			digest := sha256.Sum256([]byte(token))
+			return hex.EncodeToString(digest[:]), token
+		}
+	}
+	return "", ""
+}
+
+func (s *Source) MetadataScope() string {
+	scope, token := s.claim()
+	if token == "" {
+		return ""
+	}
+	return scope
 }
 
 func (*Source) Capabilities() core.MetadataCaps {
@@ -179,11 +203,7 @@ func (s *Source) Lookup(ctx context.Context, ref core.ProviderRef) (*core.Title,
 	if err != nil {
 		return nil, err
 	}
-	o := overlayFrom(item, s.client.o.BaseURL)
-	t := &core.Title{Type: core.TypeShow, IDs: ids, Title: item.Title, LeafCount: item.LeafCount,
-		PosterPath: o.ThumbURL, BackdropPath: o.ArtURL, Runtime: time.Duration(item.Duration) * time.Millisecond}
-	ApplyDisplay(t, o)
-	return t, nil
+	return &core.Title{Type: core.TypeShow, IDs: ids, Title: item.Title}, nil
 }
 
 func (s *Source) Seasons(ctx context.Context, ref core.ProviderRef, order core.EpisodeOrder) ([]core.SeasonSummary, error) {
@@ -265,16 +285,20 @@ func (s *Source) EpisodesForSeason(ctx context.Context, show core.ProviderRef, o
 
 func (s *Source) pages(ctx context.Context, path string, q url.Values) ([]providerItem, error) {
 	const maxItems = 10000
+	scope, token := s.claim()
+	if scope == "" || token == "" {
+		return nil, core.ErrNotAvailable
+	}
 	var all []providerItem
 	total := 0
 	seen := map[string]bool{}
 	for len(all) < maxItems {
-		if !s.Configured() || s.client.brk.Open() {
+		if s.MetadataScope() != scope || s.client.brk.Open() {
 			return nil, core.ErrNotAvailable
 		}
 		q.Set("X-Plex-Container-Start", strconv.Itoa(len(all)))
 		q.Set("X-Plex-Container-Size", strconv.Itoa(pageSize))
-		page, size, err := s.client.getPage(ctx, path, q, len(all))
+		page, size, err := s.client.getPageWithToken(ctx, path, q, len(all), token)
 		if err != nil {
 			return nil, err
 		}
@@ -296,6 +320,9 @@ func (s *Source) pages(ctx context.Context, path string, q url.Values) ([]provid
 		}
 		all = append(all, page...)
 		if total > 0 && end == total || total == 0 && len(page) < pageSize {
+			if s.MetadataScope() != scope {
+				return nil, core.ErrNotAvailable
+			}
 			return all, nil
 		}
 	}

@@ -1033,16 +1033,20 @@ func (c *Catalog) readSeasonsOfShow(ctx context.Context, showID int64, includeSu
 	}
 	// show_key, not show_tmdb: only show_key is indexed, and a show's
 	// pages read its seasons and episodes many times.
-	query := `SELECT ` + titleCols + ` FROM catalog_titles` + c.indexedBy("catalog_titles_show") + ` WHERE type='season' AND show_key=? ORDER BY season ASC`
+	query := `SELECT ` + titleCols + ` FROM catalog_titles` + c.indexedBy("catalog_titles_show") + ` WHERE type='season' AND show_key=? AND ` + canonicalSeason("catalog_titles") + ` ORDER BY season ASC`
 	// With pins enabled, retain future season rows until we can check for pinned children.
 	all, err := c.queryTitlesMode(ctx, c.playbackPins.Load() != nil, query, int64(core.ShowKey(showID)))
 	if err != nil {
 		return nil, err
 	}
 	out := all[:0]
+	pins, err := c.pinnedSeasonKeys(ctx, &core.Title{Key: core.ShowKey(showID), IDs: core.IDs{TMDB: showID}}, tmdbAired)
+	if err != nil {
+		return nil, err
+	}
 	for i := range all {
 		summary := includeSummaries && all[i].SeasonSummaryOnly && all[i].SeasonSummaryEpisodeCount > 0 && all[i].IsReleased(c.now())
-		if !all[i].Adult && (summary || listableSeason(&all[i], c.now()) || c.hasPinnedChild(ctx, &all[i])) {
+		if !all[i].Adult && (summary || listableSeason(&all[i], c.now()) || pins[all[i].Key]) {
 			out = append(out, all[i])
 		}
 	}
@@ -1187,57 +1191,32 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 		return nil, err
 	}
 	key = resolved.Key
-	parent, show, order, err := c.orderForParent(ctx, key)
+	_, show, order, err := c.orderForParent(ctx, key)
 	if err != nil {
 		return nil, err
-	}
-	canFallbackCanonical := show != nil && !show.Key.Allocated() && !key.Allocated() && show.IDs.TMDB > 0 && c.TMDBConfigured()
-	orderSourceUnavailable := func() bool {
-		src := c.metadataSources.Get(order.Source)
-		return src == nil || !src.Configured()
 	}
 	if show != nil && providerLayout(show, order) {
 		switch key.Kind() {
 		case core.KindShow:
-			seasons, err := c.ensureOrderManifest(ctx, show, order)
+			seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
 			if err != nil {
-				if order.Source == core.MetadataPlex && (errors.Is(err, errHydrating) || errors.Is(err, core.ErrDetailPending)) {
-					core.ReportDetailPending(ctx, show.Key, "seasons")
-					return []core.Title{}, nil
-				}
-				if canFallbackCanonical && ctx.Err() == nil {
-					break
-				}
 				return nil, err
 			}
-			if len(seasons) == 0 && canFallbackCanonical && orderSourceUnavailable() {
-				break
+			if stamp == 0 {
+				core.ReportDetailPending(ctx, show.Key, "seasons")
 			}
-			retained, err := c.retainedSpecialCount(ctx, show.Key, order)
+			pins, err := c.pinnedSeasonKeys(ctx, show, order)
 			if err != nil {
 				return nil, err
 			}
 			out := make([]core.Title, 0, len(seasons))
 			for _, season := range seasons {
-				if season.Season == 0 && retained > 0 {
-					season.EpisodeCount = max(season.EpisodeCount, 0) + retained
-				}
 				t := orderedSeasonTitle(show, order, season)
-				if ((t.Released.IsZero() || t.IsReleased(c.now())) && (season.EpisodeCount != 0 || show.ManualType == "show")) || c.hasPinnedChild(ctx, &t) {
+				if ((t.Released.IsZero() || t.IsReleased(c.now())) && (season.EpisodeCount != 0 || show.ManualType == "show")) || pins[t.Key] {
 					if show.ManualType == "show" {
 						t.ManualType = "season"
 					}
 					out = append(out, t)
-				}
-			}
-			if _, found := orderedSeason(seasons, 0); !found && order.Source != core.MetadataTMDB && show.IDs.TMDB > 0 && !show.Key.Allocated() {
-				if special, err := c.loadByKey(ctx, core.SeasonKey(show.IDs.TMDB, 0)); err == nil && c.visibleTitle(&special.t) {
-					t := special.t
-					t.ParentKey, t.EpisodeOrder = show.Key, order
-					t.ChildCount, t.LeafCount = retained, retained
-					out = append([]core.Title{t}, out...)
-				} else if err != nil && !errors.Is(err, core.ErrNotFound) {
-					return nil, err
 				}
 			}
 			if err := c.hydrateShows(ctx, out); err != nil {
@@ -1245,40 +1224,18 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 			}
 			return out, nil
 		case core.KindSeason:
-			manifestCtx := ctx
-			if core.ColdDetail(ctx, key) {
-				manifestCtx = core.WithColdDetail(ctx, show.Key)
-			}
-			seasons, err := c.ensureOrderManifest(manifestCtx, show, order)
+			seasons, _, err := c.orderManifest(ctx, show.Key, order)
 			if err != nil {
-				if canFallbackCanonical && ctx.Err() == nil {
-					break
-				}
 				return nil, err
 			}
-			if len(seasons) == 0 && canFallbackCanonical && orderSourceUnavailable() {
-				break
-			}
-			fallbackSeason := false
 			for _, selected := range seasons {
 				if selected.key == key {
-					if err := c.ensureOrderSeason(ctx, show, order, selected); err != nil {
-						if canFallbackCanonical && ctx.Err() == nil {
-							fallbackSeason = true
-							break
-						}
-						return nil, err
+					if selected.fetched <= 0 {
+						core.ReportPendingEpisodeList(ctx, key)
 					}
 					page, err := c.orderedEpisodePage(ctx, show, order, selected.Season, 0, allOrderedEpisodes, false)
 					return page.Items, err
 				}
-			}
-			if parent != nil && parent.Season == 0 && order.Source != core.MetadataTMDB && !key.Allocated() {
-				page, err := c.orderedEpisodePage(ctx, show, order, 0, 0, allOrderedEpisodes, false)
-				return page.Items, err
-			}
-			if fallbackSeason {
-				break
 			}
 			return []core.Title{}, nil
 		}
@@ -2095,20 +2052,24 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 		if t.ManualType != "" {
 			return t, nil
 		}
-		source, err := c.titleDetailsSource(ctx, t)
-		if err != nil {
-			return nil, err
-		}
-		alternate := false
-		if t.Type == core.TypeShow {
+		if t.Type == core.TypeShow && ctx.Value(canonicalTreeRefreshKey{}) == nil {
 			order, err := c.effectiveEpisodeOrder(ctx, t)
 			if err != nil {
 				return nil, err
 			}
-			alternate = providerLayout(t, order.Order)
+			if err := c.refreshSelectedOrder(ctx, t, c.orderCandidates(order.Override, order.LibraryDefault), true); err != nil {
+				return nil, err
+			}
+			return c.StoredTitle(ctx, key)
 		}
-		if t.Key.Allocated() || alternate || source != "" && source != core.MetadataTMDB {
-			return c.refreshSourceTree(ctx, t, source)
+		if t.Type != core.TypeShow {
+			source, err := c.titleDetailsSource(ctx, t)
+			if err != nil {
+				return nil, err
+			}
+			if t.Key.Allocated() || source != "" && source != core.MetadataTMDB {
+				return c.sourceTitleDetails(core.WithMetadataRefresh(ctx), t, source, true)
+			}
 		}
 		key = t.Key
 		if t.IDs.TMDB > 0 {

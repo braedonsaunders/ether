@@ -161,7 +161,7 @@ func (a *App) libraryEpisodeOrders(ctx context.Context, titles []core.Title) (ma
 
 func (a *App) episodeOrderForLibrary(lib core.Library) catalog.EffectiveEpisodeOrder {
 	out := catalog.EffectiveEpisodeOrder{LibraryID: lib.ID, LibraryName: lib.Name}
-	if source := a.metadataSourceForLibrary(lib); source != "" {
+	if source := core.MetadataSourceID(lib.MetadataSource); source != "" {
 		kind := core.OrderAired
 		if a.metadataSources != nil {
 			if src := a.metadataSources.Get(source); src != nil {

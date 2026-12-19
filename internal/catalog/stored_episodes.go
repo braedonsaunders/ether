@@ -406,15 +406,11 @@ func (c *Catalog) storedEpisodesWhere(f core.Filter) (string, []any, error) {
 	if err != nil {
 		return "", nil, err
 	}
-	conds := []string{"e.type='episode'", "e.adult=0"}
+	conds := []string{"e.type='episode'", "e.adult=0", c.storedEpisodeAdmission(f)}
 	var outArgs []any
 	if f.EpisodeShowKey != 0 {
 		conds = append(conds, "e.show_key=?")
 		outArgs = append(outArgs, f.EpisodeShowKey)
-	}
-	if f.EpisodeSeasonKey != 0 {
-		conds = append(conds, "e.season=?")
-		outArgs = append(outArgs, f.EpisodeSeasonKey.Season())
 	}
 	if source := arrLibrarySource(f); source != "" {
 		conds = append(conds, c.arrStoredChildCondition("e", f, core.TypeEpisode))
@@ -470,15 +466,11 @@ func (c *Catalog) storedEpisodesProbeWhere(f core.Filter) (string, []any, error)
 	if err != nil {
 		return "", nil, err
 	}
-	conds := []string{"e.type='episode'", "e.adult=0"}
+	conds := []string{"e.type='episode'", "e.adult=0", c.storedEpisodeAdmission(f)}
 	var outArgs []any
 	if f.EpisodeShowKey != 0 {
 		conds = append(conds, "e.show_key=?")
 		outArgs = append(outArgs, f.EpisodeShowKey)
-	}
-	if f.EpisodeSeasonKey != 0 {
-		conds = append(conds, "e.season=?")
-		outArgs = append(outArgs, f.EpisodeSeasonKey.Season())
 	}
 	if source := arrLibrarySource(f); source != "" {
 		conds = append(conds, c.arrStoredChildCondition("e", f, core.TypeEpisode))
@@ -1401,9 +1393,9 @@ func (c *Catalog) storedSeasonsWhere(f core.Filter, probeParent bool) (string, [
 		conds = []string{"s.type='season'", "s.adult=0", "(" + c.seasonDates("s", c.now().Unix()).listable + ")"}
 	}
 	if !f.SearchVisibility {
-		conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd))
+		conds = append(conds, fmt.Sprintf("s.key>%d AND s.key<%d", seasonKeyStart, seasonKeyEnd), c.effectiveChildSQL("s", false, ""))
 	} else if probeParent {
-		conds = append(conds, "s.show_key<>0")
+		conds = append(conds, "s.show_key<>0", c.effectiveChildSQL("s", false, ""))
 	}
 	cConds, cArgs := c.childFilterConds("s", f, childExclude)
 	conds = append(conds, cConds...)

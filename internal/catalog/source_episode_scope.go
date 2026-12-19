@@ -56,7 +56,7 @@ func episodeScope(shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (
 }
 
 func usesEpisodeLayout(choice showOrder) int {
-	if choice.order.Source != "" && providerLayout(&choice.title, choice.order) {
+	if choice.title.Key != 0 && providerLayout(&choice.title, choice.order) {
 		return 1
 	}
 	return 0
@@ -73,8 +73,6 @@ func canonicalSeasonMembership(alias string) string {
 func episodeScopeSQL(selected string) string {
 	// Keep chosen_orders on the outside of the canonical lookup on SQLite.
 	return `WITH chosen_orders(show_key,provider,order_kind,uses_layout) AS (` + selected + `),
- special_orders AS (SELECT DISTINCT show_key,provider,order_kind FROM chosen_orders WHERE uses_layout=1),
- ` + effectiveSpecialsCTE + `,
  scoped_episodes(key,show_key,season,episode,season_key,air_ts,air_date,uses_layout) AS (
  SELECT e.episode_key,e.show_key,e.season,e.episode,s.season_key,t.released_ts,e.air_date,CASE WHEN d.key IS NOT NULL OR o.provider='manual' THEN 0 ELSE 1 END
  FROM chosen_orders o CROSS JOIN catalog_order_episodes e
@@ -87,9 +85,6 @@ func episodeScopeSQL(selected string) string {
  3000000000000000+e.show_tmdb*10000+e.season,e.released_ts,'',0
  FROM chosen_orders o CROSS JOIN catalog_titles e
  WHERE o.uses_layout=0 AND e.show_key=o.show_key AND e.type='episode' AND ` + canonicalEpisode("e") + ` AND ` + canonicalSeasonMembership("e") + `
- UNION ALL
- SELECT e.key,e.show_key,0,e.episode,e.season_key,e.released_ts,'',0
- FROM effective_specials e
  ) `
 }
 

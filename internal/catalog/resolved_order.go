@@ -1,0 +1,277 @@
+package catalog
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+func init() {
+	store.Register("catalog", 111, `
+ALTER TABLE catalog_order_manifest ADD COLUMN account_scope TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog_release_crosswalk ADD COLUMN account_scope TEXT NOT NULL DEFAULT '';
+CREATE TABLE catalog_resolved_order (
+ show_key BIGINT PRIMARY KEY,
+ provider TEXT NOT NULL,
+ order_kind TEXT NOT NULL,
+ account_scope TEXT NOT NULL
+);
+INSERT INTO catalog_resolved_order(show_key,provider,order_kind,account_scope)
+ SELECT o.show_key,o.provider,o.order_kind,'' FROM catalog_episode_order o JOIN catalog_order_manifest m
+ ON m.show_key=o.show_key AND m.provider=o.provider AND m.order_kind=o.order_kind
+ WHERE o.provider<>'plex';
+`)
+}
+
+type orderAccountScopeKey struct{}
+type publishResolvedOrderKey struct{}
+type editOrderOverrideKey struct{}
+type canonicalTreeRefreshKey struct{}
+
+func metadataScope(source core.MetadataSource) string {
+	if account, ok := source.(interface{ MetadataScope() string }); ok {
+		return account.MetadataScope()
+	}
+	return ""
+}
+
+func orderAccountScope(ctx context.Context) string {
+	s, _ := ctx.Value(orderAccountScopeKey{}).(string)
+	return s
+}
+
+func (c *Catalog) bindOrderAccount(ctx context.Context, source core.MetadataSource) context.Context {
+	return context.WithValue(ctx, orderAccountScopeKey{}, metadataScope(source))
+}
+
+func (c *Catalog) checkOrderAccount(ctx context.Context, source core.MetadataSourceID) error {
+	if source != core.MetadataPlex {
+		return nil
+	}
+	provider := c.metadataSources.Get(source)
+	if provider == nil || !provider.Configured() || orderAccountScope(ctx) == "" || metadataScope(provider) != orderAccountScope(ctx) {
+		return core.ErrNotAvailable
+	}
+	return nil
+}
+
+func scopedProviderID(ctx context.Context, source core.MetadataSourceID, id string) string {
+	if source == core.MetadataPlex {
+		return orderAccountScope(ctx) + "/" + id
+	}
+	return id
+}
+
+func writeResolvedOrder(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_resolved_order(show_key,provider,order_kind,account_scope)
+ VALUES(?,?,?,?) ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind,account_scope=excluded.account_scope`,
+		show, order.Source, order.Kind, orderAccountScope(ctx))
+	return err
+}
+
+func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
+	if override, ok := ctx.Value(editOrderOverrideKey{}).(core.EpisodeOrder); ok {
+		if override.Source == "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_episode_order WHERE show_key=?`, show); err != nil {
+				return err
+			}
+		} else if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES(?,?,?)
+ ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind`,
+			show, override.Source, override.Kind); err != nil {
+			return err
+		}
+	}
+	if ctx.Value(publishResolvedOrderKey{}) != nil {
+		if err := writeResolvedOrder(ctx, tx, show, order); err != nil {
+			return err
+		}
+	}
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return err
+	}
+	return c.commitOrderWrite(tx)
+}
+
+func sourceDefaultOrder(source core.MetadataSource) core.EpisodeOrder {
+	if source == nil {
+		return core.EpisodeOrder{}
+	}
+	caps := source.Capabilities()
+	if !caps.Shows {
+		return core.EpisodeOrder{}
+	}
+	if slices.Contains(caps.EpisodeOrders, core.OrderAired) {
+		return core.EpisodeOrder{Source: source.ID(), Kind: core.OrderAired}
+	}
+	for _, kind := range caps.EpisodeOrders {
+		if kind != "" && kind != "group:*" {
+			return core.EpisodeOrder{Source: source.ID(), Kind: kind}
+		}
+	}
+	return core.EpisodeOrder{}
+}
+
+func (c *Catalog) fallbackOrderIDs() []string {
+	if ids := c.config().MetadataFallbacks; ids != nil {
+		return ids
+	}
+	return []string{string(core.MetadataTMDB), string(core.MetadataTVDB), string(core.MetadataPlex)}
+}
+
+func (c *Catalog) orderCandidates(override, primary core.EpisodeOrder) []core.EpisodeOrder {
+	var out []core.EpisodeOrder
+	appendOrder := func(o core.EpisodeOrder) {
+		src := c.metadataSources.Get(o.Source)
+		if src != nil && src.Configured() && validSourceOrder(src, o.Kind) && !slices.Contains(out, o) {
+			out = append(out, o)
+		}
+	}
+	appendOrder(override)
+	appendOrder(primary)
+	for _, id := range c.fallbackOrderIDs() {
+		appendOrder(sourceDefaultOrder(c.metadataSources.Get(core.MetadataSourceID(id))))
+	}
+	return out
+}
+
+func (c *Catalog) publishedOrder(show *core.Title, selected core.EpisodeOrder, scope string) core.EpisodeOrder {
+	if show.ManualType == "show" {
+		return manualAired
+	}
+	if source := c.metadataSources.Get(selected.Source); source != nil && source.Configured() &&
+		(selected.Source != core.MetadataPlex || scope != "" && scope == metadataScope(source)) {
+		return selected
+	}
+	// Legacy TMDB rows already have committed aired membership. A
+	// provider-only show with no usable publication has no active layout.
+	if !show.Key.Allocated() && show.IDs.TMDB > 0 {
+		return tmdbAired
+	}
+	return core.EpisodeOrder{}
+}
+
+// selectedOrderSQL supplies the same published selection to endpoints which
+// must admit and count children before paging. The input is a SQL identifier;
+// live source IDs and account scopes are quoted literals, never SQL syntax.
+func (c *Catalog) selectedOrderSQL(show string) string {
+	quoted := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	var approved []string
+	for _, source := range c.metadataSources.Configured() {
+		if source.ID() == core.MetadataPlex {
+			if scope := metadataScope(source); scope != "" {
+				approved = append(approved, "(r.provider='plex' AND r.account_scope="+quoted(scope)+")")
+			}
+		} else {
+			approved = append(approved, "r.provider="+quoted(string(source.ID())))
+		}
+	}
+	available := "1=0"
+	if len(approved) > 0 {
+		available = "(" + strings.Join(approved, " OR ") + ")"
+	}
+	return `SELECT r.show_key,r.provider,r.order_kind FROM catalog_resolved_order r
+ WHERE r.show_key=` + show + ` AND ` + available + ` AND (r.provider<>'tmdb' OR r.order_kind<>'aired' OR r.show_key>=2900000000000000)
+ UNION ALL SELECT t.key,'manual','aired' FROM catalog_titles t WHERE t.key=` + show + ` AND t.manual_type='show'`
+}
+
+func (c *Catalog) effectiveChildSQL(alias string, episode bool, seasonKey string) string {
+	selected := c.selectedOrderSQL(alias + ".show_key")
+	match := "m.season_key=" + alias + ".key"
+	from := "catalog_order_seasons m"
+	canonical := canonicalSeason(alias)
+	if episode {
+		from = `catalog_order_episodes m JOIN catalog_order_seasons os
+ ON os.show_key=m.show_key AND os.provider=m.provider AND os.order_kind=m.order_kind AND os.season=m.season`
+		match = "m.episode_key=" + alias + ".key"
+		canonical = canonicalEpisode(alias) + " AND " + canonicalSeasonMembership(alias)
+		if seasonKey != "" {
+			match += " AND os.season_key=" + seasonKey
+			canonical += " AND (3000000000000000+" + alias + ".show_tmdb*10000+" + alias + ".season)=" + seasonKey
+		}
+	}
+	return `((NOT EXISTS(` + selected + `) AND ` + canonical + `)
+ OR EXISTS(SELECT 1 FROM (` + selected + `) chosen JOIN ` + from + `
+ ON m.show_key=chosen.show_key AND m.provider=chosen.provider AND m.order_kind=chosen.order_kind WHERE ` + match + `))`
+}
+
+func (c *Catalog) ParentViewedStampSQL() string {
+	return `COALESCE((SELECT MAX(w.last_viewed_at) FROM catalog_titles ep
+ JOIN state_watch w ON w.rating_key=ep.key AND w.user_id=viewer.id
+ WHERE ep.type='episode' AND ep.show_key=CASE WHEN parents.is_parent=2
+ THEN COALESCE((SELECT NULLIF(p.show_key,0) FROM catalog_titles p WHERE p.key=parents.key),2000000000000000+CAST((parents.key-3000000000000000)/10000 AS BIGINT))
+ ELSE parents.key END
+ AND ((parents.is_parent=2 AND ` + c.effectiveChildSQL("ep", true, "parents.key") + `)
+ OR (parents.is_parent=1 AND ` + c.effectiveChildSQL("ep", true, "") + `))),0)`
+}
+
+func (c *Catalog) storedEpisodeAdmission(f core.Filter) string {
+	var season string
+	if f.EpisodeSeasonKey != 0 {
+		season = strconv.FormatInt(int64(f.EpisodeSeasonKey), 10)
+	}
+	return c.effectiveChildSQL("e", true, season)
+}
+
+func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, orders []core.EpisodeOrder, tree bool) error {
+	ctx = core.WithMetadataRefresh(ctx)
+	var unavailable error
+	for _, order := range orders {
+		source := c.metadataSources.Get(order.Source)
+		work := c.bindOrderAccount(ctx, source)
+		work = context.WithValue(work, publishResolvedOrderKey{}, true)
+		if tree && order == tmdbAired && !show.Key.Allocated() && show.IDs.TMDB > 0 {
+			_, err := c.refreshTitle(context.WithValue(work, canonicalTreeRefreshKey{}, true), show.Key, true, true)
+			if err == nil {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			unavailable = errors.Join(unavailable, err)
+			continue
+		}
+		ref, err := c.resolveProviderShow(work, show, source, false)
+		var seasons []core.SeasonSummary
+		if err == nil {
+			seasons, err = source.Seasons(work, ref, order)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			unavailable = errors.Join(unavailable, err)
+			continue
+		}
+		if tree {
+			episodes := make(map[int][]core.EpisodeDetail, len(seasons))
+			for _, season := range seasons {
+				episodes[season.Season], err = core.MetadataSeasonEpisodes(work, source, ref, order, season)
+				if err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = c.storeOrderTree(work, show, order, seasons, episodes)
+			}
+		} else {
+			err = c.storeOrderManifest(work, show, order, seasons)
+		}
+		if err == nil {
+			if tree {
+				c.cacheReleaseCrosswalk(work, show, order)
+			}
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		unavailable = errors.Join(unavailable, err)
+	}
+	return errors.Join(core.ErrNotAvailable, unavailable)
+}

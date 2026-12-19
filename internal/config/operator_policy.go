@@ -383,6 +383,10 @@ func (s *Store) prepareUpdate(raw Config, edit func(*Config) error) (Config, err
 	if err := edit(&next); err != nil {
 		return Config{}, err
 	}
+	next.Plex.ClaimGeneration = base.Plex.ClaimGeneration
+	if next.Plex.Claimed != base.Plex.Claimed || next.Plex.OwnerPlexID != base.Plex.OwnerPlexID || next.Plex.Token != base.Plex.Token {
+		next.Plex.ClaimGeneration++
+	}
 	// Revision is store-managed metadata. Compare operator locks against the
 	// connection settings, then advance the revision for an explicit save or
 	// a settings change through another config entry point.

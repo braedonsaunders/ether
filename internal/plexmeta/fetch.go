@@ -140,10 +140,11 @@ func allowedPlexImage(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil || !u.IsAbs() || !ImageHost(u.Host) {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || !ImageHost(u.Host) {
 		return ""
 	}
-	return raw
+	u.User, u.RawQuery, u.Fragment, u.RawFragment, u.ForceQuery = nil, "", "", "", false
+	return u.String()
 }
 
 func absURL(base, raw string) string {
@@ -175,6 +176,14 @@ func (s *Service) getItems(ctx context.Context, path string) ([]providerItem, in
 }
 
 func (s *Service) getPage(ctx context.Context, path string, query url.Values, start int) ([]providerItem, int, error) {
+	var token string
+	if s.o.Token != nil {
+		token = s.o.Token()
+	}
+	return s.getPageWithToken(ctx, path, query, start, token)
+}
+
+func (s *Service) getPageWithToken(ctx context.Context, path string, query url.Values, start int, token string) ([]providerItem, int, error) {
 	u := strings.TrimRight(s.o.BaseURL, "/") + path
 	if len(query) > 0 {
 		u += "?" + query.Encode()
@@ -183,8 +192,8 @@ func (s *Service) getPage(ctx context.Context, path string, query url.Values, st
 	if err != nil {
 		return nil, 0, fmt.Errorf("Plex metadata request invalid")
 	}
-	if s.o.Token != nil {
-		req.Header.Set("X-Plex-Token", s.o.Token())
+	if token != "" {
+		req.Header.Set("X-Plex-Token", token)
 	}
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Plex-Product", "Ether")

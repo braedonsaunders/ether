@@ -75,60 +75,22 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 		return out, nil
 	}
 	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,'')
- FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,''),COALESCE(o.account_scope,'')
+ FROM catalog_titles t LEFT JOIN catalog_resolved_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
 	if err != nil {
 		return nil, err
 	}
-	var items []showOrder
+	defer rows.Close()
 	for rows.Next() {
-		var override core.EpisodeOrder
-		st, err := scanTitle(extraScan{rows, []any{&override.Source, &override.Kind}})
+		var order core.EpisodeOrder
+		var scope string
+		st, err := scanTitle(extraScan{rows, []any{&order.Source, &order.Kind, &scope}})
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		items = append(items, showOrder{title: st.t, order: override})
+		out[st.t.Key] = showOrder{title: st.t, order: c.publishedOrder(&st.t, order, scope)}
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	var defaults map[core.RatingKey]EffectiveEpisodeOrder
-	batch := c.episodeOrderBatchDefault.Load()
-	if batch != nil && ctx.Value(resolvingEpisodeDefault{}) == nil {
-		var unresolved []core.Title
-		for _, item := range items {
-			if item.order.Source == "" && item.title.ManualType != "show" {
-				unresolved = append(unresolved, item.title)
-			}
-		}
-		if len(unresolved) > 0 {
-			var err error
-			defaults, err = (*batch)(context.WithValue(ctx, resolvingEpisodeDefault{}, true), unresolved)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	for _, item := range items {
-		if item.title.ManualType == "show" {
-			item.order = manualAired
-		} else if item.order.Source == "" {
-			if batch != nil {
-				item.order = c.normalizeLibraryEpisodeOrder(&item.title, defaults[item.title.Key]).LibraryDefault
-			} else {
-				cfg, err := c.episodeLibraryDefault(ctx, &item.title)
-				if err != nil {
-					return nil, err
-				}
-				item.order = cfg.LibraryDefault
-			}
-		}
-		out[item.title.Key] = item
-	}
-	return out, nil
+	return out, rows.Err()
 }
 
 func uniqueRatingKeys(keys []core.RatingKey) []core.RatingKey {
@@ -157,23 +119,6 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 			// when its row lacks the explicit show key.
 			t.ShowKey = t.Key.Parent().Parent()
 		}
-	}
-	if !c.canProjectAlternateOrders() {
-		for i := range titles {
-			t := &titles[i]
-			switch t.Type {
-			case core.TypeShow:
-				t.EpisodeOrder = tmdbAired
-				if t.Key.Allocated() && t.IDs.TMDB == 0 && t.IDs.TVDB > 0 {
-					t.EpisodeOrder.Source = core.MetadataTVDB
-				}
-			case core.TypeSeason:
-				t.EpisodeOrder, t.ParentKey = tmdbAired, t.ShowKey
-			case core.TypeEpisode:
-				t.EpisodeOrder, t.ParentKey = tmdbAired, t.Key.Parent()
-			}
-		}
-		return nil
 	}
 	var shows []core.RatingKey
 	for _, t := range titles {
@@ -219,7 +164,9 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		if t.Type == core.TypeSeason {
 			t.ParentKey = t.ShowKey
 		} else {
-			if !t.Key.Allocated() {
+			if ok && t.EpisodeOrder == tmdbAired && t.ShowIDs.TMDB > 0 && t.Season >= 0 && t.Season < 1000 {
+				t.ParentKey = core.SeasonKey(t.ShowIDs.TMDB, t.Season)
+			} else if !t.Key.Allocated() {
 				t.ParentKey = t.Key.Parent()
 			}
 		}
@@ -278,13 +225,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		e.AirDate = metadataDate(date)
 		for _, i := range incoming[e.Key] {
 			t := &titles[i]
-			if isSeason == 2 {
-				e.AirDate = t.EpisodeAirDate
-				applyEpisodeCoordinate(t, e)
-				t.SeasonTitle = name
-			} else if isSeason == 3 {
-				t.ChildCount, t.LeafCount = count, count
-			} else if isSeason == 1 {
+			if isSeason == 1 {
 				t.Season, t.SeasonTitle, t.Title, t.Summary, t.PosterPath = e.Season, name, name, summary, poster
 				t.ChildCount, t.LeafCount, t.Released = max(count, 0), max(count, 0), e.AirDate
 				id, _ := strconv.ParseInt(seasonID, 10, 64)
@@ -338,16 +279,6 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 // every episode in catalog_titles by type and probes chosen for each one.
 func episodeProjectionQuery(source string) string {
 	return `WITH chosen(key,provider,order_kind) AS (` + source + `),
- special_orders AS (
-  SELECT DISTINCT e.show_key,x.provider,x.order_kind
-  FROM chosen x CROSS JOIN catalog_titles e
-  WHERE e.key=x.key AND x.provider<>'tmdb' AND e.type IN ('episode','season') AND e.season=0
- ),
- ` + effectiveSpecialsCTE + `,
- special_counts AS (
-  SELECT show_key,provider,order_kind,season_key,COUNT(*) AS retained
-  FROM effective_specials GROUP BY show_key,provider,order_kind,season_key
- ),
  order_shows AS (
   SELECT DISTINCT e.show_key,x.provider,x.order_kind FROM chosen x CROSS JOIN catalog_order_episodes e WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
   UNION
@@ -378,23 +309,9 @@ func episodeProjectionQuery(source string) string {
  WHERE e.episode_key=x.key AND e.provider=x.provider AND e.order_kind=x.order_kind
  UNION ALL
  SELECT s.season_key,s.season,0,0,s.air_date,s.season_key,s.title,s.summary,s.poster,
- CASE WHEN s.episode_count<0 THEN 0 ELSE s.episode_count END + COALESCE(m.retained,0),1,'','','',0,s.provider_id,0,0,0,0
+ CASE WHEN s.episode_count<0 THEN 0 ELSE s.episode_count END,1,'','','',0,s.provider_id,0,0,0,0
  FROM chosen x CROSS JOIN catalog_order_seasons s
- LEFT JOIN special_counts m ON s.season=0 AND m.show_key=s.show_key AND m.provider=s.provider AND m.order_kind=s.order_kind
- WHERE s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind
- UNION ALL
- SELECT m.season_key,0,0,0,'',m.season_key,'','','',m.retained,3,'','','',0,'',0,0,0,0
- FROM chosen x CROSS JOIN special_counts m
- WHERE m.season_key=x.key AND m.provider=x.provider AND m.order_kind=x.order_kind
- AND NOT EXISTS (SELECT 1 FROM catalog_order_seasons s WHERE s.show_key=m.show_key AND s.provider=m.provider AND s.order_kind=m.order_kind AND s.season=0)
- UNION ALL
- SELECT m.key,0,m.episode,0,'',
- m.season_key,COALESCE(s.title,e.season_title),'','',0,2,'','','',0,'',0,0,COALESCE(ot.complete_sum,0),COALESCE(ot.max_abs,0)
- FROM chosen o CROSS JOIN catalog_titles e
- JOIN effective_specials m ON m.key=e.key AND m.show_key=e.show_key AND m.provider=o.provider AND m.order_kind=o.order_kind
- LEFT JOIN order_totals ot ON ot.show_key=m.show_key AND ot.provider=m.provider AND ot.order_kind=m.order_kind
- LEFT JOIN catalog_order_seasons s ON s.show_key=m.show_key AND s.provider=m.provider AND s.order_kind=m.order_kind AND s.season=0
- WHERE e.key=o.key`
+ WHERE s.season_key=x.key AND s.provider=x.provider AND s.order_kind=x.order_kind`
 }
 
 func applyEpisodeCoordinate(t *core.Title, e EpisodeCoordinate) {
@@ -440,14 +357,8 @@ func (c *Catalog) orderForParent(ctx context.Context, key core.RatingKey) (*core
 	if err != nil {
 		return nil, nil, core.EpisodeOrder{}, err
 	}
-	// Parent reads use the same guard as batch projection. In a catalogue
-	// without stored alternate orders, only the library default can apply.
-	if !c.canProjectAlternateOrders() {
-		selected, err := c.episodeLibraryDefault(ctx, show)
-		return parent, show, selected.LibraryDefault, err
-	}
-	effective, err := c.effectiveEpisodeOrder(ctx, show)
-	return parent, show, effective.Order, err
+	chosen, err := c.readShowOrders(ctx, []core.RatingKey{show.Key})
+	return parent, show, chosen[show.Key].order, err
 }
 
 func (c *Catalog) orderSeasonByKey(ctx context.Context, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey) (orderSeason, error) {

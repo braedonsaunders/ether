@@ -45,7 +45,10 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 		return core.ProviderRef{Source: source.ID(), ID: strconv.FormatInt(id, 10), Type: core.TypeShow}, nil
 	}
 	ref := core.ProviderRef{Source: source.ID(), Type: core.TypeShow}
-	err := c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? ORDER BY seq LIMIT 1`, show.Key, source.ID(), core.KindShow).Scan(&ref.ID)
+	err := sql.ErrNoRows
+	if source.ID() != core.MetadataPlex {
+		err = c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? ORDER BY seq LIMIT 1`, show.Key, source.ID(), core.KindShow).Scan(&ref.ID)
+	}
 	if err == nil {
 		return ref, nil
 	}
@@ -70,7 +73,7 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 	if err != nil || !matchIdentity(show.IDs, ids).compatible() {
 		return ref, core.ErrMetadataIdentity
 	}
-	if !publish {
+	if !publish || source.ID() == core.MetadataPlex {
 		return refs[0], nil
 	}
 
@@ -100,12 +103,19 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 }
 
 func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
+	if order.Source == core.MetadataPlex {
+		ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+		if c.checkOrderAccount(ctx, order.Source) != nil {
+			return nil, 0, nil
+		}
+	}
 	return readOrderManifest(ctx, c.metadataReader(ctx), show, order)
 }
 
 func readOrderManifest(ctx context.Context, db identityQueryDB, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
 	var fetched int64
-	err := store.ScanRead(ctx, db, `SELECT fetched_at FROM catalog_order_manifest WHERE show_key=? AND provider=? AND order_kind=?`, []any{show, order.Source, order.Kind}, &fetched)
+	err := store.ScanRead(ctx, db, `SELECT fetched_at FROM catalog_order_manifest
+ WHERE show_key=? AND provider=? AND order_kind=? AND account_scope=?`, []any{show, order.Source, order.Kind, orderAccountScope(ctx)}, &fetched)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, 0, nil
 	}
@@ -217,10 +227,13 @@ func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, orde
 		return err
 	}
 	defer tx.Rollback()
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return err
+	}
 	if err := writeOrderManifest(ctx, tx, show, order, rows, c.now().Unix(), store.DialectOf(c.db) == store.Postgres); err != nil {
 		return err
 	}
-	if err := c.commitOrderWrite(tx); err != nil {
+	if err := c.finishOrderPublication(ctx, tx, show.Key, order); err != nil {
 		return err
 	}
 	c.hasEpisodeLayouts.Store(true)
@@ -235,6 +248,9 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 		return err
 	}
 	defer tx.Rollback()
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return err
+	}
 	if err := writeOrderManifest(ctx, tx, show, order, summaries, c.now().Unix(), store.DialectOf(c.db) == store.Postgres); err != nil {
 		return err
 	}
@@ -249,7 +265,7 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 	if err := c.writeOrderSeasons(ctx, tx, show, order, batch); err != nil {
 		return err
 	}
-	if err := c.commitOrderWrite(tx); err != nil {
+	if err := c.finishOrderPublication(ctx, tx, show.Key, order); err != nil {
 		return err
 	}
 	c.hasEpisodeLayouts.Store(true)
@@ -257,6 +273,15 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 }
 
 func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary, now int64, postgres bool) error {
+	if order.Source == core.MetadataPlex {
+		for _, table := range []string{"catalog_order_episodes", "catalog_order_seasons"} {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=?
+ AND NOT EXISTS (SELECT 1 FROM catalog_order_manifest m WHERE m.show_key=? AND m.provider=? AND m.order_kind=? AND m.account_scope=?)`,
+				show.Key, order.Source, order.Kind, show.Key, order.Source, order.Kind, orderAccountScope(ctx)); err != nil {
+				return err
+			}
+		}
+	}
 	seen := map[int]bool{}
 	for _, row := range rows {
 		if row.Season < 0 || seen[row.Season] {
@@ -287,7 +312,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 				if row.Ref.ID != "" {
 					id = fmt.Sprintf("%s:%s:%s", show.Key, order.Kind, row.Ref.ID)
 				}
-				key, err = putSourceIdentity(ctx, tx, core.KindSeason, order.Source, id, 0, now)
+				key, err = putSourceIdentity(ctx, tx, core.KindSeason, order.Source, scopedProviderID(ctx, order.Source, id), 0, now)
 				if err != nil {
 					return err
 				}
@@ -346,8 +371,8 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			}
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at) VALUES (?,?,?,?)
- ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at`, show.Key, order.Source, order.Kind, now)
+	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at,account_scope) VALUES (?,?,?,?,?)
+ ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,account_scope=excluded.account_scope`, show.Key, order.Source, order.Kind, now, orderAccountScope(ctx))
 	return err
 }
 
@@ -489,6 +514,7 @@ func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order
 	if source == nil || !source.Configured() {
 		return nil
 	}
+	ctx = c.bindOrderAccount(ctx, source)
 	ownedShow := cloneTitle(*show)
 	load := func(ctx context.Context) error {
 		show := &ownedShow
@@ -587,10 +613,13 @@ func (c *Catalog) storeOrderSeasons(ctx context.Context, show *core.Title, order
 		return err
 	}
 	defer tx.Rollback()
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return err
+	}
 	if err := c.writeOrderSeasons(ctx, tx, show, order, batch); err != nil {
 		return err
 	}
-	return c.commitOrderWrite(tx)
+	return c.finishOrderPublication(ctx, tx, show.Key, order)
 }
 
 func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, batch []orderSeasonEpisodes) error {
@@ -685,7 +714,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	}
 	moves := &orderMoves{seasons: map[int]bool{}}
 	for i, row := range rows {
-		key, err := sourceIdentity(ctx, tx, core.KindEpisode, order.Source, row.Ref.ID)
+		key, err := sourceIdentity(ctx, tx, core.KindEpisode, order.Source, scopedProviderID(ctx, order.Source, row.Ref.ID))
 		if err == nil {
 			previous, found := episodeByKey[key]
 			if !found || !compatibleEpisodeIDs(previous.ids, row.IDs) {
@@ -741,7 +770,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 		}
 		key := providerKeys[i]
 		if key == 0 {
-			key, err = putSourceIdentity(ctx, tx, core.KindEpisode, order.Source, row.Ref.ID, preferred, now)
+			key, err = putSourceIdentity(ctx, tx, core.KindEpisode, order.Source, scopedProviderID(ctx, order.Source, row.Ref.ID), preferred, now)
 			if err != nil {
 				return err
 			}

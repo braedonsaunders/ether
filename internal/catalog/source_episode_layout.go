@@ -152,44 +152,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 	if err != nil {
 		return out, false, err
 	}
-	if err := c.addCanonicalSpecials(ctx, show, order, &out); err != nil {
-		return out, false, err
-	}
 	return out, true, nil
-}
-
-func (c *Catalog) addCanonicalSpecials(ctx context.Context, show *core.Title, order core.EpisodeOrder, out *EpisodeLayout) error {
-	rows, err := c.db.QueryContext(ctx, singleShowSpecialsCTE+`
- SELECT e.key,e.episode,e.season_key,t.tmdb_id,t.tvdb,t.imdb,t.title,e.released_ts
- FROM effective_specials e CROSS JOIN catalog_titles t WHERE t.key=e.key`, show.Key, order.Source, order.Kind)
-
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ep EpisodeCoordinate
-		var date int64
-		if err := rows.Scan(&ep.Key, &ep.Episode, &ep.ParentKey, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Title, &date); err != nil {
-			return err
-		}
-		if date != 0 {
-			ep.AirDate = time.Unix(date, 0).UTC()
-		}
-		out.Seasons[0] = ep.ParentKey
-		out.Episodes = append(out.Episodes, ep)
-	}
-	sort.Slice(out.Episodes, func(i, j int) bool {
-		a, b := out.Episodes[i], out.Episodes[j]
-		if a.Season != b.Season {
-			return a.Season < b.Season
-		}
-		if a.Episode != b.Episode {
-			return a.Episode < b.Episode
-		}
-		return a.Key < b.Key
-	})
-	return rows.Err()
 }
 
 func (l EpisodeLayout) EpisodeAt(season, episode int) (EpisodeCoordinate, bool) {
@@ -399,6 +362,60 @@ func (c *Catalog) ResolveEpisodeAt(ctx context.Context, show core.RatingKey, sea
 		return EpisodeCoordinate{}, err
 	}
 	return EpisodeCoordinate{Key: t.Key, ParentKey: t.ParentKey, IDs: t.IDs, Season: t.Season, Episode: t.Episode, Absolute: t.AbsoluteEpisode, AirDate: t.EpisodeAirDate}, nil
+}
+
+// ResolveProviderEpisode translates the named provider's committed coordinate
+// to an identity before admitting that identity in the active order.
+func (c *Catalog) ResolveProviderEpisode(ctx context.Context, provider core.MetadataSourceID, id string, season, episode int) (core.RatingKey, error) {
+	shows, err := c.KeysByProviderID(ctx, string(provider), id, []core.MediaType{core.TypeShow})
+	if err != nil {
+		return 0, err
+	}
+	if len(shows) != 1 {
+		return 0, core.ErrNotFound
+	}
+	selected, err := c.readShowOrders(ctx, shows)
+	if err != nil {
+		return 0, err
+	}
+	choice := selected[shows[0]]
+	if choice.title.Key == 0 {
+		return 0, core.ErrNotFound
+	}
+	named := core.EpisodeOrder{Source: provider, Kind: core.OrderAired}
+	scope, args := episodeScope(shows, selected)
+	var identity string
+	if named == tmdbAired && !choice.title.Key.Allocated() {
+		identity = `SELECT t.key FROM catalog_titles t WHERE t.show_key=? AND t.type='episode'
+ AND t.season=? AND t.episode=? AND ` + canonicalEpisode("t") + ` AND ` + canonicalSeasonMembership("t")
+		args = append(args, choice.title.Key, season, episode)
+	} else {
+		identity = `SELECT e.episode_key FROM catalog_order_episodes e JOIN catalog_order_manifest m
+ ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
+ WHERE e.show_key=? AND e.season=? AND e.episode=? AND e.provider=? AND e.order_kind=? AND m.account_scope=''`
+		args = append(args, choice.title.Key, season, episode, provider, named.Kind)
+	}
+	rows, err := c.db.QueryContext(ctx, scope+`SELECT member.key FROM scoped_episodes member WHERE member.key IN (`+identity+`) LIMIT 2`, args...)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var key core.RatingKey
+	if rows.Next() {
+		if err := rows.Scan(&key); err != nil {
+			return 0, err
+		}
+		if rows.Next() {
+			return 0, core.ErrNotFound
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	if key == 0 {
+		return 0, core.ErrNotFound
+	}
+	return key, nil
 }
 
 // BroadcastEpisodes reads the selected order's local schedule within two days

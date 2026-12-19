@@ -102,7 +102,11 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 // CanonicalOnDeckPaging reports when the packed-key SQL below represents
 // the catalogue's ordering. Otherwise Plex uses the shared successor walk.
 func (c *Catalog) CanonicalOnDeckPaging() bool {
-	return !c.canProjectAlternateOrders()
+	var alternate bool
+	err := c.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM catalog_order_manifest m
+ WHERE m.provider='manual' OR (m.provider<>'tmdb' OR m.order_kind<>'aired') AND EXISTS (
+ SELECT 1 FROM (` + c.selectedOrderSQL("m.show_key") + `) chosen WHERE chosen.provider=m.provider AND chosen.order_kind=m.order_kind))`).Scan(&alternate)
+	return err == nil && !alternate
 }
 
 // OnDeckPageSince is PlexOnDeckPage within a window (PMS's
@@ -139,8 +143,8 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	// The viewer's watch rows are partitioned by entity: a movie is its own
 	// key, an episode belongs to its show.
-	entityOf := store.LegacyWatchEntitySQL("w.rating_key")
-	const watchable = `((w.rating_key>=1000000000000000 AND w.rating_key<2000000000000000) OR (w.rating_key>=4000000000000000 AND w.rating_key<5000000000000000)) AND (w.view_offset_ns>0 OR w.view_count>0)`
+	entityOf := `COALESCE((SELECT NULLIF(parent.show_key,0) FROM catalog_titles parent WHERE parent.key=w.rating_key),` + store.LegacyWatchEntitySQL("w.rating_key") + `)`
+	const watchable = `(w.view_offset_ns>0 OR w.view_count>0)`
 	// An OFFSET keeps each EXISTS a per-row key probe on PostgreSQL, which
 	// otherwise may hash it: read every browsable movie and every episode
 	// of the catalogue once per request. SQLite probes by key either way and
@@ -185,10 +189,12 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
  FROM active
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
- SELECT e.key FROM catalog_titles e CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
+ SELECT e.key FROM catalog_titles anchor CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
+ WHERE anchor.key=ranked.rating_key AND t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0
+ AND (e.season,e.episode)>(anchor.season,anchor.episode)
  AND (e.release_known=0 OR e.released_ts<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
- AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
+ AND /*nextVisible*/ ORDER BY e.season,e.episode,e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
  FROM ranked WHERE n=1 AND (entity>=2000000000000000 OR resumable)
  AND NOT EXISTS(SELECT 1 FROM state_continue_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)
  AND NOT EXISTS(SELECT 1 FROM personalize_discovery_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)

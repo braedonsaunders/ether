@@ -115,21 +115,37 @@ func joinInts(values []int64) string {
 
 // hasPinnedChild keeps a pinned episode reachable through its show and season.
 func (c *Catalog) hasPinnedChild(ctx context.Context, t *core.Title) bool {
-	if c.playbackPins.Load() == nil || t.Adult {
+	if c.playbackPins.Load() == nil || t.Adult || t.Type != core.TypeShow && t.Type != core.TypeSeason {
 		return false
 	}
-	query := `SELECT EXISTS (SELECT 1 FROM catalog_titles ep JOIN resolver_pins rp ON rp.rating_key=ep.key WHERE ep.type='episode' AND ep.adult=0 AND ep.show_key=?`
-	args := []any{int64(t.Key)}
-	switch t.Type {
-	case core.TypeSeason:
-		query += " AND ep.season=?"
-		args = []any{int64(t.ShowKey), t.Season}
-	case core.TypeShow:
-	default:
+	_, show, order, err := c.orderForParent(ctx, t.Key)
+	if err != nil || show == nil {
 		return false
 	}
-	var found bool
-	return c.db.QueryRowContext(ctx, query+")", args...).Scan(&found) == nil && found
+	pins, err := c.pinnedSeasonKeys(ctx, show, order)
+	return err == nil && (t.Type == core.TypeShow && len(pins) > 0 || pins[t.Key])
+}
+
+func (c *Catalog) pinnedSeasonKeys(ctx context.Context, show *core.Title, order core.EpisodeOrder) (map[core.RatingKey]bool, error) {
+	if c.playbackPins.Load() == nil || show.Adult {
+		return nil, nil
+	}
+	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: {title: *show, order: order}})
+	rows, err := c.db.QueryContext(ctx, scope+`SELECT DISTINCT e.season_key FROM scoped_episodes e
+ JOIN resolver_pins p ON p.rating_key=e.key JOIN catalog_titles t ON t.key=e.key WHERE t.adult=0`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := map[core.RatingKey]bool{}
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys[key] = true
+	}
+	return keys, rows.Err()
 }
 
 // TitleOpenable is the admission predicate over loaded catalogue facts.

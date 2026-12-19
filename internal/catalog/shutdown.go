@@ -44,7 +44,6 @@ func (c *Catalog) publicationLifecycleContext(ctx context.Context) (context.Cont
 	bg := store.WithoutCatalogueRead(store.DetachQueryStats(reqmemo.With(context.WithoutCancel(ctx))))
 	bg = core.WithoutPublicationWaitScope(bg)
 	bg = context.WithValue(bg, hydrationPublicationKey{}, nil)
-	bg = context.WithValue(bg, detachedOrderPublicationKey{}, false)
 	return c.shutdownContext(bg)
 }
 

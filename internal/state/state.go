@@ -199,9 +199,10 @@ type Ancestry struct {
 
 // Options tune a State. Now is injectable for tests.
 type Options struct {
-	Bus    clusterbus.Bus
-	Logger *slog.Logger
-	Now    func() time.Time
+	ParentViewedStampSQL func() string
+	Bus                  clusterbus.Bus
+	Logger               *slog.Logger
+	Now                  func() time.Time
 	// Availability, when set (a clustered node on a shared PostgreSQL
 	// database), makes timeline progress survive a database outage: a
 	// Progress the database cannot take is held in memory (the latest per
@@ -235,14 +236,15 @@ func (s *State) InvalidateViewerState() {
 
 // State implements core.State and core.Playlists.
 type State struct {
-	hiddenMu          sync.Mutex
-	hiddenGeneration  atomic.Uint64
-	hiddenCache       *lru.Cache[int64, hiddenRecordings]
-	hiddenInvalidator *clusterbus.Invalidator
-	hiddenTTL         time.Duration
-	db                *sql.DB
-	log               *slog.Logger
-	now               func() time.Time
+	parentViewedStampSQL func() string
+	hiddenMu             sync.Mutex
+	hiddenGeneration     atomic.Uint64
+	hiddenCache          *lru.Cache[int64, hiddenRecordings]
+	hiddenInvalidator    *clusterbus.Invalidator
+	hiddenTTL            time.Duration
+	db                   *sql.DB
+	log                  *slog.Logger
+	now                  func() time.Time
 
 	// wmu serialises this process's read-modify-write updates of watch rows
 	// so they do not retry against each other. Correctness across processes
@@ -327,7 +329,7 @@ func New(db *sql.DB, opts Options) *State {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases}
+	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases, parentViewedStampSQL: opts.ParentViewedStampSQL}
 	s.hiddenCache = lru.New(lru.Options[int64, hiddenRecordings]{
 		MaxEntries: 256,
 		MaxCost:    262144,
@@ -877,6 +879,9 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
 			lo, hi := viewingParentRange(key)
 			entry[1], entry[2], entry[3] = int64(lo), int64(hi), 1
+			if key.Kind() == core.KindSeason {
+				entry[3] = 2
+			}
 		}
 		if _, ok := pending[key]; ok {
 			entry[4] = 1
@@ -893,13 +898,17 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 		watchRows = "LEFT JOIN LATERAL (SELECT * FROM state_watch WHERE user_id=viewer.id AND rating_key=parents.key LIMIT 1) direct_watch ON true"
 	}
 	parentStamps := make(map[core.RatingKey]int64)
+	stamp := parentViewedStampSQL
+	if s.parentViewedStampSQL != nil {
+		stamp = s.parentViewedStampSQL()
+	}
 	{
 		q := `WITH parents(key,lo,hi,is_parent,is_pending) AS (` + parents + `),viewer(id) AS (SELECT CAST(? AS BIGINT))
 			SELECT parents.key,COALESCE(view_offset_ns,0),COALESCE(duration_ns,0),COALESCE(view_count,0),COALESCE(last_viewed_at,0),
 			COALESCE(user_rating,0),COALESCE(updated_at,0),COALESCE(counted,0),COALESCE(watch_at,0),COALESCE(rating_at,0),
 			COALESCE(reading_locator,''),COALESCE(reading_fraction,0),COALESCE(reading_label,''),COALESCE(reading_observed_at,0),
 			COALESCE(reading_updated_at,0),COALESCE(listening_completions,''),
-			CASE WHEN is_parent=1 AND (COALESCE(last_viewed_at,0)=0 OR is_pending=1) THEN ` + parentViewedStampSQL + ` ELSE 0 END
+			CASE WHEN is_parent>0 AND (COALESCE(last_viewed_at,0)=0 OR is_pending=1) THEN ` + stamp + ` ELSE 0 END
 			FROM parents CROSS JOIN viewer ` + watchRows
 		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q, string(encoded), userID)
 		if err != nil {

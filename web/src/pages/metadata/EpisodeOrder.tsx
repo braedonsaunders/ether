@@ -579,56 +579,51 @@ function ShowOrderDrawer({
         ) : null}
 
         {releaseEnabled ? (
-            <div className={details ? "space-y-6 border-t border-border pt-5" : "space-y-6"}>
-              <section className="space-y-3" aria-label={t("Release numbering")}>
-                <label htmlFor="release-numbering" className="block text-sm font-semibold text-fg">
-                  {t("Release numbering")}
-                </label>
-                <p className="text-xs text-fg-muted">
-                  {t("Release numbering is automatic and separate from display order.")}
-                </p>
-                {releaseSaved.error ? (
-                  <ErrorPanel
-                    error={releaseSaved.error}
-                    onRetry={() => void releaseSaved.reload()}
-                  />
-                ) : (
-                  <Select
-                    sheetTitle={t("Release numbering")}
-                    aria-label={t("Release numbering")}
-                    id="release-numbering"
-                    disabled={!releaseSaved.data || busy}
-                    value={
-                      releasePref.mode === "group"
-                        ? `group:${releasePref.groupId}`
-                        : releasePref.mode
-                    }
-                    onChange={(e) => {
-                      const value = e.currentTarget.value;
-                      setReleasePref(
-                        value.startsWith("group:")
-                          ? { mode: "group", groupId: value.slice(6) }
-                          : { mode: value as "automatic" | "tmdb", groupId: "" },
-                      );
-                    }}
-                  >
-                    <option value="automatic">{t("Automatic")}</option>
-                    {tmdbMode || releasePref.mode === "tmdb" ? (
-                      <option value="tmdb">{t("TMDB as shown")}</option>
-                    ) : null}
-                    {releasePref.mode === "group" &&
-                    !groups.data?.some((group) => group.id === releasePref.groupId) ? (
-                      <option value={`group:${releasePref.groupId}`}>{releasePref.groupId}</option>
-                    ) : null}
-                    {(groups.data ?? []).map((g) => (
-                      <option key={g.id} value={`group:${g.id}`}>
-                        {g.name}
-                      </option>
-                    ))}
-                  </Select>
-                )}
-              </section>
-            </div>
+          <div className={details ? "space-y-6 border-t border-border pt-5" : "space-y-6"}>
+            <section className="space-y-3" aria-label={t("Release numbering")}>
+              <label htmlFor="release-numbering" className="block text-sm font-semibold text-fg">
+                {t("Release numbering")}
+              </label>
+              <p className="text-xs text-fg-muted">
+                {t("Release numbering is automatic and separate from display order.")}
+              </p>
+              {releaseSaved.error ? (
+                <ErrorPanel error={releaseSaved.error} onRetry={() => void releaseSaved.reload()} />
+              ) : (
+                <Select
+                  sheetTitle={t("Release numbering")}
+                  aria-label={t("Release numbering")}
+                  id="release-numbering"
+                  disabled={!releaseSaved.data || busy}
+                  value={
+                    releasePref.mode === "group" ? `group:${releasePref.groupId}` : releasePref.mode
+                  }
+                  onChange={(e) => {
+                    const value = e.currentTarget.value;
+                    setReleasePref(
+                      value.startsWith("group:")
+                        ? { mode: "group", groupId: value.slice(6) }
+                        : { mode: value as "automatic" | "tmdb", groupId: "" },
+                    );
+                  }}
+                >
+                  <option value="automatic">{t("Automatic")}</option>
+                  {tmdbMode || releasePref.mode === "tmdb" ? (
+                    <option value="tmdb">{t("TMDB as shown")}</option>
+                  ) : null}
+                  {releasePref.mode === "group" &&
+                  !groups.data?.some((group) => group.id === releasePref.groupId) ? (
+                    <option value={`group:${releasePref.groupId}`}>{releasePref.groupId}</option>
+                  ) : null}
+                  {(groups.data ?? []).map((g) => (
+                    <option key={g.id} value={`group:${g.id}`}>
+                      {g.name}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </section>
+          </div>
         ) : null}
 
         {tmdbMode ? (

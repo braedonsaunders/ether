@@ -46,6 +46,8 @@ type Options struct {
 	ClientIdentifier func() string
 	BaseURL          string
 	Token            func() string
+	// Claim returns a single snapshot of the account scope and its credential.
+	Claim func() (scope, token string)
 	// GUID returns a verified plex:// mapping; empty means skip the key.
 	GUID func(context.Context, core.RatingKey) string
 	// Enabled is the owner toggle and claimed check. Nil means off.

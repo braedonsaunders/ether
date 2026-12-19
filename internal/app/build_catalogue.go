@@ -136,12 +136,12 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	}))
 	plexSource := plexmeta.NewSource(plexmeta.Options{
 		HTTP: a.opts.plextvHTTP,
-		Token: func() string {
+		Claim: func() (string, string) {
 			cfg := a.cfg.Read()
 			if !cfg.Plex.Claimed {
-				return ""
+				return "", ""
 			}
-			return cfg.Plex.Token
+			return fmt.Sprintf("%d:%d", cfg.Plex.OwnerPlexID, cfg.Plex.ClaimGeneration), cfg.Plex.Token
 		},
 		ClientIdentifier: func() string {
 			cfg := a.cfg.Read()

@@ -287,6 +287,7 @@ type Plex struct {
 	OwnerUsername          string `json:"ownerUsername"`
 	Claimed                bool   `json:"claimed"`
 	ClaimedFromEnvironment bool   `json:"claimedFromEnvironment,omitempty"`
+	ClaimGeneration        uint64 `json:"claimGeneration,omitempty"`
 	// UsePlexMetadata serves cached Plex metadata-provider fields to Plex
 	// apps when a title has a verified plex:// guid. On by default (nil);
 	// the owner can turn it off.
@@ -717,6 +718,7 @@ func (c Cache) CataloguePreload() bool {
 }
 
 type Catalog struct {
+	MetadataFallbacks []string `json:"metadataFallbacks,omitempty" yaml:"metadataFallbacks,omitempty"`
 	// ShowUpcomingEpisodes adds metadata-only scheduled episodes to airing seasons.
 	ShowUpcomingEpisodes bool `json:"showUpcomingEpisodes"`
 	ShowUpcomingMovies   bool `json:"showUpcomingMovies"`

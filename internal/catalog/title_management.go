@@ -51,7 +51,10 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 				return err
 			}
 		}
-		return c.removeMissingChildren(ctx, tx, show.Key, nil, seasons)
+		if err := c.removeMissingChildren(ctx, tx, show.Key, nil, seasons); err != nil {
+			return err
+		}
+		return writeResolvedOrder(ctx, tx, show.Key, tmdbAired)
 	}); err != nil {
 		return err
 	}

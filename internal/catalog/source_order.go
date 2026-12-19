@@ -117,15 +117,7 @@ func (c *Catalog) SetEpisodeOrderBatchDefault(load func(context.Context, []core.
 }
 
 func (c *Catalog) canProjectAlternateOrders() bool {
-	if c.hasEpisodeLayouts.Load() || store.DialectOf(c.db) == store.Postgres {
-		return true
-	}
-	for _, source := range c.metadataSources.Configured() {
-		if source.ID() != core.MetadataTMDB && source.Capabilities().Shows {
-			return true
-		}
-	}
-	return false
+	return c.hasEpisodeLayouts.Load() || store.DialectOf(c.db) == store.Postgres
 }
 
 type metadataGroupLoader func(context.Context, int64, string) (*tmdb.EpisodeGroup, error)
@@ -157,26 +149,8 @@ func (c *Catalog) EffectiveEpisodeOrder(ctx context.Context, show core.RatingKey
 	return c.effectiveEpisodeOrder(ctx, t)
 }
 
-// effectiveEpisodeOrder is the one ordering resolver every consumer reads
-// through (season and episode lists in every frontend, watch state and
-// Next Up successors, release matching, and watch-sync mapping). The order
-// for a show is resolved from the server's own metadata setup, never from a
-// hard-coded provider:
-//
-//  1. a manual show always uses its manual aired order;
-//  2. a per-show override stored in catalog_episode_order (owner choice for
-//     that show, validated against the chosen source's declared orders);
-//  3. the library default: the metadata source configured for the first
-//     library containing the show (app.libraryEpisodeOrder), with that
-//     source's aired order;
-//  4. the server default: the first configured metadata source, in
-//     registration order, that serves shows in aired order and can identify
-//     this show from its stored external ids;
-//  5. TMDB aired order, the canonical mirror's own order.
-//
-// Viewer episode-group preferences (episodeorder_preferences) are a
-// presentation layer on top of this order; they never change canonical
-// identity or release coordinates.
+// effectiveEpisodeOrder reads the choice committed by a metadata write.
+// The library default and override rows describe the requested policy.
 func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
 	if show.ManualType == "show" {
 		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
@@ -185,24 +159,28 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 	if err != nil {
 		return out, err
 	}
-	out.Order = out.LibraryDefault
-	// A season page resolves the same show for its parent, children and
-	// On Deck. Share the stored override, including when there is none.
-	key := fmt.Sprintf("catalog:order-override:%p:%d:%d", c, c.writeGen.Load(), show.Key)
-	override, err := reqmemo.Do(ctx, key, func() (*core.EpisodeOrder, error) {
-		var order core.EpisodeOrder
-		err := c.db.QueryRowContext(ctx, `SELECT provider,order_kind FROM catalog_episode_order WHERE show_key=?`, show.Key).Scan(&order.Source, &order.Kind)
+	type publication struct {
+		override, effective core.EpisodeOrder
+		scope               string
+	}
+	key := fmt.Sprintf("catalog:order-choice:%p:%d:%d", c, c.writeGen.Load(), show.Key)
+	choice, err := reqmemo.Do(ctx, key, func() (publication, error) {
+		var row publication
+		err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COALESCE(o.provider,''),COALESCE(o.order_kind,''),
+ COALESCE(r.provider,''),COALESCE(r.order_kind,''),COALESCE(r.account_scope,'')
+ FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key
+ LEFT JOIN catalog_resolved_order r ON r.show_key=t.key WHERE t.key=?`, []any{show.Key},
+			&row.override.Source, &row.override.Kind, &row.effective.Source, &row.effective.Kind, &row.scope)
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+			err = nil
 		}
-		return &order, err
+		return row, err
 	})
 	if err != nil {
 		return out, err
 	}
-	if override != nil {
-		out.Override, out.Order = *override, *override
-	}
+	out.Override = choice.override
+	out.Order = c.publishedOrder(show, choice.effective, choice.scope)
 	return out, nil
 }
 
@@ -230,44 +208,16 @@ func (c *Catalog) normalizeLibraryEpisodeOrder(show *core.Title, selected Effect
 		selected.LibraryDefault = selected.Order
 	}
 	if selected.LibraryDefault.Source == "" {
-		selected.LibraryDefault = c.serverEpisodeOrder(show)
-	}
-	if show.IDs.TMDB == 0 && show.IDs.TVDB > 0 && selected.LibraryDefault == tmdbAired && (show.Key.Allocated() || selected.LibraryID == 0) {
-		selected.LibraryDefault.Source = core.MetadataTVDB
+		if candidates := c.orderCandidates(core.EpisodeOrder{}, core.EpisodeOrder{}); len(candidates) != 0 {
+			selected.LibraryDefault = candidates[0]
+		}
 	}
 	return selected
-}
-
-// serverEpisodeOrder is resolver step 4: the first configured metadata
-// source, in registration order, that serves shows in aired order and can
-// identify this show from its stored external ids. It applies only when no
-// library or override has chosen an order, so a server whose only configured
-// show source is TVDB, Plex or a plugin does not silently fall back to an
-// unconfigured TMDB. providerShow verifies identity strictly before fetching
-// any order rows.
-func (c *Catalog) serverEpisodeOrder(show *core.Title) core.EpisodeOrder {
-	if show.IDs.TMDB == 0 && show.IDs.TVDB == 0 && show.IDs.IMDB == "" {
-		return tmdbAired
-	}
-	for _, source := range c.metadataSources.Configured() {
-		if !source.Capabilities().Shows || !validSourceOrder(source, core.OrderAired) {
-			continue
-		}
-		return core.EpisodeOrder{Source: source.ID(), Kind: core.OrderAired}
-	}
-	return tmdbAired
 }
 
 func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) error {
 	if show.Kind() != core.KindShow {
 		return core.ErrNotFound
-	}
-	if order == (core.EpisodeOrder{}) {
-		_, err := c.execTitleUpdate(ctx, nil, []int64{int64(show)}, `DELETE FROM catalog_episode_order WHERE show_key=?`, show)
-		if err == nil {
-			c.writeGen.Add(1)
-		}
-		return err
 	}
 	t, err := c.storedTitle(ctx, show)
 	if err != nil {
@@ -277,19 +227,15 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 		return core.ErrUnsupported
 	}
 	source := c.metadataSources.Get(order.Source)
-	if source == nil || !source.Configured() || !validSourceOrder(source, order.Kind) {
+	if order.Source != "" && (source == nil || !source.Configured() || !validSourceOrder(source, order.Kind)) {
 		return core.ErrUnsupported
 	}
-	if _, err := c.ensureOrderManifest(core.WithMetadataRefresh(ctx), t, order); err != nil {
+	cfg, err := c.episodeLibraryDefault(ctx, t)
+	if err != nil {
 		return err
 	}
-	_, err = c.execTitleUpdate(ctx, nil, []int64{int64(show)}, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?,?,?)
- ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind`, show, order.Source, order.Kind)
-	if err == nil {
-		c.hasEpisodeLayouts.Store(true)
-		c.writeGen.Add(1)
-	}
-	return err
+	ctx = context.WithValue(ctx, editOrderOverrideKey{}, order)
+	return c.refreshSelectedOrder(ctx, t, c.orderCandidates(order, cfg.LibraryDefault), false)
 }
 
 func validSourceOrder(source core.MetadataSource, kind string) bool {

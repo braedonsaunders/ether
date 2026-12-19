@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"strconv"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -128,18 +127,9 @@ func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, sr
 		return nil, core.ErrMetadataIdentity
 	}
 	if src.ID() == core.MetadataPlex {
-		// Plex's show payload doesn't supply every field stored in the
-		// main catalogue (e.g. classified genres, credits and release
-		// dates). Apply supported fields without erasing those fields.
-		merged := cloneTitle(*t)
-		merged.Title, merged.IDs = fresh.Title, fresh.IDs
-		if fresh.Summary != "" {
-			merged.Summary = fresh.Summary
-		}
-		if fresh.Tagline != "" {
-			merged.Tagline = fresh.Tagline
-		}
-		fresh = &merged
+		// A claim-derived payload must never be merged into the public
+		// catalogue row, which outlives the connected account.
+		return t, nil
 	}
 	fresh.Key, fresh.IDs = t.Key, mergeSourceIDs(fresh.IDs, t.IDs)
 	if err := c.reconcileTitleIdentity(ctx, fresh); err != nil {
@@ -149,47 +139,4 @@ func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, sr
 		return nil, err
 	}
 	return c.storedTitle(ctx, fresh.Key)
-}
-
-func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source core.MetadataSourceID) (*core.Title, error) {
-	refreshCtx := core.WithMetadataRefresh(ctx)
-	fresh, err := c.sourceTitleDetails(refreshCtx, t, source, true)
-	if err != nil || t.Type != core.TypeShow {
-		return fresh, err
-	}
-	order, err := c.effectiveEpisodeOrder(ctx, fresh)
-	if err != nil {
-		return nil, err
-	}
-	provider := c.metadataSources.Get(order.Order.Source)
-	if provider == nil || !provider.Configured() {
-		return fresh, nil
-	}
-	ref, err := c.resolveProviderShow(ctx, fresh, provider, true)
-	if err != nil {
-		return nil, err
-	}
-	rows, err := provider.Seasons(refreshCtx, ref, order.Order)
-	if err != nil {
-		return nil, err
-	}
-	if order.Order.Source == core.MetadataTMDB && strings.HasPrefix(order.Order.Kind, "group:") {
-		// Seasons refreshed the shared group payload. Reuse it for all its
-		// coordinates instead of re-downloading the same group for each.
-		refreshCtx = ctx
-	}
-
-	episodes := make(map[int][]core.EpisodeDetail, len(rows))
-	for _, season := range rows {
-		items, err := core.MetadataSeasonEpisodes(refreshCtx, provider, ref, order.Order, season)
-		if err != nil {
-			return nil, err
-		}
-		episodes[season.Season] = items
-	}
-	if err := c.storeOrderTree(ctx, fresh, order.Order, rows, episodes); err != nil {
-		return nil, err
-	}
-	c.cacheReleaseCrosswalk(ctx, fresh, order.Order)
-	return fresh, nil
 }
