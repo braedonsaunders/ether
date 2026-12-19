@@ -57,7 +57,7 @@ func TestKeepAbandonedAdmission(t *testing.T) {
 		if persist {
 			p.pace.answers = &answerStore{db: db}
 		}
-		ctx := context.WithValue(keepAdmitted(t.Context()), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: "keep/lost"})
+		ctx := context.WithValue(keepAdmittedOn(t.Context(), p.pace, "rd", testHash), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: "keep/lost"})
 		if err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/addMagnet", hash: testHash}, nil); !errors.Is(err, core.ErrBudgetExhausted) {
 			t.Fatal(err)
 		}
@@ -114,7 +114,7 @@ func TestKeepPlaySpacing(t *testing.T) {
 func TestKeepReleasedSend(t *testing.T) {
 	p := &accountPacer{kind: "torbox"}
 	hash := testHash
-	ctx, owner, err := p.lockHash(keepAdmitted(t.Context()), hash)
+	ctx, owner, err := p.lockHash(keepAdmittedOn(t.Context(), p, "tb", hash), hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestKeepTorBoxTakeover(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newTorBox(testKey, fastOpts(srv.URL))
-	ctx, owner, err := p.api.lockHash(keepAdmitted(t.Context()), testHash)
+	ctx, owner, err := p.api.lockHash(keepAdmittedOn(t.Context(), p.api, "tb", testHash), testHash)
 	if err != nil {
 		t.Fatal(err)
 	}
