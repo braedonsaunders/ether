@@ -376,7 +376,7 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 			}
 		})
 	}
-	t.Run("one of two viewers pausing or stopping keeps the other's lead", func(t *testing.T) {
+	t.Run("one of two viewers pausing or stopping keeps the other's lead, the last one withdraws it", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
 		h.prepare(owner, movieKey, "first")
 		h.prepare(owner, movieKey, "second")
@@ -387,6 +387,10 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 		h.m.PlaybackProgress(owner.ID, "second", movieKey, 11*time.Second, "stopped")
 		if evs := e.takeEvents(); has(evs, "withdraw") {
 			t.Fatalf("events %v, want the other viewer's lead kept", evs)
+		}
+		h.m.PlaybackProgress(owner.ID, "first", movieKey, 12*time.Second, "paused")
+		if evs := e.takeEvents(); !has(evs, "withdraw") {
+			t.Fatalf("events %v, want the lead withdrawn once no viewer plays", evs)
 		}
 	})
 }
