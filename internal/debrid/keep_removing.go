@@ -29,12 +29,11 @@ WHERE ` + keepRemovingRows + ` AND install_id=? AND claim_id>? ORDER BY claim_id
 
 const (
 	// keepRemovingAge is how long after its stamp a removing record may be
-	// decided. Every recorded delete leaves within the 10 s cleanup timeout
-	// its decision runs under (cleanupAdded, deferRemoval,
-	// finishClaimCleanup, TorBox's queued trial); the rest is a margin for
-	// the node clock that wrote the stamp against the database clock it is
-	// compared with, and for a request that left just before that timeout.
-	keepRemovingAge = 10*time.Second + 50*time.Second
+	// decided. Every recorded delete leaves within removalTimeout, the
+	// timeout its decision runs under; the rest is a margin for the node
+	// clock that wrote the stamp against the database clock it is compared
+	// with, and for a request that left just before that timeout.
+	keepRemovingAge = removalTimeout + 50*time.Second
 	// keepRemovingBackoff is the wait after a lookup of a record that
 	// decided nothing.
 	keepRemovingBackoff = 5 * time.Minute
