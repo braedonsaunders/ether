@@ -771,6 +771,13 @@ func (c *Catalog) StoredRootSearchPage(ctx context.Context, query string, types 
 // searchPageAffinitySQL uses the watch-state indexes for the same affinity
 // tiers as Familiar. A show inherits activity from its packed or allocated
 // episodes, not from its own title key.
+//
+// Each candidate's probes are index seeks. The movie key, the packed episode
+// range and the allocated episodes are separate arms: one WHERE that ORs the
+// movie key with the episode range leaves the household tier, which has no
+// user_id to lead with, nothing to seek, and SQLite scans state_watch for
+// every candidate. Apart, the viewer tier seeks (user_id, rating_key) and the
+// household tier seeks state_watch_key(rating_key), as Familiar does.
 func searchPageAffinitySQL(viewer int64) (string, []any) {
 	if viewer <= 0 {
 		return "0", nil
@@ -781,19 +788,15 @@ func searchPageAffinitySQL(viewer int64) (string, []any) {
 		core.EpisodeKey(0, 0, 0), packedShow, core.ShowKey(0), core.EpisodeKey(1, 0, 0)-core.EpisodeKey(0, 0, 0))
 	episodeStride := core.EpisodeKey(1, 0, 0) - core.EpisodeKey(0, 0, 0)
 	touched := "(w.view_count>0 OR w.view_offset_ns>0 OR w.user_rating>0)"
-	activity := func(viewerOnly bool) string {
-		filter := ""
-		if viewerOnly {
-			filter = " AND w.user_id=?"
+	activity := func(filter string) string {
+		arms := []string{
+			"SELECT 1 FROM state_watch w WHERE t.type='movie' AND w.rating_key=t.key AND " + touched + filter,
+			fmt.Sprintf("SELECT 1 FROM state_watch w WHERE %s AND w.rating_key>=%s AND w.rating_key<%s+%d AND %s%s",
+				packedShow, episodeStart, episodeStart, episodeStride, touched, filter),
+			fmt.Sprintf(`SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
+			WHERE t.type='show' AND a.show_key=t.key AND a.kind=%d AND %s%s`, core.KindEpisode, touched, filter),
 		}
-		return fmt.Sprintf(`EXISTS (SELECT 1 FROM state_watch w WHERE ((t.type='movie' AND w.rating_key=t.key)
-			OR (%s AND w.rating_key>=%s AND w.rating_key<%s+%d))
-			AND %s%s
-			UNION ALL
-			SELECT 1 FROM catalog_allocated_child a JOIN state_watch w ON w.rating_key=a.key
-			WHERE t.type='show' AND a.show_key=t.key AND a.kind=%d AND %s%s LIMIT 1 OFFSET 0)`,
-			packedShow, episodeStart, episodeStart, episodeStride,
-			touched, filter, core.KindEpisode, touched, filter)
+		return "EXISTS (" + strings.Join(arms, " UNION ALL ") + " LIMIT 1 OFFSET 0)"
 	}
-	return "CASE WHEN " + activity(true) + " THEN 2 WHEN " + activity(false) + " THEN 1 ELSE 0 END", []any{viewer, viewer}
+	return "CASE WHEN " + activity(" AND w.user_id=?") + " THEN 2 WHEN " + activity("") + " THEN 1 ELSE 0 END", []any{viewer, viewer, viewer}
 }
