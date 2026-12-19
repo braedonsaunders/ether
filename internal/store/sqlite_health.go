@@ -115,6 +115,17 @@ func (m *SQLiteMonitor) run(ctx context.Context, path string) {
 }
 
 func (m *SQLiteMonitor) Snapshot() SQLiteHealth {
+	return m.snapshot(true)
+}
+
+// Liveness reports the independent, read-only probe's health. Writer age
+// and I/O errors observed by the shared gate remain useful diagnostics, but
+// they cannot make a server that still answers reads fail its health check.
+func (m *SQLiteMonitor) Liveness() SQLiteHealth {
+	return m.snapshot(false)
+}
+
+func (m *SQLiteMonitor) snapshot(storageStatus bool) SQLiteHealth {
 	now := time.Now()
 	h := SQLiteHealth{State: "ok", Probe: "checking"}
 	m.gate.mu.Lock()
@@ -122,7 +133,7 @@ func (m *SQLiteMonitor) Snapshot() SQLiteHealth {
 	if started := m.gate.started; !started.IsZero() {
 		age := now.Sub(started)
 		h.WriterHeldSeconds = int64(age / time.Second)
-		if age >= writerStallThreshold {
+		if storageStatus && age >= writerStallThreshold {
 			h.State = "degraded"
 		}
 	}
@@ -138,7 +149,7 @@ func (m *SQLiteMonitor) Snapshot() SQLiteHealth {
 		}
 	}
 	if h.Probe == "failed" || h.Probe == "timed out" ||
-		(h.LastIOError != nil && now.Sub(h.LastIOError.At) < sqliteIOQuiet) {
+		(storageStatus && h.LastIOError != nil && now.Sub(h.LastIOError.At) < sqliteIOQuiet) {
 		h.State = "degraded"
 	}
 	return h

@@ -66,7 +66,7 @@ func (a *App) buildAdmin() http.Handler {
 			return admin.DiskUsage(path)
 		},
 		SignInPlugins:    a.signInPluginChoices,
-		SQLiteHealth:     a.sqliteHealth,
+		SQLiteHealth:     a.sqliteLiveness,
 		ReadyCheck:       a.readyCheck,
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),

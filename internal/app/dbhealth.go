@@ -102,6 +102,14 @@ func (a *App) sqliteHealth() *store.SQLiteHealth {
 	return &h
 }
 
+func (a *App) sqliteLiveness() *store.SQLiteHealth {
+	if a.sqliteMonitor == nil {
+		return nil
+	}
+	h := a.sqliteMonitor.Liveness()
+	return &h
+}
+
 func (a *App) databaseStatus(context.Context) any { return a.databaseHealth() }
 
 // storageStatus is the playback data folder's filesystem and whether cache
