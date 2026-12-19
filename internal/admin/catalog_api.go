@@ -765,7 +765,10 @@ func (h *Handler) handleCatalogTitle(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		av := h.deps.Config.Get().Availability
-		d.HomeReleaseAgeAdmitted = av.ModeFor(string(t.Type)) == config.ModeDigital && catalog.HomeReleaseAgeAdmitted(t, now) && (!t.HomeReleaseChecked || t.HomeReleased.IsZero() || catalog.HomeReleaseAdmission(t.HomeReleased, av.HomeReleaseOffsetDays).After(now))
+		// Cinema age admits only when no home date is known: a known date,
+		// even a future one, decides under catalog.MovieHomeReleaseAdmitted.
+		knownHome := t.HomeReleaseChecked && !t.HomeReleased.IsZero()
+		d.HomeReleaseAgeAdmitted = av.ModeFor(string(t.Type)) == config.ModeDigital && !knownHome && catalog.HomeReleaseAgeAdmitted(t, now)
 	}
 	if t.OriginalTitle != t.Title {
 		d.OriginalTitle = t.OriginalTitle

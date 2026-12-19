@@ -798,6 +798,12 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 	}
 	expanding := page.Expanding
 	more := len(page.Items) == q.Limit
+	if !more && len(page.Items) > 0 && (page.ScanTruncated || page.TotalExact && page.Total > c.Offset+len(page.Items)) {
+		// A short page ends the listing only when the source has nothing
+		// after it. A filter that shortened this page, or a scan that
+		// stopped early, still leaves titles to page through.
+		more = true
+	}
 	var lastKey frontend.RatingKey
 	personal := false
 	if more {
