@@ -149,8 +149,12 @@ func (c *Catalog) episodeLibraryKnown(show core.Filter, where string, args []any
 	if show.GateShowAired && show.ShowGateCutoff != 0 {
 		// A settled series with an aired regular episode always passes the
 		// gate. Recheck the others using the existing summary and evidence.
-		unsettled += ` UNION ALL SELECT show_key FROM catalog_episode_library_parent WHERE known>0 AND included=1 AND first_air IS NULL
-			UNION ALL SELECT show_key FROM catalog_episode_library_parent WHERE known>0 AND included=1 AND first_air>?`
+		// Both reads seek the first-air index: SQLite otherwise costs an
+		// open-ended first_air range above a full read of the summary,
+		// which has a row for every series with stored episodes.
+		air := c.indexedBy("catalog_episode_library_parent_air")
+		unsettled += ` UNION ALL SELECT show_key FROM catalog_episode_library_parent` + air + ` WHERE known>0 AND included=1 AND first_air IS NULL
+			UNION ALL SELECT show_key FROM catalog_episode_library_parent` + air + ` WHERE known>0 AND included=1 AND first_air>?`
 		unsettledArgs = append(unsettledArgs, gateNowTS(show, c.now().Unix()))
 		if show.GatePolicy == "" {
 			unsettled += ` UNION ALL SELECT key FROM catalog_titles WHERE type='show' AND released_ts>?`
