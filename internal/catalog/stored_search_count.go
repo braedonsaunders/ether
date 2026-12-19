@@ -75,13 +75,11 @@ type storedFrequencyCount struct {
 func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPostingArm, live []rootSearchRank,
 	filters []core.Filter, page *core.CanonicalSearchPage) (storedFrequencyCount, error) {
 	var coverage string
-	var extras []string
 	var extraArms []storedPostingArm
 	for _, arm := range arms {
 		if arm.coverage {
 			coverage = arm.gram
 		} else {
-			extras = append(extras, arm.gram)
 			extraArms = append(extraArms, arm)
 		}
 	}
@@ -93,20 +91,27 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		return storedFrequencyCount{}, err
 	}
 
-	exact, prefix := "n:"+coverage[2:], "h:"+coverage[2:]
+	term := coverage[2:]
+	exact := "n:" + term
+	shortTerm := strings.HasPrefix(coverage, "w:")
 	movie, show := slices.Contains(kinds, core.TypeMovie), slices.Contains(kinds, core.TypeShow)
 	season, episode := slices.Contains(kinds, core.TypeSeason), slices.Contains(kinds, core.TypeEpisode)
-	var counts, roots []string
+	var counts, roots, allKinds []string
 	for _, entry := range []struct {
 		inScope bool
 		column  string
 		kind    string
+		root    bool
 	}{
-		{movie, "(movies-undated_movies)", "movie"}, {show, "(shows-undated_shows)", "show"}, {season, "seasons", ""}, {episode, "episodes", ""},
+		{movie, "(movies-undated_movies)", "movie", true},
+		{show, "(shows-undated_shows)", "show", true},
+		{season, "seasons", "season", false},
+		{episode, "episodes", "episode", false},
 	} {
 		if entry.inScope {
 			counts = append(counts, entry.column)
-			if entry.kind != "" {
+			allKinds = append(allKinds, "'"+entry.kind+"'")
+			if entry.root {
 				roots = append(roots, "'"+entry.kind+"'")
 			}
 		}
@@ -114,12 +119,16 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 	quantity := strings.Join(counts, "+")
 	extra := "FALSE"
 	var extraArgs []any
-	if len(extras) > 0 {
-		extra = "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram IN (" + placeholders(len(extras)) + ") AND documents>0)"
-		for _, gram := range extras {
-			extraArgs = append(extraArgs, gram)
+	if len(extraArms) > 0 {
+		var extraPreds []string
+		for _, arm := range extraArms {
+			pred, bind := arm.gramWhere("f")
+			extraPreds = append(extraPreds, "("+pred+")")
+			extraArgs = append(extraArgs, bind...)
 		}
+		extra = "EXISTS(SELECT 1 FROM catalog_search_frequency f WHERE (" + strings.Join(extraPreds, " OR ") + ") AND f.documents>0 LIMIT 1 OFFSET 0)"
 	}
+
 	// Date counters come from the document frequency. For future dates,
 	// seek the title-date index and probe only those title keys against
 	// the term. Expiry at the current date needs no catalogue write.
@@ -129,9 +138,32 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		return "COALESCE((SELECT " + quantity + " FROM catalog_search_frequency WHERE gram=?),0)"
 	}
 	totalSQL, exactSQL := frequency(coverage), frequency(exact)
-	namedSQL := frequency(prefix)
+
+	nowUnix := c.now().Unix()
+	showUpcomingMovies := c.config().ShowUpcomingMovies
+	var hasNamedExpr string
+	if shortTerm {
+		namedSQL := frequency("h:" + term)
+		hasNamedExpr = "(" + namedSQL + ">future.named)"
+	} else {
+		var futureExcl string
+		var futureExclArgs []any
+		if showUpcomingMovies {
+			futureExcl = " AND NOT (p.kind='show' AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=p.key AND t.release_known=1 AND t.released_ts>? LIMIT 1 OFFSET 0))"
+			futureExclArgs = []any{nowUnix}
+		} else {
+			futureExcl = " AND NOT EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=p.key AND t.release_known=1 AND t.released_ts>? LIMIT 1 OFFSET 0)"
+			futureExclArgs = []any{nowUnix}
+		}
+		hasNamedExpr = "EXISTS(SELECT 1 FROM catalog_search_postings p WHERE p.gram=? AND p.tier<=2 AND p.undated=0 AND p.kind IN (" +
+			strings.Join(allKinds, ",") + ")" + futureExcl + " LIMIT 1 OFFSET 0)"
+		args = append(args, coverage)
+		args = append(args, futureExclArgs...)
+	}
+
 	args = append(args, extraArgs...)
-	uncoveredSQL := "FALSE"
+
+	var uncoveredChecks []string
 	if season || episode {
 		var children []string
 		if season {
@@ -140,25 +172,38 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		if episode {
 			children = append(children, "episodes")
 		}
-		uncoveredSQL = "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram=? AND " + strings.Join(children, "+") + ">0)"
+		uncoveredChecks = append(uncoveredChecks, "EXISTS(SELECT 1 FROM catalog_search_frequency WHERE gram=? AND "+strings.Join(children, "+")+">0)")
 		args = append(args, coverage)
 	}
+	if !shortTerm {
+		// Multi-word titles that join across a space to equal term (for example
+		// "Al Pha" -> n:alpha) have n:<term> without v:<term>; fall back to the
+		// shared exact count when such a row exists.
+		uncoveredChecks = append(uncoveredChecks,
+			"EXISTS(SELECT 1 FROM catalog_search_postings p WHERE p.gram=? AND NOT EXISTS(SELECT 1 FROM catalog_search_postings v WHERE v.key=p.key AND v.gram=? LIMIT 1 OFFSET 0) LIMIT 1 OFFSET 0)")
+		args = append(args, exact, coverage)
+	}
+	uncoveredSQL := "FALSE"
+	if len(uncoveredChecks) > 0 {
+		uncoveredSQL = "(" + strings.Join(uncoveredChecks, " OR ") + ")"
+	}
+
 	var future []string
 	for _, kind := range roots {
-		if kind == "'movie'" && c.config().ShowUpcomingMovies {
+		if kind == "'movie'" && showUpcomingMovies {
 			continue
 		}
 		future = append(future, "SELECT (SELECT p.tier FROM catalog_search_postings p WHERE p.key=t.key AND p.gram=?) AS tier "+
 			"FROM catalog_titles t WHERE t.type="+kind+" AND t.adult=0 AND t.release_known=1 AND t.released_ts>?")
-		args = append(args, coverage, c.now().Unix())
+		args = append(args, coverage, nowUnix)
 	}
 	futureSQL := "SELECT 0 AS total,0 AS exact,0 AS named"
 	if len(future) > 0 {
 		futureSQL = "SELECT COUNT(tier) AS total,COUNT(CASE WHEN tier=0 THEN 1 END) AS exact," +
 			"COUNT(CASE WHEN tier<=2 THEN 1 END) AS named FROM (" + strings.Join(future, " UNION ALL ") + ") AS future_hits"
 	}
-	query := "SELECT " + totalSQL + "-future.total," + exactSQL + "-future.exact,(" + namedSQL +
-		">future.named)," + extra + "," + uncoveredSQL + " FROM (" + futureSQL + ") AS future"
+	query := "SELECT " + totalSQL + "-future.total," + exactSQL + "-future.exact," + hasNamedExpr +
+		"," + extra + "," + uncoveredSQL + " FROM (" + futureSQL + ") AS future"
 	var total, exactTotal int
 	var hasNamed, uncovered, hasExtras bool
 	if err := c.metadataReader(ctx).QueryRowContext(ctx, query, args...).Scan(&total, &exactTotal, &hasNamed, &hasExtras, &uncovered); err != nil {

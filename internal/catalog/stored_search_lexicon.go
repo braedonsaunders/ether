@@ -40,6 +40,15 @@ CREATE INDEX IF NOT EXISTS catalog_lexeme_key_fields ON catalog_search_lexemes(k
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_words ON catalog_search_lexemes(key,field,words);
 `
 
+var storedLexiconRestoreTables = []string{
+	"catalog_search_lexemes",
+	"catalog_search_postings",
+	"catalog_search_frequency",
+	"catalog_search_spellings",
+	"catalog_search_franchise_members",
+	"catalog_search_lexicon_progress",
+}
+
 func init() {
 	sqlite.MustRegisterDeterministicScalarFunction("ether_lexeme_words", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 		name, _ := args[0].(string)
@@ -49,13 +58,13 @@ func init() {
 	store.Register(storedLexiconComponent, 1, "")
 	store.RegisterSQLiteChunks(storedLexiconComponent, 1, installSQLiteStoredLexiconChunk)
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
-	store.RegisterLocalTable("catalog_search_lexemes")
-	store.RegisterLocalTable("catalog_search_postings")
-	store.RegisterLocalTable("catalog_search_frequency")
-	store.RegisterLocalTable("catalog_search_spellings")
-	store.RegisterLocalTable("catalog_search_franchise_members")
-	store.RegisterLocalTable("catalog_search_lexicon_progress")
-	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	for _, table := range storedLexiconRestoreTables {
+		store.RegisterLocalTable(table)
+	}
+	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		if store.RestoreDialect(ctx) == store.Postgres {
+			return rebuildPostgresStoredLexiconRestore, nil
+		}
 		return func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_postings;
 				DELETE FROM catalog_search_spellings;
@@ -66,12 +75,57 @@ func init() {
 				ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key,pending=excluded.pending`); err != nil {
 				return err
 			}
-			if store.RestoreDialect(ctx) == store.Postgres {
-				return nil
-			}
 			return finishStoredLexicon(ctx, tx, store.SQLite)
 		}, nil
-	}, "catalog_search_lexemes", "catalog_search_postings", "catalog_search_frequency", "catalog_search_spellings", "catalog_search_franchise_members", "catalog_search_lexicon_progress")
+	}, storedLexiconRestoreTables...)
+}
+
+func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error {
+	clearSQL := `DELETE FROM catalog_search_postings;
+		DELETE FROM catalog_search_spellings;
+		DELETE FROM catalog_search_franchise_members;
+		DELETE FROM catalog_search_frequency;
+		DELETE FROM catalog_search_lexemes`
+	membersSQL := `INSERT INTO catalog_search_franchise_members(key,collection_id)
+		SELECT t.key,t.collection_id FROM catalog_titles t
+		WHERE t.type COLLATE "C"='movie' AND t.adult=0 AND t.collection_id>0
+		ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id`
+	titlePostingsSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " +
+		storedPostingsProjectedSQL("", false, true) + " ON CONFLICT(gram,key) DO NOTHING"
+	franchisePostingsSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " +
+		storedPostingsProjectedSQL("", true, true) + " ON CONFLICT(gram,key) DO NOTHING"
+	frequencySQL := `INSERT INTO catalog_search_frequency(gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows)
+		SELECT gram,COUNT(*),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='movie' THEN 1 ELSE 0 END),0),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='show' THEN 1 ELSE 0 END),0),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='season' THEN 1 ELSE 0 END),0),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='episode' THEN 1 ELSE 0 END),0),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='movie' THEN undated ELSE 0 END),0),
+		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='show' THEN undated ELSE 0 END),0)
+		FROM catalog_search_postings GROUP BY gram`
+	spellingsSQL := `INSERT INTO catalog_search_spellings(signature,word)
+		SELECT DISTINCT signatures.term,substr(f.gram,3)
+		FROM catalog_search_frequency f
+		CROSS JOIN LATERAL ether_lexeme_signatures(substr(f.gram,3)) AS signatures(term)
+		WHERE f.documents>0 AND substr(f.gram,1,2) COLLATE "C"='v:' AND length(f.gram) BETWEEN 5 AND 22
+		ON CONFLICT(signature,word) DO NOTHING`
+	progressSQL := `INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,0)
+		ON CONFLICT(id) DO UPDATE SET last_key=0,pending=0`
+	if err := store.RebuildPostgresRestoreTables(ctx, tx, storedLexiconRestoreTables,
+		clearSQL,
+		lexemeInsertSQL("1=1", "1=1", postgresLexemeCollation),
+		membersSQL,
+		titlePostingsSQL,
+		franchisePostingsSQL,
+		frequencySQL,
+		spellingsSQL,
+		progressSQL,
+	); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, storedLexiconCovering+storedSearchScopeIndex+
+		"CREATE INDEX IF NOT EXISTS catalog_search_title_admission ON "+postgresStoredSearchAdmissionIndexDef+";")
+	return err
 }
 
 func installSQLiteStoredLexiconChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
@@ -248,6 +302,9 @@ func (c *Catalog) finishPostgresStoredLexicon(ctx context.Context) (bool, error)
 			return err
 		}
 		if err := store.BuildPostgresIndex(ctx, conn, "catalog_search_root_release_scope", "catalog_titles(type,adult,release_known,released_ts,key)"); err != nil {
+			return err
+		}
+		if err := store.BuildPostgresIndex(ctx, conn, "catalog_search_title_admission", postgresStoredSearchAdmissionIndexDef); err != nil {
 			return err
 		}
 		_, err := conn.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET pending=0 WHERE id=1 AND pending=2")

@@ -4,6 +4,7 @@ import (
 	"database/sql/driver"
 	"encoding/json"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 
@@ -44,7 +45,7 @@ CREATE TABLE IF NOT EXISTS catalog_search_spellings (
 
 const storedSearchPostingImpact = `
 CREATE INDEX IF NOT EXISTS catalog_search_postings_impact
- ON catalog_search_postings(gram,tier,band DESC,key,kind,year);
+ ON catalog_search_postings(gram,band DESC,tier,key,kind,year);
 `
 
 const storedSearchPostingIndexes = `
@@ -60,12 +61,27 @@ CREATE INDEX IF NOT EXISTS catalog_search_root_release_scope
  ON catalog_titles(type,adult,release_known,released_ts,key);
 `
 
-const storedInfixRunes = 4
+// postgresStoredSearchAdmissionIndexDef covers restricted search admission
+// probes on PostgreSQL without touching the catalog_titles heap and without
+// indexing popularity (preserving HOT updates on daily popularity exports).
+// The CAST(key AS NUMERIC)>0 predicate isolates this index to search
+// admission probes so it never competes with catalog_titles_pkey elsewhere.
+const postgresStoredSearchAdmissionIndexDef = `catalog_titles(key)
+ INCLUDE (type,browsable,release_known,released_ts,release_epoch,manual_type,manual_library,detail,show_key,season,episode,child_count,year,rating,vote_count,runtime_sec,language,content_rating_rank,content_rating,enforcement_rating,collection_id,collection_name)
+ WHERE adult=0 AND CAST(key AS NUMERIC)>0`
 
-// The prior already scales logarithmically. Quantize it in 0.008 steps;
-// order within a band uses the current title facts.
-func searchPostingBand(alias string) string {
-	return "CAST(FLOOR(125.0*ether_search_impact(CAST(" + alias + ".popularity AS DOUBLE PRECISION)," + alias + ".vote_count)) AS INTEGER)"
+const storedShortPrefixRunes = 3
+
+// searchImpactBand quantizes the [0.00, 0.10] logarithmic popularity/vote
+// prior into 11 coarse bands (0..10, width 0.01). Because popularity itself
+// contributes at most 0.02 across [0, inf), routine popularity jitter stays
+// inside the same band and performs zero posting updates.
+func searchImpactBand(alias string) string {
+	return "ether_search_band(CAST(" + alias + ".popularity AS DOUBLE PRECISION)," + alias + ".vote_count)"
+}
+
+func quantizeSearchImpactBand(popularity float64, votes int) int64 {
+	return int64(math.Floor(100.0*popularityPrior(float64(float32(popularity)), votes) + 1e-9))
 }
 
 type storedPosting struct {
@@ -82,71 +98,106 @@ const (
 	postingCorrection
 )
 
-// Postings store the strongest lexical evidence for each document. The
-// namespaces distinguish short prefixes, complete names, and interior grams.
+// makeStoredPostings emits the compact lexical posting set for one folded
+// name: joined multi-word name keys (n:/a:), short 1..3 rune title-start
+// prefixes (h:), whole vocabulary words (v:), short 1..3 rune word/name
+// prefixes (w:), and unspaced CJK 1..2 rune grams (u:). Prefixes of 4+ runes
+// resolve through the lexicon B-tree at read time.
 func makeStoredPostings(words string, franchise bool) []storedPosting {
 	terms := strings.Fields(words)
 	if len(terms) == 0 {
 		return nil
 	}
-	out := make([]storedPosting, 0, len(words)*3)
-	add := func(namespace, text string, tier int) {
-		if franchise {
-			out = append(out, storedPosting{"f:" + namespace + text, tier})
+	joined := strings.Join(terms, "")
+	short := ""
+	if len(terms) > 1 && isSearchArticle(terms[0]) {
+		short = strings.Join(terms[1:], "")
+	}
+	best := make(map[string]int, len(terms)*4+4)
+	put := func(namespace, text string, tier int) {
+		if text == "" {
 			return
 		}
-		out = append(out, storedPosting{namespace + text, tier})
-		if tier <= postingWordStart {
-			out = append(out, storedPosting{"s:" + text, tier})
+		gram := namespace + text
+		if franchise {
+			gram = "f:" + gram
+		}
+		if cur, ok := best[gram]; !ok || tier < cur {
+			best[gram] = tier
 		}
 	}
-	prefixes := func(namespace, value string, tier int) {
+	wordTier := func(text string) int {
+		switch {
+		case text == joined:
+			return postingExact
+		case short != "" && text == short:
+			return postingNear
+		case strings.HasPrefix(joined, text) || (short != "" && strings.HasPrefix(short, text)):
+			return postingNameStart
+		default:
+			return postingWordStart
+		}
+	}
+	shortTitlePrefixes := func(value string) {
 		runes := []rune(value)
-		for n := 1; n <= len(runes); n++ {
-			add(namespace, string(runes[:n]), tier)
+		limit := min(storedShortPrefixRunes, len(runes))
+		for n := 1; n <= limit; n++ {
+			pref := string(runes[:n])
+			put("h:", pref, postingNameStart)
+			if !franchise {
+				put("w:", pref, wordTier(pref))
+			}
 		}
 	}
-	joined := strings.Join(terms, "")
-	add("n:", joined, postingExact)
-	prefixes("h:", joined, postingNameStart)
-	if len(terms) > 1 && isSearchArticle(terms[0]) {
-		short := strings.Join(terms[1:], "")
-		if !franchise {
-			add("a:", short, postingNear)
+	shortWordPrefixes := func(value string) {
+		runes := []rune(value)
+		limit := min(storedShortPrefixRunes, len(runes))
+		for n := 1; n <= limit; n++ {
+			pref := string(runes[:n])
+			put("w:", pref, wordTier(pref))
 		}
-		prefixes("h:", short, postingNameStart)
 	}
-	if franchise {
-		return out
+	put("n:", joined, postingExact)
+	shortTitlePrefixes(joined)
+	if short != "" {
+		if franchise {
+			put("n:", short, postingNear)
+		} else {
+			put("a:", short, postingNear)
+		}
+		shortTitlePrefixes(short)
 	}
-	for _, word := range terms {
-		prefixes("w:", word, postingWordStart)
-		add("v:", word, postingCorrection)
-		runes := []rune(word)
-		for i := range runes {
-			for n := 1; n <= 2 && i+n <= len(runes); n++ {
-				if slices.ContainsFunc(runes[i:i+n], isUnspacedSearchRune) {
-					add("u:", string(runes[i:i+n]), postingInfix)
+	if !franchise {
+		for _, word := range terms {
+			put("v:", word, wordTier(word))
+			shortWordPrefixes(word)
+			runes := []rune(word)
+			for i := range runes {
+				for n := 1; n <= 2 && i+n <= len(runes); n++ {
+					if slices.ContainsFunc(runes[i:i+n], isUnspacedSearchRune) {
+						put("u:", string(runes[i:i+n]), postingInfix)
+					}
 				}
 			}
 		}
 	}
-	// Include the joined spelling for punctuation-free title queries.
-	add("v:", joined, postingCorrection)
-	runes := []rune(joined)
-	for i := 0; i+3 <= len(runes); i++ {
-		add("g:", string(runes[i:i+3]), postingInfix)
+	out := make([]storedPosting, 0, len(best))
+	for gram, tier := range best {
+		out = append(out, storedPosting{Gram: gram, Tier: tier})
 	}
+	slices.SortFunc(out, func(a, b storedPosting) int {
+		return strings.Compare(a.Gram, b.Gram)
+	})
 	return out
 }
 
-// One- and two-deletion signatures locate plausible vocabulary entries.
-// The query validates the edit distance once per spelling, before it reads
-// any of the title postings for that spelling.
+// One- and two-deletion signatures locate plausible distinct vocabulary words.
+// Two-deletion signatures apply only to medium-length words (7..16 runes) so
+// long compound tokens stay linear.
 func spellingSignatures(word string, edits int) []string {
 	runes := []rune(word)
 	edits = min(edits, 2)
-	if len(runes) < 7 {
+	if len(runes) < 7 || len(runes) > 16 {
 		edits = min(edits, 1)
 	}
 	seen := map[string]struct{}{word: {}}
@@ -194,6 +245,12 @@ func init() {
 			votes, _ := args[1].(int64)
 			return popularityPrior(float64(float32(popularity)), int(votes)), nil
 		})
+	sqlite.MustRegisterDeterministicScalarFunction("ether_search_band", 2,
+		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+			popularity, _ := args[0].(float64)
+			votes, _ := args[1].(int64)
+			return quantizeSearchImpactBand(popularity, int(votes)), nil
+		})
 	sqlite.MustRegisterDeterministicScalarFunction("ether_rank_distance", 3,
 		func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
 			a, _ := args[0].(string)
@@ -204,15 +261,11 @@ func init() {
 		})
 }
 
-// Replace one title's postings after its lexemes have been kept in sync.
-// A franchise has its own namespace and is joined to its members on reads.
-func rebuildStoredPostings(keys string, franchise, postgres bool) string {
+func storedPostingsProjectedSQL(keys string, franchise, postgres bool) string {
 	from := "CROSS JOIN json_each(ether_lexeme_terms(n.words," + fmt.Sprint(flagInt(franchise)) + ")) AS term"
 	gram, tier := `term.value->>'Gram'`, `CAST(term.value->>'Tier' AS INTEGER)`
 	fields := "n.field<4 AND " + searchWithoutAlias("n.key")
 	join := " JOIN catalog_titles t ON t.key=n.key"
-	band := searchPostingBand("t")
-	scope := "substr(gram,1,2)<>'f:'"
 	group := ",t.type,t.year,t.released_ts,t.release_epoch,t.manual_type,t.popularity,t.vote_count"
 	kind, year, undated, collation := "t.type", "t.year", searchPostingUndated("t"), ""
 	if postgres {
@@ -220,24 +273,43 @@ func rebuildStoredPostings(keys string, franchise, postgres bool) string {
 		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
 		collation = postgresLexemeCollation
 	}
+	minTier := "MIN(" + tier + ")"
+	band := searchImpactBand("t")
 	if franchise {
-		scope = "substr(gram,1,2)='f:'"
 		fields = "n.field=5"
-		join, impact, popularity, group, kind, year, undated = "", "0.0", "0.0", "", "''", "0", "0"
+		join, group, kind, year, undated, band = "", "", "''", "0", "0", "0"
 	}
-	wordSource := "SELECT key,words FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
+	keyFilter := ""
+	if keys != "" {
+		keyFilter = "n.key" + keys + " AND "
+	}
+	var wordSource string
 	if !franchise {
 		wordSource = "SELECT key,words FROM (SELECT key,words,ROW_NUMBER() OVER (PARTITION BY key ORDER BY field,id) AS ordinal FROM (" +
 			"SELECT n.key,n.words,n.field,n.id,ROW_NUMBER() OVER (PARTITION BY n.key,n.words ORDER BY n.field,n.id) AS pick " +
-			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields +
+			"FROM catalog_search_lexemes n WHERE " + keyFilter + fields +
 			") named WHERE pick=1) distinct_names WHERE ordinal<=" + fmt.Sprint(searchMaxNames)
 	} else {
 		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)" + collation + "=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
-			"FROM catalog_search_lexemes n WHERE n.key" + keys + " AND " + fields
+			"FROM catalog_search_lexemes n WHERE " + keyFilter + fields
 	}
-	projected := "SELECT " + gram + " AS gram,n.key AS key,MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
+	return "SELECT " + gram + " AS gram,n.key AS key," + minTier + " AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
 		band + " AS band FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
+}
+
+// Replace one title's postings after its lexemes have been kept in sync.
+// A franchise has its own namespace and is joined to its members on reads.
+func rebuildStoredPostings(keys string, franchise, postgres bool) string {
+	scope := "substr(gram,1,2)<>'f:'"
+	if franchise {
+		scope = "substr(gram,1,2)='f:'"
+	}
+	collation := ""
+	if postgres {
+		collation = postgresLexemeCollation
+	}
+	projected := storedPostingsProjectedSQL(keys, franchise, postgres)
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
 	return "DELETE FROM catalog_search_postings WHERE key" + keys + " AND " + scope +
@@ -269,7 +341,7 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON cata
   undated_shows=catalog_search_frequency.undated_shows+excluded.undated_shows;
  INSERT INTO catalog_search_spellings(signature,word)
  SELECT signature.value,substr(NEW.gram,3) FROM json_each(ether_lexeme_signatures(substr(NEW.gram,3))) AS signature
- WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 26
+ WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
  AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
  ON CONFLICT(signature,word) DO NOTHING;
 END;
@@ -310,6 +382,10 @@ RETURNS DOUBLE PRECISION LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT 0.02*least(1,log(1+greatest(0,pop::real::double precision))/2.5)
       + 0.08*least(1,log(1+greatest(0,votes::double precision))/4.6)
 $$;
+CREATE OR REPLACE FUNCTION ether_search_band(pop DOUBLE PRECISION,votes BIGINT)
+RETURNS INTEGER LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
+ SELECT CAST(FLOOR(100.0*ether_search_impact(pop,votes)+1e-9) AS INTEGER)
+$$;
 DO $$
 BEGIN
  CREATE DOMAIN ether_search_gram AS TEXT COLLATE "C";
@@ -324,35 +400,53 @@ LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
    THEN array_to_string(terms[2:],'') COLLATE "C" ELSE '' COLLATE "C" END AS short,terms
   FROM parts WHERE joined COLLATE "C"<>''
  ), postings(gram,tier) AS (
- SELECT ((CASE WHEN franchise THEN 'f:n:' ELSE 'n:' END)||joined) COLLATE "C",0 FROM names
- UNION ALL SELECT ('a:'||short) COLLATE "C",1 FROM names WHERE NOT franchise AND short COLLATE "C"<>''
- UNION ALL SELECT ((CASE WHEN franchise THEN 'f:h:' ELSE 'h:' END)||left(s.name,len.n)) COLLATE "C",2 FROM names
-  CROSS JOIN LATERAL (VALUES (joined),(short)) s(name)
-  CROSS JOIN LATERAL generate_series(1,length(s.name)) len(n)
- UNION ALL SELECT ('w:'||left(w.word,len.n)) COLLATE "C",3 FROM names
-  CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) len(n)
-  WHERE NOT franchise
- UNION ALL SELECT ('g:'||substr(joined,pos.n,3)) COLLATE "C",4 FROM names
-  CROSS JOIN LATERAL generate_series(1,length(joined)-2) pos(n) WHERE NOT franchise
- UNION ALL SELECT ('u:'||substr(w.word,pos.n,len.n)) COLLATE "C",4 FROM names
-  CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) pos(n)
-  CROSS JOIN LATERAL generate_series(1,least(2,length(w.word)-pos.n+1)) len(n)
-  WHERE NOT franchise AND substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
- UNION ALL SELECT ('v:'||w.word) COLLATE "C",5 FROM names CROSS JOIN LATERAL unnest(terms || ARRAY[joined]) w(word)
-  WHERE NOT franchise
- ), coverage(gram,tier) AS (
-  SELECT ('s:'||substr(postings.gram,3)) COLLATE "C",postings.tier FROM postings
-  WHERE NOT franchise AND postings.tier<=3
+  SELECT ((CASE WHEN franchise THEN 'f:n:' ELSE 'n:' END)||joined) COLLATE "C",0 FROM names
+  UNION ALL SELECT ((CASE WHEN franchise THEN 'f:n:' ELSE 'a:' END)||short) COLLATE "C",1 FROM names WHERE short COLLATE "C"<>''
+  UNION ALL SELECT ((CASE WHEN franchise THEN 'f:h:' ELSE 'h:' END)||p.pref) COLLATE "C",2
+   FROM names
+   CROSS JOIN LATERAL (VALUES (joined),(short)) s(name)
+   CROSS JOIN LATERAL generate_series(1,least(3,length(s.name))) len(n)
+   CROSS JOIN LATERAL (SELECT left(s.name,len.n) COLLATE "C") p(pref)
+   WHERE s.name COLLATE "C"<>''
+  UNION ALL SELECT ('w:'||p.pref) COLLATE "C",
+   CASE WHEN p.pref COLLATE "C"=joined COLLATE "C" THEN 0
+        WHEN short COLLATE "C"<>'' AND p.pref COLLATE "C"=short COLLATE "C" THEN 1
+        ELSE 2 END
+   FROM names
+   CROSS JOIN LATERAL (VALUES (joined),(short)) s(name)
+   CROSS JOIN LATERAL generate_series(1,least(3,length(s.name))) len(n)
+   CROSS JOIN LATERAL (SELECT left(s.name,len.n) COLLATE "C") p(pref)
+   WHERE NOT franchise AND s.name COLLATE "C"<>''
+  UNION ALL SELECT ('v:'||w.word) COLLATE "C",
+   CASE WHEN w.word COLLATE "C"=joined COLLATE "C" THEN 0
+        WHEN short COLLATE "C"<>'' AND w.word COLLATE "C"=short COLLATE "C" THEN 1
+        WHEN starts_with(joined COLLATE "C",w.word COLLATE "C") OR (short COLLATE "C"<>'' AND starts_with(short COLLATE "C",w.word COLLATE "C")) THEN 2
+        ELSE 3 END
+   FROM names CROSS JOIN LATERAL unnest(terms) w(word)
+   WHERE NOT franchise
+  UNION ALL SELECT ('w:'||p.pref) COLLATE "C",
+   CASE WHEN p.pref COLLATE "C"=joined COLLATE "C" THEN 0
+        WHEN short COLLATE "C"<>'' AND p.pref COLLATE "C"=short COLLATE "C" THEN 1
+        WHEN starts_with(joined COLLATE "C",p.pref COLLATE "C") OR (short COLLATE "C"<>'' AND starts_with(short COLLATE "C",p.pref COLLATE "C")) THEN 2
+        ELSE 3 END
+   FROM names CROSS JOIN LATERAL unnest(terms) w(word)
+   CROSS JOIN LATERAL generate_series(1,least(3,length(w.word))) len(n)
+   CROSS JOIN LATERAL (SELECT left(w.word,len.n) COLLATE "C") p(pref)
+   WHERE NOT franchise
+  UNION ALL SELECT ('u:'||substr(w.word,pos.n,len.n)) COLLATE "C",4 FROM names
+   CROSS JOIN LATERAL unnest(terms) w(word) CROSS JOIN LATERAL generate_series(1,length(w.word)) pos(n)
+   CROSS JOIN LATERAL generate_series(1,least(2,length(w.word)-pos.n+1)) len(n)
+   WHERE NOT franchise AND substr(w.word,pos.n,len.n) COLLATE "C" ~ '[` + shortScripts + `]'
  )
- SELECT CAST(postings.gram AS ether_search_gram) COLLATE "C",postings.tier FROM postings
- UNION ALL SELECT CAST(coverage.gram AS ether_search_gram) COLLATE "C",coverage.tier FROM coverage
+ SELECT CAST(postings.gram AS ether_search_gram) COLLATE "C",MIN(postings.tier)
+ FROM postings GROUP BY postings.gram COLLATE "C"
 $$;
 CREATE OR REPLACE FUNCTION ether_lexeme_signatures(word TEXT) RETURNS SETOF TEXT
 LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT word COLLATE "C"
  UNION SELECT (left(word,i-1)||substr(word,i+1)) COLLATE "C" FROM generate_series(1,length(word)) i
  UNION SELECT (left(word,i-1)||substr(word,i+1,j-i-1)||substr(word,j+1)) COLLATE "C"
-  FROM generate_series(1,CASE WHEN length(word)>=7 THEN length(word) ELSE 0 END) i
+  FROM generate_series(1,CASE WHEN length(word) BETWEEN 7 AND 16 THEN length(word) ELSE 0 END) i
   CROSS JOIN LATERAL generate_series(i+1,length(word)) j
 $$;
 CREATE OR REPLACE FUNCTION ether_sync_stored_posting_frequency() RETURNS TRIGGER LANGUAGE plpgsql AS $$
@@ -362,14 +456,14 @@ BEGIN
   INSERT INTO catalog_search_frequency(gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows)
   VALUES(NEW.gram,1,CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END,
    CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END,CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END,
-  CASE WHEN NEW.kind='movie' THEN NEW.undated ELSE 0 END,CASE WHEN NEW.kind='show' THEN NEW.undated ELSE 0 END)
+   CASE WHEN NEW.kind='movie' THEN NEW.undated ELSE 0 END,CASE WHEN NEW.kind='show' THEN NEW.undated ELSE 0 END)
   ON CONFLICT(gram) DO UPDATE SET documents=catalog_search_frequency.documents+1,
    movies=catalog_search_frequency.movies+excluded.movies,shows=catalog_search_frequency.shows+excluded.shows,
    seasons=catalog_search_frequency.seasons+excluded.seasons,episodes=catalog_search_frequency.episodes+excluded.episodes,
    undated_movies=catalog_search_frequency.undated_movies+excluded.undated_movies,
    undated_shows=catalog_search_frequency.undated_shows+excluded.undated_shows
   RETURNING documents INTO remaining;
-  IF remaining=1 AND substr(NEW.gram,1,2) COLLATE "C"='v:' AND length(NEW.gram) BETWEEN 5 AND 26 THEN
+  IF remaining=1 AND substr(NEW.gram,1,2) COLLATE "C"='v:' AND length(NEW.gram) BETWEEN 5 AND 22 THEN
    INSERT INTO catalog_search_spellings(signature,word)
    SELECT signatures.term,substr(NEW.gram,3) FROM ether_lexeme_signatures(substr(NEW.gram,3)) AS signatures(term)
    ON CONFLICT(signature,word) DO NOTHING;
@@ -380,8 +474,8 @@ BEGIN
    shows=shows-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
    seasons=seasons-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
    episodes=episodes-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END,
-  undated_movies=undated_movies-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
-  undated_shows=undated_shows-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
+   undated_movies=undated_movies-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
+   undated_shows=undated_shows-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
   WHERE gram=OLD.gram COLLATE "C" RETURNING documents INTO remaining;
   IF remaining=0 THEN
    IF substr(OLD.gram,1,2) COLLATE "C"='v:' THEN DELETE FROM catalog_search_spellings WHERE word=substr(OLD.gram,3) COLLATE "C"; END IF;
@@ -389,12 +483,12 @@ BEGIN
   END IF;
  ELSIF OLD.kind<>NEW.kind OR OLD.undated<>NEW.undated THEN
   UPDATE catalog_search_frequency SET
-  movies=movies+CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
-  shows=shows+CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
-  seasons=seasons+CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
-  episodes=episodes+CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END,
-  undated_movies=undated_movies+CASE WHEN NEW.kind='movie' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
-  undated_shows=undated_shows+CASE WHEN NEW.kind='show' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
+   movies=movies+CASE WHEN NEW.kind='movie' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='movie' THEN 1 ELSE 0 END,
+   shows=shows+CASE WHEN NEW.kind='show' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='show' THEN 1 ELSE 0 END,
+   seasons=seasons+CASE WHEN NEW.kind='season' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='season' THEN 1 ELSE 0 END,
+   episodes=episodes+CASE WHEN NEW.kind='episode' THEN 1 ELSE 0 END-CASE WHEN OLD.kind='episode' THEN 1 ELSE 0 END,
+   undated_movies=undated_movies+CASE WHEN NEW.kind='movie' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
+   undated_shows=undated_shows+CASE WHEN NEW.kind='show' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
   WHERE gram=NEW.gram COLLATE "C";
  END IF;
  RETURN NULL;

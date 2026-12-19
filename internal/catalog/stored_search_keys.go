@@ -6,34 +6,78 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type storedPostingArm struct {
-	gram      string
-	kinds     string
-	tier      int
-	nameRank  core.TitleNameRank
-	where     string
-	args      []any
-	franchise bool
-	coverage  bool
+	gram       string
+	gramEnd    string
+	gramStrict bool
+	kinds      string
+	tier       int
+	nameRank   core.TitleNameRank
+	where      string
+	args       []any
+	franchise  bool
+	coverage   bool
+}
+
+func (arm storedPostingArm) gramWhere(alias string) (string, []any) {
+	col := alias + ".gram"
+	if arm.gramEnd == "" {
+		return col + "=?", []any{arm.gram}
+	}
+	op := ">="
+	if arm.gramStrict {
+		op = ">"
+	}
+	return col + op + "? AND " + col + "<?", []any{arm.gram, arm.gramEnd}
+}
+
+// nextSearchPrefix returns the exclusive bytewise UTF-8 / COLLATE "C" upper
+// bound for strings beginning with prefix.
+func nextSearchPrefix(prefix string) string {
+	runes := []rune(prefix)
+	for len(runes) > 0 {
+		r := runes[len(runes)-1]
+		switch {
+		case r < 0xD7FF, r >= 0xE000 && r < unicode.MaxRune:
+			runes[len(runes)-1] = r + 1
+			return string(runes)
+		case r == 0xD7FF:
+			runes[len(runes)-1] = 0xE000
+			return string(runes)
+		default:
+			runes = runes[:len(runes)-1]
+		}
+	}
+	return ""
 }
 
 type storedSearchTerm struct {
-	literal string
-	driver  string
-	grams   []string
-	words   []string
-	total   int64
+	literal          string
+	driver           string
+	grams            []string
+	words            []string
+	unspaced         bool
+	lexiconPrefix    bool
+	hasLiteral       bool
+	gramLo           string
+	gramHi           string
+	exactDocs        int64
+	suffixDocs       int64
+	suffixWords      int64
+	singleSuffixGram string
+	total            int64
 }
 
-// storedSearchTerms chooses a posting source for each mandatory term. A
-// standalone term can match an infix once it reaches four runes.
-// Multi-term searches and shorter terms require word boundaries. Scoped
-// CJK queries retain their short substring postings.
+// storedSearchTerms chooses a posting source for each mandatory term. Short
+// 1..3 rune terms read stored edge prefixes (w:), 4+ rune terms resolve
+// through the vocabulary B-tree (v:), and scoped CJK queries retain their
+// short substring postings (u:).
 func storedSearchTerms(query searchQuery, scoped bool) []storedSearchTerm {
 	seen := make(map[string]bool)
 	var terms []storedSearchTerm
@@ -45,17 +89,24 @@ func storedSearchTerms(query searchQuery, scoped bool) []storedSearchTerm {
 		term := storedSearchTerm{literal: word}
 		runes := []rune(word)
 		switch {
-		case len(query.words) == 1 && len(runes) >= 4:
-			for i := 0; i+3 <= len(runes); i++ {
-				gram := "g:" + string(runes[i:i+3])
-				if !slices.Contains(term.grams, gram) {
-					term.grams = append(term.grams, gram)
+		case len(query.words) == 1 && scoped && slices.ContainsFunc(runes, isUnspacedSearchRune):
+			term.unspaced = true
+			if len(runes) <= 2 {
+				term.grams = []string{"u:" + word}
+			} else {
+				for i := 0; i+2 <= len(runes); i++ {
+					gram := "u:" + string(runes[i:i+2])
+					if !slices.Contains(term.grams, gram) {
+						term.grams = append(term.grams, gram)
+					}
 				}
 			}
-		case len(query.words) == 1 && len(runes) <= 2 && scoped && slices.ContainsFunc(runes, isUnspacedSearchRune):
-			term.grams = []string{"u:" + word}
-		default:
+		case len(runes) <= storedShortPrefixRunes:
 			term.grams = []string{"w:" + word}
+		default:
+			term.lexiconPrefix = true
+			term.gramLo = "v:" + word
+			term.gramHi = "v:" + nextSearchPrefix(word)
 		}
 		terms = append(terms, term)
 	}
@@ -89,6 +140,46 @@ func (c *Catalog) storedPostingFrequencies(ctx context.Context, grams []string) 
 		counts[gram] = documents
 	}
 	return counts, rows.Err()
+}
+
+func (c *Catalog) resolveLexiconTermFrequencies(ctx context.Context, terms []storedSearchTerm) error {
+	var branches []string
+	var args []any
+	for i := range terms {
+		if !terms[i].lexiconPrefix {
+			continue
+		}
+		branches = append(branches, "SELECT CAST(? AS INTEGER) AS idx,"+
+			"COALESCE((SELECT documents FROM catalog_search_frequency WHERE gram=?),0) AS exact_docs,"+
+			"COALESCE(SUM(documents),0) AS suffix_docs,"+
+			"COUNT(*) AS suffix_words,"+
+			"COALESCE(MIN(gram),'') AS single_gram "+
+			"FROM catalog_search_frequency WHERE gram>? AND gram<? AND documents>0")
+		args = append(args, i, terms[i].gramLo, terms[i].gramLo, terms[i].gramHi)
+	}
+	if len(branches) == 0 {
+		return nil
+	}
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), strings.Join(branches, " UNION ALL "), args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var idx int
+		var exactDocs, suffixDocs, suffixWords int64
+		var singleGram string
+		if err := rows.Scan(&idx, &exactDocs, &suffixDocs, &suffixWords, &singleGram); err != nil {
+			return err
+		}
+		terms[idx].exactDocs = exactDocs
+		terms[idx].suffixDocs = suffixDocs
+		terms[idx].suffixWords = suffixWords
+		if suffixWords == 1 {
+			terms[idx].singleSuffixGram = singleGram
+		}
+	}
+	return rows.Err()
 }
 
 type storedSpelling struct {
@@ -133,31 +224,41 @@ func (c *Catalog) storedSpellingMatches(ctx context.Context, word string, edits 
 }
 
 func postingExists(gram string, key string) string {
-	return "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key + " AND x.gram=" + gram + ")"
+	return "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key + " AND x.gram=" + gram + " LIMIT 1 OFFSET 0)"
 }
 
 func (c *Catalog) storedTermMatch(term storedSearchTerm, key string) (string, []any) {
-	literal := postingExists("?", key)
-	args := []any{term.grams[0]}
-	if strings.HasPrefix(term.grams[0], "g:") {
-		infix := "instr"
-		if store.DialectOf(c.db) == store.Postgres {
-			infix = "strpos"
+	var literal string
+	var args []any
+	if term.hasLiteral {
+		switch {
+		case !term.lexiconPrefix:
+			literal = postingExists("?", key)
+			args = []any{term.grams[0]}
+		case term.suffixDocs == 0 && term.exactDocs > 0:
+			literal = postingExists("?", key)
+			args = []any{term.gramLo}
+		case term.exactDocs == 0 && term.suffixWords == 1:
+			literal = postingExists("?", key)
+			args = []any{term.singleSuffixGram}
+		default:
+			literal = "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key + " AND x.gram>=? AND x.gram<? LIMIT 1 OFFSET 0)"
+			args = []any{term.gramLo, term.gramHi}
 		}
-		// Drive the candidates from the rarest trigram, and verify the
-		// contiguous literal on the candidate's stored folded names.
-		literal = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=" + key +
-			" AND n.field<4 AND " + infix + "(replace(n.words,' ',''),?)>0)"
-		args = []any{term.literal}
 	}
 	if len(term.words) == 0 {
 		return literal, args
 	}
+	correctionArgs := make([]any, 0, len(term.words))
 	for _, word := range term.words {
-		args = append(args, "v:"+word)
+		correctionArgs = append(correctionArgs, "v:"+word)
 	}
-	return "(" + literal + " OR EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key +
-		" AND x.gram IN (" + placeholders(len(term.words)) + ")))", args
+	correction := "EXISTS (SELECT 1 FROM catalog_search_postings x WHERE x.key=" + key +
+		" AND x.gram IN (" + placeholders(len(term.words)) + ") LIMIT 1 OFFSET 0)"
+	if !term.hasLiteral {
+		return correction, correctionArgs
+	}
+	return "(" + literal + " OR " + correction + ")", append(args, correctionArgs...)
 }
 
 func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds string, scoped bool) ([]storedPostingArm, bool, error) {
@@ -165,29 +266,46 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 	if len(terms) == 0 {
 		return nil, false, nil
 	}
-	var all []string
+	var exactGrams []string
 	for _, term := range terms {
-		all = append(all, term.grams...)
-		all = append(all, "w:"+term.literal)
+		if !term.lexiconPrefix {
+			exactGrams = append(exactGrams, term.grams...)
+		}
 	}
-	frequency, err := c.storedPostingFrequencies(ctx, all)
+	frequency, err := c.storedPostingFrequencies(ctx, exactGrams)
 	if err != nil {
+		return nil, false, err
+	}
+	if err := c.resolveLexiconTermFrequencies(ctx, terms); err != nil {
 		return nil, false, err
 	}
 	missingPrefix := false
 	for i := range terms {
 		term := &terms[i]
-		term.driver = term.grams[0]
-		for _, gram := range term.grams[1:] {
-			if frequency[gram] < frequency[term.driver] {
-				term.driver = gram
+		var prefixDocs int64
+		switch {
+		case term.lexiconPrefix:
+			prefixDocs = term.exactDocs + term.suffixDocs
+			term.total = prefixDocs
+		case term.unspaced:
+			term.driver = term.grams[0]
+			for _, gram := range term.grams[1:] {
+				if frequency[gram] < frequency[term.driver] {
+					term.driver = gram
+				}
 			}
+			term.total = frequency[term.driver]
+			prefixDocs = term.total
+		default:
+			term.driver = term.grams[0]
+			prefixDocs = frequency[term.driver]
+			term.total = prefixDocs
 		}
-		term.total = frequency[term.driver]
+		term.hasLiteral = prefixDocs > 0
 		// A miss on a mandatory term goes through the spelling
 		// vocabulary. In particular a relaxed three-letter retry never
 		// turns into an all-title search for three single-rune grams.
-		if frequency["w:"+term.literal] == 0 {
+		if prefixDocs == 0 {
 			missingPrefix = true
 			words, err := c.storedSpellingMatches(ctx, term.literal, query.spell(term.literal))
 			if err != nil {
@@ -218,11 +336,11 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 			remainingArgs = append(remainingArgs, bind...)
 		}
 	}
+	infix := "instr"
+	if store.DialectOf(c.db) == store.Postgres {
+		infix = "strpos"
+	}
 	if len(terms) > 1 {
-		infix := "instr"
-		if store.DialectOf(c.db) == store.Postgres {
-			infix = "strpos"
-		}
 		var probes []string
 		for _, term := range terms {
 			probe := infix + "(' '||n.words,?)>0"
@@ -234,7 +352,7 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 			probes = append(probes, "("+probe+")")
 		}
 		remaining = append(remaining, "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND "+
-			strings.Join(probes, " AND ")+")")
+			strings.Join(probes, " AND ")+" LIMIT 1 OFFSET 0)")
 	}
 	base := strings.Join(remaining, " AND ")
 	arm := func(gram string, tier int, where string, args []any) storedPostingArm {
@@ -247,15 +365,34 @@ func (c *Catalog) storedTermArms(ctx context.Context, query searchQuery, kinds s
 			args: append(slices.Clone(remainingArgs), args...)}
 	}
 	var result []storedPostingArm
-	if frequency[driver.driver] > 0 {
-		if strings.HasPrefix(driver.driver, "w:") {
+	switch {
+	case driver.unspaced:
+		if frequency[driver.driver] > 0 {
+			where, bind := "", []any(nil)
+			if len([]rune(driver.literal)) > 2 {
+				where = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND " +
+					infix + "(replace(n.words,' ',''),?)>0 LIMIT 1 OFFSET 0)"
+				bind = []any{driver.literal}
+			}
+			result = append(result, arm(driver.driver, postingInfix, where, bind))
+		}
+	case driver.lexiconPrefix:
+		if driver.exactDocs > 0 {
+			result = append(result, arm(driver.gramLo, postingWordStart, "", nil))
+		}
+		if driver.suffixDocs > 0 {
+			if driver.suffixWords == 1 {
+				result = append(result, arm(driver.singleSuffixGram, postingWordStart, "", nil))
+			} else {
+				rangeArm := arm(driver.gramLo, postingWordStart, "", nil)
+				rangeArm.gramEnd = driver.gramHi
+				rangeArm.gramStrict = true
+				result = append(result, rangeArm)
+			}
+		}
+	default:
+		if frequency[driver.driver] > 0 {
 			result = append(result, arm(driver.driver, postingWordStart, "", nil))
-		} else {
-			literal := driver
-			literal.words = nil
-			match, args := c.storedTermMatch(literal, "p.key")
-			result = append(result, arm("w:"+driver.literal, postingWordStart, "", nil))
-			result = append(result, arm(driver.driver, postingInfix, match, args))
 		}
 	}
 	for _, word := range driver.words {
@@ -279,11 +416,28 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 	add := func(gram string, tier int, nameRank core.TitleNameRank, where string, args ...any) {
 		arms = append(arms, storedPostingArm{gram: gram, kinds: kindSQL, tier: tier, nameRank: nameRank, where: where, args: args})
 	}
+	addPrefix := func(prefix string, strictJoined, strictArticle bool, tier int, nameRank core.TitleNameRank, where string, args ...any) {
+		if len([]rune(prefix)) <= storedShortPrefixRunes {
+			add("h:"+prefix, tier, nameRank, where, args...)
+			return
+		}
+		end := nextSearchPrefix(prefix)
+		arms = append(arms,
+			storedPostingArm{
+				gram: "n:" + prefix, gramEnd: "n:" + end, gramStrict: strictJoined,
+				kinds: kindSQL, tier: tier, nameRank: nameRank, where: where, args: slices.Clone(args),
+			},
+			storedPostingArm{
+				gram: "a:" + prefix, gramEnd: "a:" + end, gramStrict: strictArticle,
+				kinds: kindSQL, tier: tier, nameRank: nameRank, where: where, args: slices.Clone(args),
+			},
+		)
+	}
 	var exactWhere string
 	var exactArgs []any
 	whole := len(query.words) == 1 || len(query.words[len(query.words)-1]) >= 3
 	if !whole {
-		exactWhere = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=?)"
+		exactWhere = "EXISTS (SELECT 1 FROM catalog_search_lexemes n WHERE n.key=p.key AND n.field<4 AND n.words=? LIMIT 1 OFFSET 0)"
 		exactArgs = append(exactArgs, strings.Join(query.words, " "))
 	}
 	add("n:"+query.join, postingExact, ExactTitleName, exactWhere, exactArgs...)
@@ -296,23 +450,20 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 			add("n:"+query.noArticle, postingNear, NearTitleName, "")
 		}
 	}
-	add("h:"+query.join, postingNameStart, UnmatchedTitleName, "")
+	addPrefix(query.join, whole, whole, postingNameStart, UnmatchedTitleName, "")
 	if query.noArticle != "" {
-		add("h:"+query.noArticle, postingNameStart, UnmatchedTitleName, "")
+		addPrefix(query.noArticle, whole, false, postingNameStart, UnmatchedTitleName, "")
 	}
 	if query.yearless != nil {
 		add("n:"+query.yearless.join, postingNear, NearTitleName, "p.year=?", query.year)
 		add("n:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "p.year<>?", query.year)
-		add("h:"+query.yearless.join, postingWordStart, UnmatchedTitleName, "p.year=?", query.year)
+		addPrefix(query.yearless.join, true, false, postingWordStart, UnmatchedTitleName, "p.year=?", query.year)
 	}
 	terms, missingPrefix, err := c.storedTermArms(ctx, query, kindSQL, scoped)
 	if err != nil {
 		return nil, err
 	}
 	arms = append(arms, terms...)
-	if len(query.words) == 1 && len(query.runes) < storedInfixRunes {
-		arms = consolidateSingleTermPostings(query, arms)
-	}
 	if relaxed := query.relax(); relaxed != nil && (len(terms) == 0 || missingPrefix) {
 		hasMatch := len(terms) > 0
 		if hasMatch {
@@ -339,66 +490,82 @@ func (c *Catalog) storedPostingArms(ctx context.Context, query searchQuery, type
 	if slices.Contains(types, core.TypeMovie) && len([]rune(query.join)) >= 3 {
 		// Franchise names share the lexeme writer and impact ladder, but
 		// their indexed posting addresses a collection of related movies.
-		arms = append(arms,
-			storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear, franchise: true},
-			storedPostingArm{gram: "f:h:" + query.join, kinds: "'movie'", tier: postingNameStart, franchise: true})
+		arms = append(arms, storedPostingArm{gram: "f:n:" + query.join, kinds: "'movie'", tier: postingNear, franchise: true})
+		if len([]rune(query.join)) <= storedShortPrefixRunes {
+			arms = append(arms, storedPostingArm{gram: "f:h:" + query.join, kinds: "'movie'", tier: postingNameStart, franchise: true})
+		} else {
+			arms = append(arms, storedPostingArm{
+				gram: "f:n:" + query.join, gramEnd: "f:n:" + nextSearchPrefix(query.join), gramStrict: true,
+				kinds: "'movie'", tier: postingNameStart, franchise: true,
+			})
+		}
 	}
 	return arms, nil
 }
 
 // Merge exact, article, title-prefix and word-prefix hits into their one
-// stored range. The infix and other sources contribute only where that
-// coverage does not already hold the title.
+// stored coverage range for counting. Optional sources contribute only where
+// that coverage does not already hold the title.
 func consolidateSingleTermPostings(query searchQuery, arms []storedPostingArm) []storedPostingArm {
 	if len(query.words) != 1 || len(arms) == 0 {
 		return arms
 	}
-	kinds := arms[0].kinds
+	var kinds string
+	for _, arm := range arms {
+		if arm.coverage {
+			return arms
+		}
+		if kinds == "" {
+			kinds = arm.kinds
+		}
+	}
+	coverageGram := "v:" + query.join
+	short := len(query.runes) <= storedShortPrefixRunes
+	if short {
+		coverageGram = "w:" + query.join
+	}
 	extra := make([]storedPostingArm, 0, len(arms))
 	for _, arm := range arms {
 		switch {
-		case strings.HasPrefix(arm.gram, "g:"):
-			arm.where += " AND NOT " + postingExists("?", "p.key")
-			arm.args = append(slices.Clone(arm.args), "s:"+query.join)
+		case arm.franchise, strings.HasPrefix(arm.gram, "u:"), arm.tier == postingCorrection:
 			extra = append(extra, arm)
-		case arm.franchise, strings.HasPrefix(arm.gram, "u:"), strings.HasPrefix(arm.gram, "v:"):
+		case !short && arm.tier == postingWordStart && arm.gram != coverageGram:
+			// Strict vocabulary extensions (for example v:alphabet for "alpha").
+			extra = append(extra, arm)
+		case !short && arm.gramEnd != "" && (strings.HasPrefix(arm.gram, "n:") || strings.HasPrefix(arm.gram, "a:")):
+			// Multi-word joined prefixes not already covered by v:<word>.
+			if arm.where != "" {
+				arm.where += " AND NOT " + postingExists("?", "p.key")
+			} else {
+				arm.where = "NOT " + postingExists("?", "p.key")
+			}
+			arm.args = append(slices.Clone(arm.args), coverageGram)
 			extra = append(extra, arm)
 		}
 	}
-	return append(extra, storedPostingArm{gram: "s:" + query.join, kinds: kinds, coverage: true})
+	return append(extra, storedPostingArm{gram: coverageGram, kinds: kinds, coverage: true})
 }
+
+const liveSearchImpactSQL = "ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)"
 
 func storedPostingRank(arm storedPostingArm) (string, string) {
 	base := [...]string{"1.0", "0.96", "0.84", "0.72", "0.57", "0.50"}
 	tier := min(arm.tier, len(base)-1)
-	offset := "+p.impact"
-	if arm.franchise {
-		offset = "+ether_search_impact(CAST(t.popularity AS DOUBLE PRECISION),t.vote_count)"
-	}
-	return fmt.Sprint(arm.nameRank), base[tier] + offset
+	return fmt.Sprint(arm.nameRank), base[tier] + "+" + liveSearchImpactSQL
 }
 
-// Each arm has at most one posting per title. Taking the requested prefix
-// from every ordered range still includes the global prefix after merging
-// the ranges and picking one rank per title.
+// Each arm has at most one posting per title (or is deduplicated by key).
+// Postings are ordered by coarse quantized band DESC; when taking a top-K
+// prefix, exact-gram arms stop at the K-th admitted candidate's boundary band
+// and compute exact live scores from catalog_titles across that boundary band.
 func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleArgs []any, prefix int, count bool) storedLexemeRankSource {
 	var chunks []string
 	var args []any
-	var wordStart *storedPostingArm
-	if count {
-		for i := range arms {
-			if strings.HasPrefix(arms[i].gram, "w:") && arms[i].tier == postingWordStart {
-				wordStart = &arms[i]
-				break
-			}
-		}
-	}
-	for i, arm := range arms {
+	for _, arm := range arms {
 		name, score := storedPostingRank(arm)
-		var rankArgs []any
 		if arm.coverage {
 			name = "CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END"
-			score = "(CASE p.tier WHEN 0 THEN 1.0 WHEN 1 THEN 0.96 WHEN 2 THEN 0.84 WHEN 3 THEN 0.72 ELSE 0.57 END)+p.impact"
+			score = "(CASE p.tier WHEN 0 THEN 1.0 WHEN 1 THEN 0.96 WHEN 2 THEN 0.84 WHEN 3 THEN 0.72 ELSE 0.57 END)+" + liveSearchImpactSQL
 		}
 		if count {
 			// Only these confidence classes are used by the count.
@@ -409,11 +576,6 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 			case arm.tier <= postingNameStart:
 				score = "1.0"
 			}
-		}
-		// A word-start arm already emits these titles. Attach any exact
-		// or prefix evidence to that row with covering-index probes.
-		if wordStart == &arms[i] {
-			name, score, rankArgs = postingCountEvidence(arms)
 		}
 		join, key, kind := " JOIN catalog_titles t ON t.key=p.key", "t.key", "p.kind"
 		if count {
@@ -430,33 +592,39 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 				kind = "t.type"
 			}
 		}
-		where := []string{"p.gram=?", kind + " IN (" + arm.kinds + ")"}
+		gramPred, gramBind := arm.gramWhere("p")
+		tailWhere := []string{kind + " IN (" + arm.kinds + ")"}
+		var tailArgs []any
 		if !count {
-			where = append(where, "t.adult=0", searchWithoutAlias("t.key"))
+			tailWhere = append(tailWhere, "t.adult=0", searchWithoutAlias("t.key"))
 		}
-		args = append(args, rankArgs...)
-		args = append(args, arm.gram)
 		if arm.where != "" {
-			where = append(where, arm.where)
-			args = append(args, arm.args...)
-		}
-		if wordStart != nil && directNamePosting(arm) {
-			covered, bind := countPostingProbe(*wordStart)
-			where = append(where, "NOT "+covered)
-			args = append(args, bind...)
+			tailWhere = append(tailWhere, arm.where)
+			tailArgs = append(tailArgs, arm.args...)
 		}
 		if visible != "" {
-			where = append(where, visible)
-			args = append(args, visibleArgs...)
+			tailWhere = append(tailWhere, visible)
+			tailArgs = append(tailArgs, visibleArgs...)
 		}
+		tailSQL := strings.Join(tailWhere, " AND ")
+
+		whereSQL := gramPred + " AND " + tailSQL
+		args = append(args, gramBind...)
+		if !count && prefix > 0 && arm.gramEnd == "" && !arm.franchise {
+			cutoffSQL := "COALESCE((SELECT p.band FROM catalog_search_postings p" + join +
+				" WHERE " + gramPred + " AND " + tailSQL +
+				" ORDER BY p.band DESC LIMIT 1 OFFSET ?),0)"
+			whereSQL = gramPred + " AND p.band>=" + cutoffSQL + " AND " + tailSQL
+			args = append(args, gramBind...)
+			args = append(args, tailArgs...)
+			args = append(args, max(0, prefix-1))
+		}
+		args = append(args, tailArgs...)
+
 		selectSQL := "SELECT " + key + " AS key," + name + " AS name_rank," + score + " AS score FROM catalog_search_postings p" +
-			join + " WHERE " + strings.Join(where, " AND ")
+			join + " WHERE " + whereSQL
 		if !count && prefix > 0 {
-			orderBy := "p.tier,p.impact DESC,p.popularity DESC,p.key"
-			if arm.franchise {
-				orderBy = "score DESC,t.popularity DESC,t.key"
-			}
-			selectSQL += " ORDER BY " + orderBy + " LIMIT ?"
+			selectSQL += " ORDER BY score DESC,t.popularity DESC,t.key LIMIT ?"
 			args = append(args, prefix)
 		}
 		chunks = append(chunks, "SELECT * FROM ("+selectSQL+") AS posting_range")
@@ -465,46 +633,6 @@ func renderStoredPostingRanks(arms []storedPostingArm, visible string, visibleAr
 		return storedLexemeRankSource{}
 	}
 	return storedLexemeRankSource{sql: strings.Join(chunks, " UNION ALL "), args: args}
-}
-
-func directNamePosting(arm storedPostingArm) bool {
-	return !arm.franchise && arm.tier <= postingNameStart
-}
-
-// Conditions built for p.key still point to the current document. The
-// year-specific arms compare the correlated posting's stored year.
-func countPostingProbe(arm storedPostingArm) (string, []any) {
-	where := "candidate.key=p.key AND candidate.gram=? AND candidate.kind IN (" + arm.kinds + ")"
-	if arm.where != "" {
-		where += " AND (" + arm.where + ")"
-	}
-	return "EXISTS(SELECT 1 FROM catalog_search_postings candidate WHERE " + where + ")", append([]any{arm.gram}, arm.args...)
-}
-
-func postingCountEvidence(arms []storedPostingArm) (string, string, []any) {
-	var names, prefixes []string
-	var nameArgs, prefixArgs []any
-	for _, arm := range arms {
-		if !directNamePosting(arm) {
-			continue
-		}
-		probe, args := countPostingProbe(arm)
-		if arm.nameRank > 0 {
-			names = append(names, "WHEN "+probe+" THEN "+fmt.Sprint(arm.nameRank))
-			nameArgs = append(nameArgs, args...)
-		} else {
-			prefixes = append(prefixes, probe)
-			prefixArgs = append(prefixArgs, args...)
-		}
-	}
-	name, score := "0", "0.5"
-	if len(names) > 0 {
-		name = "CASE " + strings.Join(names, " ") + " ELSE 0 END"
-	}
-	if len(prefixes) > 0 {
-		score = "CASE WHEN " + strings.Join(prefixes, " OR ") + " THEN 1.0 ELSE 0.5 END"
-	}
-	return name, score, append(nameArgs, prefixArgs...)
 }
 
 func (source storedLexemeRankSource) groupTitles() storedLexemeRankSource {

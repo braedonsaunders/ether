@@ -27,13 +27,13 @@ func franchiseLexemeRows(where string) string {
 }
 
 func lexemeInsertSQL(titles, alternatives, collation string) string {
-	franchises := franchiseLexemeRows("EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (" + titles + "))")
+	franchises := franchiseLexemeRows("EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (" + titles + ") LIMIT 1 OFFSET 0)")
 	return insertLexemeRows(titleLexemeRows(titles)+" UNION ALL "+alternateLexemeRows(alternatives)+" UNION ALL "+franchises, collation)
 }
 
 func postingSortFactsChanged() string {
 	return "OLD.year<>NEW.year OR " + searchPostingUndated("OLD") + "<>" + searchPostingUndated("NEW") +
-		" OR " + searchPostingBand("OLD") + "<>" + searchPostingBand("NEW")
+		" OR " + searchImpactBand("OLD") + "<>" + searchImpactBand("NEW")
 }
 
 func sqliteLexiconTriggers() string {
@@ -103,7 +103,7 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_posting_title_impact
  AFTER UPDATE OF popularity,vote_count,year,released_ts,release_epoch,manual_type ON catalog_titles
  WHEN ` + postingSortFactsChanged() + `
  BEGIN
- UPDATE catalog_search_postings SET band=` + searchPostingBand("NEW") + `,
+ UPDATE catalog_search_postings SET band=` + searchImpactBand("NEW") + `,
  year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_alias_insert AFTER INSERT ON catalog_identity_alias BEGIN
@@ -210,7 +210,7 @@ CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELET
 
 CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
- UPDATE catalog_search_postings SET band=` + searchPostingBand("NEW") + `,
+ UPDATE catalog_search_postings SET band=` + searchImpactBand("NEW") + `,
  year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
  RETURN NULL;
 END $$;
