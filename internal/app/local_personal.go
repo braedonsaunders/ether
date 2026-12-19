@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -591,7 +592,9 @@ func (a *App) cachedOrLocalPersonalGet(ctx context.Context, key core.RatingKey) 
 
 func (a *App) cachedTitleViewer(ctx context.Context) (*core.User, error) {
 	if id := core.CatalogViewerID(ctx); id > 0 && a.users != nil {
-		return reqmemo.Do(ctx, fmt.Sprintf("app:cached-title-viewer:%d", id), func() (*core.User, error) {
+		// Same key as experience.Service.viewer: both resolve the viewer
+		// through experienceViewer, so one request reads auth_users once.
+		return reqmemo.Do(ctx, "experience:active:"+strconv.FormatInt(id, 10), func() (*core.User, error) {
 			return a.experienceViewer(ctx, id)
 		})
 	}

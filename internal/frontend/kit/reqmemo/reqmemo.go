@@ -10,6 +10,7 @@ package reqmemo
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -45,6 +46,23 @@ func PageSnapshot(ctx context.Context) bool {
 type memo struct {
 	mu sync.Mutex
 	m  map[string]entry
+	// inflight holds the load running for a key, so concurrent callers of
+	// one request (a list page fanning out over its items) wait for that
+	// one load instead of each running it.
+	inflight map[string]*call
+}
+
+// call is one load shared by every caller that asks for its key while it
+// runs. done closes when the load ends; v and err are set before that.
+type call struct {
+	done chan struct{}
+	v    any
+	err  error
+	// panicked marks a load that panicked: waiters load for themselves.
+	panicked bool
+	// forgotten marks a load a writer invalidated while it ran: its value
+	// may predate the write, so it is not remembered.
+	forgotten bool
 }
 
 // With attaches an empty memo to ctx.
@@ -52,7 +70,7 @@ func With(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return context.WithValue(ctx, memoKey{}, &memo{m: map[string]entry{}})
+	return context.WithValue(ctx, memoKey{}, &memo{m: map[string]entry{}, inflight: map[string]*call{}})
 }
 
 func fromContext(ctx context.Context) *memo {
@@ -79,35 +97,96 @@ func Lookup[T any](ctx context.Context, key string) (T, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e, ok := m.m[key]; ok && (PageSnapshot(ctx) || time.Since(e.at) < ttl) {
-		return e.v.(T), true
+		return as[T](e.v), true
 	}
 	return zero, false
 }
 
 // Do returns the memoized value for key, or loads, remembers and returns it.
-// A failed load is not remembered. Callers must not change a returned value
-// that other callers share (copy slices and maps before changing them).
+// Concurrent callers of one request share a load already running for key:
+// they wait for it and get its result. A failed load is not remembered.
+// Callers must not change a returned value that other callers share (copy
+// slices and maps before changing them).
 func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {
 	m := fromContext(ctx)
 	if m == nil {
 		return load()
 	}
-	m.mu.Lock()
-	if e, ok := m.m[key]; ok && (PageSnapshot(ctx) || time.Since(e.at) < ttl) {
+	snapshot := PageSnapshot(ctx)
+	for {
+		m.mu.Lock()
+		if e, ok := m.m[key]; ok && (snapshot || time.Since(e.at) < ttl) {
+			m.mu.Unlock()
+			return as[T](e.v), nil
+		}
+		if c, ok := m.inflight[key]; ok {
+			m.mu.Unlock()
+			if v, err, ok := wait[T](ctx, c); ok {
+				return v, err
+			}
+			// The shared load panicked, or ended with its own caller's
+			// cancellation while this caller can still read: load again.
+			continue
+		}
+		c := &call{done: make(chan struct{})}
+		if m.inflight == nil {
+			m.inflight = map[string]*call{}
+		}
+		m.inflight[key] = c
 		m.mu.Unlock()
-		return e.v.(T), nil
+		return lead(m, key, c, load)
 	}
-	m.mu.Unlock()
-	v, err := load()
-	if err != nil {
-		return v, err
+}
+
+// lead runs load for every caller waiting on c and remembers a success.
+func lead[T any](m *memo, key string, c *call, load func() (T, error)) (v T, err error) {
+	c.panicked = true
+	defer func() {
+		m.mu.Lock()
+		if m.inflight[key] == c {
+			delete(m.inflight, key)
+		}
+		if !c.panicked && err == nil && !c.forgotten && len(m.m) < 16384 {
+			m.m[key] = entry{v: v, at: time.Now()}
+		}
+		c.v, c.err = v, err
+		m.mu.Unlock()
+		close(c.done)
+	}()
+	v, err = load()
+	c.panicked = false
+	return v, err
+}
+
+// wait returns the result of the shared load c. ok is false when the
+// caller must load for itself: the load panicked, or failed only because
+// the context it ran under ended while this caller's context is live.
+func wait[T any](ctx context.Context, c *call) (v T, err error, ok bool) {
+	select {
+	case <-c.done:
+	case <-ctx.Done():
+		var zero T
+		return zero, ctx.Err(), true
 	}
-	m.mu.Lock()
-	if len(m.m) < 16384 {
-		m.m[key] = entry{v: v, at: time.Now()}
+	if c.panicked {
+		var zero T
+		return zero, nil, false
 	}
-	m.mu.Unlock()
-	return v, nil
+	if c.err != nil && (errors.Is(c.err, context.Canceled) || errors.Is(c.err, context.DeadlineExceeded)) && ctx.Err() == nil {
+		var zero T
+		return zero, nil, false
+	}
+	return as[T](c.v), c.err, true
+}
+
+// as asserts a stored value, letting a nil interface value through as the
+// zero T.
+func as[T any](v any) T {
+	if v == nil {
+		var zero T
+		return zero
+	}
+	return v.(T)
 }
 
 // Snapshot shares an in-flight load and its result across concurrent painters
@@ -143,6 +222,10 @@ func Forget(ctx context.Context, key string) {
 	if m := fromContext(ctx); m != nil {
 		m.mu.Lock()
 		delete(m.m, key)
+		if c, ok := m.inflight[key]; ok {
+			c.forgotten = true
+			delete(m.inflight, key)
+		}
 		m.mu.Unlock()
 	}
 }
@@ -154,6 +237,12 @@ func ForgetPrefix(ctx context.Context, prefix string) {
 		for k := range m.m {
 			if strings.HasPrefix(k, prefix) {
 				delete(m.m, k)
+			}
+		}
+		for k, c := range m.inflight {
+			if strings.HasPrefix(k, prefix) {
+				c.forgotten = true
+				delete(m.inflight, k)
 			}
 		}
 		m.mu.Unlock()
