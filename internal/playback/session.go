@@ -706,6 +706,9 @@ func (s *session) setViewerStateLocked(state string, now time.Time) {
 	} else {
 		s.pausedAt = time.Time{}
 		s.awayReleased = false
+		if state == "stopped" {
+			s.withdrawReadAheadGoalLocked() // before unpausing wakes the fill
+		}
 		s.setSourcePausedLocked(false)
 	}
 	s.viewerState = state

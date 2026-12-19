@@ -549,6 +549,20 @@ func (s *usenetObservedSource) SetReadAheadGoal(from, end int64) bool {
 	return ok && gs.SetReadAheadGoal(from, end)
 }
 
+// SetPlaybackPaused and ReleasePausedBuffers reach the engine's read-ahead,
+// which a goal extends.
+func (s *usenetObservedSource) SetPlaybackPaused(paused bool) {
+	if p, ok := s.MediaSource.(interface{ SetPlaybackPaused(bool) }); ok {
+		p.SetPlaybackPaused(paused)
+	}
+}
+
+func (s *usenetObservedSource) ReleasePausedBuffers() {
+	if r, ok := s.MediaSource.(interface{ ReleasePausedBuffers() }); ok {
+		r.ReleasePausedBuffers()
+	}
+}
+
 func (s *usenetObservedSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := s.MediaSource.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)

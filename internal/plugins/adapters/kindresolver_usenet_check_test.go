@@ -970,6 +970,8 @@ type richUsenetMediaSource struct {
 	analysisCalls  int
 	duration       time.Duration
 	goal           [2]int64
+	paused         []bool
+	released       int
 }
 
 func (s *richUsenetMediaSource) ReadAt(p []byte, _ int64) (int, error) { return len(p), nil }
@@ -999,6 +1001,9 @@ func (s *richUsenetMediaSource) SetReadAheadGoal(from, end int64) bool {
 	s.goal = [2]int64{from, end}
 	return true
 }
+
+func (s *richUsenetMediaSource) SetPlaybackPaused(p bool) { s.paused = append(s.paused, p) }
+func (s *richUsenetMediaSource) ReleasePausedBuffers()    { s.released++ }
 
 type archiveUsenetMediaSource struct {
 	*richUsenetMediaSource
@@ -1045,6 +1050,16 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	}
 	if !wrapped.(core.ReadAheadGoalSetter).SetReadAheadGoal(1, 2) || inner.goal != [2]int64{1, 2} {
 		t.Fatalf("read-ahead goal not forwarded: %v", inner.goal)
+	}
+	pausable := wrapped.(interface {
+		SetPlaybackPaused(bool)
+		ReleasePausedBuffers()
+	})
+	pausable.SetPlaybackPaused(true)
+	pausable.SetPlaybackPaused(false)
+	pausable.ReleasePausedBuffers()
+	if len(inner.paused) != 2 || !inner.paused[0] || inner.paused[1] || inner.released != 1 {
+		t.Fatalf("pause not forwarded: paused %v, released %d", inner.paused, inner.released)
 	}
 
 	// Archive volumes must also preserve SourceDeliveryReporter on child volumes.

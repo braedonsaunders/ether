@@ -85,19 +85,23 @@ type standbyState struct {
 // the media-sized window is not held in RAM. No startup waits on this.
 func (m *Manager) maintainReserve(s *session, position time.Duration, state string) {
 	if state != "playing" {
-		if state == "paused" || state == "stopped" {
-			s.reserve.stop()
+		switch state {
+		case "paused":
+			s.reserve.stop() // the source suspends its goal while paused
+		case "stopped":
+			s.stopReadAhead()
 		}
 		return
 	}
 	if !m.sessionCountsForLimit(s, m.now()) {
-		s.reserve.stop()
+		s.stopReadAhead()
 		return
 	}
 	version := m.reserveConfigVersion.Load()
 	config := m.config()
 	cfg := config.Cache
 	if m.deps.Cache == nil || cfg.Mode == "off" || cfg.PlaybackReadAhead() == 0 {
+		s.stopReadAhead()
 		return
 	}
 	g := s.current()
@@ -250,13 +254,14 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // playhead, and the source fills it in the background within the room its
 // cache can admit. It reports whether the source took the goal, in which
 // case no reserve runs for it. Nothing here reads or waits on the cache.
-// Outside direct play the goal is cleared and the reserve applies as before.
+// Outside direct play, and while an encoder session reads the same backend,
+// the goal is withdrawn and the reserve applies as before.
 func (m *Manager) publishReadAheadGoal(s *session, g *generation, duration, position, readAhead time.Duration) bool {
 	setter, ok := g.src.(core.ReadAheadGoalSetter)
 	if !ok {
 		return false
 	}
-	if !m.reserveDirectPlay(s) {
+	if !m.reserveDirectPlay(s) || m.encoderShares(g) {
 		setter.SetReadAheadGoal(0, 0)
 		return false
 	}
@@ -275,6 +280,41 @@ func directPlayGoal(tm TimeMap, duration, position, target time.Duration) (from,
 		return from, tm.Size
 	}
 	return from, max(from, tm.OffsetAt(position+target))
+}
+
+// encoderShares reports whether a session reads g's backend through an
+// encoder; the backend's one goal belongs to direct play alone.
+func (m *Manager) encoderShares(g *generation) bool {
+	m.mu.Lock()
+	sessions := make([]*session, 0, len(m.sessions))
+	for _, o := range m.sessions {
+		sessions = append(sessions, o)
+	}
+	m.mu.Unlock()
+	for _, o := range sessions {
+		if og := o.current(); og != nil && og.src == g.src && !m.reserveDirectPlay(o) {
+			return true
+		}
+	}
+	return false
+}
+
+// stopReadAhead stops the reserve and withdraws the source's direct-play
+// goal, with the work toward it.
+func (s *session) stopReadAhead() {
+	s.reserve.stop()
+	s.mu.Lock()
+	s.withdrawReadAheadGoalLocked()
+	s.mu.Unlock()
+}
+
+func (s *session) withdrawReadAheadGoalLocked() {
+	if s.cur == nil {
+		return
+	}
+	if setter, ok := s.cur.src.(core.ReadAheadGoalSetter); ok {
+		setter.SetReadAheadGoal(0, 0)
+	}
 }
 
 // reserveDirectPlay reports whether the viewer reads the source as it is: no

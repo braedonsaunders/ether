@@ -3,6 +3,8 @@ package playback
 import (
 	"context"
 	"math"
+	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -98,6 +100,24 @@ type goalEngine struct {
 	*fakeEngine
 	refuse bool
 	goals  chan goalCall
+
+	mu     sync.Mutex
+	events []string // goal, withdraw, pause, resume, release in order
+}
+
+func (e *goalEngine) note(ev string) {
+	e.mu.Lock()
+	e.events = append(e.events, ev)
+	e.mu.Unlock()
+}
+
+// takeEvents returns the events since the last call.
+func (e *goalEngine) takeEvents() []string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := e.events
+	e.events = nil
+	return out
 }
 
 func (e *goalEngine) Open(ctx context.Context, releaseID string, nzb []byte) (core.MediaSource, error) {
@@ -113,7 +133,22 @@ type goalFakeSource struct {
 	e *goalEngine
 }
 
+func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
+	if paused {
+		s.e.note("pause")
+	} else {
+		s.e.note("resume")
+	}
+}
+
+func (s *goalFakeSource) ReleasePausedBuffers() { s.e.note("release") }
+
 func (s *goalFakeSource) SetReadAheadGoal(from, end int64) bool {
+	if end > from {
+		s.e.note("goal")
+	} else {
+		s.e.note("withdraw")
+	}
 	select {
 	case s.e.goals <- goalCall{release: s.rel.ID, from: from, end: end, accepted: !s.e.refuse}:
 	default:
@@ -264,4 +299,69 @@ func TestDirectPlayGoalFollowsTheReadAheadAboveTheFloor(t *testing.T) {
 			t.Fatalf("%d min read-ahead: goal [%d, %d), want %d bytes from 100 MB", tc.minutes, g.from, g.end, tc.wantSize)
 		}
 	}
+}
+
+// The goal belongs to the direct-play session: a pause keeps it (the source
+// suspends), stop withdraws it before the source is woken, resume
+// republishes it, a change to an encoder withdraws it at once, and a
+// backend an encoder session also reads gets no goal.
+func TestDirectPlayGoalLifecycle(t *testing.T) {
+	has := func(evs []string, ev string) bool { return slices.Contains(evs, ev) }
+	t.Run("pause keeps the goal", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		ps := h.prepare(owner, movieKey, "pause")
+		h.m.PlaybackProgress(owner.ID, "pause", movieKey, 10*time.Second, "playing")
+		e.takeEvents()
+		h.m.PlaybackProgress(owner.ID, "pause", movieKey, 11*time.Second, "paused")
+		if evs := e.takeEvents(); !has(evs, "pause") || has(evs, "withdraw") {
+			t.Fatalf("events on pause %v, want the source paused and the goal kept", evs)
+		}
+		if reserveStarted(h, ps.ID) {
+			t.Fatal("a pause started the reserve")
+		}
+		h.m.PlaybackProgress(owner.ID, "pause", movieKey, 11*time.Second, "playing")
+		if evs := e.takeEvents(); !has(evs, "resume") || !has(evs, "goal") {
+			t.Fatalf("events on resume %v, want the source resumed and the goal published", evs)
+		}
+	})
+	t.Run("stop from pause withdraws before waking", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		h.prepare(owner, movieKey, "stop")
+		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 10*time.Second, "playing")
+		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 11*time.Second, "paused")
+		e.takeEvents()
+		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 11*time.Second, "stopped")
+		evs := e.takeEvents()
+		w, r := slices.Index(evs, "withdraw"), slices.Index(evs, "resume")
+		if w < 0 || r >= 0 && r < w || has(evs[w:], "goal") {
+			t.Fatalf("events on stop %v, want the goal withdrawn before any wake and not republished", evs)
+		}
+	})
+	t.Run("direct play then remux", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		ps := h.prepare(owner, movieKey, "switch")
+		h.m.PlaybackProgress(owner.ID, "switch", movieKey, 10*time.Second, "playing")
+		e.takeEvents()
+		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
+		if evs := e.takeEvents(); !has(evs, "withdraw") {
+			t.Fatalf("events on the change to remux %v, want the goal withdrawn at once", evs)
+		}
+	})
+	t.Run("a backend an encoder also reads", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		direct := h.prepare(owner, movieKey, "direct")
+		enc := h.prepare(owner, movieKey, "encoder")
+		if h.m.lookup(direct.ID).current().src != h.m.lookup(enc.ID).current().src {
+			t.Fatal("fixture: the two sessions do not share the backend")
+		}
+		h.m.SetDecision(enc.ID, core.Decision{Kind: core.DecisionRemux})
+		e.takeEvents()
+		h.m.PlaybackProgress(owner.ID, "direct", movieKey, 10*time.Second, "playing")
+		if evs := e.takeEvents(); has(evs, "goal") || !has(evs, "withdraw") {
+			t.Fatalf("events %v, want no goal on a backend an encoder reads", evs)
+		}
+		if !reserveStarted(h, direct.ID) {
+			t.Fatal("the direct session lost the reserve as well")
+		}
+	})
 }
