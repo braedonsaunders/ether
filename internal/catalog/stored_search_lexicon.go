@@ -34,6 +34,28 @@ CREATE TABLE IF NOT EXISTS catalog_search_lexicon_progress (
 INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1) ON CONFLICT(id) DO NOTHING;
 `
 
+// Pending queues hold the keys a writer without the per-connection
+// TEMP sync triggers changed (see sqliteLexiconPersistentTriggers).
+// catalog_search_lexicon_live is the always-empty persisted table a
+// live connection shadows with a one-row TEMP table.
+const storedLexiconPendingSchema = `
+CREATE TABLE IF NOT EXISTS catalog_search_lexicon_pending (
+	key BIGINT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS catalog_search_franchise_pending (
+	collection_id BIGINT PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS catalog_search_lexicon_live (
+	marker INTEGER
+);
+`
+
+var storedLexiconPendingTables = []string{
+	"catalog_search_lexicon_pending",
+	"catalog_search_franchise_pending",
+	"catalog_search_lexicon_live",
+}
+
 const storedLexiconCovering = `
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_fields ON catalog_search_lexemes(key,field,id);
 CREATE INDEX IF NOT EXISTS catalog_lexeme_key_words ON catalog_search_lexemes(key,field,words);
@@ -57,7 +79,18 @@ func init() {
 	store.Register(storedLexiconComponent, 1, "")
 	store.RegisterSQLiteChunks(storedLexiconComponent, 1, installSQLiteStoredLexiconChunk)
 	store.RegisterPostgresApply(storedLexiconComponent, 1, installPostgresStoredLexicon)
+	// Version 2 makes the SQLite schema rollback-safe: the version-1
+	// persisted triggers called app-registered functions, so a
+	// rolled-back binary or the stock sqlite3 CLI could no longer write
+	// catalogue rows. PostgreSQL keeps its functions inside the
+	// database and needs no change.
+	store.Register(storedLexiconComponent, 2, "")
+	store.RegisterSQLiteChunks(storedLexiconComponent, 2, installSQLiteStoredLexiconRollbackChunk)
+	store.RegisterSQLiteSessionSetup(installSQLiteStoredLexiconSession)
 	for _, table := range storedLexiconRestoreTables {
+		store.RegisterLocalTable(table)
+	}
+	for _, table := range storedLexiconPendingTables {
 		store.RegisterLocalTable(table)
 	}
 	store.RegisterRestore(storedLexiconComponent, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
@@ -70,6 +103,8 @@ func init() {
 				DELETE FROM catalog_search_franchise_members;
 				DELETE FROM catalog_search_frequency;
 				DELETE FROM catalog_search_lexemes;
+				DELETE FROM catalog_search_lexicon_pending;
+				DELETE FROM catalog_search_franchise_pending;
 				INSERT INTO catalog_search_lexicon_progress(id,last_key,pending) VALUES(1,0,1)
 				ON CONFLICT(id) DO UPDATE SET last_key=excluded.last_key,pending=excluded.pending`); err != nil {
 				return err
@@ -129,7 +164,7 @@ func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error 
 
 func installSQLiteStoredLexiconChunk(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
 	if cursor == "" {
-		_, err := tx.ExecContext(ctx, storedLexiconSchema+storedSearchPostingSchema+storedSearchPostingIndexes+sqliteStoredPostingTriggers+sqliteLexiconTriggers())
+		_, err := tx.ExecContext(ctx, storedLexiconSchema+storedLexiconPendingSchema+storedSearchPostingSchema+storedSearchPostingIndexes+sqliteStoredPostingTriggers+sqliteLexiconPersistentTriggers())
 		return "ready", false, err
 	}
 	done, err := fillStoredLexiconBatch(ctx, tx, store.SQLite)
@@ -139,6 +174,184 @@ func installSQLiteStoredLexiconChunk(ctx context.Context, tx *sql.Tx, cursor str
 	var last string
 	err = tx.QueryRowContext(ctx, "SELECT last_key FROM catalog_search_lexicon_progress WHERE id=1").Scan(&last)
 	return last, false, err
+}
+
+// installSQLiteStoredLexiconRollbackChunk (version 2) replaces the
+// version-1 persisted triggers, whose bodies called app-registered
+// functions, with pure-SQL invalidation triggers and pending queues.
+// Synchronous maintenance moves to per-connection TEMP triggers.
+func installSQLiteStoredLexiconRollbackChunk(ctx context.Context, tx *sql.Tx, _ string) (string, bool, error) {
+	_, err := tx.ExecContext(ctx, sqliteLexiconLegacyTriggerDrops+storedLexiconPendingSchema+sqliteStoredPostingTriggers+sqliteLexiconPersistentTriggers())
+	return "", err == nil, err
+}
+
+// installSQLiteStoredLexiconSession installs this connection's TEMP
+// sync triggers and its one-row TEMP live marker. It reports not-ready
+// until the lexicon tables exist, so connections opened before the
+// migration (or to other SQLite databases) stay untouched.
+func installSQLiteStoredLexiconSession(ctx context.Context, session store.SQLiteSession) (bool, error) {
+	ready, err := session.QueryBoolContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_search_lexicon_pending')
+		AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_search_lexemes')
+		AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_titles')`)
+	if err != nil || !ready {
+		return ready, err
+	}
+	err = session.ExecContext(ctx, `
+CREATE TEMP TABLE IF NOT EXISTS catalog_search_lexicon_live(marker INTEGER);
+INSERT INTO catalog_search_lexicon_live(marker) SELECT 1 WHERE NOT EXISTS (SELECT 1 FROM catalog_search_lexicon_live);
+`+sqliteLexiconTempTriggers()+sqliteTempSpellingTrigger)
+	return err == nil, err
+}
+
+func int64KeyArgs(keys []int64) []any {
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = key
+	}
+	return args
+}
+
+func repeatInt64KeyArgs(keys []int64, times int) []any {
+	args := make([]any, 0, len(keys)*times)
+	for range times {
+		for _, key := range keys {
+			args = append(args, key)
+		}
+	}
+	return args
+}
+
+// drainSQLiteStoredLexiconPending rebuilds the stored rows for keys a
+// writer without the TEMP sync triggers queued (a rolled-back binary,
+// the stock sqlite3 CLI, or a connection opened outside store). Each
+// batch of pending keys commits its lexemes, postings and queue
+// deletions together, so a restart resumes from the queue.
+func drainSQLiteStoredLexiconPending(ctx context.Context, db *sql.DB) error {
+	if store.DialectOf(db) != store.SQLite {
+		return nil
+	}
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='catalog_search_lexicon_pending')`).Scan(&exists); err != nil || !exists {
+		return err
+	}
+	for {
+		done, err := drainSQLiteStoredLexiconPendingBatch(ctx, db)
+		if err != nil || done {
+			return err
+		}
+		if _, err := store.TruncateWAL(ctx, db, 0); err != nil {
+			return err
+		}
+	}
+}
+
+func drainSQLiteStoredLexiconPendingBatch(ctx context.Context, db *sql.DB) (bool, error) {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	readKeys := func(query string) ([]int64, error) {
+		rows, err := tx.QueryContext(ctx, query, storedLexiconBatch)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var keys []int64
+		for rows.Next() {
+			var key int64
+			if err := rows.Scan(&key); err != nil {
+				return nil, err
+			}
+			keys = append(keys, key)
+		}
+		return keys, rows.Err()
+	}
+	keys, err := readKeys("SELECT key FROM catalog_search_lexicon_pending ORDER BY key LIMIT ?")
+	if err != nil {
+		return false, err
+	}
+	franchises, err := readKeys("SELECT collection_id FROM catalog_search_franchise_pending ORDER BY collection_id LIMIT ?")
+	if err != nil {
+		return false, err
+	}
+	if len(keys) == 0 && len(franchises) == 0 {
+		return true, nil
+	}
+	franchiseSet := make(map[int64]bool, len(franchises))
+	for _, id := range franchises {
+		franchiseSet[id] = true
+	}
+	if len(keys) > 0 {
+		ph := placeholders(len(keys))
+		if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_search_lexemes WHERE field<>5 AND key IN ("+ph+")", int64KeyArgs(keys)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, lexemeInsertSQL("t.key IN ("+ph+")", "a.key IN ("+ph+")", ""), repeatInt64KeyArgs(keys, 3)...); err != nil {
+			return false, err
+		}
+		deleteSQL, insertSQL := storedPostingsRebuildSQL(" IN ("+ph+")", false, false)
+		if _, err := tx.ExecContext(ctx, deleteSQL, repeatInt64KeyArgs(keys, 2)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL, int64KeyArgs(keys)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_search_spellings(signature,word)
+			SELECT signature.value,substr(p.gram,3) FROM catalog_search_postings p
+			CROSS JOIN json_each(ether_lexeme_signatures(substr(p.gram,3))) AS signature
+			WHERE p.key IN (`+ph+`) AND substr(p.gram,1,2)='v:' AND length(p.gram) BETWEEN 5 AND 22
+			ON CONFLICT(signature,word) DO NOTHING`, int64KeyArgs(keys)...); err != nil {
+			return false, err
+		}
+		rows, err := tx.QueryContext(ctx, "SELECT DISTINCT collection_id FROM catalog_titles WHERE key IN ("+ph+") AND collection_id>0", int64KeyArgs(keys)...)
+		if err != nil {
+			return false, err
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return false, err
+			}
+			if !franchiseSet[id] {
+				franchiseSet[id] = true
+				franchises = append(franchises, id)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return false, err
+		}
+		if err := rows.Close(); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_search_lexicon_pending WHERE key IN ("+ph+")", int64KeyArgs(keys)...); err != nil {
+			return false, err
+		}
+	}
+	if len(franchises) > 0 {
+		ph := placeholders(len(franchises))
+		queued := franchises[:min(len(franchises), storedLexiconBatch)]
+		queuedPH := placeholders(len(queued))
+		if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_search_lexemes WHERE field=5 AND key IN ("+queuedPH+")", int64KeyArgs(queued)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, insertLexemeRows(franchiseLexemeRows("f.collection_id IN ("+queuedPH+")"), ""), int64KeyArgs(queued)...); err != nil {
+			return false, err
+		}
+		deleteSQL, insertSQL := storedPostingsRebuildSQL(" IN ("+ph+")", true, false)
+		if _, err := tx.ExecContext(ctx, deleteSQL, repeatInt64KeyArgs(franchises, 2)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, insertSQL, int64KeyArgs(franchises)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_search_franchise_pending WHERE collection_id IN ("+queuedPH+")", int64KeyArgs(queued)...); err != nil {
+			return false, err
+		}
+	}
+	return false, tx.Commit()
 }
 
 func installPostgresStoredLexicon(ctx context.Context, tx *sql.Tx) error {

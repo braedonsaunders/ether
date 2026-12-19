@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 )
 
@@ -14,19 +13,23 @@ func migrateSQLiteChunks(ctx context.Context, db *sql.DB, m migration) error {
 		return err
 	}
 	gate := gateOfDB(ctx, db)
-	path, _ := sqlitePath(ctx, db)
 	for {
 		gate.extendMaintenance(time.Now().Add(maintenanceHold))
 		done, err := migrateSQLiteChunk(ctx, db, m)
 		if err != nil {
 			return err
 		}
-		if path != "" {
-			if st, err := os.Stat(path + "-wal"); err == nil && st.Size() > journalSizeLimit {
-				if _, err := TruncateWAL(ctx, db, 0); err != nil {
-					return err
-				}
-			}
+		// wal_autocheckpoint is off and the maintenance hold keeps the
+		// background checkpoint out, so an uncheckpointed backfill's WAL
+		// would grow by every chunk it writes; later chunks then read
+		// through ever-longer WAL frame chains and the whole migration
+		// turns quadratic. TruncateWAL self-gates on journalSizeLimit,
+		// runs after the chunk transaction has committed, and gives up
+		// at once (wait 0) if a reader still holds an older snapshot,
+		// so it can neither lose committed work nor starve readers;
+		// the next chunk retries it.
+		if _, err := TruncateWAL(ctx, db, 0); err != nil {
+			return err
 		}
 		if done {
 			return nil

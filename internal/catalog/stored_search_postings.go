@@ -345,13 +345,6 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_insert AFTER INSERT ON cata
   seasons=catalog_search_frequency.seasons+excluded.seasons,episodes=catalog_search_frequency.episodes+excluded.episodes,
   undated_movies=catalog_search_frequency.undated_movies+excluded.undated_movies,
   undated_shows=catalog_search_frequency.undated_shows+excluded.undated_shows;
- INSERT INTO catalog_search_spellings(signature,word)
- SELECT signature.value,substr(NEW.gram,3)
- FROM json_each(CASE WHEN substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
-  AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
-  THEN ether_lexeme_signatures(substr(NEW.gram,3)) ELSE '[]' END) AS signature
- WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
- ON CONFLICT(signature,word) DO NOTHING;
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_postings_delete AFTER DELETE ON catalog_search_postings BEGIN
  UPDATE catalog_search_frequency SET documents=documents-1,
@@ -376,6 +369,23 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_postings_change_kind AFTER UPDATE OF
   undated_movies=undated_movies+CASE WHEN NEW.kind='movie' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='movie' THEN OLD.undated ELSE 0 END,
   undated_shows=undated_shows+CASE WHEN NEW.kind='show' THEN NEW.undated ELSE 0 END-CASE WHEN OLD.kind='show' THEN OLD.undated ELSE 0 END
  WHERE gram=NEW.gram;
+END;
+`
+
+// Spelling signatures need ether_lexeme_signatures, a function only this
+// process registers, so this trigger is installed per connection as a
+// TEMP trigger and never persisted in the file schema. The CASE keeps
+// the Go signature computation for first-document grams only; the
+// persisted frequency triggers above stay pure SQL.
+const sqliteTempSpellingTrigger = `
+CREATE TEMP TRIGGER IF NOT EXISTS catalog_search_spellings_insert AFTER INSERT ON catalog_search_postings BEGIN
+ INSERT INTO catalog_search_spellings(signature,word)
+ SELECT signature.value,substr(NEW.gram,3)
+ FROM json_each(CASE WHEN substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
+  AND (SELECT documents FROM catalog_search_frequency WHERE gram=NEW.gram)=1
+  THEN ether_lexeme_signatures(substr(NEW.gram,3)) ELSE '[]' END) AS signature
+ WHERE substr(NEW.gram,1,2)='v:' AND length(NEW.gram) BETWEEN 5 AND 22
+ ON CONFLICT(signature,word) DO NOTHING;
 END;
 `
 

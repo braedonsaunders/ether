@@ -729,6 +729,13 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 			return nil, err
 		}
 		c.clientSortPending.Store(!applied)
+		// Rebuild stored search rows for any catalogue writes made
+		// while this process (and its per-connection sync triggers)
+		// was not the writer: a rollback, the stock sqlite3 CLI, or a
+		// repair session. The persisted triggers queued those keys.
+		if err := drainSQLiteStoredLexiconPending(ctx, db); err != nil {
+			return nil, err
+		}
 	}
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)

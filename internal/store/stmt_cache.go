@@ -37,7 +37,11 @@ func (d *stmtDriver) Open(name string) (driver.Conn, error) {
 	if err != nil {
 		return nil, gate.observeIO(err)
 	}
-	return &stmtConn{inner: inner, free: map[string][]driver.Stmt{}, gate: gate}, nil
+	conn := &stmtConn{inner: inner, free: map[string][]driver.Stmt{}, gate: gate}
+	// A brand-new connection gets no ResetSession before its first use,
+	// so attempt session setup now; ResetSession retries until ready.
+	conn.sessionReady = runSQLiteSessionSetups(context.Background(), inner)
+	return conn, nil
 }
 
 const stmtPoolCap = 4
@@ -79,6 +83,9 @@ type stmtConn struct {
 	// holds it. database/sql uses a connection from one goroutine at a time.
 	gate *writeGate
 	inTx bool
+	// sessionReady records that the registered SQLite session setups
+	// have installed their connection-local state on inner.
+	sessionReady bool
 }
 
 func (c *stmtConn) endTx() {
@@ -339,7 +346,12 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 
 func (c *stmtConn) ResetSession(ctx context.Context) error {
 	if reset, ok := c.inner.(driver.SessionResetter); ok {
-		return c.observeIO(reset.ResetSession(ctx))
+		if err := c.observeIO(reset.ResetSession(ctx)); err != nil {
+			return err
+		}
+	}
+	if !c.sessionReady {
+		c.sessionReady = runSQLiteSessionSetups(ctx, c.inner)
 	}
 	return nil
 }
