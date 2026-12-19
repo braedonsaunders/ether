@@ -283,7 +283,7 @@ export function TitleEpisodes({
                 .join(" · ")}
             </p>
           </div>
-          {season != null ? <ArrMonitorButtons arr={arr} season={season} /> : null}
+          <ArrMonitorButtons arr={arr} childKey={current.key} />
           {season != null &&
           (current.aired > 0 ||
             (episodes.data ?? []).some((e) => {
@@ -403,7 +403,7 @@ export function TitleEpisodes({
                         ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <ArrMonitorButtons arr={arr} season={e.season} episode={e.episode} />
+                        <ArrMonitorButtons arr={arr} childKey={e.key} />
                         <Button
                           size="sm"
                           variant="outline"

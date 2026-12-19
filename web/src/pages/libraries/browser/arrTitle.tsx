@@ -20,8 +20,7 @@ interface ArrFact {
   fileIssue?: "mapping" | "unknown" | "unreachable";
   profile?: string;
   tags?: string[];
-  seasons?: { seasonNumber: number; monitored: boolean }[];
-  episodes?: { seasonNumber: number; episodeNumber: number; monitored: boolean }[];
+  monitoring?: Record<string, boolean>;
 }
 
 export function useArrTitle(titleKey?: string) {
@@ -42,7 +41,7 @@ export function useArrTitle(titleKey?: string) {
     busy,
     async apply(
       connection: string,
-      options?: { season: number; episode?: number; monitored: boolean },
+      options?: { childKey: string; monitored: boolean },
     ) {
       setBusy(true);
       try {
@@ -118,23 +117,16 @@ export function ArrTitleFacts({ arr }: { arr: ArrTitle }) {
 
 export function ArrMonitorButtons({
   arr,
-  season,
-  episode,
+  childKey,
 }: {
   arr?: ArrTitle;
-  season: number;
-  episode?: number;
+  childKey: string;
 }) {
   return arr?.facts
     .filter((fact) => fact.kind === "sonarr" && fact.member && fact.writable)
     .map((fact) => {
-      const current =
-        episode == null
-          ? fact.seasons?.find((row) => row.seasonNumber === season)
-          : fact.episodes?.find(
-              (row) => row.seasonNumber === season && row.episodeNumber === episode,
-            );
-      if (!current) return null;
+      const current = fact.monitoring?.[childKey];
+      if (current == null) return null;
       return (
         <Button
           key={fact.connection}
@@ -142,10 +134,10 @@ export function ArrMonitorButtons({
           variant="outline"
           disabled={arr.busy}
           onClick={() =>
-            void arr.apply(fact.connection, { season, episode, monitored: !current.monitored })
+            void arr.apply(fact.connection, { childKey, monitored: !current })
           }
         >
-          {current.monitored
+          {current
             ? t("Stop monitoring in {name}", { name: fact.name })
             : t("Monitor in {name}", { name: fact.name })}
         </Button>

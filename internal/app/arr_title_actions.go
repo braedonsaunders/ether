@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -39,26 +40,86 @@ func (c *librariesConsole) arrOptions(w http.ResponseWriter, r *http.Request) {
 type arrTitleRequest struct {
 	TitleKey   string `json:"titleKey"`
 	Connection string `json:"connection"`
+	ChildKey   string `json:"childKey,omitempty"`
 	Season     *int   `json:"season,omitempty"`
 	Episode    *int   `json:"episode,omitempty"`
 	Monitored  *bool  `json:"monitored,omitempty"`
 }
 
 type arrTitleFact struct {
-	Connection string                   `json:"connection"`
-	Name       string                   `json:"name"`
-	Kind       string                   `json:"kind"`
-	Writable   bool                     `json:"writable"`
-	CanAdd     bool                     `json:"canAdd"`
-	Member     bool                     `json:"member"`
-	Monitored  bool                     `json:"monitored"`
-	FileIssue  string                   `json:"fileIssue,omitempty"`
-	Libraries  []string                 `json:"libraries,omitempty"`
-	Downloaded bool                     `json:"downloaded"`
-	Profile    string                   `json:"profile,omitempty"`
-	Tags       []string                 `json:"tags,omitempty"`
-	Seasons    []collections.ArrSeason  `json:"seasons,omitempty"`
-	Episodes   []collections.ArrEpisode `json:"episodes,omitempty"`
+	Connection string          `json:"connection"`
+	Name       string          `json:"name"`
+	Kind       string          `json:"kind"`
+	Writable   bool            `json:"writable"`
+	CanAdd     bool            `json:"canAdd"`
+	Member     bool            `json:"member"`
+	Monitored  bool            `json:"monitored"`
+	FileIssue  string          `json:"fileIssue,omitempty"`
+	Libraries  []string        `json:"libraries,omitempty"`
+	Downloaded bool            `json:"downloaded"`
+	Profile    string          `json:"profile,omitempty"`
+	Tags       []string        `json:"tags,omitempty"`
+	Monitoring map[string]bool `json:"monitoring,omitempty"`
+}
+
+type sonarrMonitoringTargets struct {
+	seasons  map[core.RatingKey]collections.ArrSeason
+	episodes map[core.RatingKey]collections.ArrEpisode
+}
+
+// sonarrTargets maps identities, not the numbers displayed in the inspector.
+// A season edit additionally requires both sides to agree on the entire set
+// of episodes that the bulk action would change.
+func sonarrTargets(layout catalog.EpisodeLayout, seriesTVDB int64, item collections.ArrItem, rows []collections.ArrEpisode) sonarrMonitoringTargets {
+	out := sonarrMonitoringTargets{map[core.RatingKey]collections.ArrSeason{}, map[core.RatingKey]collections.ArrEpisode{}}
+	if item.TVDB <= 0 || seriesTVDB > 0 && item.TVDB != seriesTVDB {
+		return out
+	}
+	byTVDB := make(map[int64]collections.ArrEpisode, len(rows))
+	byID, counts := map[int]int{}, map[int]int{}
+	for _, row := range rows {
+		counts[row.Season]++
+		byID[row.ID]++
+		if _, exists := byTVDB[row.TVDB]; exists {
+			byTVDB[row.TVDB] = collections.ArrEpisode{}
+		} else {
+			byTVDB[row.TVDB] = row
+		}
+	}
+	localIDs := map[int64]int{}
+	for _, ep := range layout.Episodes {
+		localIDs[ep.IDs.TVDB]++
+	}
+	type members struct {
+		count, matched, season int
+		mixed                  bool
+	}
+	bySeason := make(map[int]members, len(layout.Seasons))
+	for _, ep := range layout.Episodes {
+		m := bySeason[ep.Season]
+		m.count++
+		row := byTVDB[ep.IDs.TVDB]
+		if ep.IDs.TVDB > 0 && ep.IDs.TVDB != item.TVDB && localIDs[ep.IDs.TVDB] == 1 && row.ID > 0 && byID[row.ID] == 1 {
+			out.episodes[ep.Key] = row
+			m.mixed = m.mixed || m.matched != 0 && m.season != row.Season
+			m.matched++
+			m.season = row.Season
+		}
+		bySeason[ep.Season] = m
+	}
+	for n, m := range bySeason {
+		key := layout.Seasons[n]
+		if key == 0 || !layout.Complete[n] || m.mixed || m.matched != m.count || counts[m.season] != m.count {
+			continue
+		}
+		for _, season := range item.Seasons {
+			if season.Number == m.season {
+				out.seasons[key] = season
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (a *App) arrTitle(ctx context.Context, key string) (*core.Title, error) {
@@ -112,6 +173,8 @@ func (a *App) getArrTitleFacts(ctx context.Context, key string) ([]arrTitleFact,
 		}
 	}
 	out := []arrTitleFact{}
+	var layout catalog.EpisodeLayout
+	var loadedLayout bool
 	for _, row := range a.cfg.Read().ArrIntegrations {
 		if row.Disabled || row.MediaType() != string(title.Type) {
 			continue
@@ -131,9 +194,21 @@ func (a *App) getArrTitleFacts(ctx context.Context, key string) ([]arrTitleFact,
 			if fact.Downloaded {
 				fact.FileIssue = a.localTitleFileIssue(ctx, row, title)
 			}
-			fact.Seasons = item.Seasons
 			if row.Kind == "sonarr" && fact.Writable {
-				fact.Episodes, _ = collections.ReadArrEpisodes(ctx, row, item.ID)
+				if !loadedLayout {
+					layout, _, _ = a.catalog.CachedEpisodeLayout(ctx, title.Key)
+					loadedLayout = true
+				}
+				if episodes, err := collections.ReadArrEpisodes(ctx, row, item.ID); err == nil {
+					targets := sonarrTargets(layout, title.IDs.TVDB, item, episodes)
+					fact.Monitoring = make(map[string]bool, len(targets.seasons)+len(targets.episodes))
+					for key, season := range targets.seasons {
+						fact.Monitoring[key.String()] = season.Monitored
+					}
+					for key, episode := range targets.episodes {
+						fact.Monitoring[key.String()] = episode.Monitored
+					}
+				}
 			}
 			fact.Profile, fact.Tags = collections.ArrItemLabels(ctx, row, item)
 		}
@@ -173,7 +248,10 @@ func (a *App) applyArrTitleAction(ctx context.Context, body arrTitleRequest) err
 		return errors.New("This connection does not support this title type")
 	}
 	item, err := a.storedArrItem(ctx, row, title.Key)
-	if body.Season == nil && body.Episode == nil {
+	if body.Season != nil || body.Episode != nil {
+		return errors.New("Choose a Sonarr season and monitoring state")
+	}
+	if body.ChildKey == "" {
 		if err == nil {
 			return nil
 		}
@@ -185,17 +263,40 @@ func (a *App) applyArrTitleAction(ctx context.Context, body arrTitleRequest) err
 		if err != nil {
 			return err
 		}
-		if row.Kind != "sonarr" || body.Monitored == nil || body.Season == nil || *body.Season < 0 {
+		child, keyErr := core.ParseRatingKey(body.ChildKey)
+		if row.Kind != "sonarr" || body.Monitored == nil || keyErr != nil ||
+			child.Kind() != core.KindSeason && child.Kind() != core.KindEpisode {
 			return errors.New("Choose a Sonarr season and monitoring state")
 		}
+		storedTVDB := item.TVDB
 		item, err = collections.ReadArrItem(ctx, row, item.ID)
 		if err != nil {
 			return err
 		}
-		if body.Episode == nil {
-			err = collections.SetArrSeason(ctx, row, item, *body.Season, *body.Monitored)
+		if storedTVDB <= 0 || item.TVDB != storedTVDB {
+			return core.ErrMetadataIdentity
+		}
+		episodes, readErr := collections.ReadArrEpisodes(ctx, row, item.ID)
+		if readErr != nil {
+			return readErr
+		}
+		layout, layoutErr := a.catalog.EpisodeLayout(ctx, title.Key)
+		if layoutErr != nil {
+			return layoutErr
+		}
+		targets := sonarrTargets(layout, title.IDs.TVDB, item, episodes)
+		if child.Kind() == core.KindSeason {
+			season, ok := targets.seasons[child]
+			if !ok {
+				return errors.New("Sonarr could not find this season")
+			}
+			err = collections.SetArrSeasonFromEpisodes(ctx, row, item, episodes, season.Number, *body.Monitored)
 		} else {
-			err = setArrEpisodeMonitoring(ctx, row, item.ID, *body.Season, *body.Episode, *body.Monitored)
+			episode, ok := targets.episodes[child]
+			if !ok {
+				return errors.New("Sonarr could not find this episode")
+			}
+			err = collections.SetArrEpisode(ctx, row, episode.ID, *body.Monitored)
 		}
 		if errors.Is(err, collections.ErrArrSeasonEpisodes) {
 			refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
@@ -218,19 +319,6 @@ func (a *App) applyArrTitleAction(ctx context.Context, body arrTitleRequest) err
 		return err
 	}
 	return a.refreshArrItem(ctx, row, item.ID, item, title)
-}
-
-func setArrEpisodeMonitoring(ctx context.Context, row config.ArrIntegration, id, season, number int, monitored bool) error {
-	episodes, err := collections.ReadArrEpisodes(ctx, row, id)
-	if err != nil {
-		return err
-	}
-	for _, episode := range episodes {
-		if episode.Season == season && episode.Number == number {
-			return collections.SetArrEpisode(ctx, row, episode.ID, monitored)
-		}
-	}
-	return errors.New("Sonarr could not find this episode")
 }
 
 func (c *librariesConsole) arrTitleAction(w http.ResponseWriter, r *http.Request) {

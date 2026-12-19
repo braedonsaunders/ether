@@ -41,6 +41,7 @@ type episodeCard struct {
 }
 
 type seasonCard struct {
+	Key      string `json:"key"`
 	Season   int    `json:"season"`
 	Title    string `json:"title"`
 	Overview string `json:"overview,omitempty"`
@@ -123,7 +124,7 @@ func (h *Handler) handleCatalogTitleSchedule(w http.ResponseWriter, r *http.Requ
 			title = "Season " + strconv.Itoa(season.Season)
 		}
 		out.Seasons = append(out.Seasons, seasonCard{
-			Season: season.Season, Title: title, Overview: season.Summary, AirDate: airDate(season.Released),
+			Key: season.Key.String(), Season: season.Season, Title: title, Overview: season.Summary, AirDate: airDate(season.Released),
 			Poster: scheduleSeasonPoster(season), Episodes: season.Episodes, Aired: season.Aired, Unlisted: season.Unmirrored,
 		})
 	}

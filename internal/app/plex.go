@@ -46,6 +46,30 @@ func (a *App) ensurePlexAccountServices() error {
 		Token:            plexToken,
 		ClientIdentifier: clientID,
 		Background:       true,
+		PublishedEpisodeGUIDs: func(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]string {
+			if a.catalog == nil {
+				return nil
+			}
+			return a.catalog.PublishedPlexEpisodeGUIDs(ctx, keys)
+		},
+		PublishedEpisodeKey: func(ctx context.Context, guid string) (core.RatingKey, error) {
+			if a.catalog == nil {
+				return 0, core.ErrNotFound
+			}
+			return a.catalog.PublishedPlexEpisodeKey(ctx, guid)
+		},
+		PublishEpisodeGUID: func(ctx context.Context, key core.RatingKey) (string, error) {
+			if a.catalog == nil {
+				return "", core.ErrNotFound
+			}
+			return a.catalog.PublishPlexEpisodeGUID(ctx, key)
+		},
+		PublishedShowKey: func(ctx context.Context, guid string) (core.RatingKey, error) {
+			if a.catalog == nil {
+				return 0, core.ErrNotFound
+			}
+			return a.catalog.PublishedPlexShowKey(ctx, guid)
+		},
 		Namesakes: func(ctx context.Context, k core.RatingKey) (bool, error) {
 			if a.catalog == nil {
 				return false, nil

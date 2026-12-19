@@ -90,7 +90,11 @@ type Options struct {
 	// EnsureTitle warms the local catalogue row for a rating key discovered
 	// via reverse GUID lookup so identity verification has the local title and
 	// release year even when the title has never been opened before.
-	EnsureTitle func(context.Context, core.RatingKey) error
+	EnsureTitle           func(context.Context, core.RatingKey) error
+	PublishedEpisodeGUIDs func(context.Context, []core.RatingKey) map[core.RatingKey]string
+	PublishedEpisodeKey   func(context.Context, string) (core.RatingKey, error)
+	PublishEpisodeGUID    func(context.Context, core.RatingKey) (string, error)
+	PublishedShowKey      func(context.Context, string) (core.RatingKey, error)
 }
 
 type Service struct {
@@ -556,6 +560,12 @@ func (s *Service) PeekCached(ctx context.Context, k core.RatingKey) string {
 }
 
 func (s *Service) cached(ctx context.Context, k core.RatingKey, queueRefresh bool) string {
+	if k.Kind() == core.KindEpisode {
+		if s.o.PublishedEpisodeGUIDs == nil {
+			return ""
+		}
+		return s.o.PublishedEpisodeGUIDs(ctx, []core.RatingKey{k})[k]
+	}
 	var guid string
 	var hasIdentity, staleCredits, collision bool
 	_ = s.db.QueryRowContext(ctx, `SELECT m.guid, `+identityExists+`, `+staleCreditsRule+`, `+childGUIDCollision+` FROM plexguid_mappings m WHERE m.rating_key=? AND m.checked_at>? AND `+identityVerified, int64(k), time.Now().Add(-cacheTTL).Unix()).Scan(&guid, &hasIdentity, &staleCredits, &collision)
@@ -587,6 +597,7 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 		return nil
 	}
 	uniq := make([]core.RatingKey, 0, len(keys))
+	var episodes []core.RatingKey
 	seen := make(map[core.RatingKey]struct{}, len(keys))
 	for _, k := range keys {
 		if k == 0 {
@@ -596,13 +607,22 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 			continue
 		}
 		seen[k] = struct{}{}
+		if k.Kind() == core.KindEpisode {
+			episodes = append(episodes, k)
+			continue
+		}
 		uniq = append(uniq, k)
 	}
+	out := make(map[core.RatingKey]string, len(seen))
+	if len(episodes) != 0 && s.o.PublishedEpisodeGUIDs != nil {
+		for k, guid := range s.o.PublishedEpisodeGUIDs(ctx, episodes) {
+			out[k] = guid
+		}
+	}
 	if len(uniq) == 0 {
-		return nil
+		return out
 	}
 	cutoff := time.Now().Add(-cacheTTL).Unix()
-	out := make(map[core.RatingKey]string, len(uniq))
 	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), uniq)
 	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT m.rating_key,m.guid, `+identityExists+`, `+staleCreditsRule+`, `+childGUIDCollision+` FROM plexguid_mappings m WHERE m.rating_key IN (`+source+`) AND m.checked_at>? AND `+identityVerified, arg, cutoff)
 	if err != nil {
@@ -642,6 +662,10 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 }
 
 func (s *Service) freshCached(ctx context.Context, k core.RatingKey) (string, bool) {
+	if k.Kind() == core.KindEpisode {
+		guid := s.cached(ctx, k, false)
+		return guid, guid != ""
+	}
 	var cached string
 	var at int64
 	var hasIdentity, staleCredits bool
@@ -895,6 +919,12 @@ func (s *Service) resolve(ctx context.Context, k core.RatingKey, useCache bool) 
 	if !resolvableKey(k) {
 		return "", nil
 	}
+	if k.Kind() == core.KindEpisode {
+		if s.o.PublishEpisodeGUID == nil || s.o.Token == nil || s.o.Token() == "" {
+			return "", core.ErrNotFound
+		}
+		return s.o.PublishEpisodeGUID(ctx, k)
+	}
 	if useCache {
 		if s.unprovenMapping(ctx, k) {
 			return s.reverify(ctx, k)
@@ -920,14 +950,11 @@ func (s *Service) resolve(ctx context.Context, k core.RatingKey, useCache bool) 
 			_, _ = s.db.ExecContext(ctx, `DELETE FROM plexguid_mappings WHERE rating_key=? AND guid<>'' AND NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=plexguid_mappings.rating_key AND i.guid=plexguid_mappings.guid)`, int64(k))
 		}
 		return guid, err
-	case core.KindSeason, core.KindEpisode:
+	case core.KindSeason:
 		if k.Allocated() {
 			return s.resolveAllocatedChild(ctx, k)
 		}
-		if k.Kind() == core.KindSeason {
-			return s.resolveSeason(ctx, k)
-		}
-		return s.resolveEpisode(ctx, k)
+		return s.resolveSeason(ctx, k)
 	default:
 		return "", nil
 	}
@@ -1504,55 +1531,6 @@ func (s *Service) resolveSeason(ctx context.Context, k core.RatingKey) (string, 
 	}
 	if found == "" {
 		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, showKey, showGUID, false); err != nil {
-			return "", err
-		}
-	}
-	return found, nil
-}
-
-func (s *Service) resolveEpisode(ctx context.Context, k core.RatingKey) (string, error) {
-	showID := k.TMDB()
-	seasonNum := k.Season()
-	epNum := k.Episode()
-	seasonKey := core.SeasonKey(showID, seasonNum)
-	// A verified season is obtained through its verified show; fetch its
-	// children rather than trusting an independent episode search hit.
-	seasonGUID, err := s.Resolve(ctx, seasonKey)
-	if err != nil {
-		return "", err
-	}
-	seasonHex := guidHex(seasonGUID, "season")
-	if seasonHex == "" {
-		_ = s.storeMapping(ctx, k, identityRecord{}, time.Now().Unix())
-		return "", nil
-	}
-	children, err := s.getChildren(ctx, seasonHex, seasonKey, seasonGUID)
-	if err != nil {
-		return "", err
-	}
-	now := time.Now().Unix()
-	found := ""
-	seen := make(map[int]string)
-	coordinates := make(map[string]int)
-	for _, item := range children {
-		if item.Type != "episode" || !validKindGUID(item.GUID, "episode") || item.Index == nil || *item.Index <= 0 || *item.Index >= 10000 || (item.ParentIndex != nil && *item.ParentIndex != seasonNum) {
-			continue
-		}
-		if err := noteChildGUID(seen, coordinates, *item.Index, item.GUID); err != nil {
-			return "", err
-		}
-	}
-	for n, guid := range seen {
-		ek := core.EpisodeKey(showID, seasonNum, n)
-		if err := s.storeMappingIdentity(ctx, ek, identityRecord{GUID: guid, TMDB: showID}, now, seasonKey, seasonGUID, false); err != nil {
-			return "", err
-		}
-		if n == epNum {
-			found = guid
-		}
-	}
-	if found == "" {
-		if err := s.storeMappingIdentity(ctx, k, identityRecord{}, now, seasonKey, seasonGUID, false); err != nil {
 			return "", err
 		}
 	}

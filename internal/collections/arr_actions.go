@@ -291,12 +291,18 @@ func AddArrTitle(ctx context.Context, a config.ArrIntegration, title core.Title)
 var ErrArrSeasonEpisodes = errors.New("Sonarr changed the season but could not update its episodes")
 
 func SetArrSeason(ctx context.Context, a config.ArrIntegration, item ArrItem, season int, monitored bool) error {
-	if !slices.ContainsFunc(item.Seasons, func(s ArrSeason) bool { return s.Number == season }) {
-		return errors.New("Sonarr could not find this season")
-	}
 	episodes, err := ReadArrEpisodes(ctx, a, item.ID)
 	if err != nil {
 		return err
+	}
+	return SetArrSeasonFromEpisodes(ctx, a, item, episodes, season, monitored)
+}
+
+// SetArrSeasonFromEpisodes uses the same Sonarr rows the caller verified
+// against the catalogue's stable keys.
+func SetArrSeasonFromEpisodes(ctx context.Context, a config.ArrIntegration, item ArrItem, episodes []ArrEpisode, season int, monitored bool) error {
+	if !slices.ContainsFunc(item.Seasons, func(s ArrSeason) bool { return s.Number == season }) {
+		return errors.New("Sonarr could not find this season")
 	}
 	// Season Pass changes just the season flag. Apply the same flag to
 	// its existing episodes in a single request.

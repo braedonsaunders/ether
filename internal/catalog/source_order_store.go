@@ -768,8 +768,8 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 }
 
 func insertOrderEpisode(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey, row core.EpisodeDetail) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,episode_key,absolute,air_date,title,summary,still,runtime_min) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		show, order.Source, order.Kind, row.Season, row.Episode, key, row.Absolute, row.AirDate, row.Title, row.Summary, row.StillPath, row.RuntimeMinutes)
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_episodes(show_key,provider,order_kind,season,episode,episode_key,absolute,air_date,title,summary,still,runtime_min,provider_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		show, order.Source, order.Kind, row.Season, row.Episode, key, row.Absolute, row.AirDate, row.Title, row.Summary, row.StillPath, row.RuntimeMinutes, row.Ref.ID)
 	return err
 }
 

@@ -2,9 +2,7 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -75,9 +73,7 @@ func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, 
 	if entry.plex != nil || entry.scope == "" {
 		return nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT i.provider_id,t.key FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
-		CROSS JOIN catalog_identity i WHERE t.show_key=? AND t.type='episode'
-		AND i.key=t.key AND i.provider=? AND i.kind=? AND i.provider_id LIKE ?`, entry.show.Key, core.MetadataPlex, core.KindEpisode, entry.scope+"/%")
+	rows, err := c.db.QueryContext(ctx, `SELECT e.provider_id,t.key`+c.plexEpisodeGUIDSQL()+` AND e.show_key=?`, entry.scope, entry.show.Key)
 	if err != nil {
 		return err
 	}
@@ -89,7 +85,7 @@ func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, 
 		if err := rows.Scan(&id, &key); err != nil {
 			return err
 		}
-		ids[strings.TrimPrefix(id, entry.scope+"/")] = key
+		ids[id] = key
 	}
 	if err := rows.Err(); err != nil {
 		return err
@@ -249,15 +245,5 @@ func (c *Catalog) WatchEpisodeTitle(ctx context.Context, key core.RatingKey) (*c
 // WatchEpisodePlexGUID is the verified episode identity stored by the Plex
 // order publisher, independent of the optional Plex frontend GUID worker.
 func (c *Catalog) WatchEpisodePlexGUID(ctx context.Context, key core.RatingKey) (string, error) {
-	scope := metadataScope(c.metadataSources.Get(core.MetadataPlex))
-	if scope == "" {
-		return "", nil
-	}
-	var guid string
-	err := c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? AND provider_id LIKE ? ORDER BY seq LIMIT 1`,
-		key, core.MetadataPlex, core.KindEpisode, scope+"/%").Scan(&guid)
-	if errors.Is(err, sql.ErrNoRows) || scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
-		return "", nil
-	}
-	return strings.TrimPrefix(guid, scope+"/"), err
+	return c.PublishedPlexEpisodeGUIDs(ctx, []core.RatingKey{key})[key], nil
 }

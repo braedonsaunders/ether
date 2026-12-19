@@ -33,6 +33,17 @@ func (s *Service) exactKey(ctx context.Context, guid string, repair bool) (core.
 	if !ok {
 		return 0, core.ErrNotFound
 	}
+	if kind == core.KindEpisode {
+		if s.o.PublishedEpisodeKey == nil {
+			return 0, core.ErrNotFound
+		}
+		return s.o.PublishedEpisodeKey(ctx, guid)
+	}
+	if kind == core.KindShow && s.o.PublishedShowKey != nil {
+		if key, err := s.o.PublishedShowKey(ctx, guid); !errors.Is(err, core.ErrNotFound) {
+			return key, err
+		}
+	}
 	query := `SELECT rating_key FROM plexguid_mappings m WHERE guid=?`
 	if !repair {
 		query += ` AND ` + identityVerified + ` AND ` + identityCurrent
