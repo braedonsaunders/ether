@@ -7,7 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -117,30 +116,6 @@ func TestReconcileBeforeWalk(t *testing.T) {
 		}
 		if open, _, charged := dispatchRow(t, db, rows[k].ID); !open || !charged || must(base.Job(ctx, j.ID)).Adds != 1 {
 			t.Fatalf("job %d: open=%v charged=%v adds=%d", j.ID, open, charged, must(base.Job(ctx, j.ID)).Adds)
-		}
-	}
-}
-
-// A retry time the source named never brings the next try earlier than the
-// backoff: the job waits until the later of the two, and a retry time later
-// than the backoff is kept.
-func TestBackoffFloorOverRetry(t *testing.T) {
-	now := time.UnixMilli(1_900_000_000_000)
-	for _, since := range []time.Duration{0, 10 * time.Minute, 2 * time.Hour} {
-		for _, retry := range []time.Duration{time.Millisecond, 5 * time.Second, 29 * time.Second, 10 * time.Minute, 4 * time.Hour} {
-			for _, jitter := range []float64{0, 0.999} {
-				j := keep.Job{ID: 1, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute)}
-				if since > 0 {
-					j.WaitingSince = now.Add(-since)
-				}
-				r := Result{Err: &core.SourceCooldownError{Until: now.Add(retry), Cause: core.ErrSourceUnavailable}}
-				next, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: r, jitter: jitter})
-				backoff := now.Add(keep.Backoff(since, jitter))
-				want := max(now.Add(retry).UnixMilli(), backoff.UnixMilli())
-				if !ok || next.WaitUntil.UnixMilli() != want || !next.RetryAt.Equal(now.Add(retry)) {
-					t.Errorf("waiting %v, retry in %v, jitter %v: wait +%v retry %v, want +%v", since, retry, jitter, next.WaitUntil.Sub(now), next.RetryAt, time.UnixMilli(want).Sub(now))
-				}
-			}
 		}
 	}
 }

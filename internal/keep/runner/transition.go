@@ -272,21 +272,16 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.WaitingSince = since
 		j.RetryAt = core.SourceRetryAt(r.Err)
-		backoff := e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		if IsPermanent(r.Err) {
 			// No timer can fix this: wait for a change instead of retrying.
 			j.RetryAt, j.WaitUntil, j.Park = time.Time{}, keep.Passive, keep.ParkPermanent
 		} else if j.RetryAt.UnixMilli() > e.now.UnixMilli() {
 			// Compared in the stored unit, so the stored deadline is later
-			// than the write. A retry time the source named never brings the
-			// next try before the backoff.
+			// than the write.
 			j.WaitUntil = j.RetryAt
-			if backoff.UnixMilli() > j.RetryAt.UnixMilli() {
-				j.WaitUntil = backoff
-			}
 		} else {
 			j.RetryAt = time.Time{}
-			j.WaitUntil = backoff
+			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
 	if picked && j.Status == keep.JobParked {

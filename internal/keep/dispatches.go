@@ -79,9 +79,9 @@ const (
 	// restarts.
 	MaxSelections = 2
 	// DispatchSendBound is the longest an authorized add or file selection
-	// can take to leave (the debrid acquisition timeout): its effect can show
+	// can take to leave (the debrid provider timeout): its effect can show
 	// in a reading begun DispatchReadAfter after that.
-	DispatchSendBound = 45 * time.Second
+	DispatchSendBound = core.DebridProviderTimeout
 )
 
 var (
