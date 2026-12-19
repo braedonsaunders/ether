@@ -74,3 +74,27 @@ func HasWarmReadWindow(ctx context.Context) bool {
 	w, _ := ctx.Value(warmReadKey{}).(*WarmReadWindow)
 	return w != nil
 }
+
+// WithEncoderWarm marks ranges planned for the next encoder fragment.
+func WithEncoderWarm(ctx context.Context) context.Context {
+	return context.WithValue(ctx, encoderWarmKey{}, true)
+}
+
+type encoderWarmKey struct{}
+
+func IsEncoderWarm(ctx context.Context) bool {
+	v, _ := ctx.Value(encoderWarmKey{}).(bool)
+	return v
+}
+
+// WithEncoderWarmPending marks a demand read covered by active encoder warming.
+// The source can defer ordinary read-ahead while the planned reads use its slots.
+func WithEncoderWarmPending(ctx context.Context) context.Context {
+	return context.WithValue(ctx, encoderWarmPendingKey{}, true)
+}
+
+type encoderWarmPendingKey struct{}
+
+func EncoderWarmPending(ctx context.Context) bool {
+	return ctx.Value(encoderWarmPendingKey{}) == true
+}

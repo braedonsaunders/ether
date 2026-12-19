@@ -1172,7 +1172,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		if _, extra := s.plan["extraId"]; extra {
 			var e error
 			if !s.port(w, func() {
-				e = i.host.Sessions.Report(r.Context(), i.access(r, v), id, frontend.Timeline{Position: pos, State: "playing"})
+				e = i.host.Sessions.Report(r.Context(), i.access(r, v), id, frontend.Timeline{Position: pos, State: "playing", UserAction: true})
 			}) {
 				return
 			}
@@ -1198,7 +1198,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 				var err error
 				if !s.stopPort(w, func() {
 					access := i.access(r, v)
-					err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: duration, Duration: duration, State: "ended"})
+					err = i.host.Sessions.Report(r.Context(), access, id, frontend.Timeline{Position: duration, Duration: duration, State: "ended", UserAction: true})
 					if err == nil {
 						err = i.host.Sessions.Stop(r.Context(), access, id)
 					}
@@ -1637,7 +1637,7 @@ func (i *instance) command(w http.ResponseWriter, r *http.Request) {
 		position := s.position
 		var e error
 		if !s.port(w, func() {
-			e = i.host.Sessions.Report(r.Context(), i.access(r, v), id, frontend.Timeline{Position: position, State: state})
+			e = i.host.Sessions.Report(r.Context(), i.access(r, v), id, frontend.Timeline{Position: position, State: state, UserAction: true})
 		}) {
 			return
 		}

@@ -252,7 +252,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 		imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 		for _, entry := range page.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist, DetailCollectionMember: entry.DetailCollectionMember})
 			if entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}

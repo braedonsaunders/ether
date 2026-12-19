@@ -483,6 +483,28 @@ func (s *Service) ListRecentPersonal(ctx context.Context, libraryID core.Library
 		LIMIT ?`, int64(libraryID), limit)
 }
 
+// PersonalRecentByIDs hydrates just the personal video keys on a recent page.
+func (s *Service) PersonalRecentByIDs(ctx context.Context, libraryID core.LibraryID, ids []int64) ([]PersonalItem, error) {
+	if s == nil || !libraryAllowed(ctx, libraryID) || len(ids) == 0 {
+		return nil, nil
+	}
+	bind, err := json.Marshal(ids)
+	if err != nil {
+		return nil, err
+	}
+	keys := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		keys = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	return queryPersonalItems(ctx, s.db,
+		`SELECT p.file_id, f.root_id, p.library_id, p.parent_path, f.relpath, p.folder_chain, p.title, f.size, p.mtime, f.probe,
+			COALESCE(pf.id,0), f.mtime, f.key_volume, f.key_index, COALESCE(f.identity_mtime,f.mtime),
+			COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
+		FROM local_personal p JOIN local_files f ON f.id=p.file_id
+		LEFT JOIN local_personal_folders pf ON pf.library_id=p.library_id AND pf.path=p.parent_path
+		WHERE p.library_id=? AND p.file_id IN (`+keys+")", libraryID, string(bind))
+}
+
 // PersonalByFileID provides an indexed continuation for library exports.
 func (s *Service) PersonalByFileID(ctx context.Context, libraryID core.LibraryID, after int64, limit int) ([]PersonalItem, error) {
 	if s == nil || !libraryAllowed(ctx, libraryID) {

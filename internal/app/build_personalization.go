@@ -70,6 +70,13 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	libs := []experience.Library{{ID: 1, Name: "Movies", Type: core.TypeMovie}, {ID: 2, Name: "TV Shows", Type: core.TypeShow}}
 	visibility := experienceVisibility(a.safety, a.catalog.Get, func(ctx context.Context, titles []core.Title) []core.Title {
+		protocol := titleProtocol(ctx)
+		if protocol == "" {
+			protocol = "plex"
+		}
+		if stepAside := a.newStepAsideFor(protocol); stepAside != nil {
+			titles = stepAside.FilterAvailable(ctx, titles)
+		}
 		avail := a.availabilityLive.Load()
 		if avail == nil {
 			return titles
@@ -104,10 +111,10 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	}
 	a.notInterested, err = notinterested.New(notinterested.Options{DB: a.db, Active: a.users.ActiveUser,
 		Allowed: func(ctx context.Context, u *core.User, key core.RatingKey) bool {
-			return a.favoriteAllowed(ctx, u, favorites.Subject{Kind: favorites.KindTitle, ID: key.String()}, visibility)
+			return a.viewerTitleAllowed(ctx, u, key, visibility, false)
 		},
 		AllowedTitles: func(ctx context.Context, u *core.User, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
-			return experience.FavoriteAllowedTitleKeys(ctx, u, keys, visibility, a.catalog.CachedGetMany)
+			return a.viewerTitleKeysCached(ctx, u, keys, visibility)
 		},
 		Changed: a.notInterestedChanged,
 	})
@@ -264,6 +271,27 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			}
 			return a.catalog.ContentGeneration(), availability
 		},
+		SharedSectionGateRevisions: func(ctx context.Context) ([2]string, error) {
+			if a.availability == nil || a.db == nil || !frontend.PostgresDatabase(a.db) {
+				return [2]string{}, nil
+			}
+			policy := a.availability.SectionHubGatePolicy()
+			fallback := a.availability.SectionHubGateFallback()
+			var movieAdm, movieRev, showAdm, showRev int64
+			err := store.ScanRead(ctx, store.CatalogueReader(ctx, a.db), `SELECT
+				COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='movie' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(visibility) FROM availability_section_hub_revision WHERE media='movie' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(generation) FROM availability_section_hub_revision WHERE media='show' AND policy IN ('',?)),0),
+				COALESCE((SELECT SUM(visibility) FROM availability_section_hub_revision WHERE media='show' AND policy IN ('',?)),0)`,
+				[]any{policy, policy, policy, policy}, &movieAdm, &movieRev, &showAdm, &showRev)
+			if err != nil {
+				return [2]string{}, err
+			}
+			return [2]string{
+				fmt.Sprintf("%s/%d/%d/%d/0/0", policy, fallback, movieAdm, movieRev),
+				fmt.Sprintf("%s/%d/0/0/%d/%d", policy, fallback, showAdm, showRev),
+			}, nil
+		},
 		LibrarySections: catalogueLibrarySections,
 		LibraryRowsTab:  a.libraryRowsTab,
 		PageLibraries:   a.pageLibraries,
@@ -336,7 +364,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 			if a.playback != nil && len(a.playback.Sessions()) > 0 {
 				return true
 			}
-			return a.livetv != nil && len(a.livetv.ViewingSessions()) > 0
+			return len(a.placedViewingSessions()) > 0
 		},
 		// Netflix-style hooks (#31/#32) follow the owner's live switches.
 		IntentEnabled: func() bool { return a.cfg.Read().Personalize.SessionIntent },

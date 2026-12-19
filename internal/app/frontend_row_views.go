@@ -7,6 +7,7 @@ import (
 
 	artworkservice "github.com/braedonsaunders/ether/internal/artwork/service"
 	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -18,7 +19,11 @@ func (a *App) newRowViews(protocol core.Protocol, rows *experience.RowsService, 
 	if len(live) > 0 {
 		liveFn = live[0]
 	}
-	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: a.cachedOrLocalPersonalGet, CachedGetMany: a.cachedOrLocalPersonalGetMany, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
+	d := experience.RuntimeRowViews{DB: a.db, PendingWatch: a.state.PendingWatchMembershipRevision, Protocol: protocol, Receipts: receipts, Visibility: visibility, Libraries: libraries, LiveLibraries: liveFn, Active: a.users.PolicyUser, CachedGet: func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+		return a.cachedOrLocalPersonalGet(core.WithLiveApp(ctx, string(protocol)), key)
+	}, CachedGetMany: func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		return a.cachedOrLocalPersonalGetMany(core.WithLiveApp(ctx, string(protocol)), keys)
+	}, Playlists: a.playlists, Situation: situationFor, ScopeLibrary: a.withArrLibraryScope,
 		Snapshot: func(ctx context.Context, request frontend.RowRequest, situation core.HomeSituation) ([]frontend.Row, error) {
 			result, err := snapshotRowCandidates(ctx, rows, request, situation, protocol)
 			if err == nil && request.Placement == frontend.PlacementHome {
@@ -72,6 +77,7 @@ func snapshotRowCandidates(ctx context.Context, rows *experience.RowsService, re
 
 func rowSnapshotContext(ctx context.Context, situation core.HomeSituation) context.Context {
 	ctx = frontend.WithPublishedAvailability(ctx)
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	return availability.WithDiscoveryMemo(livetv.WithChannelMemo(context.WithValue(ctx, experienceSituationKey{}, situation)))
 }
 

@@ -359,6 +359,13 @@ type hashOwner struct {
 	sentAt      time.Time // when the send left (keepSends), under p.mu
 }
 
+// holds reports that o still owns its hash on the account.
+func (o *hashOwner) holds() bool {
+	o.p.mu.Lock()
+	defer o.p.mu.Unlock()
+	return o.p.acquiring[o.hash] == o
+}
+
 func (o *hashOwner) beginDispatch() error {
 	o.p.mu.Lock()
 	defer o.p.mu.Unlock()
@@ -565,6 +572,7 @@ func (p *accountPacer) acquireUnderHash(ctx context.Context, req AcquireRequest,
 		return nil, err
 	}
 	got, err := acquire(ctx, req)
+	keepNoteResult(ctx, got, err) // before a takeover below drops it
 	if owner.cancelKeep != nil {
 		p.mu.Lock()
 		stale := p.acquiring[owner.hash] != owner
@@ -606,11 +614,15 @@ func keepAddRejected(ctx context.Context, err error) {
 		// cannot hold Play, so its send evidence clears at once, whatever
 		// the error's class (Debridge's unexpected codes included).
 		o.noItem = true
+		keepNoteNoItem(ctx)
 		return
 	}
 	o.noItem = errors.Is(err, core.ErrNotCached) || errors.Is(err, core.ErrDownloadLimit) ||
 		errors.Is(err, core.ErrReleaseRejected) || errors.Is(err, ErrBlocked) ||
 		errors.Is(err, ErrAuth) || errors.Is(err, errRDAddPaused)
+	if o.noItem {
+		keepNoteNoItem(ctx) // the receipt's "rejected"
+	}
 }
 
 // keepAddMayHoldItem marks the send's answer in ctx as one that may follow

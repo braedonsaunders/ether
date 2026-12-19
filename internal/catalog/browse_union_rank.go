@@ -363,7 +363,7 @@ func (c *Catalog) readTitleUnionPage(ctx context.Context, q core.BrowseQuery, pl
 func (c *Catalog) hydrateTitleUnionPage(ctx context.Context, q core.BrowseQuery, total int, rows []titleUnionRow) (core.Page, error) {
 	var nativeKeys []core.RatingKey
 	for _, row := range rows {
-		if !row.key.IsPluginKey() {
+		if !row.key.IsPluginKey() && !row.key.IsLocalPersonalKey() {
 			nativeKeys = append(nativeKeys, row.key)
 		}
 	}
@@ -385,7 +385,7 @@ func (c *Catalog) hydrateTitleUnionPage(ctx context.Context, q core.BrowseQuery,
 	for _, row := range rows {
 		title, ok := native[row.key]
 		if !ok {
-			if !row.key.IsPluginKey() {
+			if !row.key.IsPluginKey() && !row.key.IsLocalPersonalKey() {
 				// A catalogue write can remove a ranked key before hydration.
 				page.Total--
 				continue

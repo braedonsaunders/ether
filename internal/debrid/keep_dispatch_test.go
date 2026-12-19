@@ -277,7 +277,7 @@ func TestKeepDebridgeRelink(t *testing.T) {
 			a.setKnown(t.Context(), "account", testHash, testHash, true)
 			p := Payload{InfoHash: testHash, TorrentID: testHash, Path: "Film.mkv", Size: 2000000000, Kind: "debridge", Provider: "account"}
 			relink := func(ctx context.Context, s *Service) error { _, err := s.relink(ctx, s.active()[0], p); return err }
-			if err := relink(keepAdmitted(t.Context()), a); err == nil {
+			if err := relink(bindTicket(keepAdmitted(t.Context()), a, testHash), a); err == nil {
 				t.Fatal("unexpected link")
 			}
 			play := core.WithExplicitPlay(t.Context())

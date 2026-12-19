@@ -300,6 +300,10 @@ func rokuBaseDeviceID(claim, viewerName string) (string, bool) {
 }
 
 func (i *instance) viewer(r *http.Request) (*frontend.Viewer, string, error) {
+	return requestViewer(r)
+}
+
+func requestViewer(r *http.Request) (*frontend.Viewer, string, error) {
 	p, ok := r.Context().Value(principalKey{}).(principal)
 	if !ok || p.viewer == nil {
 		return nil, "", errors.New("missing credential")

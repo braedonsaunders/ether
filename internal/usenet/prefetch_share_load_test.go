@@ -32,17 +32,20 @@ func TestPrefetchShareChangesUnderLoadRespectConnectionLimits(t *testing.T) {
 		// A closed socket stays counted this long: slow to retire.
 		teardown = 40 * time.Millisecond
 		// A seek's article takes this long to answer, so it is always
-		// canceled mid-request: the server counts the dropped socket for
-		// seekDelay+teardown.
-		seekDelay = 100 * time.Millisecond
+		// canceled mid-request. An abandoned BODY waits up to
+		// abandonedBodyStatusWait for its reply to drain and keep the
+		// socket; this one answers later, so the pool must drop the socket
+		// while the server still counts it until seekDelay+teardown.
+		seekDelay = abandonedBodyStatusWait + 100*time.Millisecond
 		seekers   = 4
 		// A redial refused during teardown is retried after this pause (and
 		// up to twice it), longer than the server takes to retire a socket,
 		// as the default 500 ms is for real servers.
 		refusalPause = 200 * time.Millisecond
-		// Slots held above a reduced cap are kept until their request ends,
-		// a refused redial's pause included.
-		grace = 250*time.Millisecond + 2*refusalPause
+		// Slots held above a reduced cap are kept until their request ends:
+		// an abandoned seek's bounded wait for its reply and a refused
+		// redial's pause included.
+		grace = abandonedBodyStatusWait + 250*time.Millisecond + 2*refusalPause
 		phase = grace + 500*time.Millisecond
 	)
 	type prov struct {

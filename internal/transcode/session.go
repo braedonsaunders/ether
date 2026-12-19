@@ -351,7 +351,7 @@ type sessionDelivery struct {
 	done                []map[int]bool      // finished segments per track
 	inflight            map[int]int         // segment -> in-flight GETs
 	inflightTracks      map[int]map[int]int // segment -> track -> in-flight GETs
-	lastReq             int                 // confirmed playback position used by pruning
+	lastReq             int                 // playback position used by pruning
 	playheadSeq         uint64
 	fetchHead           int
 	hasFetchHead        bool
@@ -675,7 +675,9 @@ func (s *Session) PlaybackState(state string) {
 			s.log.Info("player paused; retaining output", "retention", retention)
 		}
 		s.lastAccess.Store(now.UnixNano())
-		s.releasePausedDASHOpeningLocked()
+		if !s.releasePausedDASHOpeningLocked() {
+			s.throttleLocked()
+		}
 	case "playing":
 		if s.dash != nil {
 			s.dash.played = true
@@ -685,6 +687,7 @@ func (s *Session) PlaybackState(state string) {
 		if s.pausedAt.Swap(0) != 0 {
 			s.log.Info("player resumed")
 		}
+		s.throttleLocked()
 	case "stopped":
 		s.cancelAdjacentWarmLocked()
 		s.playbackReportedAt = time.Time{}

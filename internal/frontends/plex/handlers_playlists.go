@@ -1,6 +1,7 @@
 package plex
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -20,10 +21,13 @@ import (
 const maxExpand = frontend.PlaylistExpandLimit
 
 var (
-	reMetadataPath   = regexp.MustCompile(`^/library/metadata/([\d,]+)(?:/(children|allLeaves|grandchildren))?/?$`)
-	reCollectionPath = regexp.MustCompile(`^/library/collections/(\d+)(?:/(children|items))?/?$`)
-	rePlaylistPath   = regexp.MustCompile(`^/playlists/(\d+)(?:/items)?/?$`)
-	reSectionPath    = regexp.MustCompile(`^/library/sections/(\d+)/(all|allLeaves|unwatched|newest|recentlyAdded|recentlyViewedShows)$`)
+	reSectionOnDeckPath = regexp.MustCompile(`^/library/sections/(\d+)/onDeck$`)
+	reSectionResumePath = regexp.MustCompile(`^/hubs/sections/(\d+)/continueWatching/items$`)
+	reItemOnDeckPath    = regexp.MustCompile(`^/library/metadata/(\d+)/onDeck$`)
+	reMetadataPath      = regexp.MustCompile(`^/library/metadata/([\d,]+)(?:/(children|allLeaves|grandchildren))?/?$`)
+	reCollectionPath    = regexp.MustCompile(`^/library/collections/(\d+)(?:/(children|items))?/?$`)
+	rePlaylistPath      = regexp.MustCompile(`^/playlists/(\d+)(?:/items)?/?$`)
+	reSectionPath       = regexp.MustCompile(`^/library/sections/(\d+)/(all|allLeaves|unwatched|newest|recentlyAdded|recentlyViewedShows)$`)
 )
 
 // uriPath extracts the library path (and query) from a Plex content URI:
@@ -244,6 +248,9 @@ func (s *Server) smartPlaylistRequest(ctx context.Context, pr *Request, uri stri
 		t = sec.Type
 	}
 	br, _ := s.sectionBrowseRequest(ctx, sec, t, pr.User, q, raw, m[2])
+	if br.policyErr != nil {
+		return browseRequest{}, br.policyErr
+	}
 	br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
 	if t == frontend.TypeShow {
 		// Select episodes by the complete show predicate in SQL. Do not
@@ -253,7 +260,16 @@ func (s *Server) smartPlaylistRequest(ctx context.Context, pr *Request, uri stri
 		show.Group = andBrowseGroup(show.Group, s.browseState(pr.User, br))
 		br.unwatched, br.inProgress = nil, nil
 		br.lastViewedAfter, br.lastViewedBefore = 0, 0
-		br.q.Filter = frontend.Filter{Type: frontend.TypeEpisode, Group: &frontend.FilterGroup{ParentOnly: true, Filter: &show}}
+		episode := frontend.Filter{
+			Type: frontend.TypeEpisode, CatalogueSources: show.CatalogueSources,
+			Group: &frontend.FilterGroup{ParentOnly: true, Filter: &show},
+		}
+		var empty bool
+		br.q.Filter, empty, err = s.plexListingFilter(ctx, pr.User, episode, frontend.TypeEpisode, true)
+		if err != nil {
+			return browseRequest{}, err
+		}
+		br.none = br.none || empty
 	}
 	return br, nil
 }
@@ -292,22 +308,153 @@ func (s *Server) resolveURI(ctx context.Context, pr *Request, uri string) ([]fro
 // expandURI turns a content URI into playable rating keys before play-queue
 // windowing or playlist capping.
 func (s *Server) expandURI(ctx context.Context, pr *Request, uri string) ([]frontend.RatingKey, error) {
-	return s.expandURIWith(ctx, pr, uri, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
+	return s.expandURIWith(ctx, pr, uri, false, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
 		return s.expandKey(ctx, pr, k)
 	})
 }
 
-func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, expand func(context.Context, frontend.RatingKey) ([]frontend.RatingKey, error)) ([]frontend.RatingKey, error) {
+// queueResumeSource resolves the native Play sources used by the on-deck
+// and Continue Watching responses before the generic URI grammar.
+func (s *Server) queueResumeSource(ctx context.Context, pr *Request, path, raw string) ([]frontend.RatingKey, bool, error) {
+	var titles []frontend.Title
+	switch path {
+	case "/hubs/continueWatching", "/hubs/continueWatching/items", "/hubs/home/continueWatching", movedContinueItemURL:
+		if !s.homeContinueEnabled(ctx, pr) {
+			return nil, true, frontend.ErrNotFound
+		}
+		variant := cwGlobal
+		if path == "/hubs/home/continueWatching" || path == movedContinueItemURL {
+			variant = cwHome
+		}
+		q, err := url.ParseQuery(raw)
+		if err != nil {
+			return nil, true, err
+		}
+		directory := q.Get("contentDirectoryID")
+		var sec Section
+		var ids []int
+		if directory != "" {
+			ids = s.allowedSectionIDs(ctx, pr.User, parseSectionList(directory))
+			if len(ids) == 0 {
+				return nil, true, frontend.ErrNotFound
+			}
+			ctx = withPreferredSections(ctx, ids...)
+			if len(ids) == 1 {
+				if candidate, ok := s.sectionByIDCtx(ctx, ids[0]); ok && isKindSection(candidate) && isVideoSection(candidate) {
+					sec = candidate
+					ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+				}
+			}
+		}
+		if variant == cwGlobal {
+			titles = s.readGlobalContinueHub(ctx, pr, sec, ids, plexOnDeckLimit).Items
+		} else {
+			titles = s.continueHub(ctx, pr, variant, sec, plexOnDeckLimit).Items
+			if directory != "" {
+				titles = s.continueDirectoryItems(ctx, titles, ids)
+			}
+		}
+	case "/library/onDeck", "/hubs/home/onDeck":
+		if path == "/hubs/home/onDeck" && !s.homeContinueEnabled(ctx, pr) {
+			return nil, true, frontend.ErrNotFound
+		}
+		items, state := s.continueExperience(pr).Row(ctx, pr.User, "", plexOnDeckLimit)
+		matches := func(t *frontend.Title) bool {
+			return isPlayable(t.Type) && (path != "/hubs/home/onDeck" || t.Type == frontend.TypeEpisode)
+		}
+		for _, t := range s.onDeckWindowed(items, state) {
+			if matches(&t) {
+				titles = append(titles, t)
+			}
+		}
+	default:
+		section := reSectionResumePath.FindStringSubmatch(path)
+		if section == nil {
+			section = reSectionOnDeckPath.FindStringSubmatch(path)
+		}
+		switch {
+		case section != nil:
+			id, _ := strconv.Atoi(section[1])
+			sec, ok := s.sectionByIDCtx(ctx, id)
+			if !ok || !s.canSeeSectionCtx(ctx, pr.User, id) {
+				return nil, true, frontend.ErrNotFound
+			}
+			ctx = s.withSectionVisibilityScope(ctx, sec, pr.User)
+			if strings.HasSuffix(path, "/onDeck") {
+				items, state := s.inProgressTitles(ctx, pr, sec.Type, plexOnDeckLimit)
+				titles = s.filterSectionMembers(ctx, sec, s.onDeckWindowed(items, state))
+			} else {
+				titles = s.continueHub(ctx, pr, cwSection, sec, maxExpand).Items
+			}
+		case reItemOnDeckPath.MatchString(path):
+			key := keyFromPath(path)
+			parent, err := s.metadataTitle(ctx, pr, key)
+			if err != nil {
+				return nil, true, err
+			}
+			if parent == nil || parent.Type != frontend.TypeShow || !s.visibleOrWatchlistTitle(ctx, pr, parent) {
+				return nil, true, frontend.ErrNotFound
+			}
+			if ep, _ := s.showOnDeck(ctx, pr, key, nil); ep != nil {
+				titles = append(titles, *ep)
+			}
+		default:
+			return nil, false, nil
+		}
+	}
+
+	titles, _ = s.visibleOrWatchlistTitles(ctx, pr, titles)
+	return capKeys(titleKeys(titles)), true, ctx.Err()
+}
+
+func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, forQueue bool, expand func(context.Context, frontend.RatingKey) ([]frontend.RatingKey, error)) ([]frontend.RatingKey, error) {
 	p, err := uriPath(uri)
 	if err != nil {
 		return nil, err
 	}
 	path, rawQuery, _ := strings.Cut(p, "?")
+	if forQueue {
+		if keys, handled, err := s.queueResumeSource(ctx, pr, path, rawQuery); handled {
+			return keys, err
+		}
+	}
 	switch {
 	case path == "/hubs/items" || strings.HasPrefix(path, "/hubs/items/"):
 		q, err := url.ParseQuery(rawQuery)
 		if err != nil {
 			return nil, err
+		}
+		if generation := q.Get(shelfGenerationParam); forQueue && generation != "" {
+			g, total, ok := s.shelfPageSource(ctx, generation)
+			if !ok || g.expires < s.now().Unix() || g.path != path {
+				return nil, frontend.ErrNotFound
+			}
+			scope, authorized := s.shelfAuthorizationScope(ctx, pr)
+			if !authorized || g.scope != scope {
+				return nil, frontend.ErrNotFound
+			}
+			keys, err := s.shelfPageKeys(ctx, generation, g, 0, min(total, maxExpand))
+			if err != nil {
+				return nil, err
+			}
+			titles, _ := s.visibleOrWatchlistTitles(ctx, pr, s.getTitles(withStoredPolicy(ctx), keys))
+			allowed := make(map[frontend.RatingKey]bool, len(titles))
+			for _, title := range titles {
+				allowed[title.Key] = true
+			}
+			var out []frontend.RatingKey
+			for _, key := range keys {
+				if !allowed[key] {
+					continue
+				}
+				if sub, err := expand(frontend.WithNoContainerExpand(ctx), key); err == nil {
+					out = append(out, sub...)
+				}
+				if len(out) >= maxExpand {
+					break
+				}
+			}
+			return capKeys(out), ctx.Err()
 		}
 		id := q.Get("identifier")
 		if path != "/hubs/items" {
@@ -316,7 +463,14 @@ func (s *Server) expandURIWith(ctx context.Context, pr *Request, uri string, exp
 				return nil, err
 			}
 		}
-		h, ok, err := s.findHub(ctx, pr, id, parseSectionList(q.Get("contentDirectoryID")), q.Get("metadataID"), maxExpand)
+		sections := parseSectionList(q.Get("contentDirectoryID"))
+		var h hubSpec
+		var ok bool
+		if revision := cmp.Or(q.Get(shelfGenerationParam), q.Get(publishedHubRevisionParam)); revision != "" {
+			h, ok, err = s.resolvePublishedHub(ctx, pr, id, revision, q.Get("metadataID"), sections, false)
+		} else if h, ok, err = s.readPublishedHub(ctx, pr, id, "", q.Get("metadataID"), sections, false); err == nil && !ok {
+			h, ok, err = s.findHub(ctx, pr, id, sections, q.Get("metadataID"), maxExpand)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -545,7 +699,6 @@ func playlistComposite(pl *frontend.Playlist) string {
 }
 
 func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playlist, playlistType string, known map[frontend.RatingKey]frontend.Title, omitState ...bool) model.Metadata {
-	rk := pl.Key.String()
 	count := len(pl.Items)
 	duration := s.playlistDurationFromRows(pl.Items, known)
 	if pl.SmartURI != "" {
@@ -553,6 +706,11 @@ func (s *Server) playlistMetadataOfType(ctx context.Context, pl *frontend.Playli
 			count, duration = total, seconds*1000
 		}
 	}
+	return s.playlistMetadataFromSummary(ctx, pl, playlistType, count, duration, omitState...)
+}
+
+func (s *Server) playlistMetadataFromSummary(ctx context.Context, pl *frontend.Playlist, playlistType string, count int, duration int64, omitState ...bool) model.Metadata {
+	rk := pl.Key.String()
 
 	m := model.Metadata{
 		RatingKey:    rk,

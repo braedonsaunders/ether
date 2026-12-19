@@ -83,11 +83,11 @@ func TestExistingStateMigration(t *testing.T) {
 	}
 	if store.DialectOf(db) == store.Postgres {
 		// CASCADE also drops the row triggers later migrations add.
-		if _, err := db.Exec(`DROP FUNCTION viewer_policy_bump() CASCADE`); err != nil {
+		if _, err := db.Exec(`DROP FUNCTION viewer_policy_bump() CASCADE; TRUNCATE viewer_policy_pending`); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.Exec(`DROP TABLE viewer_policy_epoch; DELETE FROM schema_migrations WHERE component='viewer_policy'`); err != nil {
+	if _, err := db.Exec(`DROP VIEW viewer_policy_generation; DROP TABLE viewer_policy_epoch; DELETE FROM schema_migrations WHERE component='viewer_policy'`); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.Migrate(ctx, db); err != nil {

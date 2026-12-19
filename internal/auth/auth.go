@@ -785,6 +785,7 @@ func (s *Service) reload(ctx context.Context) error {
 		oldActive := oldUsers[id] != nil && oldUsers[id].Active
 		newActive := users[id] != nil && users[id].Active
 		if tokens[h] != id || (oldActive && !newActive) {
+			delete(s.pos, h)
 			s.retireHashLocked(h)
 			s.tokenGen[h]++
 		}
@@ -793,6 +794,8 @@ func (s *Service) reload(ctx context.Context) error {
 		if _, ok := oldTokens[h]; ok {
 			continue
 		}
+		delete(s.pos, h)
+		s.retireCacheLocked(h)
 		if s.tokenGen[h] == 0 {
 			s.tokenGen[h] = 1
 		} else {
@@ -996,7 +999,7 @@ func (s *Service) accept(ctx context.Context, token string, ownerRead bool) (*co
 		return nil, Acceptance{}, core.ErrUnauthorized
 	}
 	h := HashToken(token)
-	if err := s.syncPlexCredential(ctx, h); err != nil {
+	if err := s.syncPlexCredential(ctx); err != nil {
 		return nil, Acceptance{}, err
 	}
 	now := s.o.Now()
@@ -1166,9 +1169,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 	acct, err := s.o.Validator.Account(ctx, token)
 	if err != nil {
 		if errors.Is(err, core.ErrUnauthorized) {
-			if revokeErr := s.rejectRevokedPlexToken(ctx, h); revokeErr != nil {
-				return validation{}, revokeErr
-			}
+			s.discardPositivePlexValidation(h)
 			return validation{}, core.ErrUnauthorized
 		}
 		u, acc, staleErr := s.stale(h, err)
@@ -1182,7 +1183,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 		s.reject(h)
 		return validation{}, core.ErrUnauthorized
 	}
-	if err := s.syncPlexCredential(ctx, h); err != nil {
+	if err := s.syncPlexCredential(ctx); err != nil {
 		return validation{}, err
 	}
 	// Membership changes must remain available while plex.tv is slow. Only
@@ -1224,7 +1225,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 		s.membershipMu.Unlock()
 		ok, err := s.o.Validator.HasServer(ctx, token, acct.ID, owner)
 		s.membershipMu.Lock()
-		if epochErr := s.syncPlexCredential(ctx, h); epochErr != nil {
+		if epochErr := s.syncPlexCredential(ctx); epochErr != nil {
 			return validation{}, epochErr
 		}
 		if s.OwnerPlexID() != owner {
@@ -1248,9 +1249,7 @@ func (s *Service) validateOnce(ctx context.Context, token, h string, ownerRead b
 		}
 		if err != nil {
 			if errors.Is(err, core.ErrUnauthorized) {
-				if revokeErr := s.rejectRevokedPlexToken(ctx, h); revokeErr != nil {
-					return validation{}, revokeErr
-				}
+				s.discardPositivePlexValidation(h)
 				return validation{}, core.ErrUnauthorized
 			}
 			u, acc, staleErr := s.stale(h, err)
@@ -1404,10 +1403,10 @@ func (s *Service) stale(h string, cause error) (*core.User, Acceptance, error) {
 	}
 	s.mu.Unlock()
 	if u != nil {
-		s.log.Warn("plex.tv unreachable; using cached token validation", "err", cause)
+		s.log.Warn("plex.tv unreachable; using cached token validation")
 		return u, acc, nil
 	}
-	return nil, Acceptance{}, fmt.Errorf("auth: validate token with plex.tv: %w", cause)
+	return nil, Acceptance{}, fmt.Errorf("%w: %w", ErrPlexUnreachable, cause)
 }
 
 // evictLocked bounds the caches; callers hold s.mu for writing.
@@ -1441,6 +1440,14 @@ func (s *Service) evictLocked() {
 		delete(s.pos, h)
 		s.retireCacheLocked(h)
 	}
+}
+
+// Do not accept a stale success after plex.tv refused this credential.
+func (s *Service) discardPositivePlexValidation(hash string) {
+	s.mu.Lock()
+	delete(s.pos, hash)
+	s.retireCacheLocked(hash)
+	s.mu.Unlock()
 }
 
 // Invalidate forgets cached validations of token.
@@ -1709,26 +1716,29 @@ WHERE auth_users.origin<>'dlna_guest'`),
 	if err := upsertPlexLink(ctx, tx, a.ID, title, now); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=?`, sourceServer); err != nil {
-		return err
-	}
 	// A former owner's console sessions end with their ownership.
 	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id NOT IN (SELECT id FROM auth_users WHERE is_owner=1)`); err != nil {
 		return err
 	}
+	var currentServerHash string
 	if serverToken != "" {
+		currentServerHash = HashToken(serverToken)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_tokens (token_hash, user_id, source, created_at)
 			SELECT CAST(? AS TEXT), id, CAST(? AS TEXT), CAST(? AS BIGINT) FROM auth_users WHERE plex_id=?
-			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at`,
-			HashToken(serverToken), sourceServer, now, a.ID); err != nil {
+			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at
+			WHERE auth_tokens.user_id<>excluded.user_id OR auth_tokens.source<>excluded.source`,
+			currentServerHash, sourceServer, now, a.ID); err != nil {
 			return err
 		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=? AND token_hash<>?`, sourceServer, currentServerHash); err != nil {
+		return err
 	}
 	var ownerID int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM auth_users WHERE is_owner=1`).Scan(&ownerID); err != nil {
 		return err
 	}
-	if err := upsertPlexDefaultsTx(ctx, tx, ownerID, a.ID, now, defaultsFromAccount(a)); err != nil {
+	if _, err := upsertPlexDefaultsTx(ctx, tx, ownerID, a.ID, now, defaultsFromAccount(a)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1799,11 +1809,9 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 	if err := tx.QueryRowContext(ctx, `SELECT id, COALESCE(plex_id,0) FROM auth_users WHERE is_owner=1`).Scan(&ownerLocal, &ownerPlexID); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=?`, sourceFriend); err != nil {
-		return err
-	}
 	// Read the previous share state under the membership transaction. The
 	// in-memory snapshot may lag another node's last sync.
+	shareRulesChanged := make(map[int64]bool)
 	type priorFriend struct {
 		name   string
 		shared bool
@@ -1840,6 +1848,7 @@ func (s *Service) SyncFriends(ctx context.Context, friends []plextv.Friend) erro
 		}
 	}
 	keep := map[int64]bool{}
+	currentTokens := make(map[string]bool, len(friends))
 	var joined []ViewerEvent
 	for n, f := range friends {
 		var uid int64
@@ -1900,16 +1909,47 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`),
 			if f.Owned {
 				plexID = ownerPlexID
 			}
-			if err := upsertPlexDefaultsTx(ctx, tx, uid, plexID, now, defaultsFromFriend(f)); err != nil {
+			changed, err := upsertPlexDefaultsTx(ctx, tx, uid, plexID, now, defaultsFromFriend(f))
+			if err != nil {
 				return fmt.Errorf("auth: save plex defaults %d: %w", plexID, err)
+			}
+			if changed {
+				shareRulesChanged[uid] = true
 			}
 		}
 		if f.Token == "" {
 			continue // Membership is authoritative even without a shared token.
 		}
+		hash := HashToken(f.Token)
+		currentTokens[hash] = true
 		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_tokens (token_hash, user_id, source, created_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at`,
-			HashToken(f.Token), uid, sourceFriend, now); err != nil {
+			ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, source=excluded.source, created_at=excluded.created_at
+			WHERE auth_tokens.source<>? AND (auth_tokens.user_id<>excluded.user_id OR auth_tokens.source<>excluded.source)`,
+			hash, uid, sourceFriend, now, sourceServer); err != nil {
+			return err
+		}
+	}
+	tokenRows, err := tx.QueryContext(ctx, `SELECT token_hash FROM auth_tokens WHERE source=? ORDER BY token_hash`, sourceFriend)
+	if err != nil {
+		return err
+	}
+	var removedTokens []string
+	for tokenRows.Next() {
+		var hash string
+		if err := tokenRows.Scan(&hash); err != nil {
+			tokenRows.Close()
+			return err
+		}
+		if !currentTokens[hash] {
+			removedTokens = append(removedTokens, hash)
+		}
+	}
+	tokenRows.Close()
+	if err := tokenRows.Err(); err != nil {
+		return err
+	}
+	for _, hash := range removedTokens {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_tokens WHERE source=? AND token_hash=?`, sourceFriend, hash); err != nil {
 			return err
 		}
 	}
@@ -1959,6 +1999,11 @@ RETURNING id, username, title, plex_shared, is_owner, is_home`),
 		s.mu.Unlock()
 	}
 	s.notify("")
+	if err == nil {
+		for id := range shareRulesChanged {
+			s.emitViewerEvent(ViewerEvent{Kind: "share_rules_changed", ViewerID: id, Actor: "plex"})
+		}
+	}
 	for _, ev := range joined {
 		s.emitViewerEvent(ev)
 	}

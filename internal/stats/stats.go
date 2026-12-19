@@ -153,12 +153,15 @@ type Options struct {
 	SessionExists  func(string) bool
 	Session        func(string) (*core.PlaySession, bool)
 	LiveSessions   func() []*core.PlaySession
-	LocalityReason func(ip string, remote bool) string
-	Playback       core.Playback
-	Providers      func() []usenet.ProviderStats
-	Indexers       func(context.Context) ([]newznab.Remaining, error)
-	Logger         *slog.Logger
-	Now            func() time.Time
+	// OwnsLiveSamples prevents serving nodes from resampling sessions owned
+	// by a dedicated worker under their own history and node identity.
+	OwnsLiveSamples func() bool
+	LocalityReason  func(ip string, remote bool) string
+	Playback        core.Playback
+	Providers       func() []usenet.ProviderStats
+	Indexers        func(context.Context) ([]newznab.Remaining, error)
+	Logger          *slog.Logger
+	Now             func() time.Time
 	// NodeID identifies this node in a cluster. Plays are tagged with it and
 	// New closes only this node's unfinished plays. Empty for a standalone
 	// server, which therefore closes every unfinished play as before.
@@ -471,6 +474,7 @@ func (s *Service) Record(ctx context.Context, p *core.PlaySession, ended bool, p
 
 func (s *Service) recordViewing(ctx context.Context, p *core.PlaySession, at time.Time, ended bool, problem string, refusal bool) error {
 	s.resumeSource(ctx, p, at, ended, refusal)
+	s.resumePausedWake(ctx, p, at, refusal)
 	s.vmu.Lock()
 	r, rowID, v, ok := s.viewings.observe(*p, at, ended, problem, refusal)
 	if rowID != "" && rowID != p.ID {
@@ -699,8 +703,8 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 		exec = tx.ExecContext
 	}
 	_, err := exec(ctx, `INSERT INTO stats_plays(id,user_id,rating_key,username,title,platform,device,decision,started,updated,ended,bytes,watched_ms,completed,duration_ms,failovers,error,node_id,`+
-		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,client_protocol,release_id,screen_width,screen_height,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,live_genres,software_encode_reason,playback_client_id,playback_position_ms,restart_closed_at) `+
-		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=COALESCE(NULLIF(excluded.decision,''),stats_plays.decision),updated=excluded.updated,`+
+		`measured,played,pictured,ttff_ms,start_failed,buffer_events,buffer_ms,down_failovers,source_kbps,uhd,hdr,remote,origin,release_name,reason_kind,reason_detail,quality_fallback,client_ip,audio_copy,product,device_match,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,chapter_count,model,source_indexer,client_protocol,release_id,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,live_genres,software_encode_reason,playback_client_id,playback_position_ms,restart_closed_at) `+
+		`VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET username=excluded.username,title=excluded.title,platform=excluded.platform,device=excluded.device,decision=COALESCE(NULLIF(excluded.decision,''),stats_plays.decision),updated=excluded.updated,`+
 		`ended=excluded.ended,restart_closed_at=excluded.restart_closed_at,started=CASE WHEN stats_plays.attempt_ms IS NULL THEN stats_plays.started ELSE excluded.started END,attempt_ms=NULL,product=CASE WHEN excluded.product='' THEN stats_plays.product ELSE excluded.product END,device_match=CASE WHEN excluded.device_match='' THEN stats_plays.device_match ELSE excluded.device_match END,`+
 		`model=CASE WHEN excluded.model='' THEN stats_plays.model ELSE excluded.model END,`+
 		`playback_client_id=COALESCE(NULLIF(excluded.playback_client_id,''),stats_plays.playback_client_id),`+
@@ -741,9 +745,9 @@ func (s *Service) record(ctx context.Context, r playSnapshot) error {
 		`delivery_height=CASE WHEN ?=1 THEN excluded.delivery_height ELSE stats_plays.delivery_height END,`+
 		`audio_effects=stats_plays.audio_effects | excluded.audio_effects,`+
 		`live_genres=CASE WHEN stats_plays.live_genres='' THEN excluded.live_genres ELSE stats_plays.live_genres END,`+
-		`screen_width=excluded.screen_width,screen_height=excluded.screen_height,chapter_count=excluded.chapter_count`,
+		`chapter_count=excluded.chapter_count`,
 		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device, string(p.Decision), start.Unix(), now.Unix(), end, p.BytesServed, watchedMS, store.BoolInt(r.completed), p.Info.Duration.Milliseconds(), p.Failovers, problem, s.opts.NodeID,
-		store.BoolInt(!q.unmeasured), q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, r.channelID, r.channelName, r.channelNumber, r.liveSourceName, r.liveLoginLabel, r.liveLoginNumber, r.chapters, p.Client.Model, p.SourceIndexer, p.Client.Protocol, r.releaseID, p.Screen.Width, p.Screen.Height, encodeAttemptOutcome(p.AttemptOutcome, problem, q.pictured != 0 || p.MediaDelivered(), ended), transcodeNodeID, deliveryProcessor, deliveryHeight, p.AudioEffects, p.LiveGenres, softwareEncodeReason, clientID, playbackPositionMS(p), interruptedAt, store.BoolInt(p.AttemptOutcome.IsZero()), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil))
+		store.BoolInt(!q.unmeasured), q.played, q.pictured, q.ttffMS, q.startFailed, q.bufferEvents, q.bufferMS, p.DownFailovers, q.sourceKbps, q.uhd, q.hdr, q.remote, p.Origin, q.release, q.reasonKind, q.reasonDetail, p.QualityFallback, nullIP(p.Client.ClientIP), audioCopy(p), p.Client.Product, deviceMatch, r.channelID, r.channelName, r.channelNumber, r.liveSourceName, r.liveLoginLabel, r.liveLoginNumber, r.chapters, p.Client.Model, p.SourceIndexer, p.Client.Protocol, r.releaseID, encodeAttemptOutcome(p.AttemptOutcome, problem, q.pictured != 0 || p.MediaDelivered(), ended), transcodeNodeID, deliveryProcessor, deliveryHeight, p.AudioEffects, p.LiveGenres, softwareEncodeReason, clientID, playbackPositionMS(p), interruptedAt, store.BoolInt(p.AttemptOutcome.IsZero()), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil), store.BoolInt(p.DeliveredOutput != nil))
 	if err == nil && tx != nil {
 		if err = markCancellationRecovered(ctx, tx, r); err == nil {
 			err = tx.Commit()
@@ -964,7 +968,7 @@ func (s *Service) samplePlays(ctx context.Context, databaseDown bool) {
 			}
 		}
 	}
-	if s.opts.LiveSessions != nil {
+	if s.opts.LiveSessions != nil && (s.opts.OwnsLiveSamples == nil || s.opts.OwnsLiveSamples()) {
 		for _, p := range s.opts.LiveSessions() {
 			if p.ViewerState != "playing" || !core.SessionActiveStream(p) {
 				continue
@@ -1029,7 +1033,6 @@ func audioCopy(p *core.PlaySession) any {
 type Play struct {
 	AudioEffects      core.AudioEffects   `json:"audioEffects,omitempty"`
 	AttemptOutcome    core.AttemptOutcome `json:"attemptOutcome,omitzero"`
-	Screen            core.ScreenSize     `json:"screen,omitzero"`
 	IP                *string             `json:"ip"`
 	ID                string              `json:"id"`
 	UserID            int64               `json:"userId"`
@@ -1145,7 +1148,7 @@ func (s *Service) historyRows(ctx context.Context, db historyReader, where strin
 		SELECT id,started FROM (`+keys+historyRefused+` AND `+where+bound+`) refused`+bound+`
 	) SELECT p.id,user_id,rating_key,username,title,channel_id,channel_name,channel_number,live_source_name,live_login_label,live_login_number,platform,device,decision,client_protocol,p.started,updated,ended,bytes,watched_ms,duration_ms,completed,failovers,error,client_ip,
 		`+historyFailedStart+`,`+measuredStartMS+`,`+deliveryKind+`,
-		release_id,release_name,screen_width,screen_height,quality_fallback,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,software_encode_reason,reason_kind
+		release_id,release_name,quality_fallback,attempt_outcome,transcode_node_id,delivery_processor,delivery_height,audio_effects,software_encode_reason,reason_kind
 	FROM page CROSS JOIN stats_plays p WHERE p.id=page.id ORDER BY page.started DESC`, pageArgs...)
 	if err != nil {
 		return nil, err
@@ -1157,7 +1160,7 @@ func (s *Service) historyRows(ctx context.Context, db historyReader, where strin
 	for rows.Next() {
 		var p Play
 		var outcome string
-		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.ClientProtocol, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.FailedStart, &p.StartMS, &p.DeliveryKind, &p.ReleaseID, &p.ReleaseName, &p.Screen.Width, &p.Screen.Height, &p.QualityFallback, &outcome, &p.TranscodeNodeID, &p.DeliveryProcessor, &p.DeliveryHeight, &p.AudioEffects, &p.SoftwareEncodeReason, &p.ReasonKind); err != nil {
+		if err := rows.Scan(&p.ID, &p.UserID, &p.Key, &p.Username, &p.Title, &p.ChannelID, &p.ChannelName, &p.ChannelNumber, &p.LiveSourceName, &p.LiveLoginLabel, &p.LiveLoginNumber, &p.Platform, &p.Device, &p.Decision, &p.ClientProtocol, &p.Started, &p.Updated, &p.Ended, &p.Bytes, &p.WatchedMS, &p.DurationMS, &p.Completed, &p.Failovers, &p.Error, &p.IP, &p.FailedStart, &p.StartMS, &p.DeliveryKind, &p.ReleaseID, &p.ReleaseName, &p.QualityFallback, &outcome, &p.TranscodeNodeID, &p.DeliveryProcessor, &p.DeliveryHeight, &p.AudioEffects, &p.SoftwareEncodeReason, &p.ReasonKind); err != nil {
 			if scanErr == nil {
 				scanErr = err
 			}

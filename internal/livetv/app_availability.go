@@ -53,6 +53,7 @@ type appAvailability struct {
 	archiveDays      int
 	homeIDs          []string
 	homeRevision     string
+	homeReady        bool
 	liveRows         map[string][]homeAiring
 	liveHistory      bool
 	liveRowsRevision string
@@ -78,7 +79,11 @@ const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 // HomeOnNow rechecks current admission and airings for the bounded selection
 // prepared by the availability worker. The request never builds a lineup.
 func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
-	ids := s.appAvailabilityFor(ctx, u).homeIDs
+	snapshot, err := s.homeAvailability(ctx, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	ids := snapshot.homeIDs
 	return s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
 }
 
@@ -97,15 +102,28 @@ func (s *Service) LiveHomeRevision(ctx context.Context, u *core.User) string {
 }
 
 func (s *Service) appAvailabilityFor(ctx context.Context, u *core.User) appAvailability {
+	value, _ := s.cachedAppAvailability(ctx, u)
+	return value
+}
+
+func (s *Service) homeAvailability(ctx context.Context, u *core.User) (appAvailability, error) {
+	value, err := s.cachedAppAvailability(ctx, u)
+	if errors.Is(err, core.ErrPreparing) || err == nil && value.visible && !value.homeReady {
+		core.ReportHomeWorkPending(ctx)
+		return value, nil
+	}
+	return value, err
+}
+
+func (s *Service) cachedAppAvailability(ctx context.Context, u *core.User) (appAvailability, error) {
 	if u == nil {
-		return appAvailability{}
+		return appAvailability{}, nil
 	}
 	key := availabilityAudience(ctx, u)
-	value, _ := reqmemo.Do(ctx, fmt.Sprintf("livetv-app:%+v", key), func() (appAvailability, error) {
-		value, _, _ := s.readAppAvailability(ctx, u, key)
-		return value, nil
+	return reqmemo.Do(ctx, fmt.Sprintf("livetv-app:%+v", key), func() (appAvailability, error) {
+		value, _, err := s.readAppAvailability(ctx, u, key)
+		return value, err
 	})
-	return value
 }
 
 func availabilityAudience(ctx context.Context, u *core.User) appAudience {
@@ -146,7 +164,7 @@ func (s *Service) readAppAvailability(ctx context.Context, u *core.User, key app
 			return in, ctx.Err()
 		}
 		err := s.o.DB.QueryRowContext(ctx, `SELECT c.generation, v.generation
-			FROM livetv_channel_epoch c CROSS JOIN viewer_policy_epoch v WHERE c.id=1 AND v.id=1`).
+			FROM livetv_channel_epoch c CROSS JOIN viewer_policy_generation v WHERE c.id=1 AND v.id=1`).
 			Scan(&in.revision.lineup, &in.revision.policy)
 		return in, err
 	})
@@ -199,9 +217,11 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 	ctx, policy, err := s.withPolicy(ctx, u)
 	var homeIDs []string
 	var homeReady bool
+	var homePartial bool
 	if err == nil && !policy.Disabled {
 		now := s.o.Now()
-		home, _, homeErr := s.OnNowN(ctx, u, now, now.Add(24*time.Hour), homeChannelLimit)
+		homeCtx := core.WithHomeWorkPending(ctx, func() { homePartial = true })
+		home, _, homeErr := s.OnNowN(homeCtx, u, now, now.Add(24*time.Hour), homeChannelLimit)
 		homeReady = homeErr == nil
 		for _, c := range home {
 			homeIDs = append(homeIDs, c.ID)
@@ -247,6 +267,7 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 		entry.availability.liveRowsRevision = liveRevision
 	}
 	if homeReady {
+		entry.availability.homeReady = !homePartial
 		entry.availability.homeIDs = homeIDs
 		entry.availability.homeRevision = ""
 		if len(homeIDs) > 0 {
@@ -255,7 +276,9 @@ func (s *Service) updateAppAvailability(key appAudience, entry *appAvailabilityE
 			entry.availability.visible = true
 		}
 	}
-	if err == nil || homeReady {
+	if homePartial {
+		entry.checked = time.Time{}
+	} else if err == nil || homeReady {
 		entry.checked = time.Now()
 	}
 }

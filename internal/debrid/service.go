@@ -2831,15 +2831,38 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		acquireProvider := e.p.Acquire
 		if strings.HasPrefix(e.config().Kind, "plugin:") {
 			// Plugins dispatch outside call. Check ownership inside the
-			// hash lock, after adopting any existing account item.
+			// hash lock, after adopting any existing account item. A
+			// plugin may still add when given an item id, so a Keep-marked
+			// acquisition needs an admitted add (its ticket) and passes the
+			// add gate and the guard either way.
 			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
-				if r.TorrentID == "" {
+				t := keepTicketOf(ctx)
+				if t == nil && core.KeepWork(ctx) {
+					// Explicit Play carrying a Keep mark stays Play's.
+					return nil, errKeepUnadmitted
+				}
+				if t != nil {
+					if err := t.admittedHere(ctx); err != nil {
+						return nil, t.deny(err)
+					}
+					if e.config().ID != t.providerID || !strings.EqualFold(r.InfoHash, t.hash) {
+						return nil, t.deny(errKeepOtherOp)
+					}
+					// The add gate's Keep answer for the plugin's add (its
+					// re-check and switch), as at call()'s add site; plugins
+					// have no lane site of their own, so it is not reported.
+					if r := laneOf(ctx); keepAddGate(ctx, &r, lane.PluginProvider) != lane.Yes {
+						return nil, keepGateRefusal(ctx)
+					}
+				}
+				guarded := r.TorrentID == "" || t != nil
+				if guarded {
 					if err := guardDispatch(ctx); err != nil {
 						return nil, err
 					}
 				}
 				acq, err := e.p.Acquire(ctx, r)
-				if r.TorrentID == "" {
+				if guarded {
 					keepPluginAnswered(ctx, err)
 				}
 				return acq, err

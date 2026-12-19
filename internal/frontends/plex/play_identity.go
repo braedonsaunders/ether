@@ -288,7 +288,7 @@ func (p *playIdentities) issueList(k playIdentityKey, vs []frontend.ReleaseVaria
 		}
 		return
 	}
-	e.variants = cloneVariants(vs)
+	e.variants = cloneVariants(playbackVersionRows(vs))
 	e.resolved = len(vs) >= 2 || e.frozen
 	e.at = now
 	if live {

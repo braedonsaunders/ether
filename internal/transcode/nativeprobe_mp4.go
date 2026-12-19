@@ -460,6 +460,7 @@ func mp4Track(b []byte, trak mp4Box, movieScale uint32) (core.StreamInfo, bool, 
 		return si, true, nil
 	case "sbtl", "subt", "text":
 		si.Type = "subtitle"
+		si.InferSubtitleHearingImpaired()
 		si.BitrateKbps = 0 // ffprobe reports none for subtitles
 		switch entry.typ {
 		case "tx3g", "text":

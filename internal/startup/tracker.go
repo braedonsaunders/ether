@@ -124,10 +124,9 @@ type BackupCheck struct {
 
 // Tracker holds a start's status. It is safe for concurrent use.
 type Tracker struct {
-	mu     sync.Mutex
-	now    func() time.Time
-	st     Status
-	failed chan struct{}
+	mu  sync.Mutex
+	now func() time.Time
+	st  Status
 }
 
 // NewTracker starts tracking a start of version.
@@ -270,25 +269,8 @@ func (t *Tracker) Fail(f Failure, attempt int, retry time.Duration) {
 			at := t.now().UTC().Add(retry)
 			s.RetryAt = &at
 		}
-		if t.failed != nil {
-			close(t.failed)
-			t.failed = nil
-		}
-	})
-}
 
-// watchFailure checks the phase and subscribes to failure under the same lock.
-func (t *Tracker) watchFailure() (Phase, <-chan struct{}) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	phase := t.st.Phase
-	if phase == PhaseFailed || phase == PhaseStopping {
-		return phase, nil
-	}
-	if t.failed == nil {
-		t.failed = make(chan struct{})
-	}
-	return phase, t.failed
+	})
 }
 
 // Postpone moves a failed start's next retry to retry from now (the owner

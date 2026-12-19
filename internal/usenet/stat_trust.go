@@ -224,6 +224,7 @@ func isBodyDownloadFailure(err error, bodyStarted bool, callerCtx context.Contex
 	case errors.Is(err, context.Canceled),
 		errors.Is(err, context.DeadlineExceeded),
 		errors.Is(err, errPipelineUnanswered),
+		isBodyDrainError(err),
 		errors.Is(err, errStaleReuse),
 		errors.Is(err, ErrPoolClosed),
 		errors.Is(err, ErrProviderDisabled),

@@ -16,7 +16,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/quality"
 	"github.com/go-chi/chi/v5"
-	"golang.org/x/text/language"
 )
 
 const (
@@ -299,21 +298,31 @@ func (s *Server) appendReleaseChoices(ctx context.Context, pr *Request, t *front
 	return out
 }
 
-// Auto and the configured choices keep their selectors. An exact listing
-// for a file already offered by an explicit slot adds no new source.
+// Auto and the configured choices keep their selectors. A listing for a file
+// already offered by Auto or an explicit slot adds no duplicate row, while
+// upgrading and agreeing on readiness across matching copies.
 func mergePlexReleaseChoices(versions, choices []frontend.ReleaseVariant, pr *Request, episode bool) []frontend.ReleaseVariant {
 	out := append([]frontend.ReleaseVariant(nil), versions...)
 	var packChoices map[string]bool
-	files := map[string]int{}
-	for i, v := range out {
-		if !v.Auto && v.Release.ID != "" && !placeholderSlot(v) &&
+	eligible := func(v frontend.ReleaseVariant) bool {
+		return v.Release.ID != "" && !placeholderSlot(v) &&
 			v.ID != frontend.MoreVersionsSelector &&
-			frontend.VersionSlotLanguage(v.ID) == "" {
+			frontend.VersionSlotLanguage(v.ID) == ""
+	}
+	files := map[string][]int{}
+	addIndex := func(key string, idx int) {
+		if !slices.Contains(files[key], idx) {
+			files[key] = append(files[key], idx)
+		}
+	}
+	for i, v := range out {
+		if eligible(v) {
 			for _, key := range plexReleaseFileKeys(v.Release) {
-				files[key] = i
+				addIndex(key, i)
 			}
 		}
 	}
+	readyWord := releaseChoiceReadyLabel(pr)
 	for _, v := range choices {
 		if !playableReleaseChoice(v) {
 			continue
@@ -328,36 +337,98 @@ func mergePlexReleaseChoices(versions, choices []frontend.ReleaseVariant, pr *Re
 			id = pack
 		}
 		v.ID = releaseChoicePrefix + id
-		v.Label += " · " + releaseChoiceStatus(pr, releaseChoiceCached(v))
+		if releaseChoiceCached(v) && readyWord != "" {
+			v.Label += " · " + readyWord
+		}
 		keys := plexReleaseFileKeys(v.Release)
-		i := len(out)
+		var matches []int
 		for _, key := range keys {
-			if at, ok := files[key]; ok {
-				i = min(i, at)
+			for _, at := range files[key] {
+				if !slices.Contains(matches, at) {
+					matches = append(matches, at)
+				}
 			}
 		}
-		if i == len(out) {
+		for j, prior := range out {
+			if !slices.Contains(matches, j) && eligible(prior) && quality.SameReleaseCopy(prior.Release, v.Release) {
+				matches = append(matches, j)
+			}
+		}
+		if len(matches) == 0 {
+			at := len(out)
 			out = append(out, v)
-		} else if plexVersionReadiness(v.Availability) > plexVersionReadiness(out[i].Availability) {
-			if isReleaseChoice(out[i].ID) {
-				out[i] = v
-			} else {
-				// Keep a configured selector and any probe for this file.
-				if out[i].ID == out[i].Release.ID {
-					out[i].ID = v.Release.ID
-				}
-				if out[i].Info.Estimated {
-					out[i].Info = v.Info
-				}
-				out[i].Release = v.Release
-				out[i].Availability, out[i].AvailabilityNote = v.Availability, v.AvailabilityNote
+			for _, key := range keys {
+				addIndex(key, at)
 			}
+			continue
 		}
-		for _, key := range keys {
-			files[key] = i
+		for _, at := range matches {
+			if plexVersionReadiness(v.Availability) > plexVersionReadiness(out[at].Availability) {
+				if isReleaseChoice(out[at].ID) {
+					out[at] = v
+				} else if out[at].Auto {
+					if out[at].Info.Estimated && !v.Info.Estimated {
+						out[at].Info = v.Info
+					}
+					out[at].Availability, out[at].AvailabilityNote = v.Availability, v.AvailabilityNote
+				} else {
+					// Keep a configured selector and any probe for this file.
+					if out[at].ID == out[at].Release.ID {
+						out[at].ID = v.Release.ID
+					}
+					if out[at].Info.Estimated {
+						out[at].Info = v.Info
+					}
+					out[at].Release = v.Release
+					out[at].Availability, out[at].AvailabilityNote = v.Availability, v.AvailabilityNote
+				}
+			}
+			for _, key := range keys {
+				addIndex(key, at)
+			}
 		}
 	}
+	syncPlexVersionAvailability(out)
 	return out
+}
+
+func syncPlexVersionAvailability(versions []frontend.ReleaseVariant) {
+	if len(versions) < 2 {
+		return
+	}
+	sharesKey := func(a, b []string) bool {
+		for _, k := range a {
+			if slices.Contains(b, k) {
+				return true
+			}
+		}
+		return false
+	}
+	fileKeys := make([][]string, len(versions))
+	for i, v := range versions {
+		if v.Release.ID != "" && !placeholderSlot(v) {
+			fileKeys[i] = plexReleaseFileKeys(v.Release)
+		}
+	}
+	for i := range versions {
+		if len(fileKeys[i]) == 0 && (versions[i].Release.ID == "" || placeholderSlot(versions[i])) {
+			continue
+		}
+		for j := i + 1; j < len(versions); j++ {
+			if versions[j].Release.ID == "" || placeholderSlot(versions[j]) {
+				continue
+			}
+			if !sharesKey(fileKeys[i], fileKeys[j]) && !quality.SameReleaseCopy(versions[i].Release, versions[j].Release) {
+				continue
+			}
+			ri, rj := plexVersionReadiness(versions[i].Availability), plexVersionReadiness(versions[j].Availability)
+			if ri > rj {
+				versions[j].Availability, versions[j].AvailabilityNote = versions[i].Availability, versions[i].AvailabilityNote
+			} else if rj > ri {
+				versions[i].Availability, versions[i].AvailabilityNote = versions[j].Availability, versions[j].AvailabilityNote
+			}
+		}
+	}
 }
 
 func playableReleaseChoice(v frontend.ReleaseVariant) bool {
@@ -497,30 +568,13 @@ func (e *releaseChoicePreparing) PlaybackPendingCode() string { return "version_
 
 var _ error = (*releaseChoicePreparing)(nil)
 
-var releaseChoiceLocales = language.NewMatcher([]language.Tag{
-	language.English, language.Czech, language.Danish, language.German,
-	language.Spanish, language.Finnish, language.French, language.Italian,
-	language.Japanese, language.Korean, language.Make("nb"), language.Dutch,
-	language.Polish, language.BrazilianPortuguese, language.Russian, language.Swedish,
-	language.Turkish, language.Ukrainian, language.SimplifiedChinese, language.TraditionalChinese,
-})
-
-func releaseChoiceStatus(pr *Request, cached bool) string {
-	labels := [...][2]string{
-		{"Ready to play", "Needs download"}, {"Připraveno k přehrání", "Je nutné stáhnout"},
-		{"Klar til afspilning", "Skal downloades"}, {"Abspielbereit", "Download nötig"},
-		{"Listo para reproducir", "Requiere descarga"}, {"Valmis toistoon", "Vaatii latauksen"},
-		{"Prêt à lire", "Téléchargement nécessaire"}, {"Pronto da riprodurre", "Richiede il download"},
-		{"再生できます", "ダウンロードが必要"}, {"재생 가능", "다운로드 필요"},
-		{"Klar til avspilling", "Må lastes ned"}, {"Klaar om af te spelen", "Download vereist"},
-		{"Gotowe do odtworzenia", "Wymaga pobrania"}, {"Pronto para reproduzir", "Precisa baixar"},
-		{"Готово к просмотру", "Нужно скачать"}, {"Klar att spela upp", "Behöver laddas ned"},
-		{"Oynatmaya hazır", "İndirme gerekli"}, {"Готово до перегляду", "Потрібно завантажити"},
-		{"可立即播放", "需要下载"}, {"可立即播放", "需要下載"},
+func releaseChoiceReadyLabel(pr *Request) string {
+	locale := ""
+	if pr != nil {
+		locale = pr.RowLocale
+		if locale == "" {
+			locale = pr.Language
+		}
 	}
-	_, index := language.MatchStrings(releaseChoiceLocales, pr.Language)
-	if cached {
-		return labels[index][0]
-	}
-	return labels[index][1]
+	return quality.ReadyVersionLabel(locale)
 }

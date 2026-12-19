@@ -68,14 +68,14 @@ type tabPreviewPersonDTO struct {
 }
 
 func (c *librariesConsole) pluginKindDecl(ctx context.Context, lib core.Library) (plugins.MediaKindMeta, bool) {
-	if lib.Source != core.LibraryPlugin {
+	if !lib.IsPluginBacked() {
 		return plugins.MediaKindMeta{}, false
 	}
 	items, _, err := c.services()
 	if err != nil || items == nil {
 		return plugins.MediaKindMeta{}, false
 	}
-	rec, err := items.GetKindByLibrary(ctx, lib.ID)
+	rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey)
 	if err != nil {
 		return plugins.MediaKindMeta{}, false
 	}

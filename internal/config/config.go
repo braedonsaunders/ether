@@ -761,6 +761,7 @@ func (c Catalog) Bars() (minPopularity float64, minVotes int) {
 }
 
 type Resolver struct {
+	SearchAllOnTitleOpen bool `json:"searchAllOnTitleOpen,omitempty"`
 	// HardSubtitles is empty (prefer clean), exclude, or allow.
 	HardSubtitles   string `json:"hardSubtitles,omitempty"`
 	HealthRace      int    `json:"healthRace"`      // 0 = ranked checks; >0 = first healthy of bounded concurrent candidates
@@ -807,7 +808,8 @@ type Resolver struct {
 	// SourcePreference orders releases of equivalent quality by source:
 	// "auto" (or empty) puts the source that measurably starts faster
 	// first, and cached debrid first for popular titles until both
-	// sources have measurements; "usenet" or "debrid" always prefer one.
+	// sources have measurements. "usenet", "debrid" and "iptv" prefer
+	// their respective sources on a tie.
 	// Quality is never traded for speed (see resolver/routing.go).
 	SourcePreference string `json:"sourcePreference,omitempty"`
 	// SourceAlwaysFirst makes the preferred source an override rather than
@@ -1169,9 +1171,11 @@ type LiveTVScreens struct {
 
 type LiveTV struct {
 	// NodeID selects the dedicated Live TV worker for the whole cluster.
-	NodeID           string `json:"nodeId,omitempty"`
-	OfferToApps      *bool  `json:"offerToApps,omitempty"`      // nil offers Live TV by default
-	TimeshiftMinutes *int   `json:"timeshiftMinutes,omitempty"` // nil uses 60; zero keeps only the live window
+	NodeID string `json:"nodeId,omitempty"`
+	// ServerNodes preserves an explicit return to the server nodes.
+	ServerNodes      bool  `json:"serverNodes,omitempty"`
+	OfferToApps      *bool `json:"offerToApps,omitempty"`      // nil offers Live TV by default
+	TimeshiftMinutes *int  `json:"timeshiftMinutes,omitempty"` // nil uses 60; zero keeps only the live window
 	// LatencyProfile is the owner preference for every Live TV client.
 	LatencyProfile string `json:"latencyProfile,omitempty"`
 

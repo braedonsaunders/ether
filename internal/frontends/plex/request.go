@@ -22,6 +22,7 @@ type Request struct {
 	Token            string
 	ClientID         string // X-Plex-Client-Identifier
 	Product          string // X-Plex-Product
+	AppName          string // X-Plex-App-Name
 	Version          string // X-Plex-Version
 	Platform         string // X-Plex-Platform
 	PlatformVersion  string // X-Plex-Platform-Version
@@ -65,6 +66,7 @@ type Request struct {
 	detailRefillRequested bool
 	detailRefill          <-chan struct{}
 	detailTracksKnown     bool
+	detailTracksExternal  bool
 	detailWaitUntil       time.Time // shared Android TV detail probe/version wait budget
 	metadataRenderUntil   time.Time // shared budget for optional single-item metadata reads
 
@@ -163,17 +165,19 @@ func withOptionalDetailRequest(ctx context.Context, pr *Request) (context.Contex
 
 // plexParam reads an X-Plex-* value from the header or the query string.
 func plexParam(r *http.Request, name string) string {
-	if v := r.Header.Get(name); v != "" {
-		return strings.TrimSpace(v)
+	if v := strings.TrimSpace(r.Header.Get(name)); v != "" {
+		return v
 	}
 	q := r.URL.Query()
-	if v := q.Get(name); v != "" {
-		return strings.TrimSpace(v)
+	if v := strings.TrimSpace(q.Get(name)); v != "" {
+		return v
 	}
 	// Some clients lower-case query parameter names.
 	for k, vs := range q {
 		if strings.EqualFold(k, name) && len(vs) > 0 {
-			return strings.TrimSpace(vs[0])
+			if value := strings.TrimSpace(vs[0]); value != "" {
+				return value
+			}
 		}
 	}
 	return ""
@@ -211,6 +215,7 @@ func parseRequest(r *http.Request, trusted []netip.Prefix, home []string) *Reque
 		Token:            plexParam(r, "X-Plex-Token"),
 		ClientID:         plexParam(r, "X-Plex-Client-Identifier"),
 		Product:          plexParam(r, "X-Plex-Product"),
+		AppName:          plexParam(r, "X-Plex-App-Name"),
 		Version:          plexParam(r, "X-Plex-Version"),
 		Platform:         plexParam(r, "X-Plex-Platform"),
 		PlatformVersion:  plexParam(r, "X-Plex-Platform-Version"),

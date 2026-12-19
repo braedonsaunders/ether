@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -39,7 +40,7 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 		limit = 0
 	}
 	offset := max(q.Offset, 0)
-	branchLimit := min(limit+offset, 10000)
+	branchLimit := min(offset, math.MaxInt-limit) + limit
 	if limit == 0 {
 		branchLimit = 0
 	}

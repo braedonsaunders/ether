@@ -3,6 +3,7 @@ package mediabrowser
 import (
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
@@ -15,15 +16,7 @@ import (
 func (i *instance) completeFileSource(r *http.Request, source map[string]any, title frontend.Title, itemPath string) {
 	id, _ := source["Id"].(string)
 	streams, _ := source["MediaStreams"].([]any)
-	audio := title.MBItemType == "Audio" || title.MBItemType == "AudioBook"
-	for _, raw := range streams {
-		stream := raw.(map[string]any)
-		if stream["Type"] == "Video" {
-			audio = false
-			break
-		}
-		audio = audio || stream["Type"] == "Audio"
-	}
+	audio := audioSource(source, title)
 	container, _ := source["Container"].(string)
 	if container == "" {
 		if audio {
@@ -46,6 +39,9 @@ func (i *instance) completeFileSource(r *http.Request, source map[string]any, ti
 	if path, _ := source["Path"].(string); path != "" {
 		return
 	}
+	if itemPath == "" && id == ids.RatingKeyGUID(title.Key) && !audio {
+		itemPath = defaultDisplayFile(title, container)
+	}
 	if itemPath != "" {
 		source["Path"] = itemPath
 		if _, transcoding := source["TranscodingUrl"]; !transcoding {
@@ -65,6 +61,43 @@ func (i *instance) completeFileSource(r *http.Request, source map[string]any, ti
 	}
 }
 
+// audioSource reports whether a source plays as audio: its streams hold audio
+// and no video, or the item is a declared track or audiobook without video.
+func audioSource(source map[string]any, title frontend.Title) bool {
+	streams, _ := source["MediaStreams"].([]any)
+	audio := title.MBItemType == "Audio" || title.MBItemType == "AudioBook"
+	for _, raw := range streams {
+		stream := raw.(map[string]any)
+		if stream["Type"] == "Video" {
+			return false
+		}
+		audio = audio || stream["Type"] == "Audio"
+	}
+	return audio
+}
+
+// nameLazyDefaultSource names the file of a default source whose Path holds
+// its lazy stream link. Infuse and Moonfin show the last part of Path as the
+// file name. PlaybackInfo issues its own link.
+func nameLazyDefaultSource(source map[string]any, title frontend.Title, itemPath string) {
+	link, _ := source["Path"].(string)
+	if source["Id"] != ids.RatingKeyGUID(title.Key) || !strings.Contains(link, "/sessions/lazy/") || audioSource(source, title) {
+		return
+	}
+	if itemPath == "" {
+		container, _ := source["Container"].(string)
+		itemPath = defaultDisplayFile(title, container)
+	}
+	if itemPath == "" {
+		return
+	}
+	source["Path"] = itemPath
+	if _, transcoding := source["TranscodingUrl"]; !transcoding {
+		source["Protocol"] = "File"
+		source["IsRemote"] = false
+	}
+}
+
 // versionDisplayFile describes a source that has no delivery URL of its own.
 // The default source can still carry an authorized WebDAV path.
 func versionDisplayFile(source map[string]any, title frontend.Title, label string, media frontend.MediaInfo, used map[string]bool) {
@@ -81,6 +114,16 @@ func versionDisplayFile(source map[string]any, title frontend.Title, label strin
 		source["Protocol"] = "File"
 		source["IsRemote"] = false
 	}
+}
+
+// defaultDisplayFile names the default source of a movie or episode outside
+// the WebDAV index. Infuse and Moonfin show the last part of Path as the file
+// name. Playback still uses the authenticated stream route.
+func defaultDisplayFile(title frontend.Title, container string) string {
+	if mbDeclaredNonVideo(title) || (title.Type != "movie" && title.Type != "episode") {
+		return ""
+	}
+	return libpath.MediaFile(&title, "", "", libpath.MediaExtension(container, false))
 }
 
 // versionDisplayFiles reserves the default source's visible and fallback paths.
@@ -134,7 +177,9 @@ func (i *instance) completeDetailSources(r *http.Request, dto map[string]any, de
 				Streams: detail.Tracks, Estimated: detail.TracksEstimated,
 			}))
 		}
-		i.completeFileSource(r, source, detail.Title, defaultFilePath(source, detail.Title.Key, path))
+		filePath := defaultFilePath(source, detail.Title.Key, path)
+		i.completeFileSource(r, source, detail.Title, filePath)
+		nameLazyDefaultSource(source, detail.Title, filePath)
 		if n == 0 {
 			dto["MediaStreams"] = source["MediaStreams"]
 			dto["Container"] = source["Container"]

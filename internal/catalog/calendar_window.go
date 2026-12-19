@@ -109,6 +109,122 @@ func (c *Catalog) CalendarWindowSelected(ctx context.Context, from, until time.T
 	return entries[:min(len(entries), limit)], nil
 }
 
+// CalendarRootsWindow reads the dated window of the given series and movies
+// only. A viewer's own calendar starts from what that viewer follows, so the
+// read grows with those interests and never with how many mirrored titles
+// happen to have a date in the window. Series dates come straight from the
+// effective schedule (chosen order, provider air times and date locks), the
+// same rows the window path matches its candidates against.
+func (c *Catalog) CalendarRootsWindow(ctx context.Context, from, until time.Time, limit int, movieFallback bool, roots []core.RatingKey, selectTitles func([]core.Title) ([]core.Title, error), selectEntries func([]ScheduleEntry) ([]ScheduleEntry, error)) ([]ScheduleEntry, error) {
+	if !until.After(from) || limit <= 0 {
+		return nil, nil
+	}
+	var shows, movies []core.RatingKey
+	for _, key := range uniqueRatingKeys(roots) {
+		switch key.Kind() {
+		case core.KindShow:
+			shows = append(shows, key)
+		case core.KindMovie:
+			movies = append(movies, key)
+		}
+	}
+	if len(shows) == 0 && len(movies) == 0 {
+		return nil, nil
+	}
+	done := core.MeasureSearch(ctx, "candidates")
+	var candidates []scheduledTitle
+	if len(shows) > 0 {
+		scope, args, err := c.calendarEpisodeScope(ctx, shows)
+		if err != nil {
+			done()
+			return nil, err
+		}
+		rows, err := c.effectiveScheduleRows(ctx, scope+scheduledEpisodesSQL+` AND e.air_ts>=? AND e.air_ts<?
+			UNION ALL `+c.scheduledPremieresSQL(` AND air.air_ts>=? AND air.air_ts<?`),
+			append(args, from.Unix(), until.Unix(), from.Unix(), until.Unix())...)
+		if err != nil {
+			done()
+			return nil, err
+		}
+		candidates = append(candidates, rows...)
+	}
+	if len(movies) > 0 {
+		rows, err := c.calendarRootMovies(ctx, movies, from, until, movieFallback)
+		if err != nil {
+			done()
+			return nil, err
+		}
+		candidates = append(candidates, rows...)
+	}
+	done()
+	if selectTitles != nil && len(candidates) > 0 {
+		var titles []core.Title
+		seen := make(map[core.RatingKey]bool, len(candidates))
+		for _, row := range candidates {
+			if !seen[row.title.Key] {
+				seen[row.title.Key] = true
+				titles = append(titles, row.title)
+			}
+		}
+		selected, err := selectTitles(titles)
+		if err != nil {
+			return nil, err
+		}
+		keep := make(map[core.RatingKey]bool, len(selected))
+		for _, title := range selected {
+			keep[title.Key] = true
+		}
+		candidates = slices.DeleteFunc(candidates, func(row scheduledTitle) bool { return !keep[row.title.Key] })
+	}
+	entries, err := c.calendarScheduledEntries(ctx, candidates)
+	if err != nil {
+		return nil, err
+	}
+	if selectEntries != nil && len(entries) > 0 {
+		entries, err = selectEntries(entries)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return entries[:min(len(entries), limit)], nil
+}
+
+// calendarRootMovies reads the given movies' calendar dates by primary key:
+// the earliest checked home release, and with movieFallback the release
+// date of a movie that has no home release date yet.
+func (c *Catalog) calendarRootMovies(ctx context.Context, movies []core.RatingKey, from, until time.Time, movieFallback bool) ([]scheduledTitle, error) {
+	home, args := c.keyMembership("h.key", false, movies)
+	query := `SELECT ` + prefixedCols("t") + `,h.earliest_ts FROM catalog_home_release h` + c.calendarTitleJoin("h.key") + `
+		WHERE ` + home + ` AND h.checked=1 AND h.earliest_ts>=? AND h.earliest_ts<? AND t.type='movie' AND t.adult=0`
+	args = append(args, from.Unix(), until.Unix())
+	if movieFallback {
+		released, keyArgs := c.keyMembership("t.key", false, movies)
+		query += `
+		UNION ALL
+		SELECT ` + prefixedCols("t") + `,t.released_ts FROM catalog_titles t
+		WHERE ` + released + ` AND t.type='movie' AND t.release_known=1 AND t.adult=0
+		AND t.released_ts>=? AND t.released_ts<?
+		AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key AND h.checked=1 AND h.earliest_ts>0 LIMIT 1 OFFSET 0)`
+		args = append(append(args, keyArgs...), from.Unix(), until.Unix())
+	}
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []scheduledTitle
+	for rows.Next() {
+		var row scheduledTitle
+		t, err := scanTitle(rows, &row.air)
+		if err != nil {
+			return nil, err
+		}
+		row.title = t.t
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 type calendarDateScan struct {
 	sql      string
 	kind     core.MediaType
@@ -135,6 +251,12 @@ func (c *Catalog) calendarWindowBatch(ctx context.Context, from, until time.Time
 		}
 		candidates = append(candidates, matched...)
 	}
+	return c.calendarScheduledEntries(ctx, candidates)
+}
+
+// calendarScheduledEntries orders the matched candidates by their effective
+// date and hydrates them with batched reads.
+func (c *Catalog) calendarScheduledEntries(ctx context.Context, candidates []scheduledTitle) ([]ScheduleEntry, error) {
 	slices.SortFunc(candidates, compareScheduledTitles)
 	candidates = slices.CompactFunc(candidates, func(a, b scheduledTitle) bool {
 		return compareScheduledTitles(a, b) == 0

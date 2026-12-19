@@ -450,11 +450,10 @@ func TestReadCatalogAdvancesPastOverlappingPages(t *testing.T) {
 	bodies := []string{
 		`{"metas":[{"id":"tt1"},{"id":"tt2"}]}`,
 		`{"metas":[{"id":"tt2"}]}`,
-		`{"metas":[{"id":"tt1"}]}`,
 		`{"metas":[{"id":"tt3"}],"hasMore":false}`,
 	}
 	routes := []string{"/catalog/movie/overlap.json", "/catalog/movie/overlap/skip=2.json",
-		"/catalog/movie/overlap/skip=3.json", "/catalog/movie/overlap/skip=4.json"}
+		"/catalog/movie/overlap/skip=3.json"}
 	addon := Addon{Fetcher: funcFetcher(func(_ context.Context, route string, _ int64) ([]byte, error) {
 		if len(routes) == 0 || route != routes[0] {
 			t.Fatalf("unexpected page %s", route)
@@ -464,8 +463,28 @@ func TestReadCatalogAdvancesPastOverlappingPages(t *testing.T) {
 		return []byte(body), nil
 	})}
 	result, err := addon.ReadCatalog(t.Context(), Catalog{Type: TypeMovie, ID: "overlap", Extra: []Extra{{Name: "skip"}}}, nil, 10, false)
-	if err != nil || result.Stop != CatalogEnd || len(result.Rows) != 3 || result.NextOffset != 5 {
+	if err != nil || result.Stop != CatalogEnd || len(result.Rows) != 3 || result.NextOffset != 4 || len(routes) != 0 {
 		t.Fatalf("read = %+v, err = %v", result, err)
+	}
+}
+
+func TestReadCatalogStopsAtAlternatingAlreadySeenPages(t *testing.T) {
+	calls := 0
+	pages := []string{
+		`{"metas":[{"id":"tt1"},{"id":"tt2"}],"hasMore":true}`,
+		`{"metas":[{"id":"tt3"},{"id":"tt4"}],"hasMore":true}`,
+	}
+	addon := Addon{Fetcher: funcFetcher(func(_ context.Context, route string, _ int64) ([]byte, error) {
+		if calls >= 4 {
+			t.Fatalf("read kept paging: %s", route)
+		}
+		body := pages[calls%len(pages)]
+		calls++
+		return []byte(body), nil
+	})}
+	result, err := addon.ReadCatalog(t.Context(), Catalog{Type: TypeMovie, ID: "cycle", Extra: []Extra{{Name: "skip"}}}, nil, 10, false)
+	if err != nil || result.Stop != CatalogStalled || calls != 4 || len(result.Rows) != 4 || result.NextOffset != 8 {
+		t.Fatalf("read = %+v, calls = %d, err = %v", result, calls, err)
 	}
 }
 

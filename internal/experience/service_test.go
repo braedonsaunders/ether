@@ -81,6 +81,61 @@ func TestServiceEnforcesVisibilityBeforePagination(t *testing.T) {
 	}
 }
 
+func TestLocalMovieDetailReadsFlagsAfterAdmission(t *testing.T) {
+	ctx := context.Background()
+	movie := core.Title{Key: core.MovieKey(362886), Type: core.TypeMovie}
+	library := core.Library{ID: 9, Source: core.LibraryCatalog, MediaType: core.TypeMovie, Sources: []string{core.FolderSource(3)}}
+	viewer := &core.Viewer{ID: 1, AllowedLibraries: []core.LibraryID{library.ID}}
+	var readErr error
+	flagReads := 0
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		State:  serviceState{},
+		Get: func(context.Context, *core.User, core.RatingKey) (*core.Title, error) {
+			return nil, core.ErrNotFound
+		},
+		PluginLibraries: &fakePluginLibraries{libs: []core.Library{library}},
+		LibraryPresentation: func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+			return mt, "movies", true
+		},
+		LocalMovieTitles: func(_ context.Context, _ *core.User, filter core.Filter, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			if len(filter.CatalogueSources) != 1 || filter.CatalogueSources[0] != core.LocalCatalogueSource(library.ID) ||
+				len(keys) != 1 || keys[0] != movie.Key {
+				t.Fatalf("wrong local admission filter or keys: %+v %v", filter, keys)
+			}
+			return map[core.RatingKey]core.Title{movie.Key: movie}, nil
+		},
+		AdmittedTitleFlags: func(_ context.Context, viewerID int64, key core.RatingKey) (bool, bool, error) {
+			flagReads++
+			if viewerID != viewer.ID || key != movie.Key {
+				t.Fatalf("wrong viewer or title: %d %v", viewerID, key)
+			}
+			return true, true, readErr
+		},
+		IsFavorite: func(context.Context, *core.User, core.RatingKey) (bool, error) {
+			t.Fatal("detail ran a second favorite policy check")
+			return false, nil
+		},
+		IsWatchlisted: func(_ context.Context, u *core.User, key core.RatingKey) (bool, error) {
+			return u.ID == viewer.ID && key == movie.Key, nil
+		},
+	}}
+	req := frontend.ItemRequest{Viewer: viewer, Key: movie.Key}
+	detail, err := s.Item(ctx, req)
+	if err != nil || detail.Title.Key != movie.Key || detail.UserData.Key != movie.Key ||
+		!detail.UserData.IsFavorite || !detail.UserData.IsNotInterested || !detail.UserData.InWatchlist {
+		t.Fatalf("detail = %+v, error = %v", detail, err)
+	}
+	readErr = errors.New("membership database unavailable")
+	if _, err := s.Item(ctx, req); !errors.Is(err, readErr) {
+		t.Fatalf("detail error = %v, want %v", err, readErr)
+	}
+	viewer.AllowedLibraries = []core.LibraryID{library.ID + 1}
+	if _, err := s.Item(ctx, req); !errors.Is(err, core.ErrNotFound) || flagReads != 2 {
+		t.Fatalf("denied title error = %v, flags read %d times", err, flagReads)
+	}
+}
+
 type mutationState struct {
 	serviceState
 	watched, unwatched int

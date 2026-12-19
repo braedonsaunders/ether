@@ -2,6 +2,7 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -74,6 +75,13 @@ type HLSPlaylistToucher = core.HLSPlaylistToucher
 type HLSRequest = core.HLSRequest
 type HLSSession = core.HLSSession
 
+// HLSStartResumer is an HLS output that can reuse a published seek opening.
+// ResumeHLSStart wakes a paused encoder when needed and reports whether the
+// opening can be reused.
+type HLSStartResumer interface {
+	ResumeHLSStart() bool
+}
+
 // HLSMediaGenerationSource identifies the presentation already sent to a client.
 type HLSMediaGenerationSource interface {
 	HLSMediaGeneration() string
@@ -140,6 +148,7 @@ var (
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
 	ErrPreparing              = core.ErrPreparing
+	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
 	ErrJobsBusy               = core.ErrJobsBusy
 	ErrReleaseIdentity        = core.ErrReleaseIdentity
@@ -369,6 +378,13 @@ func IsExplicitVersionSlotSelector(selector string) bool {
 	return core.IsExplicitVersionSlotSelector(selector)
 }
 
+// IsSameQualityAlternative reports whether selector denotes a configured
+// fallback copy without a named resolution tier.
+func IsSameQualityAlternative(selector string) bool {
+	slot, ok := core.ParseVersionSlotSelector(selector)
+	return ok && slot.Kind == "alternative"
+}
+
 const (
 	IndexerPurposePlayback = core.IndexerPurposePlayback
 	IndexerPurposeDetail   = core.IndexerPurposeDetail
@@ -537,4 +553,9 @@ const DescriptiveSearchBudget = core.DescriptiveSearchBudget
 // WithPlaybackRequestTime records when the frontend received the play request.
 func WithPlaybackRequestTime(ctx context.Context, at time.Time) context.Context {
 	return core.WithPlaybackRequestTime(ctx, at)
+}
+
+// WithExactListingTotal requires the listing's viewer-scoped count.
+func WithExactListingTotal(ctx context.Context) context.Context {
+	return core.WithExactListingTotal(ctx)
 }

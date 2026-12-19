@@ -69,31 +69,22 @@ type homeRegistrationKey struct{}
 // The timeout bounds the HTTP response. Home builders in each protocol own
 // their full refresh lifetime. Other small-host Plex reads keep their
 // existing allowance to finish filling their caches.
-func homeResponseHandler(surface string, next http.Handler, smallHost, hub bool) http.Handler {
+func homeResponseHandler(surface string, next http.Handler, smallHost bool) http.Handler {
 	responseBudget, refreshBudget := 3*time.Second, 30*time.Second
-	firstPaintBudget := responseBudget
-	if hub {
-		responseBudget = 1900 * time.Millisecond
-		firstPaintBudget = frontend.HomeFirstPaintBudget
-	}
 	timed := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Plex viewers are admitted for the lookup. A cold first-paint
-		// wait must leave that capacity available for cache hits and joins.
-		if !hub {
-			select {
-			case smallHostHomeWorkers <- struct{}{}:
-				defer func() { <-smallHostHomeWorkers }()
-			default:
-				w.WriteHeader(http.StatusServiceUnavailable)
-				return
-			}
+		select {
+		case smallHostHomeWorkers <- struct{}{}:
+			defer func() { <-smallHostHomeWorkers }()
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
 		}
 		parent := r.Context()
-		if !hub && surface == "plex" {
+		if surface == "plex" {
 			parent = context.WithoutCancel(parent)
 		}
 		ctx := parent
-		if hub || surface != "plex" {
+		if surface != "plex" {
 			ctx = frontend.WithHomeResponseBudget(ctx, responseBudget)
 		} else {
 			var cancel context.CancelFunc
@@ -116,7 +107,7 @@ func homeResponseHandler(surface string, next http.Handler, smallHost, hub bool)
 			selected := details.Registration
 			registration.Store(&selected)
 		}
-	}), firstPaintBudget, "")
+	}), responseBudget, "")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var partial atomic.Pointer[[]byte]
 		ctx := frontend.WithHomePartial(r.Context(), func(body []byte) { partial.Store(&body) })
@@ -142,12 +133,6 @@ type homeFallbackWriter struct {
 
 func (w *homeFallbackWriter) WriteHeader(code int) {
 	if code != http.StatusServiceUnavailable && code != http.StatusGatewayTimeout {
-		w.ResponseWriter.WriteHeader(code)
-		return
-	}
-	// Plex treats an empty Home response as the finished screen.
-	if w.partial.Load() == nil && w.request.Method == http.MethodGet && plexHubOverview(w.surface, w.request) {
-		w.Header().Set("Cache-Control", "no-store")
 		w.ResponseWriter.WriteHeader(code)
 		return
 	}

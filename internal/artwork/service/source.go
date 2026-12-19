@@ -189,6 +189,7 @@ type frontendArtworkEntry struct {
 	element, personKind, personID string
 	subject                       string
 	discoveryKind                 string
+	discoveryContext              context.Context
 	discovery                     bool
 	remotePath                    string
 	pluginLibrary                 core.LibraryID
@@ -437,6 +438,9 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 			allowed = experience.TitleAllowed(s.Visibility.Policy, req.Viewer, title)
 		}
 		if allowed {
+			if pageViewer == nil {
+				ctx = s.Discovery.WithArtworkCredits(ctx, title)
+			}
 			selected = s.Discovery.SelectArtwork(ctx, req.Viewer, title, req.Device.Language)
 		}
 	}
@@ -549,7 +553,9 @@ func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRe
 			kind = "logo"
 		}
 		if version != "" {
-			add(item.kind, discoveryIdentity(req.Item, version, kind, req.Device.Language), frontendArtworkEntry{discovery: true, discoveryKind: kind})
+			add(item.kind, discoveryIdentity(req.Item, version, kind, req.Device.Language), frontendArtworkEntry{
+				discovery: true, discoveryKind: kind, discoveryContext: ctx,
+			})
 			continue
 		}
 		if (err != nil || path == "" || frontend.CalendarArtwork(ctx) && !validRemoteArtwork(path)) && !generated {
@@ -847,8 +853,21 @@ func (a Source) pluginEntries(ctx context.Context, req frontend.ArtworkRequest) 
 			path = raw.Path
 		}
 		if path == "" {
-			deferredGenerated = append(deferredGenerated, item.kind)
-			continue
+			// Some music sources supply their only image as a backdrop.
+			// Plex also needs that image as a selectable poster candidate.
+			if item.kind != frontend.ImagePoster || !req.PluginNetwork ||
+				title.MediaClass != core.MediaClassMusic && title.MediaRole != core.MediaRoleArtist &&
+					title.MediaRole != core.MediaRoleAlbum && title.MediaRole != core.MediaRoleTrack {
+				deferredGenerated = append(deferredGenerated, item.kind)
+				continue
+			}
+			raw = byKind[frontend.ImageBackdrop]
+			path = firstNonEmptyPath(raw.Path, title.BackdropPath)
+			if path == "" {
+				// Only fall back to a generated image when no real art exists.
+				deferredGenerated = append(deferredGenerated, item.kind)
+				continue
+			}
 		}
 		emittedPrimary[item.kind] = path
 		if item.kind == frontend.ImagePoster {

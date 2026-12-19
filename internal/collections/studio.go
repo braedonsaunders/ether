@@ -436,7 +436,7 @@ func (s *Service) Rebuild(ctx context.Context, id string) (*core.CollectionSpec,
 	if _, dynamic := etherSource(row.spec); dynamic {
 		sp := row.view()
 		if s.resolveEtherRowRuleNames(ctx, &sp) {
-			if err := s.writeSpecUpdateOn(ctx, s.db, row.id, sp, true, nil, false, row); err != nil {
+			if err := s.writeSpecUpdate(ctx, row.id, sp, true, nil, false, row); err != nil {
 				return nil, err
 			}
 			s.forgetRowMemo(ctx)

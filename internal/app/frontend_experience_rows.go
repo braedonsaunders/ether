@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strconv"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -186,8 +188,11 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 			return nil, core.ErrNotFound
 		}
 		ctx = core.WithLocalResponse(ctx)
-		title, err := a.catalog.CachedGet(ctx, req.Item)
-		if err != nil || title == nil || !visibility.Visible(ctx, req.Viewer, title) {
+		title, err := a.cachedViewerTitle(ctx, req.Viewer, req.Item)
+		if err != nil {
+			return nil, err
+		}
+		if title == nil || !visibility.Visible(ctx, req.Viewer, title) {
 			return nil, core.ErrNotFound
 		}
 		var postPlay func(context.Context, int) []core.PostPlayPick
@@ -216,6 +221,7 @@ func (a *App) productionExperienceRows(ctx context.Context, req frontend.RowRequ
 
 // experienceContinue supplies the shared continue/next-up service with real app dependencies.
 func (a *App) experienceContinue(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility, limit int) ([]core.Title, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {
@@ -229,6 +235,7 @@ func (a *App) experienceContinue(ctx context.Context, viewer *core.User, librari
 }
 
 func (a *App) experienceContinueCandidates(ctx context.Context, viewer *core.User, libraries []experience.Library, surfaceVis experience.Visibility) ([]experience.ContinueCandidate, error) {
+	ctx = catalog.WithPageTitleSnapshots(ctx)
 	var loadErr error
 	c, partial, err := a.continueSelector(ctx, viewer, libraries, surfaceVis, func(err error) { loadErr = err })
 	if err != nil {
@@ -293,7 +300,7 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		}
 		localMu.RUnlock()
 		v, err := reqmemo.Do(ctx, memoKey(key), func() (visibleTitle, error) {
-			t, err := a.catalog.CachedGet(ctx, key)
+			t, err := a.cachedViewerTitle(ctx, viewer, key)
 			if err != nil && !errors.Is(err, core.ErrNotFound) {
 				return visibleTitle{}, err
 			}
@@ -309,6 +316,7 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		policy = a.safety
 	}
 	visibility := experienceVisibility(policy, cachedGet, filter, sessions, libraries)
+	visibility.LocalMovies = surfaceVis.LocalMovies
 	visibility.TitleScope = surfaceVis.TitleScope
 	visibility.PrepareTitleScope = surfaceVis.PrepareTitleScope
 	visibility.JudgedOnFacts = surfaceVis.JudgedOnFacts
@@ -354,11 +362,27 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		if len(keys) == 0 {
 			return nil
 		}
-		read := a.catalog.CachedGetMany
-		if visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer) {
-			read = a.catalog.CachedAdmittedLocalTitles
+		found, err := a.cachedViewerTitles(ctx, viewer, keys)
+		if err == nil && visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(viewer) {
+			// Keep inherited title facts for restricted viewers; the prepared
+			// visibility below still governs which titles can be painted.
+			var missing []core.RatingKey
+			for _, key := range keys {
+				if _, ok := found[key]; !ok {
+					missing = append(missing, key)
+				}
+			}
+			if len(missing) > 0 {
+				inherited, readErr := a.catalog.CachedAdmittedLocalTitles(ctx, missing)
+				if readErr != nil {
+					return nil
+				}
+				if found == nil {
+					found = make(map[core.RatingKey]core.Title)
+				}
+				maps.Copy(found, inherited)
+			}
 		}
-		found, err := read(ctx, keys)
 		if err != nil {
 			return nil
 		}

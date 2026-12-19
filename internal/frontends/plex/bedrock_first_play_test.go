@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -551,36 +552,57 @@ func TestQueuePlayIntentSharesProbeDeadline(t *testing.T) {
 	}
 }
 
-// slowAutoPick models the gap between a completed search and the Auto pick
-// being returned to playback.
-type slowAutoPick struct {
+// blockedAutoPick holds the first episode's playback Auto pick after discovery.
+type blockedAutoPick struct {
 	core.Resolver
+	ready     chan struct{}
+	release   chan struct{}
+	readyOnce sync.Once
+	calls     atomic.Int32
 }
 
-func (r slowAutoPick) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+func (r *blockedAutoPick) Resolve(ctx context.Context, req core.ResolveRequest) (*core.Resolution, error) {
+	if core.IndexerPurpose(ctx) != core.IndexerPurposePlayback || req.Title.Key != bbE1.Key || !core.IsAutoVersionSelector(req.Prefer) {
+		return r.Resolver.Resolve(ctx, req)
+	}
+	r.calls.Add(1)
 	res, err := r.Resolver.Resolve(ctx, req)
-	if err != nil || req.Title.Key != bbE1.Key {
+	if err != nil {
 		return res, err
 	}
-	timer := time.NewTimer(4250 * time.Millisecond)
-	defer timer.Stop()
+	r.readyOnce.Do(func() { close(r.ready) })
 	select {
-	case <-timer.C:
+	case <-r.release:
 		return res, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
-// Regression for #758: Plex for Linux (and other non-Bedrock direct-play Plex
-// clients) keep the pre-probe PlayQueue/metadata row for their subtitle menu
-// and initial track selection. On a cold MKV with embedded SubRip tracks and
+type queueSubtitleJoinObserver struct {
+	*playback.Manager
+	joining chan struct{}
+}
+
+func (p *queueSubtitleJoinObserver) ProbePlexPlayHeaders(ctx context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps, version string, schedule bool) error {
+	if key == bbE1.Key && !schedule && core.QueuePlayProbe(ctx) {
+		select {
+		case p.joining <- struct{}{}:
+		default:
+		}
+	}
+	return p.Manager.ProbePlexPlayHeaders(ctx, user, key, caps, version, schedule)
+}
+
+// Regression for #758 and #1663: desktop and Android TV Plex clients use
+// the PlayQueue/metadata row for their subtitle menu and initial track
+// selection. On a cold MKV with embedded SubRip tracks and
 // viewer subtitles set to Always on, detail browsing must stay probe-free,
 // while POST /playQueues, pre-play /library/metadata (including advancing in a
 // continuous queue), and a metadata read arriving during an active Prepare must
 // expose all embedded subtitle tracks with the Always-on track selected and
 // share the single resolve+probe flight with direct play.
-func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testing.T) {
+func TestDirectPlayFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t *testing.T) {
 	clients := []struct {
 		name    string
 		headers []string
@@ -603,6 +625,16 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 				"X-Plex-Device", "OSX",
 				"X-Plex-Client-Identifier", "plex-mac-758",
 				"X-Plex-Session-Identifier", "sess-mac-758",
+			},
+		},
+		{
+			name: "plex-for-android-tv-shield",
+			headers: []string{
+				"X-Plex-Product", "Plex for Android (TV)",
+				"X-Plex-Platform", "Android",
+				"X-Plex-Device", "SHIELD Android TV",
+				"X-Plex-Client-Identifier", "plex-shield-1663",
+				"X-Plex-Session-Identifier", "sess-shield-1663",
 			},
 		},
 	}
@@ -679,8 +711,10 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 				},
 			}
 			var sourceResolver core.Resolver = rs
-			if client.name == "plex-for-linux" {
-				sourceResolver = slowAutoPick{rs}
+			var pick *blockedAutoPick
+			if client.name == "plex-for-android-tv-shield" {
+				pick = &blockedAutoPick{Resolver: rs, ready: make(chan struct{}), release: make(chan struct{})}
+				sourceResolver = pick
 			}
 
 			mgr, err := playback.New(playback.Deps{
@@ -711,7 +745,13 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 				t.Fatal(err)
 			}
 			defer mgr.Close()
-			f.srv.setPlayback(mgr)
+			var player core.Playback = mgr
+			var observer *queueSubtitleJoinObserver
+			if pick != nil {
+				observer = &queueSubtitleJoinObserver{Manager: mgr, joining: make(chan struct{}, 1)}
+				player = observer
+			}
+			f.srv.setPlayback(player)
 			f.srv.setVariants(rs)
 
 			ep1Key := bbE1.Key.String()
@@ -722,6 +762,9 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 				subs := subtitleTags(body)
 				if len(subs) != 2 {
 					t.Fatalf("%s returned %d subtitle tracks, want 2 embedded SubRip tracks:\n%s", stage, len(subs), body)
+				}
+				if streamAttr(subs[0], "index") != "3" && streamAttr(subs[1], "index") != "3" {
+					t.Fatalf("%s is missing embedded track 3: %q", stage, subs)
 				}
 				sel := selectedTag(subs)
 				if sel == "" || streamAttr(sel, "languageCode") != "eng" || streamAttr(sel, "index") != "2" {
@@ -742,7 +785,38 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 			// probe before answering and return both embedded SubRip tracks with
 			// the Always-on English track selected="1".
 			ep1URI := url.QueryEscape("server://" + f.srv.identity().MachineIdentifier + "/com.plexapp.plugins.library/library/metadata/" + ep1Key)
-			pq := f.request(t, http.MethodPost, "/playQueues?type=video&continuous=1&uri="+ep1URI, headerMap(client.headers...))
+			queuePath := "/playQueues?type=video&continuous=1&uri=" + ep1URI
+			metadataPath := "/library/metadata/" + ep1Key
+			var pq, meta1 *httptest.ResponseRecorder
+			if pick == nil {
+				pq = f.request(t, http.MethodPost, queuePath, headerMap(client.headers...))
+			} else {
+				queueDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					queueDone <- f.request(t, http.MethodPost, queuePath, headerMap(client.headers...))
+				}()
+				select {
+				case <-pick.ready:
+				case early := <-queueDone:
+					t.Fatalf("play queue returned before the Auto pick was ready: %d %s", early.Code, early.Body)
+				}
+
+				// Keep the pick blocked until metadata reaches the join-only probe.
+				metaDone := make(chan *httptest.ResponseRecorder, 1)
+				go func() {
+					metaDone <- f.get(t, metadataPath, client.headers...)
+				}()
+				select {
+				case <-observer.joining:
+					close(pick.release)
+					meta1 = <-metaDone
+					pq = <-queueDone
+				case early := <-metaDone:
+					close(pick.release)
+					<-queueDone
+					t.Fatalf("metadata returned without joining the queue's Auto pick: %d %s", early.Code, early.Body)
+				}
+			}
 			if pq.Code != http.StatusOK {
 				t.Fatalf("POST /playQueues %d: %s", pq.Code, pq.Body.String())
 			}
@@ -753,7 +827,9 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 
 			// 3. Follow-up GET /library/metadata and direct-play file.mkv adopt the
 			// same warm flight without re-probing.
-			meta1 := f.get(t, "/library/metadata/"+ep1Key, client.headers...)
+			if meta1 == nil {
+				meta1 = f.get(t, metadataPath, client.headers...)
+			}
 			if meta1.Code != http.StatusOK {
 				t.Fatalf("GET /library/metadata ep1 %d: %s", meta1.Code, meta1.Body.String())
 			}
@@ -768,6 +844,10 @@ func TestDirectPlayDesktopFirstPlayExposesEmbeddedSubtitlesAndSelectsAlwaysOn(t 
 			if idx.playSearches.Load() != searchesAfterPQ || probes.Load() != probesAfterPQ {
 				t.Fatalf("direct play ep1 repeated work instead of adopting warm flight: searches %d->%d probes %d->%d",
 					searchesAfterPQ, idx.playSearches.Load(), probesAfterPQ, probes.Load())
+			}
+
+			if pick != nil && pick.calls.Load() != 1 {
+				t.Fatalf("queue, metadata, and direct play resolved episode 1 %d times, want 1", pick.calls.Load())
 			}
 
 			// 4. Advancing to S01E02 in the continuous PlayQueue via a lean

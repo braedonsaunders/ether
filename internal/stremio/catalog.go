@@ -5,7 +5,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"slices"
 	"strconv"
 )
 
@@ -68,7 +67,6 @@ func (a Addon) readCatalog(ctx context.Context, c Catalog, extra map[string]stri
 
 	seen := make(map[string]bool)
 	lookedPastDuplicate := false
-	var previousPage []MetaPreview
 	expectedMore := false
 	for pages := 0; maxPages == 0 || pages < maxPages; pages++ {
 		if err := ctx.Err(); err != nil {
@@ -119,8 +117,10 @@ func (a Addon) readCatalog(ctx context.Context, c Catalog, extra map[string]stri
 			return result, nil
 		}
 		if len(result.Rows) == before {
-			repeated := slices.EqualFunc(previousPage, page, func(a, b MetaPreview) bool { return a.ID == b.ID })
-			if maxPages == 0 && repeated || maxPages != 0 && (!explicitMore || lookedPastDuplicate) {
+			// A page can overlap the list we already read. Give the next
+			// offset one chance to add a new ID, even if the add-on keeps
+			// claiming there are more pages.
+			if lookedPastDuplicate || maxPages != 0 && !explicitMore {
 				result.Stop = CatalogStalled
 				return result, nil
 			}
@@ -128,7 +128,6 @@ func (a Addon) readCatalog(ctx context.Context, c Catalog, extra map[string]stri
 		} else {
 			lookedPastDuplicate = false
 		}
-		previousPage = page
 	}
 	result.Stop = CatalogPageLimit
 	return result, nil

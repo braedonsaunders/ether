@@ -9,9 +9,14 @@ import (
 
 func init() {
 	const component = "section_hub_membership"
-	store.RegisterAfter(component, "libraries", "arr_sync")
+	store.RegisterAfter(component, "libraries", "arr_sync", "catalog_browse_invalidation")
 	store.Register(component, 1, sectionMembershipSQL(false))
 	store.RegisterDialect(component, 1, store.Postgres, sectionMembershipSQL(true))
+	store.Register(component, 2, "")
+	store.RegisterDialect(component, 2, store.Postgres, `
+CREATE TRIGGER ether_catalog_library_members_change AFTER INSERT OR UPDATE OR DELETE OR TRUNCATE ON libraries_catalogue_members
+	FOR EACH STATEMENT EXECUTE FUNCTION ether_catalog_tallies_changed();
+`)
 }
 
 func sectionMembershipSQL(postgres bool) string {

@@ -3,9 +3,8 @@ package catalog
 import (
 	"context"
 	"database/sql"
-	"errors"
+	"slices"
 	"sync"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -17,20 +16,8 @@ import (
 // each page a fill touched was written about five times. Detail writes are
 // group-committed: one that finds no flush running commits at once (no
 // added latency), and those that arrive while a flush runs commit together
-// as soon as it ends. A group holds as many titles as fit in
-// backgroundWriteHold at the hold measured so far (write_hold.go), at most
-// detailBatchMax: a fixed count held the writer 1-5 s at a time on a small
-// Docker host (#804). A failed group is retried title by title, so one bad
+// as soon as it ends. A failed group is retried title by title so one bad
 // title fails only its own write.
-const detailBatchMax = 32
-
-// detailWriteBudget bounds a group of several detail titles: one that
-// runs over is rolled back and retried as smaller groups, so queued viewer
-// writes get their turn. A single title is not budgeted: rolling it back
-// would only repeat the same hold on the next fetch, every time (#804).
-// This bounds SQL execution, not an uninterruptible OS fsync.
-const detailWriteBudget = 2 * time.Second
-
 type detailWrites struct {
 	mu       sync.Mutex
 	pending  []detailWrite
@@ -87,49 +74,52 @@ func (c *Catalog) flushDetailsLoop() {
 	dw := &c.detailWrites
 	for {
 		dw.mu.Lock()
-		n := min(len(dw.pending), c.holds.detail.size(detailHold))
-		if n == 0 {
+		if len(dw.pending) == 0 {
 			dw.flushing = false
 			dw.mu.Unlock()
 			return
 		}
-		batch := append([]detailWrite(nil), dw.pending[:n]...)
-		dw.pending = append(dw.pending[:0], dw.pending[n:]...)
+		batch := takeDetailBatch(&dw.pending)
 		dw.mu.Unlock()
 		c.flushDetails(batch)
 	}
 }
 
-func (c *Catalog) flushDetails(batch []detailWrite) {
-	c.flushDetailsBudget(batch, c.detailChunkBudget())
-}
-
-func (c *Catalog) detailChunkBudget() time.Duration {
-	if store.DialectOf(c.db) == store.SQLite {
-		return catalogWriteChunkBudget
+// takeDetailBatch removes the next group from pending. A group runs with its
+// first writer's context, so it holds one kind of writer only: the writes a
+// request waits for, which go first, or the writes of background refreshes,
+// which queue at the write gate behind foreground writers.
+func takeDetailBatch(pending *[]detailWrite) []detailWrite {
+	background := true
+	for _, w := range *pending {
+		if !store.SQLiteBackgroundWriter(w.ctx) {
+			background = false
+			break
+		}
 	}
-	return detailWriteBudget
+	var batch []detailWrite
+	rest := (*pending)[:0]
+	for _, w := range *pending {
+		if len(batch) < detailWriteRows && store.SQLiteBackgroundWriter(w.ctx) == background {
+			batch = append(batch, w)
+		} else {
+			rest = append(rest, w)
+		}
+	}
+	clear((*pending)[len(rest):])
+	*pending = rest
+	return batch
 }
 
-func (c *Catalog) flushDetailsBudget(batch []detailWrite, budget time.Duration) {
+func (c *Catalog) flushDetails(batch []detailWrite) {
 	if len(batch) == 0 {
 		return
 	}
 	// Not cancelled with any one caller: a cancelled request must not fail
-	// the others' writes. The first writer's values (its query stats) see
-	// the batch's work. Bounded like a background refresh.
-	ctx := context.WithoutCancel(batch[0].ctx)
-	// A batch with a show publication must let the primary commit finish.
-	// Catalogue shutdown still releases its workers and their store access.
-	for _, w := range batch {
-		if w.item.t.Type == core.TypeShow && w.ctx.Value(hydrationPublicationKey{}) != nil {
-			var cancel context.CancelFunc
-			ctx, cancel = c.publicationContext(ctx)
-			defer cancel()
-			break
-		}
-	}
-	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	// the others' writes. Catalogue shutdown still releases its workers and
+	// their store access. The first writer's values (its routing and query
+	// stats) see the batch's work.
+	ctx, cancel := c.shutdownContext(batch[0].ctx)
 	defer cancel()
 	var flush func([]detailWrite)
 	flush = func(ws []detailWrite) {
@@ -137,14 +127,7 @@ func (c *Catalog) flushDetailsBudget(batch []detailWrite, budget time.Duration) 
 		for i, w := range ws {
 			items[i] = w.item
 		}
-		// upsertTx gives every attempt a fresh execution budget, without
-		// extending this group's original one-minute lifetime.
-		b := budget
-		if len(ws) == 1 {
-			b = 0
-		}
-		held, err := c.upsertTx(ctx, items, b)
-		c.holds.detail.observe(detailHold, len(ws), held)
+		err := c.upsertItems(ctx, items)
 		if err != nil && len(ws) > 1 && ctx.Err() == nil {
 			// upsertTx has rolled back and released admission before
 			// this split. Never replay a partially committed group.
@@ -182,7 +165,7 @@ func (c *Catalog) flushDetailsBudget(batch []detailWrite, budget time.Duration) 
 			}
 		}
 		if len(extra) > 0 || len(after) > 0 {
-			if err := c.upsertSummaryChunks(ctx, extra, budget, after...); err != nil && ctx.Err() == nil {
+			if err := c.upsertSummaryChunks(ctx, extra, after...); err != nil && ctx.Err() == nil {
 				c.log.Debug("catalog: detail recommendations not stored", "err", err)
 			}
 		}
@@ -194,42 +177,141 @@ func (c *Catalog) flushDetailsBudget(batch []detailWrite, budget time.Duration) 
 }
 
 // upsertSeasonRows publishes provider season payloads in short transactions.
-// The season header and episode payload already commit separately; each chunk
-// is independently readable, and a later refresh can finish an interrupted fill.
 // In particular guest-star credits must not hold the sole writer for an entire
-// long anime season: chunks are sized by measured hold (write_hold.go), and a
-// timed-out chunk rolls back before smaller retries. A single row is not
-// budgeted, so a heavy episode is stored rather than retried forever.
+// long anime season. Each fixed-size chunk commits before the next starts.
 func (c *Catalog) upsertSeasonRows(ctx context.Context, titles []core.Title, o upsertOpts) error {
-	var write func([]core.Title) error
-	write = func(titles []core.Title) error {
-		items := make([]upsertItem, len(titles))
-		for i, t := range titles {
-			items[i] = upsertItem{t: t, o: o}
+	return c.upsertSeasonChunks(ctx, titles, o, nil, nil)
+}
+
+// Lock every batch title and its show parents before any statement can take
+// a credit, step-aside version or projection lock.
+func lockUpsertShows(ctx context.Context, tx *sql.Tx, items []upsertItem, aliases sourceAliasLocks) error {
+	if len(aliases) == 0 && len(items) == 0 {
+		return nil
+	}
+	if len(aliases) > 0 {
+		if err := beginAliasLockSnapshot(ctx, tx); err != nil {
+			return err
 		}
-		budget := c.detailChunkBudget()
-		if len(titles) == 1 {
-			budget = 0
+	}
+	var shows, children []int64
+	keys := aliases.appendKeys(make([]int64, 0, len(items)+len(aliases)))
+	for _, item := range items {
+		keys = append(keys, int64(item.t.Key))
+		switch item.t.Type {
+		case core.TypeSeason, core.TypeEpisode:
+			if item.t.ShowKey != 0 {
+				shows = append(shows, int64(item.t.ShowKey))
+			}
+			children = append(children, int64(item.t.Key))
 		}
-		held, err := c.upsertTx(ctx, items, budget, func(ctx context.Context, tx *sql.Tx) error {
-			return writeProviderEpisodeAir(ctx, tx, items)
+	}
+
+	// A row lock cannot cover a first insert. Reserve the keys in the
+	// title-match namespace, in numeric key order, before locking rows.
+	reserved := append(slices.Clone(keys), shows...)
+	slices.Sort(reserved)
+	reserved = slices.Compact(reserved)
+	for i, key := range reserved {
+		reserved[i] = store.LockHash("title-match:" + core.RatingKey(key).String())
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(locks.id)
+		FROM unnest(?::bigint[]) WITH ORDINALITY AS locks(id, position)
+		ORDER BY locks.position`, reserved); err != nil {
+		return err
+	}
+	_, err := store.LockCatalogueTitles(ctx, tx, keys, shows, children)
+	return err
+}
+
+func lockTitleBatchShows(ctx context.Context, tx *sql.Tx, keys []core.RatingKey) error {
+	if !containsChildTitle(keys) {
+		return nil
+	}
+	titleKeys := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		titleKeys = append(titleKeys, int64(key))
+	}
+	_, err := store.LockCatalogueShows(ctx, tx, nil, titleKeys)
+	return err
+}
+
+func containsChildTitle(keys []core.RatingKey) bool {
+	return slices.ContainsFunc(keys, func(key core.RatingKey) bool {
+		return key.Kind() == core.KindSeason || key.Kind() == core.KindEpisode
+	})
+}
+
+func containsMultipleShows(keys []core.RatingKey) bool {
+	var first core.RatingKey
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			if first != 0 && first != key {
+				return true
+			}
+			first = key
+		}
+	}
+	return false
+}
+
+// execTitleUpdate keeps standalone updates in autocommit unless the write
+// includes children or multiple shows and must acquire ordered show locks.
+// shows names the parents of children selected by show_key in the update.
+func (c *Catalog) execTitleUpdate(ctx context.Context, keys []core.RatingKey, shows []int64, query string, args ...any) (sql.Result, error) {
+	db := store.WorkDB(ctx, c.db)
+	if store.DialectOf(db) != store.Postgres || (len(shows) == 0 && !containsChildTitle(keys) && !containsMultipleShows(keys)) {
+		return db.ExecContext(ctx, query, args...)
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	titleKeys := make([]int64, 0, len(keys))
+	for _, key := range keys {
+		titleKeys = append(titleKeys, int64(key))
+	}
+	if _, err := store.LockCatalogueShows(ctx, tx, shows, titleKeys); err != nil {
+		return nil, err
+	}
+	result, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+// Keep the publication header with the final chunk. An empty season publishes
+// its header on its own.
+func (c *Catalog) upsertSeasonChunks(ctx context.Context, titles []core.Title, o upsertOpts, publish *upsertItem, after func(context.Context, *sql.Tx) error) error {
+	write := func(titles []core.Title, last bool) error {
+		items := make([]upsertItem, 0, len(titles)+1)
+		for _, t := range titles {
+			items = append(items, upsertItem{t: t, o: o})
+		}
+		if last && publish != nil {
+			items = append(items, *publish)
+		}
+		return c.upsertItems(ctx, items, func(ctx context.Context, tx *sql.Tx) error {
+			if err := writeProviderEpisodeAir(ctx, tx, items); err != nil {
+				return err
+			}
+			if last && after != nil {
+				return after(ctx, tx)
+			}
+			return nil
 		})
-		c.holds.seasonRows.observe(seasonRowHold, len(titles), held)
-		if !errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil || len(titles) <= 1 {
-			return err
-		}
-		n := len(titles) / 2
-		if err := write(titles[:n]); err != nil {
-			return err
-		}
-		return write(titles[n:])
+	}
+	if len(titles) == 0 && publish != nil {
+		return write(nil, true)
 	}
 	for start := 0; start < len(titles); {
-		n := min(c.holds.seasonRows.size(seasonRowHold), len(titles)-start)
-		if err := write(titles[start : start+n]); err != nil {
+		end := min(start+seasonWriteRows, len(titles))
+		if err := write(titles[start:end], end == len(titles)); err != nil {
 			return err
 		}
-		start += n
+		start = end
 	}
 	return nil
 }

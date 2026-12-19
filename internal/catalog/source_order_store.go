@@ -67,7 +67,7 @@ func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source cor
 		return ref, core.ErrMetadataIdentity
 	}
 
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return ref, err
 	}
@@ -195,18 +195,22 @@ func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, or
 }
 
 func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sql.Tx, error) {
-	tx, err := c.db.BeginTx(ctx, nil)
+	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	// SQLite starts an immediate transaction. Postgres locks the one show
-	// whose cross-order identities are being reconciled.
-	query := `SELECT key FROM catalog_titles WHERE key=? AND type='show'`
+	// SQLite starts an immediate transaction. PostgreSQL takes the same
+	// parent lock as canonical writes before changing the order projections.
 	if store.DialectOf(c.db) == store.Postgres {
-		query += " FOR UPDATE"
+		var locked int64
+		locked, err = store.LockCatalogueShows(ctx, tx, []int64{int64(show)}, nil)
+		if err == nil && locked == 0 {
+			err = core.ErrNotFound
+		}
+	} else {
+		var key core.RatingKey
+		err = tx.QueryRowContext(ctx, `SELECT key FROM catalog_titles WHERE key=? AND type='show'`, show).Scan(&key)
 	}
-	var key core.RatingKey
-	err = tx.QueryRowContext(ctx, query, show).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = core.ErrNotFound
 	}
@@ -371,7 +375,7 @@ func (c *Catalog) loadOrderedSeasonsLater(ctx context.Context, show *core.Title,
 	if len(pending) == 0 {
 		return nil
 	}
-	job := c.startOrderedSeasonLoad(ctx, show, order, pending)
+	job := c.startOrderedSeasonLoad(store.WithBackgroundDB(ctx), show, order, pending)
 	for _, season := range pending {
 		if season.fetched <= 0 {
 			if job == nil {
@@ -381,7 +385,7 @@ func (c *Catalog) loadOrderedSeasonsLater(ctx context.Context, show *core.Title,
 			case <-job.done:
 				return job.err
 			default:
-				core.ReportDetailPending(ctx, show.Key, "episodes")
+				core.ReportPendingEpisodeList(ctx, show.Key)
 				return nil
 			}
 		}
@@ -459,7 +463,18 @@ func (c *Catalog) waitOrderedSeasons(ctx context.Context, show *core.Title, orde
 	if len(pending) == 0 {
 		return nil
 	}
-	job := c.startOrderedSeasonLoad(ctx, show, order, pending)
+	cold := false
+	for _, season := range pending {
+		if season.fetched <= 0 {
+			cold = true
+			break
+		}
+	}
+	loadCtx := ctx
+	if !cold || core.ColdPublicationWait(ctx) <= 0 || noReadWait(ctx) {
+		loadCtx = store.WithBackgroundDB(ctx)
+	}
+	job := c.startOrderedSeasonLoad(loadCtx, show, order, pending)
 	if err := ctx.Err(); err != nil {
 		return err
 	}

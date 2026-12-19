@@ -1,4 +1,3 @@
-import type { ScreenSize } from "../../lib/screen";
 import { t } from "../../i18n";
 import type { EtherUser } from "../../lib/types";
 
@@ -56,7 +55,6 @@ export type AttemptOutcome = {
 export type Play = {
   audioEffects?: number;
   attemptOutcome?: AttemptOutcome;
-  screen?: ScreenSize;
   id: string;
   releaseId?: string;
   releaseName?: string;

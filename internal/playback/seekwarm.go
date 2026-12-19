@@ -5,9 +5,11 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 )
 
 // Seek warming. When an encoder run starts at a position, the first output
@@ -37,11 +39,166 @@ type warmState struct {
 	mu     sync.Mutex
 	seq    uint64
 	cancel context.CancelFunc
+	ctx    context.Context
 	gen    *generation
 	lo     int64
 	hi     int64
 	active bool
 	wake   chan struct{}
+	parts  []*warmPart
+	bytes  atomic.Int64
+}
+
+type warmPart struct {
+	off, end int64
+	done     chan struct{}
+	ctx      context.Context
+	mu       sync.Mutex
+	data     []byte
+	consumed int64
+	retired  bool
+	release  func()
+}
+
+func reserveWarmBytes(used *atomic.Int64, n, limit int64) bool {
+	for current := used.Load(); current+n <= limit; current = used.Load() {
+		if used.CompareAndSwap(current, current+n) {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) warmBuffer(w *warmState, n int64) ([]byte, func()) {
+	globalLimit := min(int64(warmParallel*warmMaxBytes), hoststat.OptionalMemoryLimit()/32)
+	if !reserveWarmBytes(&w.bytes, n, warmMaxBytes) {
+		return nil, nil
+	}
+	if !reserveWarmBytes(&m.warmBytes, n, globalLimit) {
+		w.bytes.Add(-n)
+		return nil, nil
+	}
+	return make([]byte, n), func() {
+		w.bytes.Add(-n)
+		m.warmBytes.Add(-n)
+	}
+}
+
+func (p *warmPart) publish(data []byte, release func()) {
+	p.mu.Lock()
+	if p.retired || len(data) == 0 {
+		if release != nil {
+			release()
+		}
+	} else {
+		p.data, p.release = data, release
+	}
+	p.mu.Unlock()
+	close(p.done)
+}
+
+func (p *warmPart) clearLocked() {
+	if p.release != nil {
+		p.data = nil
+		p.release()
+		p.release = nil
+	}
+}
+
+func (p *warmPart) retire() {
+	p.mu.Lock()
+	p.retired = true
+	p.clearLocked()
+	p.mu.Unlock()
+}
+
+func (p *warmPart) complete() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.consumed == p.end-p.off || int64(len(p.data)) == p.end-p.off
+}
+
+func (p *warmPart) read(dst []byte, off int64, consume bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	start := off - p.off
+	if start >= int64(len(p.data)) {
+		return 0
+	}
+	got := copy(dst, p.data[start:])
+	if consume && start <= p.consumed {
+		p.consumed = max(p.consumed, start+int64(got))
+		if p.consumed == int64(len(p.data)) {
+			p.clearLocked()
+		}
+	}
+	return got
+}
+
+func (w *warmState) clearPartsFrom(first int) {
+	for _, p := range w.parts[first:] {
+		p.retire()
+	}
+	w.parts = w.parts[:first:first]
+}
+
+func needsWarmBuffer(src core.MediaSource) bool {
+	if _, local := src.(core.LocalFileSource); local {
+		return false
+	}
+	if _, archive := src.(core.ArchiveVolumeSource); archive {
+		return false // archives use their native fetch and cache policy
+	}
+	if source, ok := src.(interface{ NeedsEncoderWarmBuffer() bool }); ok {
+		return source.NeedsEncoderWarmBuffer()
+	}
+	_, cached := src.(core.PrefetchReaderAt)
+	return !cached
+}
+
+func (g *generation) encoderWarmPending(off int64) bool {
+	w := &g.sess.warm
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.gen == g && w.active && w.ctx.Err() == nil && w.lo <= off && off < w.hi
+}
+
+// openingRead shares planned reads for HTTP sources without a provider
+// cache. A failed warm leaves the normal foreground path free to retry.
+func (g *generation) openingRead(ctx context.Context, dst []byte, off int64, consume bool) (got, limit int) {
+	w := &g.sess.warm
+	w.mu.Lock()
+	limit = len(dst)
+	var part *warmPart
+	if w.gen == g {
+		for _, p := range w.parts {
+			if off < p.off {
+				limit = int(min(int64(limit), p.off-off))
+				break
+			}
+			if off < p.end {
+				part = p
+				limit = int(min(int64(limit), p.end-off))
+				break
+			}
+		}
+	}
+	w.mu.Unlock()
+	if part == nil {
+		return 0, limit
+	}
+	select {
+	case <-part.done:
+	default:
+		select {
+		case <-part.done:
+		case <-part.ctx.Done():
+			return 0, limit
+		case <-ctx.Done():
+			return 0, limit
+		}
+	}
+	return part.read(dst, off, consume), limit
 }
 
 // WarmInput prefetches the bytes an encoder run over [from, to) of the
@@ -53,13 +210,16 @@ func (m *Manager) WarmInput(inputURL string, from, to time.Duration) {
 		return
 	}
 	lo, hi := g.warmSpan(from, to)
+	if from == 0 {
+		lo = 0 // include the container header and initial stream analysis
+	}
 	m.startWarmRange(g, "playback.seekwarm", "encoder GOP", from, to, lo, hi)
 }
 
 // warmGenerationOpening prefetches a bounded opening byte span starting at
 // offset 0 as soon as a generation is adopted for interactive playback,
 // overlapping segment 0 retrieval with the decision -> start.m3u8 round trip.
-// It shares s.warm with WarmInput so a subsequent seek warm cancels it at once.
+// WarmInput can extend this range or replace it after a seek.
 func (m *Manager) warmGenerationOpening(g *generation) {
 	hi := g.openingWarmSpan()
 	if hi <= 0 {
@@ -106,11 +266,29 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 		parent = m.ctx
 	}
 	s.warm.mu.Lock()
-	if s.warm.active && s.warm.gen == g && lo >= s.warm.lo && lo <= s.warm.hi {
+	buffer := needsWarmBuffer(g.src)
+	appendParts := func(ctx context.Context, start, end int64) {
+		if buffer {
+			for off := start; off < end; off += warmPartBytes {
+				s.warm.parts = append(s.warm.parts, &warmPart{
+					off: off, end: min(off+warmPartBytes, end), ctx: ctx, done: make(chan struct{}),
+				})
+			}
+		}
+	}
+	overlaps := s.warm.gen == g && lo >= s.warm.lo && lo <= s.warm.hi
+	if buffer {
+		// A moving seek window replaces the old one before it can grow
+		// beyond the session limit. Only extend from the original start.
+		overlaps = overlaps && (lo == s.warm.lo || hi <= s.warm.hi)
+		hi = min(hi, lo+warmMaxBytes)
+	}
+	if s.warm.active && overlaps && s.warm.ctx.Err() == nil {
 		// Join the running warm instead of cancelling and restarting from 0.
 		// If the new request extends past the current upper bound (e.g.
 		// WarmInput extending past openingWarmMaxBytes), grow s.warm.hi in place.
 		if hi > s.warm.hi {
+			appendParts(s.warm.ctx, s.warm.hi, hi)
 			s.warm.hi = hi
 			if s.warm.wake != nil {
 				select {
@@ -123,7 +301,32 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 		g.release()
 		return false
 	}
-	ctx, cancel := context.WithTimeout(core.WithWarmReadWindow(core.WithReadOrigin(parent, origin, reason), g.warmReads), warmReadBudget)
+	// Keep completed HTTP parts when the encoder extends the opening after
+	// the initial warm has finished. Retry from the first incomplete part.
+	start, nextPart := lo, 0
+	if buffer && overlaps && !s.warm.active {
+		start = s.warm.lo
+		for _, part := range s.warm.parts {
+			select {
+			case <-part.done:
+				if part.complete() {
+					start = part.end
+					nextPart++
+					continue
+				}
+			default:
+			}
+			break
+		}
+		if start >= hi {
+			s.warm.mu.Unlock()
+			g.release()
+			return false
+		}
+		lo = s.warm.lo
+	}
+	warmCtx := core.WithWarmReadWindow(core.WithReadOrigin(parent, origin, reason), g.warmReads)
+	ctx, cancel := context.WithTimeout(core.WithEncoderWarm(warmCtx), warmReadBudget)
 	if s.warm.cancel != nil {
 		s.warm.cancel()
 	}
@@ -131,11 +334,23 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 	s.warm.seq++
 	seq := s.warm.seq
 	s.warm.cancel = cancel
+	s.warm.ctx = ctx
+	s.warm.clearPartsFrom(nextPart)
+	appendParts(ctx, start, hi)
 	s.warm.gen = g
 	s.warm.lo = lo
 	s.warm.hi = hi
 	s.warm.active = true
 	s.warm.wake = wake
+	if buffer {
+		context.AfterFunc(ctx, func() {
+			s.warm.mu.Lock()
+			if s.warm.seq == seq {
+				s.warm.clearPartsFrom(0)
+			}
+			s.warm.mu.Unlock()
+		})
+	}
 	s.warm.mu.Unlock()
 
 	m.mu.Lock()
@@ -157,7 +372,9 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 		defer m.wg.Done()
 		defer g.release()
 		defer func() {
-			cancel()
+			if !buffer {
+				cancel()
+			}
 			s.warm.mu.Lock()
 			if s.warm.seq == seq {
 				s.warm.active = false
@@ -177,7 +394,7 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 		var mu sync.Mutex
 		var warmed int64
 		inFlight := 0
-		off := lo
+		off := start
 		finalHi := hi
 	parts:
 		for {
@@ -226,19 +443,25 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 				finalHi = s.warm.hi
 			}
 			targetHi = finalHi
-			if off >= targetHi || ctx.Err() != nil {
+			if off >= targetHi || ctx.Err() != nil || s.warm.seq != seq {
 				s.warm.mu.Unlock()
 				<-sem
 				continue
 			}
 			n := min(warmPartBytes, targetHi-off)
+			var part *warmPart
+			if buffer {
+				part = s.warm.parts[nextPart]
+				nextPart++
+				n = part.end - part.off
+			}
 			chunkOff := off
 			off += n
 			inFlight++
 			s.warm.mu.Unlock()
 
 			wg.Add(1)
-			go func(off, n int64) {
+			go func(off, n int64, part *warmPart) {
 				defer func() {
 					<-sem
 					s.warm.mu.Lock()
@@ -247,19 +470,32 @@ func (m *Manager) startWarmRange(g *generation, origin, reason string, from, to 
 					signalWake()
 					wg.Done()
 				}()
-				buf := make([]byte, n)
+				var buf []byte
+				var release func()
+				if part != nil {
+					buf, release = m.warmBuffer(&s.warm, n)
+					if buf == nil {
+						part.publish(nil, nil)
+						return
+					}
+				} else {
+					buf = make([]byte, n)
+				}
 				got, _ := readMetadata(ctx, g, buf, off)
+				if part != nil {
+					part.publish(buf[:got], release)
+				}
 				mu.Lock()
 				warmed += int64(got)
 				mu.Unlock()
-			}(chunkOff, n)
+			}(chunkOff, n, part)
 		}
 		wg.Wait()
 		m.log.Debug("encoder input prefetch finished", "session", s.id, "release", g.releaseID(),
-			"origin", origin, "from", from, "to", to, "offset", lo, "bytes", finalHi-lo, "warmed", warmed,
+			"origin", origin, "from", from, "to", to, "offset", start, "bytes", finalHi-start, "warmed", warmed,
 			"prefetch_ms", time.Since(started).Milliseconds(), "cancelled", ctx.Err() != nil)
 		if m.opts.TracePlayback {
-			m.log.Info("seek warm", "session", s.id, "origin", origin, "from", from, "offset", lo, "bytes", finalHi-lo, "warmed", warmed, "took", time.Since(started), "cancelled", ctx.Err() != nil)
+			m.log.Info("seek warm", "session", s.id, "origin", origin, "from", from, "offset", start, "bytes", finalHi-start, "warmed", warmed, "took", time.Since(started), "cancelled", ctx.Err() != nil)
 		}
 	}()
 	return true
@@ -324,8 +560,8 @@ func (m *Manager) generationFor(inputURL string) *generation {
 // readMetadata reads without counting as the viewer's sequential position,
 // so warming never disturbs read-ahead or seek detection.
 func readMetadata(ctx context.Context, g *generation, p []byte, off int64) (int, error) {
-	// Prefetch priority so a live encoder Range can steal the connection
-	// instead of waiting behind a 48 MiB warm of the GOP at the seek.
+	// Providers can join overlapping demand with this prefetch while
+	// preserving their own admission limits and seek tracking.
 	if pr, ok := g.src.(core.PrefetchReaderAt); ok {
 		return pr.ReadAtPrefetchContext(ctx, p, off)
 	}

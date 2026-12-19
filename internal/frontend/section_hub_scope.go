@@ -8,6 +8,7 @@ type SectionHubScope struct {
 	Library      LibraryID
 	Media        MediaType
 	GateRevision string
+	SharedGate   bool
 }
 
 // WithSectionHubScope supplies the library and media whose revisions a

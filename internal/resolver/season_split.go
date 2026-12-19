@@ -344,7 +344,7 @@ func (s *Service) addSeasonSplit(ctx context.Context, req core.SearchRequest, re
 	audio, wanted := ctx.Value(seasonSplitKey{}).(splitPreference)
 	if !wanted || req.Type != core.TypeEpisode || req.Season != 1 || req.Episode <= 1 ||
 		req.DisableSeasonSplits || !numberedShow(req) || req.AttachedKey != 0 || req.ManualQuery != "" ||
-		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
+		core.SpeculativeIndexerWork(ctx) && !core.CompleteDetailSearch(ctx) || core.IsBackgroundCheck(ctx) || core.IsBackgroundAnalysis(ctx) ||
 		core.LocalResponse(ctx) || core.CachedIndexerSearch(ctx) || ctx.Err() != nil {
 		return results
 	}

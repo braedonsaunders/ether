@@ -400,6 +400,7 @@ func mapStream(s ffprobeStream) (core.StreamInfo, bool) {
 			*field.dst = &set
 		}
 	}
+	si.InferSubtitleHearingImpaired()
 	if tag := s.CodecTagString; tag != "" && tag != "[0][0][0][0]" && tag != "0x0000" {
 		si.CodecTag = tag
 	}

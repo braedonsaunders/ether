@@ -946,7 +946,8 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		defer close(ch)
 		pos, rem := off, length
 		first := !background
-		if grant != nil && first && grant.gen == g && grant.CompareAndSwap(true, false) {
+		if grant != nil && first && grant.gen == g &&
+			!(encoderRange && g.encoderWarmPending(pos)) && grant.CompareAndSwap(true, false) {
 			if _, concurrent := g.src.(core.ConcurrentRangeReaderAt); !concurrent {
 				if src, ok := g.src.(core.ProvisionalReaderAt); ok {
 					n, proceed := m.copyArticlePrefix(ctx, g, src, ch, pool, pos, rem, meter, encoderRange, interrupt)
@@ -981,8 +982,25 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			var views [][]byte
 			readAt := time.Now()
 			var readFinished func()
+			sourceCtx := ctx
+			if encoderRange && !background && g.encoderWarmPending(pos) {
+				sourceCtx = core.WithEncoderWarmPending(ctx)
+			}
 			if meter && g.sess.current() == g {
 				readFinished = g.reads.beginRange(m.now(), pos, want, interrupt)
+			}
+			readCtx := sourceCtx
+			cancelRead := func() {}
+			var warmed int
+			if !background {
+				if retry, ok := g.src.(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
+					if budget, ok := ctx.Value(directReadBudgetKey{}).(time.Duration); ok && budget > 0 {
+						readCtx, cancelRead = context.WithTimeout(sourceCtx, budget)
+					}
+				}
+				var limit int
+				warmed, limit = g.openingRead(readCtx, (*bp)[:want], pos, encoderRange)
+				want = int64(limit)
 			}
 			if background {
 				if core.IsWarmExtras(ctx) {
@@ -996,31 +1014,28 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				} else {
 					n, err = g.src.ReadAt((*bp)[:want], pos)
 				}
+			} else if err = readCtx.Err(); err != nil {
+				// Waiting for a warmed part uses the same deadline as demand.
+			} else if warmed > 0 {
+				n = warmed
 			} else if cr, ok := g.src.(core.ConcurrentRangeReaderAt); ok {
 				// Each HTTP response owns its producer, including overlapping
 				// direct-play Cues and mid-file seeks. The backend bounds stalls.
 				// Do not retire its remaining blocks with a per-chunk context.
-				n, err = cr.ReadAtConcurrentContext(ctx, (*bp)[:want], pos)
+				n, err = cr.ReadAtConcurrentContext(sourceCtx, (*bp)[:want], pos)
 			} else if cr, ok := g.src.(core.ContextReaderAt); ok {
-				readCtx := ctx
-				cancelRead := func() {}
-				if retry, ok := g.src.(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
-					if budget, ok := ctx.Value(directReadBudgetKey{}).(time.Duration); ok && budget > 0 {
-						readCtx, cancelRead = context.WithTimeout(ctx, budget)
-					}
-				}
 				if vr, ok := g.src.(core.ViewReaderAt); ok && !copyOnlyViews {
 					n, views, err = vr.ReadViewsAtContext(readCtx, (*bp)[:want], pos)
 				} else {
 					n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
 				}
-				if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-					err = errDirectReadDeadline
-				}
-				cancelRead()
 			} else {
 				n, err = g.src.ReadAt((*bp)[:want], pos)
 			}
+			if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				err = errDirectReadDeadline
+			}
+			cancelRead()
 			if stats, _ := ctx.Value(probeRangeReadsKey{}).(*probeRangeReads); stats != nil {
 				stats.reads.Add(1)
 				stats.bytes.Add(int64(n))

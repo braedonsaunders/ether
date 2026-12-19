@@ -33,6 +33,14 @@ type RowInteractionPolicy struct {
 	DetailOpen          func(context.Context, *core.User, *core.Title)
 }
 
+// Detail collection rows are built under the detail-collection policy:
+// franchise membership is shown without the discovery release and
+// availability gates. Rechecks must use the same policy, or one gated
+// member (unreleased, undated, or not yet available) rejects the whole row.
+func detailCollectionImpression(imp *core.NeutralImpression) bool {
+	return imp != nil && frontend.Placement(imp.Placement) == frontend.PlacementDetail && core.IsDetailCollectionRow(imp.RowID)
+}
+
 func (p RowInteractionPolicy) libraries() []Library {
 	if p.LiveLibraries != nil {
 		return p.LiveLibraries()
@@ -93,7 +101,7 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 		return ctx
 	}
 	seenImp := map[*core.NeutralImpression]bool{}
-	var colKeys, plKeys, cardKeys, scopedKeys []core.RatingKey
+	var colKeys, detailColKeys, plKeys, cardKeys, scopedKeys []core.RatingKey
 	scoped := p.Visibility.PrepareTitleScope != nil && p.GetScopeTitles != nil && frontend.LibraryRestricted(u)
 	var channelIDs []string
 	titlesByView := map[string]map[core.RatingKey]bool{}
@@ -108,6 +116,12 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 			colKeys = append(colKeys, k)
 		}
 	}
+	addDetailCol := func(k core.RatingKey) {
+		if k != 0 && !checkedCols[k] {
+			checkedCols[k] = true
+			detailColKeys = append(detailColKeys, k)
+		}
+	}
 	for _, subject := range subjects {
 		imp := subject.Impression
 		if imp == nil || seenImp[imp] {
@@ -118,7 +132,11 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 			scopedKeys = append(scopedKeys, imp.Item)
 		}
 		if imp.Collection != 0 {
-			addCol(imp.Collection)
+			if detailCollectionImpression(imp) {
+				addDetailCol(imp.Collection)
+			} else {
+				addCol(imp.Collection)
+			}
 			if _, ok := want[imp.Collection]; !ok {
 				if w, valid := rowViewMemberKeys(imp.Entries); valid {
 					want[imp.Collection] = w
@@ -135,7 +153,7 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 				if scoped {
 					scopedKeys = append(scopedKeys, key)
 				}
-				if entry.Watchlist {
+				if entry.Watchlist || entry.DetailCollectionMember {
 					continue
 				}
 				if p.PluginTitlesAllowed != nil && key.IsPluginKey() {
@@ -217,8 +235,30 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 			addCol(key)
 		}
 	}
-	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys) > 0 {
-		if cols, matched, err := checker.CheckMembersBatch(ctx, u, colKeys, want, rowViewMemberScanLimit); err == nil {
+	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys)+len(detailColKeys) > 0 {
+		cols := make(map[core.RatingKey]*core.Collection, len(colKeys)+len(detailColKeys))
+		matched := make(map[core.RatingKey]bool, len(colKeys)+len(detailColKeys))
+		checked := true
+		for _, batch := range []struct {
+			ctx  context.Context
+			keys []core.RatingKey
+		}{{ctx, colKeys}, {core.WithDetailCollectionPolicy(ctx), detailColKeys}} {
+			if len(batch.keys) == 0 {
+				continue
+			}
+			c, m, err := checker.CheckMembersBatch(batch.ctx, u, batch.keys, want, rowViewMemberScanLimit)
+			if err != nil {
+				checked = false
+				break
+			}
+			for k, v := range c {
+				cols[k] = v
+			}
+			for k, v := range m {
+				matched[k] = v
+			}
+		}
+		if checked {
 			pf.cols = cols
 			pf.matched = matched
 			pf.want = want
@@ -291,10 +331,14 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 			}
 		}
 		if !checked {
-			if !p.AllowEntry(ctx, u, string(frontend.RowEntryCollection), imp.Collection.String()) {
+			checkCtx := ctx
+			if detailCollectionImpression(imp) {
+				checkCtx = core.WithDetailCollectionPolicy(ctx)
+			}
+			if !p.AllowEntry(checkCtx, u, string(frontend.RowEntryCollection), imp.Collection.String()) {
 				return false
 			}
-			if !p.CollectionMembers(ctx, u, imp.Collection, imp.Entries) {
+			if !p.CollectionMembers(checkCtx, u, imp.Collection, imp.Entries) {
 				return false
 			}
 		}
@@ -323,7 +367,7 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		if imp.Item == 0 {
 			return false
 		}
-		t, err := p.Get(ctx, imp.Item)
+		t, err := p.Get(core.WithCatalogViewer(ctx, u), imp.Item)
 		if err != nil || !p.Visibility.Visible(ctx, u, t) {
 			return false
 		}
@@ -331,6 +375,18 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		return false
 	}
 	for _, entry := range imp.Entries {
+		if entry.Kind == string(frontend.RowEntryTitle) && entry.DetailCollectionMember && p.Get != nil {
+			key, err := core.ParseRatingKey(entry.ID)
+			if err != nil {
+				return false
+			}
+			policyCtx := core.WithDetailCollectionPolicy(core.WithCatalogViewer(ctx, u))
+			title, err := p.Get(policyCtx, key)
+			if err != nil || title == nil || title.Key != key || !p.Visibility.Playable(policyCtx, u, title) {
+				return false
+			}
+			continue
+		}
 		if entry.Kind == string(frontend.RowEntryTitle) && entry.Watchlist {
 			key, err := core.ParseRatingKey(entry.ID)
 			if err != nil {
@@ -471,7 +527,7 @@ func (p RowInteractionPolicy) Record(ctx context.Context, u *core.User, subject 
 		if err != nil {
 			return err
 		}
-		title, err := p.Get(ctx, key)
+		title, err := p.Get(core.WithCatalogViewer(ctx, u), key)
 		if err != nil || !p.Visibility.Visible(ctx, u, title) {
 			return ErrReceipt
 		}

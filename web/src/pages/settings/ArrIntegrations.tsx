@@ -81,8 +81,59 @@ type ArrDraft = Omit<
 const endpoint = "/arr-integrations";
 const brands = { radarr: "Radarr", sonarr: "Sonarr" } as const;
 
+type ArrRemovalOutcome = "done" | "manual" | "not_configured";
+interface ArrRemovalResult {
+  webhook: ArrRemovalOutcome;
+  downloadClient: ArrRemovalOutcome;
+}
+type ArrRemoval = ArrRemovalResult & { name: string; kind: ArrKind };
+
+export function ArrRemovalNotice({
+  removal,
+  onDismiss,
+}: {
+  removal: ArrRemoval;
+  onDismiss: () => void;
+}) {
+  const app = brands[removal.kind];
+  const followUp = removal.webhook === "manual" || removal.downloadClient === "manual";
+  const webhook =
+    removal.webhook === "manual"
+      ? t(
+          "Ether couldn't remove its connection from {app}. In {app}, open Settings › Connect and delete the entry whose name starts with Ether.",
+          { app },
+        )
+      : removal.webhook === "done"
+        ? t("Removed live updates from {app}.", { app })
+        : t("Live updates weren't set up.");
+  const downloads =
+    removal.downloadClient === "manual"
+      ? t(
+          "Ether couldn't remove its download clients from {app}. In {app}, open Settings › Download Clients and delete the Ether clients for this connection.",
+          { app },
+        )
+      : removal.downloadClient === "done"
+        ? t("Removed Ether's download clients from {app}.", { app })
+        : t("Download clients weren't set up.");
+  return (
+    <section
+      className={`flex items-start justify-between gap-4 rounded-lg border p-4 ${followUp ? "border-warning/40 bg-warning/10" : "border-border"}`}
+    >
+      <div role="status" className="space-y-1">
+        <p className="font-semibold">{t("Removed {name}", { name: removal.name })}</p>
+        <p className="text-sm">{webhook}</p>
+        <p className="text-sm">{downloads}</p>
+      </div>
+      <Button type="button" size="sm" variant="ghost" onClick={onDismiss}>
+        {t("Dismiss")}
+      </Button>
+    </section>
+  );
+}
+
 export function useArrIntegrations() {
   const connections = useAsync((signal) => apiFetch<Connection[]>(endpoint, { signal }), []);
+  const [removal, setRemoval] = useState<ArrRemoval | null>(null);
   useInterval(
     () => void connections.reload(),
     connections.data?.some(
@@ -97,6 +148,8 @@ export function useArrIntegrations() {
   );
   return {
     connections,
+    removal,
+    setRemoval,
     enabled: {
       radarr: connections.data?.some((row) => row.kind === "radarr" && !row.disabled),
       sonarr: connections.data?.some((row) => row.kind === "sonarr" && !row.disabled),
@@ -108,6 +161,7 @@ export function ArrIntegrations({
   tab,
   connections,
   enabled,
+  setRemoval,
   playbackSources,
 }: ReturnType<typeof useArrIntegrations> & {
   tab: ArrKind | "overview";
@@ -230,6 +284,7 @@ export function ArrIntegrations({
           connection={row}
           initialSetup={false}
           onChanged={reload}
+          onRemoved={(result) => setRemoval({ ...result, kind: row.kind, name: row.name })}
           publicUrl={publicUrl}
         />
       ))}
@@ -275,6 +330,7 @@ function ArrConnectionEditor({
   publicUrl,
   onClose,
   onChanged,
+  onRemoved,
 }: {
   kind: ArrKind;
   connection?: Connection;
@@ -282,6 +338,7 @@ function ArrConnectionEditor({
   publicUrl?: string;
   onClose?: () => void;
   onChanged: () => Promise<void>;
+  onRemoved?: (result: ArrRemovalResult) => void;
 }) {
   const [draft, setDraft] = useState(() => connectionDraft(kind, connection));
   const [test, setTest] = useState<TestState>({ status: "idle" });
@@ -322,24 +379,21 @@ function ArrConnectionEditor({
     try {
       const path = connection ? `${endpoint}/${encodeURIComponent(connection.id)}` : endpoint;
       if (remove) {
-        await apiFetch(path, { method: "DELETE" });
+        const result = await apiFetch<ArrRemovalResult>(`${path}/remove`, { method: "POST" });
+        onRemoved?.(result);
         await onChanged();
-      } else {
-        const saved = await apiFetch<Connection>(path, {
-          method: connection ? "PUT" : "POST",
-          body: JSON.stringify(draft),
-        });
-        if (connection) {
-          setDraft(connectionDraft(kind, saved));
-          setTest({ status: "idle" });
-        }
-        await onChanged();
+        return;
       }
-      toast.success(
-        remove
-          ? t("Removed {name}", { name: draft.name })
-          : t("Saved {name}", { name: draft.name }),
-      );
+      const saved = await apiFetch<Connection>(path, {
+        method: connection ? "PUT" : "POST",
+        body: JSON.stringify(draft),
+      });
+      if (connection) {
+        setDraft(connectionDraft(kind, saved));
+        setTest({ status: "idle" });
+      }
+      await onChanged();
+      toast.success(t("Saved {name}", { name: draft.name }));
     } catch (e) {
       setError(e);
     } finally {

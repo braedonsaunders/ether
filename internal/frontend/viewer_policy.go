@@ -87,3 +87,12 @@ type BrowseBlocksPolicy interface {
 type BrowseShareFilterPolicy interface {
 	BrowseShareFilter(*User, MediaType) Filter
 }
+
+// ListingPolicy declares the viewer restrictions a frontend's catalogue listing
+// passes down. The host's catalogue adds published availability, Step Aside and
+// stored season policy to the same page and count predicates.
+type ListingPolicy interface {
+	BrowseBlocksPolicy
+	BrowseShareFilterPolicy
+	BrowseExcludedKeys(context.Context, *User) ([]RatingKey, error)
+}

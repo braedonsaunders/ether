@@ -546,37 +546,52 @@ func (s *Service) loadReleasePage(ctx context.Context, identities []releaseIdent
 
 // HasLocalFile checks whether the title has a ready indexed release.
 func (s *Service) HasLocalFile(ctx context.Context, id TitleIdentity, season, episode int) bool {
+	if reqmemo.PageSnapshot(ctx) {
+		if online, err := s.hasOnlineReleaseRoots(ctx); err == nil && !online {
+			return false
+		}
+	}
 	cte, args, ok := s.eligibleReleaseIDs(ctx, id, season, episode, true)
 	if !ok {
 		return false
 	}
+	load := func() (bool, error) { return s.hasEligibleFile(ctx, cte, args) }
+	if !reqmemo.PageSnapshot(ctx) {
+		found, _ := load()
+		return found
+	}
+	found, _ := reqmemo.Snapshot(ctx, fmt.Sprintf("localmedia:eligible:%p:%s:%#v", s, cte, args), load)
+	return found
+}
+
+func (s *Service) hasEligibleFile(ctx context.Context, cte string, args []any) (bool, error) {
 	rows, err := s.db.QueryContext(ctx, cte+`SELECT id FROM eligible`, args...)
 	if err != nil {
-		return false
+		return false, err
 	}
 	var ids []int64
 	for rows.Next() {
 		var id int64
 		if err := rows.Scan(&id); err != nil {
 			_ = rows.Close()
-			return false
+			return false, err
 		}
 		ids = append(ids, id)
 	}
 	_ = rows.Close()
-	if rows.Err() != nil {
-		return false
+	if err := rows.Err(); err != nil {
+		return false, err
 	}
 	stacks, err := s.stackManifests(ctx, ids)
 	if err != nil {
-		return false
+		return false, err
 	}
 	for _, id := range ids {
 		if stacks[id].err == nil {
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 func identityForSearch(req core.SearchRequest) (TitleIdentity, int, int, bool) {

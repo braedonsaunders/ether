@@ -80,8 +80,8 @@ type MovieYearProgress struct {
 // that year is fixed with no TMDB call. A detailed row is fetched only when
 // its stored date is in January–March: that is when a primary date or a
 // type-1 premiere in the previous year can fall in a different calendar
-// year. Everything else keeps the stored year. The sweep starts about ten
-// fetches a second. A movie opened or drawn in a row starts at once.
+// year. Everything else keeps the stored year. The worker waits for viewed
+// titles once the local migration is done.
 func (c *Catalog) correctMovieYears(ctx context.Context) {
 	if c == nil || !c.yearRunning.CompareAndSwap(false, true) {
 		return
@@ -114,26 +114,12 @@ func (c *Catalog) correctMovieYears(ctx context.Context) {
 			}
 			continue
 		}
-		if !c.waitMovieYearRetry(ctx, 30*time.Second) {
+		select {
+		case <-ctx.Done():
 			return
+		case key := <-c.yearAhead:
+			c.startYearFetch(ctx, key)
 		}
-	}
-}
-
-func (c *Catalog) waitMovieYearRetry(ctx context.Context, d time.Duration) bool {
-	if d <= 0 {
-		return ctx.Err() == nil
-	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case key := <-c.yearAhead:
-		c.startYearFetch(ctx, key)
-		return true
-	case <-timer.C:
-		return true
 	}
 }
 
@@ -380,6 +366,7 @@ func (c *Catalog) enqueueMovieYear(key core.RatingKey) {
 }
 
 func (c *Catalog) startYearFetch(ctx context.Context, key core.RatingKey) bool {
+	ctx = store.WithBackgroundDB(ctx)
 	if c.yearInflightN.Load() >= yearFetchSlots {
 		return false
 	}

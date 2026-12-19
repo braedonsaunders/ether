@@ -71,7 +71,10 @@ func (a *App) viewerReleaseCalendar(exp frontend.Experience) frontend.ReleaseCal
 				picks = a.llm.CachedHomePickKeys(viewer.ID)
 			}
 		}
-		return a.calendar.ViewerWindow(ctx, q, picks, func(titles []core.Title) (map[core.RatingKey]bool, error) {
+		interests := func() ([]core.RatingKey, error) {
+			return a.state.CalendarInterests(ctx, viewer.ID, !q.ExcludeFavorites)
+		}
+		return a.calendar.ViewerWindow(ctx, q, picks, interests, func(titles []core.Title) (map[core.RatingKey]bool, error) {
 			return visibility.ScheduledVisibility(ctx, viewer, q.LibraryID, titles)
 		}, func(keys []core.RatingKey) (map[core.RatingKey]bool, error) {
 			if q.Personal {

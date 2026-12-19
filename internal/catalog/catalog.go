@@ -118,7 +118,7 @@ CREATE INDEX catalog_titles_episode_global_aired ON catalog_titles(released_ts D
 	store.Register("catalog", 15, `CREATE TABLE catalog_alt_titles (key INTEGER NOT NULL, title TEXT NOT NULL, PRIMARY KEY(key, title));`)
 	// content_rating_source records where content_rating came from; see
 	// rating.go. content_rating_rank now holds contentrating.Level, re-ranked
-	// once at startup (rankRatings).
+	// once by the child rating projection migration.
 	store.Register("catalog", 19, `ALTER TABLE catalog_titles ADD COLUMN content_rating_source TEXT NOT NULL DEFAULT '';`)
 	// release_known is 1 when released_ts is a real Unix instant and 0 when
 	// the date is unknown. Zero stays the unknown sentinel: a date before
@@ -247,8 +247,6 @@ type tmdbRef struct{ client TMDB }
 
 // Catalog implements core.Catalog.
 type Catalog struct {
-	tallyGen              atomic.Uint64
-	tallyFollowing        atomic.Bool
 	dashboardTallies      dashboardTallies // guarded by cacheMu
 	tallySnapshot         tallySnapshot    // guarded by cacheMu
 	localMediaNodeID      string
@@ -296,6 +294,7 @@ type Catalog struct {
 	visibility               *libraryfilter.Filter // every rule: browsing and discovery
 	searchVis                *libraryfilter.Filter // rules scoped everywhere: explicit search
 	pgSearchReady            atomic.Bool
+	personRankReady          atomic.Bool
 	db                       *sql.DB
 	metadataReadDB           *sql.DB
 	catalogueReadDB          *sql.DB
@@ -324,6 +323,8 @@ type Catalog struct {
 	refreshMiss   map[string]refreshFailure
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
+	hydrationHold      hydrationHold // no refresh starts before the server listens (hydration_hold.go)
+	storedSearchReady  atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
 	hydrateMu          sync.Mutex
 	hydrating          map[string]*hydration
 	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission
@@ -345,10 +346,8 @@ type Catalog struct {
 	publicationLifecycle context.Context
 	stopPublications     context.CancelFunc
 	retier               retierWorker
-	syncBatch            atomic.Int64 // adaptive sync write batch (sync.go nextSyncBatch)
 	syncContend          atomic.Int32 // consecutive sync attempts ended by write contention (sync.go)
 	detailWrites         detailWrites // batched detail writes (detail_writer.go)
-	holds                writeHolds   // background batch sizes by measured hold (write_hold.go)
 	ftsFold              bool         // bulk writes fold new rows into the title FTS (fts_fold.go)
 	personFold           bool         // and new credits into person names (fts_fold.go)
 	xtreamBatch          bool         // PostgreSQL trigger supports publishing reserved IDs in bulk
@@ -377,7 +376,7 @@ type Catalog struct {
 	tail    tailState // the long-tail search index (tail_index.go)
 
 	// High-speed in-memory read caches, invalidated atomically on writes.
-	writeGen            atomic.Uint64
+	writeGen            catalogueWriteGeneration
 	evidenceGen         atomic.Uint64
 	plannerStatsWake    chan struct{}
 	plannerStatsRows    atomic.Uint64
@@ -434,13 +433,13 @@ type Catalog struct {
 	rankReady atomic.Bool
 	// titleIndexesSwapped is set once popularity left the title indexes
 	// (titleidx.go).
-	titleIndexesSwapped     atomic.Bool
-	clientSortPending       atomic.Bool
-	unicodeFoldIndexesReady atomic.Bool
-	onStatusChange          func(progressOnly bool)
-	onSyncEvent             func(SyncEvent)
-	onTitlesAdded           func([]core.Title)
-	onMetadataError         func(MetadataErrorEvent)
+	titleIndexesSwapped atomic.Bool
+	clientSortPending   atomic.Bool
+	clientSortOnline    atomic.Bool
+	onStatusChange      func(progressOnly bool)
+	onSyncEvent         func(SyncEvent)
+	onTitlesAdded       func([]core.Title)
+	onMetadataError     func(MetadataErrorEvent)
 }
 
 // SyncEvent describes a catalogue sync lifecycle transition.
@@ -722,17 +721,18 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if err := c.rankRatings(ctx); err != nil {
+		return nil, err
+	}
 	ownerCollectionLabels, err := sharefilter.OwnerCollectionsAvailable(ctx, db)
 	if err != nil {
 		return nil, err
 	}
 	c.ownerCollectionLabels = ownerCollectionLabels
 	if store.DialectOf(db) == store.SQLite {
-		var applied bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=1)`, ClientSortMigration).Scan(&applied); err != nil {
+		if err := c.loadClientSortIndexes(ctx); err != nil {
 			return nil, err
 		}
-		c.clientSortPending.Store(!applied)
 	}
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)
@@ -836,7 +836,7 @@ func (c *Catalog) tmdb() TMDB {
 	return ref.client
 }
 
-// WriteGeneration changes when a catalogue write drops the read caches.
+// WriteGeneration changes when local or shared catalogue writes invalidate reads.
 func (c *Catalog) WriteGeneration() uint64 {
 	if c == nil {
 		return 0

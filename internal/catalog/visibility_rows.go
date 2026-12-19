@@ -75,6 +75,10 @@ func (c *Catalog) readVisibilityRows(ctx context.Context, args []any, facts core
 }
 
 func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts core.TitleFacts, episodeAir, parentPolicy bool) ([]core.Title, error) {
+	return c.readVisibilityRowsWithParents(ctx, args, facts, episodeAir, parentPolicy, false)
+}
+
+func (c *Catalog) readVisibilityRowsWithParents(ctx context.Context, args []any, facts core.TitleFacts, episodeAir, parentPolicy, includeParents bool) ([]core.Title, error) {
 	columns := []string{qualifiedTitleCols("t")}
 	fields := [...]struct {
 		fact          core.TitleFacts
@@ -111,7 +115,20 @@ func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts 
 			textFactList(c.db, "catalog_keywords", "keyword", "show.key"))
 	}
 	_, args = c.jsonHydrationKeys(args)
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), keyedTitleRows(c.db, strings.Join(columns, ","), joins, ""), args...)
+	cols := strings.Join(columns, ",")
+	query := keyedTitleRows(c.db, cols, joins, "")
+	if includeParents {
+		// Discover and read only the parent rows of the requested children.
+		// Both probes stay keyed even when the catalogue grows.
+		parentProbe := "SELECT t.show_key FROM wanted w CROSS JOIN catalog_titles t ON t.key=w.key WHERE t.show_key<>0"
+		read := "SELECT " + cols + " FROM expanded CROSS JOIN catalog_titles t ON t.key=expanded.key" + joins
+		if store.DialectOf(c.db) == store.Postgres {
+			parentProbe = "SELECT p.show_key FROM wanted w CROSS JOIN LATERAL (SELECT t.show_key FROM catalog_titles t WHERE t.key=w.key AND t.show_key<>0 OFFSET 0) p"
+			read = "SELECT hit.* FROM expanded CROSS JOIN LATERAL (SELECT " + cols + " FROM catalog_titles t" + joins + " WHERE t.key=expanded.key OFFSET 0) hit"
+		}
+		query = "WITH wanted(key) AS (" + jsonIntegerRows(c.db) + "), expanded(key) AS (SELECT key FROM wanted UNION " + parentProbe + ") " + read
+	}
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, args...)
 	if err != nil {
 		return nil, err
 	}

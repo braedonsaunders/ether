@@ -499,6 +499,9 @@ type ItemRequest struct {
 	ExtrasOnly bool
 	// MarkersOnly requests the authorized title and its playback markers.
 	MarkersOnly bool
+	// VersionsOnly refreshes the authorized title's version menu after a
+	// release search completes during an open detail request.
+	VersionsOnly bool
 }
 
 // DateFilter is the date predicate accepted by the shared catalogue boundary.
@@ -680,6 +683,9 @@ type ItemQuery struct {
 	// CandidateScanLimit bounds the rows read by the fallback for a flat
 	// catalogue page when policy cannot be applied by the indexed path.
 	CandidateScanLimit int
+	// PluginViewerHistoryOnly drives a recent shelf from this viewer's
+	// recorded activity, including undated progress and ancestor rollups.
+	PluginViewerHistoryOnly bool
 	// PluginScanLimit bounds the candidate window when viewer policy requires
 	// filtering a plugin library outside SQL.
 	PluginScanLimit int
@@ -705,11 +711,14 @@ type SearchPage struct {
 	// Rank lists the bounded matches in order, before the page is hydrated.
 	// Page.Total counts this window. TotalExact is true when the source also
 	// establishes the count for the entire query.
-	Rank         []SearchRank
-	Descriptive  *DescriptiveSearchStatus
-	Page         core.Page
-	TotalExact   bool
-	Continuation Continuation
+	Rank []SearchRank
+	// ExactTitlePrefix supplies the length of the leading exact-title group
+	// when the source returns only the selected page and its total.
+	ExactTitlePrefix *int `json:"-"`
+	Descriptive      *DescriptiveSearchStatus
+	Page             core.Page
+	TotalExact       bool
+	Continuation     Continuation
 	// Pending reports that a slower source (a plugin's remote catalogue) was
 	// still answering: the page holds what Ether already had, and the same
 	// search shortly returns more. Only searches run with
@@ -1826,6 +1835,9 @@ type Timeline struct {
 	SourceError    bool `json:"sourceError,omitempty"`
 	// Started marks an explicit player start, including item-only reports.
 	Started bool `json:"started,omitempty"`
+	// UserAction marks an explicit viewer control command (play, pause, seek, or stop)
+	// as opposed to a periodic progress/timeline heartbeat.
+	UserAction bool `json:"userAction,omitempty"`
 	// ThroughputBps is optional client download telemetry in bits/s.
 	ThroughputBps float64 `json:"throughputBps,omitempty"`
 	// Observed track indices are presence-aware client telemetry, not proof of
@@ -1883,7 +1895,13 @@ const (
 	EventCauseFavorite
 	EventCauseWatchlist
 	EventCauseNotInterested
+	EventCauseItemUpdated
 )
+
+// DetailMediaObserver notifies a viewer that the media facts of an open item changed.
+type DetailMediaObserver interface {
+	NotifyDetailMedia(RatingKey, MediaType, string, int64)
+}
 
 type Event struct {
 	Type     string

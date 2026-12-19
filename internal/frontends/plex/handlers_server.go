@@ -43,6 +43,9 @@ func (s *Server) serverInfoAttrs(ctx context.Context, providers bool, viewer *fr
 	active := 0
 	if tc != nil && pb != nil {
 		for _, ps := range pb.Sessions() {
+			if ps.Liveness == frontend.SessionLivenessAway {
+				continue
+			}
 			if len(s.transcodes.forClient(ps.UserID, ps.ClientID, ps.Key)) > 0 {
 				active++
 			}

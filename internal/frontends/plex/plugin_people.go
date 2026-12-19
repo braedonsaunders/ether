@@ -528,6 +528,7 @@ func (s *Server) isMusicCover(ctx context.Context, t *frontend.Title, element st
 func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())
 	key := t.Key
+	normalize := r.Context().Value(musicCoverPhotoKey{}) == true
 	if art := s.getHost().Artwork; art != nil {
 		req := frontend.ArtworkRequest{
 			Viewer:        pr.User,
@@ -537,14 +538,22 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t 
 		}
 		if images, _, err := art.List(r.Context(), req); err == nil {
 			tr := frontend.ArtworkTransform{Width: width}
+			if normalize {
+				tr.Width = min(width, 4000)
+			}
 			for _, kind := range pluginArtworkKinds(t.Type, element) {
 				for _, img := range images {
 					if img.Kind != kind || img.Path == "" {
 						continue
 					}
 					if data, ct, err := art.Read(r.Context(), req, img, tr); err == nil && len(data) > 0 {
-						s.writePluginImageBytes(w, r, data, ct)
-						return
+						if !normalize {
+							s.writePluginImageBytes(w, r, data, ct)
+							return
+						}
+						if s.tryWritePluginImageBytes(w, r, data, ct) {
+							return
+						}
 					}
 				}
 			}
@@ -660,13 +669,19 @@ func (s *Server) readPluginImageURL(ctx context.Context, pluginID, path string) 
 }
 
 func (s *Server) writePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) {
-	out, outCT, err := s.transformPhoto(r, data, ct)
-	if err != nil {
+	if !s.tryWritePluginImageBytes(w, r, data, ct) {
 		writeHTTPError(w, http.StatusBadGateway)
-		return
+	}
+}
+
+func (s *Server) tryWritePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) bool {
+	out, outCT, err := s.transformPhoto(r, data, ct)
+	if err != nil || len(out) == 0 {
+		return false
 	}
 	h := w.Header()
 	h.Add("Vary", "X-Plex-Product")
 	h.Add("Vary", "X-Plex-Token")
 	writeArtworkBytes(w, r, out, outCT, kitimages.Revalidate)
+	return true
 }

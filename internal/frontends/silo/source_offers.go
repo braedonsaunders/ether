@@ -70,6 +70,9 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 }
 
 func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
+	if source, ok := i.host.SourceOffers.(frontend.ListedSourceOffers); ok && len(versions) > 0 {
+		return source.IssueListedSourceOffers(r.Context(), scope, key, versions)
+	}
 	targets := make([]frontend.SourceOfferTarget, 0, len(versions))
 	if len(versions) > 0 {
 		releases := make([]string, 0, len(versions))

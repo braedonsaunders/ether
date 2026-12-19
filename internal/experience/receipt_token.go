@@ -115,7 +115,7 @@ func (s *Receipts) claimReceiptToken(ctx context.Context, digest string, kind fr
 		return false, ErrReceipt
 	}
 	result, err := s.opts.DB.ExecContext(ctx, `INSERT INTO experience_receipt_token_claims(digest,action,expires)
-		SELECT ?,?,? FROM viewer_policy_epoch WHERE id=1 AND generation=?
+		SELECT ?,?,? FROM viewer_policy_generation WHERE id=1 AND generation=?
 		ON CONFLICT(digest,action) DO NOTHING`, digest, string(kind), expires, epoch)
 	if err != nil {
 		return false, err

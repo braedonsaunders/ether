@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -50,10 +51,14 @@ type bootstrapDeadline struct {
 	partial bool
 }
 
-func logDroppedHomeRow(r *http.Request, rowID, stage string, err error) {
-	if lease, ok := r.Context().Value(bootstrapDeadlineKey{}).(*bootstrapDeadline); ok {
+func markBootstrapPartial(ctx context.Context) {
+	if lease, ok := ctx.Value(bootstrapDeadlineKey{}).(*bootstrapDeadline); ok {
 		lease.partial = true
 	}
+}
+
+func logDroppedHomeRow(r *http.Request, rowID, stage string, err error) {
+	markBootstrapPartial(r.Context())
 	// Source errors can contain provider URLs and credentials.
 	slog.WarnContext(r.Context(), "Vela row omitted", "row", rowID, "stage", stage, "error_class", fmt.Sprintf("%T", err))
 }
@@ -131,6 +136,12 @@ func (i *instance) viewerSpoilerFree(ctx context.Context, v *frontend.Viewer) (b
 	return sf, err
 }
 
+// Keep each read phase internally consistent while allowing the final phase
+// to see publications that happened after assembly started.
+func bootstrapReadContext(ctx context.Context) context.Context {
+	return frontend.WithFreshRequestMemo(reqmemo.WithPageSnapshot(reqmemo.With(ctx)))
+}
+
 func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 	if local, ok := i.host.Experience.(interface {
 		NoProviderWait(context.Context) context.Context
@@ -144,7 +155,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 	for attempt := 0; attempt < bootstrapAttempts && request.Context().Err() == nil; attempt++ {
 		// A rejected visit's authorization and catalogue reads must not
 		// survive into the replacement visit.
-		ctx := frontend.WithFreshRequestMemo(reqmemo.With(request.Context()))
+		ctx := bootstrapReadContext(request.Context())
 		r := request.WithContext(ctx)
 		v, token, err := i.viewer(r)
 		if err != nil {
@@ -182,7 +193,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			if err != nil {
-				fail(w, bootstrapTransientError(err), r)
+				fail(w, err, r)
 				return
 			}
 		}
@@ -217,7 +228,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 				if err != nil && !retryBootstrap(err) {
-					fail(w, bootstrapTransientError(err), r)
+					fail(w, err, r)
 					return
 				}
 				i.bootstrapMu.Lock()
@@ -261,6 +272,9 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		}
 		lease := &bootstrapDeadline{expires: time.Now().Add(bootstrapTTL)}
 		buildCtx, expiry, temporalCacheable := i.host.TrackBrowseExpiry(r.Context())
+		var pendingWork atomic.Bool
+		buildCtx = frontend.WithHomeSourceReporter(buildCtx, i.host.ReportHomeSourceFailure)
+		buildCtx = frontend.WithHomeWorkPending(buildCtx, func() { pendingWork.Store(true) })
 		buildRequest := r.WithContext(context.WithValue(buildCtx, bootstrapDeadlineKey{}, lease))
 		if cacheable {
 			if source, ok := i.host.Experience.(interface {
@@ -281,7 +295,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		refreshRows := retryBootstrap(buildErr)
 		// Validate with fresh request reads, independent from assembly and
 		// previous attempts. Share those reads across the revision and rows.
-		finalCtx := reqmemo.With(request.Context())
+		finalCtx := bootstrapReadContext(request.Context())
 		if buildErr == nil && cacheable {
 			after, available, revisionErr := source.HomeRevision(finalCtx, v)
 			afterSpoilerFree, sfErr := i.viewerSpoilerFree(finalCtx, v)
@@ -302,7 +316,8 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			buildErr = i.validateBootstrapRows(finalCtx, lease.rows, lease.expires)
 			refreshRows = retryBootstrap(buildErr)
 		}
-		until, checks := expiry.Until(), expiry.Checks()
+		until, checks := expiry.Until(), expiry.DeliveryChecks()
+		lease.partial = lease.partial || pendingWork.Load() || expiry.Partial()
 		if buildErr == nil && temporalCacheable && (!responseexpiry.Valid(until, i.host.BrowseClock()) || !checks.Valid(finalCtx)) {
 			buildErr = frontend.ErrRowViewStale
 			refreshRows = true
@@ -333,7 +348,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		if retryBootstrap(buildErr) {
 			if attempt+1 == bootstrapAttempts && fallback != nil && i.bootstrapEntryLive(fallback) && fallback.checks.Valid(finalCtx) &&
 				i.validateBootstrapRows(finalCtx, fallback.rows, fallback.expires) == nil {
-				ctx := frontend.WithFreshRequestMemo(reqmemo.With(request.Context()))
+				ctx := bootstrapReadContext(request.Context())
 				currentViewer, currentToken, authErr := i.viewer(request.WithContext(ctx))
 				current, available, err := source.HomeRevision(ctx, v)
 				sf, sfErr := i.viewerSpoilerFree(ctx, v)
@@ -350,12 +365,16 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if buildErr != nil {
-			fail(w, bootstrapTransientError(buildErr), r)
+			fail(w, buildErr, r)
 			return
 		}
 		varyLanguage(w)
-		// Preference changes also invalidate bootstrap when the affected title
-		// was only on a library row and the Home payload is otherwise identical.
+		// A partial visit is never retained above, but it still carries its
+		// content ETag. The tag hashes the exact payload, so a 304 only
+		// confirms bytes the client already holds, and a viewer change such as
+		// a new avatar still changes it. Preference changes also invalidate
+		// bootstrap when the affected title was only on a library row and the
+		// Home payload is otherwise identical.
 		cacheWithRevision(w, r, payload, before.Viewer)
 		return
 	}
@@ -380,16 +399,6 @@ func sameBootstrapAccess(a, b frontend.PageFreshness) bool {
 
 func retryBootstrap(err error) bool {
 	return errors.Is(err, frontend.ErrRowViewStale) || errors.Is(err, frontend.ErrLiveGuideStale)
-}
-
-// bootstrapTransientError prevents transient unavailability during bootstrap
-// assembly from answering 409 not_available with retry.allowed: false; clients
-// receive 503 + Retry-After so they wait and recover automatically.
-func bootstrapTransientError(err error) error {
-	if errors.Is(err, frontend.ErrNotAvailable) && !errors.Is(err, frontend.ErrPreparing) {
-		return &frontend.PreparingError{RetryAfter: 2 * time.Second, Err: err}
-	}
-	return err
 }
 
 // Catalogue enrichment and plugin item sync refresh on the TTL. Libraries and

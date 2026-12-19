@@ -13,7 +13,6 @@ import (
 )
 
 func init() {
-	store.Register("availability", 13, `CREATE TABLE availability_feed_generation_upgrades (version INTEGER PRIMARY KEY);`)
 	store.Register("availability", 14, `
 CREATE TABLE availability_feed_generation_sources (
  source_id TEXT NOT NULL, previous TEXT NOT NULL, current_generation TEXT NOT NULL,

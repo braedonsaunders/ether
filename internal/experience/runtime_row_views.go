@@ -140,6 +140,7 @@ func NewRuntimeRowViews(d RuntimeRowViews) (*RowViewService, error) {
 	}
 	cacheVisibility.GetTitle = readTitle
 	getCached := func(ctx context.Context, user *core.User, key core.RatingKey) (*core.Title, error) {
+		ctx = core.WithCatalogViewer(ctx, user)
 		title, err := readTitle(ctx, key)
 		if errors.Is(err, core.ErrNotFound) && d.CachedVirtualSeason != nil && key.Kind() == core.KindSeason {
 			return d.CachedVirtualSeason(ctx, user, key)

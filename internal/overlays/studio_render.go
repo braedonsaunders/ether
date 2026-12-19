@@ -20,6 +20,8 @@ import (
 // PosterElements carries structured, truthful facts for studio layout placement
 // without requiring fragile string parsing of flattened labels.
 type PosterElements struct {
+	CreditsFallback    string     `json:"creditsFallback,omitempty"`
+	CreditsLabel       string     `json:"creditsLabel,omitempty"`
 	Frame              *frameMark `json:"frame,omitempty"`
 	networkImage       image.Image
 	networkDigest      [32]byte
@@ -51,6 +53,9 @@ func (e PosterElements) hasVisualContent(cfg Settings, hasLogo bool) bool {
 		return true
 	}
 	if visible("vignette") && (cfg.Vignette == VignetteDark || cfg.Vignette == VignetteTinted) {
+		return true
+	}
+	if e.CreditsLabel != "" && cfg.showsCreditsLayer() {
 		return true
 	}
 	if e.networkImage != nil && cfg.hasNetworkLayer() && visible("network") {
@@ -242,6 +247,8 @@ type topZonePlan struct {
 	qualitySplitX      int
 	qualitySample      bool
 	showsAge           bool
+
+	standaloneAgeRect image.Rectangle
 }
 
 func sampleRibbonText(cfg Settings) string {
@@ -892,6 +899,12 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 			bottomReserve += sc(42)
 		}
 	}
+	if standaloneAgeActive && (isPreview || ageObjVisible) {
+		topPlan.standaloneAgeRect, err = s.planStandaloneAge(w, h, standaloneAgeText, elements.certificationImage, topPlan, bottomReserve, cfg, scale)
+		if err != nil {
+			return err
+		}
+	}
 	if cfg.Ratings && cfg.RatingSourceFormat == RatingSourceIcon && cfg.RatingStyle != "combined" && len(elements.ratingIcons) > 0 && (cfg.Canvas == nil || !cfg.Canvas.isHidden("ratings")) {
 		elements.ratingRunsForPaint = elements.ratingRuns(ctx)
 	}
@@ -932,6 +945,22 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 		})
 	}
 
+	if cfg.hasCreditsLayer() && (isPreview || cfg.showsCreditsLayer()) {
+		label, fallback := elements.CreditsLabel, elements.CreditsFallback
+		sample := label == "" && isPreview
+		if sample {
+			label = creditsLabel("post", preview.creditsLang)
+			fallback = creditsLabel("post", "en")
+		}
+		if label != "" {
+			safe := creditsSafeArea(dst.Bounds(), cfg, elements, sc, scale)
+			addBuiltin("credits", "credits", sample, func(target *image.RGBA) error {
+				return s.paintCreditsBadge(ctx, target, label, fallback, cfg, topPlan, safe, tint, customAccent, sc, scale)
+			})
+			layers[len(layers)-1].safeArea = safe
+		}
+	}
+
 	// 3. Ribbon layer (from unified collision-free plan)
 	if cfg.hasNetworkLayer() && elements.networkImage != nil && (isPreview || !cfg.Canvas.isHidden("network")) {
 		addBuiltin("network", "network", false, networkLayer(dst, elements.networkImage, cfg.Canvas, tint, customAccent, scale))
@@ -953,9 +982,14 @@ func (s *Service) paintStudio(ctx context.Context, dst *image.RGBA, elements Pos
 	}
 
 	// 5. Standalone age certification layer
-	if standaloneAgeActive {
+	if !topPlan.standaloneAgeRect.Empty() {
 		addBuiltin("age", "age", standaloneAgeSample, func(target *image.RGBA) error {
-			return s.paintStandaloneAge(target, standaloneAgeText, elements.certificationImage, topPlan, bottomReserve, cfg, tint, customAccent, scale)
+			if elements.certificationImage != nil {
+				paintCertification(target, elements.certificationImage, topPlan.standaloneAgeRect)
+				return nil
+			}
+			label := strings.ToUpper(standaloneAgeText)
+			return s.paintAgeBadgeAt(target, topPlan.standaloneAgeRect, label, standaloneAgeFontSize(scale), cfg.studioAgeStyle(), tint, scale)
 		})
 		layers[len(layers)-1].ageShieldFallback = shieldFallback
 	}
@@ -1656,20 +1690,19 @@ func (s *Service) paintQualityAgeSplitPill(dst *image.RGBA, plan topZonePlan, cf
 	return nil
 }
 
-func (s *Service) paintStandaloneAge(dst *image.RGBA, ageText string, certificate image.Image, topPlan topZonePlan, bottomReserve int, cfg Settings, tint, _ color.NRGBA, scale float64) error {
-	label := strings.ToUpper(strings.TrimSpace(ageText))
-	if label == "" {
-		return nil
-	}
-	w, h := dst.Bounds().Dx(), dst.Bounds().Dy()
+func standaloneAgeFontSize(scale float64) float64 {
+	return math.Max(10.5, 13.5*scale)
+}
+
+func (s *Service) planStandaloneAge(w, h int, ageText string, certificate image.Image, topPlan topZonePlan, bottomReserve int, cfg Settings, scale float64) (image.Rectangle, error) {
+	label := strings.ToUpper(ageText)
 	sc := func(v float64) int { return max(1, int(math.Round(v*scale))) }
 	margin := max(10, sc(18))
 	gutter := max(8, sc(10))
 
-	fs := math.Max(10.5, 13.5*scale)
-	face, err := s.renderFace(fs)
+	face, err := s.renderFace(standaloneAgeFontSize(scale))
 	if err != nil {
-		return err
+		return image.Rectangle{}, err
 	}
 	tw := (ratingLine{numericAgeRun(label, cfg.AgeRatingFormat)}).width(face)
 	face.Close()
@@ -1700,11 +1733,7 @@ func (s *Service) paintStandaloneAge(dst *image.RGBA, ageText string, certificat
 		y = max(margin, h-bottomReserve-bh-gutter)
 		candidate = image.Rect(x, y, x+bw, y+bh)
 	}
-	if certificate != nil {
-		paintCertification(dst, certificate, candidate)
-		return nil
-	}
-	return s.paintAgeBadgeAt(dst, candidate, label, fs, cfg.studioAgeStyle(), tint, scale)
+	return candidate, nil
 }
 
 // Render the card samples with the same shapes, font and artwork as the poster.

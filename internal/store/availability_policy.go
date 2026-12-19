@@ -7,6 +7,12 @@ import (
 	"strings"
 )
 
+func init() {
+	// Catalogue evidence writes use the policy fence even in binaries that
+	// do not link the availability service. Keep the original migration ID.
+	Register("availability", 13, `CREATE TABLE availability_feed_generation_upgrades (version INTEGER PRIMARY KEY);`)
+}
+
 const (
 	AvailabilityPolicyVersion = 2
 	AvailabilityPolicyPrefix  = "gate-v4:"

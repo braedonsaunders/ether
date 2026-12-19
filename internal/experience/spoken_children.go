@@ -78,3 +78,29 @@ func (s *Service) StoredSpokenChildren(ctx context.Context, viewer *core.Viewer,
 	}
 	return out, nil
 }
+
+func (s *Service) SpokenHomeFacts(ctx context.Context, viewer *core.Viewer, books, tracks []core.RatingKey) (map[core.RatingKey]core.SpokenHomeBook, error) {
+	reader, ok := s.d.PluginLibraries.(interface {
+		SpokenHomeFacts(context.Context, []core.RatingKey, []core.RatingKey, int64) (map[core.RatingKey]core.SpokenHomeBook, error)
+	})
+	if !ok {
+		return nil, core.ErrUnsupported
+	}
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	ctx = core.WithCatalogViewer(ctx, v)
+	views, err := s.d.PluginLibraries.ItemsMany(ctx, books)
+	if err != nil {
+		return nil, err
+	}
+	published := make(map[core.LibraryID]bool)
+	allowed := s.allowedPluginViews(ctx, v, views, published)
+	books = slices.DeleteFunc(slices.Clone(books), func(key core.RatingKey) bool {
+		// A collection grant for a book alone does not authorize counting
+		// tracks from its otherwise inaccessible source library.
+		return !allowed[key] || !published[views[key].Library.ID]
+	})
+	return reader.SpokenHomeFacts(ctx, books, tracks, v.ID)
+}

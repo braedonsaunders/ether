@@ -131,7 +131,7 @@ func TestKeepRefusalBeforeConversion(t *testing.T) {
 						before := playState(t, s, f.clock.now(), h)
 						// Without a database Keep sends no uncached TorBox add.
 						download := kind != "torbox" || side == "database"
-						_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film", Private: private}, Download: download})
+						_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: h, Name: "Film", Private: private}, Download: download}))
 						if f.adds.Load() == 0 && !held {
 							t.Fatalf("no add sent: %v", err)
 						}
@@ -191,7 +191,7 @@ func TestKeepLastCheckBeforeSend(t *testing.T) {
 					e.sem.waiting++
 					e.sem.mu.Unlock()
 				}
-				_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true})
+				_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
 				want := ErrKeepAddsOff
 				if what == "play-waiting" {
 					want = core.ErrWaitingForSlot
@@ -254,7 +254,7 @@ func TestKeepMeetsPlaysRemembered(t *testing.T) {
 				f.clock.add(2 * time.Second)
 				clearWallWindows(t, s)
 				before := playState(t, s, f.clock.now(), f.cur())
-				_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: f.cur(), Name: "Film", Private: private}, Download: kind != "torbox"})
+				_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: f.cur(), Name: "Film", Private: private}, Download: kind != "torbox"}))
 				if after := playState(t, s, f.clock.now(), f.cur()); after != before {
 					t.Errorf("Keep on a hash Play saw refused changed Play's state (%v):\n before %s\n after  %s", err, before, after)
 				}
@@ -285,7 +285,7 @@ func TestKeepMeetsPlaysRemembered(t *testing.T) {
 				}
 				e.api.writeAnswer(t.Context(), answerKey{hash: testHash}, learnedAnswer{verdict: verdict, expires: f.clock.now().Add(time.Hour)}, f.clock.now())
 				before := playState(t, s, f.clock.now(), testHash)
-				_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"})
+				_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"}))
 				if f.adds.Load() != 0 || !keepRefused(err) {
 					t.Fatalf("Keep on a remembered refusal: %v, sent %d", err, f.adds.Load())
 				}
@@ -310,7 +310,7 @@ func TestKeepUnansweredSendHoldsSameHash(t *testing.T) {
 			f := newLifecycle(t, kind, "broken")
 			s := keepAll(f.service(store.OpenTest(t), nil))
 			e := s.active()[0]
-			_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"})
+			_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"}))
 			held := unresolvedSends(e, testHash)
 			f.state.Store("pending")
 			clearWallWindows(t, s)
@@ -343,7 +343,7 @@ func TestKeepTorrinPrivateAnswers(t *testing.T) {
 			f.cached.Store(true)
 			s := keepAll(f.service(store.OpenTest(t), nil))
 			e := s.active()[0]
-			_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film", Private: true}})
+			_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film", Private: true}}))
 			if f.adds.Load() == 0 || !errors.Is(err, core.ErrPrivateUncached) || keepRefused(err) || keepRemembered(t, s, f.clock.now()) {
 				t.Fatalf("Torrin's private answer: %v (sent %d)", err, f.adds.Load())
 			}
@@ -370,7 +370,7 @@ func TestKeepTorrinConflictAnswers(t *testing.T) {
 			f := newLifecycle(t, "torrin", c.state)
 			s := keepAll(f.service(store.OpenTest(t), nil))
 			e := s.active()[0]
-			_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true})
+			_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
 			if f.adds.Load() != 1 || !errors.Is(err, core.ErrNotCached) {
 				t.Fatalf("Keep: %v (sent %d)", err, f.adds.Load())
 			}
@@ -444,7 +444,7 @@ func TestKeepWithdrawAfterTakeover(t *testing.T) {
 					}
 					a.keepAdds.set(false, keepClass(kind))
 				}
-				_, err := a.AcquireForKeep(t.Context(), ea.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"})
+				_, err := a.AcquireForKeep(t.Context(), ea.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: kind != "torbox"}))
 				// The add stops at the last check; Keep then sees its claim taken
 				// over, so it may report that instead of the switch.
 				if err == nil || f.adds.Load() != 0 {
@@ -625,18 +625,29 @@ func TestKeepHandBackThroughAcquire(t *testing.T) {
 					case <-time.After(10 * time.Second):
 						t.Fatal("no reconciling request")
 					}
+				} else if c.when == "unanswered" {
+					// Keep's add leaves; while it is in flight the Play takes
+					// the sent claim over, and the add gets no answer.
+					var once atomic.Bool
+					hold := func() {
+						if !once.CompareAndSwap(false, true) {
+							return
+						}
+						release = holdHash(t, b, testHash)
+						startPlay()
+						wait("takeover", took)
+						f.state.Store("broken")
+					}
+					f.hold.Store(&hold)
+					return
 				} else {
 					release = holdHash(t, b, testHash)
 					startPlay()
 					wait("takeover", took)
 				}
-				if c.when == "unanswered" {
-					f.state.Store("broken") // Keep's add leaves and gets no answer
-					return
-				}
 				a.keepAdds.set(false, keepClass(c.kind))
 			}
-			_, kerr := a.AcquireForKeep(t.Context(), ea.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: c.kind != "torbox"})
+			_, kerr := a.AcquireForKeep(t.Context(), ea.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: c.kind != "torbox"}))
 			keepAdds := f.adds.Load()
 			want := int32(0) // Keep's send is withdrawn before it leaves
 			if c.when == "unanswered" {
@@ -683,7 +694,7 @@ func TestKeepHandBackThroughAcquire(t *testing.T) {
 func TestKeepLastCheckReadsSwitchLast(t *testing.T) {
 	sw := &keepSwitch{}
 	sw.set(true, "")
-	ticket := &keepTicket{purpose: KeepPurposeNew, sw: sw, waiting: func() bool {
+	ticket := &keepTicket{purpose: KeepPurposeNew, sw: sw, authorize: func(context.Context, KeepDispatch) error { return nil }, waiting: func() bool {
 		sw.set(false, "")
 		return false
 	}}
@@ -708,7 +719,7 @@ func TestKeepDebridgeAccountAnswers(t *testing.T) {
 			f := newLifecycle(t, "debridge", c.state)
 			s := keepAll(f.service(store.OpenTest(t), nil))
 			e := s.active()[0]
-			_, err := s.AcquireForKeep(t.Context(), e.config().ID, KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true})
+			_, err := s.AcquireForKeep(t.Context(), e.config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
 			if f.adds.Load() != 1 || !errors.Is(err, c.want) {
 				t.Fatalf("Keep: %v, sent %d", err, f.adds.Load())
 			}

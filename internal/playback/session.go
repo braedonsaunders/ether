@@ -405,6 +405,7 @@ type session struct {
 
 	mu                 sync.Mutex
 	preparedOnly       bool
+	discPrewarm        bool
 	switchFrom         string // staged source, awaiting the active session handover
 	preparedForPreroll bool
 	lastPreroll        time.Time
@@ -417,18 +418,18 @@ type session struct {
 	originalRecoveryTried bool
 	originalRevision      string
 
-	cur                *generation
-	virtualGen         *generation // generation whose layout virtual mirrors
-	gens               int
-	tried              []string
-	preference         string // owner's preferred release when the session opened
-	preferenceFailed   bool   // the session tried the preference and fell back; survives unpause
-	alternates         []core.Release
-	altVersionSelector string // slot selector carried by alternates when a slot pick fails over
-	altScreen          core.ScreenSize
-	altQualityFallback string // fallback note carried by alternates when a stepped-down pick fails over
-	failovers          int
-	downFailovers      int
+	cur                  *generation
+	virtualGen           *generation // generation whose layout virtual mirrors
+	gens                 int
+	tried                []string
+	preference           string // owner's preferred release when the session opened
+	preferenceFailed     bool   // the session tried the preference and fell back; survives unpause
+	alternates           []core.Release
+	altVersionSelector   string // slot selector carried by alternates when a slot pick fails over
+	altScreenEncodeLimit bool
+	altQualityFallback   string // fallback note carried by alternates when a stepped-down pick fails over
+	failovers            int
+	downFailovers        int
 	// downMisses counts speed-driven down-failovers that found no
 	// lower-bitrate release. They count toward MaxDownFailovers so a
 	// source that stays too slow cannot retry forever.
@@ -461,6 +462,8 @@ type session struct {
 	directFillUntil          time.Time // active initial/post-seek buffer-fill window for direct-play upload-budget metering
 	openedAt                 time.Time // last Prepare/MarkSurfaceOpened time for StartupGrace
 	pausedAt                 time.Time // set when viewerState enters "paused"
+	lastActionAt             time.Time // last real viewer control action or advancing playback position
+	awayReleased             bool      // true once away resource release ran for the current pause
 	stopAt                   time.Time // set by a "stopped" timeline; expiry after a grace
 	decision                 core.DecisionKind
 	decisionReason           string
@@ -528,6 +531,7 @@ func newSession(id string, ident identity, user *core.User, caps core.ClientCaps
 		startedAt:        now,
 		openedAt:         now,
 		lastActive:       now,
+		lastActionAt:     now,
 		failSem:          make(chan struct{}, 1),
 		rate:             rateMeter{},
 		genSince:         now,
@@ -610,6 +614,9 @@ func (s *session) adopt(g *generation) {
 		s.modTime = s.startedAt
 	}
 	s.modTime = s.modTime.UTC().Truncate(time.Second)
+	if s.viewerState == "paused" {
+		s.setSourcePausedLocked(true)
+	}
 }
 
 func (s *session) current() *generation {
@@ -650,6 +657,34 @@ func (s *session) invalidateDirectRetryLocked() {
 	}
 }
 
+func (s *session) setSourcePausedLocked(paused bool) {
+	if s.cur == nil || s.cur.src == nil {
+		return
+	}
+	type pausableSource interface{ SetPlaybackPaused(bool) }
+	if p, ok := s.cur.src.(pausableSource); ok {
+		p.SetPlaybackPaused(paused)
+		return
+	}
+	if p, ok := sharedInner(s.cur.src).(pausableSource); ok {
+		p.SetPlaybackPaused(paused)
+	}
+}
+
+func (s *session) releaseSourcePausedBuffersLocked() {
+	if s.cur == nil || s.cur.src == nil {
+		return
+	}
+	type bufferReleaser interface{ ReleasePausedBuffers() }
+	if r, ok := s.cur.src.(bufferReleaser); ok {
+		r.ReleasePausedBuffers()
+		return
+	}
+	if r, ok := sharedInner(s.cur.src).(bufferReleaser); ok {
+		r.ReleasePausedBuffers()
+	}
+}
+
 func (s *session) setViewerStateLocked(state string, now time.Time) {
 	if state == "paused" || state == "stopped" {
 		s.cancelReadAheadPreparationLocked()
@@ -663,9 +698,15 @@ func (s *session) setViewerStateLocked(state string, now time.Time) {
 	if state == "paused" {
 		if s.viewerState != "paused" || s.pausedAt.IsZero() {
 			s.pausedAt = now
+			if s.lastActionAt.Before(now) {
+				s.lastActionAt = now
+			}
 		}
+		s.setSourcePausedLocked(true)
 	} else {
 		s.pausedAt = time.Time{}
+		s.awayReleased = false
+		s.setSourcePausedLocked(false)
 	}
 	s.viewerState = state
 }
@@ -800,6 +841,8 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		SpeedBps:          s.rate.rate(now),
 		LastActive:        s.lastActive,
 		ViewerState:       s.viewerState,
+		PausedAt:          s.pausedAt,
+		LastActionAt:      s.lastActionAt,
 		Failovers:         s.failovers,
 		DownFailovers:     s.downFailovers,
 		RequiresRemux:     s.requiresRemux,
@@ -838,7 +881,6 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		res := *g.res
 		ps.Resolution = &res
 		ps.QualityFallback = cmp.Or(s.clientLinkQuality, res.QualityFallback)
-		ps.Screen = res.Screen
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
@@ -991,14 +1033,14 @@ func (s *session) setAlternateMeta(res *core.Resolution) {
 	s.mu.Lock()
 	s.altVersionSelector = res.VersionSelector
 	s.altQualityFallback = res.QualityFallback
-	s.altScreen = res.Screen
+	s.altScreenEncodeLimit = res.AllowScreenEncodeLimit
 	s.mu.Unlock()
 }
 
-func (s *session) alternateMeta() (string, string, core.ScreenSize) {
+func (s *session) alternateMeta() (string, string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.altVersionSelector, s.altQualityFallback, s.altScreen
+	return s.altVersionSelector, s.altQualityFallback, s.altScreenEncodeLimit
 }
 func (g *generation) sourceFailure() error {
 	g.mu.Lock()

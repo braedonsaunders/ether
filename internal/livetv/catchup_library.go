@@ -225,6 +225,9 @@ func (s *Service) catchUpAiring(ctx context.Context, u *core.User, id string) (c
 }
 
 func (h liveTVHost) CatchUpItems(ctx context.Context, u *frontend.Viewer, q frontend.CatchUpQuery) (frontend.CatchUpPage, error) {
+	if q.Home {
+		return h.catchUpHomePage(ctx, u, q)
+	}
 	if q.InProgress {
 		return h.catchUpInProgress(ctx, u, q.Offset, q.Limit)
 	}
@@ -398,6 +401,16 @@ func (h liveTVHost) catchUpViewOf(ctx context.Context, u *core.User) (context.Co
 	return ctx, v, nil
 }
 
+// catchUpGuidePredicate excludes untitled airings and entries that have
+// not ended before taking a page. Callers also seek in the archive's time range.
+func catchUpGuidePredicate(dialect store.Dialect) string {
+	title := "json_extract(p.data,'$.item.title')"
+	if dialect == store.Postgres {
+		title = "(CAST(p.data AS json)->'item'->>'title')"
+	}
+	return "p.end_ms<=? AND p.end_ms>p.start_ms AND " + title + "<>''"
+}
+
 // visitCatchUpWindow seeks through a disjoint archive interval in newest-first
 // order. A page can stop before decoding or probing policy for later batches.
 func (s *Service) visitCatchUpWindow(ctx context.Context, u *core.User, policy Policy, channels []Channel, ratings map[string]string, from, until, now time.Time, search string, visit func(Programme) bool) (bool, error) {
@@ -408,7 +421,7 @@ func (s *Service) visitCatchUpWindow(ctx context.Context, u *core.User, policy P
 	var archive []archiveChannel
 	byID := make(map[string]Channel, len(channels))
 	for _, ch := range channels {
-		earliest := now.Add(-time.Duration(ch.ArchiveDays()) * 24 * time.Hour)
+		earliest := now.Add(-time.Duration(min(ch.ArchiveDays(), 30)) * 24 * time.Hour)
 		if ch.GuideID == "" || !earliest.Before(until) {
 			continue
 		}
@@ -437,7 +450,7 @@ func (s *Service) visitCatchUpWindow(ctx context.Context, u *core.User, policy P
 		SELECT a.id, p.start_ms, ` + identity + `, p.data
 		FROM archive a JOIN livetv_programmes p
 		ON p.source_id=` + guideStorageFor("a.source") + ` AND p.channel_id=a.guide AND p.start_ms>=a.earliest
-		WHERE p.start_ms<? AND p.end_ms<=? AND p.end_ms>p.start_ms
+		WHERE p.start_ms<? AND ` + catchUpGuidePredicate(store.DialectOf(s.o.DB)) + `
 		AND p.start_ms<=? AND (p.start_ms<? OR ` + identity + `>?)
 		ORDER BY p.start_ms DESC, ` + identity + ` ASC LIMIT ?`
 	const batchSize = 256
@@ -511,15 +524,10 @@ func catchUpRow(ch Channel, raw []byte, now time.Time, search string) (Programme
 // catchUpAllowed keeps the airings this viewer may play (byID holds their
 // channels), newest first.
 func (s *Service) catchUpAllowed(ctx context.Context, u *core.User, policy Policy, ratings map[string]string, byID map[string]Channel, out []Programme) ([]Programme, error) {
-	lookup, err := s.catchUpTitleFacts(ctx, out)
+	out, err := s.catchUpEligible(ctx, u, policy, ratings, byID, out)
 	if err != nil {
 		return nil, err
 	}
-	out = slices.DeleteFunc(out, func(p Programme) bool {
-		ch := byID[p.ChannelID]
-		rating := resolveChannelRating(ch, &p, "", ratings[ch.ID], false)
-		return !s.allowedProgrammeContent(ctx, u, ch, &p, policy, rating, lookup, s.o.Catalog != nil)
-	})
 	slices.SortFunc(out, func(a, b Programme) int {
 		if n := b.Start.Compare(a.Start); n != 0 {
 			return n
@@ -527,6 +535,18 @@ func (s *Service) catchUpAllowed(ctx context.Context, u *core.User, policy Polic
 		return cmp.Compare(a.ID, b.ID)
 	})
 	return out, nil
+}
+
+func (s *Service) catchUpEligible(ctx context.Context, u *core.User, policy Policy, ratings map[string]string, byID map[string]Channel, out []Programme) ([]Programme, error) {
+	lookup, err := s.catchUpTitleFacts(ctx, out)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(out, func(p Programme) bool {
+		ch := byID[p.ChannelID]
+		rating := resolveChannelRating(ch, &p, "", ratings[ch.ID], false)
+		return !s.allowedProgrammeContent(ctx, u, ch, &p, policy, rating, lookup, s.o.Catalog != nil)
+	}), nil
 }
 
 // Imported airings carry their own policy facts. A linked airing also needs

@@ -2,6 +2,7 @@ package mediabrowser
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"slices"
 	"strconv"
@@ -46,7 +47,7 @@ const (
 // The resolver returns nil (nothing to wait for) when results are cached,
 // a search is cooling off, or both refill slots are busy. The caller can
 // reread the menu from cache if no wait was needed or the refill finished.
-func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, title frontend.Title) bool {
+func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, clientID string, title frontend.Title) bool {
 	if i.host.Editions == nil || r == nil || title.Key.IsPluginKey() || title.Key.IsLocalPersonalKey() || (title.Type != "movie" && title.Type != "episode") {
 		return false
 	}
@@ -54,6 +55,9 @@ func (i *instance) refillDetailSearch(r *http.Request, viewer *frontend.Viewer, 
 		return false
 	}
 	if policy, ok := i.host.Editions.(frontend.VersionDiscoveryPolicy); ok && policy.VersionDiscoveryOnPlay(i.identityContext(r), viewer, &title) {
+		return false
+	}
+	if viewer != nil && i.host.DetailBursts(&i.detailBursts).DetailBurst(viewer.ID, clientID, title.Key) {
 		return false
 	}
 	t := title
@@ -466,8 +470,20 @@ func menuReleases(variants []frontend.ReleaseVariant) []string {
 // version list in one batch.
 func (i *instance) issueMenuHandles(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, batch frontend.VersionHandleBatch, releases []string) (map[string]string, error) {
 	ctx := i.identityContext(r)
-	if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok && frontend.QuietIdentity(ctx) {
-		return preview.PreviewVersionHandles(ctx, scope, key, releases)
+	if frontend.QuietIdentity(ctx) {
+		// The published menu can lose a selector during a refresh. Keep
+		// eligible siblings from the same policy check instead of falling
+		// back to a new playback preview for each selector.
+		if available, ok := i.host.VersionHandles.(frontend.AvailableVersionHandles); ok {
+			handles, err := available.IssueAvailableVersions(ctx, scope, key, releases)
+			if errors.Is(err, frontend.ErrNotFound) {
+				return map[string]string{}, nil
+			}
+			return handles, err
+		}
+		if preview, ok := i.host.VersionHandles.(frontend.VersionHandlePreview); ok {
+			return preview.PreviewVersionHandles(ctx, scope, key, releases)
+		}
 	}
 	return batch.IssueBatch(ctx, scope, key, releases)
 }
@@ -729,7 +745,7 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			}
 			return versionFirstSources(selected, i.unselectedVersionSources(r, scope, key, d.Title, variants, releaseID))
 		}
-		i.refillDetailSearch(r, v, d.Title)
+		i.refillDetailSearch(r, v, scope.Device.ID, d.Title)
 		defaultSource = i.defaultMediaSource(r, v, token, key)
 		if versionSources := i.releaseVersionSources(r, scope, key, d.Title, defaultSource); versionSources != nil {
 			return versionSources
@@ -737,14 +753,14 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 	}
 	if releaseID == "" && scopeOK && v != nil && scope.Device.ID != "" &&
 		len(d.Versions) > 0 && strings.HasPrefix(d.Versions[0].ID, frontend.VersionSelectorPrefix) &&
-		!frontend.DetailBurst(v.ID, scope.Device.ID, d.Title.Key) && i.refillDetailSearch(r, v, d.Title) &&
+		i.refillDetailSearch(r, v, scope.Device.ID, d.Title) &&
 		slices.ContainsFunc(d.Versions, func(version frontend.Version) bool {
 			return version.ReleaseID == "" || strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix)
 		}) {
 		// Read the same cache-only detail projection again so release facts
 		// can fill the slots while unfilled slots keep their selectors.
 		ctx := frontend.WithColdDetail(i.identityContext(r), key)
-		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key})
+		refreshed, err := i.host.Experience.Item(ctx, frontend.ItemRequest{Viewer: v, Device: scope.Device, Key: key, VersionsOnly: true})
 		if err == nil {
 			if len(refreshed.Versions) >= len(d.Versions) {
 				d.Versions = refreshed.Versions
