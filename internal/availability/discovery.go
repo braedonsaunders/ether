@@ -30,7 +30,7 @@ func evidenceWindow(t core.Title, now time.Time, cfg config.Availability) bool {
 		case config.ModeImmediate:
 			return false
 		case config.ModeDigital:
-			adm := catalogHomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays)
+			adm := catalog.HomeReleaseAdmission(t.HomeReleased, cfg.HomeReleaseOffsetDays)
 			return adm.IsZero() || now.Sub(adm) < time.Duration(cfg.EffectiveMovieEvidenceDays())*24*time.Hour
 		default:
 			return !cfg.DisableMovieEvidenceGate && !catalog.HomeReleaseAgeAdmitted(&t, now) &&
@@ -198,19 +198,21 @@ func (input discoverySnapshot) admitsPublishedRelease(t core.Title, evidence cor
 		return true
 	}
 	home := evidence.HomeReleased
-	if digital && input.catalogDigital {
+	if digital {
+		// The catalogue's own rule, as in acceptDigitalMovies.
 		if evidence.HomeObserved {
 			return true
 		}
 		if !evidence.HomeChecked {
-			home = t.HomeReleased
+			home = time.Time{}
+			if t.HomeReleaseChecked {
+				home = t.HomeReleased
+			}
 		}
-		if home.IsZero() {
-			return catalog.HomeReleaseAgeAdmitted(&t, input.now)
-		}
+		return catalog.MovieHomeReleaseAdmitted(&t, home, input.now, input.availability.HomeReleaseOffsetDays)
 	}
 	return t.Type == core.TypeMovie && input.availability.DigitalDateEvidence && !home.IsZero() &&
-		!catalogHomeReleaseAdmission(home, input.availability.HomeReleaseOffsetDays).After(input.now)
+		!catalog.HomeReleaseAdmission(home, input.availability.HomeReleaseOffsetDays).After(input.now)
 }
 
 // filterLegacyReleaseEvidence supports read-only databases opened before the
@@ -219,7 +221,7 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 	feeds := input.sources.byID
 	acceptable := map[core.RatingKey]bool{}
 	digital := input.availability.ModeFor(hiddenMovies) == config.ModeDigital
-	if digital && input.catalogDigital {
+	if digital {
 		var movies []core.RatingKey
 		for _, key := range keys {
 			if titles[key].Type == core.TypeMovie {
@@ -227,7 +229,7 @@ func (s *Service) filterLegacyReleaseEvidence(ctx context.Context, items []core.
 			}
 		}
 		s.acceptDigitalMovies(ctx, movies, titles, input, acceptable)
-	} else if input.availability.DigitalDateEvidence || digital {
+	} else if input.availability.DigitalDateEvidence {
 		s.acceptDigitalReleases(ctx, keys, input.now, input.availability.HomeReleaseOffsetDays, acceptable)
 	}
 	var pairs []feedPair

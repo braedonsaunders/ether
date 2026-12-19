@@ -98,10 +98,9 @@ func (c *Catalog) recentMovieKeys(ctx context.Context, now int64, exclude []core
 		args = append(args, f.HiddenMovieSeq, f.HiddenMovieSeq)
 	}
 	if f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		digital, digitalArgs := digitalEvidenceSQL("catalog_titles", f, time.Unix(now, 0).UTC())
-		args = append(args, int64(core.LocalKey(0)), int64(core.LocalKey(0))+1000000000000000)
+		digital, digitalArgs := c.digitalDiscoverySQL("catalog_titles", f, time.Unix(now, 0).UTC(), now)
 		args = append(args, digitalArgs...)
-		notIn += " AND ((key>=? AND key<?) OR " + digital + ")"
+		notIn += " AND " + digital
 	}
 	// A very long list would pass the statement's variable limit; the
 	// caller still filters, so the window only fills slower.

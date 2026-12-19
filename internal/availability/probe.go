@@ -33,13 +33,9 @@ func (s *Service) readTitleCheck(ctx context.Context, key core.RatingKey, gatePo
 	return c, nil
 }
 
-func catalogHomeReleaseAdmission(earliest time.Time, offsetDays int) time.Time {
-	if earliest.IsZero() || offsetDays == 0 {
-		return earliest
-	}
-	return earliest.Add(time.Duration(offsetDays) * 24 * time.Hour)
-}
-
+// acceptDigitalReleases admits movies whose known home release date has
+// passed. Playable mode uses it as optional date evidence; digital mode
+// applies the whole catalogue rule through acceptDigitalMovies.
 func (s *Service) acceptDigitalReleases(ctx context.Context, keys []core.RatingKey, now time.Time, offsetDays int, acceptable map[core.RatingKey]bool) {
 	h, ok := s.d.Catalog.(interface {
 		HomeReleases(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
@@ -52,26 +48,21 @@ func (s *Service) acceptDigitalReleases(ctx context.Context, keys []core.RatingK
 		return
 	}
 	for k, at := range got {
-		if !at.IsZero() && !catalogHomeReleaseAdmission(at, offsetDays).After(now) {
+		if !at.IsZero() && !catalog.HomeReleaseAdmission(at, offsetDays).After(now) {
 			acceptable[k] = true
 		}
 	}
 }
 
+// acceptDigitalMovies applies digital mode's one release rule,
+// catalog.MovieHomeReleaseAdmitted, which the catalogue gate and every SQL
+// page also use: a known home date decides, and an older movie with none is
+// admitted by cinema age. A found home release also counts. Dates are read
+// in bulk because some summaries omit them.
 func (s *Service) acceptDigitalMovies(ctx context.Context, keys []core.RatingKey, titles map[core.RatingKey]*core.Title, input discoverySnapshot, acceptable map[core.RatingKey]bool) {
 	if len(keys) == 0 {
 		return
 	}
-	if !input.catalogDigital {
-		if input.availability.DigitalDateEvidence {
-			s.acceptDigitalReleases(ctx, keys, input.now, input.availability.HomeReleaseOffsetDays, acceptable)
-		}
-		return
-	}
-
-	// Catalogue discovery also accepts a found home release or an older movie
-	// with no known home date. Look up dates in bulk because some summaries
-	// omit them. An existing scheduled date takes precedence over cinema age.
 	s.acceptObservedHomeReleases(ctx, keys, acceptable)
 	h, ok := s.d.Catalog.(interface {
 		HomeReleases(context.Context, []core.RatingKey) (map[core.RatingKey]time.Time, error)
@@ -86,14 +77,10 @@ func (s *Service) acceptDigitalMovies(ctx context.Context, keys []core.RatingKey
 	for _, key := range keys {
 		title := titles[key]
 		date, stored := dates[key]
-		if !stored {
+		if !stored && title.HomeReleaseChecked {
 			date = title.HomeReleased
 		}
-		if date.IsZero() {
-			if catalog.HomeReleaseAgeAdmitted(title, input.now) {
-				acceptable[key] = true
-			}
-		} else if input.availability.DigitalDateEvidence && !catalogHomeReleaseAdmission(date, input.availability.HomeReleaseOffsetDays).After(input.now) {
+		if catalog.MovieHomeReleaseAdmitted(title, date, input.now, input.availability.HomeReleaseOffsetDays) {
 			acceptable[key] = true
 		}
 	}

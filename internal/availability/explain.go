@@ -96,7 +96,7 @@ func (s *Service) explainTitle(ctx context.Context, t *core.Title, input discove
 		}
 		return TitleEvidence{Code: "home_release_wait"}, nil
 	}
-	ageAdmitted := input.catalogDigital && t.HomeReleased.IsZero() && catalog.HomeReleaseAgeAdmitted(t, input.now)
+	ageAdmitted := input.availability.ModeFor(hiddenMovies) == config.ModeDigital && t.HomeReleased.IsZero() && catalog.HomeReleaseAgeAdmitted(t, input.now)
 	if holdCode == "" && (!needsEvidence || ageAdmitted) {
 		return TitleEvidence{Code: "outside"}, nil
 	}

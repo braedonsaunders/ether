@@ -327,17 +327,9 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 		}
 	}
 	if f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		digital, digitalArgs := digitalEvidenceSQL(alias, f, c.now())
-		if len(f.AvailabilityKeepKeys) > 0 {
-			digital += " OR " + alias + ".key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
-		}
-		localStart := int64(core.LocalKey(0))
-		parts = append(parts, "("+alias+".type<>'movie' OR "+alias+".manual_type<>'' OR ("+alias+".key>=? AND "+alias+".key<?) OR ("+alias+".release_known=1 AND "+alias+".released_ts>? AND ?<>0) OR ("+digital+"))")
-		args = append(args, localStart, localStart+1_000_000_000_000_000, nowTS, flagInt(c.config().ShowUpcomingMovies))
+		digital, digitalArgs := c.digitalDiscoverySQL(alias, f, c.now(), nowTS)
+		parts = append(parts, digital)
 		args = append(args, digitalArgs...)
-		for _, k := range f.AvailabilityKeepKeys {
-			args = append(args, k)
-		}
 	}
 	for _, hidden := range []struct {
 		kind string

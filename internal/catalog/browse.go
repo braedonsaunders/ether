@@ -1301,35 +1301,31 @@ func (c *Catalog) browseConditions(f core.Filter, membershipOnly bool, tier brow
 	// Rule browsing gates like everything else: its totals must match the
 	// titles queryTitles hands back, which never include ungated movies.
 	if !owned && !iptvOnly && !membershipOnly && cfg.ReleaseMode == config.ModeDigital && (f.SearchVisibility || !(f.DigitalDiscovery && f.HiddenMovieSeq != 0)) {
-		gateSQL := homeReleaseSQL("t")
+		// Bind in the order the placeholders appear: IPTV members, the
+		// upcoming-movie window, then the shared home-release rule.
+		gateSQL, gateArgs := homeReleaseSQL("t", c.now(), cfg.HomeReleaseOffsetDays)
 		if cfg.ShowUpcomingMovies {
 			gateSQL = "(t.type='movie' AND t.release_known=1 AND t.released_ts>? OR (" + gateSQL + "))"
-			args = append(args, nowTS)
+			gateArgs = append([]any{nowTS}, gateArgs...)
 		}
 		if len(iptvMatches) > 0 {
 			gateSQL = "(" + strings.Join(iptvMatches, " OR ") + " OR (" + gateSQL + "))"
-			args = append(args, iptvMatchArgs...)
+			gateArgs = append(append([]any{}, iptvMatchArgs...), gateArgs...)
 		}
 		conds = append(conds, c.orPlaybackPin("t", gateSQL))
-		args = append(args, homeReleaseCutoff(c.now()), homeReleaseDeadline(c.now(), cfg.HomeReleaseOffsetDays))
+		args = append(args, gateArgs...)
 	}
 	if !owned && !iptvOnly && f.DigitalDiscovery && f.HiddenMovieSeq == 0 {
-		// Digital discovery also admits movies by cinema age or a matching
-		// home release. Local, IPTV VOD, and upcoming movies can bypass it.
-		digital, digitalArgs := digitalEvidenceSQL("t", f, c.now())
-		if len(f.AvailabilityKeepKeys) > 0 {
-			digital += " OR t.key IN (" + placeholders(len(f.AvailabilityKeepKeys)) + ")"
-		}
+		// Viewer discovery admits digital-mode movies by the catalogue's own
+		// home-release rule. Local, IPTV VOD, upcoming and playing movies
+		// bypass it, as they do in the availability service.
+		digital, digitalArgs := c.digitalDiscoverySQL("t", f, c.now(), nowTS)
 		if len(iptvMatches) > 0 {
-			digital += " OR " + strings.Join(iptvMatches, " OR ")
+			digital = "(" + digital + " OR " + strings.Join(iptvMatches, " OR ") + ")"
+			digitalArgs = append(digitalArgs, iptvMatchArgs...)
 		}
-		conds = append(conds, c.orPlaybackPin("t", "(t.type<>'movie' OR t.manual_type<>'' OR (t.key>=? AND t.key<?) OR (t.release_known=1 AND t.released_ts>? AND ?<>0) OR ("+digital+"))"))
-		args = append(args, int64(core.LocalKey(0)), int64(core.LocalKey(0))+1000000000000000, nowTS, flagInt(c.config().ShowUpcomingMovies))
+		conds = append(conds, c.orPlaybackPin("t", digital))
 		args = append(args, digitalArgs...)
-		for _, key := range f.AvailabilityKeepKeys {
-			args = append(args, key)
-		}
-		args = append(args, iptvMatchArgs...)
 	}
 	if f.ManualLibraryID != 0 && !hasRestrictedCatalogueSources(f.CatalogueSources) {
 		conds = append(conds, manualLibraryPredicate)

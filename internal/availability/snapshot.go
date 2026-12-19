@@ -14,7 +14,6 @@ import (
 // admission on its live settings path so owner pauses still take effect promptly.
 type discoverySnapshot struct {
 	showUpcomingMovies bool
-	catalogDigital     bool
 	now                time.Time
 	episodeGateCutoff  time.Time
 	availability       config.Availability
@@ -50,7 +49,6 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	}
 	return discoverySnapshot{
 		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
-		catalogDigital:     c.Catalog.ReleaseMode == config.ModeDigital,
 		now:                s.now(),
 		episodeGateCutoff:  s.episodeGateCutoff,
 		availability:       a,

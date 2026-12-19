@@ -86,7 +86,11 @@ func (c *Catalog) titleUnionClock(ctx context.Context, filters []core.Filter, cf
 		}
 		if !ownedLibrarySource(f) {
 			c.addAvailabilityBoundaries(&clock.membership, f, movie, show, ts)
-			if movie && cfg.ReleaseMode == config.ModeDigital && !(f.DigitalDiscovery && f.HiddenMovieSeq != 0) {
+			// The catalogue gate and viewer discovery share one rule, so both
+			// change at the same cinema-age and home-release boundaries.
+			gate := movie && cfg.ReleaseMode == config.ModeDigital && !(f.DigitalDiscovery && f.HiddenMovieSeq != 0)
+			discovery := movie && f.DigitalDiscovery && f.HiddenMovieSeq == 0
+			if gate || discovery {
 				cutoff := homeReleaseCutoff(now)
 				if clock.membership.releaseIndex != "" {
 					clock.membership.releases("movie", ts, ts-cutoff+1)
@@ -94,9 +98,11 @@ func (c *Catalog) titleUnionClock(ctx context.Context, filters []core.Filter, cf
 					clock.membership.add("SELECT MIN(t.released_ts)+? AS boundary FROM catalog_titles t WHERE t.type='movie' AND t.release_known=1 AND t.adult=0 AND t.released_ts>=? AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key AND h.checked=1 AND h.earliest_ts<>0 LIMIT 1 OFFSET 0)",
 						ts-cutoff+1, cutoff)
 				}
+			}
+			if gate {
 				clock.membership.homeReleases(ts, cfg.HomeReleaseOffsetDays)
 			}
-			if movie && f.DigitalDiscovery && f.DigitalDateEvidence && f.HiddenMovieSeq == 0 {
+			if discovery && (!gate || f.HomeReleaseOffsetDays != cfg.HomeReleaseOffsetDays) {
 				clock.membership.homeReleases(ts, f.HomeReleaseOffsetDays)
 			}
 		}
