@@ -1028,6 +1028,7 @@ func (s *Servers) localTitle(ctx context.Context, key core.RatingKey) string {
 // then IMDb and TVDB. Matches and misses are cached per server; a miss is
 // stored as unmatched and retried after pmsNoMatchRetry.
 func (s *Servers) matchPMS(ctx context.Context, p *pmsPair, pmsKey int64, h pmsMetadata) (core.RatingKey, error) {
+	ctx = catalog.WithPublishedMetadata(ctx)
 	if key, ok := p.matchedEpisodes[pmsKey]; ok {
 		return key, nil
 	}
@@ -1077,7 +1078,7 @@ func episodeNumbersFit(season, episode int) bool {
 }
 
 func (s *Servers) keyFromMetadata(ctx context.Context, p *pmsPair, md pmsMetadata) (core.RatingKey, string, error) {
-	return s.keyFromMetadataMode(ctx, p, md, true)
+	return s.keyFromMetadataMode(ctx, p, md, false)
 }
 
 func (s *Servers) keyFromMetadataMode(ctx context.Context, p *pmsPair, md pmsMetadata, refresh bool) (core.RatingKey, string, error) {
@@ -1090,19 +1091,10 @@ func (s *Servers) keyFromMetadataMode(ctx context.Context, p *pmsPair, md pmsMet
 			if key, err := s.matchEpisode(ctx, sk, md, refresh); err != nil || key != 0 {
 				return key, "", err
 			}
-			if _, ordered := s.catalog.(pmsEpisodeCatalogue); ordered && sk != 0 {
-				return 0, "no_match", nil
-			}
 		}
+		return 0, "no_match", nil
 	}
 	return s.keyFromMetadataIDs(ctx, p, md)
-}
-
-func pmsEpisodeKey(show core.RatingKey, season, episode int) core.RatingKey {
-	if show.Kind() != core.KindShow || show.TMDB() <= 0 || show.TMDB() >= 100_000_000 || !episodeNumbersFit(season, episode) {
-		return 0
-	}
-	return core.EpisodeKey(show.TMDB(), season, episode)
 }
 
 func (s *Servers) keyFromMetadataIDs(ctx context.Context, p *pmsPair, md pmsMetadata) (core.RatingKey, string, error) {
@@ -1127,29 +1119,6 @@ func (s *Servers) keyFromMetadataIDs(ctx context.Context, p *pmsPair, md pmsMeta
 			return 0, "no_match", nil
 		}
 		return k, "", err
-	case "episode":
-		// The episode's own IMDb/TVDB identifiers. TMDB episode ids are not
-		// Ether keys, so they are not used here.
-		for _, id := range pmsIDs(md) {
-			if id.source == "tmdb" || s.catalog == nil {
-				continue
-			}
-			t, err := s.catalog.ByExternalIDForType(ctx, id.source, id.value, core.TypeEpisode)
-			if err != nil && !errors.Is(err, core.ErrNotFound) {
-				return 0, "", err
-			}
-			if err == nil && t != nil && t.Key.Kind() == core.KindEpisode {
-				if cat, ordered := s.catalog.(pmsEpisodeCatalogue); ordered {
-					if _, err := cat.WatchEpisodeTitle(ctx, t.Key); errors.Is(err, core.ErrNotFound) {
-						continue
-					} else if err != nil {
-						return 0, "", err
-					}
-				}
-				return t.Key, "", nil
-			}
-		}
-		return 0, "no_match", nil
 	default:
 		return 0, "kind", nil
 	}

@@ -2000,6 +2000,9 @@ func (c *Catalog) byExternalID(ctx context.Context, source, id string, typ core.
 		// Return the detail-enriched version.
 		return c.getOrStored(ctx, items[0].Key, allowUnfiltered)
 	}
+	if publishedMetadata(ctx) {
+		return nil, core.ErrNotFound
+	}
 	fromSource, sourceErr := c.findSourceExternal(ctx, externalMetadataIDs(source, id), typ, allowUnfiltered)
 	if !errors.Is(sourceErr, core.ErrNotFound) || !c.TMDBConfigured() {
 		return fromSource, sourceErr

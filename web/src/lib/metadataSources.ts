@@ -10,6 +10,7 @@ export interface MetadataSource {
   keySource: "environment" | "owner" | "built-in" | "none";
   movies: boolean;
   shows: boolean;
+  search?: boolean;
   mediaTypes?: string[];
 }
 

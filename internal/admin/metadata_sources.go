@@ -19,6 +19,7 @@ type metadataSourceCard struct {
 	Configured bool                  `json:"configured"`
 	Movies     bool                  `json:"movies"`
 	Shows      bool                  `json:"shows"`
+	Search     bool                  `json:"search"`
 }
 
 func metadataCardMediaTypes(movies, shows bool) []core.MediaType {
@@ -52,6 +53,7 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 			caps := source.Capabilities()
 			cards[i].Configured = cards[i].Enabled && source.Configured()
 			cards[i].Movies, cards[i].Shows = caps.Movies, caps.Shows
+			cards[i].Search = caps.Search
 		}
 		cards[i].MediaTypes = metadataCardMediaTypes(cards[i].Movies, cards[i].Shows)
 	}
@@ -73,6 +75,7 @@ func (h *Handler) handleMetadataSources(w http.ResponseWriter, _ *http.Request) 
 			Configured: enabled && source.Configured(),
 			Movies:     caps.Movies,
 			Shows:      caps.Shows,
+			Search:     caps.Search,
 			MediaTypes: mediaTypes,
 		})
 	}

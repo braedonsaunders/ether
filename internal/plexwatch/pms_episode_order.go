@@ -2,6 +2,7 @@ package plexwatch
 
 import (
 	"context"
+	"errors"
 	"strconv"
 	"strings"
 
@@ -52,6 +53,9 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 		}
 	}
 	key, err := cat.MatchWatchEpisode(ctx, show, remote, false)
+	if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
+		return 0, nil
+	}
 	if err != nil || key != 0 {
 		return key, err
 	}
@@ -60,13 +64,12 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 		// episode with no Plex order rows, e.g. a TMDB-ordered show.
 		key, err = s.guid.ExactKey(ctx, remote.PlexGUID)
 		if err == nil && key.Kind() == core.KindEpisode {
-			t, err := cat.WatchEpisodeTitle(ctx, key)
-			if err == nil && t.ShowKey == show &&
-				(remote.IDs.TMDB == 0 || t.IDs.TMDB == 0 || remote.IDs.TMDB == t.IDs.TMDB) &&
-				(remote.IDs.TVDB == 0 || t.IDs.TVDB == 0 || remote.IDs.TVDB == t.IDs.TVDB) &&
-				(remote.IDs.IMDB == "" || t.IDs.IMDB == "" || remote.IDs.IMDB == t.IDs.IMDB) {
-				return t.Key, nil
+			remote.VerifiedKey = key
+			key, err := cat.MatchWatchEpisode(ctx, show, remote, false)
+			if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
+				return 0, nil
 			}
+			return key, err
 		}
 	}
 	return 0, nil

@@ -452,37 +452,25 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 	}
 	// Publish season summaries before marking the show fresh. Readers can
 	// use these stubs even while the episode payloads are still loading.
-	if len(seasons) > 0 {
-		if err := c.upsertSeasonRows(ctx, seasons, upsertOpts{airDates: true}); err != nil {
-			return err
-		}
-		// A complete show payload is the authority on which canonical
-		// seasons exist. Providers renumber shows (merging or splitting
-		// seasons); without this, episodes mirrored under a withdrawn
-		// season number stay behind with no season row, invisible in
-		// season lists but still counted as episodes. Remove canonical
-		// children of seasons the payload no longer lists, in the same
-		// per-show refresh that already writes the summaries.
-		keep := make([]core.RatingKey, 0, len(seasons))
+	items := make([]upsertItem, 0, len(seasons)+1)
+	items = append(items, upsertItem{t: t, o: upsertOpts{browsable: c.meetsThreshold(t), detail: true}})
+	keep := make([]core.RatingKey, 0, len(seasons))
+	for _, season := range seasons {
+		items = append(items, upsertItem{t: season, o: upsertOpts{airDates: true}})
+		keep = append(keep, core.RatingKey(season.Season))
+	}
+	if err := c.upsertItems(ctx, items, func(ctx context.Context, tx *sql.Tx) error {
 		for _, season := range seasons {
-			keep = append(keep, core.RatingKey(season.Season))
-		}
-		// Canonical rows can be the identity rows of an alternate order
-		// (catalog_order_episodes references them by key). When the show
-		// has an override or any ordered episodes, leave its children to
-		// the order refresh paths instead of pruning by this payload.
-		var alternate bool
-		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_episode_order WHERE show_key=?)
-			OR EXISTS (SELECT 1 FROM catalog_order_episodes WHERE show_key=?)`, t.Key, t.Key).Scan(&alternate); err != nil {
-			return err
-		}
-		if !alternate {
-			if err := c.upsertItems(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
-				return c.removeMissingChildren(ctx, tx, t.Key, nil, keep)
-			}); err != nil {
+			if err := setCanonicalChild(ctx, tx, season.Key, 1); err != nil {
 				return err
 			}
 		}
+		if err := writeProviderEpisodeAir(ctx, tx, items); err != nil {
+			return err
+		}
+		return c.removeMissingChildren(ctx, tx, t.Key, nil, keep)
+	}); err != nil {
+		return err
 	}
 	return c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true}, extra...)
 }
@@ -901,8 +889,16 @@ func (c *Catalog) refreshSeason(ctx context.Context, showID int64, show *core.Ti
 
 // storeSeasonDetails mirrors episode metadata from the season payload.
 func (c *Catalog) storeSeasonDetails(ctx context.Context, show *core.Title, sd *tmdb.SeasonDetails, explicit bool) error {
-	showID, season := show.IDs.TMDB, sd.SeasonNumber
-	opts := upsertOpts{airDates: true, replaceMetadata: explicit}
+	header, episodes := c.canonicalSeasonTitles(show, sd)
+	if err := c.storeCanonicalSeason(ctx, show, header, episodes, upsertOpts{airDates: true, replaceMetadata: explicit}); err != nil {
+		return err
+	}
+	c.clearRefreshMiss(seasonRefreshKey(show.IDs.TMDB, sd.SeasonNumber))
+	return nil
+}
+
+func (c *Catalog) canonicalSeasonTitles(show *core.Title, sd *tmdb.SeasonDetails) (core.Title, []core.Title) {
+	season := sd.SeasonNumber
 	seasonName := sd.Name
 	if seasonName == "" {
 		seasonName = "Season " + itoa(season)
@@ -910,7 +906,7 @@ func (c *Catalog) storeSeasonDetails(ctx context.Context, show *core.Title, sd *
 	seasonT := seasonToTitle(*show, tmdbSeasonSummary(sd))
 	eps := make([]core.Title, 0, len(sd.Episodes))
 	for _, e := range sd.Episodes {
-		if !episodeKeyFits(e.SeasonNumber, e.EpisodeNumber) {
+		if e.SeasonNumber != season || !episodeKeyFits(e.SeasonNumber, e.EpisodeNumber) {
 			// Its rating key would decode as another title's episode.
 			continue
 		}
@@ -918,54 +914,7 @@ func (c *Catalog) storeSeasonDetails(ctx context.Context, show *core.Title, sd *
 	}
 	dateSeasonFromAiredEpisodes(&seasonT, eps, c.now())
 	seasonT.ChildCount = len(eps)
-	// The season payload supplies episode names, artwork and credits.
-	// Keep the ordinary read's credit write behind initial publication.
-	rows := eps
-	credited := false
-	if !explicit {
-		rows = make([]core.Title, len(eps))
-		for i, e := range eps {
-			credited = credited || hasCredits(&e)
-			e.Cast, e.Directors, e.Writers, e.Crew = nil, nil, nil, nil
-			rows[i] = e
-		}
-	}
-	// An unlisted season needs a header before any partial chunks can
-	// commit so its rows are not mistaken for a legacy headerless mirror.
-	if len(rows) > 1 {
-		var headerExists bool
-		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_titles WHERE key=?)`, seasonT.Key).Scan(&headerExists); err != nil {
-			return err
-		}
-		if !headerExists {
-			if err := c.upsert(ctx, seasonT, upsertOpts{}); err != nil {
-				return err
-			}
-		}
-	}
-	publish := upsertItem{t: seasonT, o: upsertOpts{detail: true, replaceMetadata: explicit}}
-	if explicit {
-		keys := make([]core.RatingKey, 0, len(rows))
-		for _, row := range rows {
-			keys = append(keys, row.Key)
-		}
-		err := c.upsertSeasonChunks(ctx, rows, opts, &publish, func(ctx context.Context, tx *sql.Tx) error {
-			return c.removeMissingChildren(ctx, tx, show.Key, &season, keys)
-		})
-		if err == nil {
-			c.clearRefreshMiss(seasonRefreshKey(showID, season))
-		}
-		return err
-	}
-	if err := c.upsertSeasonChunks(ctx, rows, opts, &publish, nil); err != nil {
-		return err
-	}
-	if credited {
-		_ = c.hydrate(ctx, seasonRefreshKey(showID, season)+":credits", 0, func(ctx context.Context) error {
-			return c.upsertSeasonRows(ctx, eps, opts)
-		})
-	}
-	return nil
+	return seasonT, eps
 }
 
 // episodeKeyFits reports whether an episode's numbers fit its rating key

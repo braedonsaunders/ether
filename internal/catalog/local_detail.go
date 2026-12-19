@@ -578,20 +578,5 @@ func (c *Catalog) writeSeasonPage(ctx context.Context, key core.RatingKey) error
 // Publish the season and all its episodes together. Cold show discovery
 // shares this writer with an explicit season open.
 func (c *Catalog) storeColdSeasonDetails(ctx context.Context, show *core.Title, d *tmdb.SeasonDetails) error {
-	season := seasonToTitle(*show, tmdbSeasonSummary(d))
-	var episodes []core.Title
-	for _, ep := range d.Episodes {
-		if !episodeKeyFits(ep.SeasonNumber, ep.EpisodeNumber) {
-			continue
-		}
-		row := episodeToTitle(*show, d.Name, ep)
-		episodes = append(episodes, row)
-	}
-	dateSeasonFromAiredEpisodes(&season, episodes, c.now())
-	season.ChildCount = len(episodes)
-	items := []upsertItem{{t: season, o: upsertOpts{detail: true, airDates: true}}}
-	for _, row := range episodes {
-		items = append(items, upsertItem{t: row, o: upsertOpts{airDates: true}})
-	}
-	return c.writeLocalPage(ctx, items, false)
+	return c.storeSeasonDetails(ctx, show, d, false)
 }

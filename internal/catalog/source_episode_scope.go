@@ -66,7 +66,7 @@ func usesEpisodeLayout(choice showOrder) int {
 // mirrors still have valid episode rows.
 func canonicalSeasonMembership(alias string) string {
 	return `(` + alias + `.season<=0
- OR EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND s.key<3900000000000000 AND s.season=` + alias + `.season)
+ OR EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND ` + canonicalSeason("s") + ` AND s.season=` + alias + `.season)
  OR NOT EXISTS(SELECT 1 FROM catalog_titles s WHERE s.show_key=` + alias + `.show_key AND s.type='season' AND s.key<3900000000000000 AND s.season>0))`
 }
 
@@ -86,7 +86,7 @@ func episodeScopeSQL(selected string) string {
  SELECT e.key,e.show_key,e.season,e.episode,
  3000000000000000+e.show_tmdb*10000+e.season,e.released_ts,'',0
  FROM chosen_orders o CROSS JOIN catalog_titles e
- WHERE o.uses_layout=0 AND e.show_key=o.show_key AND e.type='episode' AND e.key<5000000000000000 AND ` + canonicalSeasonMembership("e") + `
+ WHERE o.uses_layout=0 AND e.show_key=o.show_key AND e.type='episode' AND ` + canonicalEpisode("e") + ` AND ` + canonicalSeasonMembership("e") + `
  UNION ALL
  SELECT e.key,e.show_key,0,e.episode,e.season_key,e.released_ts,'',0
  FROM effective_specials e

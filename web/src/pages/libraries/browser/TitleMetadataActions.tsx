@@ -209,7 +209,9 @@ export function FixMatchDrawer({
   const registry = useAsync(metadataSources, []);
   const [source, setSource] = useState("");
   const available =
-    registry.data?.filter((entry) => entry.configured && supportsMetadata(entry, title.type)) ?? [];
+    registry.data?.filter(
+      (entry) => entry.configured && entry.search && supportsMetadata(entry, title.type),
+    ) ?? [];
   const activeSource = available.find((entry) => entry.id === source)?.id ?? available[0]?.id ?? "";
   const candidates = results?.filter((item) => file || item.key !== title.key) ?? [];
 

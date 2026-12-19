@@ -675,37 +675,22 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	if err != nil {
 		return err
 	}
-	facts := map[episodeMatchFact][]int{}
-	pos := map[core.EpisodeNumber][]int{}
-	for i, ep := range episodes {
-		for _, item := range episodeFacts(ep.ids, ep.date, ep.name) {
-			facts[item] = append(facts[item], i)
-		}
-		pos[ep.number] = append(pos[ep.number], i)
-	}
-	match := func(i int, candidates []int) {
-		if assigned[i] != 0 {
-			return
-		}
-		var key core.RatingKey
-		for _, j := range candidates {
-			e := episodes[j]
-			if used[e.key] || !compatibleEpisodeIDs(e.ids, rows[i].IDs) {
-				continue
-			}
-			if key != 0 {
-				return
-			}
-			key = e.key
-		}
-		if key != 0 {
-			assigned[i], used[key] = key, true
+	episodeByKey := make(map[core.RatingKey]matchEpisode, len(episodes))
+	facts := map[episodeMatchFact][]core.RatingKey{}
+	for _, ep := range episodes {
+		episodeByKey[ep.key] = ep
+		for _, item := range episodeFacts(ep.ids, "", "") {
+			facts[item] = append(facts[item], ep.key)
 		}
 	}
 	moves := &orderMoves{seasons: map[int]bool{}}
 	for i, row := range rows {
 		key, err := sourceIdentity(ctx, tx, core.KindEpisode, order.Source, row.Ref.ID)
 		if err == nil {
+			previous, found := episodeByKey[key]
+			if !found || !compatibleEpisodeIDs(previous.ids, row.IDs) {
+				return core.ErrMetadataIdentity
+			}
 			if number, exists := occupied[key]; exists {
 				moves.seasons[number] = true
 				continue
@@ -723,31 +708,24 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 		return moves
 	}
 	for i, row := range rows {
+		candidate, disputed := assigned[i], false
 		for _, item := range episodeFacts(row.IDs, "", "") {
-			match(i, facts[item])
+			for _, key := range facts[item] {
+				if candidate != 0 && candidate != key || !compatibleEpisodeIDs(episodeByKey[key].ids, row.IDs) {
+					disputed = true
+				} else {
+					candidate = key
+				}
+			}
 		}
-	}
-	for i, row := range rows {
-		for _, item := range episodeFacts(core.IDs{}, row.AirDate, row.Title) {
-			match(i, facts[item])
+		if disputed && providerKeys[i] != 0 {
+			return core.ErrMetadataIdentity
 		}
-	}
-	for i, row := range rows {
-		air := row.Aired
-		// Plex's order is aired in its own numbering, not the canonical
-		// TMDB coordinates. Without identity proof, keep a separate key.
-		if air == nil && order.Kind == core.OrderAired && order.Source != core.MetadataPlex {
-			air = &core.EpisodeNumber{Season: row.Season, Episode: row.Episode}
-		}
-		if air != nil {
-			match(i, pos[*air])
+		if !disputed && candidate != 0 && !used[candidate] {
+			assigned[i], used[candidate] = candidate, true
 		}
 	}
 	now := c.now().Unix()
-	episodeByKey := make(map[core.RatingKey]matchEpisode, len(episodes))
-	for _, e := range episodes {
-		episodeByKey[e.key] = e
-	}
 	keys := make([]core.RatingKey, len(rows))
 	mapped := make(map[core.RatingKey]bool, len(rows))
 	for i, row := range rows {
@@ -756,7 +734,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			show.IDs.TMDB > 0 && show.IDs.TMDB < 100_000_000 && episodeKeyFits(row.Aired.Season, row.Aired.Episode) {
 			packed := core.EpisodeKey(show.IDs.TMDB, row.Aired.Season, row.Aired.Episode)
 			if !used[packed] && !mapped[packed] {
-				if previous, exists := episodeByKey[packed]; !exists || compatibleEpisodeIDs(previous.ids, row.IDs) {
+				if _, exists := episodeByKey[packed]; !exists {
 					preferred = packed
 				}
 			}
@@ -855,6 +833,10 @@ func compatibleEpisodeIDs(a, b core.IDs) bool {
 	return (a.TMDB == 0 || b.TMDB == 0 || a.TMDB == b.TMDB) &&
 		(a.TVDB == 0 || b.TVDB == 0 || a.TVDB == b.TVDB) &&
 		(a.IMDB == "" || b.IMDB == "" || a.IMDB == b.IMDB)
+}
+
+func sameEpisodeID(a, b core.IDs) bool {
+	return a.TMDB > 0 && a.TMDB == b.TMDB || a.TVDB > 0 && a.TVDB == b.TVDB || a.IMDB != "" && a.IMDB == b.IMDB
 }
 
 func orderedSeasonTitle(show *core.Title, order core.EpisodeOrder, row orderSeason) core.Title {

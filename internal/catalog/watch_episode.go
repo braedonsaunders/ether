@@ -8,14 +8,20 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-// WatchEpisode identifies a remote observation. Coordinates may only be used
-// without an identity match when the remote and selected numbering agree.
+var (
+	ErrWatchIdentityConflict  = errors.New("episode identifiers disagree")
+	ErrWatchIdentityAmbiguous = errors.New("episode evidence identifies several episodes")
+)
+
+// WatchEpisode identifies a remote observation. Its coordinates are not
+// evidence when a provider can renumber or replace episodes.
 type WatchEpisode struct {
 	IDs            core.IDs
 	PlexGUID       string
 	Title, AirDate string
 	Number         core.EpisodeNumber
 	Order          core.EpisodeOrder
+	VerifiedKey    core.RatingKey
 }
 
 type watchEpisodeBatchKey struct{}
@@ -90,8 +96,8 @@ func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, 
 }
 
 // MatchWatchEpisode joins remote evidence to the show's selected membership.
-// Refresh is for an explicit sync job, not an inventory or history read.
-func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, remote WatchEpisode, refresh bool) (core.RatingKey, error) {
+// It never fetches more data on a miss.
+func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, remote WatchEpisode, _ bool) (core.RatingKey, error) {
 	entry, err := c.watchEpisodeLayout(ctx, key)
 	if errors.Is(err, core.ErrNotFound) {
 		return 0, nil
@@ -99,93 +105,54 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 	if err != nil {
 		return 0, err
 	}
-	show, order := entry.show, entry.layout.Order
+	show := entry.show
 	remote.IDs = episodeIDsOnly(show.IDs, remote.IDs)
-	find := func() (core.RatingKey, error) {
-		var guidKey core.RatingKey
-		if remote.PlexGUID != "" {
-			if err := c.watchEpisodePlexKeys(ctx, key, &entry); err != nil {
-				return 0, err
-			}
-			guidKey = entry.plex[remote.PlexGUID]
-		}
-		var exact, sameNumber, byDateTitle core.RatingKey
-		var ambiguousDateTitle bool
-		remoteFacts := episodeFacts(core.IDs{}, remote.AirDate, remote.Title)
-		for _, ep := range entry.layout.Episodes {
-			ids := episodeIDsOnly(show.IDs, ep.IDs)
-			if !compatibleEpisodeIDs(ids, remote.IDs) {
-				continue
-			}
-			matchID := remote.IDs.TMDB > 0 && remote.IDs.TMDB == ids.TMDB ||
-				remote.IDs.TVDB > 0 && remote.IDs.TVDB == ids.TVDB ||
-				remote.IDs.IMDB != "" && remote.IDs.IMDB == ids.IMDB
-			if matchID && guidKey != 0 && guidKey != ep.Key {
-				return 0, nil
-			}
-			if matchID || guidKey != 0 && guidKey == ep.Key {
-				if exact != 0 && exact != ep.Key {
-					return 0, nil
-				}
-				exact = ep.Key
-			}
-			if ep.Season == remote.Number.Season && ep.Episode == remote.Number.Episode {
-				sameNumber = ep.Key
-			}
-			if len(remoteFacts) > 0 && !ep.AirDate.IsZero() && ep.AirDate.Format("2006-01-02") == remote.AirDate {
-				facts := episodeFacts(core.IDs{}, remote.AirDate, ep.Title)
-				if len(facts) > 0 && facts[0] == remoteFacts[0] {
-					ambiguousDateTitle = ambiguousDateTitle || byDateTitle != 0 && byDateTitle != ep.Key
-					byDateTitle = ep.Key
-				}
-			}
-		}
-		if exact != 0 || guidKey != 0 {
-			return exact, nil
-		}
-		if byDateTitle != 0 && !ambiguousDateTitle {
-			return byDateTitle, nil
-		}
-		if len(remoteFacts) > 0 {
-			return 0, nil
-		}
-		if order == remote.Order && remote.IDs == (core.IDs{}) && remote.PlexGUID == "" {
-			return sameNumber, nil
-		}
-		return 0, nil
-	}
-	match, err := find()
-	if err != nil || match != 0 || !refresh {
-		return match, err
-	}
-	ctx = core.WithMetadataRefresh(ctx)
-	if order == remote.Order || !providerLayout(show, order) {
-		ep, err := c.ResolveEpisodeAt(ctx, show.Key, remote.Number.Season, remote.Number.Episode)
-		if err != nil && !errors.Is(err, core.ErrNotFound) {
+	guidKey := remote.VerifiedKey
+	if remote.PlexGUID != "" {
+		if err := c.watchEpisodePlexKeys(ctx, key, &entry); err != nil {
 			return 0, err
 		}
-		if !ep.Key.Allocated() && ep.Key != 0 && order == tmdbAired &&
-			(remote.IDs.TVDB > 0 && ep.IDs.TVDB == 0 || remote.IDs.IMDB != "" && ep.IDs.IMDB == "") {
-			c.MaterializeEpisodeIDs(ctx, ep.Key)
+		if published := entry.plex[remote.PlexGUID]; published != 0 {
+			if guidKey != 0 && guidKey != published {
+				return 0, ErrWatchIdentityConflict
+			}
+			guidKey = published
 		}
-	} else if !watchLayoutComplete(entry.layout) &&
-		(remote.IDs != (core.IDs{}) || remote.PlexGUID != "" || remote.Title != "" && remote.AirDate != "") {
-		// Different numbering: an observed episode can live in any season.
-		// Only the sync retry path may fill this specific show's layout.
-		if _, err := c.HydrateEpisodeLayout(ctx, show.Key); err != nil {
-			return 0, err
+	}
+	var exact, byDateTitle core.RatingKey
+	complete := watchLayoutComplete(entry.layout)
+	facts := episodeFacts(core.IDs{}, remote.AirDate, remote.Title)
+	ambiguousDateTitle := false
+	for _, ep := range entry.layout.Episodes {
+		ids := episodeIDsOnly(show.IDs, ep.IDs)
+		hasID := sameEpisodeID(ids, remote.IDs)
+		if hasID || guidKey == ep.Key {
+			if !compatibleEpisodeIDs(ids, remote.IDs) || guidKey != 0 && guidKey != ep.Key {
+				return 0, ErrWatchIdentityConflict
+			}
+			if exact != 0 && exact != ep.Key {
+				return 0, ErrWatchIdentityAmbiguous
+			}
+			exact = ep.Key
 		}
-	} else {
-		return 0, nil
+		if complete && len(facts) > 0 && !ep.AirDate.IsZero() {
+			local := episodeFacts(core.IDs{}, ep.AirDate.Format("2006-01-02"), ep.Title)
+			if len(local) > 0 && local[0] == facts[0] {
+				if !compatibleEpisodeIDs(ids, remote.IDs) {
+					return 0, ErrWatchIdentityConflict
+				}
+				ambiguousDateTitle = ambiguousDateTitle || byDateTitle != 0
+				byDateTitle = ep.Key
+			}
+		}
 	}
-	if batch, ok := ctx.Value(watchEpisodeBatchKey{}).(map[core.RatingKey]watchEpisodeLayout); ok {
-		delete(batch, key)
+	if exact != 0 || guidKey != 0 {
+		return exact, nil
 	}
-	entry, err = c.watchEpisodeLayout(ctx, key)
-	if err != nil {
-		return 0, err
+	if ambiguousDateTitle {
+		return 0, ErrWatchIdentityAmbiguous
 	}
-	return find()
+	return byDateTitle, nil
 }
 
 func watchLayoutComplete(layout EpisodeLayout) bool {
@@ -193,7 +160,7 @@ func watchLayoutComplete(layout EpisodeLayout) bool {
 		return false
 	}
 	for season := range layout.Seasons {
-		if !layout.Complete[season] && season > 0 {
+		if !layout.Complete[season] {
 			return false
 		}
 	}

@@ -46,13 +46,17 @@ func (c *Client) matchEpisode(ctx context.Context, show, episode traktIDs, seaso
 	if key == 0 {
 		return 0, nil
 	}
-	return cat.MatchWatchEpisode(ctx, key, catalog.WatchEpisode{
+	matched, err := cat.MatchWatchEpisode(ctx, key, catalog.WatchEpisode{
 		IDs:    traktsEpisodeIDs(episode),
 		Number: core.EpisodeNumber{Season: season, Episode: number},
 		// Trakt's ordinary season numbering is only a fallback on the
 		// default aired mirror, never on a selected alternate layout.
 		Order: core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired},
 	}, refresh)
+	if errors.Is(err, catalog.ErrWatchIdentityConflict) || errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
+		return 0, nil
+	}
+	return matched, err
 }
 
 func (c *Client) progressEpisode(ctx context.Context, item progressItem, refresh bool) (*core.Title, error) {

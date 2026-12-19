@@ -16,7 +16,13 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 	if !ok {
 		return core.ErrNotAvailable
 	}
+	type snapshot struct {
+		header core.Title
+		rows   []core.Title
+	}
+	var snapshots []snapshot
 	seasons := make([]core.RatingKey, 0, len(details.Seasons))
+	seen := map[int64]bool{}
 	for _, season := range details.Seasons {
 		if !episodeKeyFits(season.SeasonNumber, 0) {
 			continue
@@ -28,13 +34,23 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 		if sd == nil || sd.ID != season.ID || sd.SeasonNumber != season.SeasonNumber {
 			return fmt.Errorf("catalog: invalid season details for %s", show.Key)
 		}
-		if err := c.storeSeasonDetails(ctx, &show, sd, true); err != nil {
-			return err
+		header, rows := c.canonicalSeasonTitles(&show, sd)
+		for _, row := range rows {
+			if seen[row.IDs.TMDB] {
+				return core.ErrMetadataIdentity
+			}
+			seen[row.IDs.TMDB] = true
 		}
+		snapshots = append(snapshots, snapshot{header, rows})
 		seasons = append(seasons, core.RatingKey(season.SeasonNumber))
 	}
 	opts := upsertOpts{browsable: c.meetsThreshold(show), detail: true, replaceMetadata: true}
 	if err := c.upsertItems(ctx, []upsertItem{{t: show, o: opts}}, func(ctx context.Context, tx *sql.Tx) error {
+		for _, s := range snapshots {
+			if err := c.writeCanonicalSeason(ctx, tx, &show, s.header, s.rows, upsertOpts{airDates: true, replaceMetadata: true}); err != nil {
+				return err
+			}
+		}
 		return c.removeMissingChildren(ctx, tx, show.Key, nil, seasons)
 	}); err != nil {
 		return err
@@ -43,10 +59,11 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 	return nil
 }
 
-// Remove provider rows withdrawn from a complete payload. Viewer and
-// release bindings live independently of these mirror rows.
+// Withdraw canonical membership, preserving the row for history and other orders.
 func (c *Catalog) removeMissingChildren(ctx context.Context, tx *sql.Tx, show core.RatingKey, season *int, keep []core.RatingKey) error {
-	q := `DELETE FROM catalog_titles WHERE show_key=? AND tmdb_id<>0 AND (type='season' AND key<3900000000000000 OR type='episode' AND key<5000000000000000)`
+	q := `INSERT INTO catalog_canonical_child(key,active) SELECT key,0 FROM catalog_titles
+ WHERE show_key=? AND manual_type='' AND (type='season' AND ` + canonicalSeason("catalog_titles") + `
+ OR type='episode' AND ` + canonicalEpisode("catalog_titles") + `)`
 	args := []any{int64(show)}
 	column := "season"
 	if season != nil {
@@ -59,35 +76,8 @@ func (c *Catalog) removeMissingChildren(ctx context.Context, tx *sql.Tx, show co
 		q += " AND " + predicate
 		args = append(args, values...)
 	}
-	rows, err := tx.QueryContext(ctx, q+" RETURNING key", args...)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var removed []core.RatingKey
-	for rows.Next() {
-		var key core.RatingKey
-		if err := rows.Scan(&key); err != nil {
-			return err
-		}
-		removed = append(removed, key)
-	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if err := rows.Close(); err != nil {
-		return err
-	}
-	if len(removed) == 0 {
-		return nil
-	}
-	where, values := c.keyMembership("key", false, removed)
-	for _, table := range []string{"catalog_genres", "catalog_countries", "catalog_studios", "catalog_keywords", "catalog_credits", "catalog_alt_titles", "catalog_release_names", "catalog_episode_release"} {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE "+where, values...); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, q+" ON CONFLICT(key) DO UPDATE SET active=0", args...)
+	return err
 }
 
 // TitleTreeArtwork reads only the named title and its stored descendants.

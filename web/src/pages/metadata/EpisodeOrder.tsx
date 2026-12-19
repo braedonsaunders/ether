@@ -367,7 +367,8 @@ function ShowOrderDrawer({
   const details =
     titleDetail.data && !titleDetail.data.manualType ? titleDetail.data.episodeOrder : undefined;
   const effectiveSource = details?.effective.source ?? show.episodeOrder?.effective.source;
-  const tmdbMode = Boolean(tmdbAvailable && effectiveSource === "tmdb");
+  const tmdbMode = Boolean(tmdbAvailable && (titleDetail.data?.tmdbId ?? show.tmdbId));
+  const releaseEnabled = !show.manualType && !titleDetail.data?.manualType;
 
   const groups = useAsync(
     (signal) =>
@@ -381,8 +382,8 @@ function ShowOrderDrawer({
   const releasePath = `/metadata/shows/${key}/release-numbering`;
   const releaseSaved = useAsync(
     (signal) =>
-      tmdbMode ? apiFetch<ReleasePreference>(releasePath, { signal }) : Promise.resolve(null),
-    [releasePath, tmdbMode],
+      releaseEnabled ? apiFetch<ReleasePreference>(releasePath, { signal }) : Promise.resolve(null),
+    [releasePath, releaseEnabled],
   );
   const [releasePref, setReleasePref] = useState<ReleasePreference>({
     mode: "automatic",
@@ -424,7 +425,7 @@ function ShowOrderDrawer({
   const sourceInvalid = Boolean(sourceValue && !sourceChosen);
 
   const releaseDirty = Boolean(
-    tmdbMode &&
+    releaseEnabled &&
     releaseSaved.data &&
     (releasePref.mode !== releaseSaved.data.mode ||
       releasePref.groupId !== releaseSaved.data.groupId),
@@ -524,10 +525,10 @@ function ShowOrderDrawer({
   const canSave = Boolean(
     !busy &&
     !sourceInvalid &&
-    ((tmdbMode && Boolean(defaultSaved.data)) || (details && sourceDirty)),
+    (releaseDirty || (tmdbMode && Boolean(defaultSaved.data)) || (details && sourceDirty)),
   );
   const showReset = Boolean((tmdbMode && defaultSaved.data) || details?.override);
-  const showFooter = Boolean(details || (tmdbMode && defaultSaved.data));
+  const showFooter = Boolean(details || releaseSaved.data || (tmdbMode && defaultSaved.data));
 
   return (
     <Drawer
@@ -577,14 +578,7 @@ function ShowOrderDrawer({
           <ErrorPanel error={titleDetail.error} onRetry={() => void titleDetail.reload()} />
         ) : null}
 
-        {tmdbMode ? (
-          groups.error ? (
-            <ErrorPanel error={groups.error} onRetry={() => void groups.reload()} />
-          ) : groups.loading && !groups.data ? (
-            <div className="py-10 text-center">
-              <Spinner size={20} label={t("Loading episode orders")} />
-            </div>
-          ) : (
+        {releaseEnabled ? (
             <div className={details ? "space-y-6 border-t border-border pt-5" : "space-y-6"}>
               <section className="space-y-3" aria-label={t("Release numbering")}>
                 <label htmlFor="release-numbering" className="block text-sm font-semibold text-fg">
@@ -619,7 +613,13 @@ function ShowOrderDrawer({
                     }}
                   >
                     <option value="automatic">{t("Automatic")}</option>
-                    <option value="tmdb">{t("TMDB as shown")}</option>
+                    {tmdbMode || releasePref.mode === "tmdb" ? (
+                      <option value="tmdb">{t("TMDB as shown")}</option>
+                    ) : null}
+                    {releasePref.mode === "group" &&
+                    !groups.data?.some((group) => group.id === releasePref.groupId) ? (
+                      <option value={`group:${releasePref.groupId}`}>{releasePref.groupId}</option>
+                    ) : null}
                     {(groups.data ?? []).map((g) => (
                       <option key={g.id} value={`group:${g.id}`}>
                         {g.name}
@@ -628,7 +628,21 @@ function ShowOrderDrawer({
                   </Select>
                 )}
               </section>
+            </div>
+        ) : null}
 
+        {tmdbMode ? (
+          groups.error ? (
+            <ErrorPanel error={groups.error} onRetry={() => void groups.reload()} />
+          ) : groups.loading && !groups.data ? (
+            <Spinner size={20} label={t("Loading episode orders")} />
+          ) : (
+            <div className="space-y-6">
+              {effectiveSource !== "tmdb" ? (
+                <p className="text-xs text-fg-muted">
+                  {t("Viewer overrides apply to TMDB-ordered shows.")}
+                </p>
+              ) : null}
               <section
                 className="space-y-4 border-t border-border pt-5"
                 aria-label={t("Default order")}
