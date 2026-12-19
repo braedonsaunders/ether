@@ -147,6 +147,9 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err != nil {
 			return err
 		}
+		if j.KeepID != d.KeepID || j.TitleKey != d.TitleKey {
+			return ErrStale
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT revision FROM keep_bindings WHERE keep_id=? AND title_key=?`+lock, j.KeepID, j.TitleKey).Scan(&binding); err != nil {
 			return err
 		}
@@ -154,8 +157,7 @@ func (s *Store) BeginDispatch(ctx context.Context, d Dispatch) (Dispatch, error)
 		if err != nil {
 			return err
 		}
-		if j.KeepID != d.KeepID || j.TitleKey != d.TitleKey || j.Status != JobRunning || j.OwnerNode != d.Node || ms(j.LeaseUntil) <= ms(at) ||
-			j.KeepRevision != settings || j.BindingRevision != binding {
+		if j.Status != JobRunning || j.OwnerNode != d.Node || ms(j.LeaseUntil) <= ms(at) || j.KeepRevision != settings || j.BindingRevision != binding {
 			return ErrStale
 		}
 		var reserved int
@@ -224,7 +226,11 @@ func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, 
 // to go to and its exact file IDs. It does not depend on the title still
 // being kept. The item cannot change once recorded, a queued dispatch
 // has no item to select on, and at most MaxSelections selections are
-// recorded across restarts.
+// recorded across restarts. It is fenced as BeginDispatch is, by the
+// leadership of this view (AsLeader), not the epoch the row was begun
+// under: epoch 0 only while no node leads. The database time that stamps
+// the row is read after the leadership lock. Whether the job's lease and
+// settings still allow the selection is the caller's to check.
 func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fileIDs []string) (Dispatch, error) {
 	if itemID == "" || len(fileIDs) == 0 || slices.Contains(fileIDs, "") {
 		return Dispatch{}, fmt.Errorf("keep: invalid selection")
@@ -244,6 +250,9 @@ func (s *Store) BindSelection(ctx context.Context, dispatchID, itemID string, fi
 		}
 		if d.SelectCount >= MaxSelections {
 			return ErrSelectionsSpent
+		}
+		if err := dispatchLeader(ctx, tx, s.pool, s.leader, s.epoch); err != nil {
+			return err
 		}
 		at, err := s.WithTx(tx).DatabaseTime(ctx)
 		if err != nil {

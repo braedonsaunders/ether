@@ -716,3 +716,263 @@ func TestDispatchPlans(t *testing.T) {
 		}
 	}
 }
+
+// countingClock is the test's database clock, counting its reads.
+type countingClock struct {
+	c  *testClock
+	mu sync.Mutex
+	n  int
+}
+
+func (k *countingClock) database(ctx context.Context) (time.Time, error) {
+	k.mu.Lock()
+	k.n++
+	k.mu.Unlock()
+	return k.c.database(ctx)
+}
+
+func (k *countingClock) reset() { k.mu.Lock(); k.n = 0; k.mu.Unlock() }
+
+func (k *countingClock) reads() int { k.mu.Lock(); defer k.mu.Unlock(); return k.n }
+
+// dispatchRow reads a dispatch through q, which may be the caller's open
+// transaction.
+func dispatchRow(t *testing.T, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, id string) Dispatch {
+	t.Helper()
+	return must(scanDispatch(q.QueryRowContext(t.Context(), `SELECT `+dispatchColumns+` FROM keep_dispatches WHERE dispatch_id=?`, id)))
+}
+
+// The rule for every durable gate written right before Keep sends to a
+// provider (BeginDispatch before an add, BindSelection before a file
+// selection): the store view's own leadership fences it the same way. An
+// AsLeader view passes only while its node holds its epoch; a plain view
+// (epoch 0) passes only while no node leads. A refused gate leaves nothing:
+// BeginDispatch's row goes with its transaction (its insert comes before
+// the fence, in the lock order), and BindSelection changes nothing even
+// inside the refused transaction before it rolls back. BindSelection runs
+// after an Unkeep: it does not need the title kept.
+func TestDispatchGatesLeaderFence(t *testing.T) {
+	gates := []string{"BeginDispatch", "BindSelection"}
+	for _, tc := range []struct {
+		name   string
+		leader string // the cluster_leader node at epoch 2, "" for none
+		view   func(*Store) *Store
+		want   error
+	}{
+		{"no leader, plain view", "", nil, nil},
+		{"a leader, plain view", "a", nil, ErrNotLeader},
+		{"another node leads, plain view", "b", nil, ErrNotLeader},
+		{"the current epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 2) }, nil},
+		{"an old epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 1) }, ErrNotLeader},
+		{"a later epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 3) }, ErrNotLeader},
+		{"another node at the current epoch", "b", func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+		{"no leader, an AsLeader view", "", func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+	} {
+		for _, gate := range gates {
+			t.Run(gate+"/"+tc.name, func(t *testing.T) {
+				s, db, clock := newTestStore(t)
+				ctx := t.Context()
+				j := runningJob(t, s, clock, 1)
+				var begun Dispatch
+				if gate == "BindSelection" {
+					begun = must(s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
+					must(s.RemoveReason(ctx, j.KeepID, owner))
+				}
+				if tc.leader != "" {
+					must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,2,?,0)`, tc.leader))
+				}
+				v := s
+				if tc.view != nil {
+					v = tc.view(s)
+				}
+				clock.db = clock.db.Add(time.Second)
+				if gate == "BeginDispatch" {
+					_, err := v.BeginDispatch(ctx, dispatchFor(j, "acct", hashA))
+					if !errors.Is(err, tc.want) || tc.want == nil && err != nil {
+						t.Fatalf("got %v, want %v", err, tc.want)
+					}
+					var rows int
+					check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_dispatches`).Scan(&rows))
+					if rows != map[bool]int{true: 1, false: 0}[tc.want == nil] {
+						t.Fatalf("%d rows after %v", rows, err)
+					}
+					return
+				}
+				tx := must(db.BeginTx(ctx, nil))
+				defer tx.Rollback()
+				_, err := v.WithTx(tx).BindSelection(ctx, begun.ID, "ITEM1", []string{"1"})
+				if !errors.Is(err, tc.want) || tc.want == nil && err != nil {
+					t.Fatalf("got %v, want %v", err, tc.want)
+				}
+				got := dispatchRow(t, tx, begun.ID)
+				if tc.want == nil && (got.SelectCount != 1 || got.ItemID != "ITEM1" || got.State != DispatchSelecting || !got.UpdatedAt.Equal(clock.db)) ||
+					tc.want != nil && fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", begun) {
+					t.Fatalf("row %+v after %v\nbegun %+v", got, err, begun)
+				}
+			})
+		}
+	}
+}
+
+// A leader deposed after BeginDispatch records no selection: through the
+// view of the epoch the add began under, BindSelection is refused before
+// it reads the database time, and the row is unchanged inside the refused
+// transaction itself. The successor's view records it, whatever epoch the
+// row was begun under, on the same node or another.
+func TestBindSelectionDeposedLeader(t *testing.T) {
+	for _, next := range []string{"a", "b"} {
+		t.Run("successor "+next, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			reads := &countingClock{c: clock}
+			s.SetDatabaseClock(reads.database)
+			j := runningJob(t, s, clock, 1)
+			must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,1,'a',0)`))
+			old := s.AsLeader("a", 1)
+			d := must(old.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
+			if d.Epoch != 1 {
+				t.Fatalf("begun under epoch %d", d.Epoch)
+			}
+			must(db.ExecContext(ctx, `UPDATE cluster_leader SET epoch=2,node_id=? WHERE id=1`, next))
+			clock.db = clock.db.Add(time.Second)
+			tx := must(db.BeginTx(ctx, nil))
+			defer tx.Rollback()
+			reads.reset()
+			if _, err := old.WithTx(tx).BindSelection(ctx, d.ID, "ITEM1", []string{"3", "1"}); !errors.Is(err, ErrNotLeader) {
+				t.Fatalf("deposed leader: %v", err)
+			}
+			if n := reads.reads(); n != 0 {
+				t.Fatalf("database time read %d times by a refused selection", n)
+			}
+			if got := dispatchRow(t, tx, d.ID); fmt.Sprintf("%+v", got) != fmt.Sprintf("%+v", d) {
+				t.Fatalf("row changed by a deposed leader:\n%+v\nwas %+v", got, d)
+			}
+			check(t, tx.Rollback())
+			got, err := s.AsLeader(next, 2).BindSelection(ctx, d.ID, "ITEM1", []string{"3", "1"})
+			if err != nil {
+				t.Fatalf("successor: %v", err)
+			}
+			if got.SelectCount != 1 || got.ItemID != "ITEM1" || !slices.Equal(got.Selected, []string{"3", "1"}) || got.State != DispatchSelecting ||
+				!got.UpdatedAt.Equal(clock.db) || got.Epoch != 1 || got.Node != "a" {
+				t.Fatalf("successor's selection %+v", got)
+			}
+		})
+	}
+}
+
+// BindSelection reads the time that stamps the row after the leadership
+// lock: while another writer holds the leadership row it waits, and the
+// row carries the database time after the wait.
+func TestBindSelectionTimeAfterLeaderWait(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("PostgreSQL: SQLite serializes writers before the selection")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	var mu sync.Mutex
+	now := testEpoch
+	s := NewStore(db, func() time.Time { return testEpoch })
+	s.SetDatabaseClock(func(context.Context) (time.Time, error) { mu.Lock(); defer mu.Unlock(); return now, nil })
+	clock := &testClock{t: testEpoch, db: testEpoch}
+	j := runningJob(t, s, clock, 1)
+	must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,2,'a',0)`))
+	leader := s.AsLeader("a", 2)
+	d := must(leader.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
+	first := must(db.BeginTx(ctx, nil))
+	defer first.Rollback()
+	must(first.ExecContext(ctx, `SELECT 1 FROM cluster_leader WHERE id=1 FOR UPDATE`))
+	second := must(db.BeginTx(ctx, nil))
+	defer second.Rollback()
+	var pid int
+	check(t, second.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+	type result struct {
+		d   Dispatch
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		d, err := leader.WithTx(second).BindSelection(ctx, d.ID, "ITEM1", []string{"1"})
+		done <- result{d, err}
+	}()
+	for waiting := false; !waiting; {
+		select {
+		case got := <-done:
+			t.Fatalf("the selection did not wait on the leadership row: %+v, %v", got.d, got.err)
+		default:
+			check(t, first.QueryRowContext(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids(CAST(? AS INTEGER)))", pid).Scan(&waiting))
+		}
+	}
+	mu.Lock()
+	now = testEpoch.Add(30 * time.Second)
+	mu.Unlock()
+	check(t, first.Rollback())
+	got := <-done
+	if got.err != nil {
+		t.Fatalf("selection: %v", got.err)
+	}
+	check(t, second.Commit())
+	if got.d.SelectCount != 1 || !got.d.UpdatedAt.Equal(testEpoch.Add(30*time.Second)) {
+		t.Fatalf("stamped %v, count %d", got.d.UpdatedAt, got.d.SelectCount)
+	}
+}
+
+// BeginDispatch refuses a dispatch whose job belongs to another title as
+// soon as it has read the job: before it locks that job's binding or reads
+// the database time, and with no row written. On PostgreSQL it does not
+// wait on the binding another writer holds.
+func TestBeginDispatchIdentityFirst(t *testing.T) {
+	s, db, clock := newTestStore(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	reads := &countingClock{c: clock}
+	s.SetDatabaseClock(reads.database)
+	j := runningJob(t, s, clock, 1)
+	d := dispatchFor(j, "acct", hashA)
+	d.TitleKey++
+	var err error
+	reads.reset()
+	if store.DialectOf(db) == store.Postgres {
+		first := must(db.BeginTx(ctx, nil))
+		defer first.Rollback()
+		must(first.ExecContext(ctx, `SELECT 1 FROM keep_bindings WHERE keep_id=? AND title_key=? FOR UPDATE`, j.KeepID, j.TitleKey))
+		second := must(db.BeginTx(ctx, nil))
+		defer second.Rollback()
+		var pid int
+		check(t, second.QueryRowContext(ctx, "SELECT pg_backend_pid()").Scan(&pid))
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.WithTx(second).BeginDispatch(ctx, d)
+			done <- err
+		}()
+		for waiting, finished := false, false; !finished; {
+			select {
+			case err = <-done:
+				finished = true
+			default:
+				check(t, first.QueryRowContext(ctx, "SELECT pg_backend_pid() = ANY(pg_blocking_pids(CAST(? AS INTEGER)))", pid).Scan(&waiting))
+				if waiting {
+					check(t, first.Rollback())
+					<-done
+					t.Fatal("waited on the binding of another title's job")
+				}
+			}
+		}
+		check(t, second.Rollback())
+	} else {
+		_, err = s.BeginDispatch(ctx, d)
+	}
+	if !errors.Is(err, ErrStale) {
+		t.Fatalf("got %v, want %v", err, ErrStale)
+	}
+	if n := reads.reads(); n != 0 {
+		t.Fatalf("database time read %d times before the refusal", n)
+	}
+	var rows int
+	check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_dispatches`).Scan(&rows))
+	if rows != 0 {
+		t.Fatalf("%d rows", rows)
+	}
+}
