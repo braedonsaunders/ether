@@ -415,6 +415,10 @@ func (k *kindMediaSource) SetPlaybackRate(bytesPerSecond int64) {
 		ps.SetPlaybackRate(bytesPerSecond)
 	}
 }
+func (k *kindMediaSource) SetReadAheadGoal(from, end int64) bool {
+	gs, ok := k.inner.(core.ReadAheadGoalSetter)
+	return ok && gs.SetReadAheadGoal(from, end)
+}
 func (k *kindMediaSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := k.inner.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)
