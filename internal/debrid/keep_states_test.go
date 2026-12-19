@@ -68,9 +68,8 @@ func TestKeepInventoryStates(t *testing.T) {
 				// A TorBox stall can recover: the row is followed as pending.
 				cases = append(cases, rowCase{"stalled", testHash, `"stalled (no seeds)"`, true, false, false})
 			case "DebridLink":
-				// A row with no progress is unknown, as before: no end is
-				// documented for it, so it never holds a title as moving.
-				cases = append(cases, rowCase{"zero", testHash, `"status":4,"downloadPercent":0`, false, true, true})
+				// A row at 0% is moving, not unknown.
+				cases = append(cases, rowCase{"zero", testHash, `"status":4,"downloadPercent":0`, true, false, false})
 			case "Offcloud":
 				// An Offcloud stall is failed, as before: no end is documented.
 				cases = append(cases, rowCase{"stalled", testHash, "stalled", false, true, false})
