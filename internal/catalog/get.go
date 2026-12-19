@@ -466,6 +466,7 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		items = append(items, upsertItem{t: season, o: upsertOpts{airDates: true}})
 		keep = append(keep, core.RatingKey(season.Season))
 	}
+	queueOrder := ctx.Value(orderJobKey{}) == nil && !publishedMetadata(ctx)
 	if err := c.upsertItems(ctx, items, func(ctx context.Context, tx *sql.Tx) error {
 		if err := c.fenceOrderJob(ctx, tx); err != nil {
 			return err
@@ -484,15 +485,30 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		if err := writeCanonicalManifest(ctx, tx, t.Key, c.now().Unix()); err != nil {
 			return err
 		}
-		return writeOrderSelection(ctx, tx, t.Key, tmdbAired)
+		if err := writeOrderSelection(ctx, tx, t.Key, tmdbAired); err != nil {
+			return err
+		}
+		if queueOrder {
+			return c.RecordOrderPublication(ctx, tx, t.Key)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if err := c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true}, extra...); err != nil {
-		return err
+	if queueOrder {
+		c.WakeOrderPublication()
 	}
-	if ctx.Value(orderJobKey{}) == nil && !publishedMetadata(ctx) {
-		return c.QueueOrderPublication(ctx, t.Key)
+	signalHydrationPublication(ctx)
+	for _, e := range extra {
+		if e != nil {
+			var after []func(context.Context, *sql.Tx) error
+			if e.after != nil {
+				after = append(after, e.after)
+			}
+			if err := c.upsertSummaryChunks(ctx, e.items, after...); err != nil && ctx.Err() == nil {
+				c.log.Debug("catalog: show recommendations not stored", "err", err)
+			}
+		}
 	}
 	return nil
 }

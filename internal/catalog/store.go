@@ -1283,9 +1283,10 @@ func (c *Catalog) upsertSummaryChunks(ctx context.Context, items []upsertItem, a
 
 // upsertItem is one title and its write options.
 type upsertItem struct {
-	t         core.Title
-	o         upsertOpts
-	committed func(core.Title, refreshOutcome, bool)
+	t          core.Title
+	o          upsertOpts
+	committed  func(core.Title, refreshOutcome, bool)
+	orderDelta bool
 }
 
 // upsertItems stores items in one transaction, each with its own options,
@@ -1361,7 +1362,9 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			return err
 		}
 	}
+	var queuedOrder bool
 	err := c.runWriteChunkWithOptions(ctx, txOpts, func(ctx context.Context, tx *sql.Tx) error {
+		queuedOrder = false
 		if postgres {
 			if err := lockUpsertShows(ctx, tx, items, aliasLocks); err != nil {
 				return err
@@ -1534,6 +1537,19 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 				return err
 			}
 		}
+		var orderShows []core.RatingKey
+		for i, item := range items {
+			if item.orderDelta && item.t.Type == core.TypeShow &&
+				(outcomes[i] != refreshUnchanged || changed[i] || core.MetadataRefreshRequested(ctx)) {
+				orderShows = append(orderShows, item.t.Key)
+			}
+		}
+		if len(orderShows) != 0 {
+			if err := c.RecordOrderPublication(ctx, tx, orderShows...); err != nil {
+				return err
+			}
+			queuedOrder = true
+		}
 		aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
 		if err != nil {
 			return err
@@ -1552,6 +1568,9 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 	})
 	if err != nil {
 		return err
+	}
+	if queuedOrder {
+		c.WakeOrderPublication()
 	}
 	for i, it := range items {
 		if it.committed != nil {
