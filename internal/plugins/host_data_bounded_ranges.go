@@ -156,7 +156,7 @@ func (h *host) withStagedCacheRange(
 		transferred, err = h.downloadCacheRanges(ctx, attempt, partial, remote, span.start, connections, req.Resume, opts, nil, nil)
 	case partial.Size() < local.ContentLength:
 		if err = wasm.ChargeUnits(ctx, wasm.FetchManyUnitsPerRequest); err == nil {
-			err = partial.Reserve(local.ContentLength)
+			err = partial.ReserveContext(ctx, local.ContentLength)
 		}
 		if err == nil {
 			transferred, err = h.fetchCacheRange(ctx, attempt, partial, remote, -1, span.start+partial.Size(), span.end, opts)

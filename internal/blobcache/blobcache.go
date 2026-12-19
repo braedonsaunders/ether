@@ -1158,7 +1158,7 @@ func (n *Namespace) LookupKey(key string) (Ref, bool) {
 		n.mu.Unlock()
 		return "", false
 	}
-	if !e.Retained && n.expiredAtLocked(n.keyCreated[key], now) {
+	if n.pendingBlobs[h] || (!e.Retained && n.expiredAtLocked(n.keyCreated[key], now)) {
 		n.mu.Unlock()
 		return "", false
 	}
@@ -1358,6 +1358,9 @@ func verifiedBlobTarget(ctx context.Context, path string, size int64, digest str
 		return nil, err
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1519,7 +1522,10 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 	n.mu.Lock()
 	if n.pendingBlobs[hash] {
 		n.mu.Unlock()
-		return nil, ErrFileInUse
+		if recordAccess && n.cache.debugOn(context.Background()) {
+			n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "evicting")
+		}
+		return nil, ErrNotFound
 	}
 	e := n.blobs[hash]
 	if e == nil {
@@ -1542,17 +1548,33 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 		}
 		return nil, ErrNotFound
 	}
+	var lease *os.File
+	if n.cache.options.Shared {
+		lease, err = n.lease("read", hash, false)
+		if err != nil {
+			n.mu.Unlock()
+			if errors.Is(err, ErrFileInUse) {
+				if recordAccess && n.cache.debugOn(context.Background()) {
+					n.cache.logger.Debug("blobcache: miss", "namespace_hash", blobKeyHash(n.key), "ref", ref, "reason", "evicting")
+				}
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+	}
 	path := n.blobPath(hash)
 	f, err := os.Open(path)
 	if err == nil {
 		info, statErr := f.Stat()
 		if statErr != nil {
 			f.Close()
+			n.releaseLeaseLocked("read", hash, lease)
 			n.mu.Unlock()
 			return nil, statErr
 		}
 		if !matchesBlobFile(info, e.Size) {
 			f.Close()
+			n.releaseLeaseLocked("read", hash, lease)
 			if e.Retained {
 				n.mu.Unlock()
 				return nil, fmt.Errorf("blobcache: invalid retained file %s", ref)
@@ -1568,6 +1590,7 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 		}
 	}
 	if err != nil {
+		n.releaseLeaseLocked("read", hash, lease)
 		if recordAccess && errors.Is(err, fs.ErrNotExist) && !n.isOpenLocked(hash) {
 			n.dropEntryLocked(hash)
 			n.dirty = true
@@ -1583,15 +1606,6 @@ func (n *Namespace) openGuarded(ref Ref, recordAccess bool) (ByteSource, error) 
 			return nil, ErrNotFound
 		}
 		return nil, err
-	}
-	var lease *os.File
-	if n.cache.options.Shared {
-		lease, err = n.lease("read", hash, false)
-		if err != nil {
-			f.Close()
-			n.mu.Unlock()
-			return nil, err
-		}
 	}
 	n.openCounts[hash]++
 	if recordAccess {

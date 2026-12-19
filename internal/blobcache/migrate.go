@@ -117,7 +117,7 @@ func (n *Namespace) importFile(ctx context.Context, root *os.Root, path, h strin
 		}
 	}
 	n.mu.Lock()
-	indexed := n.blobs[h] != nil
+	indexed := n.blobs[h] != nil && !n.pendingBlobs[h]
 	n.mu.Unlock()
 	var verified os.FileInfo
 	if indexed {
@@ -220,7 +220,7 @@ func (n *Namespace) mergeAliasesLocked(ctx context.Context, entry *blobEntry, ke
 		if err != nil {
 			return err
 		}
-		defer lease.Close()
+		defer n.releaseLeaseLocked("read", entry.Hash, lease)
 	}
 	type aliasState struct {
 		hash    string
@@ -234,7 +234,7 @@ func (n *Namespace) mergeAliasesLocked(ctx context.Context, entry *blobEntry, ke
 			continue
 		}
 		if other := n.blobs[hash]; other != nil && (other.Retained || !n.expiredAtLocked(n.keyCreated[key], now)) {
-			verified, err := verifiedBlobTarget(ctx, n.blobPath(hash), other.Size, hash)
+			verified, err := n.verifyOtherLocked(ctx, hash, other.Size)
 			if err != nil {
 				return err
 			}
@@ -271,6 +271,23 @@ func (n *Namespace) mergeAliasesLocked(ctx context.Context, entry *blobEntry, ke
 		return err
 	}
 	return nil
+}
+
+func (n *Namespace) verifyOtherLocked(ctx context.Context, hash string, size int64) (os.FileInfo, error) {
+	if n.pendingBlobs[hash] {
+		return nil, nil
+	}
+	if n.cache.options.Shared {
+		lease, err := n.lease("read", hash, false)
+		if errors.Is(err, ErrFileInUse) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		defer n.releaseLeaseLocked("read", hash, lease)
+	}
+	return verifiedBlobTarget(ctx, n.blobPath(hash), size, hash)
 }
 
 func (n *Namespace) restoreAliasLocked(key, hash string, created int64) {

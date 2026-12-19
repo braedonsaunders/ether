@@ -197,7 +197,7 @@ func (h *host) downloadCacheRanges(
 	if err := wasm.ChargeUnits(ctx, pending*wasm.FetchManyUnitsPerRequest); err != nil {
 		return 0, err
 	}
-	if err := partial.Reserve(saved.ContentLength); err != nil {
+	if err := partial.ReserveContext(ctx, saved.ContentLength); err != nil {
 		return 0, err
 	}
 

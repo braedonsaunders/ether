@@ -493,3 +493,226 @@ func TestSharedLookupKeepsUnsavedLocalIndex(t *testing.T) {
 		t.Fatalf("unsaved local index entry dropped (kept=%v dirty=%v)", kept, dirty)
 	}
 }
+
+func TestSharedAllocationLockReopensAfterNilOrStaleFD(t *testing.T) {
+	dir := t.TempDir()
+	c := sharedFileStore(t, dir, 1<<20)
+	ns := c.Namespace("games", Quota{})
+
+	// Simulate an unlockFile failure having closed and cleared c.allocationFile.
+	c.poolMu.Lock()
+	if c.allocationFile == nil {
+		c.poolMu.Unlock()
+		t.Fatal("expected initial allocationFile")
+	}
+	_ = c.allocationFile.Close()
+	c.allocationFile = nil
+	c.poolMu.Unlock()
+
+	if _, err := ns.Put(context.Background(), "disc", strings.NewReader("data"), 4); err != nil {
+		t.Fatalf("Put after nil allocationFile: %v", err)
+	}
+
+	// Simulate a stale/broken fd after a shared mount reconnect without niling allocationFile.
+	c.poolMu.Lock()
+	if c.allocationFile == nil {
+		c.poolMu.Unlock()
+		t.Fatal("expected reopened allocationFile")
+	}
+	_ = c.allocationFile.Close()
+	c.poolMu.Unlock()
+
+	if u, r, err := c.FileUsage(); err != nil || u != 4 || r != 0 {
+		t.Fatalf("FileUsage after stale allocationFile = (%d, %d, %v), want (4, 0, nil)", u, r, err)
+	}
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := c.lockPool(context.Background()); !errors.Is(err, ErrClosed) {
+		t.Fatalf("lockPool after Close = %v, want ErrClosed", err)
+	}
+}
+
+func TestOpenMapsPendingAndExclusiveEvictionLeaseToNotFound(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	a, b := sharedFileStore(t, dir, 1<<20), sharedFileStore(t, dir, 1<<20)
+	a.BindPluginLibrary("plugin", "games")
+	b.BindPluginLibrary("plugin", "games")
+	_, openA, _ := a.HostBackends(nil)
+	_, openB, _ := b.HostBackends(nil)
+
+	nsA := a.Namespace("games", Quota{})
+	nsB := b.Namespace("games", Quota{})
+	ref, err := nsA.Put(ctx, "disc.iso", strings.NewReader("payload"), 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, _ := ref.Hash()
+
+	// Local pending eviction must surface as a cache miss rather than ErrFileInUse.
+	nsA.mu.Lock()
+	if nsA.pendingBlobs == nil {
+		nsA.pendingBlobs = make(map[string]bool)
+	}
+	nsA.pendingBlobs[hash] = true
+	nsA.mu.Unlock()
+
+	if _, ok := nsA.LookupKey("disc.iso"); ok {
+		t.Fatal("LookupKey succeeded while blob was pending unlink")
+	}
+	if _, err := nsA.Open(ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Open during pending unlink = %v, want ErrNotFound", err)
+	}
+	if _, err := openA(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cacheOpen during pending unlink = %v, want ErrNotFound", err)
+	}
+	if _, err := a.OpenPluginBlobForStat(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("OpenPluginBlobForStat during pending unlink = %v, want ErrNotFound", err)
+	}
+
+	nsA.mu.Lock()
+	delete(nsA.pendingBlobs, hash)
+	nsA.mu.Unlock()
+
+	// Remote exclusive eviction lease must surface as ErrNotFound before opening the body.
+	evictLease, err := nsA.lease("read", hash, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nsB.Open(ref); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("Open against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	if _, err := openB(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("cacheOpen against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	if _, err := b.OpenPluginBlobForStat(ctx, "plugin", string(ref)); !errors.Is(err, ErrNotFound) {
+		evictLease.Close()
+		t.Fatalf("OpenPluginBlobForStat against exclusive eviction lease = %v, want ErrNotFound", err)
+	}
+	evictLease.Close()
+	_ = os.Remove(nsA.leasePath("read", hash))
+
+	// A missing body on disk must release the tentative read lease before dropping the stale entry.
+	if err := os.Remove(nsB.blobPath(hash)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := nsB.Open(ref); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Open missing file = %v, want ErrNotFound", err)
+	}
+	if u, _, err := b.FileUsage(); err != nil || u != 0 {
+		t.Fatalf("FileUsage after healing missing file = (%d, %v), want (0, nil)", u, err)
+	}
+	if _, err := os.Stat(nsB.leasePath("read", hash)); !os.IsNotExist(err) {
+		t.Fatalf("stale read lease survived failed Open: %v", err)
+	}
+}
+
+func TestEvictionPassesStopOnZeroProgressAndHonorContext(t *testing.T) {
+	calls := 0
+	var c *Cache
+	var ns *Namespace
+	var victimHash string
+
+	c, err := Open(t.TempDir(), Options{
+		Unified:      true,
+		SweepPeriod:  -1,
+		PoolCapacity: func() int64 { return 100 },
+		MakeFileRoom: func(accounted, _, additional int64, candidates segcache.FileCandidates) error {
+			if accounted+additional <= 100 {
+				return nil
+			}
+			calls++
+			list, err := candidates()
+			if err != nil {
+				return err
+			}
+			for _, cand := range list {
+				if _, err := cand.Evict(); err != nil {
+					return err
+				}
+			}
+			if victimHash != "" {
+				ns.mu.Lock()
+				ns.dropEntryLocked(victimHash)
+				ns.mu.Unlock()
+			}
+			return segcache.ErrFileUnlinkPending
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ns = c.Namespace("games", Quota{})
+	ref, err := ns.Put(context.Background(), "victim", strings.NewReader("0123456789"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimHash, _ = ref.Hash()
+	calls = 0
+
+	if err := c.WithAllocation(func(accounted int64, unwritten int64, candidates segcache.FileCandidates) error {
+		return c.options.MakeFileRoom(accounted, unwritten, 95, candidates)
+	}); !errors.Is(err, segcache.ErrPoolFull) {
+		t.Fatalf("WithAllocation zero-progress = %v, want ErrPoolFull", err)
+	}
+	if calls != 1 {
+		t.Fatalf("WithAllocation MakeFileRoom calls = %d, want 1", calls)
+	}
+
+	ref2, err := ns.Put(context.Background(), "victim2", strings.NewReader("9876543210"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	victimHash, _ = ref2.Hash()
+	calls = 0
+
+	p, err := ns.OpenPartial(context.Background(), "next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.Close()
+	if err := p.Reserve(95); !errors.Is(err, ErrQuotaFull) {
+		t.Fatalf("Reserve zero-progress = %v, want ErrQuotaFull", err)
+	}
+	if calls != 1 {
+		t.Fatalf("Reserve MakeFileRoom calls = %d, want 1", calls)
+	}
+
+	// Verify caller context bounds pool lock acquisition across WithAllocationContext, ReserveContext, and ensureSpace.
+	sharedDir := t.TempDir()
+	sc := sharedFileStore(t, sharedDir, 100)
+	sns := sc.Namespace("games", Quota{})
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	pCanceled, err := sns.OpenPartial(canceledCtx, "stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pCanceled.Close()
+
+	lockFile, err := os.OpenFile(filepath.Join(sharedDir, ".allocation.lock"), os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockFile.Close()
+	if ok, err := tryFileLock(lockFile, true); err != nil || !ok {
+		t.Fatalf("tryFileLock = (%v, %v)", ok, err)
+	}
+	cancel()
+
+	if err := sc.WithAllocationContext(canceledCtx, func(int64, int64, segcache.FileCandidates) error { return nil }); !errors.Is(err, context.Canceled) {
+		t.Fatalf("WithAllocationContext(canceled) = %v, want context.Canceled", err)
+	}
+	if err := pCanceled.ReserveContext(canceledCtx, 10); !errors.Is(err, context.Canceled) {
+		t.Fatalf("ReserveContext(canceled) = %v, want context.Canceled", err)
+	}
+	if _, err := pCanceled.Write([]byte("abc")); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Write/ensureSpace(canceled) = %v, want context.Canceled", err)
+	}
+	lockFile.Close()
+}

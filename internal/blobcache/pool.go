@@ -34,7 +34,36 @@ type FileInfo struct {
 	Retained   bool
 }
 
+func (c *Cache) isClosed() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	return closed
+}
+
+func (c *Cache) openAllocationFileLocked() (*os.File, error) {
+	f, err := os.OpenFile(filepath.Join(c.dir, ".allocation.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return nil, err
+	}
+	c.allocationFile = f
+	return f, nil
+}
+
+func (c *Cache) dropAllocationFileLocked(f *os.File) {
+	_ = f.Close()
+	if c.allocationFile == f {
+		c.allocationFile = nil
+	}
+}
+
 func (c *Cache) lockPool(ctx context.Context) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if !c.options.Unified && !c.options.Shared {
 		return func() {}, nil
 	}
@@ -47,10 +76,20 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 	if !c.options.Shared {
 		return c.poolMu.Unlock, nil
 	}
-	f := c.allocationFile
-	if f == nil {
+	if c.isClosed() {
 		c.poolMu.Unlock()
 		return nil, ErrClosed
+	}
+	f := c.allocationFile
+	fresh := false
+	if f == nil {
+		var err error
+		f, err = c.openAllocationFileLocked()
+		if err != nil {
+			c.poolMu.Unlock()
+			return nil, err
+		}
+		fresh = true
 	}
 	var err error
 	for {
@@ -59,6 +98,19 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 			break
 		}
 		if e != nil {
+			if !errors.Is(e, context.Canceled) && !errors.Is(e, context.DeadlineExceeded) {
+				c.dropAllocationFileLocked(f)
+				if !fresh && !c.isClosed() {
+					var openErr error
+					f, openErr = c.openAllocationFileLocked()
+					if openErr != nil {
+						err = openErr
+						break
+					}
+					fresh = true
+					continue
+				}
+			}
 			err = e
 			break
 		}
@@ -79,8 +131,7 @@ func (c *Cache) lockPool(ctx context.Context) (func(), error) {
 	unlock := func() {
 		if err := unlockFile(f); err != nil {
 			// Close releases the kernel lock even when explicit unlock fails.
-			f.Close()
-			c.allocationFile = nil
+			c.dropAllocationFileLocked(f)
 			c.logger.Error("unlock media allocation", "err", err)
 		}
 		c.poolMu.Unlock()
@@ -292,6 +343,16 @@ func (n *Namespace) lease(kind, id string, exclusive bool) (*os.File, error) {
 		err = ErrFileInUse
 	}
 	return nil, err
+}
+
+func (n *Namespace) releaseLeaseLocked(kind, id string, lease *os.File) {
+	if lease == nil {
+		return
+	}
+	_ = lease.Close()
+	if !n.remoteBusy(kind, id) {
+		_ = os.Remove(n.leasePath(kind, id))
+	}
 }
 
 // ErrFileInUse indicates an active reader or writer protects the requested entry.
@@ -622,13 +683,17 @@ func (c *Cache) usage() (accounted, reserved int64) {
 }
 
 func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) error) error {
-	return c.runEvictionPasses(func(pass *evictionPass) error {
-		return c.withAllocation(fn, pass)
+	return c.WithAllocationContext(context.Background(), fn)
+}
+
+func (c *Cache) WithAllocationContext(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error) error {
+	return c.runEvictionPasses(ctx, segcache.ErrPoolFull, func(pass *evictionPass) error {
+		return c.withAllocation(ctx, fn, pass)
 	})
 }
 
-func (c *Cache) withAllocation(fn func(int64, int64, segcache.FileCandidates) error, pass *evictionPass) error {
-	unlock, err := c.lockPool(context.Background())
+func (c *Cache) withAllocation(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error, pass *evictionPass) error {
+	unlock, err := c.lockPool(ctx)
 	if err != nil {
 		return err
 	}
@@ -764,7 +829,7 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 			_ = p.Discard()
 		}
 	}()
-	if err = p.Reserve(size); err != nil {
+	if err = p.ReserveContext(ctx, size); err != nil {
 		return "", err
 	}
 	var src io.Reader = &ctxReader{ctx, r}

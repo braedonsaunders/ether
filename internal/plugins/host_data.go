@@ -651,7 +651,7 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			if err := partial.Reserve(span.total); err != nil {
+			if err := partial.ReserveContext(fetchCtx, span.total); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
 					_ = partial.Discard()
@@ -737,7 +737,7 @@ func (h *host) httpFetchToCacheResumable(
 			return FetchCacheResult{}, err
 		}
 		if expectedTotal > 0 {
-			if err := partial.Reserve(expectedTotal); err != nil {
+			if err := partial.ReserveContext(fetchCtx, expectedTotal); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}

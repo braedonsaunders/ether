@@ -316,6 +316,7 @@ func (c *Cache) HostPartialBackend(quotaFor func(pluginID, libraryKey string) Qu
 // Namespace. Bytes written to a Partial stay outside the readable blob index
 // until Commit promotes the completed file into `<sha256[:2]>/<sha256>`.
 type Partial struct {
+	ctx            context.Context
 	lease, staging *os.File
 	n              *Namespace
 	id             string
@@ -439,7 +440,7 @@ func (n *Namespace) OpenPartial(ctx context.Context, key string) (*Partial, erro
 		}
 		return nil, fmt.Errorf("blobcache: mkdir partials: %w", err)
 	}
-	p := &Partial{n: n, id: id, lock: lockCh, lease: lease, staging: staging, meta: PartialMeta{ContentLength: -1}}
+	p := &Partial{ctx: ctx, n: n, id: id, lock: lockCh, lease: lease, staging: staging, meta: PartialMeta{ContentLength: -1}}
 	// Attempt to reopen an intact, unexpired partial from disk.
 	dataPath := n.partialDataPath(id)
 	metaPath := n.partialMetaPath(id)
@@ -497,6 +498,13 @@ func (n *Namespace) OpenPartial(ctx context.Context, key string) (*Partial, erro
 	}
 
 	return p, nil
+}
+
+func (p *Partial) context() context.Context {
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return context.Background()
 }
 
 // Size returns the number of bytes currently staged in the partial blob.
@@ -603,12 +611,18 @@ func unwrittenBytes(admitted, resident int64) int64 {
 // be freed, staged bytes and any prior reservation are preserved and
 // ErrQuotaFull (matching ErrTooLarge) is returned.
 func (p *Partial) Reserve(total int64) error {
-	return p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
-		return p.reserve(total, pass)
+	return p.ReserveContext(p.context(), total)
+}
+
+// ReserveContext makes room for and reserves space up to total bytes using ctx
+// to bound pool lock waits and eviction passes.
+func (p *Partial) ReserveContext(ctx context.Context, total int64) error {
+	return p.n.cache.runEvictionPasses(ctx, quotaFullErrorf("%v", segcache.ErrPoolFull), func(pass *evictionPass) error {
+		return p.reserve(ctx, total, pass)
 	})
 }
 
-func (p *Partial) reserve(total int64, pass *evictionPass) error {
+func (p *Partial) reserve(ctx context.Context, total int64, pass *evictionPass) error {
 	if p.closed || p.committed {
 		return ErrClosed
 	}
@@ -625,7 +639,7 @@ func (p *Partial) reserve(total int64, pass *evictionPass) error {
 		return nil
 	}
 
-	unlock, e := p.n.cache.guard(context.Background())
+	unlock, e := p.n.cache.guard(ctx)
 	if e != nil {
 		return e
 	}
@@ -804,12 +818,13 @@ func (p *Partial) ensureSpace(add int64) error {
 
 	nextSize := p.fileEnd + add
 	if p.n.cache.options.Unified {
+		ctx := p.context()
 		if nextSize <= p.reserved {
 			// External processes may consume disk or the owner may change the
 			// budget while a large transfer is underway.
 			if p.sinceCapCheck >= 32<<20 {
-				err := p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
-					unlock, err := p.n.cache.guard(context.Background())
+				err := p.n.cache.runEvictionPasses(ctx, quotaFullErrorf("%v", segcache.ErrPoolFull), func(pass *evictionPass) error {
+					unlock, err := p.n.cache.guard(ctx)
 					if err != nil {
 						return err
 					}
@@ -826,7 +841,7 @@ func (p *Partial) ensureSpace(add int64) error {
 			}
 			return nil
 		}
-		return p.Reserve(nextSize)
+		return p.ReserveContext(ctx, nextSize)
 	}
 	curFootprint := max(p.fileEnd, p.reserved)
 	nextFootprint := max(nextSize, p.reserved)
@@ -1114,7 +1129,7 @@ func (p *Partial) commit(ctx context.Context, key, mime string, streamed *Stat, 
 	if hashed != p.size {
 		return CommitResult{}, fmt.Errorf("blobcache: partial size mismatch: got %d bytes, want %d", hashed, p.size)
 	}
-	err := p.n.cache.runEvictionPasses(func(pass *evictionPass) error {
+	err := p.n.cache.runEvictionPasses(ctx, quotaFullErrorf("%v", segcache.ErrPoolFull), func(pass *evictionPass) error {
 		unlock, err := p.n.cache.guard(ctx)
 		if err != nil {
 			return err

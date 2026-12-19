@@ -5,6 +5,7 @@
 package segcache
 
 import (
+	"context"
 	"errors"
 	"math"
 	"time"
@@ -34,6 +35,22 @@ type FilePool interface {
 	// outstanding reservations.
 	WithAllocation(func(accounted, unwritten int64, files FileCandidates) error) error
 	FileUsage() (retained, reserved int64, err error)
+}
+
+func (c *Cache) allocationContext() (context.Context, context.CancelFunc) {
+	if c.shared != nil {
+		return c.shared.context()
+	}
+	return context.Background(), func() {}
+}
+
+func withFileAllocation(ctx context.Context, files FilePool, fn func(accounted, unwritten int64, files FileCandidates) error) error {
+	if withCtx, ok := files.(interface {
+		WithAllocationContext(context.Context, func(accounted, unwritten int64, files FileCandidates) error) error
+	}); ok {
+		return withCtx.WithAllocationContext(ctx, fn)
+	}
+	return files.WithAllocation(fn)
 }
 
 // SetFilePool attaches the file store to the media cache budget.
@@ -72,7 +89,9 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 		// Defer opportunistic eviction until accounting can rank all retained media.
 		return true
 	}
-	err := files.WithAllocation(func(accounted, unwritten int64, candidates FileCandidates) error {
+	ctx, cancel := c.allocationContext()
+	defer cancel()
+	err := withFileAllocation(ctx, files, func(accounted, unwritten int64, candidates FileCandidates) error {
 		// Retain the segment worker's 95%/90% hysteresis and its last-
 		// segment exception when there is no other class to compare.
 		if watermarked && accounted == 0 {
@@ -287,7 +306,9 @@ func (c *Cache) segmentAllocation() (used, pending int64, err error) {
 
 func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
 	var lease string
-	err := files.WithAllocation(func(accounted, unwritten int64, candidates FileCandidates) error {
+	allocCtx, cancel := c.allocationContext()
+	defer cancel()
+	err := withFileAllocation(allocCtx, files, func(accounted, unwritten int64, candidates FileCandidates) error {
 		if err := c.MakeFileRoom(accounted, unwritten, size, candidates); err != nil {
 			return err
 		}

@@ -31,19 +31,34 @@ type evictionPass struct {
 	skip    map[evictionKey]bool
 }
 
-func (c *Cache) runEvictionPasses(admit func(*evictionPass) error) error {
+func (c *Cache) runEvictionPasses(ctx context.Context, fullErr error, admit func(*evictionPass) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	pass := evictionPass{cache: c}
 	for {
-		err := admit(&pass)
-		if len(pass.pending) == 0 {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		finishErr := pass.finish()
+		err := admit(&pass)
+		if len(pass.pending) == 0 {
+			if errors.Is(err, segcache.ErrFileUnlinkPending) {
+				return fullErr
+			}
+			return err
+		}
+		freed, finishErr := pass.finish()
 		if finishErr != nil {
 			return finishErr
 		}
-		if err != nil && !errors.Is(err, segcache.ErrFileUnlinkPending) {
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, segcache.ErrFileUnlinkPending) {
 			return err
+		}
+		if freed <= 0 && len(pass.pending) == 0 {
+			return fullErr
 		}
 	}
 }
@@ -156,7 +171,8 @@ func (p *evictionPass) protectIdleUsage() error {
 	return nil
 }
 
-func (p *evictionPass) finish() error {
+func (p *evictionPass) finish() (int64, error) {
+	var freed int64
 	var failed error
 	if check := p.cache.options.CheckVolume; check != nil {
 		failed = check()
@@ -202,10 +218,22 @@ func (p *evictionPass) finish() error {
 			p.staging = nil
 		}()
 	}
+	priorSizes := make([]int64, len(p.pending))
+	if lockErr == nil && p.cache.options.Shared {
+		for i, u := range p.pending {
+			if u.unlinked && !u.partial {
+				u.ns.mu.Lock()
+				if e := u.ns.blobs[u.id]; e != nil {
+					priorSizes[i] = e.Size
+				}
+				u.ns.mu.Unlock()
+			}
+		}
+	}
 	changed := make(map[*Namespace]bool)
 	reconciled := make(map[*Namespace]error)
 
-	for _, u := range p.pending {
+	for i, u := range p.pending {
 		n := u.ns
 		canDrop := u.unlinked && lockErr == nil
 		if canDrop && !u.partial && p.cache.options.Shared {
@@ -221,15 +249,22 @@ func (p *evictionPass) finish() error {
 		if u.partial {
 			delete(n.partialLocks, u.id)
 			if canDrop {
+				if pe := n.partials[u.id]; pe != nil {
+					freed += pe.Size
+				}
 				n.updatePartialLocked(u.id, 0, 0)
 			}
 			close(u.partialLock)
 		} else {
 			delete(n.pendingBlobs, u.id)
 			if canDrop {
-				n.dropEntryLocked(u.id)
-				n.dirty = true
-				changed[n] = true
+				if size := n.dropEntryLocked(u.id); size > 0 {
+					freed += size
+					n.dirty = true
+					changed[n] = true
+				} else if priorSizes[i] > 0 && n.blobs[u.id] == nil {
+					freed += priorSizes[i]
+				}
 			}
 		}
 		n.mu.Unlock()
@@ -256,5 +291,5 @@ func (p *evictionPass) finish() error {
 		}
 	}
 	p.pending = p.pending[:0]
-	return errors.Join(failed, lockErr)
+	return freed, errors.Join(failed, lockErr)
 }
