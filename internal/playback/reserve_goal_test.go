@@ -182,6 +182,15 @@ func goalHarness(t *testing.T, refuse bool, rels ...*fakeRelease) (*harness, *go
 	return h, e, cache
 }
 
+// prepareDirect prepares a session that has started direct play, the only
+// delivery that takes a lead.
+func prepareDirect(h *harness, client string) *core.PlaySession {
+	h.t.Helper()
+	ps := h.prepare(owner, movieKey, client)
+	h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionDirectPlay})
+	return ps
+}
+
 // nextGoal returns the next goal published, failing rather than waiting
 // when there is none: goals are published inside the progress report.
 func nextGoal(t *testing.T, e *goalEngine) goalCall {
@@ -221,7 +230,7 @@ func reserveStarted(h *harness, id string) bool {
 // the cache.
 func TestDirectPlayPublishesTheGoalAndStartsNoReserve(t *testing.T) {
 	h, e, cache := goalHarness(t, false)
-	ps := h.prepare(owner, movieKey, "goal")
+	ps := prepareDirect(h, "goal")
 	drainGoals(e)
 	reads := cache.reads.Load()
 	h.m.PlaybackProgress(owner.ID, "goal", movieKey, 10*time.Second, "playing")
@@ -247,7 +256,7 @@ func TestDirectPlayPublishesTheGoalAndStartsNoReserve(t *testing.T) {
 func TestGoalOnlyForDirectPlayOnSourcesThatTakeIt(t *testing.T) {
 	t.Run("encoder session", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
-		ps := h.prepare(owner, movieKey, "remux")
+		ps := prepareDirect(h, "remux")
 		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
 		drainGoals(e)
 		h.m.PlaybackProgress(owner.ID, "remux", movieKey, 10*time.Second, "playing")
@@ -271,9 +280,23 @@ func TestGoalOnlyForDirectPlayOnSourcesThatTakeIt(t *testing.T) {
 			t.Fatal("the encoder reserve survived the return to direct play")
 		}
 	})
+	t.Run("no delivery decision yet", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		ps := h.prepare(owner, movieKey, "undecided")
+		drainGoals(e)
+		h.m.PlaybackProgress(owner.ID, "undecided", movieKey, 10*time.Second, "playing")
+		select {
+		case g := <-e.goals:
+			t.Fatalf("a session with no delivery decision got a lead %+v", g)
+		default:
+		}
+		if !reserveStarted(h, ps.ID) {
+			t.Fatal("a session with no delivery decision lost the reserve")
+		}
+	})
 	t.Run("source refuses the goal", func(t *testing.T) {
 		h, e, _ := goalHarness(t, true)
-		ps := h.prepare(owner, movieKey, "refused")
+		ps := prepareDirect(h, "refused")
 		drainGoals(e)
 		h.m.PlaybackProgress(owner.ID, "refused", movieKey, 10*time.Second, "playing")
 		if g := nextGoal(t, e); g.accepted {
@@ -296,7 +319,7 @@ func TestDirectPlayGoalFollowsTheReadAheadAboveTheFloor(t *testing.T) {
 		minutes := tc.minutes
 		h.cfg.Cache.PlaybackReadAheadMinutes = &minutes
 		h.m.SetConfig(h.cfg)
-		h.prepare(owner, movieKey, "floor")
+		prepareDirect(h, "floor")
 		drainGoals(e)
 		h.m.PlaybackProgress(owner.ID, "floor", movieKey, 100*time.Second, "playing")
 		if g := nextGoal(t, e); g.lead != tc.wantSize {
@@ -312,7 +335,7 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 	has := func(evs []string, ev string) bool { return slices.Contains(evs, ev) }
 	t.Run("pause withdraws, resume republishes", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
-		ps := h.prepare(owner, movieKey, "pause")
+		ps := prepareDirect(h, "pause")
 		h.m.PlaybackProgress(owner.ID, "pause", movieKey, 10*time.Second, "playing")
 		e.takeEvents()
 		h.m.PlaybackProgress(owner.ID, "pause", movieKey, 11*time.Second, "paused")
@@ -327,9 +350,19 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 			t.Fatalf("events on resume %v, want the source resumed and the goal published", evs)
 		}
 	})
+	t.Run("a timeline pause withdraws", func(t *testing.T) {
+		h, e, _ := goalHarness(t, false)
+		prepareDirect(h, "timeline")
+		h.m.PlaybackProgress(owner.ID, "timeline", movieKey, 10*time.Second, "playing")
+		e.takeEvents()
+		h.m.Timeline(owner.ID, movieKey, "paused")
+		if evs := e.takeEvents(); !has(evs, "withdraw") {
+			t.Fatalf("events on a timeline pause %v, want the lead withdrawn", evs)
+		}
+	})
 	t.Run("stop from pause withdraws", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
-		h.prepare(owner, movieKey, "stop")
+		prepareDirect(h, "stop")
 		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 10*time.Second, "playing")
 		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 11*time.Second, "paused")
 		e.takeEvents()
@@ -341,7 +374,7 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 	})
 	t.Run("direct play then remux", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
-		ps := h.prepare(owner, movieKey, "switch")
+		ps := prepareDirect(h, "switch")
 		h.m.PlaybackProgress(owner.ID, "switch", movieKey, 10*time.Second, "playing")
 		e.takeEvents()
 		h.m.SetDecision(ps.ID, core.Decision{Kind: core.DecisionRemux})
@@ -354,10 +387,10 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 	for _, second := range []core.DecisionKind{core.DecisionDirectPlay, core.DecisionRemux} {
 		t.Run("a second holder attaching: "+string(second), func(t *testing.T) {
 			h, e, _ := goalHarness(t, false)
-			direct := h.prepare(owner, movieKey, "direct")
+			direct := prepareDirect(h, "direct")
 			h.m.PlaybackProgress(owner.ID, "direct", movieKey, 10*time.Second, "playing")
 			e.takeEvents()
-			other := h.prepare(owner, movieKey, "other")
+			other := prepareDirect(h, "other")
 			if h.m.lookup(direct.ID).current().src != h.m.lookup(other.ID).current().src {
 				t.Fatal("fixture: the two sessions do not share the backend")
 			}
@@ -378,8 +411,8 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 	}
 	t.Run("one of two viewers pausing or stopping keeps the other's lead, the last one withdraws it", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
-		h.prepare(owner, movieKey, "first")
-		h.prepare(owner, movieKey, "second")
+		prepareDirect(h, "first")
+		prepareDirect(h, "second")
 		h.m.PlaybackProgress(owner.ID, "first", movieKey, 10*time.Second, "playing")
 		h.m.PlaybackProgress(owner.ID, "second", movieKey, 10*time.Second, "playing")
 		e.takeEvents()

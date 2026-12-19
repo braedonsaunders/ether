@@ -88,14 +88,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if state != "playing" {
 		if state == "paused" || state == "stopped" {
 			s.reserve.stop()
-			// The lead stays while another viewer of the backend plays.
-			if g := s.current(); g != nil {
-				if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
-					if playing, _ := m.backendUse(s, g.src); !playing {
-						withdrawReadAheadLead(g.src)
-					}
-				}
-			}
+			m.releaseReadAheadLead(s)
 		}
 		return
 	}
@@ -263,7 +256,10 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // is withdrawn and the reserve applies as before.
 func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) bool {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
-	if !ok {
+	s.mu.Lock()
+	direct := s.decision == core.DecisionDirectPlay // not empty or unknown
+	s.mu.Unlock()
+	if !ok || !direct {
 		return false
 	}
 	if _, encoder := m.backendUse(s, g.src); encoder {
@@ -272,6 +268,18 @@ func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, posi
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
 	return setter.SetReadAheadLead(end - from)
+}
+
+// releaseReadAheadLead withdraws the lead of a session that stopped playing,
+// unless another viewer of the backend still plays.
+func (m *Manager) releaseReadAheadLead(s *session) {
+	if g := s.current(); g != nil {
+		if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+			if playing, _ := m.backendUse(s, g.src); !playing {
+				withdrawReadAheadLead(g.src)
+			}
+		}
+	}
 }
 
 // backendUse reports, from the sessions in memory reading src, whether one

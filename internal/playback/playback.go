@@ -2653,6 +2653,7 @@ func (m *Manager) setSurfacePrepared(id string, prepared bool) bool {
 		s.stoppedBySurface = true
 		s.cancelReadAheadPreparationLocked()
 		s.reserve.stop()
+		s.withdrawReadAheadLeadLocked() // another playing viewer republishes it
 	} else {
 		s.stoppedBySurface = false
 		s.openedAt = now
@@ -2983,6 +2984,7 @@ func (m *Manager) finishSessionStop(s *session, g *generation) {
 	}
 	s.mu.Unlock()
 	s.reserve.stop()
+	m.releaseReadAheadLead(s)
 	// Announce detach before source/transcoder cleanup so open consoles and
 	// cluster peers drop the ended stream immediately even if Close blocks.
 	m.reg.poke()
@@ -3237,6 +3239,9 @@ func (m *Manager) Timeline(userID int64, key core.RatingKey, state string) {
 		}
 	}
 	if state == "stopped" || state == "paused" {
+		for _, s := range list {
+			m.releaseReadAheadLead(s)
+		}
 		m.reg.poke()
 		if state == "stopped" {
 			m.kickPins()

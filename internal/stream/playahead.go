@@ -543,7 +543,8 @@ func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
 	return c, from, to, true
 }
 
-// logLeadShortfall logs, once per run or batch, a lead the plan stops short of.
+// logLeadShortfall logs, once per run or batch, a lead the plan stops short
+// of: by the room, or by a gap in a RAR set.
 func (s *source) logLeadShortfall(c *cursor, to int64) {
 	lead := s.playLead.Load()
 	if lead <= 0 || !debuggate.Enabled(s.ctx, s.e.log) {
@@ -553,7 +554,7 @@ func (s *source) logLeadShortfall(c *cursor, to int64) {
 	next := c.next
 	s.mu.Unlock()
 	if end := min(next+lead, s.plan.size); end > to {
-		s.e.log.Debug("playback read-ahead lead limited by cache room",
+		s.e.log.Debug("playback read-ahead short of the lead",
 			"release_ref", logredact.Fingerprint(s.fo.cacheID),
 			"wantedBytes", end-next, "plannedBytes", max(0, to-next), "shortBytes", end-to)
 	}
