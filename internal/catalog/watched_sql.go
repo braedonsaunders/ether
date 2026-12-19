@@ -192,7 +192,49 @@ func (c *Catalog) watchedPredicateSQL(alias string, childKind core.KeyKind, root
 		// computed key column the planner cannot prove NOT NULL.
 		return `NOT EXISTS (SELECT 1 FROM (` + subSQL + `) ws WHERE ws.key=` + alias + `.key)`, subArgs
 	}
+	if childKind == 0 && rootType == core.TypeShow {
+		// SQLite answered NOT IN by grouping and merge-sorting every episode
+		// the viewer has played before the first row, however few series
+		// the read returns (an unwatched Latest row reads twenty). Test
+		// each series the read visits instead: two index seeks settle an
+		// untouched one.
+		watched, args := c.watchedShowRowSQL(alias, userID)
+		return `NOT (` + watched + `)`, args
+	}
 	return alias + `.key NOT IN (` + subSQL + `)`, subArgs
+}
+
+// watchedShowRowSQL is watchedShowKeysSQL's membership test for the one
+// series alias names: the same played-episode and own-row candidates and
+// the same conditions, correlated to alias.key. A series key K is an
+// episode candidate when a played regular episode packs K, i.e. its key is
+// in [4e15+(K-2e15)*1e7, 4e15+(K-2e15+1)*1e7), and a root candidate when K
+// is a series key with its own played row.
+func (c *Catalog) watchedShowRowSQL(alias string, userID int64) (string, []any) {
+	nowTS := c.now().Unix()
+	key := alias + ".key"
+	aired := `SELECT 1 FROM catalog_titles wse WHERE wse.show_key=` + key + ` AND wse.type='episode' AND wse.season>0
+		AND wse.adult=0 AND wse.release_known=1 AND wse.released_ts<=?`
+	pred := `((` + key + `>=2000000000000000 AND ` + key + `<2000000100000000 AND EXISTS (
+		SELECT 1 FROM state_watch wsw WHERE wsw.user_id=? AND wsw.view_count>0
+		AND wsw.rating_key>=4000000000000000+(` + key + `-2000000000000000)*10000000
+		AND wsw.rating_key<4000000000000000+(` + key + `-1999999999999999)*10000000
+		AND ((wsw.rating_key-4000000000000000)/10000)%1000>0 LIMIT 1 OFFSET 0
+	) AND EXISTS (` + aired + ` LIMIT 1 OFFSET 0))
+	OR (` + key + `>=2000000000000000 AND ` + key + `<3000000000000000 AND EXISTS (
+		SELECT 1 FROM state_watch wsw WHERE wsw.user_id=? AND wsw.rating_key=` + key + ` AND wsw.view_count>0
+	) AND NOT EXISTS (` + aired + `)))
+	AND NOT EXISTS (` + aired + ` AND NOT EXISTS (
+		SELECT 1 FROM state_watch wsw2 WHERE wsw2.user_id=? AND wsw2.rating_key=wse.key AND wsw2.view_count>0
+	))
+	AND NOT EXISTS (
+		SELECT 1 FROM catalog_titles wssn
+		WHERE wssn.show_key=` + key + ` AND wssn.type='season' AND wssn.season>0
+		AND wssn.adult=0 AND wssn.child_count>0 AND wssn.release_known=1 AND wssn.released_ts<=?
+		AND NOT EXISTS (
+			SELECT 1 FROM catalog_titles wsse
+			WHERE wsse.show_key=` + key + ` AND wsse.season=wssn.season AND ` + airedTypeColumn(c.db) + `='episode'))`
+	return pred, []any{userID, nowTS, userID, nowTS, nowTS, userID, nowTS}
 }
 
 // WatchedTitles reports which keys in keys have been fully watched by userID,
