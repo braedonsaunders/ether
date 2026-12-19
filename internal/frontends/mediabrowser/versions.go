@@ -58,14 +58,17 @@ func (i *instance) sourceParent(r *http.Request, scope frontend.VersionScope, ha
 	if !versionShaped(handle) {
 		return 0, false
 	}
-	if sr, ok := i.host.VersionHandles.(frontend.StaleVersionResolver); ok {
-		if item, err := sr.ResolveStaleParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
-			return item, true
-		}
-	}
+	// A detail-source id is a random UUID with a stored row: check that
+	// exact row first. A stale version id names its parent only in its own
+	// claims, which a random UUID could happen to decode as.
 	if dr, ok := i.host.Sessions.(frontend.StaleDetailResolver); ok {
 		if item, err := dr.ResolveStaleDetailParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
 			return item, false
+		}
+	}
+	if sr, ok := i.host.VersionHandles.(frontend.StaleVersionResolver); ok {
+		if item, err := sr.ResolveStaleParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
+			return item, true
 		}
 	}
 	return 0, false
