@@ -60,8 +60,11 @@ VALUES (?, 'rd', 'realdebrid', ?, ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, f
 }
 
 // Keep's read of a delete that began (RemovalStarted) searches the item
-// index by the account, the kind and the id in both its lookups, never
-// every claim of the account.
+// index by the account, the kind and the id in all its lookups, never
+// every claim of the account. The account also holds a long history of
+// TorBox queued entries (no item id, a queue id each): the queued lookup
+// names that kind and the empty id as literals, so a partial index on
+// them can serve it.
 func TestRemovalStartedQueryUsesIndex(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
@@ -72,6 +75,10 @@ func TestRemovalStartedQueryUsesIndex(t *testing.T) {
 	for i := range 3000 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, item_id, item_kind)
 VALUES (?, 'rd', 'realdebrid', 'fp-x', ?, 'i', 'trial', 'acked', ?, ?, 'torrent')`, fmt.Sprintf("c%d", i), fmt.Sprintf("%040x", i), int64(i), fmt.Sprintf("i%d", i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, item_id, item_kind, alt_id)
+VALUES (?, 'tb', 'torbox', 'fp-x', ?, 'i', 'trial', 'acked', ?, '', 'queued', ?)`, fmt.Sprintf("q%d", i), fmt.Sprintf("%040x", i), int64(i), fmt.Sprintf("%d", i+1)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -85,7 +92,7 @@ VALUES (?, 'rd', 'realdebrid', 'fp-x', ?, 'i', 'trial', 'acked', ?, ?, 'torrent'
 			}
 		}
 		searches := indexSearches(t, db, removalStartedQuery, removalStartedArgs("fp-x", "i5"), "debrid_claims")["debrid_claims"]
-		// Both lookups (the item, and a queued entry by its queue id).
+		// Every lookup (the item per kind, and a queued entry by its queue id).
 		items := 0
 		for _, s := range searches {
 			s = strings.ReplaceAll(s, " ", "")
