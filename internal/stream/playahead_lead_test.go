@@ -113,6 +113,23 @@ func TestReadAheadLeadNeedsNoMinimumConsumption(t *testing.T) {
 			t.Fatalf("lead %d: target %v", lead, ok)
 		}
 	}
+	// So with a lead the freshest reader is served, also a short side read
+	// (an index at the end of the file) after a reader that has consumed more.
+	src.mu.Lock()
+	c.consumed = 32 << 20
+	side := &cursor{next: playSize - 1<<20, used: c.used.Add(time.Second)}
+	src.cursors = append(src.cursors, side)
+	src.mu.Unlock()
+	for _, lead := range []int64{0, 20 << 20} {
+		src.playLead.Store(lead)
+		want := c
+		if lead > 0 {
+			want = side
+		}
+		if got, _, _, ok := src.playTarget(); !ok || got != want {
+			t.Fatalf("lead %d: served %p, want %p", lead, got, want)
+		}
+	}
 }
 
 // 0 withdraws the lead; a source without a cache takes none.

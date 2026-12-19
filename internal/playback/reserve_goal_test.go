@@ -368,8 +368,8 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 			e.takeEvents()
 			h.m.PlaybackProgress(owner.ID, "direct", movieKey, 12*time.Second, "playing")
 			wantLead := second == core.DecisionDirectPlay
-			if evs := e.takeEvents(); has(evs, "goal") != wantLead {
-				t.Fatalf("events %v, want a lead: %v", evs, wantLead)
+			if evs := e.takeEvents(); has(evs, "goal") != wantLead || has(evs, "withdraw") == wantLead {
+				t.Fatalf("events %v, want a lead: %v (else withdrawn by the report)", evs, wantLead)
 			}
 			if reserveStarted(h, direct.ID) == wantLead {
 				t.Fatalf("reserve running %v with a lead %v", !wantLead, wantLead)

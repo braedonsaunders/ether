@@ -90,8 +90,10 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 			s.reserve.stop()
 			// The lead stays while another viewer of the backend plays.
 			if g := s.current(); g != nil {
-				if playing, _ := m.backendUse(s, g.src); !playing {
-					withdrawReadAheadLead(g.src)
+				if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+					if playing, _ := m.backendUse(s, g.src); !playing {
+						withdrawReadAheadLead(g.src)
+					}
 				}
 			}
 		}
@@ -257,12 +259,15 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // fills it in the background within its share of the room its cache can
 // admit. It reports whether the source took the lead, in which case no
 // reserve runs for it. Nothing here reads or waits on the cache. While a
-// session on the backend, this one included, is not direct play, no lead is
-// published (the change that ended it withdrew it) and the reserve applies
-// as before.
+// session on the backend, this one included, is not direct play, the lead
+// is withdrawn and the reserve applies as before.
 func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) bool {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
-	if _, encoder := m.backendUse(s, g.src); !ok || encoder {
+	if !ok {
+		return false
+	}
+	if _, encoder := m.backendUse(s, g.src); encoder {
+		setter.SetReadAheadLead(0)
 		return false
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
