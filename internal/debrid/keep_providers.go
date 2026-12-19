@@ -189,31 +189,3 @@ func keepCloudHash(link string) (hash string, skip bool) {
 	}
 	return hash, !named && u.Scheme != "" && u.Scheme != "magnet"
 }
-
-// keepInfo is Real-Debrid's detail read for Keep: the request Play's info
-// sends, through the same pacer, without do's forget of a torrent reported
-// gone, so Play's list cache is left as it was.
-func (p *realDebrid) keepInfo(ctx context.Context, id string) (_ *rdInfo, retErr error) {
-	defer scrubProviderError(ctx, &retErr, p.key)
-	var info rdInfo
-	r := apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}
-	_, err := pacedCall(ctx, p.pace, r, false, func(ctx context.Context, r apiRequest) (struct{}, error) {
-		return struct{}{}, p.request(ctx, r, &info)
-	})
-	return &info, err
-}
-
-// keepJob is Torrin's job read for Keep: Play's job without its forget of a
-// job reported gone.
-func (p *torrin) keepJob(ctx context.Context, id string) (torrinJob, error) {
-	var job torrinJob
-	path := torrinJobPath(id)
-	if path == "" {
-		return job, ErrGone
-	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path}, &job)
-	if err == nil && job.ID != id {
-		return job, ErrTransient
-	}
-	return job, err
-}

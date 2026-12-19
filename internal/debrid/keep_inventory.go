@@ -332,7 +332,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 	selected := false
 	switch p := p.(type) {
 	case *realDebrid:
-		r, err := p.keepInfo(ctx, id)
+		r, err := p.readInfo(ctx, id)
 		if err != nil {
 			return nil, err
 		}
@@ -393,7 +393,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL})
 		}
 	case *torrin:
-		r, err := p.keepJob(ctx, id)
+		r, err := p.readJob(ctx, id)
 		if err != nil {
 			return nil, err
 		}
