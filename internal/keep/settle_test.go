@@ -31,11 +31,15 @@ var settleRows = map[string]Dispatch{
 	"item recorded":  {State: DispatchPending, ItemID: "I1", Charged: true},
 	"queued":         {State: DispatchPending, QueueID: "Q1", Charged: true},
 	"selection only": {State: DispatchAuthorized, SelectCount: 1},
+	// A malformed row with no authorization time (settleRow leaves it zero).
+	"no authorization time": {State: DispatchAuthorized},
 }
 
 func settleRow(name string) Dispatch {
 	d := settleRows[name]
-	d.AuthorizedAt = settleAuthorized
+	if name != "no authorization time" {
+		d.AuthorizedAt = settleAuthorized
+	}
 	if d.ClaimID == "-" {
 		d.ClaimID = ""
 	} else {
@@ -177,6 +181,11 @@ func TestSettleDecisionTable(t *testing.T) {
 			if wantLink(c.d, r, c.c, r.ItemID, "") >= LinkSelect {
 				want.Action = DispatchResume
 			}
+		case c.d.AuthorizedAt.IsZero():
+			// No authorization time: no reading can be shown to have begun
+			// 60 s after it, so nothing decides and the caller sets the
+			// next reading.
+			want = DispatchDecision{Action: DispatchWait}
 		case age < atSixty:
 			// The 60 s rule: an early reading decides nothing.
 			want = DispatchDecision{Action: DispatchWait, ReadAt: settleAuthorized.Add(atSixty)}
@@ -356,6 +365,7 @@ func TestSettleDecisionRuling(t *testing.T) {
 	selected := settleRow("selected")
 	recorded := settleRow("item recorded")
 	queued := settleRow("queued")
+	unstamped := settleRow("no authorization time")
 	at := func(age time.Duration, item ItemState, id string) Reading {
 		return Reading{State: ReadComplete, At: settleAuthorized.Add(age), Item: item, ItemID: id}
 	}
@@ -390,6 +400,13 @@ func TestSettleDecisionRuling(t *testing.T) {
 		{"our transfer at 60 s: followed, not closed", d, uncertain, unknown, at(atSixty, ItemTransfer, "I1"), DispatchDecision{Action: DispatchFollow, Charge: true, Ours: true, ItemID: "I1"}},
 		{"our item awaiting selection at 59.999 s: wait", d, uncertain, created, at(justBefore, ItemSelect, "I1"), early},
 		{"reading before the add", d, uncertain, created, at(-time.Millisecond, ItemFailed, "I1"), early},
+		// No authorization time: every reading waits, with no reading time
+		// and no charge; a definite receipt still decides.
+		{"no authorization time, empty two hours on: wait", unstamped, uncertain, Claim{}, at(2*time.Hour, ItemAbsent, ""), DispatchDecision{}},
+		{"no authorization time, usable: wait", unstamped, uncertain, created, at(2*time.Hour, ItemUsable, "I1"), DispatchDecision{}},
+		{"no authorization time, reading at zero: wait", unstamped, uncertain, Claim{}, Reading{State: ReadComplete, Item: ItemAbsent}, DispatchDecision{}},
+		{"no authorization time, refused: closed and charged", unstamped, Receipt{Outcome: ReceiptRejected}, Claim{}, at(2*time.Hour, ItemAbsent, ""), DispatchDecision{Action: DispatchClose, Charge: true}},
+		{"no authorization time, unsent: released", unstamped, Receipt{Outcome: ReceiptUnsent}, Claim{}, Reading{}, DispatchDecision{Action: DispatchRelease}},
 		// Readings that decide nothing.
 		{"crash, partial list two hours on: wait", d, Receipt{}, Claim{}, Reading{State: ReadPartial, At: settleAuthorized.Add(2 * time.Hour)}, DispatchDecision{}},
 		{"crash, failed read: wait", d, Receipt{}, created, Reading{State: ReadFailed, At: settleAuthorized.Add(2 * time.Hour)}, DispatchDecision{}},

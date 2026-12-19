@@ -222,6 +222,9 @@ type DispatchDecision struct {
 // resumed for a selection only with selection authority, or closed when it
 // failed; anything else counts as nothing of ours having arrived and
 // closes. The claims record alone never decides: it only links an item.
+// A row without an authorization time (zero) has no earliest deciding
+// reading: unless a definite receipt decides, it waits with a zero ReadAt
+// and the caller supplies the deadline of its next reading.
 func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecision {
 	charge := !d.Charged
 	// on decides an action on an item or queue entry; Ours and Created
@@ -246,6 +249,11 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 			return on(DispatchResume, charge, r.ItemID, "")
 		}
 		return on(DispatchFollow, charge, r.ItemID, "")
+	}
+	if ms(d.AuthorizedAt) == 0 {
+		// A row without an authorization time cannot show that a reading
+		// began late enough: it waits, and the caller sets the deadline.
+		return DispatchDecision{Action: DispatchWait}
 	}
 	if earliest := ms(d.AuthorizedAt) + DispatchReadAfter.Milliseconds(); read.State != ReadComplete || ms(read.At) < earliest {
 		w := DispatchDecision{Action: DispatchWait}
