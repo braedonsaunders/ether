@@ -696,6 +696,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	}
 	defer a.Close()
 	if !sweep && scale.PluginItems > 0 {
+		shelves := time.Now()
 		adapter := a.pluginsRT.kindCatalog
 		lib, err := perfharness.PublishPluginShelfFixture(ctx, adapter, dir)
 		if err != nil {
@@ -726,6 +727,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		if err := placePerfPluginHomeFacets(ctx, a, lib); err != nil {
 			t.Fatal(err)
 		}
+		t.Logf("%s: published the plugin shelf fixture for %d viewers in %s", name, len(viewers), time.Since(shelves).Round(time.Millisecond))
 	}
 	// Cache keys without the wall-clock minute, so a replay that crosses a
 	// minute hits and misses as one that does not: the comparison is of
@@ -881,11 +883,15 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		}
 	}
 	a.perf.mu.Unlock()
+	clock := newPerfReplayClock()
 	r.SetBefore(func(ctx context.Context, phase, client, step string) {
+		waited := time.Now()
 		a.perf.waitTraces()
+		traced := time.Now()
 		if !a.quiesce(ctx, 30*time.Second) {
 			t.Fatalf("%s: cannot measure %s %s / %s: background work or catalogue generation did not settle", name, phase, client, step)
 		}
+		clock.record(phase, client, step, traced.Sub(waited), time.Since(traced))
 		if phase == "cold" && coldHome[[2]string{client, step}] {
 			// Earlier requests can coincidentally hydrate the whole small
 			// result page. Start explicit cold Home samples with the same
@@ -928,6 +934,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	restricted := restrictedListings(cs)
 	if len(viewers) > perfharness.RestrictedViewer && len(restricted) > 0 {
 		if scale.PluginItems > 0 {
+			policy := time.Now()
 			if err := a.cfg.Update(func(c *config.Config) error {
 				c.Availability.MovieMode = config.ModeDigital
 				return nil
@@ -952,6 +959,7 @@ JOIN plugin_shelf_admission a ON a.library_id=v.library_id AND a.policy_hash=v.p
 WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err != nil || admitted == 0 || admitted*100 >= scale.PluginItems {
 				t.Fatalf("%s: restricted plugin shelf generation has %d admitted titles: %v", name, admitted, err)
 			}
+			t.Logf("%s: restricted viewer policy applied in %s", name, time.Since(policy).Round(time.Millisecond))
 		}
 		// A cold pass and a warm one, as the owner gets: the gate compares
 		// the large library's least work with the small one's most.
@@ -1008,6 +1016,7 @@ WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err !
 	if err != nil {
 		t.Fatal(err)
 	}
+	clock.log(t, name, r.Results(), byTag)
 	rows := perfharness.Summarize(r.Results(), byTag, cs)
 	rows = append(rows, hiddenChurn)
 	perfharness.ApplyPageBound(rows, r.Results(), byTag, caps)

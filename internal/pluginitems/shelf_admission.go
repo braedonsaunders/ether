@@ -744,7 +744,17 @@ func (p browseQueryPlan) shelfAdmissionPage(pg bool, cols, where string, args []
 		outerColumns += ",i.order_num"
 	}
 	if p.collectionID > 0 {
-		lookup = " JOIN plugin_collection_items r ON r.collection_id=a.collection_id AND r.item_ref=a.item_ref AND r.live=1"
+		// Keep the ordered admission seek in the outer loop, so LIMIT stops
+		// it after one page. With a plain JOIN, SQLite may instead walk the
+		// collection's live entries (a.collection_id=? reaches r through the
+		// ON term) and rescan the whole admission band for each entry, since
+		// item_ref trails the order columns in every band index: quadratic
+		// in the collection, 4-6 s per Home shelf at 5k entries.
+		join := " CROSS JOIN"
+		if pg {
+			join = " JOIN"
+		}
+		lookup = join + " plugin_collection_items r ON r.collection_id=a.collection_id AND r.item_ref=a.item_ref AND r.live=1"
 		lookup = collectionEntryJoin(pg, lookup)
 		fields := strings.Split(cols, ",")
 		for i, field := range fields {
