@@ -171,6 +171,11 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 		args = append([]any{uid, since.UnixNano(), since.Unix(), uid, uid, since.UnixNano()}, visibleArgs...)
 	}
 	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
+	// The next episode after a finished one is the first qualifying key
+	// past it in the show's (show_key,key) index: walk it in key order and
+	// stop at the first. A show/air-date index instead reads and sorts
+	// every aired episode of the show for each candidate. nextVisible
+	// (storedEpisodesWhere) always carries the index's type and adult terms.
 	rest := `, ranked AS (
  SELECT active.*,(` + resumable + `) AS resumable,
  ROW_NUMBER() OVER(PARTITION BY entity ORDER BY CASE WHEN ` + resumable + ` THEN 0 ELSE 1 END,last_viewed_at DESC,
@@ -179,7 +184,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
  FROM active
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
- SELECT e.key FROM catalog_titles e CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
+ SELECT e.key FROM catalog_titles e` + c.indexedBy("catalog_episode_key_by_show") + ` CROSS JOIN catalog_titles t WHERE t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0 AND e.key>ranked.rating_key
  AND (e.release_known=0 OR e.released_ts<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
  AND /*nextVisible*/ ORDER BY e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
