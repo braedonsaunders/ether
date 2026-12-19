@@ -29,6 +29,21 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 		}
 		return c
 	}
+	// measured is a cache with a file pool on a 1000-byte volume (floor 50,
+	// 450 used by others) holding 100 bytes, measured once by admission.
+	measured := func(t *testing.T) (*Cache, *fakeVolume) {
+		c := indexed(t, 2000)
+		vol := &fakeVolume{total: 1000}
+		vol.cache = func() int64 { used, _ := c.Usage(); return used }
+		vol.other.Store(450)
+		c.SetFilePool(&fixedFilePool{})
+		c.SetDiskUsage(vol.usage)
+		mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+		return c, vol
+	}
+	measureFloor := func(c *Cache) {
+		c.floorCap(func() (int64, error) { used, _ := c.Usage(); return used, nil }, true)
+	}
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T) *Cache
@@ -136,15 +151,26 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			return c
 		}, 400},
 		{"a failed floor measurement hides the last admission sample", func(t *testing.T) *Cache {
-			c := indexed(t, 0)
-			vol := &fakeVolume{total: 1000}
-			vol.cache = func() int64 { used, _ := c.Usage(); return used }
-			vol.other.Store(450)
-			c.SetFilePool(&fixedFilePool{})
-			c.SetDiskUsage(vol.usage)
-			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			c, vol := measured(t)
 			vol.fail.Store(true)
-			c.evict() // the floor measurement fails
+			measureFloor(c)
+			return c
+		}, 0},
+		{"a good floor measurement after a failed one", func(t *testing.T) *Cache {
+			c, vol := measured(t)
+			vol.fail.Store(true)
+			measureFloor(c)
+			vol.fail.Store(false)
+			measureFloor(c) // cap = 100 + 450 free - 50 = 500
+			return c
+		}, 400},
+		{"a failed admission measurement hides a good floor sample", func(t *testing.T) *Cache {
+			c, vol := measured(t)
+			measureFloor(c)
+			vol.fail.Store(true)
+			if _, err := c.PrepareFileRoom(1); err == nil {
+				t.Fatal("fixture: the measurement did not fail")
+			}
 			return c
 		}, 0},
 		{"admitted whole-file bytes count at once", func(t *testing.T) *Cache {
