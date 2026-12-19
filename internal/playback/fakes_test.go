@@ -654,7 +654,8 @@ type harness struct {
 	nativeTrailer func(context.Context, core.MediaSource, *core.MediaInfo) bool
 	testEngine    core.Engine
 	testTranscode core.Transcoder
-	testResolver  core.Resolver // replaces resolver as the Manager's dependency when set
+	testResolver  core.Resolver     // replaces resolver as the Manager's dependency when set
+	testCache     core.SegmentCache // replaces cache as the Manager's dependency when set
 }
 
 var (
@@ -724,6 +725,8 @@ func newHarness(t *testing.T, rels []*fakeRelease, ids []string, opts ...harness
 	var cache core.SegmentCache = h.cache
 	if h.noCache {
 		cache = nil
+	} else if h.testCache != nil {
+		cache = h.testCache
 	}
 	var engine core.Engine = h.engine
 	if h.testEngine != nil {
