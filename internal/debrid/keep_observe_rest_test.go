@@ -19,6 +19,33 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// Play and Keep share Debrid-Link's one completion rule: a status of 100 or
+// more (its values combine like flags), or a progress of 100.
+func TestDebridLinkCompletionShared(t *testing.T) {
+	for _, c := range []struct {
+		status, percent int
+		finished        bool
+	}{
+		{99, 40, false},
+		{100, 40, true},
+		{101, 40, true},
+		{4, 40, false},
+		{4, 100, true}, // progress alone
+		{0, 100, true},
+		{0, 0, false},
+	} {
+		play := dlComplete(&dlTorrent{Status: c.status, DownloadPercent: c.percent})
+		var r keepDLRow
+		if err := json.Unmarshal([]byte(fmt.Sprintf(`{"id":"1","status":%d,"downloadPercent":%d}`, c.status, c.percent)), &r); err != nil {
+			t.Fatal(err)
+		}
+		keep := classifyKeepRow(r)
+		if play != c.finished || (keep == ObservedFinished) != c.finished || keep != ObservedFinished && keep != ObservedTransfer {
+			t.Errorf("status %d, progress %d: Play complete %t, Keep %v, want finished %t", c.status, c.percent, play, keep, c.finished)
+		}
+	}
+}
+
 // Debrid-Link's state rule as a table written by hand: maintenance (srvMaint)
 // and status across every progress form, each row judged alone. U Unknown,
 // T moving, F finished. A status decides first (100 or more is finished,
