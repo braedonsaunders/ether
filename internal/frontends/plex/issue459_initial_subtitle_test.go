@@ -123,12 +123,13 @@ func TestInitialRuleSubtitleStartsOnAndroidTV(t *testing.T) {
 			freshStart:  true,
 		},
 		{
-			name:       "pgs-mde-handoff-burns-shown-track",
+			// The decision's Matroska target declares PGS; the start keeps
+			// that profile although ExoPlayer drops the header.
+			name:       "pgs-mde-handoff-muxes-shown-track",
 			sub:        core.StreamInfo{Index: 6, Type: "subtitle", Codec: "hdmv_pgs_subtitle", Language: "nl"},
 			echoOnDec:  false,
 			decDirect:  "1",
 			freshStart: false,
-			wantBurn:   true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,7 +217,7 @@ func TestInitialRuleSubtitleStartsOnAndroidTV(t *testing.T) {
 					t.Fatalf("container = %q, want mkv so ExoPlayer receives muxed subtitle", hs.req.Decision.Container)
 				}
 				if hs.req.Decision.SubtitleStream != tc.sub.Index || hs.req.Decision.BurnSubtitles {
-					t.Fatalf("expected muxed Dutch SRT index %d without burn, got %+v", tc.sub.Index, hs.req.Decision)
+					t.Fatalf("expected muxed Dutch %s index %d without burn, got %+v", tc.sub.Codec, tc.sub.Index, hs.req.Decision)
 				}
 			}
 		})

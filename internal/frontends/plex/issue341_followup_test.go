@@ -63,6 +63,7 @@ func TestIssue341ArtworkRecording(t *testing.T) {
 
 // Reconstructs the reporter's PUT -> conversion decision -> start sequence.
 // These are authored requests; the ZIP redacts its stream IDs and profile.
+// The Matroska target declares PGS, so every track rides in the segments.
 func TestIssue341PhonePUTDecisionStart(t *testing.T) {
 	for _, codec := range []string{"subrip", "ass", "hdmv_pgs_subtitle"} {
 		t.Run(codec, func(t *testing.T) {
@@ -106,7 +107,7 @@ func TestIssue341PhonePUTDecisionStart(t *testing.T) {
 				t.Fatal("no encoder handoff")
 			}
 			d := hs.req.Decision
-			if d.SubtitleStream != 2 || d.Container != transcode.ContainerMatroska || d.BurnSubtitles != (codec == "hdmv_pgs_subtitle") {
+			if d.SubtitleStream != 2 || d.Container != transcode.ContainerMatroska || d.BurnSubtitles {
 				t.Fatalf("handoff: %+v", d)
 			}
 			if r := f.get(t, "/library/metadata/"+key, hdr...); r.Code != 200 {

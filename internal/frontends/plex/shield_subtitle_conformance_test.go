@@ -77,10 +77,12 @@ func TestShieldSubtitleDeliveryContract(t *testing.T) {
 						if streamAttr(row, "id") != id {
 							t.Fatalf("selected row: %s", row)
 						}
-						if mode == "direct" && !(product == "Plex for Android (Mobile)" && c.index == 4) && (streamAttr(row, "decision") != "ignore" || streamAttr(row, "index") != strconv.Itoa(c.index) || streamAttr(row, "key") != "") {
+						if mode == "direct" && (streamAttr(row, "decision") != "ignore" || streamAttr(row, "index") != strconv.Itoa(c.index) || streamAttr(row, "key") != "") {
 							t.Fatalf("native track contract: %s", row)
 						}
-						if (mode != "direct" || product == "Plex for Android (Mobile)") && c.index == 4 && (streamAttr(row, "decision") != "burn" || streamAttr(row, "location") != "segments-av" || streamAttr(row, "burn") != "1") {
+						// Only an explicit burn request burns the PGS: the
+						// Matroska target declares it, so conversions copy it.
+						if mode == "burn" && c.index == 4 && (streamAttr(row, "decision") != "burn" || streamAttr(row, "location") != "segments-av" || streamAttr(row, "burn") != "1") {
 							t.Fatalf("PGS burn contract: %s", row)
 						}
 						rec = f.get(t, "/video/:/transcode/universal/start.m3u8?"+q.Encode(), hdr...)
@@ -92,13 +94,16 @@ func TestShieldSubtitleDeliveryContract(t *testing.T) {
 							t.Fatal("no encoder")
 						}
 						d := hs.req.Decision
-						if (c.index == 4 || mode == "burn") && (!d.BurnSubtitles || d.VideoCopy) {
+						if mode == "burn" && (!d.BurnSubtitles || d.VideoCopy) {
 							t.Errorf("selected track was not burned: %+v", d)
+						}
+						if mode != "burn" && d.BurnSubtitles {
+							t.Errorf("declared track was burned: %+v", d)
 						}
 						if d.Container != transcode.ContainerMatroska || d.SubtitleStream != c.index {
 							t.Errorf("HLS handoff lost selected track/target: %+v", d)
 						}
-						if mode != "direct" && mode != "burn" && c.index != 4 && (!strings.Contains(row, `location="segments-av"`) || streamAttr(row, "format") == "" || streamAttr(row, "key") != "" || streamAttr(row, "index") != strconv.Itoa(c.index)) {
+						if mode != "direct" && mode != "burn" && (!strings.Contains(row, `location="segments-av"`) || streamAttr(row, "format") == "" || streamAttr(row, "key") != "" || streamAttr(row, "index") != strconv.Itoa(c.index)) {
 							t.Errorf("conversion row: %s", row)
 						}
 						// Reuse the running session, as the in-player picker does.

@@ -36,7 +36,7 @@ func TestFirstPlayRuleSubtitleAcrossClients(t *testing.T) {
 	}
 	base := []cse{
 		{"android-tv-srt", android, srt, "&protocol=hls&directPlay=0&directStream=1&hasMDE=1&subtitles=none", true, false, false},
-		{"android-tv-pgs", android, pgs, "&protocol=hls&directPlay=0&directStream=1&hasMDE=1&subtitles=none", false, false, true},
+		{"android-tv-pgs", android, pgs, "&protocol=hls&directPlay=0&directStream=1&hasMDE=1&subtitles=none", true, false, false},
 		{"plex-web-srt-auto-burn", web, srt, "&protocol=hls&directPlay=0&directStream=1&subtitles=burn", false, false, true},
 		{"plex-web-srt-no-burn", web, srt, "&protocol=hls&directPlay=0&directStream=1&subtitles=auto", false, false, false},
 	}

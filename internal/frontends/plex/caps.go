@@ -501,9 +501,13 @@ func applyProfileExtra(c *frontend.ClientCaps, extra string, decoders []string) 
 			}
 			c.VideoCodecs = addUnique(c.VideoCodecs, codecs...)
 			c.AudioCodecs = addUnique(c.AudioCodecs, splitList(a["audioCodec"])...)
-			// The enhanced tvOS player declares bitmap decoding for its
-			// Matroska HLS target; the general Apple TV policy is text-only.
-			if strings.EqualFold(c.Product, "Plex for Apple TV") && a["protocol"] == frontend.ProtocolHLS && slices.Contains(splitList(a["container"]), frontend.ContainerMatroska) {
+			// The enhanced tvOS player and the Android players declare
+			// bitmap decoding for their Matroska HLS target; the general
+			// Apple TV and Android policies are text-only. Ether's Matroska
+			// segments carry PGS and VobSub on the title clock, so a
+			// declared track is copied, not burned into re-encoded video.
+			if (strings.EqualFold(c.Product, "Plex for Apple TV") || plexAndroidProduct(c.Product, c.Device)) &&
+				a["protocol"] == frontend.ProtocolHLS && slices.Contains(splitList(a["container"]), frontend.ContainerMatroska) {
 				for _, codec := range splitList(a["subtitleCodec"]) {
 					c.SubtitleCodecs = addUnique(c.SubtitleCodecs, codec)
 					switch codec {

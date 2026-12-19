@@ -158,8 +158,17 @@ func TestShieldTroyCaptureFollowup(t *testing.T) {
 								} else if product != "Plex for Android (Mobile)" && !d.VideoCopy {
 									t.Fatalf("HEVC not copied: %+v", d)
 								}
-							} else if !d.BurnSubtitles || d.VideoCopy {
-								t.Fatalf("PGS not burned: %+v", d)
+							} else {
+								// The Matroska target declares PGS: the track
+								// rides in the segments and never forces a video
+								// encode.
+								row := selectedTag(subtitleTags(decision))
+								if d.BurnSubtitles || streamAttr(row, "decision") != "copy" || streamAttr(row, "location") != "segments-av" {
+									t.Fatalf("PGS not muxed: %+v %s", d, row)
+								}
+								if mode != "tonemap" && product != "Plex for Android (Mobile)" && !d.VideoCopy {
+									t.Fatalf("PGS forced a video encode: %+v", d)
+								}
 							}
 							check(read(path), id)
 						}

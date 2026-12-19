@@ -384,12 +384,13 @@ func joinsDASHAudio(pr *Request) bool {
 // plexAndroidClient identifies the official Android phone and TV players.
 // Plezy, Web and Apple players retain their existing contracts.
 func plexAndroidClient(pr *Request) bool {
-	if pr == nil {
-		return false
-	}
-	product := strings.ToLower(strings.TrimSpace(pr.Product))
-	return plexAndroidTVClient(pr) || product == "plex for android" || product == "plex for android (mobile)" ||
-		(strings.HasPrefix(product, "plex for android") && (strings.Contains(product, "(tv)") || strings.Contains(strings.ToLower(pr.Device), "shield")))
+	return pr != nil && plexAndroidProduct(pr.Product, pr.Device)
+}
+
+func plexAndroidProduct(product, device string) bool {
+	product = strings.ToLower(strings.TrimSpace(product))
+	return plexAndroidTVProduct(product) || product == "plex for android" || product == "plex for android (mobile)" ||
+		(strings.HasPrefix(product, "plex for android") && (strings.Contains(product, "(tv)") || strings.Contains(strings.ToLower(device), "shield")))
 }
 
 // plexIOSClient identifies the official Plex iOS and iPadOS players.
@@ -409,15 +410,19 @@ func plexMobileOrTVBedrockClient(pr *Request) bool {
 	return plexAndroidClient(pr) || plexIOSClient(pr)
 }
 
-// androidImageSubtitle is retained for native file playback, but must be burned
-// once playback is converted: our segmented muxer carries text, not images.
-func androidImageSubtitle(pr *Request, info frontend.MediaInfo, opts frontend.DecideOptions) bool {
+// androidImageSubtitle is an embedded image track the Android player draws
+// from the original file but not from converted segments, so conversion
+// burns it. Players that list the format in their Matroska HLS target
+// read it from Ether's Matroska segments instead; the Google TV Streamer
+// lists PGS and VobSub there. Burning such a track turned its 4K HDR10
+// remux into a software video encode.
+func androidImageSubtitle(pr *Request, caps frontend.ClientCaps, info frontend.MediaInfo, opts frontend.DecideOptions) bool {
 	if !plexAndroidClient(pr) {
 		return false
 	}
 	for _, st := range info.Streams {
 		if st.Type == "subtitle" && !st.External && st.Index == opts.SubtitleStream {
-			return frontend.IsImageSubtitle(st.Codec)
+			return frontend.IsImageSubtitle(st.Codec) && !frontend.SupportsEmbeddedImageSubtitle(st, caps.SubtitleCodecs)
 		}
 	}
 	return false
@@ -1649,14 +1654,14 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 		applySelections(p, ps.Info, s.audioLanguages(pr.User))
 		s.selectLegacyDecoderAudio(pr, p, ps.Info)
 		s.applyAudioProcessing(ctx, pr, p, ps.Info)
-		if !addon && p.subtitles == "none" && !keepsSelectedSubtitle(p, ps.Info) && !androidImageSubtitle(pr, ps.Info, p.opts) {
+		if !addon && p.subtitles == "none" && !keepsSelectedSubtitle(p, ps.Info) && !androidImageSubtitle(pr, p.caps, ps.Info, p.opts) {
 			// The client handles the selected track itself.
 			if p.opts.SubtitleStream >= 0 {
 				subtitleReason += ", client requested no server rendering"
 			}
 			p.opts.SubtitleStream = -1
 		}
-		if androidImageSubtitle(pr, ps.Info, p.opts) {
+		if androidImageSubtitle(pr, p.caps, ps.Info, p.opts) {
 			dec := frontend.DecideTranscode(ps.Info, p.caps, p.opts, frontend.TranscodePolicy{})
 			// Source-change remuxing is also a conversion, even when MDE
 			// initially allowed direct play of the original file. Skip the
@@ -3099,7 +3104,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		opts.Protocol = frontend.ProtocolHLS
 		opts.DirectPlay = false
 		opts.DirectStream = opts.DirectStream || p.opts.DirectPlay
-		if androidImageSubtitle(startPR, ps.Info, opts) {
+		if androidImageSubtitle(startPR, entry.caps, ps.Info, opts) {
 			opts.BurnSubtitles = true
 		}
 		caps := entry.caps
@@ -3160,6 +3165,13 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		// Roku seeks to the resume point on the playlist's clock. Preserve
 		// the full media timeline so the player doesn't apply the offset twice.
 		startAt, firstSegmentAt = 0, startAt
+	}
+	if !dec.VideoCopy && dec.EncodesVideo(ps.Info) && startAt == 0 && firstSegmentAt == 0 {
+		// A start without an offset publishes the full timeline, and a
+		// resuming player (Plex for Android) asks for the resume segment
+		// first. Encode from that segment rather than from zero and then
+		// restarting; the playlist stays full, as DASH starts already do.
+		firstSegmentAt = s.resumeStartHint(ctx, pr, p, entry, priorEntry)
 	}
 	if roku && dec.EncodesVideo(ps.Info) {
 		// Roku needs four ready segments before it can drain the opening
