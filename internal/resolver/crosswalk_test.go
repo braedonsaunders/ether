@@ -8,24 +8,27 @@ import (
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
-func TestCrosswalkAllowsExactNumberWithoutScenePair(t *testing.T) {
+func TestCrosswalkAdmitsOnlyProvenCoordinates(t *testing.T) {
 	display := core.EpisodeNumber{Season: 1, Episode: 11}
+	remap := core.EpisodeNumber{Season: 1, Episode: 12}
 	title := &core.Title{Type: core.TypeEpisode, ShowTitle: "Вне закона", Season: display.Season, Episode: display.Episode}
 	req := core.SearchRequest{Type: core.TypeEpisode, Title: title.ShowTitle, Season: display.Season, Episode: display.Episode}
+	const mismatch = "season/episode mismatch: crosswalk"
 	for _, tc := range []struct {
-		name     string
-		release  string
-		possible []core.EpisodeNumber
-		want     string
+		name      string
+		release   string
+		crosswalk core.EpisodeCrosswalkMatch
+		want      string
 	}{
-		{"no coordinates", "Вне закона S01E11 WEBRip", nil, ""},
-		{"display only", "Вне закона S01E11 WEBRip", []core.EpisodeNumber{display}, ""},
-		{"wrong episode", "Вне закона S01E12 WEBRip", nil, "season/episode mismatch: crosswalk"},
-		{"proven remap", "Вне закона S01E11 WEBRip", []core.EpisodeNumber{display, {Season: 1, Episode: 12}}, "season/episode mismatch: crosswalk"},
+		{"no evidence", "Вне закона S01E11 WEBRip", core.EpisodeCrosswalkMatch{}, mismatch},
+		{"possible only", "Вне закона S01E11 WEBRip", core.EpisodeCrosswalkMatch{Possible: []core.EpisodeNumber{display}}, mismatch},
+		{"proven same coordinate", "Вне закона S01E11 WEBRip", core.EpisodeCrosswalkMatch{Safe: []core.EpisodeNumber{display}, Possible: []core.EpisodeNumber{display}}, ""},
+		{"wrong episode", "Вне закона S01E12 WEBRip", core.EpisodeCrosswalkMatch{Safe: []core.EpisodeNumber{display}}, mismatch},
+		{"proven remap", "Вне закона S01E11 WEBRip", core.EpisodeCrosswalkMatch{Safe: []core.EpisodeNumber{remap}, Possible: []core.EpisodeNumber{display, remap}}, mismatch},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := req
-			req.EpisodeCrosswalk = &core.EpisodeCrosswalkMatch{Possible: tc.possible}
+			req.EpisodeCrosswalk = &tc.crosswalk
 			rel := core.Release{Name: tc.release, Info: releaseparse.Parse(tc.release)}
 			if got := rejectIdentity(rel, title, req, ""); got != tc.want {
 				t.Fatalf("rejectIdentity = %q, want %q", got, tc.want)

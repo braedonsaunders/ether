@@ -3,12 +3,15 @@ package plexguid
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
+	"sync/atomic"
 	"testing"
 )
 
@@ -137,6 +140,7 @@ func TestSeasonAndEpisodeResolutionAndCachedMany(t *testing.T) {
 		ep1GUID    = "plex://episode/602e5e2294f08e002d003344"
 		ep2GUID    = "plex://episode/602e5e2294f08e002d005566"
 	)
+	var episodeChildren atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/library/metadata/matches":
@@ -150,6 +154,7 @@ func TestSeasonAndEpisodeResolutionAndCachedMany(t *testing.T) {
 		case "/library/metadata/5d9c086c46115600200aa2fe/children":
 			w.Write([]byte(`{"MediaContainer":{"Metadata":[{"guid":"` + seasonGUID + `","type":"season","index":1}]}}`))
 		case "/library/metadata/602e5e2194f08e002d001122/children":
+			episodeChildren.Add(1)
 			w.Write([]byte(`{"MediaContainer":{"Metadata":[{"guid":"` + ep1GUID + `","type":"episode","index":1,"parentIndex":1},{"guid":"` + ep2GUID + `","type":"episode","index":2,"parentIndex":1}]}}`))
 		default:
 			http.NotFound(w, r)
@@ -157,22 +162,56 @@ func TestSeasonAndEpisodeResolutionAndCachedMany(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	s := New(db, Options{BaseURL: srv.URL, Token: func() string { return "fixture" }})
-	gotEp, err := s.Resolve(ctx, core.EpisodeKey(1396, 1, 1))
-	if err != nil || gotEp != ep1GUID {
-		t.Fatalf("episode resolve=%q err=%v", gotEp, err)
+	ep1, ep2 := core.EpisodeKey(1396, 1, 1), core.EpisodeKey(1396, 1, 2)
+	published := map[core.RatingKey]string{ep1: ep1GUID}
+	var publishCalls []core.RatingKey
+	s := New(db, Options{
+		BaseURL: srv.URL, Token: func() string { return "fixture" },
+		PublishedEpisodeGUIDs: func(_ context.Context, keys []core.RatingKey) map[core.RatingKey]string {
+			out := map[core.RatingKey]string{}
+			for _, key := range keys {
+				if guid, ok := published[key]; ok {
+					out[key] = guid
+				}
+			}
+			return out
+		},
+		PublishEpisodeGUID: func(_ context.Context, key core.RatingKey) (string, error) {
+			publishCalls = append(publishCalls, key)
+			if guid, ok := published[key]; ok {
+				return guid, nil
+			}
+			return "", core.ErrNotFound
+		},
+	})
+	gotSeason, err := s.Resolve(ctx, core.SeasonKey(1396, 1))
+	if err != nil || gotSeason != seasonGUID {
+		t.Fatalf("season resolve=%q err=%v", gotSeason, err)
+	}
+	gotEp, err := s.Resolve(ctx, ep1)
+	if err != nil || gotEp != ep1GUID || !slices.Equal(publishCalls, []core.RatingKey{ep1}) {
+		t.Fatalf("episode resolve=%q err=%v publish calls=%v", gotEp, err, publishCalls)
+	}
+	if n := episodeChildren.Load(); n != 0 {
+		t.Fatalf("season children were read from Plex %d times", n)
 	}
 	batch := s.CachedMany(ctx, []core.RatingKey{
 		core.ShowKey(1396),
 		core.SeasonKey(1396, 1),
-		core.EpisodeKey(1396, 1, 1),
-		core.EpisodeKey(1396, 1, 2),
+		ep1,
+		ep2,
 	})
 	if batch[core.ShowKey(1396)] != showGUID ||
 		batch[core.SeasonKey(1396, 1)] != seasonGUID ||
-		batch[core.EpisodeKey(1396, 1, 1)] != ep1GUID ||
-		batch[core.EpisodeKey(1396, 1, 2)] != ep2GUID {
+		batch[ep1] != ep1GUID {
 		t.Fatalf("unexpected batch cache: %+v", batch)
+	}
+	if _, ok := batch[ep2]; ok {
+		t.Fatalf("an unpublished episode was served: %+v", batch)
+	}
+	var packed int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plexguid_mappings WHERE rating_key IN (?,?)`, int64(ep1), int64(ep2)).Scan(&packed); err != nil || packed != 0 {
+		t.Fatalf("episode mappings stored=%d err=%v", packed, err)
 	}
 }
 
@@ -252,17 +291,20 @@ func TestChildrenPaging120Episodes(t *testing.T) {
 	defer srv.Close()
 
 	s := New(db, Options{BaseURL: srv.URL, Token: func() string { return "fixture" }})
+	// Without a publisher an episode has no GUID, and Plex is not asked.
 	got120, err := s.Resolve(ctx, core.EpisodeKey(456, 1, 120))
-	if err != nil || got120 != epGUID(120) {
-		t.Fatalf("resolve episode 120 = %q, err = %v, want %q", got120, err, epGUID(120))
+	if got120 != "" || !errors.Is(err, core.ErrNotFound) || len(epPageStarts) != 0 {
+		t.Fatalf("resolve episode 120 = %q, err = %v, episode pages read = %v", got120, err, epPageStarts)
 	}
-	if len(epPageStarts) != 3 || epPageStarts[0] != 0 || epPageStarts[1] != 50 || epPageStarts[2] != 100 {
+	items, err := s.getChildren(ctx, "602e5e2194f08e002d001122", core.SeasonKey(456, 1), seasonGUID)
+	if err != nil || len(items) != totalEps {
+		t.Fatalf("children = %d, err = %v, want %d", len(items), err, totalEps)
+	}
+	if !slices.Equal(epPageStarts, []int{0, 50, 100}) || !slices.Equal(epPageSizes, []int{50, 50, 50}) {
 		t.Fatalf("episode children page starts = %v, sizes = %v, want [0 50 100] with size 50", epPageStarts, epPageSizes)
 	}
-	for _, ep := range []int{1, 50, 51, 100, 101, 120} {
-		if cached := s.Cached(ctx, core.EpisodeKey(456, 1, ep)); cached != epGUID(ep) {
-			t.Fatalf("cached episode %d = %q, want %q", ep, cached, epGUID(ep))
-		}
+	if items[119].GUID != epGUID(120) {
+		t.Fatalf("last child = %q, want %q", items[119].GUID, epGUID(120))
 	}
 }
 

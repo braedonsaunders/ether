@@ -40,7 +40,17 @@ func TestLibraryGUIDLookup(t *testing.T) {
 	if err = storeVerifiedGUID(db, bbE1.Key, epGUID, 1396, "", 0); err != nil {
 		t.Fatal(err)
 	}
-	pg := plexguid.New(db, plexguid.Options{})
+	// A GUID kept only by the packed cache names no episode.
+	const legacyEpGUID = "plex://episode/602e5e2294f08e002d009999"
+	if err = storeVerifiedGUID(db, bbE2.Key, legacyEpGUID, 1396, "", 0); err != nil {
+		t.Fatal(err)
+	}
+	pg := plexguid.New(db, plexguid.Options{PublishedEpisodeKey: func(_ context.Context, g string) (core.RatingKey, error) {
+		if g == epGUID {
+			return bbE1.Key, nil
+		}
+		return 0, core.ErrNotFound
+	}})
 	defer pg.Close()
 	f := newFixture()
 	f.srv.setPlexGUID(pg)
@@ -88,6 +98,7 @@ func TestLibraryGUIDLookup(t *testing.T) {
 		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(tmdbAgentGUID("1396/1/2")), nil},
 		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(epGUID), []core.RatingKey{bbE1.Key}},
 		{"/library/sections/1/all?type=4&guid=" + url.QueryEscape(epGUID), nil},
+		{"/library/sections/2/all?type=4&guid=" + url.QueryEscape(legacyEpGUID), nil},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			rec := f.get(t, tc.path, jsonAccept...)

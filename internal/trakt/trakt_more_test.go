@@ -3,10 +3,14 @@ package trakt
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -322,6 +326,29 @@ func (s *stubCatalog) Get(_ context.Context, key core.RatingKey) (*core.Title, e
 	return nil, core.ErrNotFound
 }
 
+// An episode reaches Trakt only when the catalogue vouches for it.
+func (s *stubCatalog) WatchEpisodeTitle(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	return s.Get(ctx, key)
+}
+
+func (s *stubCatalog) MatchWatchEpisode(context.Context, core.RatingKey, catalog.WatchEpisode, bool) (core.RatingKey, error) {
+	return 0, core.ErrNotFound
+}
+
+// seasonCatalog can also place a season in a provider's own numbering, which
+// a season rating needs before it is exported.
+type seasonCatalog struct {
+	*stubCatalog
+	seasons map[core.MetadataSourceID]int
+}
+
+func (s *seasonCatalog) ProviderSeasonNumber(_ context.Context, _ core.RatingKey, source core.MetadataSourceID) (int, error) {
+	if number, ok := s.seasons[source]; ok {
+		return number, nil
+	}
+	return 0, core.ErrNotFound
+}
+
 func TestShowAndSeasonKeysNeverSentAsMovies(t *testing.T) {
 	ctx := context.Background()
 	f := &fakeTrakt{}
@@ -378,11 +405,17 @@ func TestShowAndSeasonKeysNeverSentAsMovies(t *testing.T) {
 
 	// Episode scrobble pushes nested show/season/episode.
 	c.HandleEvent(ctx, state.Event{Kind: state.EventScrobble, UserID: 1, Key: epKey, At: at})
-	// Show and season ratings push under "shows", never "movies".
+	// A show rating pushes under "shows", never "movies". A season rating
+	// waits in its queue until the season is verified on Trakt.
 	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: showKey, Rating: 9})
 	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: seasonKey, Rating: 8})
 	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: showKey, Rating: 0})
 	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: seasonKey, Rating: 0})
+	// This catalogue cannot place the season in any provider's numbering, so
+	// running the queue exports nothing and keeps the edit.
+	if err := c.drainSeasonRatings(ctx); err != nil {
+		t.Fatal(err)
+	}
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -392,8 +425,8 @@ func TestShowAndSeasonKeysNeverSentAsMovies(t *testing.T) {
 	if _, hasMovies := f.history[0]["movies"]; hasMovies {
 		t.Fatalf("episode history pushed as movies: %+v", f.history[0])
 	}
-	if len(f.ratings) != 2 {
-		t.Fatalf("expected 2 ratings (show + season), got %+v", f.ratings)
+	if len(f.ratings) != 1 {
+		t.Fatalf("expected the show rating only, got %+v", f.ratings)
 	}
 	showRating := f.ratings[0]
 	if _, hasMovies := showRating["movies"]; hasMovies {
@@ -403,20 +436,18 @@ func TestShowAndSeasonKeysNeverSentAsMovies(t *testing.T) {
 	if sr["ids"].(map[string]any)["tmdb"] != 1396.0 || sr["rating"] != 9.0 {
 		t.Fatalf("unexpected show rating payload: %+v", showRating)
 	}
-	seasonRating := f.ratings[1]
-	if _, hasMovies := seasonRating["movies"]; hasMovies {
-		t.Fatalf("season rating pushed as movies: %+v", seasonRating)
+	// The two season edits are one queued row holding the latest, the removal.
+	var seasonRating int
+	var seasonRevision int64
+	if err := c.db.QueryRowContext(ctx, `SELECT rating,revision FROM trakt_season_ratings WHERE user_id=1 AND season_key=?`, seasonKey).
+		Scan(&seasonRating, &seasonRevision); err != nil {
+		t.Fatal(err)
 	}
-	snr := seasonRating["shows"].([]any)[0].(map[string]any)
-	if snr["ids"].(map[string]any)["tmdb"] != 1396.0 {
-		t.Fatalf("season rating must use show TMDB id, not season TMDB id: %+v", seasonRating)
+	if seasonRating != 0 || seasonRevision != 2 {
+		t.Fatalf("queued season rating = (%d, %d), want (0, 2)", seasonRating, seasonRevision)
 	}
-	snEntry := snr["seasons"].([]any)[0].(map[string]any)
-	if snEntry["number"] != 2.0 || snEntry["rating"] != 8.0 {
-		t.Fatalf("unexpected season rating entry: %+v", seasonRating)
-	}
-	if len(f.removed) != 2 {
-		t.Fatalf("expected 2 rating removals, got %+v", f.removed)
+	if len(f.removed) != 1 {
+		t.Fatalf("expected the show rating removal only, got %+v", f.removed)
 	}
 	for i, rem := range f.removed {
 		if _, hasMovies := rem["movies"]; hasMovies {
@@ -436,5 +467,119 @@ func TestShowAndSeasonKeysNeverSentAsMovies(t *testing.T) {
 	}
 	if queued != 0 {
 		t.Fatalf("import queue accepted %d show/season scrobble events, want 0", queued)
+	}
+}
+
+// A season rating is exported under the number Trakt itself gives the season
+// that carries the same TMDB season id, never under Ether's own number.
+func TestSeasonRatingExportsVerifiedTraktSeason(t *testing.T) {
+	ctx := context.Background()
+	f := &fakeTrakt{}
+	var searches, listings atomic.Int64
+	mux := http.NewServeMux()
+	mux.HandleFunc("/search/tmdb/1396", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("type") != "show" {
+			http.Error(w, "show lookups only", http.StatusBadRequest)
+			return
+		}
+		searches.Add(1)
+		w.Write([]byte(`[{"type":"show","show":{"title":"Breaking Bad","year":2008,"ids":{"trakt":1388,"tmdb":1396}}}]`))
+	})
+	mux.HandleFunc("/shows/1388/seasons", func(w http.ResponseWriter, r *http.Request) {
+		listings.Add(1)
+		w.Write([]byte(`[{"number":0,"ids":{"trakt":3949,"tmdb":3577}},{"number":1,"ids":{"trakt":3950,"tmdb":3572}},{"number":2,"ids":{"trakt":3951,"tmdb":3573}}]`))
+	})
+	mux.Handle("/", f.handler(t))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	c := New(Options{
+		Config: config.Trakt{Enabled: true, ClientID: "cid", ClientSecret: "sec"},
+		DB:     db, BaseURL: srv.URL, MaxRetryAfter: time.Second, MinPostInterval: -1,
+	})
+	connect(t, c, 1)
+
+	// Ether shows this season as its third; Trakt lists the same TMDB season
+	// as its second.
+	showKey := core.ShowKey(1396)
+	seasonKey := core.SeasonKey(1396, 3)
+	c.catalog = &seasonCatalog{
+		stubCatalog: &stubCatalog{titles: map[core.RatingKey]*core.Title{
+			seasonKey: {
+				Key: seasonKey, Type: core.TypeSeason, Title: "Season 3", Season: 3,
+				IDs: core.IDs{TMDB: 3573}, ShowKey: showKey,
+				ShowIDs:   core.IDs{TMDB: 1396, IMDB: "tt0903747", TVDB: 81189},
+				ShowTitle: "Breaking Bad", ShowYear: 2008,
+				EpisodeOrder: core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired},
+			},
+		}},
+		// No TVDB layout is published for the show, so the season is verified
+		// through Trakt's own listing.
+		seasons: map[core.MetadataSourceID]int{core.MetadataTMDB: 3},
+	}
+	queued := func() int {
+		t.Helper()
+		var n int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM trakt_season_ratings WHERE user_id=1 AND season_key=?`, seasonKey).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	season := func(sent map[string]any) map[string]any {
+		t.Helper()
+		if _, hasMovies := sent["movies"]; hasMovies {
+			t.Fatalf("season rating pushed as movies: %+v", sent)
+		}
+		show := sent["shows"].([]any)[0].(map[string]any)
+		if show["ids"].(map[string]any)["tmdb"] != 1396.0 {
+			t.Fatalf("season rating must use show TMDB id, not season TMDB id: %+v", sent)
+		}
+		return show["seasons"].([]any)[0].(map[string]any)
+	}
+
+	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: seasonKey, Rating: 8})
+	f.mu.Lock()
+	sent := len(f.ratings)
+	f.mu.Unlock()
+	if sent != 0 || queued() != 1 || searches.Load() != 0 {
+		t.Fatalf("rating a season sent=%d queued=%d searches=%d, want it only queued", sent, queued(), searches.Load())
+	}
+	if err := c.drainSeasonRatings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	ratings := append([]map[string]any(nil), f.ratings...)
+	f.mu.Unlock()
+	if len(ratings) != 1 {
+		t.Fatalf("expected 1 season rating, got %+v", ratings)
+	}
+	if entry := season(ratings[0]); entry["number"] != 2.0 || entry["rating"] != 8.0 {
+		t.Fatalf("unexpected season rating entry: %+v", ratings[0])
+	}
+	if queued() != 0 || searches.Load() != 1 || listings.Load() != 1 {
+		t.Fatalf("after export queued=%d searches=%d listings=%d, want 0, 1, 1", queued(), searches.Load(), listings.Load())
+	}
+
+	// Removing the rating travels the same queue and the same proof.
+	c.HandleEvent(ctx, state.Event{Kind: state.EventRated, UserID: 1, Key: seasonKey, Rating: 0})
+	if err := c.drainSeasonRatings(ctx); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	removed := append([]map[string]any(nil), f.removed...)
+	f.mu.Unlock()
+	if len(removed) != 1 {
+		t.Fatalf("expected 1 season rating removal, got %+v", removed)
+	}
+	entry := season(removed[0])
+	if _, rated := entry["rating"]; entry["number"] != 2.0 || rated {
+		t.Fatalf("unexpected season rating removal: %+v", removed[0])
+	}
+	if queued() != 0 {
+		t.Fatalf("season rating removal still queued")
 	}
 }

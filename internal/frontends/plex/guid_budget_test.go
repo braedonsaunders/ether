@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -74,10 +75,14 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 		seasonGUID = "plex://season/602e5e2194f08e002d001122"
 		ep1GUID    = "plex://episode/602e5e2294f08e002d003344"
 	)
+	var episodeLookups, publishCalls atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/library/metadata/matches":
 			q := r.URL.Query()
+			if q.Get("type") == "4" {
+				episodeLookups.Add(1)
+			}
 			switch {
 			case q.Get("type") == "1" && q.Get("guid") == "tmdb://550":
 				io.WriteString(w, `{"MediaContainer":{"Metadata":[{"guid":"`+fcGUID+`","type":"movie","title":"Fjord Harbor","year":1999,"Guid":[{"id":"tmdb://550"}]}]}}`)
@@ -97,6 +102,7 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 		case "/library/metadata/5d9c086c46115600200aa2fe/children":
 			io.WriteString(w, `{"MediaContainer":{"Metadata":[{"guid":"`+seasonGUID+`","type":"season","index":1}]}}`)
 		case "/library/metadata/602e5e2194f08e002d001122/children":
+			episodeLookups.Add(1)
 			io.WriteString(w, `{"MediaContainer":{"Metadata":[{"guid":"`+ep1GUID+`","type":"episode","index":1,"parentIndex":1}]}}`)
 
 		default:
@@ -111,6 +117,17 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 		BaseURL:    upstream.URL,
 		Token:      func() string { return "fixture" },
 		Background: true,
+		PublishedEpisodeGUIDs: func(_ context.Context, keys []core.RatingKey) map[core.RatingKey]string {
+			out := map[core.RatingKey]string{}
+			if slices.Contains(keys, bbE1.Key) {
+				out[bbE1.Key] = ep1GUID
+			}
+			return out
+		},
+		PublishEpisodeGUID: func(context.Context, core.RatingKey) (string, error) {
+			publishCalls.Add(1)
+			return "", core.ErrNotFound
+		},
 	})
 	defer pg.Close()
 	f.srv.setPlexGUID(pg)
@@ -127,9 +144,13 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 	if rec.Code != 200 || !containsSubstr(rec.Body.String(), fcGUID) {
 		t.Fatalf("expected %s in /hubs after background warm, got: %s", fcGUID, rec.Body.String())
 	}
+	if n := publishCalls.Load(); n != 0 {
+		t.Fatalf("/hubs asked for %d episode GUIDs to be published", n)
+	}
 
-	// A detail open schedules episode + parent season + grandparent identities.
-	// Later renders use the verified cache, without making Play wait for it.
+	// A detail open schedules the parent season and grandparent identities.
+	// The episode's own GUID is the one its published layout names. Later
+	// renders use the verified cache, without making Play wait for it.
 	rec = f.get(t, "/library/metadata/"+bbE1.Key.String())
 	if rec.Code != 200 {
 		t.Fatalf("first detail status=%d", rec.Code)
@@ -139,6 +160,9 @@ func TestHubsWarmPlexGUIDsInBackgroundAndEpisodesRenderHierarchy(t *testing.T) {
 	body := rec.Body.String()
 	if rec.Code != 200 || !containsSubstr(body, ep1GUID) || !containsSubstr(body, seasonGUID) || !containsSubstr(body, showGUID) {
 		t.Fatalf("expected episode/season/show plex:// GUIDs in episode detail (ep %v season %v show %v)", containsSubstr(body, ep1GUID), containsSubstr(body, seasonGUID), containsSubstr(body, showGUID))
+	}
+	if n := episodeLookups.Load(); n != 0 {
+		t.Fatalf("Plex was asked for episodes %d times", n)
 	}
 }
 

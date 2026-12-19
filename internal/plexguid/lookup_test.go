@@ -161,18 +161,28 @@ func TestExactKeyDoesNotDeriveEpisodeFromShow(t *testing.T) {
 	if k, err := pg.ExactKey(ctx, showGUID); err != nil || k != show {
 		t.Fatalf("show %v %v", k, err)
 	}
-	if err := pg.storeMapping(ctx, ep, identityRecord{GUID: epGUID, TMDB: 1396}, time.Now().Unix()); err != nil {
+	// An episode GUID answers with the stable key the catalogue published
+	// for it. Rows the packed cache once kept for episodes are not read.
+	moved := core.EpisodeKey(1396, 2, 1)
+	published := New(db, Options{PublishedEpisodeKey: func(_ context.Context, guid string) (core.RatingKey, error) {
+		if guid == epGUID {
+			return moved, nil
+		}
+		return 0, core.ErrNotFound
+	}})
+	defer published.Close()
+	if err := published.storeMapping(ctx, ep, identityRecord{GUID: epGUID, TMDB: 1396}, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if k, err := pg.ExactKey(ctx, epGUID); err != nil || k != ep {
+	if k, err := published.ExactKey(ctx, epGUID); err != nil || k != moved {
 		t.Fatalf("episode %v %v", k, err)
 	}
 	other := core.EpisodeKey(1396, 1, 2)
-	if err := pg.storeMapping(ctx, other, identityRecord{GUID: epGUID, TMDB: 1396}, time.Now().Unix()); err != nil {
+	if err := published.storeMapping(ctx, other, identityRecord{GUID: epGUID, TMDB: 1396}, time.Now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.ExactKey(ctx, epGUID); !errors.Is(err, ErrAmbiguous) {
-		t.Fatalf("ambiguous %v", err)
+	if k, err := published.ExactKey(ctx, epGUID); err != nil || k != moved {
+		t.Fatalf("legacy episode rows changed the answer: %v %v", k, err)
 	}
 }
 

@@ -170,7 +170,13 @@ func TestBadMonkeySeasonPages(t *testing.T) {
 					s2GUID      = "plex://season/cccccccccccccccccccccccc"
 					episodeGUID = "plex://episode/dddddddddddddddddddddddd"
 				)
-				pg := plexguid.New(db, plexguid.Options{})
+				// An episode GUID names the stable key its published layout gives it.
+				pg := plexguid.New(db, plexguid.Options{PublishedEpisodeKey: func(_ context.Context, guid string) (core.RatingKey, error) {
+					if guid == episodeGUID {
+						return core.EpisodeKey(id, 2, 1), nil
+					}
+					return 0, core.ErrNotFound
+				}})
 				defer pg.Close()
 				f.srv.setPlexGUID(pg)
 				defer f.srv.setPlexGUID(nil)
@@ -222,6 +228,9 @@ func TestBadMonkeySeasonPages(t *testing.T) {
 				// and its own presentation independently addressable.
 				put(s1Key, s2GUID)
 				put(ep2Key, episodeGUID)
+				if found := byGUID(episodeGUID); len(found) != 1 || found[0].RatingKey != ep1Key.String() {
+					t.Errorf("%s resolved to %+v after a stale row claimed it, want only %s", episodeGUID, found, ep1Key)
+				}
 				rows := get(t, showPath).Metadata
 				if len(rows) != 2 {
 					t.Fatalf("expected two seasons, got %d", len(rows))

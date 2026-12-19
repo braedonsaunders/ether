@@ -2,9 +2,11 @@ package plexguid
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,8 +37,12 @@ func TestDirectChildMatchCannotProveParentIdentity(t *testing.T) {
 			}
 			defer db.Close()
 			guid := "plex://" + tc.kind + "/602e5e2294f08e002d003344"
+			var episodeMatches atomic.Int64
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				typ := r.URL.Query().Get("type")
+				if typ == "4" {
+					episodeMatches.Add(1)
+				}
 				if (tc.kind == "season" && typ == "3") || (tc.kind == "episode" && typ == "4") {
 					fmt.Fprintf(w, `{"MediaContainer":{"Metadata":[{"guid":%q,"type":%q,"Guid":[{"id":%q}]%s}]}}`, guid, tc.kind, tc.ids, tc.indices)
 					return
@@ -47,6 +53,14 @@ func TestDirectChildMatchCannotProveParentIdentity(t *testing.T) {
 			s := New(db, Options{BaseURL: srv.URL, Token: func() string { return "fixture" }})
 			defer s.Close()
 			got, err := s.Resolve(ctx, tc.key)
+			if tc.kind == "episode" {
+				// An episode has no GUID to look up: only a published layout
+				// names one, and Plex is never asked to match an episode.
+				if got != "" || !errors.Is(err, core.ErrNotFound) || episodeMatches.Load() != 0 {
+					t.Fatalf("Resolve=%q err=%v episode match requests=%d", got, err, episodeMatches.Load())
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
