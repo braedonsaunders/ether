@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -226,6 +227,7 @@ func (s *Servers) runHeldPass(ctx context.Context, serverID int64) (bool, error)
 }
 
 func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit int) (bool, error) {
+	ctx = catalog.WithWatchEpisodeBatch(ctx)
 	srv, err := s.loadServer(ctx, serverID)
 	if err != nil {
 		return false, err
@@ -327,6 +329,41 @@ func (s *Servers) runHeldPassWithCap(ctx context.Context, serverID int64, limit 
 					}
 					matchedShows[key] = struct{}{}
 				case core.KindEpisode:
+					if cat, ordered := s.catalog.(pmsEpisodeCatalogue); ordered {
+						t, err := cat.WatchEpisodeTitle(ctx, key)
+						if errors.Is(err, core.ErrNotFound) {
+							continue
+						}
+						if err != nil {
+							return err
+						}
+						if err := add(pmsHeldRow{ratingKey: key, showKey: t.ShowKey, season: t.Season, episode: t.Episode}); err != nil {
+							return err
+						}
+						if err := add(pmsHeldRow{ratingKey: t.ShowKey, showKey: t.ShowKey}); err != nil {
+							return err
+						}
+						matchedShows[t.ShowKey] = struct{}{}
+						// A file range is expressed in PMS numbering. Its
+						// first episode may match by identity across orders;
+						// the remaining numbers need a shared order.
+						if t.EpisodeOrder == pmsMetadataOrder(md) {
+							for _, ep := range spannedEpisodes(md, t.Season, t.Episode) {
+								extra, err := cat.MatchWatchEpisode(ctx, t.ShowKey, catalog.WatchEpisode{
+									Order: t.EpisodeOrder, Number: core.EpisodeNumber{Season: t.Season, Episode: ep},
+								}, false)
+								if err != nil {
+									return err
+								}
+								if extra != 0 {
+									if err := add(pmsHeldRow{ratingKey: extra, showKey: t.ShowKey, season: t.Season, episode: ep}); err != nil {
+										return err
+									}
+								}
+							}
+						}
+						break
+					}
 					showKey, parent, season, episode, err := store.ChildCoordinates(ctx, s.db, key)
 					if err != nil {
 						return err

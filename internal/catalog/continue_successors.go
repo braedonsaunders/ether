@@ -197,6 +197,7 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 			SELECT t.key,t.season,t.episode,t.adult,t.release_known,t.released_ts
 			FROM catalog_titles t` + c.indexedBy("catalog_titles_show") + `
 			WHERE t.type='episode' AND t.show_key=a.show_key AND t.season>0 AND t.episode>0
+			  AND ` + canonicalSeasonMembership("t") + `
 			  AND (t.season,t.episode)>(CASE WHEN a.season>0 THEN a.season ELSE 0 END, CASE WHEN a.season>0 THEN a.episode ELSE 0 END)
 			  ` + watched + `
 			ORDER BY t.season,t.episode LIMIT 8
@@ -209,7 +210,7 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 			LEFT JOIN catalog_order_episodes previous ON previous.show_key=e.show_key AND previous.provider=e.provider
 			  AND previous.order_kind=e.order_kind AND previous.episode_key=a.effective_key
 			WHERE t.key=e.episode_key AND e.show_key=a.show_key AND e.provider=a.provider AND e.order_kind=a.order_kind
-			  AND e.season>0 AND e.episode>0 AND t.season>0 AND t.episode>0 AND t.adult=0
+			  AND e.season>0 AND e.episode>0 AND t.adult=0
 			  AND ((e.provider<>'manual' AND d.key IS NULL AND e.air_date<>'' AND e.air_date<=clock.today)
 			    OR ((e.provider='manual' OR d.key IS NOT NULL) AND t.release_known=1 AND t.released_ts<=clock.now_ts))
 			  AND ((previous.episode_key IS NOT NULL AND (e.season,e.episode)>(previous.season,previous.episode))

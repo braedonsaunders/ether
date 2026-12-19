@@ -1242,6 +1242,10 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 		case core.KindShow:
 			seasons, err := c.ensureOrderManifest(ctx, show, order)
 			if err != nil {
+				if order.Source == core.MetadataPlex && (errors.Is(err, errHydrating) || errors.Is(err, core.ErrDetailPending)) {
+					core.ReportDetailPending(ctx, show.Key, "seasons")
+					return []core.Title{}, nil
+				}
 				if canFallbackCanonical && ctx.Err() == nil {
 					break
 				}
@@ -1377,6 +1381,9 @@ func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core
 		srcUnavailable := src == nil || !src.Configured()
 		seasons, err := c.ensureOrderManifest(ctx, show, order)
 		if err != nil {
+			if order.Source == core.MetadataPlex && (errors.Is(err, errHydrating) || errors.Is(err, core.ErrDetailPending)) {
+				return nil, showEpisodesPending(ctx, key)
+			}
 			if !canFallback || ctx.Err() != nil {
 				return nil, err
 			}

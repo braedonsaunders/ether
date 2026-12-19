@@ -27,14 +27,9 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 		Number: core.EpisodeNumber{Season: int(md.ParentIndex), Episode: int(md.Index)},
 		Title:  md.Title, AirDate: md.OriginallyAvailableAt,
 	}
-	switch {
-	case strings.HasPrefix(md.GUID, "plex://episode/"):
+	remote.Order = pmsMetadataOrder(md)
+	if remote.Order.Source == core.MetadataPlex {
 		remote.PlexGUID = md.GUID
-		remote.Order = core.EpisodeOrder{Source: core.MetadataPlex, Kind: core.OrderAired}
-	case strings.HasPrefix(md.GUID, "com.plexapp.agents.themoviedb://"):
-		remote.Order = core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}
-	case strings.HasPrefix(md.GUID, "com.plexapp.agents.thetvdb://"):
-		remote.Order = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
 	}
 	for _, id := range pmsIDs(md) {
 		n, _ := strconv.ParseInt(id.value, 10, 64)
@@ -78,4 +73,19 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 		return cat.MatchWatchEpisode(ctx, show, remote, true)
 	}
 	return 0, nil
+}
+
+func pmsMetadataOrder(md pmsMetadata) core.EpisodeOrder {
+	var source core.MetadataSourceID
+	switch {
+	case strings.HasPrefix(md.GUID, "plex://episode/"):
+		source = core.MetadataPlex
+	case strings.HasPrefix(md.GUID, "com.plexapp.agents.themoviedb://"):
+		source = core.MetadataTMDB
+	case strings.HasPrefix(md.GUID, "com.plexapp.agents.thetvdb://"):
+		source = core.MetadataTVDB
+	default:
+		return core.EpisodeOrder{}
+	}
+	return core.EpisodeOrder{Source: source, Kind: core.OrderAired}
 }

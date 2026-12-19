@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/retryafter"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -84,6 +85,7 @@ type progressImport struct {
 }
 
 func (c *Client) checkProgress(ctx context.Context, userID int64, manual bool) (err error) {
+	ctx = catalog.WithWatchEpisodeBatch(ctx)
 	now := c.now()
 	imp := progressImport{client: c, userID: userID, lease: now.Add(progressTimeout + time.Minute).UnixNano()}
 	err = c.db.QueryRowContext(ctx, `UPDATE trakt_tokens SET progress_attempted=?, progress_lease=?

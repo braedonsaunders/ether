@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -258,6 +259,7 @@ func (s *Servers) loadPair(ctx context.Context, serverID, accountID, lease int64
 }
 
 func (s *Servers) runPair(ctx context.Context, p *pmsPair) error {
+	ctx = catalog.WithWatchEpisodeBatch(ctx)
 	if p.direction&pmsReceive != 0 {
 		if err := s.pull(ctx, p); err != nil {
 			return err
@@ -1319,6 +1321,7 @@ func (s *Servers) keyFromIDs(ctx context.Context, ids []pmsID, typ core.MediaTyp
 func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey) (int64, bool, error) {
 	episodeCatalogue, ordered := s.catalog.(pmsEpisodeCatalogue)
 	orderedEpisode := ordered && key.Kind() == core.KindEpisode
+	var episodeIDs core.IDs
 	if orderedEpisode {
 		if t, err := episodeCatalogue.WatchEpisodeTitle(ctx, key); errors.Is(err, core.ErrNotFound) {
 			return 0, false, nil
@@ -1326,6 +1329,7 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 			return 0, false, err
 		} else {
 			key = t.Key
+			episodeIDs = t.IDs
 		}
 	}
 	var pmsKey int64
@@ -1368,7 +1372,22 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 	if key.Kind() == core.KindEpisode {
 		wantGUID, section, libType = "plex://episode/", "show", 4
 	}
-	if !strings.HasPrefix(guid, wantGUID) {
+	var candidates []string
+	if strings.HasPrefix(guid, wantGUID) {
+		candidates = append(candidates, guid)
+	}
+	if orderedEpisode {
+		if episodeIDs.TMDB > 0 {
+			candidates = append(candidates, "tmdb://"+strconv.FormatInt(episodeIDs.TMDB, 10))
+		}
+		if episodeIDs.TVDB > 0 {
+			candidates = append(candidates, "tvdb://"+strconv.FormatInt(episodeIDs.TVDB, 10))
+		}
+		if episodeIDs.IMDB != "" {
+			candidates = append(candidates, "imdb://"+episodeIDs.IMDB)
+		}
+	}
+	if len(candidates) == 0 {
 		return 0, false, s.noteUnmatched(ctx, p, "out", ref, s.localTitle(ctx, key), "no_plex_id")
 	}
 	if !p.sectionsLoaded {
@@ -1381,21 +1400,34 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 		if sec.Type != section {
 			continue
 		}
-		items, err := p.client.byGUID(ctx, p.serverToken, sec.Key, libType, guid)
-		if err != nil {
-			return 0, false, err
-		}
-		for _, it := range items {
-			if it.GUID != guid || it.RatingKey <= 0 || !tmdbAgrees(it, key) {
-				continue
-			}
-			if _, err := s.db.ExecContext(ctx, `INSERT INTO plexwatch_pms_item(server_id,pms_key,rating_key,checked_at) VALUES(?,?,?,?)
-				ON CONFLICT(server_id,pms_key) DO UPDATE SET rating_key=excluded.rating_key,checked_at=excluded.checked_at`,
-				p.serverID, int64(it.RatingKey), int64(key), s.now().Unix()); err != nil {
+		for _, candidate := range candidates {
+			items, err := p.client.byGUID(ctx, p.serverToken, sec.Key, libType, candidate)
+			if err != nil {
 				return 0, false, err
 			}
-			s.clearUnmatched(ctx, p, "out", ref)
-			return int64(it.RatingKey), true, nil
+			for _, it := range items {
+				if it.RatingKey <= 0 || !tmdbAgrees(it, key) {
+					continue
+				}
+				if candidate != guid {
+					mapped, _, err := s.keyFromMetadataMode(ctx, p, it, false)
+					if err != nil {
+						return 0, false, err
+					}
+					if mapped != key {
+						continue
+					}
+				} else if it.GUID != guid {
+					continue
+				}
+				if _, err := s.db.ExecContext(ctx, `INSERT INTO plexwatch_pms_item(server_id,pms_key,rating_key,checked_at) VALUES(?,?,?,?)
+				ON CONFLICT(server_id,pms_key) DO UPDATE SET rating_key=excluded.rating_key,checked_at=excluded.checked_at`,
+					p.serverID, int64(it.RatingKey), int64(key), s.now().Unix()); err != nil {
+					return 0, false, err
+				}
+				s.clearUnmatched(ctx, p, "out", ref)
+				return int64(it.RatingKey), true, nil
+			}
 		}
 	}
 	return 0, false, s.noteUnmatched(ctx, p, "out", ref, s.localTitle(ctx, key), "not_on_server")

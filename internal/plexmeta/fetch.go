@@ -37,6 +37,7 @@ type providerItem struct {
 	ParentGUID            string  `json:"parentGuid"`
 	GrandparentGUID       string  `json:"grandparentGuid"`
 	LeafCount             int     `json:"leafCount"`
+	ChildCount            int     `json:"childCount"`
 	Duration              int     `json:"duration"` // milliseconds
 	Genre                 []struct {
 		Tag string `json:"tag"`

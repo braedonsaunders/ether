@@ -613,6 +613,7 @@ func (c *Catalog) refreshOrderSeason(ctx context.Context, show *core.Title, orde
 type matchEpisode struct {
 	key        core.RatingKey
 	ids        core.IDs
+	storedIDs  core.IDs
 	number     core.EpisodeNumber
 	name, date string
 }
@@ -660,15 +661,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 				return fmt.Errorf("catalog: invalid or duplicate provider episode")
 			}
 			seen[row.Episode], refs[row.Ref.ID] = true, true
-			if row.IDs.TMDB == show.IDs.TMDB {
-				row.IDs.TMDB = 0
-			}
-			if row.IDs.TVDB == show.IDs.TVDB {
-				row.IDs.TVDB = 0
-			}
-			if row.IDs.IMDB == show.IDs.IMDB {
-				row.IDs.IMDB = ""
-			}
+			row.IDs = episodeIDsOnly(show.IDs, row.IDs)
 			if date := firstAir[season.Season]; !metadataDate(row.AirDate).IsZero() && (date == "" || row.AirDate < date) {
 				firstAir[season.Season] = row.AirDate
 			}
@@ -687,6 +680,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			existing.Close()
 			return err
 		}
+		row.storedIDs, row.ids = row.ids, episodeIDsOnly(show.IDs, row.ids)
 		if released != 0 {
 			row.date = time.Unix(released, 0).UTC().Format(time.DateOnly)
 		}
@@ -829,7 +823,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 		season, key := seasons[row.Season], keys[i]
 		if previous, ok := episodeByKey[key]; ok {
 			ids := mergeSourceIDs(previous.ids, row.IDs)
-			if ids != previous.ids {
+			if ids != previous.storedIDs {
 				_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tmdb_id=?,tvdb=?,imdb=? WHERE key=?`, ids.TMDB, ids.TVDB, ids.IMDB, key)
 				if err != nil {
 					return err

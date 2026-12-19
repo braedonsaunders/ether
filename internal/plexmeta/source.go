@@ -205,9 +205,15 @@ func (s *Source) Seasons(ctx context.Context, ref core.ProviderRef, order core.E
 			return nil, plexprovider.ErrInvalidPage
 		}
 		seen[*item.Index] = true
+		count := max(item.LeafCount, item.ChildCount)
+		if count == 0 {
+			// A children response can omit counts. Do not hide a listed
+			// season until its episode page actually proves it empty.
+			count = -1
+		}
 		out = append(out, core.SeasonSummary{Ref: season, Season: *item.Index, Title: item.Title,
 			Summary: item.Summary, PosterPath: allowedPlexImage(absURL(s.client.o.BaseURL, item.Thumb)),
-			AirDate: item.OriginallyAvailableAt, EpisodeCount: item.LeafCount})
+			AirDate: item.OriginallyAvailableAt, EpisodeCount: count})
 	}
 	return out, nil
 }

@@ -18,40 +18,101 @@ type WatchEpisode struct {
 	Order          core.EpisodeOrder
 }
 
+type watchEpisodeBatchKey struct{}
+
+type watchEpisodeLayout struct {
+	show   *core.Title
+	layout EpisodeLayout
+	plex   map[string]core.RatingKey
+}
+
+// WithWatchEpisodeBatch memoizes only the shows referenced by one sequential
+// sync batch. The fixed cap also bounds memory during PMS inventory walks.
+func WithWatchEpisodeBatch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, watchEpisodeBatchKey{}, make(map[core.RatingKey]watchEpisodeLayout))
+}
+
+func (c *Catalog) watchEpisodeLayout(ctx context.Context, key core.RatingKey) (watchEpisodeLayout, error) {
+	batch, _ := ctx.Value(watchEpisodeBatchKey{}).(map[core.RatingKey]watchEpisodeLayout)
+	if found, ok := batch[key]; ok {
+		return found, nil
+	}
+	show, err := c.storedTitle(ctx, key)
+	if err != nil {
+		return watchEpisodeLayout{}, err
+	}
+	if show.Adult || show.Type != core.TypeShow {
+		return watchEpisodeLayout{}, core.ErrNotFound
+	}
+	effective, err := c.effectiveEpisodeOrder(ctx, show)
+	if err != nil {
+		return watchEpisodeLayout{}, err
+	}
+	layout, _, err := c.readEpisodeLayout(ctx, show, effective.Order)
+	entry := watchEpisodeLayout{show: show, layout: layout}
+	if err == nil && batch != nil {
+		if len(batch) >= 48 {
+			clear(batch)
+		}
+		batch[key] = entry
+	}
+	return entry, err
+}
+
+func (c *Catalog) watchEpisodePlexKeys(ctx context.Context, key core.RatingKey, entry *watchEpisodeLayout) error {
+	if entry.plex != nil {
+		return nil
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT i.provider_id,t.key FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
+		CROSS JOIN catalog_identity i WHERE t.show_key=? AND t.type='episode'
+		AND i.key=t.key AND i.provider=? AND i.kind=?`, entry.show.Key, core.MetadataPlex, core.KindEpisode)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	ids := map[string]core.RatingKey{}
+	for rows.Next() {
+		var id string
+		var key core.RatingKey
+		if err := rows.Scan(&id, &key); err != nil {
+			return err
+		}
+		ids[id] = key
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	entry.plex = ids
+	if batch, ok := ctx.Value(watchEpisodeBatchKey{}).(map[core.RatingKey]watchEpisodeLayout); ok {
+		batch[key] = *entry
+	}
+	return nil
+}
+
 // MatchWatchEpisode joins remote evidence to the show's selected membership.
 // Refresh is for an explicit sync job, not an inventory or history read.
 func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, remote WatchEpisode, refresh bool) (core.RatingKey, error) {
-	show, err := c.storedTitle(ctx, key)
+	entry, err := c.watchEpisodeLayout(ctx, key)
 	if errors.Is(err, core.ErrNotFound) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
 	}
-	order, err := c.effectiveEpisodeOrder(ctx, show)
-	if err != nil {
-		return 0, err
-	}
-	if show.Adult || show.Type != core.TypeShow {
-		return 0, nil
-	}
+	show, order := entry.show, entry.layout.Order
 	remote.IDs = episodeIDsOnly(show.IDs, remote.IDs)
 	find := func() (core.RatingKey, error) {
 		var guidKey core.RatingKey
 		if remote.PlexGUID != "" {
-			guidKey, err = sourceIdentity(ctx, c.db, core.KindEpisode, core.MetadataPlex, remote.PlexGUID)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if err := c.watchEpisodePlexKeys(ctx, key, &entry); err != nil {
 				return 0, err
 			}
-		}
-		layout, _, err := c.readEpisodeLayout(ctx, show, order.Order)
-		if err != nil {
-			return 0, err
+			guidKey = entry.plex[remote.PlexGUID]
 		}
 		var exact, sameNumber, byDateTitle core.RatingKey
 		var ambiguousDateTitle bool
 		remoteFacts := episodeFacts(core.IDs{}, remote.AirDate, remote.Title)
-		for _, ep := range layout.Episodes {
+		for _, ep := range entry.layout.Episodes {
 			ids := episodeIDsOnly(show.IDs, ep.IDs)
 			if !compatibleEpisodeIDs(ids, remote.IDs) {
 				continue
@@ -88,7 +149,7 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 		if len(remoteFacts) > 0 {
 			return 0, nil
 		}
-		if order.Order == remote.Order && remote.IDs == (core.IDs{}) && remote.PlexGUID == "" {
+		if order == remote.Order && remote.IDs == (core.IDs{}) && remote.PlexGUID == "" {
 			return sameNumber, nil
 		}
 		return 0, nil
@@ -98,23 +159,45 @@ func (c *Catalog) MatchWatchEpisode(ctx context.Context, key core.RatingKey, rem
 		return match, err
 	}
 	ctx = core.WithMetadataRefresh(ctx)
-	if order.Order == remote.Order || !providerLayout(show, order.Order) {
+	if order == remote.Order || !providerLayout(show, order) {
 		ep, err := c.ResolveEpisodeAt(ctx, show.Key, remote.Number.Season, remote.Number.Episode)
 		if err != nil && !errors.Is(err, core.ErrNotFound) {
 			return 0, err
 		}
-		if !ep.Key.Allocated() && ep.Key != 0 && order.Order == tmdbAired &&
+		if !ep.Key.Allocated() && ep.Key != 0 && order == tmdbAired &&
 			(remote.IDs.TVDB > 0 && ep.IDs.TVDB == 0 || remote.IDs.IMDB != "" && ep.IDs.IMDB == "") {
 			c.MaterializeEpisodeIDs(ctx, ep.Key)
 		}
-	} else if remote.IDs != (core.IDs{}) || remote.PlexGUID != "" || remote.Title != "" && remote.AirDate != "" {
+	} else if !watchLayoutComplete(entry.layout) &&
+		(remote.IDs != (core.IDs{}) || remote.PlexGUID != "" || remote.Title != "" && remote.AirDate != "") {
 		// Different numbering: an observed episode can live in any season.
 		// Only the sync retry path may fill this specific show's layout.
 		if _, err := c.HydrateEpisodeLayout(ctx, show.Key); err != nil {
 			return 0, err
 		}
+	} else {
+		return 0, nil
+	}
+	if batch, ok := ctx.Value(watchEpisodeBatchKey{}).(map[core.RatingKey]watchEpisodeLayout); ok {
+		delete(batch, key)
+	}
+	entry, err = c.watchEpisodeLayout(ctx, key)
+	if err != nil {
+		return 0, err
 	}
 	return find()
+}
+
+func watchLayoutComplete(layout EpisodeLayout) bool {
+	if len(layout.Seasons) == 0 {
+		return false
+	}
+	for season := range layout.Seasons {
+		if !layout.Complete[season] && season > 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func episodeIDsOnly(show, ids core.IDs) core.IDs {
@@ -140,18 +223,16 @@ func (c *Catalog) WatchEpisodeTitle(ctx context.Context, key core.RatingKey) (*c
 	if t.Type != core.TypeEpisode || t.Adult {
 		return nil, core.ErrNotFound
 	}
-	ep, ok, err := c.CachedEpisodeLayout(ctx, t.ShowKey)
+	entry, err := c.watchEpisodeLayout(ctx, t.ShowKey)
 	if err != nil {
 		return nil, err
 	}
-	if ok {
-		for _, member := range ep.Episodes {
-			if member.Key == t.Key {
-				t.IDs = episodeIDsOnly(t.ShowIDs, member.IDs)
-				t.EpisodeOrder = ep.Order
-				applyEpisodeCoordinate(t, member)
-				return t, nil
-			}
+	for _, member := range entry.layout.Episodes {
+		if member.Key == t.Key {
+			t.IDs = episodeIDsOnly(entry.show.IDs, member.IDs)
+			t.EpisodeOrder = entry.layout.Order
+			applyEpisodeCoordinate(t, member)
+			return t, nil
 		}
 	}
 	return nil, core.ErrNotFound

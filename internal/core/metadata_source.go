@@ -225,7 +225,7 @@ const (
 )
 
 // MetadataSources is safe for concurrent use. Registration order is retained
-// so the first configured source can be used as a default.
+// for default selection, with the connected Plex account as the last source.
 type MetadataSources struct {
 	mu      sync.RWMutex
 	sources []MetadataSource
@@ -251,7 +251,15 @@ func (r *MetadataSources) Register(source MetadataSource) {
 			return
 		}
 	}
-	r.sources = append(r.sources, source)
+	last := len(r.sources) - 1
+	if last >= 0 && source.ID() != MetadataPlex && r.sources[last].ID() == MetadataPlex {
+		// Connecting Plex makes it selectable without displacing an
+		// explicitly configured plugin as the automatic source.
+		r.sources = append(r.sources, r.sources[last])
+		r.sources[last] = source
+	} else {
+		r.sources = append(r.sources, source)
+	}
 }
 
 func (r *MetadataSources) Unregister(id MetadataSourceID) {

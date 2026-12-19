@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/state"
 )
@@ -954,6 +955,7 @@ func (c *Client) PullHistory(ctx context.Context, userID int64, limit int) ([]co
 }
 
 func (c *Client) pullHistory(ctx context.Context, userID int64, limit int) ([]core.HistoryEntry, error) {
+	ctx = catalog.WithWatchEpisodeBatch(ctx)
 	var out []core.HistoryEntry
 	status, b, err := c.authed(ctx, userID, http.MethodGet, fmt.Sprintf("/sync/history/movies?page=1&limit=%d", limit), nil)
 	if err != nil {

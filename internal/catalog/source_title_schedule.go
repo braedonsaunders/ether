@@ -26,8 +26,16 @@ func (c *Catalog) providerDrawerEpisodes(show core.RatingKey, order core.Episode
 }
 
 func (c *Catalog) providerTitleSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, since time.Time, limit int) (*ShowSchedule, error) {
-	if err := c.refreshProviderSchedule(ctx, show, order); err != nil {
-		return nil, err
+	if order.Source == core.MetadataPlex {
+		// The show drawer asks for season headers. Load the season's
+		// episodes only when its row is opened.
+		if _, err := c.ensureOrderManifest(core.WithColdDetail(ctx, show.Key), show, order); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := c.refreshProviderSchedule(ctx, show, order); err != nil {
+			return nil, err
+		}
 	}
 	episodes := c.providerDrawerEpisodes(show.Key, order)
 	out := &ShowSchedule{}
@@ -82,6 +90,9 @@ func orderDateBound(t time.Time) string {
 }
 
 func (c *Catalog) providerSeasonSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, season int) ([]DatedEpisode, error) {
+	if order.Source == core.MetadataPlex {
+		ctx = core.WithColdDetail(ctx, show.Key)
+	}
 	seasons, err := c.ensureOrderManifest(ctx, show, order)
 	if err != nil {
 		return nil, err
