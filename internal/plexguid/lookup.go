@@ -225,16 +225,21 @@ func (s *Service) VerifiedRange(ctx context.Context, after, below core.RatingKey
 	return s.verifiedPage(ctx, "m.rating_key>? AND m.rating_key<?", []any{after, below}, limit)
 }
 
-// VerifiedEpisodes pages through the verified episode mappings for a show,
-// including provider-allocated children whose keys do not encode their show.
+// VerifiedEpisodes pages through a show's published episode identities. A
+// zero cursor marks exhaustion. Standalone mappings stored by earlier
+// versions are not episode identity and are not read.
 func (s *Service) VerifiedEpisodes(ctx context.Context, show, after core.RatingKey, limit int) ([]Verified, core.RatingKey, error) {
-	bounds := "m.rating_key IN (SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?)"
-	args := []any{after, show, core.KindEpisode}
-	if !show.Allocated() {
-		bounds = "(" + bounds + " OR (m.rating_key>=? AND m.rating_key<?))"
-		args = append(args, core.EpisodeKey(show.TMDB(), 0, 0), core.EpisodeKey(show.TMDB()+1, 0, 0))
+	if s.o.ShowEpisodes == nil {
+		return nil, 0, nil
 	}
-	return s.verifiedPage(ctx, "m.rating_key>? AND "+bounds, args, limit)
+	if limit <= 0 || limit > 500 {
+		limit = 500
+	}
+	page, err := s.o.ShowEpisodes(ctx, show, after, limit)
+	if err != nil || len(page) == 0 {
+		return nil, 0, err
+	}
+	return page, page[len(page)-1].Key, nil
 }
 
 func (s *Service) verifiedPage(ctx context.Context, filter string, args []any, limit int) ([]Verified, core.RatingKey, error) {

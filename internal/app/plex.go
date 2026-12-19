@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -10,6 +11,7 @@ import (
 	"runtime/debug"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/plexguid"
 	plexmeta "github.com/braedonsaunders/ether/internal/plexmeta"
@@ -56,7 +58,29 @@ func (a *App) ensurePlexAccountServices() error {
 			if a.catalog == nil {
 				return 0, core.ErrNotFound
 			}
-			return a.catalog.PublishedPlexEpisodeKey(ctx, guid)
+			key, err := a.catalog.PublishedPlexEpisodeKey(ctx, guid)
+			if errors.Is(err, catalog.ErrWatchIdentityAmbiguous) {
+				err = plexguid.ErrAmbiguous
+			}
+			return key, err
+		},
+		ShowEpisodes: func(ctx context.Context, show, after core.RatingKey, limit int) ([]plexguid.Verified, error) {
+			if a.catalog == nil {
+				return nil, nil
+			}
+			if after == 0 {
+				// The watch import is a write. Starting a show, it asks once
+				// for that show's Plex layout to be published.
+				if err := a.catalog.RequestPlexEpisodeIdentity(ctx, show, false); err != nil {
+					return nil, err
+				}
+			}
+			published, err := a.catalog.PublishedPlexShowEpisodes(ctx, show, after, limit)
+			page := make([]plexguid.Verified, 0, len(published))
+			for _, episode := range published {
+				page = append(page, plexguid.Verified{Key: episode.Key, GUID: episode.GUID})
+			}
+			return page, err
 		},
 		PublishEpisodeGUID: func(ctx context.Context, key core.RatingKey) (string, error) {
 			if a.catalog == nil {

@@ -51,6 +51,14 @@ type Options struct {
 	// OnMembershipChanged fires after local-file catalogue membership or
 	// episode rows commit, so catalog browse/count caches invalidate.
 	OnMembershipChanged func(core.LibraryID)
+	// RecordOrderMembership runs in the transaction that adds a title to a
+	// library's local files or drops it. Which library holds a show can
+	// decide the episode order it follows.
+	RecordOrderMembership func(ctx context.Context, tx *sql.Tx, keys ...core.RatingKey) error
+	// EditLibrarySources is called before a library's folder sources are
+	// rewritten. The function it returns records the edit afterwards, in
+	// the same transaction, as any other library edit is recorded.
+	EditLibrarySources func(ctx context.Context, tx *sql.Tx, id core.LibraryID) (func(context.Context) error, error)
 	// DataDir is Ether’s private storage, which cannot be exposed as a link folder.
 	DataDir string
 	// LinkPaths supplies the mount permissions for a local root.
@@ -69,6 +77,8 @@ type Service struct {
 	batch                  int
 	expandAllowedLibraries func(ctx context.Context, allowed []core.LibraryID, matchKind string) []core.LibraryID
 	onMembershipChanged    func(core.LibraryID)
+	recordOrderMembership  func(context.Context, *sql.Tx, ...core.RatingKey) error
+	editLibrarySources     func(context.Context, *sql.Tx, core.LibraryID) (func(context.Context) error, error)
 	dataDir                string
 	linkPaths              func(context.Context, string) scan.LinkPaths
 
@@ -123,10 +133,29 @@ func New(db *sql.DB, o Options) (*Service, error) {
 		batch:                  b,
 		expandAllowedLibraries: o.ExpandAllowedLibraries,
 		onMembershipChanged:    o.OnMembershipChanged,
+		recordOrderMembership:  o.RecordOrderMembership,
+		editLibrarySources:     o.EditLibrarySources,
 		dataDir:                o.DataDir,
 		linkPaths:              o.LinkPaths,
 		appliedSinceCount:      map[int64]int64{},
 	}, nil
+}
+
+// orderMembership records shows that joined or left a library's local files.
+func (s *Service) orderMembership(ctx context.Context, tx *sql.Tx, keys ...core.RatingKey) error {
+	if s.recordOrderMembership == nil || len(keys) == 0 {
+		return nil
+	}
+	return s.recordOrderMembership(ctx, tx, keys...)
+}
+
+// librarySourcesEdit starts an edit of a library's folder sources made on
+// its own, outside library creation.
+func (s *Service) librarySourcesEdit(ctx context.Context, tx *sql.Tx, id core.LibraryID) (func(context.Context) error, error) {
+	if s.editLibrarySources == nil {
+		return func(context.Context) error { return nil }, nil
+	}
+	return s.editLibrarySources(ctx, tx, id)
 }
 
 func (s *Service) notifyMembershipChanged(id core.LibraryID) {
@@ -315,8 +344,15 @@ func (s *Service) createRoot(ctx context.Context, libraryID core.LibraryID, root
 		return Root{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	recordSources, err := s.librarySourcesEdit(ctx, tx, libraryID)
+	if err != nil {
+		return Root{}, err
+	}
 	ids, _, err := s.AddFolderSources(ctx, tx, libraryID, []string{clean})
 	if err != nil {
+		return Root{}, err
+	}
+	if err := recordSources(ctx); err != nil {
 		return Root{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -577,6 +613,10 @@ func (s *Service) RemoveRoot(ctx context.Context, id int64, confirm bool) error 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	recordSources, err := s.librarySourcesEdit(ctx, tx, root.LibraryID)
+	if err != nil {
+		return err
+	}
 	sources, err := lockLibrarySources(ctx, tx, root.LibraryID)
 	if err != nil {
 		return err
@@ -607,11 +647,30 @@ func (s *Service) RemoveRoot(ctx context.Context, id int64, confirm bool) error 
 	}
 	// Drop catalogue membership this root was the last local source for.
 	src := core.CatalogueSourceStorageKey(core.LocalCatalogueSource(root.LibraryID))
-	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries_catalogue_members
+	dropped, err := tx.QueryContext(ctx, `DELETE FROM libraries_catalogue_members
 		WHERE source_id=? AND key NOT IN (
 			SELECT f.title_key FROM local_files f JOIN local_roots r ON r.id=f.root_id
-			WHERE r.library_id=? AND f.match_state='matched' AND f.title_key<>0)`,
-		src, int64(root.LibraryID)); err != nil {
+			WHERE r.library_id=? AND f.match_state='matched' AND f.title_key<>0) RETURNING key`,
+		src, int64(root.LibraryID))
+	if err != nil {
+		return err
+	}
+	var left []core.RatingKey
+	for dropped.Next() {
+		var key core.RatingKey
+		if err := dropped.Scan(&key); err != nil {
+			dropped.Close()
+			return err
+		}
+		left = append(left, key)
+	}
+	if err := errors.Join(dropped.Err(), dropped.Close()); err != nil {
+		return err
+	}
+	if err := s.orderMembership(ctx, tx, left...); err != nil {
+		return err
+	}
+	if err := recordSources(ctx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

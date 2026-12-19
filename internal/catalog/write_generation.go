@@ -50,10 +50,15 @@ func (c *Catalog) FollowCatalogueChanges(bus clusterbus.Bus, connected func() bo
 			invalidate(payload)
 			queueFold(catalogueWake)
 		}
+		// Another node queued order publication, or a reconnect may have
+		// missed that it did: read the next due time again.
+		orders := func([]byte) { c.WakeOrderPublication() }
 		unsubscribers = append(unsubscribers,
 			bus.Subscribe("catalog-tallies", committed),
 			bus.Subscribe(clusterbus.TopicResync, invalidate),
 			bus.Subscribe(clusterbus.TopicDisconnected, invalidate),
+			bus.Subscribe(orderJobsTopic, orders),
+			bus.Subscribe(clusterbus.TopicResync, orders),
 		)
 		c.writeGen.Add(1)
 		c.writeGen.connected.Store(&connected)

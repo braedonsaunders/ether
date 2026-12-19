@@ -737,7 +737,7 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	}
 	changed := changedPluginShelfMembers(prior, keys, unshared)
 	orderWriter, _ := s.cat.(interface {
-		RecordOrderPublication(context.Context, *sql.Tx, ...core.RatingKey) error
+		RecordOrderMembership(context.Context, *sql.Tx, ...core.RatingKey) error
 		WakeOrderPublication()
 	})
 	if orderWriter != nil {
@@ -745,7 +745,7 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 		if err != nil {
 			return time.Time{}, nil, err
 		}
-		if err := orderWriter.RecordOrderPublication(ctx, tx, affected...); err != nil {
+		if err := orderWriter.RecordOrderMembership(ctx, tx, affected...); err != nil {
 			return time.Time{}, nil, err
 		}
 	}

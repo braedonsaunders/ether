@@ -114,11 +114,32 @@ func (a *App) writeIPTVCatalogueError(ctx context.Context, id, reason string) er
 	}
 	defer tx.Rollback()
 	key := core.CatalogueSourceStorageKey(id)
-	res, err := tx.ExecContext(writeCtx, `DELETE FROM libraries_catalogue_members WHERE source_id=?`, key)
+	removed, err := tx.QueryContext(writeCtx, `DELETE FROM libraries_catalogue_members WHERE source_id=? RETURNING key`, key)
 	if err != nil {
 		return err
 	}
-	deleted, _ := res.RowsAffected()
+	deleted := 0
+	var shows []core.RatingKey
+	for removed.Next() {
+		var member core.RatingKey
+		if err := removed.Scan(&member); err != nil {
+			removed.Close()
+			return err
+		}
+		deleted++
+		if member.Kind() == core.KindShow {
+			shows = append(shows, member)
+		}
+	}
+	if err := errors.Join(removed.Err(), removed.Close()); err != nil {
+		return err
+	}
+	// The shows left a library, which can change who chooses their order.
+	if a.catalog != nil {
+		if err := a.catalog.RecordOrderMembership(writeCtx, tx, shows...); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.ExecContext(writeCtx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error,listed,item_limit,kind_counts) VALUES(?,0,0,?,0,0,'')
 		ON CONFLICT(source_id) DO UPDATE SET refreshed=0,item_count=0,last_error=excluded.last_error,listed=0,item_limit=0,kind_counts=''`, key, reason); err != nil {
 		return err
@@ -128,6 +149,7 @@ func (a *App) writeIPTVCatalogueError(ctx context.Context, id, reason string) er
 	}
 	if deleted > 0 && a.catalog != nil {
 		a.catalog.CatalogueSourcesChanged()
+		a.catalog.WakeOrderPublication()
 	}
 	return nil
 }
@@ -203,7 +225,7 @@ func (a *App) syncIPTVCatalogue(ctx context.Context, id, providerID string) erro
 	defer tx.Rollback()
 	key := core.CatalogueSourceStorageKey(id)
 	inserted, deleted, err := syncCatalogueMemberKeys(writeCtx, tx, key, keys, func(changed []core.RatingKey) error {
-		return a.catalog.RecordOrderPublication(writeCtx, tx, changed...)
+		return a.catalog.RecordOrderMembership(writeCtx, tx, changed...)
 	})
 	if err != nil {
 		return err

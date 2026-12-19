@@ -352,9 +352,16 @@ func (s *Service) addMembershipTx(ctx context.Context, tx *sql.Tx, libraryID cor
 	if key == 0 {
 		return nil
 	}
-	_, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id, key) VALUES(?,?) ON CONFLICT DO NOTHING`,
+	result, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id, key) VALUES(?,?) ON CONFLICT DO NOTHING`,
 		core.CatalogueSourceStorageKey(core.LocalCatalogueSource(libraryID)), int64(key))
-	return err
+	if err != nil {
+		return err
+	}
+	// Another file of a title the library already holds changes nothing.
+	if joined, err := result.RowsAffected(); err != nil || joined == 0 {
+		return err
+	}
+	return s.orderMembership(ctx, tx, key)
 }
 
 func (s *Service) dropMembershipIfLastTx(ctx context.Context, tx *sql.Tx, libraryID core.LibraryID, key core.RatingKey, exceptFile int64) error {
@@ -365,9 +372,15 @@ func (s *Service) dropMembershipIfLastTx(ctx context.Context, tx *sql.Tx, librar
 	if err != nil || n > 0 {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM libraries_catalogue_members WHERE source_id=? AND key=?`,
+	result, err := tx.ExecContext(ctx, `DELETE FROM libraries_catalogue_members WHERE source_id=? AND key=?`,
 		core.CatalogueSourceStorageKey(core.LocalCatalogueSource(libraryID)), int64(key))
-	return err
+	if err != nil {
+		return err
+	}
+	if left, err := result.RowsAffected(); err != nil || left == 0 {
+		return err
+	}
+	return s.orderMembership(ctx, tx, key)
 }
 
 func (s *Service) deleteFileTx(ctx context.Context, tx *sql.Tx, f File, libraryID core.LibraryID) error {

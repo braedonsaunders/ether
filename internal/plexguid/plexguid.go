@@ -90,11 +90,19 @@ type Options struct {
 	// EnsureTitle warms the local catalogue row for a rating key discovered
 	// via reverse GUID lookup so identity verification has the local title and
 	// release year even when the title has never been opened before.
-	EnsureTitle           func(context.Context, core.RatingKey) error
+	EnsureTitle func(context.Context, core.RatingKey) error
+	// Episode identity belongs to the catalogue's order publication. These
+	// read what it has published; this service resolves no episode itself.
 	PublishedEpisodeGUIDs func(context.Context, []core.RatingKey) map[core.RatingKey]string
 	PublishedEpisodeKey   func(context.Context, string) (core.RatingKey, error)
-	PublishEpisodeGUID    func(context.Context, core.RatingKey) (string, error)
 	PublishedShowKey      func(context.Context, string) (core.RatingKey, error)
+	// PublishEpisodeGUID is reached only through Resolve, which the
+	// play-state export calls. It may ask the catalogue to publish a show's
+	// Plex layout. Scheduled, repair and bounded lookups never call it.
+	PublishEpisodeGUID func(context.Context, core.RatingKey) (string, error)
+	// ShowEpisodes pages a show's published episode identities in key order
+	// for the watch import, after the given key.
+	ShowEpisodes func(ctx context.Context, show, after core.RatingKey, limit int) ([]Verified, error)
 }
 
 type Service struct {
@@ -216,7 +224,7 @@ func (s *Service) Schedule(keys ...core.RatingKey) {
 		return
 	}
 	for _, k := range keys {
-		if !resolvableKey(k) {
+		if !backgroundKey(k) {
 			continue
 		}
 		s.mu.Lock()
@@ -232,6 +240,13 @@ func (s *Service) Schedule(keys ...core.RatingKey) {
 			s.done(k)
 		}
 	}
+}
+
+// backgroundKey reports whether this service may look a key up on its own
+// initiative. Episodes are excluded: their GUIDs come from the catalogue's
+// published order, and asking for one is a write that only Resolve makes.
+func backgroundKey(k core.RatingKey) bool {
+	return resolvableKey(k) && k.Kind() != core.KindEpisode
 }
 
 func (s *Service) worker() {
@@ -269,10 +284,13 @@ func (s *Service) repairMappings() {
 	if interval <= 0 {
 		interval = time.Second
 	}
+	// Legacy episode rows are neither served nor repaired; the pass must
+	// not keep finding them.
+	const notEpisode = ` AND m.guid NOT LIKE 'plex://episode/%'`
 	queries := [3]string{
-		`SELECT m.rating_key FROM plexguid_mappings m WHERE m.rating_key>? AND m.guid<>'' AND NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid) ORDER BY m.rating_key LIMIT 1`,
-		`SELECT m.rating_key FROM plexguid_mappings m WHERE m.rating_key>? AND m.rating_key>=3000000000000000 AND m.rating_key<5000000000000000 AND m.guid<>'' AND NOT EXISTS (SELECT 1 FROM plexguid_parentage p WHERE p.rating_key=m.rating_key) ORDER BY m.rating_key LIMIT 1`,
-		`SELECT m.rating_key FROM plexguid_mappings m JOIN plexguid_identity i ON i.rating_key=m.rating_key AND i.guid=m.guid WHERE m.rating_key>? AND i.credits_rule<>2 AND m.guid<>'' ORDER BY m.rating_key LIMIT 1`,
+		`SELECT m.rating_key FROM plexguid_mappings m WHERE m.rating_key>? AND m.guid<>''` + notEpisode + ` AND NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid) ORDER BY m.rating_key LIMIT 1`,
+		`SELECT m.rating_key FROM plexguid_mappings m WHERE m.rating_key>? AND m.rating_key>=3000000000000000 AND m.rating_key<5000000000000000 AND m.guid<>''` + notEpisode + ` AND NOT EXISTS (SELECT 1 FROM plexguid_parentage p WHERE p.rating_key=m.rating_key) ORDER BY m.rating_key LIMIT 1`,
+		`SELECT m.rating_key FROM plexguid_mappings m JOIN plexguid_identity i ON i.rating_key=m.rating_key AND i.guid=m.guid WHERE m.rating_key>? AND i.credits_rule<>2 AND m.guid<>''` + notEpisode + ` ORDER BY m.rating_key LIMIT 1`,
 	}
 	var after [3]int64
 	var foundInPass [3]bool
@@ -386,7 +404,7 @@ func (s *Service) repairMappings() {
 		}
 		turn = (queue + 1) % len(queries)
 		k := core.RatingKey(key)
-		if !resolvableKey(k) {
+		if !backgroundKey(k) {
 			after[queue] = key
 			continue
 		}
@@ -507,7 +525,7 @@ func (s *Service) enqueuePriority(k core.RatingKey) {
 	if s == nil || s.priority == nil || s.ctx.Err() != nil {
 		return
 	}
-	if !resolvableKey(k) {
+	if !backgroundKey(k) {
 		return
 	}
 	s.mu.Lock()
@@ -529,7 +547,7 @@ func (s *Service) enqueuePriority(k core.RatingKey) {
 // queueRepair marks k for forced re-verification and sends it to a worker. It
 // returns false when the key is already pending or the worker queue is full.
 func (s *Service) queueRepair(k core.RatingKey) bool {
-	if !resolvableKey(k) {
+	if !backgroundKey(k) {
 		return false
 	}
 	s.mu.Lock()
@@ -826,7 +844,7 @@ func (s *Service) ResolveBounded(ctx context.Context, k core.RatingKey, wait tim
 	if g := s.Cached(ctx, k); g != "" {
 		return g
 	}
-	if s.o.Token == nil || s.o.Token() == "" {
+	if !backgroundKey(k) || s.o.Token == nil || s.o.Token() == "" {
 		return ""
 	}
 	if !s.unprovenMapping(ctx, k) {

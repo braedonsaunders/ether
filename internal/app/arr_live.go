@@ -412,6 +412,11 @@ func (a *App) refreshArrItemWithMoves(ctx context.Context, row config.ArrIntegra
 		if err != nil {
 			return err
 		}
+		if delta != 0 {
+			if err := a.catalog.RecordOrderMembership(ctx, tx, title.Key); err != nil {
+				return err
+			}
+		}
 	} else if _, err := tx.ExecContext(ctx, `DELETE FROM arr_titles WHERE source_id=? AND arr_id=?`, key, id); err != nil {
 		return err
 	}
@@ -423,6 +428,11 @@ func (a *App) refreshArrItemWithMoves(ctx context.Context, row config.ArrIntegra
 		deleted, err := res.RowsAffected()
 		if err != nil {
 			return err
+		}
+		if deleted != 0 {
+			if err := a.catalog.RecordOrderMembership(ctx, tx, core.RatingKey(previous)); err != nil {
+				return err
+			}
 		}
 		delta -= deleted
 	}
@@ -438,6 +448,7 @@ func (a *App) refreshArrItemWithMoves(ctx context.Context, row config.ArrIntegra
 		pass.liveItems[id] = titleKey
 	}
 	a.catalog.QueueLibraryMembershipRefresh(key)
+	a.catalog.WakeOrderPublication()
 	if a.resolver != nil {
 		a.resolver.InvalidateDetailVariants()
 	}

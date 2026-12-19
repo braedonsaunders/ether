@@ -74,7 +74,7 @@ func writeManualShow(ctx context.Context, tx *sql.Tx, show *core.Title, seasons 
 	for _, season := range seasons {
 		manifest = append(manifest, core.SeasonSummary{Season: season.Number, Title: strings.TrimSpace(season.Title), EpisodeCount: len(season.Episodes)})
 	}
-	if err := writeOrderManifest(ctx, tx, show, manualAired, manifest, now, postgres); err != nil {
+	if _, err := writeOrderManifest(ctx, tx, show, manualAired, manifest, now, postgres); err != nil {
 		return err
 	}
 	for _, season := range seasons {

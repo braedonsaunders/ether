@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1233,10 +1234,103 @@ func (c *Catalog) UpsertCatalogueSourceSnapshot(ctx context.Context, titles []co
 	for i, t := range titles {
 		items[i] = upsertItem{t: t, o: upsertOpts{browsable: t.IsReleased(now), preserveDetailed: true}}
 	}
+	// A source can correct the IDs a provider finds a show by. Only those
+	// shows are read from their providers again. The comparison is with the
+	// stored row and needs no saved baseline, so a show the snapshot leaves
+	// as it was asks for nothing: on any sync, the first after an upgrade
+	// included.
+	suspects, err := c.listedShowIdentityChanges(ctx, titles)
+	if err != nil {
+		return err
+	}
+	queued := false
+	if len(suspects) != 0 {
+		record := after
+		after = func(ctx context.Context, tx *sql.Tx) error {
+			keys := make([]core.RatingKey, 0, len(suspects))
+			for key := range suspects {
+				keys = append(keys, key)
+			}
+			stored, err := c.storedShowIdentities(ctx, tx, keys)
+			if err != nil {
+				return err
+			}
+			keys = slices.DeleteFunc(keys, func(key core.RatingKey) bool { return stored[key] == suspects[key] })
+			if len(keys) != 0 {
+				if err := c.recordOrderPublication(ctx, tx, keys, true); err != nil {
+					return err
+				}
+				queued = true
+			}
+			if record != nil {
+				return record(ctx, tx)
+			}
+			return nil
+		}
+	}
 	if after == nil {
 		return c.upsertTxAt(ctx, items, now, true)
 	}
-	return c.upsertTxAt(ctx, items, now, true, after)
+	err = c.upsertTxAt(ctx, items, now, true, after)
+	if err == nil && queued {
+		c.WakeOrderPublication()
+	}
+	return err
+}
+
+// showIdentity is what a provider resolves a show by.
+func showIdentity(ids core.IDs) string {
+	return strconv.FormatInt(ids.TMDB, 10) + ":" + ids.IMDB + ":" + strconv.FormatInt(ids.TVDB, 10)
+}
+
+func (c *Catalog) storedShowIdentities(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, keys []core.RatingKey) (map[core.RatingKey]string, error) {
+	out := make(map[core.RatingKey]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	clause, args := c.keyMembership("key", false, keys)
+	rows, err := db.QueryContext(ctx, `SELECT key,tmdb_id,imdb,tvdb FROM catalog_titles WHERE `+clause, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var ids core.IDs
+		if err := rows.Scan(&key, &ids.TMDB, &ids.IMDB, &ids.TVDB); err != nil {
+			return nil, err
+		}
+		out[key] = showIdentity(ids)
+	}
+	return out, rows.Err()
+}
+
+// listedShowIdentityChanges returns the stored identity of each show a
+// snapshot lists under different IDs. The write decides which it accepts.
+func (c *Catalog) listedShowIdentityChanges(ctx context.Context, titles []core.Title) (map[core.RatingKey]string, error) {
+	listed := map[core.RatingKey]string{}
+	var shows []core.RatingKey
+	for _, title := range titles {
+		if title.Type != core.TypeShow {
+			continue
+		}
+		if _, seen := listed[title.Key]; !seen {
+			shows = append(shows, title.Key)
+		}
+		listed[title.Key] = showIdentity(title.IDs)
+	}
+	stored, err := c.storedShowIdentities(ctx, c.db, shows)
+	if err != nil {
+		return nil, err
+	}
+	for key, identity := range stored {
+		if listed[key] == identity {
+			delete(stored, key)
+		}
+	}
+	return stored, nil
 }
 
 // UpsertTitle stores a title (exported for tests/seeders and other components that

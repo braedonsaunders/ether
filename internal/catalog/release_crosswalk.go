@@ -173,6 +173,18 @@ func (c *Catalog) storeCommittedCrosswalk(ctx context.Context, show *core.Title,
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return walk, err
 	}
+	walk, err = c.writeReleaseCrosswalk(ctx, tx, show, order)
+	if err != nil {
+		return releaseCrosswalk{}, err
+	}
+	return walk, c.commitOrderWrite(tx)
+}
+
+// writeReleaseCrosswalk derives the translation from the two layouts as this
+// transaction sees them. Layouts that are missing or not fully read prove
+// nothing, and publish an empty translation.
+func (c *Catalog) writeReleaseCrosswalk(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder) (releaseCrosswalk, error) {
+	var walk releaseCrosswalk
 	shown, showExists, err := c.readEpisodeLayoutFrom(ctx, tx, show, order)
 	if err != nil {
 		return walk, err
@@ -189,12 +201,61 @@ func (c *Catalog) storeCommittedCrosswalk(ctx context.Context, show *core.Title,
 	if err != nil {
 		return releaseCrosswalk{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload,account_scope)
+	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload,account_scope)
  VALUES(?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload,account_scope=excluded.account_scope`,
-		show.Key, order.Source, order.Kind, c.now().Unix(), string(payload), orderAccountScope(ctx)); err != nil {
-		return releaseCrosswalk{}, err
+		show.Key, order.Source, order.Kind, c.now().Unix(), string(payload), orderAccountScope(ctx))
+	return walk, err
+}
+
+// republishReleaseCrosswalk runs in the transaction that changed a layout's
+// episodes. The translations derived from the old rows are replaced there
+// and then, so a refresh in progress never leaves a show without the
+// translation its committed layouts still prove. A show that had none gets
+// its first from the publication job.
+func (c *Catalog) republishReleaseCrosswalk(ctx context.Context, tx *sql.Tx, show *core.Title, changed core.EpisodeOrder) error {
+	query, args := `SELECT provider,order_kind,account_scope FROM catalog_release_crosswalk WHERE show_key=?`, []any{show.Key}
+	if changed != tvdbAired {
+		query += ` AND provider=? AND order_kind=?`
+		args = append(args, changed.Source, changed.Kind)
 	}
-	return walk, tx.Commit()
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	type translation struct {
+		order core.EpisodeOrder
+		scope string
+	}
+	var stale []translation
+	for rows.Next() {
+		var row translation
+		if err := rows.Scan(&row.order.Source, &row.order.Kind, &row.scope); err != nil {
+			rows.Close()
+			return err
+		}
+		stale = append(stale, row)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil || len(stale) == 0 {
+		return err
+	}
+	if err := invalidateReleaseCrosswalk(ctx, tx, show.Key, changed); err != nil {
+		return err
+	}
+	scene := c.metadataSources.Get(core.MetadataTVDB)
+	for _, row := range stale {
+		display := c.metadataSources.Get(row.order.Source)
+		work := context.WithValue(ctx, orderAccountScopeKey{}, row.scope)
+		if !crosswalkOrder(row.order) || scene == nil || !scene.Configured() || display == nil || !display.Configured() ||
+			c.checkOrderAccount(work, row.order.Source) != nil {
+			continue
+		}
+		if _, err := c.writeReleaseCrosswalk(work, tx, show, row.order); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func crosswalkDetails(layout EpisodeLayout) []core.EpisodeDetail {

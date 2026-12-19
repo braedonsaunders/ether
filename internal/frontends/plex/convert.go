@@ -2527,7 +2527,11 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 					m.GUID = guid
 				}
 			} else {
-				missingGUIDs = append(missingGUIDs, k)
+				// An episode's GUID is published with its show's order. No
+				// render asks for one to be looked up.
+				if k.Kind() != frontend.KindEpisode {
+					missingGUIDs = append(missingGUIDs, k)
+				}
 				if o.searchIdentity && (k.Kind() == frontend.KindMovie || k.Kind() == frontend.KindShow) {
 					missingSearchGUIDs = append(missingSearchGUIDs, k)
 				}

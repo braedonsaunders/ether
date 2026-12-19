@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -17,7 +20,8 @@ import (
 func init() {
 	const component = "episode_order_policy_backfill"
 	store.RegisterAfter(component, "catalog", "libraries", "collections")
-	store.Register(component, 1, `ALTER TABLE libraries_catalogue_members ADD COLUMN order_identity TEXT NOT NULL DEFAULT '';`)
+	// The step is the function below; a step with one runs no SQL of its own.
+	store.Register(component, 1, "SELECT 1;")
 	store.RegisterApply(component, 1, seedLegacyLibraryOrders)
 }
 
@@ -94,11 +98,14 @@ func (a *App) queuePluginMetadataOrderChanges(ctx context.Context, provider core
 	if a.catalog == nil {
 		return
 	}
+	// The plugin's own data changed, so its shows are read again.
+	change := catalog.OrderProviderChange{Providers: []core.MetadataSourceID{provider}, Refresh: true}
 	if slices.Contains(a.cfg.Read().Catalog.MetadataFallbacks, string(provider)) {
-		a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx))
+		change.Providers = nil
+		a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx, change))
 		return
 	}
-	a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx, provider))
+	a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx, change))
 	if a.libraries == nil {
 		return
 	}
@@ -149,9 +156,31 @@ func (a *App) wireLibraryEpisodeOrders(ctx context.Context, initial config.Confi
 			prior.Plex.ClaimGeneration == next.Plex.ClaimGeneration {
 			return
 		}
+		// Shows are read from a provider again when its data or account can
+		// differ: another language, another key or Plex account, or a
+		// provider switched back on. A new fallback order or a provider
+		// switched off only re-selects, which reads a show whose selection
+		// has to move and no other.
+		refresh := old.Language != now.Language || old.TMDBKey != now.TMDBKey || old.TVDBKey != now.TVDBKey ||
+			old.TMDBDisabled && !now.TMDBDisabled || old.TVDBDisabled && !now.TVDBDisabled ||
+			prior.Plex.Claimed != next.Plex.Claimed || prior.Plex.OwnerPlexID != next.Plex.OwnerPlexID ||
+			prior.Plex.ClaimGeneration != next.Plex.ClaimGeneration
 		// Config subscribers run under the config write lease. The worker
 		// acquires its read lease only when committing, after this returns.
-		a.logMediaScanError(a.catalogJobs, a.catalog.QueueOrderProviderChanges(a.catalogJobs))
+		// Every node sees the same edit; the signature lets one of them queue it.
+		a.logMediaScanError(a.catalogJobs, a.catalog.QueueOrderProviderChanges(a.catalogJobs, catalog.OrderProviderChange{
+			Refresh: refresh, Signature: orderProviderSignature(next),
+		}))
 	})
 	return nil
+}
+
+// orderProviderSignature names the settings that decide which order a show
+// selects, without storing any of them.
+func orderProviderSignature(cfg config.Config) string {
+	sum := sha256.New()
+	fmt.Fprintf(sum, "%q %t %q %t %q %q %t %v %v", cfg.Catalog.MetadataFallbacks,
+		cfg.Catalog.TMDBDisabled, cfg.Catalog.TMDBKey, cfg.Catalog.TVDBDisabled, cfg.Catalog.TVDBKey, cfg.Catalog.Language,
+		cfg.Plex.Claimed, cfg.Plex.OwnerPlexID, cfg.Plex.ClaimGeneration)
+	return hex.EncodeToString(sum.Sum(nil))
 }

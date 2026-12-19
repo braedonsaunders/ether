@@ -68,15 +68,24 @@ func (a *App) addLibraryPicks(ctx context.Context, lib core.Library, keys []core
 		return nil
 	}
 	for _, key := range resolved {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key)
-			VALUES(?,?) ON CONFLICT DO NOTHING`, core.ManualMembershipSource(lib.ID), int64(key)); err != nil {
+		result, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key)
+			VALUES(?,?) ON CONFLICT DO NOTHING`, core.ManualMembershipSource(lib.ID), int64(key))
+		if err != nil {
 			return err
+		}
+		if joined, err := result.RowsAffected(); err != nil {
+			return err
+		} else if joined != 0 {
+			if err := a.catalog.RecordOrderMembership(ctx, tx, key); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	a.catalog.CatalogueSourcesChanged()
+	a.catalog.WakeOrderPublication()
 	return nil
 }
 
@@ -94,11 +103,28 @@ func (a *App) removeLibraryPick(ctx context.Context, lib core.Library, key core.
 		a.catalog.CatalogueSourcesChanged()
 		return nil
 	}
-	if _, err := a.db.ExecContext(ctx, `DELETE FROM libraries_catalogue_members WHERE source_id=? AND key=?`,
-		core.ManualMembershipSource(lib.ID), int64(key)); err != nil {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, `DELETE FROM libraries_catalogue_members WHERE source_id=? AND key=?`,
+		core.ManualMembershipSource(lib.ID), int64(key))
+	if err != nil {
+		return err
+	}
+	if left, err := result.RowsAffected(); err != nil {
+		return err
+	} else if left != 0 {
+		if err := a.catalog.RecordOrderMembership(ctx, tx, key); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
 		return err
 	}
 	a.catalog.CatalogueSourcesChanged()
+	a.catalog.WakeOrderPublication()
 	return nil
 }
 

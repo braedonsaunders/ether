@@ -166,8 +166,8 @@ func (c *Catalog) writeCanonicalSeason(ctx context.Context, tx *sql.Tx, show *co
 	if err := writeProviderEpisodeAir(ctx, tx, items); err != nil {
 		return err
 	}
-	if err := invalidateReleaseCrosswalk(ctx, tx, show.Key, tmdbAired); err != nil {
+	if err := c.removeMissingChildren(ctx, tx, show.Key, &header.Season, keep); err != nil {
 		return err
 	}
-	return c.removeMissingChildren(ctx, tx, show.Key, &header.Season, keep)
+	return c.republishReleaseCrosswalk(ctx, tx, show, tmdbAired)
 }

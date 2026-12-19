@@ -241,12 +241,18 @@ func (c *librariesConsole) changeArrIntegration(w http.ResponseWriter, r *http.R
 			return err
 		}
 		replacement := replacementArrSource(arrServerAt(deleted.Kind, deleted.URL), slices.Delete(slices.Clone(current), i, i+1))
+		// The libraries lose or swap a source: recorded like any other
+		// library edit, in this transaction.
+		var recordEdit func(context.Context, *sql.Tx, core.LibraryID) (func(context.Context) error, error)
+		if a.libraries != nil {
+			recordEdit = a.libraries.OrderPolicyEdit
+		}
 		if err := rewriteArrLibrarySources(ctx, tx, dialect, func(source string) (string, error) {
 			if source == core.ArrCatalogueSourcePrefix+id {
 				return replacement, nil
 			}
 			return source, nil
-		}); err != nil {
+		}, recordEdit); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM arr_reported_roots WHERE connection_id=?`, id); err != nil {
@@ -271,6 +277,7 @@ func (c *librariesConsole) changeArrIntegration(w http.ResponseWriter, r *http.R
 		}
 		if a.catalog != nil {
 			a.catalog.CatalogueSourcesChanged()
+			a.catalog.WakeOrderPublication()
 		}
 		a.publishLibrarySections()
 		a.wakeCatalogueSync()

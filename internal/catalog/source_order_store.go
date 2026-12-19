@@ -22,12 +22,17 @@ type orderFetchKey struct {
 
 // A negative fetched stamp means the provider season changed and its
 // replacement must bypass the provider cache. Zero means never fetched.
+// orderSeasonDue marks a season whose committed episodes stay published
+// while the provider has reported a change: it reads as fetched, is never
+// fresh, and is the first season the next refresh replaces.
 type orderSeason struct {
 	artwork int
 	core.SeasonSummary
 	key     core.RatingKey
 	fetched int64
 }
+
+const orderSeasonDue = 1
 
 func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
 	return c.resolveProviderShow(ctx, show, source, source.ID() != core.MetadataPlex)
@@ -263,8 +268,14 @@ func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, orde
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return err
 	}
-	if err := writeOrderManifest(ctx, tx, show, order, rows, c.now().Unix(), store.DialectOf(c.db) == store.Postgres); err != nil {
+	withdrawn, err := writeOrderManifest(ctx, tx, show, order, rows, c.now().Unix(), store.DialectOf(c.db) == store.Postgres)
+	if err != nil {
 		return err
+	}
+	if withdrawn {
+		if err := c.republishReleaseCrosswalk(ctx, tx, show, order); err != nil {
+			return err
+		}
 	}
 	if err := c.finishOrderPublication(ctx, tx, show.Key, order); err != nil {
 		return err
@@ -289,8 +300,14 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return err
 	}
-	if err := writeOrderManifest(ctx, tx, show, order, summaries, c.now().Unix(), store.DialectOf(c.db) == store.Postgres); err != nil {
+	withdrawn, err := writeOrderManifest(ctx, tx, show, order, summaries, c.now().Unix(), store.DialectOf(c.db) == store.Postgres)
+	if err != nil {
 		return err
+	}
+	if withdrawn {
+		if err := c.republishReleaseCrosswalk(ctx, tx, show, order); err != nil {
+			return err
+		}
 	}
 	seasons, _, err := readOrderManifest(ctx, tx, show.Key, order)
 	if err != nil {
@@ -310,21 +327,29 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 	return nil
 }
 
-func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary, now int64, postgres bool) error {
-	changed := false
+// writeOrderManifest publishes season headers. It reports whether it withdrew
+// committed episodes (a removed or replaced provider season), which is the
+// only way a header write can change the show's membership. A header that
+// merely differs leaves the season's episodes and their stamp in place: the
+// last complete publication stays readable until its replacement commits.
+func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary, now int64, postgres bool) (withdrawn bool, err error) {
 	if order.Source == core.MetadataPlex {
 		for _, table := range []string{"catalog_order_episodes", "catalog_order_seasons"} {
-			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=?
+			result, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=?
  AND NOT EXISTS (SELECT 1 FROM catalog_order_manifest m WHERE m.show_key=? AND m.provider=? AND m.order_kind=? AND m.account_scope=?)`,
-				show.Key, order.Source, order.Kind, show.Key, order.Source, order.Kind, orderAccountScope(ctx)); err != nil {
-				return err
+				show.Key, order.Source, order.Kind, show.Key, order.Source, order.Kind, orderAccountScope(ctx))
+			if err != nil {
+				return false, err
+			}
+			if n, _ := result.RowsAffected(); n != 0 {
+				withdrawn = true
 			}
 		}
 	}
 	seen := map[int]bool{}
 	for _, row := range rows {
 		if row.Season < 0 || seen[row.Season] {
-			return fmt.Errorf("catalog: duplicate or invalid season in order")
+			return false, fmt.Errorf("catalog: duplicate or invalid season in order")
 		}
 		seen[row.Season] = true
 		var key core.RatingKey
@@ -334,19 +359,20 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 		err := tx.QueryRowContext(ctx, `SELECT season_key,provider_id,episode_count,title,summary,poster,air_date FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, row.Season).
 			Scan(&key, &previousID, &previousCount, &previousTitle, &previousSummary, &previousPoster, &previousDate)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return false, err
 		}
 		// Header identity and count alone don't prove the leaves still match:
 		// an authoritative refresh can move episodes without changing either.
-		incomplete := core.MetadataRefreshRequested(ctx) || key == 0 || previousID != row.Ref.ID ||
+		// Such a season is due for a new read, not unpublished.
+		due := core.MetadataRefreshRequested(ctx) || previousID != row.Ref.ID ||
 			(row.EpisodeCount >= 0 && row.EpisodeCount != previousCount) ||
 			previousTitle != row.Title || previousSummary != row.Summary || previousPoster != row.PosterPath ||
 			(row.AirDate != "" && previousDate != row.AirDate)
-		changed = changed || incomplete
 		if key != 0 && previousID != row.Ref.ID {
+			withdrawn = true
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_order_episodes WHERE show_key=? AND provider=? AND order_kind=? AND season=?`,
 				show.Key, order.Source, order.Kind, row.Season); err != nil {
-				return err
+				return false, err
 			}
 			if order.Source == core.MetadataTVDB {
 				// These values are observations from the season-number cache.
@@ -363,7 +389,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 				}
 				key, err = putSourceIdentity(ctx, tx, core.KindSeason, order.Source, scopedProviderID(ctx, order.Source, id), 0, now)
 				if err != nil {
-					return err
+					return false, err
 				}
 			}
 		}
@@ -375,37 +401,40 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 		err = tx.QueryRowContext(ctx, `SELECT 1 FROM catalog_titles WHERE key=?`, key).Scan(&exists)
 		if errors.Is(err, sql.ErrNoRows) {
 			if err = upsertOne(ctx, tx, t, upsertOpts{detail: true, postgres: postgres}, now); err != nil {
-				return err
+				return false, err
 			}
 		} else if err != nil {
-			return err
+			return false, err
 		}
 		if key.Allocated() {
 			if err := saveAllocatedAncestry(ctx, tx, key, show.Key, show.Key, row.Season, 0); err != nil {
-				return err
+				return false, err
 			}
 		}
+		// A replaced provider season has lost its episodes (-1). A season
+		// never fetched stays so. One with committed episodes keeps them and
+		// is at most marked due.
 		_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_seasons(show_key,provider,order_kind,season,season_key,title,summary,poster,air_date,episode_count,provider_id)
  VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind,season) DO UPDATE SET
  season_key=excluded.season_key,title=excluded.title,summary=excluded.summary,poster=excluded.poster,
  air_date=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.air_date<>'') THEN excluded.air_date ELSE catalog_order_seasons.air_date END,
- fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at=-1 THEN -1 WHEN ? THEN 0 ELSE catalog_order_seasons.fetched_at END,
+ fetched_at=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id THEN -1 WHEN catalog_order_seasons.fetched_at<=0 THEN catalog_order_seasons.fetched_at WHEN ? THEN `+strconv.Itoa(orderSeasonDue)+` ELSE catalog_order_seasons.fetched_at END,
  episode_count=CASE WHEN excluded.provider_id<>catalog_order_seasons.provider_id OR (catalog_order_seasons.fetched_at<>-1 AND excluded.episode_count>=0) THEN excluded.episode_count ELSE catalog_order_seasons.episode_count END,provider_id=excluded.provider_id`,
-			show.Key, order.Source, order.Kind, row.Season, key, row.Title, row.Summary, row.PosterPath, row.AirDate, row.EpisodeCount, row.Ref.ID, incomplete)
+			show.Key, order.Source, order.Kind, row.Season, key, row.Title, row.Summary, row.PosterPath, row.AirDate, row.EpisodeCount, row.Ref.ID, due)
 		if err != nil {
-			return err
+			return false, err
 		}
 	}
 	existing, err := tx.QueryContext(ctx, `SELECT season FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=?`, show.Key, order.Source, order.Kind)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var removed []int
 	for existing.Next() {
 		var n int
 		if err := existing.Scan(&n); err != nil {
 			existing.Close()
-			return err
+			return false, err
 		}
 		if !seen[n] {
 			removed = append(removed, n)
@@ -414,23 +443,19 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 	err = existing.Err()
 	existing.Close()
 	if err != nil {
-		return err
+		return false, err
 	}
 	for _, n := range removed {
+		withdrawn = true
 		for _, table := range []string{"catalog_order_seasons", "catalog_order_episodes"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, n); err != nil {
-				return err
+				return false, err
 			}
-		}
-	}
-	if changed || len(removed) != 0 || core.MetadataRefreshRequested(ctx) {
-		if err := invalidateReleaseCrosswalk(ctx, tx, show.Key, order); err != nil {
-			return err
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at,account_scope) VALUES (?,?,?,?,?)
  ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,account_scope=excluded.account_scope`, show.Key, order.Source, order.Kind, now, orderAccountScope(ctx))
-	return err
+	return withdrawn, err
 }
 
 func (c *Catalog) commitOrderWrite(tx *sql.Tx) error {
@@ -721,22 +746,54 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 		}
 		keys[i], mapped[key] = key, true
 	}
+	// The show's release translation is derived from these rows. It is
+	// rebuilt only when what it reads actually changes.
+	type leaf struct {
+		key        core.RatingKey
+		absolute   int
+		air, title string
+	}
+	published := map[core.EpisodeNumber]leaf{}
+	changed := false
 	for _, item := range batch {
+		changed = changed || item.season.fetched <= 0
+		old, err := tx.QueryContext(ctx, `SELECT episode,episode_key,absolute,air_date,title FROM catalog_order_episodes
+ WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, item.season.Season)
+		if err != nil {
+			return err
+		}
+		for old.Next() {
+			number, row := core.EpisodeNumber{Season: item.season.Season}, leaf{}
+			if err := old.Scan(&number.Episode, &row.key, &row.absolute, &row.air, &row.title); err != nil {
+				old.Close()
+				return err
+			}
+			published[number] = row
+		}
+		err = old.Err()
+		old.Close()
+		if err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_order_episodes WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, item.season.Season); err != nil {
 			return err
 		}
 	}
+	changed = changed || len(published) != len(rows)
 	for i, row := range rows {
 		season, key := seasons[row.Season], keys[i]
+		changed = changed || published[core.EpisodeNumber{Season: row.Season, Episode: row.Episode}] != leaf{key, row.Absolute, row.AirDate, row.Title}
 		if previous, ok := episodeByKey[key]; ok {
 			ids := mergeSourceIDs(previous.ids, row.IDs)
 			if ids != previous.storedIDs {
+				changed = true
 				_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tmdb_id=?,tvdb=?,imdb=? WHERE key=?`, ids.TMDB, ids.TVDB, ids.IMDB, key)
 				if err != nil {
 					return err
 				}
 			}
 		} else {
+			changed = true
 			sn, en := row.Season, row.Episode
 			if row.Aired != nil {
 				sn, en = row.Aired.Season, row.Aired.Episode
@@ -771,7 +828,10 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			return err
 		}
 	}
-	return invalidateReleaseCrosswalk(ctx, tx, show.Key, order)
+	if !changed {
+		return nil
+	}
+	return c.republishReleaseCrosswalk(ctx, tx, show, order)
 }
 
 func insertOrderEpisode(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey, row core.EpisodeDetail) error {

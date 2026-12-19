@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"slices"
@@ -43,12 +44,27 @@ func (a *App) localMediaService() *localmedia.Service {
 		},
 		ExpandAllowedLibraries: a.expandLocalAllowedLibraries,
 		LinkPaths:              a.localLinkPaths,
+		RecordOrderMembership: func(ctx context.Context, tx *sql.Tx, keys ...core.RatingKey) error {
+			if a.catalog == nil {
+				return nil
+			}
+			return a.catalog.RecordOrderMembership(ctx, tx, keys...)
+		},
+		EditLibrarySources: func(ctx context.Context, tx *sql.Tx, id core.LibraryID) (func(context.Context) error, error) {
+			if a.libraries == nil {
+				return func(context.Context) error { return nil }, nil
+			}
+			return a.libraries.OrderPolicyEdit(ctx, tx, id)
+		},
 		OnMembershipChanged: func(id core.LibraryID) {
 			if a.libraries != nil {
 				a.libraries.Touch()
 			}
 			if a.catalog != nil {
 				a.catalog.QueueLibraryMembershipRefresh(core.LocalCatalogueSource(id))
+				// The membership writes above recorded their shows; this
+				// follows their commit.
+				a.catalog.WakeOrderPublication()
 			}
 			if a.resolver != nil {
 				a.resolver.InvalidateDetailVariants()

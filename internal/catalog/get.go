@@ -483,12 +483,10 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 			return err
 		}
 		if core.MetadataRefreshRequested(ctx) {
-			// Don't certify the retained leaves against a freshly fetched
-			// header until the authoritative season payload has committed.
-			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET detail=0,detail_at=0 WHERE show_key=? AND type='season'`, t.Key); err != nil {
-				return err
-			}
-			if err := invalidateReleaseCrosswalk(ctx, tx, t.Key, tmdbAired); err != nil {
+			// A freshly fetched header doesn't certify the retained leaves,
+			// and doesn't withdraw them either: each canonical season stays
+			// published, with its translation, and is only due to be read.
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET detail_at=0 WHERE show_key=? AND type='season' AND detail_at<>0 AND `+canonicalSeason("catalog_titles"), t.Key); err != nil {
 				return err
 			}
 		}

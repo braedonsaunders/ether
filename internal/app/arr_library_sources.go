@@ -60,7 +60,11 @@ func (a *App) checkArrSettingsVersion(ctx context.Context, tx *sql.Tx, expected 
 }
 
 // Include deleted libraries so restoring one cannot revive a broken source.
-func rewriteArrLibrarySources(ctx context.Context, tx *sql.Tx, dialect store.Dialect, rewrite func(string) (string, error)) error {
+// edit, when set, is called before each library's row is rewritten and
+// returns the function that records the rewrite with the order policy. The
+// schema migration passes none: it runs before anything is published.
+func rewriteArrLibrarySources(ctx context.Context, tx *sql.Tx, dialect store.Dialect, rewrite func(string) (string, error),
+	edit func(context.Context, *sql.Tx, core.LibraryID) (func(context.Context) error, error)) error {
 	rows, err := tx.QueryContext(ctx, `SELECT id,sources FROM libraries WHERE sources LIKE '%"arr:%' ORDER BY id`+store.ForUpdate(dialect))
 	if err != nil {
 		return err
@@ -113,7 +117,16 @@ func rewriteArrLibrarySources(ctx context.Context, tx *sql.Tx, dialect store.Dia
 		if err != nil {
 			return err
 		}
+		record := func(context.Context) error { return nil }
+		if edit != nil {
+			if record, err = edit(ctx, tx, core.LibraryID(lib.id)); err != nil {
+				return err
+			}
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE libraries SET sources=?,updated_at=? WHERE id=?`, string(raw), time.Now().Unix(), lib.id); err != nil {
+			return err
+		}
+		if err := record(ctx); err != nil {
 			return err
 		}
 	}
@@ -219,7 +232,7 @@ func repairArrLibrarySources(ctx context.Context, tx *sql.Tx, dialect store.Dial
 			return replacement, nil
 		}
 		return source, nil
-	})
+	}, nil)
 }
 
 func readArrIdentities(path string) ([]config.ArrIntegration, error) {

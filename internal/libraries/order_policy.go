@@ -42,7 +42,31 @@ func (s *Service) recordOrderLibrary(ctx context.Context, tx *sql.Tx, id core.Li
 		reflect.DeepEqual(old.Sources, next.Sources) && reflect.DeepEqual(old.Rules, next.Rules) {
 		return nil
 	}
+	if old.MetadataSource == "" && next.MetadataSource == "" {
+		// A library selects an order only by naming a provider. While none
+		// does, every show follows the server's own setup, and a library's
+		// members, position and visibility choose nothing.
+		var named int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM libraries
+ WHERE deleted=0 AND metadata_source<>'' LIMIT 1) named`).Scan(&named); err != nil {
+			return err
+		}
+		if named == 0 {
+			return nil
+		}
+	}
 	return s.orderPolicyWriter(ctx, tx, old, next)
+}
+
+// OrderPolicyEdit brackets an edit that another component makes to a
+// library's row in its own transaction. Call it before the edit; the function
+// it returns records the edit the way this service's own writers do.
+func (s *Service) OrderPolicyEdit(ctx context.Context, tx *sql.Tx, id core.LibraryID) (func(context.Context) error, error) {
+	old, err := s.orderLibrary(ctx, tx, id, true)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) error { return s.recordOrderLibrary(ctx, tx, id, old) }, nil
 }
 
 func (s *Service) writeOrderLibrary(ctx context.Context, id core.LibraryID, query string, args ...any) error {

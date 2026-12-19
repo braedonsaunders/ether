@@ -348,14 +348,14 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 			if err := store.LockKey(ctx, dialect, tx, "catalogue-members:"+key); err != nil {
 				return err
 			}
-			changed, err := recordSourceOrderDeltas(ctx, tx, dialect, key, unique)
+			changed, err := replaceSourceShowMembers(ctx, tx, dialect, key, unique)
 			if err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error,listed,item_limit) VALUES(?,?,?,'',?,?) ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,item_count=excluded.item_count,last_error='',listed=excluded.listed,item_limit=excluded.item_limit`, key, time.Now().Unix(), len(unique), res.Listed, ref.limit); err != nil {
 				return err
 			}
-			return a.catalog.RecordOrderPublication(ctx, tx, changed...)
+			return a.catalog.RecordOrderMembership(ctx, tx, changed...)
 		})
 		if err == nil {
 			a.catalog.CatalogueSourcesChanged()
@@ -577,71 +577,32 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 	a.catalog.SetCatalogueSourceLoader(loadSources)
 }
 
-func recordSourceOrderDeltas(ctx context.Context, tx *sql.Tx, dialect store.Dialect, source string, titles []core.Title) ([]core.RatingKey, error) {
-	type identity struct {
-		Key int64  `json:"key"`
-		IDs string `json:"ids"`
-	}
-	old := map[core.RatingKey]string{}
-	rows, err := tx.QueryContext(ctx, `SELECT key,order_identity FROM libraries_catalogue_members WHERE source_id=?`, source)
+// replaceSourceShowMembers replaces a source's members and returns the shows
+// that joined or left it. Membership can change which library chooses a
+// show's episode order; the shows the source still lists are not touched.
+func replaceSourceShowMembers(ctx context.Context, tx *sql.Tx, dialect store.Dialect, source string, titles []core.Title) ([]core.RatingKey, error) {
+	added, removed, err := replaceCatalogueMemberKeys(ctx, tx, dialect, source, titles)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var key core.RatingKey
-		var ids string
-		if err := rows.Scan(&key, &ids); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if key.Kind() == core.KindShow {
-			old[key] = ids
+	var shows []core.RatingKey
+	for _, key := range append(added, removed...) {
+		if core.RatingKey(key).Kind() == core.KindShow {
+			shows = append(shows, core.RatingKey(key))
 		}
 	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
-	var changed []core.RatingKey
-	var observations []identity
-	for _, title := range titles {
-		if title.Type != core.TypeShow {
-			continue
-		}
-		ids := fmt.Sprintf("%d:%s:%d", title.IDs.TMDB, title.IDs.IMDB, title.IDs.TVDB)
-		previous, existed := old[title.Key]
-		delete(old, title.Key)
-		if !existed || previous != ids {
-			changed = append(changed, title.Key)
-			observations = append(observations, identity{int64(title.Key), ids})
-		}
-	}
-	for key := range old {
-		changed = append(changed, key)
-	}
-	if err := replaceCatalogueMembers(ctx, tx, dialect, source, titles); err != nil {
-		return nil, err
-	}
-	if len(observations) != 0 {
-		data, err := json.Marshal(observations)
-		if err != nil {
-			return nil, err
-		}
-		observationRows := `SELECT json_extract(value,'$.key') AS key,json_extract(value,'$.ids') AS ids FROM json_each(?)`
-		if dialect == store.Postgres {
-			observationRows = `SELECT * FROM json_to_recordset(CAST(? AS JSON)) AS i(key BIGINT,ids TEXT)`
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE libraries_catalogue_members AS m SET order_identity=i.ids FROM (`+observationRows+`) i WHERE m.source_id=? AND m.key=i.key`, string(data), source); err != nil {
-			return nil, err
-		}
-	}
-	return changed, nil
+	return shows, nil
 }
 
 func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id string, titles []core.Title) error {
+	_, _, err := replaceCatalogueMemberKeys(ctx, tx, dialect, id, titles)
+	return err
+}
+
+// replaceCatalogueMemberKeys returns the keys it added and removed.
+func replaceCatalogueMemberKeys(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id string, titles []core.Title) (added, removed []int64, err error) {
 	if err := store.LockKey(ctx, dialect, tx, "catalogue-members:"+id); err != nil {
-		return err
+		return nil, nil, err
 	}
 	wanted := make(map[core.RatingKey]bool, len(titles))
 	for _, title := range titles {
@@ -649,14 +610,13 @@ func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dial
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT key FROM libraries_catalogue_members WHERE source_id=?", id)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
-	var removed []int64
 	for rows.Next() {
 		var key core.RatingKey
 		if err := rows.Scan(&key); err != nil {
 			rows.Close()
-			return err
+			return nil, nil, err
 		}
 		if wanted[key] {
 			delete(wanted, key)
@@ -666,12 +626,12 @@ func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dial
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return err
+		return nil, nil, err
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return nil, nil, err
 	}
-	added := make([]int64, 0, len(wanted))
+	added = make([]int64, 0, len(wanted))
 	for _, title := range titles {
 		if wanted[title.Key] {
 			added = append(added, int64(title.Key))
@@ -679,7 +639,7 @@ func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dial
 		}
 	}
 	if len(added)+len(removed) == 0 {
-		return nil
+		return nil, nil, nil
 	}
 
 	keys := "SELECT q.value AS key FROM json_each(?) q"
@@ -707,16 +667,16 @@ func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dial
 		return nil
 	}
 	if dialect != store.SQLite {
-		return apply()
+		return added, removed, apply()
 	}
 	if len(added)+len(removed) >= 16 {
-		return networkindex.BatchCatalogueMembershipChanges(ctx, tx, "source:"+id, added, removed, apply)
+		return added, removed, networkindex.BatchCatalogueMembershipChanges(ctx, tx, "source:"+id, added, removed, apply)
 	}
 	if err := networkindex.BeginSQLitePresenceBatch(ctx, tx); err != nil {
-		return err
+		return nil, nil, err
 	}
 	if err := apply(); err != nil {
-		return err
+		return nil, nil, err
 	}
-	return networkindex.EndSQLitePresenceBatch(ctx, tx)
+	return added, removed, networkindex.EndSQLitePresenceBatch(ctx, tx)
 }

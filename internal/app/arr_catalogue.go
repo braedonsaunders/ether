@@ -192,7 +192,11 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 		return false, err
 	}
 	defer tx.Rollback()
-	if err := insertArrBatch(writeCtx, tx, `INSERT INTO libraries_catalogue_members(source_id,key) VALUES `, ` ON CONFLICT DO NOTHING`, members); err != nil {
+	// Only a title that joins or leaves the source can change which library
+	// chooses its episode order. One the sync lists again is left alone; the
+	// title write above reports any corrected IDs itself.
+	changedShows, err := insertArrMembers(writeCtx, tx, members)
+	if err != nil {
 		return false, err
 	}
 	mappingConflict := arrMappingConflict(a.db, false)
@@ -206,12 +210,6 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 	}
 	if err := insertArrBatch(writeCtx, tx, `INSERT INTO arr_titles(source_id,arr_id,key,arr_url,data) VALUES `, arrMappingConflict(a.db, true), incompleteMappings); err != nil {
 		return false, err
-	}
-	changedShows := make([]core.RatingKey, 0, len(titles))
-	for _, title := range titles {
-		if current, mapped := snapshotKeys[title.Key]; !mapped || current {
-			changedShows = append(changedShows, title.Key)
-		}
 	}
 	refreshed := int64(arrCatalogueSyncing)
 	if complete {
@@ -237,7 +235,7 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 	if _, err := tx.ExecContext(writeCtx, `UPDATE libraries_catalogue_state SET refreshed=?,item_count=?,listed=?,last_error='' WHERE source_id=?`, refreshed, matched, len(pass.items), key); err != nil {
 		return false, err
 	}
-	if err := a.catalog.RecordOrderPublication(writeCtx, tx, changedShows...); err != nil {
+	if err := a.catalog.RecordOrderMembership(writeCtx, tx, changedShows...); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -267,6 +265,32 @@ func arrMappingConflict(db *sql.DB, preserveEpisodePaths bool) string {
 	}
 	return " ON CONFLICT(source_id,arr_id) DO UPDATE SET key=excluded.key,arr_url=excluded.arr_url,data=" + data +
 		" WHERE arr_titles.key<>excluded.key OR arr_titles.arr_url<>excluded.arr_url OR arr_titles.data<>(" + data + ")"
+}
+
+// insertArrMembers returns the keys that were not members before.
+func insertArrMembers(ctx context.Context, tx *sql.Tx, members [][]any) ([]core.RatingKey, error) {
+	if len(members) == 0 {
+		return nil, nil
+	}
+	args := make([]any, 0, len(members)*2)
+	for _, member := range members {
+		args = append(args, member...)
+	}
+	rows, err := tx.QueryContext(ctx, `INSERT INTO libraries_catalogue_members(source_id,key) VALUES `+
+		strings.TrimSuffix(strings.Repeat("(?,?),", len(members)), ",")+` ON CONFLICT DO NOTHING RETURNING key`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var added []core.RatingKey
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		added = append(added, key)
+	}
+	return added, rows.Err()
 }
 
 func insertArrBatch(ctx context.Context, tx *sql.Tx, prefix, suffix string, rows [][]any) error {
