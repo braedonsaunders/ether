@@ -1,0 +1,57 @@
+package segcache
+
+// AdmissibleRoom is the number of bytes the cache can take right now without
+// evicting anything: its limit (the budget, or the free-space floor's last
+// measured cap when lower) less the resident segments, the segment writes
+// still reserved, the dropped bytes still waiting to be unlinked and, with a
+// file pool attached, the whole-file bytes its last admission saw. It is
+// conservative: eviction candidates earn no credit, and a file removed since
+// that admission still counts until the next one.
+//
+// It reads one value the accounting publishes whenever one of those figures
+// changes, so it never takes a lock, runs a query or measures the volume.
+// It is a planning hint: every write still goes through the real admission.
+//
+// Unknown reads as 0: before the startup accounting completes, before the
+// first measurement of the volume, with no limit and nothing measured, before
+// the first admission with a file pool attached, with the cache off or
+// closed, and for a cache shared between nodes, whose usage lives in the
+// shared database rather than in this node's memory.
+func (c *Cache) AdmissibleRoom() int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.AdmissibleRoom()
+		}
+	}
+	return c.room.Load()
+}
+
+// publishRoomLocked recomputes AdmissibleRoom from the accounting. Every
+// change to a figure it reads calls it, under mu.
+func (c *Cache) publishRoomLocked() {
+	c.room.Store(c.roomLocked())
+}
+
+func (c *Cache) roomLocked() int64 {
+	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
+		(c.files != nil && !c.filesKnown) {
+		return 0
+	}
+	var limit int64
+	switch {
+	case c.measuredFloor.valid:
+		limit = usageLimit(c.budget, max(c.measuredFloor.bytes, 0), true)
+	case c.floorEnabled && !c.floorOKSnap:
+		return 0 // the floor applies but has no measurement yet
+	default:
+		limit = usageLimit(c.budget, c.floorCapSnap, c.floorOKSnap)
+	}
+	if limit < 0 {
+		return 0 // no limit and nothing measured
+	}
+	used := c.used + c.segmentReserved + c.pendingUnlinkBytes
+	if c.files != nil {
+		used += c.fileAccounted
+	}
+	return max(0, limit-used)
+}

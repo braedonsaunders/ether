@@ -87,6 +87,7 @@ func (c *Cache) SetPolicy(p Policy) {
 	}
 	c.mu.Lock()
 	c.policy = p
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.Sweep()
 }

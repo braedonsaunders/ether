@@ -58,6 +58,7 @@ func (c *Cache) SetDiskUsage(fn DiskUsageFunc) {
 	c.floorOKSnap = false
 	c.floorCapSnap = 0
 	c.floorAtNs = 0
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	c.floorMu.Unlock()
 	if c.shared != nil && c.shared.smb != nil {
@@ -103,6 +104,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = 0
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
@@ -125,6 +127,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
 		c.floorAtNs = now.UnixNano()
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return 0, false
 	}
@@ -136,6 +139,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 	c.floorOKSnap = true
 	c.floorCapSnap = capBytes
 	c.floorAtNs = now.UnixNano()
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	return c.floor.cap, true
 }

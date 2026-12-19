@@ -76,6 +76,7 @@ func (c *Cache) prepareFileRoom(incoming int64, remoteBudget bool) (*Cache, disk
 	if !separate {
 		c.mu.Lock()
 		c.measuredFloor = limit
+		c.publishRoomLocked()
 		c.mu.Unlock()
 	}
 	if remoteBudget && separate && c.shared != nil && c.shared.ready.Load() {

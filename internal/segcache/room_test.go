@@ -1,0 +1,178 @@
+package segcache
+
+import (
+	"context"
+	"testing"
+)
+
+// checkRoomPublished fails when the published room differs from the room
+// computed afresh from the accounting: a change that did not publish.
+func checkRoomPublished(t *testing.T, c *Cache, step string) {
+	t.Helper()
+	c.mu.Lock()
+	want := c.roomLocked()
+	c.mu.Unlock()
+	if got := c.AdmissibleRoom(); got != want {
+		t.Fatalf("%s: published room %d, accounting says %d", step, got, want)
+	}
+}
+
+func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
+	ctx := context.Background()
+	indexed := func(t *testing.T, budget int64) *Cache {
+		c := openT(t, t.TempDir(), budget)
+		if err := c.Account(ctx); err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T) *Cache
+		want  int64
+	}{
+		{"before the startup accounting", func(t *testing.T) *Cache {
+			c := openT(t, t.TempDir(), 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			return c
+		}, 0},
+		{"no limit and nothing measured", func(t *testing.T) *Cache {
+			c := indexed(t, 0)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			return c
+		}, 0},
+		{"budget less resident segments", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			mustPut(t, c, "a", 1, payload("a", 1, 1, 200))
+			return c
+		}, 700},
+		{"replacing a segment counts it once", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			mustPut(t, c, "a", 0, payload("a", 0, 2, 300))
+			return c
+		}, 700},
+		{"eviction candidates earn no credit", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			for i := range 9 {
+				mustPut(t, c, "old", i, payload("old", i, 1, 100))
+			}
+			return c
+		}, 100},
+		{"a removed release gives its room back", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 300))
+			mustPut(t, c, "b", 0, payload("b", 0, 1, 200))
+			if err := c.Remove("a"); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}, 800},
+		{"a lower budget", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 300))
+			c.SetBudget(500)
+			return c
+		}, 200},
+		{"floor on but not measured yet", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			c.mu.Lock()
+			c.floorEnabled, c.floorOKSnap = true, false
+			c.publishRoomLocked()
+			c.mu.Unlock()
+			return c
+		}, 0},
+		{"measured floor below the budget", func(t *testing.T) *Cache {
+			c := indexed(t, 0)
+			vol := &fakeVolume{total: 1000} // floor 50
+			vol.cache = func() int64 { used, _ := c.Usage(); return used }
+			vol.other.Store(450)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			c.SetDiskUsage(vol.usage)
+			c.evict() // measures: cap = 100 + 450 free - 50 = 500
+			return c
+		}, 400},
+		{"cache off", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			c.SetPolicy(Policy{Mode: "off"})
+			return c
+		}, 0},
+		{"closed", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			_ = c.Close()
+			return c
+		}, 0},
+		{"file pool before its first admission", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			c.SetFilePool(&fixedFilePool{accounted: 400})
+			c.mu.Lock()
+			c.filesKnown = false // as before any admission
+			c.publishRoomLocked()
+			c.mu.Unlock()
+			return c
+		}, 0},
+		{"file pool: whole files count", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			c.SetFilePool(&fixedFilePool{accounted: 400})
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			return c
+		}, 500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := tc.setup(t)
+			checkRoomPublished(t, c, "end")
+			if got := c.AdmissibleRoom(); got != tc.want {
+				t.Fatalf("room %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A segment write in flight holds its reservation against the room until
+// it lands, and a shared cache reports no room.
+func TestAdmissibleRoomCountsReservationsAndSkipsSharedCaches(t *testing.T) {
+	c := openT(t, t.TempDir(), 1000)
+	if err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	pool := &fixedFilePool{accounted: 100}
+	c.SetFilePool(pool)
+	lease, err := c.reserveSegment(pool, 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkRoomPublished(t, c, "reserved")
+	if got := c.AdmissibleRoom(); got != 600 {
+		t.Fatalf("room with 300 reserved and 100 in files: %d, want 600", got)
+	}
+	c.endReservation(lease, 300)
+	checkRoomPublished(t, c, "released")
+	if got := c.AdmissibleRoom(); got != 900 {
+		t.Fatalf("room after the reservation ended: %d, want 900", got)
+	}
+
+	shared, _ := openSharedT(t, t.TempDir(), 1000, "node-a")
+	mustPut(t, shared, "a", 0, payload("a", 0, 1, 100))
+	if got := shared.AdmissibleRoom(); got != 0 {
+		t.Fatalf("shared cache room %d, want 0 (unknown)", got)
+	}
+}
+
+// Writes past the hard watermark drop entries whose files wait for unlink;
+// those bytes are still on the volume and stay out of the room until gone.
+func TestAdmissibleRoomCountsPendingUnlinks(t *testing.T) {
+	c := openT(t, t.TempDir(), 1000)
+	if err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.pendingUnlinkBytes = 250
+	c.publishRoomLocked()
+	c.mu.Unlock()
+	mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+	checkRoomPublished(t, c, "put")
+	if got := c.AdmissibleRoom(); got != 650 {
+		t.Fatalf("room %d, want 650", got)
+	}
+}

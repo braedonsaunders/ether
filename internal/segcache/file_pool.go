@@ -52,6 +52,8 @@ func (c *Cache) SetFilePool(files FilePool) {
 	}
 	c.mu.Lock()
 	c.files = files
+	c.filesKnown = false
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	if c.shared != nil || c.indexed.Load() {
 		c.trimPool()
@@ -156,6 +158,10 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 		return errors.New("invalid media allocation")
 	}
 	defer c.publishFileUsage(accounted - unwritten)()
+	c.mu.Lock()
+	c.fileAccounted, c.filesKnown = accounted, true
+	c.publishRoomLocked()
+	c.mu.Unlock()
 	cap := c.MediaFileCapacity()
 	if additional > cap {
 		return ErrTooLarge
@@ -353,6 +359,7 @@ func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
 		if c.shared == nil {
 			c.mu.Lock()
 			c.segmentReserved += size
+			c.publishRoomLocked()
 			c.mu.Unlock()
 			return nil
 		}
@@ -372,6 +379,7 @@ func (c *Cache) endReservation(lease string, size int64) {
 	if c.shared == nil {
 		c.mu.Lock()
 		c.segmentReserved -= size
+		c.publishRoomLocked()
 		c.mu.Unlock()
 		return
 	}
