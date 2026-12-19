@@ -121,6 +121,7 @@ type Service struct {
 	airGate         chan struct{} // context-aware admission to serialized air-date refreshes
 	remoteGate      chan struct{} // bounds concurrent background remote-list builds
 	members         map[int64]*memberSet
+	sectionMembers  map[sectionMemberKey]*memberSet // one section of a mixed collection; see sectionMemberSets
 	failed          map[buildKey]time.Time
 	pluginRetries   map[int64]pluginRefreshRetry
 	providerRefresh map[string]time.Time
@@ -460,6 +461,11 @@ func (s *Service) invalidateMany(ids map[int64]struct{}) {
 	for id := range ids {
 		delete(s.members, id)
 		delete(s.pluginRetries, id)
+	}
+	for k := range s.sectionMembers {
+		if _, ok := ids[k.id]; ok {
+			delete(s.sectionMembers, k)
+		}
 	}
 	for k := range s.failed {
 		if _, ok := ids[k.id]; ok {

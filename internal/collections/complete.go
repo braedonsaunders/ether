@@ -144,14 +144,17 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 }
 
 func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType, allowHeads bool) ([]core.Collection, error) {
-	var coldIDs []int64
+	var coldIDs, sectionIDs []int64
 	var remaining []*specRow
 	var remainingIndexes []int
 	useHeads := allowHeads && (core.PublishedCollectionReads(ctx) || s.idx.current() == nil) && s.plainMemberViewer(user)
 	for i, row := range rows {
-		if useHeads && s.plainPersistedMembers(row) {
+		switch {
+		case useHeads && s.plainPersistedMembers(row):
 			coldIDs = append(coldIDs, row.id)
-		} else {
+		case useHeads && plainSectionMembers(ctx, row, typ):
+			sectionIDs = append(sectionIDs, row.id)
+		default:
 			remaining = append(remaining, row)
 			remainingIndexes = append(remainingIndexes, i)
 		}
@@ -159,6 +162,19 @@ func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow
 	heads, err := s.mirror.CollectionMemberHeads(ctx, coldIDs, 4, false)
 	if err != nil {
 		return nil, err
+	}
+	if len(sectionIDs) > 0 {
+		// A mixed collection's Movies or TV card needs only that section's
+		// released prefix and count, so seek its key range instead of
+		// reading the collection's other members.
+		lo, hi, _ := sectionKeyRange(typ)
+		sectionHeads, err := s.mirror.CollectionSectionMemberHeads(ctx, sectionIDs, lo, hi, 4)
+		if err != nil {
+			return nil, err
+		}
+		for id, head := range sectionHeads {
+			heads[id] = head
+		}
 	}
 	served := make([][]core.RatingKey, len(rows))
 	builds := make([]*memberSet, len(rows))
@@ -229,12 +245,31 @@ func rowNeedsPluginServing(sp core.CollectionSpec) bool {
 }
 
 func plainCollectionSpec(sp core.CollectionSpec) bool {
-	if (sp.MediaType != MediaMovie && sp.MediaType != MediaShow) || rowNeedsPluginServing(sp) ||
-		sp.Refresh == RefreshLive || sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" ||
-		sp.HasLibraryScope() || sp.MediaType == MediaMixed || sp.Sort == "personal" || sp.Limit > 0 || sp.Rotate != nil {
+	if (sp.MediaType != MediaMovie && sp.MediaType != MediaShow) || rowNeedsPluginServing(sp) || sp.Refresh == RefreshLive {
 		return false
 	}
 	if _, facet := localFacetSpec(sp); facet {
+		return false
+	}
+	return plainMemberServing(sp)
+}
+
+// plainSectionMembers reports whether a mixed collection's members in one
+// Movies or TV section serve exactly as a plain movie or show collection
+// would: each member passes or fails on its own release state alone. Plugin
+// sources and refresh policy only add or resolve plugin members, which
+// neither section holds, and a published read never rebuilds on the
+// request, so the stored section members are what the full serve keeps.
+func plainSectionMembers(ctx context.Context, row *specRow, typ core.MediaType) bool {
+	return core.PublishedCollectionReads(ctx) && !row.lastBuilt.IsZero() && row.buildHash != "" &&
+		sectionFirst(row.spec, typ) && plainMemberServing(row.spec)
+}
+
+// plainMemberServing reports that serving neither reorders, limits nor
+// filters members beyond the mirror's release check for a plain viewer.
+func plainMemberServing(sp core.CollectionSpec) bool {
+	if sp.ReleaseMode == "upcoming" || sp.ReleaseMode == "mixed" ||
+		sp.HasLibraryScope() || sp.Sort == "personal" || sp.Limit > 0 || sp.Rotate != nil {
 		return false
 	}
 	for _, rules := range [][]core.CollectionRule{sp.Rules, sp.Exclude} {
@@ -272,7 +307,20 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 // or movies it would discard. The served keys are the same as sectioning
 // afterwards; sectionFirst says when that holds.
 func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow, user *core.User, sections []core.MediaType) ([][]core.RatingKey, []*memberSet, error) {
-	if err := s.preloadMembers(ctx, rows); err != nil {
+	sectionSets, err := s.sectionMemberSets(ctx, rows, sections)
+	if err != nil {
+		return nil, nil, fmt.Errorf("collections: complete list: %w", err)
+	}
+	full := rows
+	if sectionSets != nil {
+		full = make([]*specRow, 0, len(rows))
+		for i, row := range rows {
+			if sectionSets[i] == nil {
+				full = append(full, row)
+			}
+		}
+	}
+	if err := s.preloadMembers(ctx, full); err != nil {
 		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
@@ -294,12 +342,15 @@ func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow
 		first := i < len(sections) && sectionFirst(row.spec, sections[i])
 		var ms *memberSet
 		var err error
-		if first {
+		switch {
+		case sectionSets != nil && sectionSets[i] != nil:
+			ms = sectionSets[i] // already only this section's members
+		case first:
 			// Only plugin members carry item tokens, and a Movies or TV
 			// section keeps none of them: resolving the tokens would read
 			// every plugin member only to discard it.
 			ms, err = s.membersForRaw(ctx, row, true)
-		} else {
+		default:
 			ms, err = s.membersFor(ctx, row, true)
 		}
 		if errors.Is(err, errNotBuilt) {
