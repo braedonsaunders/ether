@@ -98,10 +98,18 @@ func canonicalEpisodeKeys(ctx context.Context, tx *sql.Tx, show *core.Title, row
 			if actualShow != show.Key || actualID != t.IDs.TMDB {
 				return core.ErrMetadataIdentity
 			}
-		} else if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(show_key),0) FROM catalog_titles WHERE key=?`, key).Scan(&actualShow); err != nil {
-			return err
-		} else if actualShow != 0 {
-			return core.ErrMetadataIdentity
+		} else {
+			// putSourceIdentity may return a migrated binding instead of
+			// preferred. A missing title cannot corroborate a historical key.
+			var conflicted bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_titles WHERE key=?)
+ OR EXISTS(SELECT 1 FROM state_watch WHERE rating_key=?)
+ OR EXISTS(SELECT 1 FROM state_history WHERE rating_key=?)`, key, key, key).Scan(&conflicted); err != nil {
+				return err
+			}
+			if conflicted {
+				return core.ErrMetadataIdentity
+			}
 		}
 		if used[key] {
 			return fmt.Errorf("catalog: duplicate TMDB episode identity")

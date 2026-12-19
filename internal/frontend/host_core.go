@@ -432,6 +432,11 @@ func WithColdDetail(ctx context.Context, key RatingKey) context.Context {
 	return core.WithColdDetail(ctx, key)
 }
 
+// WithPublishedMetadata keeps metadata discovery on committed catalogue data.
+func WithPublishedMetadata(ctx context.Context) context.Context {
+	return core.WithPublishedMetadata(ctx)
+}
+
 // WithColdPublicationWait caps the time a direct open can wait for publication.
 func WithColdPublicationWait(ctx context.Context, wait time.Duration) context.Context {
 	return core.WithColdPublicationWait(ctx, wait)

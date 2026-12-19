@@ -718,7 +718,7 @@ func (c Cache) CataloguePreload() bool {
 }
 
 type Catalog struct {
-	MetadataFallbacks []string `json:"metadataFallbacks,omitempty" yaml:"metadataFallbacks,omitempty"`
+	MetadataFallbacks []string `json:"metadataFallbacks" yaml:"metadataFallbacks"`
 	// ShowUpcomingEpisodes adds metadata-only scheduled episodes to airing seasons.
 	ShowUpcomingEpisodes bool `json:"showUpcomingEpisodes"`
 	ShowUpcomingMovies   bool `json:"showUpcomingMovies"`

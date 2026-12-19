@@ -15,6 +15,16 @@ var ErrDetailPending = errors.New("catalogue detail pending")
 type localResponseKey struct{}
 type clientReadKey struct{}
 type detailEnrichmentKey struct{}
+type publishedMetadataKey struct{}
+
+// WithPublishedMetadata keeps metadata discovery on committed catalogue data.
+func WithPublishedMetadata(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publishedMetadataKey{}, true)
+}
+
+func PublishedMetadata(ctx context.Context) bool {
+	return ctx.Value(publishedMetadataKey{}) == true
+}
 
 // WithClientRead marks a client request that can serve stored metadata while
 // stale details refresh, even when the request has a cold publication budget.

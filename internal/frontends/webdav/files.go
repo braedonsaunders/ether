@@ -265,6 +265,7 @@ func davItem(prefix string, node resource, size *int64, etag string) davResponse
 }
 
 func (i *instance) handleFile(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, device frontend.Device, credential string) {
+	r = r.WithContext(frontend.WithPublishedMetadata(r.Context()))
 	node, err := i.resolve(r, viewer, device)
 	if err != nil {
 		if errors.Is(err, errNotFound) {

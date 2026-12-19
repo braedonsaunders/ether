@@ -21,7 +21,7 @@ func boundedMetadataReads(next http.Handler) http.Handler {
 	const maxInFlight = 64
 	active := make(chan struct{}, maxInFlight)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		parent := r.Context()
+		parent := frontend.WithPublishedMetadata(r.Context())
 		publication := MetadataPublicationRead(r)
 		routeBudget := budget
 		if publication {

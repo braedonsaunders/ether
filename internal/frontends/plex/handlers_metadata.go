@@ -70,54 +70,30 @@ func (s *Server) titleVisible(ctx context.Context, u *frontend.User, t *frontend
 
 // metadataKeys parses a detail key. Numeric rating keys stay as they are.
 // A plex:// guid (More Ways to Watch keeps the discover identity and asks
-// this server for it) resolves through the local mapping, falling back to a
-// bounded live verification for a single movie/show identity when the local
-// row is cold or withheld pending rule-2 verification (#654). A variant part
+// this server for it) resolves only through a committed mapping. A variant part
 // id resolves to the title that owns that part, so a re-read of the part the
 // client just selected still shows the subtitle.
-func (s *Server) metadataKeys(ctx, lookupParent context.Context, raw string) ([]frontend.RatingKey, error) {
+func (s *Server) metadataKeys(ctx context.Context, raw string) ([]frontend.RatingKey, error) {
 	raw = strings.TrimSpace(raw)
 	if decoded, err := url.PathUnescape(raw); err == nil && decoded != "" {
 		raw = decoded
 	}
 	if strings.Contains(raw, "://") {
-		guidSrc := s.libraryGUIDs()
-		if guidSrc == nil {
-			return nil, errors.New("no keys")
-		}
 		// A list of plex.tv identities (Infuse resolves its Watchlist row
 		// this way) names the library titles that have one; the others
 		// are skipped, as unknown keys in a key list are.
 		guids := strings.Split(raw, ",")
 		var keys []frontend.RatingKey
-		var unknown []string
 		for _, guid := range guids {
-			guid = strings.TrimSpace(guid)
-			k, err := guidSrc.ExactKey(ctx, guid)
+			k, err := s.committedGUIDKey(ctx, strings.TrimSpace(guid))
 			if err != nil {
-				if len(guids) == 1 {
-					if errors.Is(err, frontend.ErrNotFound) {
-						if strings.HasPrefix(guid, "plex://show/") {
-							k, err = s.resolveGUID(lookupParent, guid)
-						} else {
-							lookupCtx, cancel := context.WithTimeout(lookupParent, 5*time.Second)
-							k, err = s.resolveGUID(lookupCtx, guid)
-							cancel()
-						}
-						if err == nil {
-							return []frontend.RatingKey{k}, nil
-						}
-					}
+				if len(guids) == 1 || (!errors.Is(err, frontend.ErrNotFound) && !errors.Is(err, frontend.ErrAmbiguousLibraryGUID)) {
 					return nil, err
-				}
-				if errors.Is(err, frontend.ErrNotFound) {
-					unknown = append(unknown, guid)
 				}
 				continue
 			}
 			keys = append(keys, k)
 		}
-		s.resolveGUIDsLater(unknown)
 		if len(keys) == 0 {
 			return nil, frontend.ErrNotFound
 		}
@@ -179,7 +155,7 @@ func (s *Server) childrenKey(r *http.Request) (frontend.RatingKey, error) {
 	if !strings.Contains(raw, "://") && !strings.Contains(raw, "%") {
 		return keyParam(r)
 	}
-	keys, err := s.metadataKeys(r.Context(), r.Context(), raw)
+	keys, err := s.metadataKeys(r.Context(), raw)
 	if err != nil {
 		return 0, err
 	}
@@ -195,7 +171,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Serve stored catalogue details while bounded enrichment fills the mirror.
-	reqCtx := r.Context()
+	reqCtx := frontend.WithPublishedMetadata(r.Context())
 	ctx := s.exp().NoProviderWait(reqCtx)
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
@@ -219,7 +195,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	keys, err := s.metadataKeys(ctx, reqCtx, chi.URLParam(r, "key"))
+	keys, err := s.metadataKeys(ctx, chi.URLParam(r, "key"))
 	if err != nil {
 		if errors.Is(err, frontend.ErrDetailPending) {
 			s.write(w, r, pendingDetailContainer(w))

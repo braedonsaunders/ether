@@ -17,7 +17,7 @@ import (
 // The catalogue remains responsible for release eligibility; the same viewer
 // policy used for metadata applies before anything is rendered or counted.
 func (s *Server) libraryByGUID(w http.ResponseWriter, r *http.Request, sec *Section) {
-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(frontend.WithPublishedMetadata(r.Context()), 5*time.Second)
 	defer cancel()
 	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
@@ -116,6 +116,16 @@ func sectionAllowsGUIDType(sec *Section, typ frontend.MediaType) bool {
 	return sec.Type == frontend.TypeShow && (typ == frontend.TypeSeason || typ == frontend.TypeEpisode)
 }
 
+func (s *Server) committedGUIDKey(ctx context.Context, guid string) (frontend.RatingKey, error) {
+	committed, ok := s.libraryGUIDs().(interface {
+		ExactKeyCommitted(context.Context, string) (frontend.RatingKey, error)
+	})
+	if !ok {
+		return 0, frontend.ErrNotFound
+	}
+	return committed.ExactKeyCommitted(ctx, guid)
+}
+
 func (s *Server) guidKeys(ctx context.Context, guid string, typ frontend.MediaType) ([]frontend.RatingKey, error) {
 	guid = strings.TrimSpace(guid)
 	cleanGUID, _, _ := strings.Cut(guid, "?")
@@ -130,19 +140,7 @@ func (s *Server) guidKeys(ctx context.Context, guid string, typ frontend.MediaTy
 	}
 	switch scheme {
 	case "plex":
-		guidSrc := s.libraryGUIDs()
-		if guidSrc == nil {
-			return nil, frontend.ErrNotFound
-		}
-		resolve := guidSrc.Lookup
-		if committed, ok := guidSrc.(interface {
-			ExactKeyCommitted(context.Context, string) (frontend.RatingKey, error)
-		}); ok {
-			resolve = committed.ExactKeyCommitted
-		} else if strings.HasPrefix(cleanGUID, "plex://season/") || strings.HasPrefix(cleanGUID, "plex://episode/") {
-			resolve = guidSrc.ExactKey
-		}
-		k, err := resolve(ctx, cleanGUID)
+		k, err := s.committedGUIDKey(ctx, cleanGUID)
 		if err != nil {
 			return nil, err
 		}

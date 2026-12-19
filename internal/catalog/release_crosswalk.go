@@ -59,10 +59,7 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	}
 	scene := c.metadataSources.Get(core.MetadataTVDB)
 	display := c.metadataSources.Get(order.Source)
-	unknown := core.ReleaseNumbering{}
-	if order != tmdbAired {
-		unknown = core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
-	}
+	unknown := core.ReleaseNumbering{Explicit: true, PackTargetsKnown: true, Crosswalk: &core.EpisodeCrosswalkMatch{}}
 	if showKey.Kind() != core.KindShow || scene == nil || !scene.Configured() || display == nil || !display.Configured() {
 		return unknown, nil
 	}
@@ -78,7 +75,7 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 		return unknown, err
 	}
 	numbering := walk.numbering(req)
-	if order != tmdbAired && numbering.Crosswalk == nil {
+	if numbering.Crosswalk == nil {
 		for _, ep := range walk.Episodes {
 			if ep.Number == (core.EpisodeNumber{Season: req.Season, Episode: req.Episode}) && ep.Scene == ep.Number {
 				return numbering, nil
@@ -378,12 +375,12 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 		rules.AirDate = target.Date
 	}
 	for _, n := range coordinates {
+		rules.Possible = append(rules.Possible, n)
+		if n != target.Number {
+			out.Aliases = append(out.Aliases, n)
+		}
 		if (n == target.Scene || !sceneNumbers[n]) && (n == target.Number || !displayNumbers[n]) {
 			rules.Safe = append(rules.Safe, n)
-			rules.Possible = append(rules.Possible, n)
-			if n != target.Number {
-				out.Aliases = append(out.Aliases, n)
-			}
 		}
 		if n == target.Scene && n == target.Number ||
 			n == target.Scene && !displaySeasons[n.Season] ||

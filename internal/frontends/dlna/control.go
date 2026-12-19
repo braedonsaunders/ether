@@ -195,7 +195,7 @@ func (i *instance) contentControl(w http.ResponseWriter, r *http.Request) {
 		id = args.ContainerID
 	}
 	updateID := i.contentUpdateID()
-	objects, total, err := i.browse(r, viewer, device, name, id, args)
+	objects, total, err := i.browse(r.WithContext(frontend.WithPublishedMetadata(r.Context())), viewer, device, name, id, args)
 	if err != nil {
 		switch {
 		case errors.Is(err, frontend.ErrNotFound), errors.Is(err, frontend.ErrUnauthorized):

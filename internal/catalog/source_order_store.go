@@ -159,15 +159,13 @@ func (c *Catalog) orderFresh(fetched int64) bool {
 	return fetched > 0 && c.now().Sub(time.Unix(fetched, 0)) < c.staleAfter
 }
 
-type publishedMetadataKey struct{}
-
 // WithPublishedMetadata keeps client metadata reads on committed catalogue data.
 func WithPublishedMetadata(ctx context.Context) context.Context {
-	return context.WithValue(ctx, publishedMetadataKey{}, true)
+	return core.WithPublishedMetadata(ctx)
 }
 
 func publishedMetadata(ctx context.Context) bool {
-	return ctx.Value(publishedMetadataKey{}) == true
+	return core.PublishedMetadata(ctx)
 }
 
 func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder) ([]orderSeason, error) {
