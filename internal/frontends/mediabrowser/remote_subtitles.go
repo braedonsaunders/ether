@@ -160,7 +160,7 @@ func (i *instance) subtitleDownloadTarget(r *http.Request, viewer *frontend.View
 }
 
 func (i *instance) subtitleItem(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer) (frontend.RatingKey, bool) {
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, viewer, r.PathValue("id"))
 	if err != nil || !i.authorizeSubtitleItem(r, viewer, key) {
 		http.NotFound(w, r)
 		return 0, false

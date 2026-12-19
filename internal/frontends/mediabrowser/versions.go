@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -49,7 +50,14 @@ func (i *instance) resolveSourceStored(r *http.Request, scope frontend.VersionSc
 	return 0, "", "", frontend.ErrNotFound
 }
 
-func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionScope, handle string) (item frontend.RatingKey, version bool) {
+// sourceParent names the title of any version or detail-source id this
+// surface issued to the viewer's device, still offered or not. version
+// reports that the id named a version. It never names a release: the id may
+// be stale, so a caller that opens a source must resolve it separately.
+func (i *instance) sourceParent(r *http.Request, scope frontend.VersionScope, handle string) (item frontend.RatingKey, version bool) {
+	if !versionShaped(handle) {
+		return 0, false
+	}
 	if sr, ok := i.host.VersionHandles.(frontend.StaleVersionResolver); ok {
 		if item, err := sr.ResolveStaleParent(i.identityContext(r), scope, handle); err == nil && item != 0 {
 			return item, true
@@ -61,6 +69,84 @@ func (i *instance) resolveStaleSource(r *http.Request, scope frontend.VersionSco
 		}
 	}
 	return 0, false
+}
+
+// versionShaped reports whether id has the UUIDv4 shape of every version
+// and detail-source id a Jellyfin or Emby surface issues (dashed or not).
+// Rating-key, view, person, channel and programme GUIDs never have it, so
+// those ids skip the version lookups.
+func versionShaped(id string) bool {
+	if len(id) == 36 {
+		if id[8] != '-' || id[13] != '-' || id[18] != '-' || id[23] != '-' {
+			return false
+		}
+		id = strings.ReplaceAll(id, "-", "")
+	}
+	if len(id) != 32 {
+		return false
+	}
+	b, err := hex.DecodeString(id)
+	return err == nil && b[6]>>4 == 4 && b[8]>>6 == 2
+}
+
+// itemRef is what the item id of a route names.
+type itemRef struct {
+	key frontend.RatingKey
+	// version and release are set when the id is a version still offered:
+	// the client picked that version and opened it as the item.
+	version, release string
+}
+
+// resolveItemID is the one resolver for the item id of a Jellyfin or Emby
+// item route. Clients reuse a picked version's MediaSource Id as the item id:
+// Jellyfin Web opens /Items/{versionId} and then calls Similar, Trickplay,
+// PlaybackInfo, UserData, Images and the rest with it. So an id is either
+// the title's own GUID or the id of a version or detail source this surface
+// showed the viewer's device, and both name the title. A version that is no
+// longer offered (a re-search or warm-up replaced its release) still names
+// its title; only its version is dropped.
+//
+// selection asks for the picked version too (the item detail page);
+// other routes only need the title, and read it without the offer check.
+func (i *instance) resolveItemID(r *http.Request, viewer *frontend.Viewer, wireID string, selection bool) (itemRef, bool) {
+	if key, err := ids.ParseRatingKeyGUID(wireID); err == nil {
+		return itemRef{key: key}, true
+	}
+	if viewer == nil || !versionShaped(wireID) {
+		return itemRef{}, false
+	}
+	scope, ok := i.listScope(r, viewer)
+	if !ok {
+		return itemRef{}, false
+	}
+	if !selection {
+		if key, _ := i.sourceParent(r, scope, wireID); key != 0 {
+			return itemRef{key: key}, true
+		}
+	}
+	if i.host.VersionHandles != nil {
+		if target, err := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); err == nil && target.Item != 0 {
+			return itemRef{key: target.Item, version: wireID, release: target.Release}, true
+		}
+		if target, ok := i.resolveListedItem(r, scope, wireID); ok {
+			return itemRef{key: target.Item, version: wireID, release: target.Release}, true
+		}
+	}
+	if selection {
+		if key, _ := i.sourceParent(r, scope, wireID); key != 0 {
+			return itemRef{key: key}, true
+		}
+	}
+	return itemRef{}, false
+}
+
+// itemKey is resolveItemID for routes that only need the title.
+func (i *instance) itemKey(r *http.Request, viewer *frontend.Viewer, wireID string) (frontend.RatingKey, error) {
+	ref, ok := i.resolveItemID(r, viewer, wireID, false)
+	if !ok || ref.key == 0 {
+		return 0, frontend.ErrNotFound
+	}
+	return ref.key, nil
 }
 
 // The broker accepts both dashed and undashed UUID handles.

@@ -717,27 +717,15 @@ func (i *instance) browseRoutes() error {
 		if i.writeLiveGuideItem(w, r, v, token, wireID) {
 			return
 		}
-		key, err := ids.ParseRatingKeyGUID(wireID)
-		versionID := ""
-		releaseID := ""
-		if err != nil {
-			if i.host.VersionHandles != nil {
-				if scope, ok := i.listScope(r, v); ok {
-					if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); e == nil && target.Item != 0 {
-						key, versionID, releaseID, err = target.Item, wireID, target.Release, nil
-					} else if target, ok := i.resolveListedItem(r, scope, wireID); ok {
-						key, versionID, releaseID, err = target.Item, wireID, target.Release, nil
-					}
-				}
-			}
-			if err != nil {
-				if i.writePersonItem(w, r, v, wireID) {
-					return
-				}
-				http.NotFound(w, r)
+		ref, ok := i.resolveItemID(r, v, wireID, true)
+		if !ok {
+			if i.writePersonItem(w, r, v, wireID) {
 				return
 			}
+			http.NotFound(w, r)
+			return
 		}
+		key, versionID, releaseID := ref.key, ref.version, ref.release
 		if i.writeThemeDetail(w, r, v, wireID) {
 			return
 		}
@@ -1930,7 +1918,7 @@ func (i *instance) itemCollections(w http.ResponseWriter, r *http.Request) {
 	start := max(0, queryInt(r, "StartIndex", 0))
 	items := []any{}
 	total := 0
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, v, r.PathValue("id"))
 	if err == nil && key.Kind() == frontend.KindMovie && i.host.Experience != nil {
 		ctx := i.host.Experience.NoProviderWait(r.Context())
 		req := frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, IntroOnly: true}
@@ -1965,8 +1953,12 @@ func (i *instance) writeItemsByID(w http.ResponseWriter, r *http.Request, v *fro
 	seen := map[frontend.RatingKey]bool{}
 	for _, value := range values {
 		for _, id := range strings.Split(value, ",") {
-			key, err := ids.ParseRatingKeyGUID(strings.TrimSpace(id))
-			if err != nil || seen[key] || len(keys) >= maxItemsByID {
+			if len(keys) >= maxItemsByID {
+				break
+			}
+			// A picked version's id names its title, as on /Items/{id}.
+			key, err := i.itemKey(r, v, strings.TrimSpace(id))
+			if err != nil || seen[key] {
 				continue
 			}
 			seen[key] = true
@@ -2020,7 +2012,7 @@ func (i *instance) similar(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -2060,7 +2052,7 @@ func (i *instance) ancestors(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return

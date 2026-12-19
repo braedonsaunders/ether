@@ -245,7 +245,7 @@ func (i *instance) prepareIntroFeature(r *http.Request, viewer *frontend.Viewer,
 	if handle != "" {
 		item, kind, tag, err := i.resolvePlaybackSource(r, scope, key, handle)
 		if err != nil {
-			if parent, version := i.resolveStaleSource(r, scope, handle); parent == key && version {
+			if parent, version := i.sourceParent(r, scope, handle); parent == key && version {
 				return frontend.ErrVersionUnavailable
 			}
 			// An unrecognized or foreign selection cannot establish that
@@ -288,19 +288,10 @@ func (i *instance) authorizedItemRequest(w http.ResponseWriter, r *http.Request,
 		http.NotFound(w, r)
 		return frontend.ItemDetail{}, false
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, viewer, r.PathValue("id"))
 	if err != nil {
-		scope, scopeErr := i.versionScope(r, viewer)
-		if scopeErr != nil || i.host.VersionHandles == nil {
-			http.NotFound(w, r)
-			return frontend.ItemDetail{}, false
-		}
-		target, resolveErr := i.host.VersionHandles.Resolve(i.identityContext(r), scope, r.PathValue("id"))
-		if resolveErr != nil || target.Item == 0 {
-			http.NotFound(w, r)
-			return frontend.ItemDetail{}, false
-		}
-		key = target.Item
+		http.NotFound(w, r)
+		return frontend.ItemDetail{}, false
 	}
 	detail, err := i.host.Experience.Item(frontend.WithColdDetail(i.identityContext(r), key), frontend.ItemRequest{Viewer: viewer, Device: device(r), Key: key, IntroOnly: introOnly})
 	if err != nil {

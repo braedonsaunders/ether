@@ -707,7 +707,7 @@ func (i *instance) userItemData(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, v, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -866,18 +866,8 @@ func (i *instance) lookupCachedTheme(r *http.Request, viewer *frontend.Viewer, p
 }
 
 func (i *instance) resolveThemeKey(r *http.Request, viewer *frontend.Viewer, rawID string) (frontend.RatingKey, bool) {
-	key, err := ids.ParseRatingKeyGUID(rawID)
-	if err == nil && key > 0 {
-		return key, true
-	}
-	if i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, viewer); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, rawID); e == nil && target.Item > 0 {
-				return target.Item, true
-			}
-		}
-	}
-	return 0, false
+	key, err := i.itemKey(r, viewer, rawID)
+	return key, err == nil && key > 0
 }
 
 func (i *instance) authorizedTheme(w http.ResponseWriter, r *http.Request) (frontend.ItemDetail, *frontend.Viewer, bool) {

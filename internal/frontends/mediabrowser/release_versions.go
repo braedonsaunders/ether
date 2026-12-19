@@ -888,14 +888,18 @@ func (i *instance) detailSources(r *http.Request, v *frontend.Viewer, token stri
 			needDefault = true
 			continue
 		}
-		if projectedHandles[selector] != "" || (selector == version.ID && frontend.VersionSlotLanguage(selector) != "") {
-			if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
-				variant := frontend.ReleaseVariant{ID: version.ID, Label: version.Name, Info: version.Media}
-				if selector != version.ID || !frontend.IsExplicitVersionSlotSelector(selector) {
-					variant.Release.ID = selector
-				}
-				offers.RememberVersionOffer(scope, handle, variant)
+		// Record every version id this menu shows, not only projected ones.
+		// A GET page issues its ids from the current offers (admitted), and
+		// a picked id must still open its release on this device after a
+		// re-search or warm-up drops that release from the offers. The
+		// broker still matches the id's MAC against this selector, and
+		// admission still checks policy.
+		if offers, ok := i.host.VersionHandles.(frontend.VersionOfferRecorder); ok {
+			variant := frontend.ReleaseVariant{ID: version.ID, Label: version.Name, Info: version.Media}
+			if selector != version.ID || !frontend.IsExplicitVersionSlotSelector(selector) {
+				variant.Release.ID = selector
 			}
+			offers.RememberVersionOffer(scope, handle, variant)
 		}
 		source := i.mediaSourceDTO(handle, version.Media)
 		name := version.Name

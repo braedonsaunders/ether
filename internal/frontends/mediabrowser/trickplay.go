@@ -40,7 +40,7 @@ func (i *instance) trickplayImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unauthorized", 401)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, viewer, r.PathValue("id"))
 	if err != nil || key == 0 {
 		http.NotFound(w, r)
 		return
@@ -382,7 +382,7 @@ func (i *instance) trickplayItemAccess(w http.ResponseWriter, r *http.Request) (
 		http.Error(w, "Unauthorized", http.StatusUnauthorized)
 		return frontend.SessionAccess{}, frontend.Title{}, false
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, viewer, r.PathValue("id"))
 	if err != nil || key == 0 {
 		http.NotFound(w, r)
 		return frontend.SessionAccess{}, frontend.Title{}, false

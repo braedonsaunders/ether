@@ -1886,7 +1886,7 @@ func (i *instance) creditPlay(r *http.Request, v *frontend.Viewer, itemID string
 	if v == nil || itemID == "" {
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(itemID)
+	key, err := i.itemKey(r, v, itemID)
 	if err != nil {
 		return
 	}

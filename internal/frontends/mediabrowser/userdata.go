@@ -28,7 +28,7 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.itemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
 		http.NotFound(w, r)
 		return
@@ -161,7 +161,7 @@ func (i *instance) updateUserItemData(w http.ResponseWriter, r *http.Request) {
 		writeUserDataError(w, r, frontend.ErrNotAvailable)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(id)
+	key, err := i.itemKey(r, v, id)
 	if err != nil {
 		http.NotFound(w, r)
 		return

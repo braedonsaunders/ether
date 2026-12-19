@@ -981,14 +981,7 @@ func (i *instance) serveTaglessImage(w http.ResponseWriter, r *http.Request) {
 // imageTarget resolves the same edition and person IDs the browse DTOs emit.
 // Artwork-only reads avoid detail enrichment (release lists and user state).
 func (i *instance) imageTarget(r *http.Request, v *frontend.Viewer, wireID string) (frontend.RatingKey, []frontend.Image, bool, error) {
-	key, err := ids.ParseRatingKeyGUID(wireID)
-	if err != nil && i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, v); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); e == nil && target.Item != 0 {
-				key, err = target.Item, nil
-			}
-		}
-	}
+	key, err := i.itemKey(r, v, wireID)
 	if err != nil {
 		if people, ok := i.host.Experience.(frontend.PeopleReader); ok {
 			person, e := people.Person(i.identityContext(r), v, device(r), wireID, frontend.PersonReadOptions{})
@@ -1113,14 +1106,7 @@ func (i *instance) itemImages(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserError(w, r, 401)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
-	if err != nil && i.host.VersionHandles != nil {
-		if scope, e := i.versionScope(r, v); e == nil {
-			if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, r.PathValue("itemId")); e == nil && target.Item != 0 {
-				key, err = target.Item, nil
-			}
-		}
-	}
+	key, err := i.itemKey(r, v, r.PathValue("itemId"))
 	if err != nil {
 		mediaBrowserError(w, r, 404)
 		return

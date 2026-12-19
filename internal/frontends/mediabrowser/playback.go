@@ -460,7 +460,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		if e == nil && target != 0 {
 			key, versionFromItem = target, wireID
 			itemSource = &resolvedPlaybackSource{target: target, kind: kind, tag: tag}
-		} else if staleItem, staleVersion := i.resolveStaleSource(r, scope, wireID); staleItem != 0 {
+		} else if staleItem, staleVersion := i.sourceParent(r, scope, wireID); staleItem != 0 {
 			key = staleItem
 			if staleVersion {
 				versionFromItem = wireID
@@ -680,7 +680,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		timings.handle += time.Since(started)
 		if e != nil || target != key {
 			if versionFromItem == "" {
-				if staleItem, staleVersion := i.resolveStaleSource(r, scope, version); staleItem == key {
+				if staleItem, staleVersion := i.sourceParent(r, scope, version); staleItem == key {
 					if staleVersion {
 						i.playbackInfoFailure(w, r, v, "plan", frontend.ErrVersionUnavailable)
 						return
@@ -691,7 +691,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			} else {
-				http.NotFound(w, r)
+				// The item id is a version that is no longer offered: it
+				// named its title (sourceParent) and the title passed
+				// authorization, but its release is gone. Answer the same
+				// "version unavailable" a stale MediaSourceId gets, never 404.
+				i.playbackInfoFailure(w, r, v, "plan", frontend.ErrVersionUnavailable)
 				return
 			}
 		} else if kind == "detail" {
@@ -1919,7 +1923,7 @@ func (i *instance) timeline(w http.ResponseWriter, r *http.Request, stopped, sta
 				}
 				item, _, _, e = i.resolvePlaybackSource(r, scope, 0, sourceID)
 				if e != nil {
-					item, _ = i.resolveStaleSource(r, scope, sourceID)
+					item, _ = i.sourceParent(r, scope, sourceID)
 				}
 				ok = item != 0
 			}
@@ -2184,7 +2188,7 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 				} else {
 					version = r.PathValue("id")
 				}
-			} else if staleItem, staleVersion := i.resolveStaleSource(r, versionScope, r.PathValue("id")); staleItem != 0 {
+			} else if staleItem, staleVersion := i.sourceParent(r, versionScope, r.PathValue("id")); staleItem != 0 {
 				if staleVersion {
 					http.Error(w, "Version unavailable", http.StatusConflict)
 					return
@@ -2261,7 +2265,7 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 				}
 				target, kind, tag, e := i.resolvePlaybackSource(r, versionScope, key, sourceIDs[0])
 				if e != nil || target != key {
-					if staleItem, staleVersion := i.resolveStaleSource(r, versionScope, sourceIDs[0]); staleItem == key {
+					if staleItem, staleVersion := i.sourceParent(r, versionScope, sourceIDs[0]); staleItem == key {
 						if staleVersion {
 							http.Error(w, "Version unavailable", http.StatusConflict)
 							return

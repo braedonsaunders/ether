@@ -3,7 +3,6 @@ package mediabrowser
 import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"net/http"
 	"strconv"
@@ -21,7 +20,7 @@ func (i *instance) subtitle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("id"))
+	key, err := i.itemKey(r, viewer, r.PathValue("id"))
 	if err != nil {
 		http.NotFound(w, r)
 		return

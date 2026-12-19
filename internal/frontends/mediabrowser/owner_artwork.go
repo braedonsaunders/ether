@@ -3,7 +3,6 @@ package mediabrowser
 import (
 	"errors"
 	"github.com/braedonsaunders/ether/internal/frontend"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"net/http"
 	"strings"
 )
@@ -14,7 +13,7 @@ func (i *instance) uploadImage(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Forbidden", 403)
 		return
 	}
-	key, err := ids.ParseRatingKeyGUID(r.PathValue("itemId"))
+	key, err := i.itemKey(r, v, r.PathValue("itemId"))
 	uploader, ok := i.host.Artwork.(frontend.ArtworkUploadHandler)
 	if err != nil || !ok {
 		http.NotFound(w, r)

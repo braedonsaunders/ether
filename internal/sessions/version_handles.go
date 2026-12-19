@@ -446,11 +446,42 @@ func (v *versionHandles) ResolveOfflineVersion(ctx context.Context, scope fronte
 	return frontend.VersionTarget{}, core.ErrNotFound
 }
 
-// ResolveStaleParent identifies the parent item of a previously issued handle
-// on this surface whose release is no longer offered, while still verifying
-// viewer authorization and item visibility.
+// ResolveStaleParent identifies the parent item of a handle issued on this
+// surface, including one whose release is no longer offered, while still
+// verifying viewer authorization and item visibility.
+//
+// It never matches the handle's selector against current offers: a stale
+// handle's release has left every offer, so that match is exactly what
+// fails (a Jellyfin/Emby UUID carries only its parent and a MAC over the
+// selector). The parent is read from the handle's own claims instead, while
+// the issuance week is live and the handle is not revoked. A compact UUID's
+// parent bytes are not authenticated without the selector, so this names
+// nothing beyond an item the viewer may already open by its own id, and no
+// release is ever opened from it.
 func (v *versionHandles) ResolveStaleParent(ctx context.Context, scope frontend.VersionScope, handle string) (core.RatingKey, error) {
-	item, _, err := v.lookupRow(ctx, scope, handle)
+	handle = normalizeVersionHandle(handle)
+	if scope.Protocol != v.protocol || scope.Device.ID == "" || len(scope.Device.ID) > 512 || scope.Viewer == nil || handle == "" {
+		return 0, core.ErrNotFound
+	}
+	if claims := v.versionClaims(handle); claims.item != 0 {
+		_, err := v.liveVersionClaims(ctx, v.db, handle, claims.item)
+		if err != nil && !errors.Is(err, core.ErrNotFound) {
+			return 0, err
+		}
+		if err == nil {
+			if _, _, err := v.authorizeVersionParent(ctx, scope, claims.item); err == nil {
+				return claims.item, nil
+			} else if !errors.Is(err, core.ErrNotFound) || strings.HasPrefix(handle, versionTokenPrefix) {
+				return 0, err
+			}
+			// A UUID issued by an older node decodes as compact claims
+			// with an arbitrary parent; its stored row names the real one.
+		}
+	}
+	if strings.HasPrefix(handle, versionTokenPrefix) {
+		return 0, core.ErrNotFound
+	}
+	item, _, _, err := v.lookupLegacyVersion(ctx, handle)
 	if err != nil {
 		return 0, err
 	}
