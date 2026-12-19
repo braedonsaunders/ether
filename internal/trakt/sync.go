@@ -856,6 +856,13 @@ func (c *Client) SubscribeTo(src interface {
 		if ev.Account || !isSyncableTraktEvent(ev) {
 			return
 		}
+		if !ev.Imported {
+			// The viewer is watching or marking something here, so bring in
+			// what they watched elsewhere. The check runs in the background,
+			// at most once per viewer in progressInterval. Play state is the
+			// only trigger: no metadata or sign-in read starts one.
+			c.CheckProgress(ev.UserID, false)
+		}
 		if ev.Kind == state.EventRated && ev.Key.Kind() == core.KindSeason {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()

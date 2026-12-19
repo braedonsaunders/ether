@@ -324,16 +324,35 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, _ bool) releaseCro
 	for _, ep := range aired {
 		walk.SceneEpisodes = append(walk.SceneEpisodes, crosswalkEpisode{Number: numberOf(ep), Title: ep.Title, Date: ep.AirDate})
 	}
-	day := func(ep core.EpisodeDetail) string {
-		if _, err := time.Parse(time.DateOnly, ep.AirDate); err == nil {
-			return ep.AirDate
+	pairs := pairEpisodes(shown, aired)
+	for i, ep := range shown {
+		row := crosswalkEpisode{Number: numberOf(ep), Title: ep.Title, Date: episodeDay(ep)}
+		if j := pairs[i]; j >= 0 {
+			row.Scene = numberOf(aired[j])
+			row.Absolute = aired[j].Absolute
 		}
-		return ""
+		walk.Different = walk.Different || row.Number != row.Scene
+		walk.Episodes = append(walk.Episodes, row)
 	}
+	return walk
+}
+
+func episodeDay(ep core.EpisodeDetail) string {
+	if _, err := time.Parse(time.DateOnly, ep.AirDate); err == nil {
+		return ep.AirDate
+	}
+	return ""
+}
+
+// pairEpisodes is the one proof that an episode of one layout is an episode
+// of another: a provider ID they share, or an air date and name that each
+// side holds once. It returns, for each shown episode, the index of its
+// counterpart in aired, or -1.
+func pairEpisodes(shown, aired []core.EpisodeDetail) []int {
 	index := func(episodes []core.EpisodeDetail) map[episodeMatchFact][]int {
 		out := make(map[episodeMatchFact][]int)
 		for i, ep := range episodes {
-			for _, fact := range episodeFacts(ep.IDs, day(ep), ep.Title) {
+			for _, fact := range episodeFacts(ep.IDs, episodeDay(ep), ep.Title) {
 				out[fact] = append(out[fact], i)
 			}
 		}
@@ -357,23 +376,68 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, _ bool) releaseCro
 		if pick >= 0 {
 			return pick
 		}
-		for _, fact := range episodeFacts(core.IDs{}, day(ep), ep.Title) {
+		for _, fact := range episodeFacts(core.IDs{}, episodeDay(ep), ep.Title) {
 			if len(own[fact]) == 1 && len(other[fact]) == 1 {
 				return other[fact][0]
 			}
 		}
 		return -1
 	}
+	pairs := make([]int, len(shown))
 	for i, ep := range shown {
-		row := crosswalkEpisode{Number: numberOf(ep), Title: ep.Title, Date: day(ep)}
+		pairs[i] = -1
 		if j := candidate(ep, left, right); j >= 0 && compatibleEpisodeIDs(ep.IDs, aired[j].IDs) && candidate(aired[j], right, left) == i {
-			row.Scene = numberOf(aired[j])
-			row.Absolute = aired[j].Absolute
+			pairs[i] = j
 		}
-		walk.Different = walk.Different || row.Number != row.Scene
-		walk.Episodes = append(walk.Episodes, row)
 	}
-	return walk
+	return pairs
+}
+
+// PairListedEpisodes binds each episode of a published layout to its
+// counterpart in the list another system keeps for the same show (Sonarr's
+// own episodes). It returns one index into listed per layout episode, or -1.
+//
+// Release translation's proof comes first. An episode it leaves unpaired is
+// bound when both sides give it the same number and the same air date, and
+// neither side has another unpaired episode there: providers often differ
+// on the name of an episode that has not aired, and agree on the rest. A
+// number on its own never pairs, and an ID the two sides dispute still
+// forbids the pair.
+func PairListedEpisodes(layout EpisodeLayout, listed []core.EpisodeDetail) []int {
+	shown := crosswalkDetails(layout)
+	pairs := pairEpisodes(shown, listed)
+	type slot struct {
+		number core.EpisodeNumber
+		day    string
+	}
+	taken := make(map[int]bool, len(pairs))
+	for _, j := range pairs {
+		if j >= 0 {
+			taken[j] = true
+		}
+	}
+	free := map[slot][]int{}
+	for j, ep := range listed {
+		if day := episodeDay(ep); day != "" && !taken[j] {
+			free[slot{numberOf(ep), day}] = append(free[slot{numberOf(ep), day}], j)
+		}
+	}
+	claims := map[slot]int{}
+	for i, ep := range shown {
+		if day := episodeDay(ep); day != "" && pairs[i] < 0 {
+			claims[slot{numberOf(ep), day}]++
+		}
+	}
+	for i, ep := range shown {
+		at := slot{numberOf(ep), episodeDay(ep)}
+		if pairs[i] >= 0 || at.day == "" || claims[at] != 1 || len(free[at]) != 1 {
+			continue
+		}
+		if j := free[at][0]; compatibleEpisodeIDs(ep.IDs, listed[j].IDs) {
+			pairs[i] = j
+		}
+	}
+	return pairs
 }
 
 func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbering {

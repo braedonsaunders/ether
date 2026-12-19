@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
@@ -68,38 +69,41 @@ type sonarrMonitoringTargets struct {
 }
 
 // sonarrTargets maps identities, not the numbers displayed in the inspector.
+// The series is the one Sonarr's own TVDB, TMDB and IMDb IDs name, and each
+// episode is paired with Sonarr's own record of it by the catalogue's proof
+// (PairListedEpisodes). Nothing here needs a TVDB ID stored in Ether, so a
+// server that uses TMDB alone resolves the same targets.
 // A season edit additionally requires both sides to agree on the entire set
 // of episodes that the bulk action would change.
-func sonarrTargets(layout catalog.EpisodeLayout, seriesTVDB int64, item collections.ArrItem, rows []collections.ArrEpisode) sonarrMonitoringTargets {
+func sonarrTargets(layout catalog.EpisodeLayout, show core.IDs, item collections.ArrItem, rows []collections.ArrEpisode) sonarrMonitoringTargets {
 	out := sonarrMonitoringTargets{map[core.RatingKey]collections.ArrSeason{}, map[core.RatingKey]collections.ArrEpisode{}}
-	if item.TVDB <= 0 || seriesTVDB > 0 && item.TVDB != seriesTVDB {
+	if item.TVDB <= 0 || show.TVDB > 0 && item.TVDB != show.TVDB ||
+		show.TMDB > 0 && item.TMDB > 0 && item.TMDB != show.TMDB ||
+		show.IMDB != "" && strings.TrimSpace(item.IMDB) != "" && strings.TrimSpace(item.IMDB) != show.IMDB {
 		return out
 	}
-	byTVDB := make(map[int64]collections.ArrEpisode, len(rows))
 	byID, counts := map[int]int{}, map[int]int{}
-	for _, row := range rows {
+	listed := make([]core.EpisodeDetail, len(rows))
+	for i, row := range rows {
 		counts[row.Season]++
 		byID[row.ID]++
-		if _, exists := byTVDB[row.TVDB]; exists {
-			byTVDB[row.TVDB] = collections.ArrEpisode{}
-		} else {
-			byTVDB[row.TVDB] = row
+		listed[i] = core.EpisodeDetail{Season: row.Season, Episode: row.Number, Title: row.Title, AirDate: row.AirDate}
+		// An episode never carries its series' ID.
+		if row.TVDB != item.TVDB {
+			listed[i].IDs.TVDB = row.TVDB
 		}
-	}
-	localIDs := map[int64]int{}
-	for _, ep := range layout.Episodes {
-		localIDs[ep.IDs.TVDB]++
 	}
 	type members struct {
 		count, matched, season int
 		mixed                  bool
 	}
 	bySeason := make(map[int]members, len(layout.Seasons))
-	for _, ep := range layout.Episodes {
+	for i, at := range catalog.PairListedEpisodes(layout, listed) {
+		ep := layout.Episodes[i]
 		m := bySeason[ep.Season]
 		m.count++
-		row := byTVDB[ep.IDs.TVDB]
-		if ep.IDs.TVDB > 0 && ep.IDs.TVDB != item.TVDB && localIDs[ep.IDs.TVDB] == 1 && row.ID > 0 && byID[row.ID] == 1 {
+		if at >= 0 && rows[at].ID > 0 && byID[rows[at].ID] == 1 {
+			row := rows[at]
 			out.episodes[ep.Key] = row
 			m.mixed = m.mixed || m.matched != 0 && m.season != row.Season
 			m.matched++
@@ -200,7 +204,7 @@ func (a *App) getArrTitleFacts(ctx context.Context, key string) ([]arrTitleFact,
 					loadedLayout = true
 				}
 				if episodes, err := collections.ReadArrEpisodes(ctx, row, item.ID); err == nil {
-					targets := sonarrTargets(layout, title.IDs.TVDB, item, episodes)
+					targets := sonarrTargets(layout, title.IDs, item, episodes)
 					fact.Monitoring = make(map[string]bool, len(targets.seasons)+len(targets.episodes))
 					for key, season := range targets.seasons {
 						fact.Monitoring[key.String()] = season.Monitored
@@ -284,7 +288,7 @@ func (a *App) applyArrTitleAction(ctx context.Context, body arrTitleRequest) err
 		if layoutErr != nil {
 			return layoutErr
 		}
-		targets := sonarrTargets(layout, title.IDs.TVDB, item, episodes)
+		targets := sonarrTargets(layout, title.IDs, item, episodes)
 		if child.Kind() == core.KindSeason {
 			season, ok := targets.seasons[child]
 			if !ok {

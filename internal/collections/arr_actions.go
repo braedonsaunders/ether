@@ -110,6 +110,10 @@ type ArrEpisode struct {
 	FileID    int   `json:"episodeFileId"`
 	Monitored bool  `json:"monitored"`
 	Runtime   int   `json:"runtime,omitempty"` // minutes
+	// Title and AirDate (YYYY-MM-DD) are Sonarr's own record of the episode,
+	// used with TVDB to prove which catalogue episode it is.
+	Title   string `json:"title,omitempty"`
+	AirDate string `json:"airDate,omitempty"`
 }
 
 func ReadArrItem(ctx context.Context, a config.ArrIntegration, id int) (ArrItem, error) {
