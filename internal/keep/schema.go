@@ -201,4 +201,10 @@ CREATE INDEX keep_dispatches_queue ON keep_dispatches(queue_id) WHERE queue_id<>
 CREATE INDEX keep_dispatches_read ON keep_dispatches(read_at,id);
 CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>'';
 `)
+	// keep_dispatches_keep finds a title's open adds (TitleDispatches) from
+	// the keep, which a dispatch row copies and never changes, so the
+	// one-open-add-per-title gate reads the keep's open adds, not its jobs.
+	store.Register("keep", 5, `
+CREATE INDEX keep_dispatches_keep ON keep_dispatches(keep_id,id);
+`)
 }
