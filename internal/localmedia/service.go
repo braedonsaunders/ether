@@ -132,13 +132,35 @@ func New(db *sql.DB, o Options) (*Service, error) {
 }
 
 // primeOnlineRoots loads the online-root flag outside any client request: at
-// start and right after a local root's availability changes. The flag gates
+// start and right after any root change (see rootsChanged). The flag gates
 // every release read, and loading it lazily left the first client request
 // paying for it or not depending on which background job happened to ask
 // first. It reads only local_roots, so it does not grow with the library. An
 // invalidation from another node still loads on the next read.
 func (s *Service) primeOnlineRoots() {
 	_, _ = s.hasOnlineReleaseRoots(context.Background())
+}
+
+// rootsChanged is the one place the online-root flag follows a committed
+// write. Every write that adds, removes or re-paths a root, or flips its
+// online state, calls it after its commit (directly, through
+// notifyAvailabilityChanged, or through FolderSourcesCommitted for writes
+// committed by the caller's transaction). A new root starts online
+// (local_roots.online defaults to 1), so adding one changes the flag too.
+// Without this the flag loaded at start stays false on SQLite, where the
+// snapshot never expires, and a root added later shows no releases until a
+// restart.
+func (s *Service) rootsChanged() {
+	s.onlineRoots.Changed()
+	s.primeOnlineRoots()
+}
+
+// FolderSourcesCommitted must be called after the caller commits the
+// transaction it passed to AddFolderSources.
+func (s *Service) FolderSourcesCommitted() {
+	if s != nil {
+		s.rootsChanged()
+	}
 }
 
 func (s *Service) notifyMembershipChanged(id core.LibraryID) {
@@ -334,11 +356,13 @@ func (s *Service) createRoot(ctx context.Context, libraryID core.LibraryID, root
 	if err := tx.Commit(); err != nil {
 		return Root{}, err
 	}
+	s.rootsChanged()
 	s.notifyMembershipChanged(libraryID)
 	return s.GetRoot(ctx, ids[0])
 }
 
 // AddFolderSources is also used by library creation, inside its transaction.
+// The caller calls FolderSourcesCommitted after that transaction commits.
 func (s *Service) AddFolderSources(ctx context.Context, tx *sql.Tx, libraryID core.LibraryID, paths []string) ([]int64, []string, error) {
 	sources, err := lockLibrarySources(ctx, tx, libraryID)
 	if err != nil {
@@ -655,8 +679,7 @@ func (s *Service) ApplyRootStatus(ctx context.Context, st RootStatus) error {
 func (s *Service) Close() { s.onlineRoots.Close() }
 
 func (s *Service) notifyAvailabilityChanged(id core.LibraryID) {
-	s.onlineRoots.Changed()
-	s.primeOnlineRoots()
+	s.rootsChanged()
 	if s.onAvailabilityChanged != nil {
 		s.onAvailabilityChanged(id)
 	}

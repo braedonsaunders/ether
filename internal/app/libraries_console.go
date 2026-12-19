@@ -980,6 +980,11 @@ func (c *librariesConsole) handler() http.Handler {
 				c.app.arrMu.Unlock()
 			}
 		}
+		if len(rootIDs) > 0 {
+			// The folders were written in the library's transaction; the
+			// local-root online flag follows them once it has ended.
+			c.app.localMediaService().FolderSourcesCommitted()
+		}
 		if err != nil {
 			if errors.Is(err, libraries.ErrSelfLibraryRule) {
 				writeSelfLibraryRuleError(w)
@@ -1110,7 +1115,13 @@ func (c *librariesConsole) handler() http.Handler {
 					return err
 				}
 			}
-			if err := svc.EditSources(ctx, lib.ID, *body.Sources, attach); err != nil {
+			err := svc.EditSources(ctx, lib.ID, *body.Sources, attach)
+			if len(rootIDs) > 0 {
+				// The folders were written in EditSources' transaction; the
+				// local-root online flag follows them once it has ended.
+				c.app.localMediaService().FolderSourcesCommitted()
+			}
+			if err != nil {
 				status := http.StatusInternalServerError
 				if errors.Is(err, localmedia.ErrInvalid) || errors.Is(err, libraries.ErrInvalid) {
 					status = http.StatusBadRequest
