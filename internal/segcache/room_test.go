@@ -36,6 +36,15 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 			return c
 		}, 0},
+		{"segments found by the startup accounting", func(t *testing.T) *Cache {
+			c := openT(t, t.TempDir(), 1000)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			mustPut(t, c, "a", 1, payload("a", 1, 1, 150))
+			if err := c.Account(ctx); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}, 750},
 		{"no limit and nothing measured", func(t *testing.T) *Cache {
 			c := indexed(t, 0)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))

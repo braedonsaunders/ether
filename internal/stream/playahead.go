@@ -118,11 +118,16 @@ func (s *source) SetReadAheadGoal(from, end int64) bool {
 
 // goalRoom is this source's share of the room the cache can admit now.
 func (s *source) goalRoom() int64 {
+	return s.admissibleRoom() / max(1, s.e.activePlayers())
+}
+
+// admissibleRoom is the cache's admissible room, 0 when unknown.
+func (s *source) admissibleRoom() int64 {
 	r, ok := s.e.cache.(core.SegmentCacheRoom)
 	if !ok {
 		return 0
 	}
-	return max(0, r.AdmissibleRoom()) / max(1, s.e.activePlayers())
+	return max(0, r.AdmissibleRoom())
 }
 
 // UpdatePlaybackReadAhead changes the media time playing sources keep
@@ -529,7 +534,8 @@ func (s *source) playAheadFetchOpts(ctx context.Context, c *cursor, parallel int
 		parallel: parallel, meter: &s.meter, drain: true, failFast: true,
 		missing: func(begin, end int64) bool { return s.reportReadAheadGap(ctx, c, begin, end) },
 		gap:     func(begin int64) { s.noteGap(c, begin) },
-		stored:  s.playGoal.Load() != nil,
+		// Unknown room (0) is today's play-ahead, refusals included.
+		stored: s.playGoal.Load() != nil && s.admissibleRoom() > 0,
 	}
 }
 
@@ -558,12 +564,7 @@ func (s *source) noteRefused() {
 	if s.playGoal.Load() == nil {
 		return
 	}
-	r, _ := s.e.cache.(core.SegmentCacheRoom)
-	var room int64
-	if r != nil {
-		room = max(0, r.AdmissibleRoom())
-	}
-	s.playRefused.Store(room + 1)
+	s.playRefused.Store(s.admissibleRoom() + 1)
 }
 
 // logGoalShortfall logs, once per run or batch, a goal the room cut short.

@@ -9,12 +9,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
-// roomCache reports a set admissible room and can refuse writes, or take
-// them without keeping them (as for a blocked release).
+// roomCache reports a set admissible room and can refuse writes, take them
+// without keeping them (as for a blocked release) or fail them otherwise.
 type roomCache struct {
 	*segcache.Cache
-	room            atomic.Int64
-	refuse, discard atomic.Bool
+	room                  atomic.Int64
+	refuse, discard, fail atomic.Bool
 }
 
 func (c *roomCache) AdmissibleRoom() int64 { return c.room.Load() }
@@ -29,6 +29,8 @@ func (c *roomCache) PutParts(releaseID string, segment int, head, data []byte) e
 		return segcache.ErrPoolFull
 	case c.discard.Load():
 		return nil
+	case c.fail.Load():
+		return errors.New("write: input/output error")
 	}
 	return c.Cache.PutParts(releaseID, segment, head, data)
 }
@@ -160,12 +162,14 @@ func TestSetReadAheadGoal(t *testing.T) {
 	}
 }
 
-// While a goal applies, a write the cache refuses, or takes without keeping,
-// ends the fill at once with nothing counted, and holds it until the cache
-// reports more room. Without a goal a refusal is ignored as before.
+// While a goal applies, a write the cache's admission refuses, or takes
+// without keeping, ends the fill at once with nothing counted, and holds it
+// until the cache reports more room. Without a goal a refusal is ignored as
+// before, and so is any other write error, goal or not, and a refusal while
+// the room is unknown (a shared cache), which is today's play-ahead.
 func TestReadAheadGoalRefusedWriteStopsTheFill(t *testing.T) {
 	for _, mode := range []string{"batch", "rolling"} {
-		for _, how := range []string{"refused", "not kept"} {
+		for _, how := range []string{"refused", "not kept", "other write error", "refused, room unknown"} {
 			for _, withGoal := range []bool{true, false} {
 				name := mode + "/" + how
 				if !withGoal {
@@ -175,6 +179,9 @@ func TestReadAheadGoalRefusedWriteStopsTheFill(t *testing.T) {
 					f := newFakeFetcher()
 					cache := &roomCache{Cache: openCache(t, 1<<30)}
 					cache.room.Store(64 << 20)
+					if how == "refused, room unknown" {
+						cache.room.Store(0)
+					}
 					var e *Engine
 					if mode == "batch" {
 						e = playEngine(t, f, cache)
@@ -186,10 +193,13 @@ func TestReadAheadGoalRefusedWriteStopsTheFill(t *testing.T) {
 					if withGoal {
 						src.playGoal.Store(&readAheadGoal{0, 20 << 20})
 					}
-					if how == "refused" {
+					switch how {
+					case "refused", "refused, room unknown":
 						cache.refuse.Store(true)
-					} else {
+					case "not kept":
 						cache.discard.Store(true)
+					default:
+						cache.fail.Store(true)
 					}
 					var err error
 					if mode == "batch" {
@@ -200,12 +210,12 @@ func TestReadAheadGoalRefusedWriteStopsTheFill(t *testing.T) {
 					src.mu.Lock()
 					scheduled := c.playNext
 					src.mu.Unlock()
-					if !withGoal {
+					if !withGoal || how == "other write error" || how == "refused, room unknown" {
 						if err != nil || scheduled == 0 {
-							t.Fatalf("without a goal: err %v, scheduled to %d; want the fill as before", err, scheduled)
+							t.Fatalf("err %v, scheduled to %d; want the fill as before", err, scheduled)
 						}
 						if src.playRefused.Load() != 0 {
-							t.Fatal("a refusal without a goal set the latch")
+							t.Fatal("the latch was set")
 						}
 						return
 					}

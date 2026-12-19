@@ -969,6 +969,7 @@ type richUsenetMediaSource struct {
 	repairAttached bool
 	analysisCalls  int
 	duration       time.Duration
+	goal           [2]int64
 }
 
 func (s *richUsenetMediaSource) ReadAt(p []byte, _ int64) (int, error) { return len(p), nil }
@@ -993,6 +994,11 @@ func (s *richUsenetMediaSource) SetPlaybackDuration(d time.Duration) { s.duratio
 func (s *richUsenetMediaSource) BufferedAhead() int64                { return 8 << 20 }
 func (s *richUsenetMediaSource) Origin() string                      { return "usenet" }
 func (s *richUsenetMediaSource) MIME() string                        { return "video/x-matroska" }
+
+func (s *richUsenetMediaSource) SetReadAheadGoal(from, end int64) bool {
+	s.goal = [2]int64{from, end}
+	return true
+}
 
 type archiveUsenetMediaSource struct {
 	*richUsenetMediaSource
@@ -1037,6 +1043,9 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	if got := wrapped.(core.MIMESource).MIME(); got != "video/x-matroska" {
 		t.Fatalf("MIME = %q, want video/x-matroska", got)
 	}
+	if !wrapped.(core.ReadAheadGoalSetter).SetReadAheadGoal(1, 2) || inner.goal != [2]int64{1, 2} {
+		t.Fatalf("read-ahead goal not forwarded: %v", inner.goal)
+	}
 
 	// Archive volumes must also preserve SourceDeliveryReporter on child volumes.
 	child := &richUsenetMediaSource{id: "vol-1", delivery: core.SourceDelivery{Bytes: 1 << 20, Parallel: 2}}
@@ -1051,12 +1060,18 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 	if vrep, ok := vols[0].(core.SourceDeliveryReporter); !ok || vrep.SourceDelivery().Parallel != 2 {
 		t.Fatalf("archive volume lost SourceDeliveryReporter: ok=%v", ok)
 	}
+	if !archWrapped.(core.ReadAheadGoalSetter).SetReadAheadGoal(3, 4) || inner.goal != [2]int64{3, 4} {
+		t.Fatalf("archive source did not forward the read-ahead goal: %v", inner.goal)
+	}
 
 	// Plain MediaSource without SourceDeliveryReporter must not falsely claim it.
 	plain := &failingReadMediaSource{id: "plain"}
 	plainWrapped := kr.wrapUsenetPlaybackSource(plain, "rel-plain", "hash-plain", "cid-plain")
 	if _, ok := plainWrapped.(core.SourceDeliveryReporter); ok {
 		t.Fatal("wrapUsenetPlaybackSource falsely advertised core.SourceDeliveryReporter")
+	}
+	if plainWrapped.(core.ReadAheadGoalSetter).SetReadAheadGoal(0, 1) {
+		t.Fatal("a source without a read-ahead goal reported taking one")
 	}
 }
 

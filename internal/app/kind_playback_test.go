@@ -447,3 +447,20 @@ func TestPluginByteSourceDirectPlayRangesSuffixAndParallel(t *testing.T) {
 		})
 	}
 }
+
+type goalTakingSource struct{ goal [2]int64 }
+
+func (s *goalTakingSource) SetReadAheadGoal(from, end int64) bool {
+	s.goal = [2]int64{from, end}
+	return true
+}
+
+func TestKindMediaSourceForwardsTheReadAheadGoal(t *testing.T) {
+	inner := &goalTakingSource{}
+	if !(&kindMediaSource{inner: inner}).SetReadAheadGoal(5, 9) || inner.goal != [2]int64{5, 9} {
+		t.Fatalf("goal not forwarded: %v", inner.goal)
+	}
+	if (&kindMediaSource{inner: struct{}{}}).SetReadAheadGoal(5, 9) {
+		t.Fatal("a source without a read-ahead goal reported taking one")
+	}
+}

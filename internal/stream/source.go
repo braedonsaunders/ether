@@ -1160,8 +1160,9 @@ type rangeOpts struct {
 	// gap is told where an article missing at the source (after repair)
 	// starts in the media.
 	gap func(begin int64)
-	// stored: a segment the cache does not keep fails the range with
-	// errNotStored, as failFast does with other failures.
+	// stored: a segment the cache refuses (core.ErrSegmentCacheFull) or
+	// takes without keeping fails the range with errNotStored, as failFast
+	// does with other failures.
 	stored bool
 }
 
@@ -1284,9 +1285,10 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))
 					}
 				}
-				if o.stored && (perr != nil || !hc.Has(releaseID, global)) {
-					// Refused, or taken without being kept (a blocked
-					// release): fetching more of it is wasted.
+				if o.stored && (errors.Is(perr, core.ErrSegmentCacheFull) || perr == nil && !hc.Has(releaseID, global)) {
+					// Refused by admission, or taken without being kept (a
+					// blocked release): fetching more of it is wasted.
+					// Other write errors are left as they always were.
 					mu.Lock()
 					if failed == nil && rctx.Err() == nil {
 						failed = errNotStored
