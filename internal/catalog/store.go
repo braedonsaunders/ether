@@ -1651,7 +1651,12 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			}
 		}
 		if len(orderShows) != 0 {
-			if err := c.RecordOrderPublication(ctx, tx, orderShows...); err != nil {
+			// A summary holds nothing an episode order is made of. It can move
+			// a show between libraries, and so change the order its policy
+			// asks for, and no more: the job reads a provider only for a show
+			// whose selection has to move. TMDB's change feed is the one sync
+			// that names shows whose own data changed.
+			if err := c.recordOrderPublication(ctx, tx, orderShows, core.MetadataRefreshRequested(ctx)); err != nil {
 				return err
 			}
 			queuedOrder = true

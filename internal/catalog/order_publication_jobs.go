@@ -399,6 +399,20 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) error 
 			// provider holds has changed, so nothing is read from it.
 			return c.keepOrderSelection(ctx, show, job)
 		}
+		if job.policy.Order == tmdbAired && job.candidates[0] == tmdbAired && !show.Key.Allocated() {
+			// TMDB's own order is the show's mirror, which is read when the
+			// show is first opened. One nobody has opened has no mirror to
+			// bring up to date, and reading it here would copy every season
+			// of every show a sync or a library refresh names.
+			var detail int
+			err := c.db.QueryRowContext(ctx, `SELECT detail FROM catalog_titles WHERE key=?`, show.Key).Scan(&detail)
+			if err == nil && detail == 0 {
+				return c.keepOrderSelection(ctx, show, job)
+			}
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
 		ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, job.policy.Override)
 		job.follow(orderPhaseSeasons)
 		return c.refreshSelectedOrder(ctx, show, job.policy.Override, job.policy.LibraryDefault, false)
