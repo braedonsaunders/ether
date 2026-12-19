@@ -10,8 +10,20 @@ import (
 )
 
 func chooseReleaseFile(files []File, rel core.Release) (File, error) {
+	return chooseReleaseFileWith(files, rel, ChooseFile)
+}
+
+// chooseKeepReleaseFile is chooseReleaseFile for a Keep add: the same
+// rules, with Keep's file chooser, which never takes the unnumbered
+// single-video fallback for an episode (Keep's matching refuses that file
+// later, so adding and selecting it would be wasted).
+func chooseKeepReleaseFile(files []File, rel core.Release) (File, error) {
+	return chooseReleaseFileWith(files, rel, ChooseKeepFile)
+}
+
+func chooseReleaseFileWith(files []File, rel core.Release, choose func([]File, *core.ReleaseTarget) (File, error)) (File, error) {
 	if rel.HasFileOrEpisodeScope() || releaseparse.DiscBackupFormat(rel.Name) == "" {
-		return ChooseFile(files, rel.Target)
+		return choose(files, rel.Target)
 	}
 
 	var images []File
@@ -39,5 +51,5 @@ func chooseReleaseFile(files []File, rel core.Release) (File, error) {
 		// A numbered clip cannot stand in for the disc's authored playlist.
 		return File{}, fmt.Errorf("debrid: disc folder needs its authored playlist; this provider path opens one file: %w", core.ErrWrongContent)
 	}
-	return ChooseFile(files, rel.Target)
+	return choose(files, rel.Target)
 }

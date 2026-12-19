@@ -35,7 +35,7 @@ type lifecycleAccount struct {
 	requests      atomic.Int32           // every provider request
 	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
 	hash          atomic.Value           // the release's info hash; testHash when unset
-	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find)
+	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
 	unsupported   atomic.Bool            // the plugin's Find answers ErrUnsupported
 	// onItem, when set, runs with the request's context before an answer
 	// to a read of item 77 by its id, outside any lock; onDelete likewise
@@ -112,6 +112,7 @@ func (f *lifecycleAccount) serviceAs(db *sql.DB, node clusterbus.Node, ids ...st
 }
 
 func (f *lifecycleAccount) run(ctx context.Context, s *Service) error {
+	ctx = bindTicket(ctx, s, f.cur())
 	_, err := s.acquireOn(ctx, s.active()[0], Payload{InfoHash: f.cur(), Magnet: bareMagnet(f.cur()), Private: f.state.Load() == "private"}, acquireReq(false).Choose, f.state.Load() != "cleanup", false)
 	return err
 }
@@ -432,6 +433,7 @@ func (p *lifecyclePlugin) Find(context.Context, string) (string, error) {
 	return "", nil
 }
 func (p *lifecyclePlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acquired, error) {
+	p.f.held()
 	p.f.requests.Add(1)
 	if p.entered != nil {
 		p.entered <- r.TorrentID

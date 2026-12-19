@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -173,7 +174,11 @@ func (p *accountPacer) clock() time.Time {
 // Capture the account generations and priority at admission. A response can
 // arrive after another request started a wait or a warm-up became a Play.
 type admission struct {
-	keepAt     time.Time
+	keepAt time.Time
+	// windowAt is when the request took its place in the minute window
+	// (window); zero when it took none. windowAdd: the add window.
+	windowAt   time.Time
+	windowAdd  bool
 	generation uint64
 	waitUntil  time.Time
 	duringWait bool
@@ -318,6 +323,11 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (admission, func()
 // budget is 132/min against Real-Debrid's documented 250/min. Background
 // calls can use at most a third of either budget, leaving the rest for Play.
 func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
+	return p.windowAt(now, add, background, nil)
+}
+
+// windowAt is window recording the place taken in slot.
+func (p *accountPacer) windowAt(now time.Time, add, background bool, slot *admission) time.Time {
 	times, limit := &p.other, 120
 	if add {
 		times, limit = &p.adds, 12
@@ -325,7 +335,30 @@ func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
 	if p.share != nil {
 		limit = p.share(limit)
 	}
-	return reserveMinuteWindow(times, now, limit, background)
+	next := reserveMinuteWindow(times, now, limit, background)
+	if next.IsZero() && slot != nil {
+		slot.windowAt, slot.windowAdd = now, add
+	}
+	return next
+}
+
+// unwindow gives back the window place slot took.
+func (p *accountPacer) unwindow(slot admission) {
+	if slot.windowAt.IsZero() {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	times := &p.other
+	if slot.windowAdd {
+		times = &p.adds
+	}
+	for i := len(*times) - 1; i >= 0; i-- {
+		if (*times)[i].Equal(slot.windowAt) {
+			*times = slices.Delete(*times, i, i+1)
+			return
+		}
+	}
 }
 
 func reserveMinuteWindow(times *[]time.Time, now time.Time, limit int, background bool) time.Time {
@@ -436,22 +469,37 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 	if add && !addAllowed(ctx, lane.SitePacedAdd, kindClass(p.kind)) {
 		return zero, errBackgroundUndecided
 	}
+	t := keepTicketOf(ctx)
 	slot, release, err := p.reserve(ctx, add)
 	r.slot = slot
 	if err != nil {
 		p.throttleImpact(ctx, err)
 		return zero, err
 	}
+	// A Keep mutation (an add or a selection) gives back what it took when
+	// it never leaves: its slot on every exit, a panic in a callback too,
+	// and its place in the window.
+	keepMutation := t != nil && (add || endpointClass(r) == "select")
+	if t != nil {
+		release = sync.OnceFunc(release)
+		defer release()
+	}
 	var delay time.Duration
 	r.retryDelay = &delay
-	if !slot.keepAt.IsZero() {
+	if !slot.keepAt.IsZero() || keepMutation {
 		r.dispatched = new(bool)
 	}
 	began := p.clock()
 	value, err := request(ctx, r)
 	if r.dispatched != nil && !*r.dispatched {
-		if refundErr := p.refundKeepAdmission(ctx, slot.keepAt); refundErr != nil {
-			err = errors.Join(err, refundErr)
+		if !slot.keepAt.IsZero() {
+			if refundErr := p.refundKeepAdmission(ctx, slot.keepAt); refundErr != nil {
+				err = errors.Join(err, refundErr)
+			}
+		}
+		if keepMutation {
+			// A Keep mutation that never left takes no place in the window.
+			p.unwindow(slot)
 		}
 	}
 	if !errors.Is(err, ErrRateLimited) {
