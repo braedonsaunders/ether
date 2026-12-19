@@ -106,15 +106,24 @@ func (c *Catalog) CanonicalOnDeckPaging(ctx context.Context, viewer int64, episo
 		return true, nil
 	}
 	episode.Type = core.TypeEpisode
-	where, args, err := c.storedEpisodesWhere(c.viewerPaging(ctx, episode))
+	episode = c.viewerPaging(ctx, episode)
+	// A retired episode can still anchor a visible show. Test the scope
+	// of the parent, not admission of that specific child into today's order.
+	show, _ := splitStoredFilter(episode, core.KindEpisode)
+	where, args, err := c.browseWhere(show)
 	if err != nil {
 		return false, err
+	}
+	visibility, visibilityArgs := c.childVisibilityConds(episode.ChildVisibility)
+	if len(visibility) != 0 {
+		where += " AND " + strings.Join(visibility, " AND ")
+		args = append(args, visibilityArgs...)
 	}
 	var alternate bool
 	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(
  SELECT 1 FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
  WHERE w.user_id=? AND (w.view_offset_ns>0 OR w.view_count>0)
- AND e.key=w.rating_key AND t.key=e.show_key AND (`+where+`)
+ AND e.key=w.rating_key AND e.type='episode' AND e.adult=0 AND t.key=e.show_key AND (`+where+`)
  AND EXISTS (`+c.alternateOrderSQL("e.show_key")+`))`, append([]any{viewer}, args...)...).Scan(&alternate)
 	return !alternate, err
 }

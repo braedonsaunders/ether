@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"reflect"
+	"slices"
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -38,6 +39,30 @@ func (a *App) refreshLibraryEpisodeOrders(ctx context.Context, lib core.Library)
 			return err
 		}
 		q.AfterKey = page.Items[len(page.Items)-1].Key
+	}
+}
+
+func (a *App) queuePluginMetadataOrderChanges(ctx context.Context, provider core.MetadataSourceID) {
+	if a.catalog == nil {
+		return
+	}
+	if slices.Contains(a.cfg.Read().Catalog.MetadataFallbacks, string(provider)) {
+		a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx))
+		return
+	}
+	a.logMediaScanError(ctx, a.catalog.QueueOrderProviderChanges(ctx, provider))
+	if a.libraries == nil {
+		return
+	}
+	libs, err := a.libraries.List(ctx)
+	if err != nil {
+		a.logMediaScanError(ctx, err)
+		return
+	}
+	for _, lib := range libs {
+		if libraryHasEpisodeOrders(lib) && lib.MetadataSource == string(provider) {
+			a.logMediaScanError(ctx, a.catalog.QueueOrderPolicyChanges(ctx, core.BrowseQuery{Filter: libraryScopeFilter(lib, core.Filter{})}))
+		}
 	}
 }
 

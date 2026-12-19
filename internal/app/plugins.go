@@ -693,6 +693,13 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		cancelRun()
 		return nil, err
 	}
+	mgr.OnSync(func(ctx context.Context, r plugins.Record) {
+		if r.Manifest.Ether != nil {
+			if meta := r.Manifest.Ether.Contributes.Metadata; meta != nil && meta.Source {
+				a.queuePluginMetadataOrderChanges(ctx, adapters.PluginMetadataSourceID(r.ID))
+			}
+		}
+	})
 	a.bindStreamSources(mgr)
 	// Installed plugins that serve streams are run-time indexer rows: keep
 	// the running search manager in step with installs, removals and role

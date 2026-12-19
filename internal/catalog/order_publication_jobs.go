@@ -393,12 +393,15 @@ func (c *Catalog) QueueOrderPolicyChanges(ctx context.Context, q core.BrowseQuer
 // failed policy attempts on a provider/fallback edit. A default-policy edit
 // also affects pre-upgrade shows with only a manifest.
 func (c *Catalog) QueueOrderProviderChanges(ctx context.Context, providers ...core.MetadataSourceID) error {
-	where, args := "", []any{c.now().UnixNano()}
+	resolved, overrides, args := "", "", []any{c.now().UnixNano()}
 	if len(providers) > 0 {
 		marks := strings.TrimSuffix(strings.Repeat("?,", len(providers)), ",")
-		where = " WHERE provider IN (" + marks + ")"
-		for _, p := range providers {
-			args = append(args, string(p))
+		overrides = " WHERE provider IN (" + marks + ")"
+		resolved = overrides + " OR primary_provider IN (" + marks + ")"
+		for range 3 {
+			for _, p := range providers {
+				args = append(args, string(p))
+			}
 		}
 	}
 	// Fallback changes can affect a show whose preferred source is unchanged.
@@ -408,8 +411,8 @@ func (c *Catalog) QueueOrderProviderChanges(ctx context.Context, providers ...co
  WHERE NOT EXISTS (SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=m.show_key)`
 	}
 	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_order_publication_jobs(show_key,position)
- SELECT show_key,? FROM (SELECT show_key FROM catalog_resolved_order`+where+`
- UNION SELECT show_key FROM catalog_episode_order
+ SELECT show_key,? FROM (SELECT show_key FROM catalog_resolved_order`+resolved+`
+ UNION SELECT show_key FROM catalog_episode_order`+overrides+`
  UNION SELECT show_key FROM catalog_order_publication_jobs WHERE phase>=0`+legacy+`) affected WHERE 1=1
  ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
  position=excluded.position, phase=0,before_season=`+strconv.Itoa(firstOrderJobSeason)+`,failures=0`, args...)

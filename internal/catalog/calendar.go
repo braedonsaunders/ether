@@ -92,7 +92,7 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 	seasons := make([][6]any, 0, len(episodes))
 	for _, t := range episodes {
 		choice := chosen[t.ShowKey]
-		seasons = append(seasons, [6]any{t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, store.BoolInt(usesEpisodeLayout(choice))})
+		seasons = append(seasons, [6]any{t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, usesEpisodeLayout(choice)})
 	}
 	raw, err := json.Marshal(seasons)
 	if err != nil {

@@ -1786,6 +1786,16 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 			// Resolve details after the order publication; a canonical
 			// fallback can itself write TMDB details during the tree refresh.
 			switch {
+			case source == core.MetadataPlex:
+				committed, err := c.StoredTitle(ctx, key)
+				if err != nil {
+					return nil, err
+				}
+				if committed.EpisodeOrder.Source != core.MetadataPlex {
+					if err := c.refreshPlexShowDetails(ctx, t); err != nil {
+						return nil, err
+					}
+				}
 			case source == core.MetadataTMDB && !t.Key.Allocated():
 				committed, err := c.StoredTitle(ctx, key)
 				if err != nil {
@@ -1796,7 +1806,7 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 						return nil, err
 					}
 				}
-			case source != "" && source != core.MetadataPlex:
+			case source != "":
 				if _, err := c.sourceTitleDetails(core.WithMetadataRefresh(ctx), t, source, true); err != nil {
 					return nil, err
 				}

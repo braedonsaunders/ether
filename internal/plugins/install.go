@@ -1586,6 +1586,7 @@ func (m *Manager) configure(ctx context.Context, id string, incoming map[string]
 	}
 	unlock()
 	if orderChanged || quarantined || hasTitleDetailSlot(r.Manifest) || r.Manifest.HasCapability(CapDebridProvider) ||
+		r.Manifest.HasCapability(CapMetadata) ||
 		r.Manifest.Ether != nil && r.Manifest.Ether.Contributes.Seasons != nil {
 		m.broadcast(saveCtx, id)
 	}

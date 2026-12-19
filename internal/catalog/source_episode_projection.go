@@ -17,11 +17,12 @@ import (
 )
 
 type showOrder struct {
-	title      core.Title
-	order      core.EpisodeOrder
-	scope      string
-	plex       core.Title
-	legacyPlex bool
+	title            core.Title
+	order            core.EpisodeOrder
+	scope            string
+	plex             core.Title
+	plexDetailsScope string
+	legacyPlex       bool
 }
 
 func (c *Catalog) showOrder(title core.Title, order core.EpisodeOrder) showOrder {
@@ -86,9 +87,10 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 	claim := metadataScope(c.metadataSources.Get(core.MetadataPlex))
 	args = append([]any{claim}, args...)
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,`+c.selectedOrderValueSQL("t.key")+
-		`,COALESCE(raw.provider,''),
+		`,COALESCE(raw.provider,''),COALESCE(ro.primary_provider,''),
  COALESCE(px.title,''),COALESCE(px.summary,''),COALESCE(px.tagline,''),COALESCE(px.poster,''),COALESCE(px.backdrop,'')
  FROM catalog_titles t LEFT JOIN catalog_title_detail_source raw ON raw.key=t.key
+ LEFT JOIN catalog_resolved_order ro ON ro.show_key=t.key
  LEFT JOIN catalog_plex_show_snapshot px ON px.show_key=t.key AND px.account_scope=?
  WHERE t.type='show' AND `+filter, args...)
 	if err != nil {
@@ -96,16 +98,19 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var order, raw string
+		var order, raw, primary string
 		var display core.Title
-		st, err := scanTitle(extraScan{rows, []any{&order, &raw, &display.Title, &display.Summary, &display.Tagline, &display.PosterPath, &display.BackdropPath}})
+		st, err := scanTitle(extraScan{rows, []any{&order, &raw, &primary, &display.Title, &display.Summary, &display.Tagline, &display.PosterPath, &display.BackdropPath}})
 		if err != nil {
 			return nil, err
 		}
 		choice := c.showOrder(st.t, parsePublishedOrder(order))
 		choice.legacyPlex = raw == string(core.MetadataPlex)
 		if choice.order.Source == core.MetadataPlex {
-			choice.scope, choice.plex = claim, display
+			choice.scope = claim
+		}
+		if choice.order.Source == core.MetadataPlex || primary == string(core.MetadataPlex) {
+			choice.plexDetailsScope, choice.plex = claim, display
 		}
 		out[st.t.Key] = choice
 	}
@@ -311,7 +316,7 @@ func (c *Catalog) applyPublishedShowFields(t *core.Title, choice showOrder) {
 		t.Title, t.Summary, t.Tagline = t.OriginalTitle, "", ""
 		t.PosterPath, t.BackdropPath, t.LogoPath, t.StillPath = "", "", "", ""
 	}
-	if choice.order.Source != core.MetadataPlex || choice.scope == "" || choice.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+	if choice.plexDetailsScope == "" || choice.plexDetailsScope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
 		return
 	}
 	p := choice.plex

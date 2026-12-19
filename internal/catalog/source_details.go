@@ -140,3 +140,37 @@ func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, sr
 	}
 	return c.storedTitle(ctx, fresh.Key)
 }
+
+// refreshPlexShowDetails updates the claim-scoped root without selecting Plex
+// for episode order or writing its payload to the shared title.
+func (c *Catalog) refreshPlexShowDetails(ctx context.Context, show *core.Title) error {
+	src := c.metadataSources.Get(core.MetadataPlex)
+	ctx = c.bindOrderAccount(core.WithMetadataRefresh(ctx), src)
+	if err := c.checkOrderAccount(ctx, core.MetadataPlex); err != nil {
+		return err
+	}
+	ref, err := c.resolveProviderShow(ctx, show, src, false)
+	if err != nil {
+		return err
+	}
+	fresh, err := src.Lookup(ctx, ref)
+	if err != nil {
+		return err
+	}
+	if fresh == nil || fresh.Adult || fresh.Type != core.TypeShow || !matchIdentity(show.IDs, fresh.IDs).compatible() {
+		return core.ErrMetadataIdentity
+	}
+	release, err := c.acquireOrderPublication(ctx, core.MetadataPlex)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := c.beginOrderWrite(ctx, show.Key)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	ctx = context.WithValue(ctx, plexShowPublicationKey{}, fresh)
+	ctx = context.WithValue(ctx, publishedShowRefKey{}, ref)
+	return c.finishOrderPublication(ctx, tx, show.Key, core.EpisodeOrder{Source: core.MetadataPlex})
+}
