@@ -55,8 +55,8 @@ func main() {
 	if err != nil {
 		panic(err)
 	}
-	bakPath := filepath.Join(home, ".scratch", "tmp", "thr_tjmudzm8xd", "reprodb", "ether.db.pre-migrate.bak")
-	workDir := filepath.Join(home, ".scratch", "tmp", "thr_tjmudzm8xd", "perbatch_after")
+	bakPath := filepath.Join(home, ".scratch", "tmp", "thr_icncdjp2d3", "ether.db.pre-migrate.bak")
+	workDir := filepath.Join(home, ".scratch", "tmp", "thr_icncdjp2d3", "perbatch_run")
 	_ = os.RemoveAll(workDir)
 	if err := os.MkdirAll(workDir, 0700); err != nil {
 		panic(err)
@@ -97,7 +97,11 @@ func main() {
 		}
 	}
 
-	const lexSQL = `WITH wanted AS MATERIALIZED (SELECT t.key FROM catalog_titles t WHERE t.key>? AND t.key<=? ORDER BY t.key) ` +
+	franClause := `f.collection_id IN (SELECT t.collection_id FROM catalog_titles t WHERE (t.key IN (SELECT key FROM wanted)) AND t.collection_id>0)`
+	if os.Getenv("ETHER_REPRO_FRAN") == "exists" {
+		franClause = `EXISTS (SELECT 1 FROM catalog_titles t WHERE t.collection_id=f.collection_id AND (t.key IN (SELECT key FROM wanted)) LIMIT 1 OFFSET 0)`
+	}
+	lexSQL := `WITH wanted AS MATERIALIZED (SELECT t.key FROM catalog_titles t WHERE t.key>? AND t.key<=? ORDER BY t.key) ` +
 		`INSERT INTO catalog_search_lexemes(key,field,name,words)
 		SELECT key,field,name,ether_lexeme_words(name) FROM (
 		SELECT t.key,n.field,CASE n.field WHEN 0 THEN t.title WHEN 1 THEN t.original_title
@@ -110,7 +114,7 @@ func main() {
 		JOIN catalog_titles t ON t.key=a.key WHERE t.adult=0
 		AND t.type IN ('movie','show','season','episode') AND (a.key IN (SELECT key FROM wanted))
 		UNION ALL
-		SELECT f.collection_id AS key,5 AS field,f.name FROM catalog_franchises f WHERE f.member_count>=2 AND (f.collection_id IN (SELECT t.collection_id FROM catalog_titles t WHERE (t.key IN (SELECT key FROM wanted)) AND t.collection_id>0))
+		SELECT f.collection_id AS key,5 AS field,f.name FROM catalog_franchises f WHERE f.member_count>=2 AND (` + franClause + `)
 		) AS names WHERE name<>'' ON CONFLICT(key,field,name) DO NOTHING`
 
 	explain(ctx, db, "lexemeInsertSQL (AFTER)", lexSQL, int64(0), int64(1000000000000256))
@@ -127,7 +131,12 @@ func main() {
 	const delFran = "DELETE FROM catalog_search_postings WHERE key" + franchiseKeys + " AND substr(gram,1,2)='f:' AND (key,gram) NOT IN (SELECT next_postings.key,next_postings.gram FROM (" + franProj + ") next_postings)"
 	const insFran = "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band) " + franProj + " ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year,undated=excluded.undated,band=excluded.band WHERE (catalog_search_postings.tier,catalog_search_postings.kind,catalog_search_postings.year,catalog_search_postings.undated,catalog_search_postings.band) IS DISTINCT FROM (excluded.tier,excluded.kind,excluded.year,excluded.undated,excluded.band)"
 
-	for b := 1; b <= 405; b++ {
+	maxBatches := 405
+	if v := os.Getenv("ETHER_REPRO_BATCHES"); v != "" {
+		fmt.Sscanf(v, "%d", &maxBatches)
+	}
+	fmt.Printf("mode fran=%s wal=%s batches=%d\n", os.Getenv("ETHER_REPRO_FRAN"), os.Getenv("ETHER_REPRO_WAL"), maxBatches)
+	for b := 1; b <= maxBatches; b++ {
 		t0 := time.Now()
 		tx, err := db.BeginTx(ctx, nil)
 		if err != nil {
@@ -170,8 +179,10 @@ func main() {
 		if err := tx.Commit(); err != nil {
 			panic(err)
 		}
-		if st, err := os.Stat(dbFile + "-wal"); err == nil && st.Size() > 64<<20 {
-			_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+		if os.Getenv("ETHER_REPRO_WAL") != "off" {
+			if st, err := os.Stat(dbFile + "-wal"); err == nil && st.Size() > 64<<20 {
+				_, _ = db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+			}
 		}
 		dTot := time.Since(t0)
 		var walMB float64
