@@ -753,12 +753,16 @@ func (p browseQueryPlan) shelfAdmissionPage(pg bool, cols, where string, args []
 		}
 		cols = strings.Join(fields, ",") + ",a.item_ref AS shelf_token"
 	}
+	// A range-led arm reads only the driver's postings, so it needs no
+	// per-row probe of the same range.
+	rangeWhere, rangeArgs := where, args
 	if p.driver != nil && p.driver.existsSQL != "" {
 		where += p.driver.existsSQL
 		args = append(append([]any(nil), args...), p.driver.existsArgs...)
 	}
 	cols = strings.ReplaceAll(cols, "i.order_num", "a.order_num")
-	where = strings.NewReplacer("i.released", "a.released", "r.released", "a.released").Replace(where)
+	releaseColumn := strings.NewReplacer("i.released", "a.released", "r.released", "a.released")
+	where, rangeWhere = releaseColumn.Replace(where), releaseColumn.Replace(rangeWhere)
 	if p.collectionID > 0 && field != "released" && dir == "DESC" {
 		order = strings.Replace(order, "i.item_ref ASC", "i.item_ref DESC", 1)
 	}
@@ -775,6 +779,12 @@ func (p browseQueryPlan) shelfAdmissionPage(pg bool, cols, where string, args []
 	}
 	for _, level := range read.levels {
 		viewerLed := read.viewerRefs != "" && slices.Contains(read.viewerLevels, level)
+		rangeLed := !viewerLed && p.shelfRangeLed && p.driver != nil && p.driver.cteSQL != "" &&
+			read.scope == "" && len(p.shelfFacet) == 0
+		armWhere, armArgs := where, args
+		if rangeLed {
+			armWhere, armArgs = rangeWhere, rangeArgs
+		}
 		for _, seek := range seeks {
 			facet := seek.kind != ""
 			appendArm := func(index, extra string, bounds ...any) {
@@ -807,12 +817,19 @@ func (p browseQueryPlan) shelfAdmissionPage(pg bool, cols, where string, args []
 				source := table + " a"
 				var sourceArgs []any
 				switch {
-				case viewerLed:
+				case viewerLed || rangeLed:
 					// Positive viewer rules on movies and shows can only match a
 					// viewer activity key. Other levels use the ordinary seek.
 					// Keeping the candidate set on the outside bounds this arm by
 					// that viewer's activity even on mixed-level libraries.
+					// A narrow numeric range leads the same way from its postings
+					// (shelfRangePostingCeiling), which the driver lists distinct.
 					viewerSource := "(SELECT DISTINCT item_ref FROM (" + read.viewerRefs + ") refs) v"
+					candidateArgs := read.viewerArgs
+					if rangeLed {
+						viewerSource = "(" + p.driver.cteSQL + ") v"
+						candidateArgs = p.driver.cteArgs
+					}
 					ref := "item_ref"
 					lookupIndex := "sqlite_autoindex_plugin_shelf_admission_1"
 					if facet {
@@ -823,25 +840,25 @@ func (p browseQueryPlan) shelfAdmissionPage(pg bool, cols, where string, args []
 					if pg {
 						source = viewerSource + " CROSS JOIN LATERAL (SELECT * FROM " + table +
 							" WHERE library_id=? AND policy_hash=? AND " + ref + "=v.item_ref OFFSET 0) a"
-						sourceArgs = append(sourceArgs, read.viewerArgs...)
+						sourceArgs = append(sourceArgs, candidateArgs...)
 						sourceArgs = append(sourceArgs, p.libraryID, read.hash)
 					} else {
 						source = viewerSource + " CROSS JOIN " + source + " INDEXED BY " + lookupIndex +
 							" ON a." + ref + "=v.item_ref"
-						sourceArgs = read.viewerArgs
+						sourceArgs = candidateArgs
 					}
 				case !pg:
 					source += " INDEXED BY " + index
 				}
 				query := "SELECT " + cols + " FROM " + source + lookup +
 					" WHERE a.library_id=? AND a.policy_hash=? AND a.level=? AND " + prefix + extra +
-					" AND (" + where + ") ORDER BY " + orderBy + " LIMIT ?"
+					" AND (" + armWhere + ") ORDER BY " + orderBy + " LIMIT ?"
 				arms = append(arms, "SELECT * FROM ("+query+") band")
 				params = append(params, sourceArgs...)
 				params = append(params, p.libraryID, read.hash, level)
 				params = append(params, prefixArgs...)
 				params = append(params, bounds...)
-				params = append(params, args...)
+				params = append(params, armArgs...)
 				params = append(params, limit)
 			}
 			orderIndex, dateIndex := shelfAdmissionIndex(field, dir), "plugin_shelf_admission_date"

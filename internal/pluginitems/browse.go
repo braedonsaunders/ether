@@ -215,6 +215,10 @@ type browseDriver struct {
 	memberRefs bool
 	textField  string
 	textValues []string
+	// rangeProbe counts the postings of a numeric range driver that has
+	// no shelf posting seek (see shelfRangePostingsNarrow).
+	rangeProbe     string
+	rangeProbeArgs []any
 }
 
 type browseQueryPlan struct {
@@ -222,6 +226,7 @@ type browseQueryPlan struct {
 	collectionDriver *browseDriver
 	shelfRelease     *shelfReleaseScope
 	shelfFacet       []shelfFacetSeek
+	shelfRangeLed    bool
 	shelfRatingBand  bool
 	shelfAdmission   shelfAdmissionRead
 	shelfDigital     *shelfDigitalRelease
@@ -524,6 +529,7 @@ func (s *Service) buildBrowsePlan(
 ) (browseQueryPlan, error) {
 	var shelfRelease *shelfReleaseScope
 	var shelfFacet []shelfFacetSeek
+	var shelfRangeLed bool
 	var shelfFacetOptions [][]shelfFacetSeek
 	var shelfDigital *shelfDigitalRelease
 	shelfRatingBand := q.ShelfPolicy != nil && q.CollectionID == 0 && level != "" && len(q.Levels) == 0 &&
@@ -645,6 +651,9 @@ func (s *Service) buildBrowsePlan(
 				} else if dc.kind == clauseText {
 					driver.textField = dc.key
 					driver.textValues = dc.vals
+				}
+				if q.ShelfPolicy != nil && dc.isRange && len(shelfFacetSeeks(dc)) == 0 {
+					driver.rangeProbe, driver.rangeProbeArgs = clauseRangePostingProbe(dc)
 				}
 				driveFromFields = true
 			}
@@ -822,6 +831,12 @@ func (s *Service) buildBrowsePlan(
 				if err != nil {
 					return browseQueryPlan{}, err
 				}
+				if len(shelfFacet) == 0 && driver != nil && driver.rangeProbe != "" {
+					shelfRangeLed, err = s.shelfRangePostingsNarrow(ctx, driver)
+					if err != nil {
+						return browseQueryPlan{}, err
+					}
+				}
 			}
 			// The ordered membership already proves the stable policy.
 			// Keep date and hidden-copy checks live.
@@ -932,6 +947,7 @@ func (s *Service) buildBrowsePlan(
 		collectionDriver: collectionDriver,
 		shelfRelease:     shelfRelease,
 		shelfFacet:       shelfFacet,
+		shelfRangeLed:    shelfRangeLed,
 		shelfRatingBand:  shelfRatingBand,
 		shelfAdmission:   admission,
 		shelfDigital:     shelfDigital,
