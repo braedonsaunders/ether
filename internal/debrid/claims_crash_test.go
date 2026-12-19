@@ -97,7 +97,7 @@ func firstRun(t *testing.T, svc *Service, deferred bool, drops ...string) {
 		old := keepClaimWait
 		keepClaimWait = time.Hour
 		t.Cleanup(func() { keepClaimWait = old })
-		ctx = keepAdmitted(t.Context())
+		ctx = bindTicket(keepAdmitted(t.Context()), svc, testHash)
 	}
 	req := acquireReq(true)
 	req.claims = scope
