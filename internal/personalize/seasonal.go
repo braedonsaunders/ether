@@ -7,7 +7,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-const seasonalTemplateRef = "seasonal-template:"
+const seasonalTemplateRef = core.SeasonalTemplateRowPrefix
 
 func (e *Engine) catalogRegion() string {
 	if e.opts.CatalogRegion == nil {

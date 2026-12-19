@@ -1553,8 +1553,10 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 			scope, cachedOnly = seasonalScope, true
 		default:
 			// A library's dedupe pass can reuse a Home result, but cannot
-			// start fetching a holiday collection on Home's behalf.
-			placed = placed[:len(placed)-1]
+			// start fetching a holiday collection on Home's behalf. Drop
+			// the holiday slot by id, never by position: the revision
+			// pass above can already have removed it.
+			placed = slices.DeleteFunc(placed, func(id string) bool { return id == pl.seasonalOnly })
 			if len(placed) == 0 {
 				e.mu.Unlock()
 				return nil, 0

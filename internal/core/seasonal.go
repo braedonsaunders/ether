@@ -6,6 +6,11 @@ import (
 )
 
 const RowSourceSeasonal = "seasonal"
+
+// SeasonalTemplateRowPrefix marks a Home seasonal slot that serves a
+// built-in holiday template ("seasonal-template:<template>").
+const SeasonalTemplateRowPrefix = "seasonal-template:"
+
 const MaxSeasonalOffset = 365
 
 // SeasonalConfig lists holidays in tie-breaking order.

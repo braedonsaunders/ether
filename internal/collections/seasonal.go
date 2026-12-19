@@ -2,6 +2,7 @@ package collections
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -35,22 +36,52 @@ func (s *Service) LayoutSeasonalRow(ctx context.Context, user *core.User, hc cor
 	return s.LayoutRow(ctx, user, hc, id)
 }
 
-func (s *Service) ensureSeasonalCollection(ctx context.Context, slug, template string) error {
+// seasonalSpecJSON is the document LayoutSeasonalRow saves for a holiday
+// template. Only holidays with a built-in template have one.
+func seasonalSpecJSON(template string) (string, error) {
 	if !slices.ContainsFunc(core.Holidays, func(h core.HolidayInfo) bool {
 		return template != "" && core.SeasonalTemplate(h.ID) == template
 	}) {
-		return core.ErrNotFound
+		return "", core.ErrNotFound
 	}
 	i := slices.IndexFunc(templateDefs, func(d templateDef) bool { return d.id == template })
 	if i < 0 {
-		return core.ErrNotFound
+		return "", core.ErrNotFound
 	}
 	def := templateDefs[i]
 	spec := cloneSpec(def.spec)
 	spec.TemplateID, spec.Description = template, def.desc
 	spec.BrowseInApps = false
 	Normalize(&spec)
-	raw, err := specJSON(spec)
+	return specJSON(spec)
+}
+
+// seasonalInputRevision is the revision of a Home seasonal slot's template.
+// Before the slot first loads, the holiday collection is not saved yet, so
+// the revision comes from the document LayoutSeasonalRow will save; once it
+// is saved, from the saved document. Both read the same JSON, so saving the
+// collection does not move the slot to a new owner-row scope. It never
+// writes: materializing stays on the background publication.
+func (s *Service) seasonalInputRevision(ctx context.Context, user *core.User, template string) (string, error) {
+	row, err := s.rowByID(ctx, seasonalSlugPrefix+template)
+	switch {
+	case err == nil:
+		if !visible(row, user) {
+			return "", core.ErrNotFound
+		}
+		return fmt.Sprintf("%x", sha256.Sum256([]byte(row.rawSpec))), nil
+	case !errors.Is(err, core.ErrNotFound):
+		return "", err
+	}
+	raw, err := seasonalSpecJSON(template)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(raw))), nil
+}
+
+func (s *Service) ensureSeasonalCollection(ctx context.Context, slug, template string) error {
+	raw, err := seasonalSpecJSON(template)
 	if err != nil {
 		return err
 	}
