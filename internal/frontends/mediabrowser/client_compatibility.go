@@ -1,7 +1,6 @@
 package mediabrowser
 
 import (
-	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -193,13 +192,12 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	shelf, personal := i.personalFacetShelf(r, v)
-	// A cold aggregate or unavailable index must not hold a library page.
-	// All five indexed lookups share one small request budget.
-	ctx, cancel := context.WithTimeout(r.Context(), 250*time.Millisecond)
-	defer cancel()
-	// Read each facet independently: an absent optional facet must not hide
-	// the filters that are available. Production implements the indexed reader;
-	// embedded hosts can still supply their bounded Facets implementation.
+	// Every facet is read whole: the catalogue answers each from a
+	// maintained tally (filter_tally.go) or counts it exactly. No deadline
+	// trims the response, which would hand the client a silently partial
+	// filter list. Production implements the indexed reader; embedded hosts
+	// can still supply their bounded Facets implementation.
+	ctx := r.Context()
 	read := func(kind string) []frontend.FacetValue {
 		var values []frontend.FacetValue
 		var err error
@@ -216,8 +214,7 @@ func (i *instance) queryFilters(w http.ResponseWriter, r *http.Request) {
 		}
 		return values
 	}
-	// Start every independent facet before waiting for results. A dense
-	// first facet must not spend the budget of the later optional facets.
+	// Start every independent facet before waiting for results.
 	kinds := [...]string{"genre", "studio", "tag", "contentRating", "year"}
 	var values [len(kinds)][]frontend.FacetValue
 	var reads sync.WaitGroup

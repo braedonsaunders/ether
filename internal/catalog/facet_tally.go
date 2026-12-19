@@ -131,20 +131,34 @@ func rebuildFacetTally(ctx context.Context, db execer) error {
 // tallyFacets are the facets facetFromTally answers: where each value's
 // tally rows are, how an unsettled title contributes to a value, and the
 // order and limit countFacet gives them.
-var tallyFacets = map[string]struct {
-	table, facet, value string // tally table, facet name ("" for the genre rows), value column
-	join, titleValue    string // the unsettled titles' join and value expression
-	order               string
-}{
-	"genre":   {"catalog_browse_tally", "", "genre", "JOIN catalog_genres g ON g.key=t.key AND g.genre<>''", "g.genre", "ORDER BY 2 DESC, 1 ASC"},
-	"country": {"catalog_facet_tally", "country", "value", "JOIN catalog_countries co ON co.key=t.key AND co.country<>''", "co.country", "ORDER BY 2 DESC, 1 ASC LIMIT 200"},
-	"studio":  {"catalog_facet_tally", "studio", "value", "JOIN catalog_studios st ON st.key=t.key AND st.studio<>''", "st.studio", "ORDER BY 2 DESC, 1 ASC LIMIT 200"},
+var tallyFacets = map[string]tallyFacet{
+	"genre":   {table: "catalog_browse_tally", value: "genre", join: "JOIN catalog_genres g ON g.key=t.key AND g.genre<>''", titleValue: "g.genre", order: "ORDER BY 2 DESC, 1 ASC", unaired: "genre"},
+	"country": {table: "catalog_facet_tally", facet: "country", value: "value", join: "JOIN catalog_countries co ON co.key=t.key AND co.country<>''", titleValue: "co.country", order: "ORDER BY 2 DESC, 1 ASC LIMIT 200", unaired: "country"},
+	"studio":  {table: "catalog_facet_tally", facet: "studio", value: "value", join: "JOIN catalog_studios st ON st.key=t.key AND st.studio<>''", titleValue: "st.studio", order: "ORDER BY 2 DESC, 1 ASC LIMIT 200", unaired: "studio"},
 	// Every studio or country, by name: Jellyfin and Emby list and resolve them all.
-	"studioAll":      {"catalog_facet_tally", "studio", "value", "JOIN catalog_studios st ON st.key=t.key AND st.studio<>''", "st.studio", "ORDER BY 1 ASC"},
-	"countryAll":     {"catalog_facet_tally", "country", "value", "JOIN catalog_countries co ON co.key=t.key AND co.country<>''", "co.country", "ORDER BY 1 ASC"},
-	"year":           {"catalog_facet_tally", "year", "value", "", "CAST(t.year AS TEXT)", "ORDER BY CAST(value AS INTEGER) DESC"},
-	"decade":         {"catalog_facet_tally", "year", "CAST((CAST(value AS INTEGER)/10)*10 AS TEXT)", "", "CAST((t.year/10)*10 AS TEXT)", "ORDER BY CAST(value AS INTEGER) DESC"},
-	"firstCharacter": {"catalog_facet_tally", "first", "value", "", jumpBucketSQL("t."), "ORDER BY 1 ASC"},
+	"studioAll":      {table: "catalog_facet_tally", facet: "studio", value: "value", join: "JOIN catalog_studios st ON st.key=t.key AND st.studio<>''", titleValue: "st.studio", order: "ORDER BY 1 ASC", unaired: "studio"},
+	"countryAll":     {table: "catalog_facet_tally", facet: "country", value: "value", join: "JOIN catalog_countries co ON co.key=t.key AND co.country<>''", titleValue: "co.country", order: "ORDER BY 1 ASC", unaired: "country"},
+	"year":           {table: "catalog_facet_tally", facet: "year", value: "value", titleValue: "CAST(t.year AS TEXT)", cond: "t.year>0", order: "ORDER BY CAST(value AS INTEGER) DESC", unaired: "year"},
+	"decade":         {table: "catalog_facet_tally", facet: "year", value: "CAST((CAST(value AS INTEGER)/10)*10 AS TEXT)", titleValue: "CAST((t.year/10)*10 AS TEXT)", cond: "t.year>0", order: "ORDER BY CAST(value AS INTEGER) DESC", unaired: "year"},
+	"firstCharacter": {table: "catalog_facet_tally", facet: "first", value: "value", titleValue: jumpBucketSQL("t."), order: "ORDER BY 1 ASC", unaired: "first"},
+	// catalog_filter_tally's own facets (filter_tally.go), mildest rating first.
+	"contentRating": {table: "catalog_filter_tally", facet: "rating", value: "value", titleValue: "t.content_rating", cond: "t.content_rating<>''", rankOrder: true},
+	"language":      {table: "catalog_filter_tally", facet: "language", value: "value", titleValue: "t.language", cond: "t.language<>''", order: "ORDER BY 2 DESC, 1 ASC LIMIT 200"},
+	"tag":           {table: "catalog_filter_tally", facet: "tag", value: "value", join: "JOIN catalog_owner_tags ot ON ot.key=t.key", titleValue: "ot.tag", order: "ORDER BY 2 DESC, 1 ASC LIMIT 200"},
+}
+
+type tallyFacet struct {
+	table, facet, value string // tally table, facet name ("" for the genre rows), value expression
+	join, titleValue    string // the unsettled titles' join and value expression
+	cond                string // what a title needs to have a value at all
+	order               string
+	// rankOrder orders the values by their mildest content rating rank,
+	// then by name, as countFacet's contentRating does.
+	rankOrder bool
+	// unaired is the catalog_filter_tally facet holding the unaired series
+	// a listing that hides them subtracts ("" for catalog_filter_tally's
+	// own facets, which keep the aired bit).
+	unaired string
 }
 
 // facetFromTally answers a facet's value counts from the tallies when
@@ -164,6 +178,11 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 	if !known {
 		return nil, false, nil
 	}
+	ownRows := tf.table == "catalog_filter_tally"
+	if ownRows && !c.filterTallyReady(ctx) {
+		// Until the online backfill has counted every title, the live count.
+		return nil, false, nil
+	}
 	var extraKeySQL, extraHiddenSQL string
 	var extraKeyArgs, extraHiddenArgs []any
 	baseFilter := f
@@ -171,7 +190,7 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 		base := f
 		base.ExtraRules = nil
 		base.ExtraFallback = ""
-		if _, ok := c.tallyShape(base); ok {
+		if _, ok := c.facetTallyShape(ctx, base); ok {
 			extra, err := c.compileLibraryRulesModeForViewer(f.ExtraRules, f.ExtraFallback, false, f.CatalogViewerID)
 			if err != nil {
 				return nil, false, err
@@ -197,11 +216,11 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 			}
 		}
 	}
-	s, ok := c.tallyShape(baseFilter)
+	s, ok := c.facetTallyShape(ctx, baseFilter)
 	if !ok || s.genre != "" || s.country != "" || s.studioNames != "" || s.years || s.yearSet != nil || s.first != nil {
 		return nil, false, nil
 	}
-	if facet == "studio" && extraKeySQL == "" && valuesSQL == "" {
+	if facet == "studio" && extraKeySQL == "" && valuesSQL == "" && !s.aired {
 		// The most-counted studios from the presence's count index, not a
 		// sum over every studio (facet_presence.go).
 		if out, ok, err := c.topFromPresence(ctx, s, baseFilter, tf.facet, where, args, 200); err != nil || ok {
@@ -221,9 +240,35 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 	} else {
 		dims, dimArgs, member, memberArgs = s.facetDims(tf.facet, "")
 	}
-	if tf.facet == "year" {
-		member += ` AND t.year>0`
-		where = "(" + where + ") AND t.year>0"
+	if tf.cond != "" {
+		member += ` AND ` + tf.cond
+		where = "(" + where + ") AND " + tf.cond
+	}
+	// A listing that hides series not aired yet counts aired members only:
+	// catalog_filter_tally's own rows by their aired bit, the browse and
+	// facet tallies less catalog_filter_tally's unaired series.
+	unairedArms := ""
+	var unairedArgs []any
+	if s.aired {
+		member += ` AND (` + airedBitLookup("t.") + `)=1`
+		if ownRows {
+			dims += ` AND aired=1`
+		} else {
+			value := tf.value
+			if tf.facet == "" {
+				value = "value"
+			}
+			unairedDims, unairedDimArgs, _, _ := s.facetDims(tf.unaired, "")
+			unairedDims += ` AND aired=0`
+			unairedMatch := ""
+			if valuesSQL != "" {
+				unairedMatch = " AND " + value + " IN (SELECT v FROM matched)"
+			}
+			unairedArms = `
+ UNION ALL SELECT ` + value + `, rating_rank, -n FROM catalog_filter_tally WHERE ` + unairedDims + unairedMatch + `
+ UNION ALL SELECT ` + value + `, rating_rank, -d FROM catalog_filter_tally_delta WHERE ` + unairedDims + unairedMatch
+			unairedArgs = append(append(unairedArgs, unairedDimArgs...), unairedDimArgs...)
+		}
 	}
 	unsettled, unsettledArgs := c.tallyUnsettled(s, baseFilter)
 	order := tf.order
@@ -240,15 +285,21 @@ func (c *Catalog) facetFromTallyMatching(ctx context.Context, f core.Filter, fac
 	extraArm := ""
 	if extraKeySQL != "" {
 		extraArm = `
- UNION ALL SELECT ` + tf.titleValue + `, -1 FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + extraKeySQL + `) AND (` + where + `) AND (` + extraHiddenSQL + `)` + titleMatch
+ UNION ALL SELECT ` + tf.titleValue + `, t.content_rating_rank, -1 FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + extraKeySQL + `) AND (` + where + `) AND (` + extraHiddenSQL + `)` + titleMatch
 	}
-	q := cte + `SELECT value, CAST(SUM(n) AS BIGINT) FROM (
- SELECT ` + tf.value + ` AS value, n FROM ` + tf.table + ` WHERE ` + dims + tallyMatch + `
- UNION ALL SELECT ` + tf.value + `, d FROM ` + tf.table + `_delta WHERE ` + dims + tallyMatch + `
- UNION ALL SELECT ` + tf.titleValue + `, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)` + titleMatch + extraArm + `
-) s GROUP BY value HAVING SUM(n)>0 ` + order
+	counted := `
+ SELECT ` + tf.value + ` AS value, rating_rank AS rk, n FROM ` + tf.table + ` WHERE ` + dims + tallyMatch + `
+ UNION ALL SELECT ` + tf.value + `, rating_rank, d FROM ` + tf.table + `_delta WHERE ` + dims + tallyMatch + unairedArms + `
+ UNION ALL SELECT ` + tf.titleValue + `, t.content_rating_rank, (CASE WHEN ` + where + ` THEN 1 ELSE 0 END) - (CASE WHEN ` + member + ` THEN 1 ELSE 0 END) FROM catalog_titles t ` + tf.join + ` WHERE t.key IN (` + unsettled + `)` + titleMatch + extraArm + `
+`
+	q := cte + `SELECT value, CAST(SUM(n) AS BIGINT) FROM (` + counted + `) s GROUP BY value HAVING SUM(n)>0 ` + order
+	if tf.rankOrder {
+		// Each value's mildest rank among the (value, rank) pairs counted.
+		q = cte + `SELECT value, CAST(SUM(n) AS BIGINT) FROM (SELECT value, rk, SUM(n) AS n FROM (` + counted + `) s GROUP BY value, rk HAVING SUM(n)>0) r GROUP BY value ORDER BY MIN(rk) ASC, value ASC`
+	}
 	all := append([]any{}, valuesArgs...)
-	all = append(append(append(append(append(all, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
+	all = append(append(append(all, dimArgs...), dimArgs...), unairedArgs...)
+	all = append(append(append(all, args...), memberArgs...), unsettledArgs...)
 	if extraKeySQL != "" {
 		all = append(append(append(all, extraKeyArgs...), args...), extraHiddenArgs...)
 	}

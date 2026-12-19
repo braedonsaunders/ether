@@ -2105,6 +2105,9 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		return append([]core.FacetValue(nil), ent.vals...), nil
 	}
 	if core.IndexedFacetReads(ctx) {
+		// The maintained tallies answer exactly and cheaply. A shape they
+		// do not answer is counted below like any other read: an empty or
+		// partial answer would hide the cost and mislead the client.
 		base, args, err := c.browseWhere(f)
 		if err != nil {
 			return nil, err
@@ -2112,15 +2115,6 @@ func (c *Catalog) FacetFilter(ctx context.Context, f core.Filter, facet string) 
 		if values, ok, err := c.facetFromTally(ctx, f, facet, base, args); err != nil || ok {
 			return values, err
 		}
-		if cacheable {
-			_ = c.hydrate(ctx, "facet:"+fkey, 0, func(ctx context.Context) error {
-				ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-				defer cancel()
-				_, err := c.countFacet(ctx, f, facet)
-				return err
-			})
-		}
-		return []core.FacetValue{}, nil
 	}
 	if cached && facet == "firstCharacter" && time.Since(ent.counted) < jumpBarRecountEvery {
 		// The jump bar's counts must match the listing, so they are not

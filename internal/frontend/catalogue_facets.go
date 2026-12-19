@@ -255,8 +255,8 @@ func appendOrFilterGroup(f *core.Filter, children []core.FilterGroup) {
 	}
 }
 
-// WithIndexedFacetReads limits catalogue facet reads to maintained indexes
-// and current caches, deferring any cold aggregate.
+// WithIndexedFacetReads reads catalogue facets from the maintained tallies
+// first; a shape they do not answer is counted exactly.
 func WithIndexedFacetReads(ctx context.Context) context.Context {
 	return core.WithIndexedFacetReads(ctx)
 }

@@ -209,7 +209,9 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 	}
 	catalogs := []any{}
 	genres := map[string][]string{}
-	genreCtx, cancelGenres := context.WithTimeout(frontend.WithIndexedFacetReads(r.Context()), 250*time.Millisecond)
+	// Genres come from the maintained tallies, or an exact count; no
+	// deadline cuts the picker short.
+	genreCtx := frontend.WithIndexedFacetReads(r.Context())
 	for _, catalog := range catalogDescriptors(views) {
 		extras := make([]any, 0, len(catalog.extras))
 		for _, name := range catalog.extras {
@@ -230,7 +232,6 @@ func (i *instance) manifest(w http.ResponseWriter, r *http.Request) {
 		}
 		catalogs = append(catalogs, map[string]any{"type": catalog.typ, "id": catalog.id, "name": catalog.name, "extra": extras})
 	}
-	cancelGenres()
 	collections, err := i.collectionCatalogs(r, viewer, deviceFor(credential))
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
