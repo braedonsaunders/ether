@@ -49,6 +49,16 @@ import (
 // update of any catalogue column would materialize its rows. No trigger
 // writes a table that has triggers of its own.
 //
+// PostgreSQL fires a statement's row triggers after the whole statement, so
+// a series row and its children changed by one UPDATE are seen in no fixed
+// order. A series' bit therefore moves in two steps there: a child's
+// trigger moves the proof counts and notes the counts the tally last used
+// (catalog_filter_tally_pending, keyed by transaction); every contribution
+// written meanwhile takes the bit from those noted counts; and the
+// statement's own trigger (catalog_filter_tally_settle) then moves each
+// changed series' final row from the old bit to the new one. SQLite fires a
+// row's triggers as the row is written and needs none of this.
+//
 // Upgrades: the migration creates the tables and triggers only. Existing
 // titles are counted by an online backfill (store.SubmitOnlineWork), one
 // bounded key range per transaction, its cursor (catalog_filter_tally_progress)
@@ -58,15 +68,16 @@ import (
 
 const (
 	filterTallyWork = "catalog_filter_tally"
-	// filterTallyChunk is how many catalogue keys one backfill transaction
-	// covers; a series key range also reads those series' regular children.
-	filterTallyChunk = 500
 	// filterTallyStart is the cursor before any key.
 	filterTallyStart = "-9223372036854775807"
 	// filterTallyLock is the PostgreSQL advisory lock a backfill chunk holds
 	// exclusively and an unfinished backfill's triggers share.
 	filterTallyLock = `hashtextextended('catalog-filter-tally-backfill',0)`
 )
+
+// filterTallyChunk is how many catalogue keys one backfill transaction
+// covers; a series key range also reads those series' regular children.
+var filterTallyChunk = 500
 
 // filterArm is one facet a member title contributes to.
 type filterArm struct {
@@ -101,6 +112,16 @@ func airedBitLookup(a string) string {
 	return airedBitSQL(a,
 		`COALESCE((SELECT ap.witnesses FROM catalog_show_air_proof ap WHERE ap.show_key=`+a+`key),0)`,
 		`COALESCE((SELECT ap.children FROM catalog_show_air_proof ap WHERE ap.show_key=`+a+`key),0)`)
+}
+
+// pgAiredBitLookup is airedBitLookup on PostgreSQL inside a catalog_titles
+// statement: a series whose counts moved earlier in the statement keeps the
+// counts the tally last used until catalog_filter_tally_settle.
+func pgAiredBitLookup(a string) string {
+	pending := func(col string) string {
+		return `COALESCE((SELECT q.` + col + ` FROM catalog_filter_tally_pending q WHERE q.tx=txid_current() AND q.show_key=` + a + `key),(SELECT ap.` + col + ` FROM catalog_show_air_proof ap WHERE ap.show_key=` + a + `key),0)`
+	}
+	return airedBitSQL(a, pending("witnesses"), pending("children"))
 }
 
 // airedBitJoined reads the counts from a joined proof row p.
@@ -235,6 +256,7 @@ func filterTitleChanged() string {
 const filterTallySchema = `CREATE TABLE catalog_filter_tally(type TEXT NOT NULL, facet TEXT NOT NULL, value TEXT NOT NULL, rating_rank BIGINT NOT NULL, aired BIGINT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY(type,facet,value,rating_rank,aired));
 CREATE TABLE catalog_show_air_proof(show_key BIGINT PRIMARY KEY, witnesses BIGINT NOT NULL, children BIGINT NOT NULL);
 CREATE TABLE catalog_filter_tally_progress(id BIGINT PRIMARY KEY CHECK (id=1), upto BIGINT NOT NULL, done BIGINT NOT NULL);
+CREATE TABLE catalog_filter_tally_pending(tx BIGINT NOT NULL, show_key BIGINT NOT NULL, witnesses BIGINT NOT NULL, children BIGINT NOT NULL, PRIMARY KEY(tx,show_key));
 INSERT INTO catalog_filter_tally_progress(id,upto,done) SELECT 1,` + filterTallyStart + `,CASE WHEN EXISTS (SELECT 1 FROM catalog_titles) THEN 0 ELSE 1 END;
 `
 
@@ -287,33 +309,46 @@ BEGIN
  RETURN COALESCE(ft_upto, ` + filterTallyStart + `);
 END $$;
 `)
-	// Count changes per series. The update locks each proof row, so a
-	// series' counts never cross; the flipped series' contributions are
-	// read by a later statement, which sees every write the lock waited for.
-	// A join-table writer holds a share lock on the proof row while it reads
-	// the bit, so a flip and that writer serialize.
+	// Move each series' counts, noting first the counts the tally used for
+	// it (the proof rows are locked, so they are the latest), and settle the
+	// flips once the statement's row triggers have all run. A join-table
+	// writer holds a share lock on the proof row while it reads the bit, so
+	// a flip and that writer serialize.
+	b.WriteString(`CREATE FUNCTION catalog_filter_tally_children(ft_shows BIGINT[], ft_witnesses BIGINT[], ft_children BIGINT[]) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE s_key BIGINT[]; s_w BIGINT[]; s_c BIGINT[];
+BEGIN
+ SELECT array_agg(g.s ORDER BY g.s), array_agg(g.w ORDER BY g.s), array_agg(g.c ORDER BY g.s) INTO s_key, s_w, s_c
+  FROM (SELECT x.s, CAST(SUM(x.w) AS BIGINT) AS w, CAST(SUM(x.c) AS BIGINT) AS c FROM unnest(ft_shows, ft_witnesses, ft_children) AS x(s,w,c)
+   GROUP BY x.s HAVING SUM(x.w)<>0 OR SUM(x.c)<>0) g;
+ IF s_key IS NULL THEN RETURN; END IF;
+ INSERT INTO catalog_show_air_proof(show_key,witnesses,children) SELECT k.s,0,0 FROM unnest(s_key) AS k(s) ORDER BY k.s ON CONFLICT(show_key) DO NOTHING;
+ PERFORM 1 FROM catalog_show_air_proof WHERE show_key=ANY(s_key) ORDER BY show_key FOR UPDATE;
+ INSERT INTO catalog_filter_tally_pending(tx,show_key,witnesses,children)
+  SELECT txid_current(), ap.show_key, ap.witnesses, ap.children FROM catalog_show_air_proof ap WHERE ap.show_key=ANY(s_key)
+  ON CONFLICT(tx,show_key) DO NOTHING;
+ UPDATE catalog_show_air_proof ap SET witnesses=ap.witnesses+d.w, children=ap.children+d.c FROM unnest(s_key,s_w,s_c) AS d(s,w,c) WHERE ap.show_key=d.s;
+END $$;
+`)
 	before, after := airedBitSQL("a.", "f.ow", "f.oc"), airedBitSQL("a.", "f.nw", "f.nc")
 	flipSrc := "unnest(f_key,f_ow,f_oc,f_nw,f_nc) AS f(show_key,ow,oc,nw,nc) JOIN catalog_titles a ON a.key=f.show_key"
 	flipWhere := tallyMemberSQL("a.") + " AND (" + before + ")<>(" + after + ")"
 	flips := append(filterContrib("catalog_filter_tally_delta", flipSrc, "a.", before, "-1", flipWhere),
 		filterContrib("catalog_filter_tally_delta", flipSrc, "a.", after, "1", flipWhere)...)
-	b.WriteString(`CREATE FUNCTION catalog_filter_tally_children(ft_shows BIGINT[], ft_witnesses BIGINT[], ft_children BIGINT[]) RETURNS void LANGUAGE plpgsql AS $$
+	b.WriteString(`CREATE FUNCTION catalog_filter_tally_settle() RETURNS void LANGUAGE plpgsql AS $$
 DECLARE f_key BIGINT[]; f_ow BIGINT[]; f_oc BIGINT[]; f_nw BIGINT[]; f_nc BIGINT[];
 BEGIN
- WITH agg AS (
-  SELECT x.s AS show_key, CAST(SUM(x.w) AS BIGINT) AS dw, CAST(SUM(x.c) AS BIGINT) AS dc
-  FROM unnest(ft_shows, ft_witnesses, ft_children) AS x(s,w,c) GROUP BY x.s HAVING SUM(x.w)<>0 OR SUM(x.c)<>0
- ), up AS (
-  INSERT INTO catalog_show_air_proof AS ap(show_key,witnesses,children) SELECT show_key,dw,dc FROM agg ORDER BY show_key
-  ON CONFLICT(show_key) DO UPDATE SET witnesses=ap.witnesses+excluded.witnesses, children=ap.children+excluded.children
-  RETURNING ap.show_key, ap.witnesses, ap.children
- )
- SELECT array_agg(up.show_key), array_agg(up.witnesses-agg.dw), array_agg(up.children-agg.dc), array_agg(up.witnesses), array_agg(up.children)
+ WITH d AS (DELETE FROM catalog_filter_tally_pending q WHERE q.tx=txid_current() RETURNING q.show_key, q.witnesses, q.children)
+ SELECT array_agg(d.show_key), array_agg(d.witnesses), array_agg(d.children), array_agg(ap.witnesses), array_agg(ap.children)
   INTO f_key, f_ow, f_oc, f_nw, f_nc
-  FROM up JOIN agg ON agg.show_key=up.show_key
-  WHERE ((up.witnesses-agg.dw)>0) <> (up.witnesses>0) OR ((up.children-agg.dc)=0) <> (up.children=0);
+  FROM d JOIN catalog_show_air_proof ap ON ap.show_key=d.show_key
+  WHERE (d.witnesses>0) <> (ap.witnesses>0) OR (d.children=0) <> (ap.children=0);
  IF f_key IS NULL THEN RETURN; END IF;
  ` + joinStatements(flips) + `
+END $$;
+CREATE FUNCTION catalog_filter_tally_titles_settled() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM catalog_filter_tally_settle();
+ RETURN NULL;
 END $$;
 `)
 	childArrays := func(rel string) string {
@@ -322,11 +357,12 @@ END $$;
  IF c_keys IS NOT NULL THEN PERFORM catalog_filter_tally_children(c_keys, c_w, c_c); END IF;`
 	}
 	memberSrc := func(rel string) string {
-		return rel + " a LEFT JOIN catalog_show_air_proof p ON p.show_key=a.key"
+		return rel + " a LEFT JOIN catalog_show_air_proof p ON p.show_key=a.key LEFT JOIN catalog_filter_tally_pending q ON q.tx=txid_current() AND q.show_key=a.key"
 	}
+	memberBit := airedBitSQL("a.", "COALESCE(q.witnesses,p.witnesses,0)", "COALESCE(q.children,p.children,0)")
 	memberWhere := tallyMemberSQL("a.") + " AND a.key<=ft_upto"
-	added := filterContrib("catalog_filter_tally_delta", memberSrc("n"), "a.", airedBitJoined("a.", "p."), "1", memberWhere)
-	removed := filterContrib("catalog_filter_tally_delta", memberSrc("o"), "a.", airedBitJoined("a.", "p."), "-1", memberWhere)
+	added := filterContrib("catalog_filter_tally_delta", memberSrc("n"), "a.", memberBit, "1", memberWhere)
+	removed := filterContrib("catalog_filter_tally_delta", memberSrc("o"), "a.", memberBit, "-1", memberWhere)
 	b.WriteString(`CREATE FUNCTION catalog_filter_tally_titles_added() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE ft_upto BIGINT; c_keys BIGINT[]; c_w BIGINT[]; c_c BIGINT[];
 BEGIN
@@ -335,6 +371,7 @@ BEGIN
  PERFORM 1 FROM catalog_show_air_proof WHERE show_key IN (SELECT n.key FROM n WHERE n.type='show' AND n.key<=ft_upto) ORDER BY show_key FOR SHARE;
  ` + joinStatements(added) + `
  ` + strings.ReplaceAll(childArrays("n"), "SIGN", "1") + `
+ PERFORM catalog_filter_tally_settle();
  RETURN NULL;
 END $$;
 CREATE FUNCTION catalog_filter_tally_titles_removed() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -344,6 +381,7 @@ BEGIN
  PERFORM 1 FROM catalog_show_air_proof WHERE show_key IN (SELECT o.key FROM o WHERE o.type='show' AND o.key<=ft_upto) ORDER BY show_key FOR SHARE;
  ` + joinStatements(removed) + `
  ` + strings.ReplaceAll(childArrays("o"), "SIGN", "-1") + `
+ PERFORM catalog_filter_tally_settle();
  RETURN NULL;
 END $$;
 `)
@@ -353,8 +391,8 @@ END $$;
 	rowWitness := func(c, sign string) string {
 		return "CASE WHEN " + airWitnessSQL(c) + " AND " + c + "show_key<=ft_upto THEN " + sign + " ELSE 0 END"
 	}
-	oldRow := filterContrib("catalog_filter_tally_delta", "", "OLD.", airedBitLookup("OLD."), "-1", tallyMemberSQL("OLD.")+" AND OLD.key<=ft_upto")
-	newRow := filterContrib("catalog_filter_tally_delta", "", "NEW.", airedBitLookup("NEW."), "1", tallyMemberSQL("NEW.")+" AND NEW.key<=ft_upto")
+	oldRow := filterContrib("catalog_filter_tally_delta", "", "OLD.", pgAiredBitLookup("OLD."), "-1", tallyMemberSQL("OLD.")+" AND OLD.key<=ft_upto")
+	newRow := filterContrib("catalog_filter_tally_delta", "", "NEW.", pgAiredBitLookup("NEW."), "1", tallyMemberSQL("NEW.")+" AND NEW.key<=ft_upto")
 	b.WriteString(`CREATE FUNCTION catalog_filter_tally_title_changed() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE ft_upto BIGINT;
 BEGIN
@@ -379,6 +417,8 @@ CREATE TRIGGER catalog_filter_tally_titles_removed AFTER DELETE ON catalog_title
  REFERENCING OLD TABLE AS o FOR EACH STATEMENT EXECUTE FUNCTION catalog_filter_tally_titles_removed();
 CREATE TRIGGER catalog_filter_tally_title_changed AFTER UPDATE OF ` + filterTitleColumns + ` ON catalog_titles
  FOR EACH ROW WHEN (` + pgDistinct(filterTitleChanged()) + `) EXECUTE FUNCTION catalog_filter_tally_title_changed();
+CREATE TRIGGER catalog_filter_tally_titles_settled AFTER UPDATE OF ` + filterTitleColumns + ` ON catalog_titles
+ FOR EACH STATEMENT EXECUTE FUNCTION catalog_filter_tally_titles_settled();
 `)
 	for _, j := range filterJoins {
 		name := "catalog_filter_tally_" + j.short
@@ -413,7 +453,7 @@ CREATE TRIGGER ` + name + `_changed AFTER UPDATE ON ` + j.table + ` REFERENCING 
 	return b.String()
 }
 
-var filterTallyTables = []string{"catalog_filter_tally", "catalog_filter_tally_delta", "catalog_show_air_proof", "catalog_filter_tally_progress"}
+var filterTallyTables = []string{"catalog_filter_tally", "catalog_filter_tally_delta", "catalog_show_air_proof", "catalog_filter_tally_progress", "catalog_filter_tally_pending"}
 
 func init() {
 	store.Register("catalog", 110, sqliteFilterTallyMigration())
@@ -628,6 +668,7 @@ func (c *Catalog) airedUnsettled(f core.Filter) (string, []any) {
 	settled := min(gateNowTS(f, now), now) - int64(time.Hour/time.Second)
 	return `SELECT key FROM catalog_titles WHERE type='show' AND released_ts>?
  UNION ALL SELECT key FROM catalog_titles WHERE type='show' AND adult=0 AND last_air_ts<>0 AND last_air_ts>?
- UNION ALL SELECT show_key FROM catalog_titles WHERE type IN ('season','episode') AND released_ts>? AND season>0 AND show_key<>0 AND adult=0`,
-		[]any{f.ShowGateCutoff, settled, settled}
+ UNION ALL SELECT show_key FROM catalog_titles WHERE type='episode' AND release_known=1 AND released_ts>? AND season>0 AND show_key<>0 AND adult=0
+ UNION ALL SELECT show_key FROM catalog_titles WHERE type='season' AND release_known=1 AND released_ts>? AND season>0 AND show_key<>0 AND adult=0`,
+		[]any{f.ShowGateCutoff, settled, settled, settled}
 }
