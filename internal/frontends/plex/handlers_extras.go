@@ -539,14 +539,15 @@ func (s *Server) prepareExtra(ctx context.Context, pr *Request, p *playRequest, 
 }
 
 func (s *Server) extraRemoteProxy(rawURL string) (*url.URL, error) {
-	if s.host.DirectProxy == nil || rawURL == "" {
+	proxy := s.getHost().DirectProxy
+	if proxy == nil || rawURL == "" {
 		return nil, nil
 	}
 	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
-	return s.host.DirectProxy(req)
+	return proxy(req)
 }
 
 func redactProxyError(err error, proxy *url.URL) string {
