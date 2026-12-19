@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -61,13 +62,18 @@ func (c *Catalog) EpisodeLayout(ctx context.Context, show core.RatingKey) (Episo
 }
 
 func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order core.EpisodeOrder) (EpisodeLayout, bool, error) {
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+	return c.readEpisodeLayoutFrom(ctx, c.metadataReader(ctx), show, order)
+}
+
+func (c *Catalog) readEpisodeLayoutFrom(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (EpisodeLayout, bool, error) {
 	out := EpisodeLayout{Order: order, Seasons: map[int]core.RatingKey{}, Complete: map[int]bool{}}
 	if !providerLayout(show, order) {
-		legacy, err := c.canonicalReleaseEpisodeLayout(ctx, show.Key)
+		legacy, err := readCanonicalReleaseEpisodeLayout(ctx, db, show.Key)
 		if err != nil {
 			return out, false, err
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.tmdb_id,t.tvdb,t.imdb,t.season,t.episode,t.title,
+		rows, err := db.QueryContext(ctx, `SELECT t.key,t.tmdb_id,t.tvdb,t.imdb,t.season,t.episode,t.title,
  COALESCE(p.air_ts,CASE WHEN evidence.earliest_ts=t.released_ts THEN 0 ELSE t.released_ts END)
 	 FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
@@ -102,13 +108,15 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		}
 		rows.Close()
 		if len(out.Seasons) == 0 {
-			_, stamp, err := c.orderManifest(ctx, show.Key, order)
+			_, stamp, err := readOrderManifest(ctx, db, show.Key, order)
 			return out, stamp != 0, err
 		}
 		return out, true, nil
 	}
-	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
-	seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
+	if c.checkOrderAccount(ctx, order.Source) != nil {
+		return out, false, nil
+	}
+	seasons, stamp, err := readOrderManifest(ctx, db, show.Key, order)
 	if err != nil || stamp == 0 {
 		return out, false, err
 	}
@@ -116,7 +124,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		out.Seasons[season.Season] = season.key
 		out.Complete[season.Season] = season.fetched > 0
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,COALESCE(NULLIF(e.title,''),t.title),
+	rows, err := db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,COALESCE(NULLIF(e.title,''),t.title),
  CASE WHEN d.key IS NOT NULL THEN t.released_ts ELSE 0 END, COALESCE(d.key,0)
  FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
  JOIN catalog_order_manifest m ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
@@ -351,6 +359,14 @@ func (c *Catalog) ResolveProviderEpisode(ctx context.Context, provider core.Meta
 	shows, err := c.KeysByProviderID(ctx, string(provider), id, []core.MediaType{core.TypeShow})
 	if err != nil {
 		return 0, err
+	}
+	var linked core.RatingKey
+	err = c.db.QueryRowContext(ctx, `SELECT key FROM catalog_identity WHERE provider=? AND provider_id=? AND kind=?`, provider, id, core.KindShow).Scan(&linked)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if linked != 0 && !slices.Contains(shows, linked) {
+		shows = append(shows, linked)
 	}
 	if len(shows) != 1 {
 		return 0, core.ErrNotFound

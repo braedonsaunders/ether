@@ -39,6 +39,10 @@ CREATE TABLE catalog_plex_show_snapshot (
  PRIMARY KEY(show_key,account_scope)
 );
 `)
+	store.Register("catalog", 113, `
+ALTER TABLE catalog_resolved_order ADD COLUMN primary_provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE catalog_resolved_order ADD COLUMN primary_kind TEXT NOT NULL DEFAULT '';
+`)
 }
 
 type orderAccountScopeKey struct{}
@@ -46,7 +50,9 @@ type publishResolvedOrderKey struct{}
 type editOrderOverrideKey struct{}
 type expectedOrderOverrideKey struct{}
 type canonicalTreeRefreshKey struct{}
+type publishedOrderPrimaryKey struct{}
 type plexShowPublicationKey struct{}
+type publishedShowRefKey struct{}
 
 func metadataScope(source core.MetadataSource) string {
 	if account, ok := source.(interface{ MetadataScope() string }); ok {
@@ -83,9 +89,11 @@ func scopedProviderID(ctx context.Context, source core.MetadataSourceID, id stri
 }
 
 func writeResolvedOrder(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
-	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_resolved_order(show_key,provider,order_kind,account_scope)
- VALUES(?,?,?,?) ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind,account_scope=excluded.account_scope`,
-		show, order.Source, order.Kind, orderAccountScope(ctx))
+	primary, _ := ctx.Value(publishedOrderPrimaryKey{}).(core.EpisodeOrder)
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_resolved_order(show_key,provider,order_kind,account_scope,primary_provider,primary_kind)
+ VALUES(?,?,?,?,?,?) ON CONFLICT(show_key) DO UPDATE SET provider=excluded.provider,order_kind=excluded.order_kind,
+ account_scope=excluded.account_scope,primary_provider=excluded.primary_provider,primary_kind=excluded.primary_kind`,
+		show, order.Source, order.Kind, orderAccountScope(ctx), primary.Source, primary.Kind)
 	return err
 }
 
@@ -123,6 +131,15 @@ func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show c
 	}
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return err
+	}
+	if ref, ok := ctx.Value(publishedShowRefKey{}).(core.ProviderRef); ok && order.Source == ref.Source {
+		key, err := putSourceIdentity(ctx, tx, core.KindShow, ref.Source, scopedProviderID(ctx, ref.Source, ref.ID), show, c.now().Unix())
+		if err != nil {
+			return err
+		}
+		if key != show {
+			return core.ErrMetadataIdentity
+		}
 	}
 	if fields, ok := ctx.Value(plexShowPublicationKey{}).(*core.Title); ok && order.Source == core.MetadataPlex {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_plex_show_snapshot(show_key,account_scope,title,summary,tagline,poster,backdrop)
@@ -196,9 +213,10 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 		}
 		return "(" + predicate + ")"
 	}
-	var approved []string
+	var approved, approvedManifest []string
 	for _, source := range c.metadataSources.Configured() {
 		approved = append(approved, usable(source, "r"))
+		approvedManifest = append(approvedManifest, usable(source, "m"))
 	}
 	available := "1=0"
 	if len(approved) > 0 {
@@ -207,13 +225,18 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 	q := `SELECT r.show_key,r.provider,r.order_kind,1 AS priority FROM catalog_resolved_order r
  WHERE r.show_key=` + show + ` AND ` + available + `
  UNION ALL SELECT t.key,'manual','aired',0 FROM catalog_titles t WHERE t.key=` + show + ` AND t.manual_type='show'`
+	if len(approvedManifest) != 0 {
+		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,2 FROM catalog_resolved_order r
+ JOIN catalog_order_manifest m ON m.show_key=r.show_key AND m.provider=r.primary_provider AND m.order_kind=r.primary_kind
+ WHERE r.show_key=` + show + ` AND (` + strings.Join(approvedManifest, " OR ") + `)`
+	}
 	for i, id := range c.fallbackOrderIDs() {
 		source := c.metadataSources.Get(core.MetadataSourceID(id))
 		order := sourceDefaultOrder(source)
 		if order.Source == "" || !source.Configured() {
 			continue
 		}
-		priority := strconv.Itoa(i + 2)
+		priority := strconv.Itoa(i + 3)
 		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,` + priority + ` FROM catalog_order_manifest m
  WHERE m.show_key=` + show + ` AND ` + usable(source, "m") + ` AND m.order_kind=` + quoted(order.Kind)
 		if order == tmdbAired {
@@ -225,7 +248,7 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 		// Pre-publication local mirrors don't require the provider to be
 		// online to read episodes already stored. This does not bypass an
 		// explicit fallback policy or revive a withdrawn resolved order.
-		q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+2) + ` FROM catalog_titles t
+		q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+3) + ` FROM catalog_titles t
  WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0
  AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=t.key)`
 	}
@@ -313,10 +336,11 @@ func (c *Catalog) IsPublishedChild(ctx context.Context, key core.RatingKey) (boo
 	return found, err
 }
 
-func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, orders []core.EpisodeOrder, tree bool) error {
+func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, override, primary core.EpisodeOrder, tree bool) error {
 	ctx = core.WithMetadataRefresh(ctx)
+	ctx = context.WithValue(ctx, publishedOrderPrimaryKey{}, primary)
 	var unavailable error
-	for _, order := range orders {
+	for _, order := range c.orderCandidates(override, primary) {
 		source := c.metadataSources.Get(order.Source)
 		work := c.bindOrderAccount(ctx, source)
 		work = context.WithValue(work, publishResolvedOrderKey{}, true)
@@ -344,6 +368,7 @@ func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, or
 			}
 		}
 		if err == nil {
+			work = context.WithValue(work, publishedShowRefKey{}, ref)
 			seasons, err = source.Seasons(work, ref, order)
 		}
 		if err != nil {
@@ -396,5 +421,5 @@ func (c *Catalog) RefreshEpisodeOrder(ctx context.Context, show core.RatingKey) 
 		return err
 	}
 	ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, effective.Override)
-	return c.refreshSelectedOrder(ctx, t, c.orderCandidates(effective.Override, effective.LibraryDefault), false)
+	return c.refreshSelectedOrder(ctx, t, effective.Override, effective.LibraryDefault, false)
 }

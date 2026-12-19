@@ -88,8 +88,15 @@ func (c *Catalog) removeMissingChildren(ctx context.Context, tx *sql.Tx, show co
 		q += " AND " + predicate
 		args = append(args, values...)
 	}
-	_, err := tx.ExecContext(ctx, q+" ON CONFLICT(key) DO UPDATE SET active=0", args...)
-	return err
+	result, err := tx.ExecContext(ctx, q+" ON CONFLICT(key) DO UPDATE SET active=0", args...)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	return invalidateReleaseCrosswalk(ctx, tx, show, tmdbAired)
 }
 
 // TitleTreeArtwork reads only the named title and its stored descendants.

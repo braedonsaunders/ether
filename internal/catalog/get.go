@@ -1857,7 +1857,7 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 				return nil, err
 			}
 			ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, order.Override)
-			if err := c.refreshSelectedOrder(ctx, t, c.orderCandidates(order.Override, order.LibraryDefault), true); err != nil {
+			if err := c.refreshSelectedOrder(ctx, t, order.Override, order.LibraryDefault, true); err != nil {
 				return nil, err
 			}
 			return c.StoredTitle(ctx, key)

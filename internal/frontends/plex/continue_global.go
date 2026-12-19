@@ -23,7 +23,6 @@ func (s *Server) readGlobalContinueHub(ctx context.Context, pr *Request, sec Sec
 		return hs
 	}
 	ctx = withStoredPolicy(frontend.WithCatalogViewer(ctx, pr.User))
-	ctx = context.WithValue(ctx, indexedContinueKey{}, struct{}{})
 	items, state := s.continueExperience(pr).Row(frontend.WithMovieResumeCutoff(ctx, s.onDeckSince()), pr.User, "", 0)
 	items = s.onDeckWindowed(items, state)
 	vis := s.visibilityCtx(ctx)

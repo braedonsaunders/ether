@@ -8,22 +8,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
-type indexedContinueKey struct{}
-
-func indexedContinue(ctx context.Context) bool {
-	_, global := ctx.Value(indexedContinueKey{}).(struct{})
-	return global || buildingHomeScreen(ctx)
-}
-
 func (s *Server) continueExperience(pr *Request) frontend.Continue {
 	return s.continueExperienceForSection(pr, Section{})
 }
 
 func (s *Server) continueExperienceForSection(pr *Request, scope Section) frontend.Continue {
 	batchOpts := frontend.EpisodeBatchOptions{Catalog: s.catalog(), State: s.state()}
-	if s.episodeOrder() != nil {
-		batchOpts.EpisodeOrder = s.episodeOrder()
-	}
+	// The deck applies viewer order to the batch below; grouped shows must
+	// remain in the batch even when their requested episode is not cached.
 	batch := s.exp().NewEpisodeBatch(batchOpts)
 	vis := frontend.Visibility{Policy: s.policy()}
 	deckOpts := frontend.ContinueDeckOptions{
@@ -140,14 +132,14 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 	if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
 		reader, indexed := s.catalog().(frontend.HomeEpisodeSuccessors)
 		if indexed {
-			opts.IndexedHome = indexedContinue
+			opts.IndexedHome = func(context.Context) bool { return true }
 		} else {
 			opts.IndexedHome = buildingHomeScreen
 		}
 		opts.NextEpisodes = func(ctx context.Context, keys []frontend.RatingKey) (map[frontend.RatingKey]*frontend.Title, error) {
 			var rows map[frontend.RatingKey]*frontend.Title
 			var err error
-			if indexed && pr.User != nil && indexedContinue(ctx) {
+			if indexed && pr.User != nil {
 				rows, err = reader.HomeNextEpisodes(ctx, pr.User.ID, keys)
 			} else {
 				rows, err = local.ContinueEpisodes(ctx, keys)

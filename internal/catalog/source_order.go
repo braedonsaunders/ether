@@ -233,7 +233,7 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 		return err
 	}
 	ctx = context.WithValue(ctx, editOrderOverrideKey{}, order)
-	err = c.refreshSelectedOrder(ctx, t, c.orderCandidates(order, cfg.LibraryDefault), false)
+	err = c.refreshSelectedOrder(ctx, t, order, cfg.LibraryDefault, false)
 	if order.Source != "" || !errors.Is(err, core.ErrNotAvailable) {
 		return err
 	}

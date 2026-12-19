@@ -46,8 +46,12 @@ func (c *Catalog) ReleaseEpisodeLayout(ctx context.Context, show core.RatingKey)
 }
 
 func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.RatingKey) (core.EpisodeLayout, error) {
+	return readCanonicalReleaseEpisodeLayout(ctx, c.db, show)
+}
+
+func readCanonicalReleaseEpisodeLayout(ctx context.Context, db identityQueryDB, show core.RatingKey) (core.EpisodeLayout, error) {
 	out := core.EpisodeLayout{Numbers: map[core.EpisodeNumber]int{}, Seasons: map[int]bool{}, Complete: map[int]bool{}}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count FROM catalog_titles s WHERE show_key=? AND type='season' AND `+canonicalSeason("s")+` ORDER BY season LIMIT 1001`, show)
+	rows, err := db.QueryContext(ctx, `SELECT season,child_count FROM catalog_titles s WHERE show_key=? AND type='season' AND `+canonicalSeason("s")+` ORDER BY season LIMIT 1001`, show)
 	if err != nil {
 		return out, err
 	}
@@ -72,7 +76,7 @@ func (c *Catalog) canonicalReleaseEpisodeLayout(ctx context.Context, show core.R
 		out.Seasons = nil
 		return out, nil
 	}
-	rows, err = c.db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles t WHERE show_key=? AND type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t")+` ORDER BY season,episode LIMIT 20001`, show)
+	rows, err = db.QueryContext(ctx, `SELECT season,episode FROM catalog_titles t WHERE show_key=? AND type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t")+` ORDER BY season,episode LIMIT 20001`, show)
 	if err != nil {
 		return out, err
 	}

@@ -283,6 +283,7 @@ func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order co
 }
 
 func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary, now int64, postgres bool) error {
+	changed := false
 	if order.Source == core.MetadataPlex {
 		for _, table := range []string{"catalog_order_episodes", "catalog_order_seasons"} {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=?
@@ -300,10 +301,12 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 		seen[row.Season] = true
 		var key core.RatingKey
 		var previousID string
-		err := tx.QueryRowContext(ctx, `SELECT season_key,provider_id FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, row.Season).Scan(&key, &previousID)
+		var previousCount int
+		err := tx.QueryRowContext(ctx, `SELECT season_key,provider_id,episode_count FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, row.Season).Scan(&key, &previousID, &previousCount)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
+		changed = changed || key == 0 || previousID != row.Ref.ID || (row.EpisodeCount >= 0 && row.EpisodeCount != previousCount)
 		if key != 0 && previousID != row.Ref.ID {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_order_episodes WHERE show_key=? AND provider=? AND order_kind=? AND season=?`,
 				show.Key, order.Source, order.Kind, row.Season); err != nil {
@@ -382,6 +385,11 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			if _, err := tx.ExecContext(ctx, `DELETE FROM `+table+` WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, n); err != nil {
 				return err
 			}
+		}
+	}
+	if changed || len(removed) != 0 {
+		if err := invalidateReleaseCrosswalk(ctx, tx, show.Key, order); err != nil {
+			return err
 		}
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO catalog_order_manifest(show_key,provider,order_kind,fetched_at,account_scope) VALUES (?,?,?,?,?)
@@ -720,7 +728,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			return err
 		}
 	}
-	return nil
+	return invalidateReleaseCrosswalk(ctx, tx, show.Key, order)
 }
 
 func insertOrderEpisode(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey, row core.EpisodeDetail) error {
