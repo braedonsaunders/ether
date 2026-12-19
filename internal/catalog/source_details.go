@@ -110,6 +110,27 @@ func (c *Catalog) sourceTitleDetails(ctx context.Context, t *core.Title, source 
 	if !force && stored == source && c.orderFresh(fetched) {
 		return t, nil
 	}
+	if !force && source == core.MetadataPlex {
+		// Match and publish on the catalogue worker, even on a cold GET.
+		seed := cloneTitle(*t)
+		wait := time.Duration(0)
+		if stored != source && core.ColdDetail(ctx, t.Key) {
+			wait = hydrateWait
+			ctx = WithReadWaitBudget(ctx, wait)
+		}
+		loaded, err := c.hydrateValue(ctx, fmt.Sprintf("source-detail:%s:%s", source, t.Key), wait, func(bg context.Context) (any, error) {
+			ref, err := c.resolveProviderShow(bg, &seed, src, true)
+			if err != nil {
+				return nil, err
+			}
+			return c.fetchSourceTitleDetails(bg, &seed, src, ref, false)
+		})
+		if err != nil || loaded == nil {
+			return t, nil
+		}
+		resolved := cloneTitle(*loaded.(*core.Title))
+		return &resolved, nil
+	}
 	ref, err := c.titleSourceRef(ctx, t, src)
 	if err != nil {
 		if !force && ctx.Err() == nil {
@@ -160,6 +181,20 @@ func (c *Catalog) fetchSourceTitleDetails(ctx context.Context, t *core.Title, sr
 		}
 		return nil, core.ErrMetadataIdentity
 	}
+	if src.ID() == core.MetadataPlex {
+		// Plex's show payload doesn't supply every field stored in the
+		// main catalogue (e.g. classified genres, credits and release
+		// dates). Apply supported fields without erasing those fields.
+		merged := cloneTitle(*t)
+		merged.Title, merged.IDs = fresh.Title, fresh.IDs
+		if fresh.Summary != "" {
+			merged.Summary = fresh.Summary
+		}
+		if fresh.Tagline != "" {
+			merged.Tagline = fresh.Tagline
+		}
+		fresh = &merged
+	}
 	fresh.Key, fresh.IDs = t.Key, mergeSourceIDs(fresh.IDs, t.IDs)
 	if err := c.reconcileTitleIdentity(ctx, fresh); err != nil {
 		return nil, err
@@ -184,7 +219,7 @@ func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source c
 	if provider == nil || !provider.Configured() {
 		return fresh, nil
 	}
-	ref, err := c.providerShow(ctx, fresh, provider)
+	ref, err := c.resolveProviderShow(ctx, fresh, provider, true)
 	if err != nil {
 		return nil, err
 	}
@@ -200,7 +235,7 @@ func (c *Catalog) refreshSourceTree(ctx context.Context, t *core.Title, source c
 
 	episodes := make(map[int][]core.EpisodeDetail, len(rows))
 	for _, season := range rows {
-		items, err := provider.Episodes(refreshCtx, ref, order.Order, season.Season)
+		items, err := core.MetadataSeasonEpisodes(refreshCtx, provider, ref, order.Order, season)
 		if err != nil {
 			return nil, err
 		}

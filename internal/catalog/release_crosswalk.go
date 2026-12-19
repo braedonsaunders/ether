@@ -156,7 +156,7 @@ func crosswalkEpisodes(ctx context.Context, source core.MetadataSource, ref core
 	var out []core.EpisodeDetail
 	numbers := map[core.EpisodeNumber]bool{}
 	for _, season := range seasons {
-		episodes, err := source.Episodes(ctx, ref, order, season.Season)
+		episodes, err := core.MetadataSeasonEpisodes(ctx, source, ref, order, season)
 		if err != nil {
 			return nil, err
 		}

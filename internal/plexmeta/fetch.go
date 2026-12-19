@@ -34,6 +34,10 @@ type providerItem struct {
 	AudienceRatingImage   string  `json:"audienceRatingImage"`
 	Index                 *int    `json:"index"`
 	ParentIndex           *int    `json:"parentIndex"`
+	ParentGUID            string  `json:"parentGuid"`
+	GrandparentGUID       string  `json:"grandparentGuid"`
+	LeafCount             int     `json:"leafCount"`
+	Duration              int     `json:"duration"` // milliseconds
 	Genre                 []struct {
 		Tag string `json:"tag"`
 	} `json:"Genre"`
@@ -166,7 +170,14 @@ func guidHex(guid string) (hex, kind string) {
 }
 
 func (s *Service) getItems(ctx context.Context, path string) ([]providerItem, int, error) {
+	return s.getPage(ctx, path, nil, 0)
+}
+
+func (s *Service) getPage(ctx context.Context, path string, query url.Values, start int) ([]providerItem, int, error) {
 	u := strings.TrimRight(s.o.BaseURL, "/") + path
+	if len(query) > 0 {
+		u += "?" + query.Encode()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return nil, 0, fmt.Errorf("Plex metadata request invalid")
@@ -177,7 +188,7 @@ func (s *Service) getItems(ctx context.Context, path string) ([]providerItem, in
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("X-Plex-Product", "Ether")
 	req.Header.Set("X-Plex-Client-Identifier", s.clientID())
-	req.Header.Set("X-Plex-Container-Start", "0")
+	req.Header.Set("X-Plex-Container-Start", strconv.Itoa(start))
 	req.Header.Set("X-Plex-Container-Size", strconv.Itoa(pageSize))
 	client := *s.o.HTTP
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
@@ -194,6 +205,10 @@ func (s *Service) getItems(ctx context.Context, path string) ([]providerItem, in
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		s.brk.Success()
+		if query.Get("includeGuids") != "" && strings.HasSuffix(path, "/children") {
+			// A withdrawn parent is not an authoritative empty child list.
+			return nil, 0, core.ErrNotFound
+		}
 		return nil, 0, nil
 	}
 	if resp.StatusCode != http.StatusOK {

@@ -12,6 +12,8 @@ import (
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/plexguid"
+	"github.com/braedonsaunders/ether/internal/plexmeta"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 	"github.com/braedonsaunders/ether/internal/tvdb"
@@ -132,6 +134,22 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		cfg := a.cfg.Read().Catalog
 		return cfg.TVDBKey, cfg.Language, !cfg.TVDBDisabled
 	}))
+	plexSource := plexmeta.NewSource(plexmeta.Options{
+		HTTP: a.opts.plextvHTTP,
+		Token: func() string {
+			cfg := a.cfg.Read()
+			if !cfg.Plex.Claimed {
+				return ""
+			}
+			return cfg.Plex.Token
+		},
+		ClientIdentifier: func() string {
+			cfg := a.cfg.Read()
+			return plexguid.ClientIdentifier(cfg.Plex.ClientIdentifier, cfg.Server.MachineIdentifier)
+		},
+	})
+	a.metadataSources.Register(plexSource)
+	a.closers = append(a.closers, plexSource.Close)
 	a.catalog.SetEpisodeOrderDefault(a.libraryEpisodeOrder)
 	a.catalog.SetEpisodeOrderBatchDefault(a.libraryEpisodeOrders)
 	a.catalog.SetMetadataSourceDefault(a.libraryMetadataSource)

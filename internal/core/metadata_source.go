@@ -14,6 +14,7 @@ const (
 	MetadataManual MetadataSourceID = "manual"
 	MetadataTMDB   MetadataSourceID = "tmdb"
 	MetadataTVDB   MetadataSourceID = "tvdb"
+	MetadataPlex   MetadataSourceID = "plex"
 )
 
 var ErrUnsupported = errors.New("metadata operation unsupported")
@@ -63,6 +64,19 @@ type MetadataEpisodeOrder struct {
 type ShowEpisodeOrdersSource interface {
 	MetadataSource
 	EpisodeOrders(context.Context, ProviderRef) ([]MetadataEpisodeOrder, error)
+}
+
+// MetadataSeasonRefSource can use a season reference returned by Seasons
+// directly, without rediscovering the show's season list for every fetch.
+type MetadataSeasonRefSource interface {
+	EpisodesForSeason(context.Context, ProviderRef, EpisodeOrder, SeasonSummary) ([]EpisodeDetail, error)
+}
+
+func MetadataSeasonEpisodes(ctx context.Context, source MetadataSource, show ProviderRef, order EpisodeOrder, season SeasonSummary) ([]EpisodeDetail, error) {
+	if byRef, ok := source.(MetadataSeasonRefSource); ok {
+		return byRef.EpisodesForSeason(ctx, show, order, season)
+	}
+	return source.Episodes(ctx, show, order, season.Season)
 }
 
 // MetadataSourceName returns source's human-readable name, falling back to its ID.

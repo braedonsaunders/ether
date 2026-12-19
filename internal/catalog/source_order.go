@@ -242,18 +242,14 @@ func (c *Catalog) normalizeLibraryEpisodeOrder(show *core.Title, selected Effect
 // source, in registration order, that serves shows in aired order and can
 // identify this show from its stored external ids. It applies only when no
 // library or override has chosen an order, so a server whose only configured
-// show source is TVDB (or a plugin source) does not silently fall back to an
-// unconfigured TMDB. Sources whose external-id lookup semantics are unknown
-// here are not guessed at; providerShow verifies identity strictly before
-// any order rows are fetched.
+// show source is TVDB, Plex or a plugin does not silently fall back to an
+// unconfigured TMDB. providerShow verifies identity strictly before fetching
+// any order rows.
 func (c *Catalog) serverEpisodeOrder(show *core.Title) core.EpisodeOrder {
 	if show.IDs.TMDB == 0 && show.IDs.TVDB == 0 && show.IDs.IMDB == "" {
 		return tmdbAired
 	}
 	for _, source := range c.metadataSources.Configured() {
-		if source.ID() != core.MetadataTMDB && source.ID() != core.MetadataTVDB {
-			continue
-		}
 		if !source.Capabilities().Shows || !validSourceOrder(source, core.OrderAired) {
 			continue
 		}

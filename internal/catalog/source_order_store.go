@@ -30,6 +30,10 @@ type orderSeason struct {
 }
 
 func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source core.MetadataSource) (core.ProviderRef, error) {
+	return c.resolveProviderShow(ctx, show, source, source.ID() != core.MetadataPlex)
+}
+
+func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, source core.MetadataSource, publish bool) (core.ProviderRef, error) {
 	var id int64
 	switch source.ID() {
 	case core.MetadataTMDB:
@@ -65,6 +69,9 @@ func (c *Catalog) providerShow(ctx context.Context, show *core.Title, source cor
 	ids, err := sourceReferenceIDs(refs[0], candidate.IDs)
 	if err != nil || !matchIdentity(show.IDs, ids).compatible() {
 		return ref, core.ErrMetadataIdentity
+	}
+	if !publish {
+		return refs[0], nil
 	}
 
 	tx, err := store.WorkDB(ctx, c.db).BeginTx(ctx, nil)
@@ -181,7 +188,7 @@ func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, or
 		if err != nil || c.orderFresh(current) {
 			return struct{}{}, err
 		}
-		ref, err := c.providerShow(ctx, show, source)
+		ref, err := c.resolveProviderShow(ctx, show, source, true)
 		if err != nil {
 			return struct{}{}, err
 		}
@@ -291,7 +298,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			}
 		}
 		if key == 0 {
-			if order.Kind == core.OrderAired && row.Season < 1000 && show.IDs.TMDB > 0 && !show.Key.Allocated() {
+			if order.Source != core.MetadataPlex && order.Kind == core.OrderAired && row.Season < 1000 && show.IDs.TMDB > 0 && !show.Key.Allocated() {
 				key = core.SeasonKey(show.IDs.TMDB, row.Season)
 			} else {
 				id := fmt.Sprintf("%s:%s:%d", show.Key, order.Kind, row.Season)
@@ -558,7 +565,7 @@ func (c *Catalog) refreshOrderSeason(ctx context.Context, show *core.Title, orde
 	if season.fetched < 0 {
 		fetchCtx = core.WithMetadataRefresh(ctx)
 	}
-	rows, err := source.Episodes(fetchCtx, ref, order, season.Season)
+	rows, err := core.MetadataSeasonEpisodes(fetchCtx, source, ref, order, season.SeasonSummary)
 	if err != nil {
 		return err
 	}
@@ -570,7 +577,7 @@ func (c *Catalog) refreshOrderSeason(ctx context.Context, show *core.Title, orde
 		// from a fresh provider read (the usual request may use its cache).
 		if len(batch) == 1 {
 			fetchCtx = core.WithMetadataRefresh(ctx)
-			batch[0].rows, err = source.Episodes(fetchCtx, ref, order, season.Season)
+			batch[0].rows, err = core.MetadataSeasonEpisodes(fetchCtx, source, ref, order, season.SeasonSummary)
 			if err != nil {
 				return err
 			}
@@ -583,7 +590,7 @@ func (c *Catalog) refreshOrderSeason(ctx context.Context, show *core.Title, orde
 			if !moves.seasons[current.Season] {
 				continue
 			}
-			rows, err := source.Episodes(fetchCtx, ref, order, current.Season)
+			rows, err := core.MetadataSeasonEpisodes(fetchCtx, source, ref, order, current.SeasonSummary)
 			if err != nil {
 				return err
 			}
@@ -651,11 +658,20 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 				return fmt.Errorf("catalog: invalid or duplicate provider episode")
 			}
 			seen[row.Episode], refs[row.Ref.ID] = true, true
+			if row.IDs.TMDB == show.IDs.TMDB {
+				row.IDs.TMDB = 0
+			}
+			if row.IDs.TVDB == show.IDs.TVDB {
+				row.IDs.TVDB = 0
+			}
+			if row.IDs.IMDB == show.IDs.IMDB {
+				row.IDs.IMDB = ""
+			}
 			if date := firstAir[season.Season]; !metadataDate(row.AirDate).IsZero() && (date == "" || row.AirDate < date) {
 				firstAir[season.Season] = row.AirDate
 			}
+			rows = append(rows, row)
 		}
-		rows = append(rows, item.rows...)
 	}
 	existing, err := tx.QueryContext(ctx, `SELECT key,tmdb_id,tvdb,imdb,season,episode,title,released_ts FROM catalog_titles WHERE show_key=? AND type='episode'`, show.Key)
 	if err != nil {
@@ -763,7 +779,9 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	}
 	for i, row := range rows {
 		air := row.Aired
-		if air == nil && order.Kind == core.OrderAired {
+		// Plex's order is aired in its own numbering, not the canonical
+		// TMDB coordinates. Without identity proof, keep a separate key.
+		if air == nil && order.Kind == core.OrderAired && order.Source != core.MetadataPlex {
 			air = &core.EpisodeNumber{Season: row.Season, Episode: row.Episode}
 		}
 		if air != nil {
@@ -808,13 +826,7 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	for i, row := range rows {
 		season, key := seasons[row.Season], keys[i]
 		if previous, ok := episodeByKey[key]; ok {
-			// An episode never carries its show's TMDB id as its own; some
-			// providers report the series id among an episode's external ids.
-			providerIDs := row.IDs
-			if show.IDs.TMDB > 0 && providerIDs.TMDB == show.IDs.TMDB {
-				providerIDs.TMDB = 0
-			}
-			ids := mergeSourceIDs(previous.ids, providerIDs)
+			ids := mergeSourceIDs(previous.ids, row.IDs)
 			if ids != previous.ids {
 				_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tmdb_id=?,tvdb=?,imdb=? WHERE key=?`, ids.TMDB, ids.TVDB, ids.IMDB, key)
 				if err != nil {
