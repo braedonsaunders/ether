@@ -3040,6 +3040,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 var errImportLineupChanged = errors.New("Live TV lineup changed during source import")
 
 func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, progPlan programmePlan, progress *progressTracker) (Source, error) {
+	ctx = store.WithSQLiteWriterTurn(ctx)
 	cs, g := slices.Clone(fetched.Channels), fetched.Guide
 	pre, err := readImportSnapshot(ctx, s.o.DB, src.ID)
 	if err != nil {
@@ -3089,6 +3090,13 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 			return src, err
 		}
 	}
+	labels := make(map[string]struct{})
+	for _, p := range g.Programmes {
+		if p.Item.Rating != "" {
+			labels[p.Item.Rating] = struct{}{}
+		}
+	}
+	ratings := slices.Collect(maps.Keys(labels))
 	// Keep legacy read-modify-write owner-group edits serialized with auto-add.
 	unlockGroups := func() {}
 	if len(src.Groups) > 0 {
@@ -3096,6 +3104,11 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		unlockGroups = sync.OnceFunc(s.ownerGroupWriteMu.Unlock)
 	}
 	defer unlockGroups()
+	releaseWriter, err := store.BackgroundWrite(ctx, s.o.DB)
+	if err != nil {
+		return src, err
+	}
+	defer releaseWriter()
 	tx, pre, err := s.beginImportLineup(ctx, dialect, src.ID, pre)
 	if err != nil {
 		return src, err
@@ -3106,13 +3119,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
 		return src, err
 	}
-	labels := make(map[string]struct{})
-	for _, p := range g.Programmes {
-		if p.Item.Rating != "" {
-			labels[p.Item.Rating] = struct{}{}
-		}
-	}
-	if err := writeCatchUpRatings(ctx, tx, slices.Collect(maps.Keys(labels))); err != nil {
+	if err := writeCatchUpRatings(ctx, tx, ratings); err != nil {
 		return src, err
 	}
 	var storage string
@@ -3195,6 +3202,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	if err := tx.Commit(); err != nil {
 		return src, err
 	}
+	releaseWriter()
 	unlockGroups()
 	s.forgetSourceAuth(src.ID)
 	if vodStateChanged && s.o.VODSourceChanged != nil {

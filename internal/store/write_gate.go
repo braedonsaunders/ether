@@ -239,6 +239,26 @@ func BackgroundWrite(ctx context.Context, db *sql.DB) (release func(), err error
 	return func() { once.Do(g.endBackground) }, nil
 }
 
+// RunBackgroundTx admits one short batch before it takes a DB connection.
+// The batch gives up its place at commit or rollback; callers doing more
+// work must take a new turn for the next batch.
+func RunBackgroundTx(ctx context.Context, db *sql.DB, write func(*sql.Tx) error) error {
+	release, err := BackgroundWrite(ctx, db)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := db.BeginTx(WithSQLiteWriterTurn(ctx), nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := write(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (g *writeGate) admitBackground(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err

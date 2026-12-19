@@ -555,6 +555,9 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 		return nil
 	}
 	defer s.runMu.Unlock()
+	// Each independent write takes its own cancellable FIFO turn. A
+	// competing chunk is not a reason to abandon the entire feed cycle.
+	ctx = store.WithSQLiteWriterTurn(ctx)
 	seedDiscovery = s.discoveryDemand.Swap(false) || seedDiscovery
 	_, cfg := s.discoverySnap()
 	if seedDiscovery && !s.cacheSeeded {

@@ -2,10 +2,12 @@ package livetv
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
-	"github.com/braedonsaunders/ether/internal/store"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type virtualSearchIndexedSnapshot struct {
@@ -52,25 +54,33 @@ func (s *Service) indexVirtualSearchSnapshot(ctx context.Context, id string, ent
 		return nil
 	}
 	ps := entry.guide.slice(id, now, now.Add(48*time.Hour))
-	tx, err := s.o.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return err
+	type searchRow struct {
+		id         string
+		start, end int64
+		data       []byte
+		body       string
 	}
-	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `DELETE FROM livetv_search_virtual WHERE channel_id=? AND viewer_id=0`, id); err != nil {
-		return err
-	}
+	rows := make([]searchRow, 0, len(ps))
 	for _, p := range ps {
 		raw, e := json.Marshal(p)
 		if e != nil {
 			return e
 		}
 		body := strings.Join([]string{p.Item.Title, p.Item.EpisodeTitle, p.Item.Summary}, " ")
-		if _, err = tx.ExecContext(ctx, `INSERT INTO livetv_search_virtual(id,viewer_id,channel_id,start_ms,end_ms,data,body) VALUES(?,0,?,?,?,?,?)`, p.ID, id, p.Start.UnixMilli(), p.End.UnixMilli(), raw, body); err != nil {
+		rows = append(rows, searchRow{p.ID, p.Start.UnixMilli(), p.End.UnixMilli(), raw, body})
+	}
+	err := store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM livetv_search_virtual WHERE channel_id=? AND viewer_id=0`, id); err != nil {
 			return err
 		}
-	}
-	if err = tx.Commit(); err == nil {
+		for _, row := range rows {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_search_virtual(id,viewer_id,channel_id,start_ms,end_ms,data,body) VALUES(?,0,?,?,?,?,?)`, row.id, id, row.start, row.end, row.data, row.body); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err == nil {
 		s.searchVirtualSnapshots[id] = virtualSearchIndexedSnapshot{entry.guide, now.Add(48 * time.Hour)}
 	}
 	return err

@@ -18,9 +18,11 @@ type sqliteIOError struct {
 }
 
 type sqliteHealthProbe struct {
-	started time.Time
-	done    bool
-	failed  bool
+	started     time.Time
+	done        bool
+	failed      bool
+	timedOut    bool
+	unavailable bool
 }
 
 // SQLiteHealth is an in-memory snapshot. Taking it never opens a connection
@@ -92,7 +94,7 @@ func PrimeSQLiteReaders(ctx context.Context, db *sql.DB, count int) error {
 func (m *SQLiteMonitor) run(ctx context.Context, path string) {
 	db, err := OpenSQLiteReader(path, 1)
 	if err != nil {
-		m.probe.Store(&sqliteHealthProbe{done: true, failed: true})
+		m.probe.Store(&sqliteHealthProbe{done: true, failed: true, unavailable: true})
 		return
 	}
 	defer db.Close()
@@ -104,8 +106,13 @@ func (m *SQLiteMonitor) run(ctx context.Context, path string) {
 		probe, cancel := context.WithTimeout(ctx, sqliteProbeTimeout)
 		var one int
 		err := db.QueryRowContext(probe, `SELECT 1 FROM sqlite_schema LIMIT 1`).Scan(&one)
+		probeErr := probe.Err()
 		cancel()
-		m.probe.Store(&sqliteHealthProbe{started: start, done: true, failed: err != nil})
+		m.probe.Store(&sqliteHealthProbe{
+			started: start, done: true, failed: err != nil,
+			timedOut:    err != nil && errors.Is(probeErr, context.DeadlineExceeded),
+			unavailable: err != nil && probeErr == nil && !IsDatabaseWriteContention(err),
+		})
 		select {
 		case <-ctx.Done():
 			return
@@ -118,9 +125,9 @@ func (m *SQLiteMonitor) Snapshot() SQLiteHealth {
 	return m.snapshot(true)
 }
 
-// Liveness reports the independent, read-only probe's health. Writer age
-// and I/O errors observed by the shared gate remain useful diagnostics, but
-// they cannot make a server that still answers reads fail its health check.
+// Liveness reports actual errors from the independent read-only probe.
+// Writer age, slow or busy reads, and I/O errors from other connections are
+// still diagnostic, but don't on their own mean the process is unavailable.
 func (m *SQLiteMonitor) Liveness() SQLiteHealth {
 	return m.snapshot(false)
 }
@@ -140,16 +147,18 @@ func (m *SQLiteMonitor) snapshot(storageStatus bool) SQLiteHealth {
 	m.gate.mu.Unlock()
 	if p := m.probe.Load(); p != nil {
 		switch {
+		case p.timedOut || !p.done && now.Sub(p.started) >= sqliteProbeTimeout:
+			h.Probe = "timed out"
 		case p.done && p.failed:
 			h.Probe = "failed"
-		case !p.done && now.Sub(p.started) >= sqliteProbeTimeout:
-			h.Probe = "timed out"
 		case p.done:
 			h.Probe = "ok"
 		}
+		if p.unavailable || storageStatus && (h.Probe == "failed" || h.Probe == "timed out") {
+			h.State = "degraded"
+		}
 	}
-	if h.Probe == "failed" || h.Probe == "timed out" ||
-		(storageStatus && h.LastIOError != nil && now.Sub(h.LastIOError.At) < sqliteIOQuiet) {
+	if storageStatus && h.LastIOError != nil && now.Sub(h.LastIOError.At) < sqliteIOQuiet {
 		h.State = "degraded"
 	}
 	return h

@@ -842,6 +842,7 @@ func (s *Service) prepareWatchSearchIndex(ctx context.Context) (bool, error) {
 	return s.isSearchReady(), nil
 }
 func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
+	ctx = store.WithSQLiteWriterTurn(ctx)
 	if _, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_search_state SET active=1 WHERE id=1`); err != nil {
 		return err
 	}
@@ -852,109 +853,29 @@ func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
 	for _, table := range tables {
 		var last int64
 		for {
+			const rowsPerTurn = 128
 			var end int64
-			err := s.o.DB.QueryRowContext(ctx, `SELECT coalesce(max(rowid),0) FROM (SELECT rowid FROM `+table+` WHERE rowid>? ORDER BY rowid LIMIT 500)`, last).Scan(&end)
+			err := s.o.DB.QueryRowContext(ctx, `SELECT coalesce(max(rowid),0) FROM (SELECT rowid FROM `+table+` WHERE rowid>? ORDER BY rowid LIMIT ?)`, last, rowsPerTurn).Scan(&end)
 			if err != nil {
 				return err
 			}
 			if end == 0 {
 				break
 			}
-			keyQuery := `INSERT INTO livetv_search_channel_keys(id) SELECT id FROM livetv_channels WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`
-			if table == "livetv_programmes" {
-				keyQuery = `INSERT INTO livetv_search_programme_keys(source,channel,start) SELECT source_id,channel_id,start_ms FROM livetv_programmes WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`
-			}
-			batch, err := s.o.DB.BeginTx(ctx, nil)
+			err = store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+				if table == "livetv_channels" {
+					return indexSearchChannelBatch(ctx, tx, last, end)
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_search_programme_keys(source,channel,start) SELECT source_id,channel_id,start_ms FROM livetv_programmes WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`, last, end); err != nil {
+					return err
+				}
+				_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO livetv_search_programmes(rowid,source,channel,start,body) SELECT (SELECT docid FROM livetv_search_programme_keys k WHERE k.source=livetv_programmes.source_id AND k.channel=livetv_programmes.channel_id AND k.start=livetv_programmes.start_ms),source_id,channel_id,start_ms,livetv_search_fold(coalesce(json_extract(data,'$.item.title'),'') || ' ' || coalesce(json_extract(data,'$.item.episodeTitle'),'') || ' ' || coalesce(json_extract(data,'$.item.summary'),'')) FROM livetv_programmes WHERE rowid>? AND rowid<=?`, last, end)
+				return err
+			})
 			if err != nil {
 				return err
 			}
-			if _, err = batch.ExecContext(ctx, keyQuery, last, end); err != nil {
-				batch.Rollback()
-				return err
-			}
-			var batchCount int
-			if table == "livetv_channels" {
-				type chanIndexRow struct {
-					docid   int64
-					id      string
-					name    string
-					number  string
-					guideID string
-				}
-				rs, qerr := batch.QueryContext(ctx, `SELECT k.docid,c.id,coalesce(json_extract(c.data,'$.name'),''),coalesce(json_extract(c.data,'$.number'),''),coalesce(json_extract(c.data,'$.guideId'),'') FROM livetv_channels c JOIN livetv_search_channel_keys k ON k.id=c.id WHERE c.rowid>? AND c.rowid<=?`, last, end)
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				buf := make([]chanIndexRow, 0, 500)
-				for rs.Next() {
-					var r chanIndexRow
-					if qerr = rs.Scan(&r.docid, &r.id, &r.name, &r.number, &r.guideID); qerr != nil {
-						break
-					}
-					buf = append(buf, r)
-				}
-				re := rs.Err()
-				rs.Close()
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				if re != nil {
-					batch.Rollback()
-					return re
-				}
-				batchCount = len(buf)
-				mainStmt, serr := batch.PrepareContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels(rowid,id,body) VALUES(?,?,?)`)
-				if serr != nil {
-					batch.Rollback()
-					return serr
-				}
-				compactStmt, cerr := batch.PrepareContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels_compact(rowid,id,body) VALUES(?,?,?)`)
-				if cerr != nil {
-					mainStmt.Close()
-					batch.Rollback()
-					return cerr
-				}
-				for _, r := range buf {
-					if _, err = mainStmt.ExecContext(ctx, r.docid, r.id, channelSearchBody(r.name, r.number, r.guideID)); err != nil {
-						break
-					}
-					if _, err = compactStmt.ExecContext(ctx, r.docid, r.id, compactSearchText(r.name)+" "+compactSearchText(r.number)); err != nil {
-						break
-					}
-				}
-				mainStmt.Close()
-				compactStmt.Close()
-				if err != nil {
-					batch.Rollback()
-					return err
-				}
-			} else {
-				query := `INSERT OR REPLACE INTO livetv_search_programmes(rowid,source,channel,start,body) SELECT (SELECT docid FROM livetv_search_programme_keys k WHERE k.source=livetv_programmes.source_id AND k.channel=livetv_programmes.channel_id AND k.start=livetv_programmes.start_ms),source_id,channel_id,start_ms,livetv_search_fold(coalesce(json_extract(data,'$.item.title'),'') || ' ' || coalesce(json_extract(data,'$.item.episodeTitle'),'') || ' ' || coalesce(json_extract(data,'$.item.summary'),'')) FROM livetv_programmes WHERE rowid>? AND rowid<=?`
-				res, qerr := batch.ExecContext(ctx, query, last, end)
-				if qerr != nil {
-					batch.Rollback()
-					return qerr
-				}
-				if n, rerr := res.RowsAffected(); rerr == nil {
-					batchCount = int(n)
-				}
-			}
-			if err = batch.Commit(); err != nil {
-				return err
-			}
 			last = end
-			if batchCount < 500 {
-				continue
-			}
-			timer := time.NewTimer(10 * time.Millisecond)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return ctx.Err()
-			case <-timer.C:
-			}
 		}
 	}
 	if err := s.backfillPersonalSearch(ctx); err != nil {
@@ -973,6 +894,42 @@ func (s *Service) buildSearchIndex(ctx context.Context, backfill bool) error {
 	}
 	_, err := s.o.DB.ExecContext(ctx, `UPDATE livetv_search_state SET ready=1 WHERE id=1`)
 	return err
+}
+
+func indexSearchChannelBatch(ctx context.Context, tx *sql.Tx, last, end int64) error {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO livetv_search_channel_keys(id) SELECT id FROM livetv_channels WHERE rowid>? AND rowid<=? ON CONFLICT DO NOTHING`, last, end); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT k.docid,c.id,coalesce(json_extract(c.data,'$.name'),''),coalesce(json_extract(c.data,'$.number'),''),coalesce(json_extract(c.data,'$.guideId'),'') FROM livetv_channels c JOIN livetv_search_channel_keys k ON k.id=c.id WHERE c.rowid>? AND c.rowid<=?`, last, end)
+	if err != nil {
+		return err
+	}
+	type channelRow struct {
+		docid                     int64
+		id, name, number, guideID string
+	}
+	var batch []channelRow
+	for rows.Next() {
+		var r channelRow
+		if err := rows.Scan(&r.docid, &r.id, &r.name, &r.number, &r.guideID); err != nil {
+			rows.Close()
+			return err
+		}
+		batch = append(batch, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range batch {
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels(rowid,id,body) VALUES(?,?,?)`, r.docid, r.id, channelSearchBody(r.name, r.number, r.guideID)); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO livetv_search_channels_compact(rowid,id,body) VALUES(?,?,?)`, r.docid, r.id, compactSearchText(r.name)+" "+compactSearchText(r.number)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) ownerSearchRoute(w http.ResponseWriter, r *http.Request) {

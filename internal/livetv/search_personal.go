@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func writeSearchProgramme(ctx context.Context, tx *sql.Tx, viewer int64, channel string, p Programme) error {
@@ -56,28 +59,17 @@ func (s *Service) backfillPersonalSearch(ctx context.Context) error {
 		if len(batch) == 0 {
 			return nil
 		}
-		tx, err := s.o.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		for _, e := range batch {
-			if err = writeSearchProgramme(ctx, tx, e.viewer, e.channel, e.p); err != nil {
-				break
+		for chunk := range slices.Chunk(batch, 128) {
+			if err := store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+				for _, e := range chunk {
+					if err := writeSearchProgramme(ctx, tx, e.viewer, e.channel, e.p); err != nil {
+						return err
+					}
+				}
+				return nil
+			}); err != nil {
+				return err
 			}
-		}
-		if err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err = tx.Commit(); err != nil {
-			return err
-		}
-		timer := time.NewTimer(10 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
 		}
 	}
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -77,7 +79,28 @@ type feedMatch struct {
 }
 
 func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feedCheckpoint, message string, matches []feedMatch, complete bool) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+	// Match insertion and cursor publication have to commit together:
+	// discovered counts only rows this checkpoint actually inserted.
+	type matchBatch struct {
+		query string
+		args  []any
+	}
+	var batches []matchBatch
+	for batch := range slices.Chunk(matches, 200) {
+		args := make([]any, 0, len(batch)*4)
+		for _, match := range batch {
+			args = append(args, f.ID, f.Generation, match.release, match.title)
+		}
+		values := strings.TrimSuffix(strings.Repeat("(?,?,?,?),", len(batch)), ",")
+		batches = append(batches, matchBatch{`INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES ` +
+			values + ` ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, args})
+	}
+	release, err := store.BackgroundWrite(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	defer release()
+	tx, err := s.db.BeginTx(store.WithSQLiteWriterTurn(ctx), nil)
 	if err != nil {
 		return err
 	}
@@ -94,9 +117,8 @@ func (s *Service) saveCheckpoint(ctx context.Context, f core.ReleaseFeed, c feed
 		}
 	}
 	var count int64
-	for _, match := range matches {
-		result, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_matches(source_id,generation,release_id,rating_key) VALUES(?,?,?,?)
- ON CONFLICT(source_id,generation,release_id,rating_key) DO NOTHING`, f.ID, f.Generation, match.release, match.title)
+	for _, batch := range batches {
+		result, err := tx.ExecContext(ctx, batch.query, batch.args...)
 		if err != nil {
 			return err
 		}
