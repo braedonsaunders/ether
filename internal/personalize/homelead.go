@@ -1,6 +1,7 @@
 package personalize
 
 import (
+	"container/list"
 	"context"
 	"fmt"
 	"hash/fnv"
@@ -8,9 +9,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Cross-surface dedupe. A Movies or TV Shows page (with DedupeHome on, the
@@ -46,22 +51,34 @@ func (l *homeLead) holds(rowID string, k core.RatingKey) bool {
 
 type homeLeadReadKey struct{}
 
-// homeLeadFor returns the Home lead for a section request.
+// noHomeLead is the lead of a context with no recorded Home: nothing is
+// held back. It is a real value, never nil, so every reader can index it.
+func noHomeLead() *homeLead {
+	return &homeLead{keys: map[core.RatingKey]bool{}, rows: map[string]bool{}, same: map[string]map[core.RatingKey]bool{}}
+}
+
+// homeLeadFor returns the Home lead for a section request. It is never nil.
 //
 // A client's section request reads the lead its viewer's served Home
 // recorded (rememberHomeLead) and never assembles Home itself. Assembling
 // it here ran Home's whole preparation (owner rows, playlists, plugin
 // shelves, Continue Watching) inside every library page, so a library
-// page's statements and rows grew with the Home (#1688). Without a
-// recorded Home in this context nothing is held back.
+// page's statements and rows grew with the Home (#1688). When no Home was
+// recorded for the viewer (or only an old one), this request starts one
+// background Home build for its context and does not wait for it; the
+// viewer's next library page dedupes.
 //
 // An owner preview (wait) still assembles the Home for the same viewer
 // and context (memoised, or the draft layout), arranged in Home order.
 func (e *Engine) homeLeadFor(ctx context.Context, user *core.User, hc core.HubContext, limit int, wait bool, allow func(context.Context, *core.User, *core.Title) bool) *homeLead {
 	hhc := hc
-	hhc.SectionID = 0
+	hhc.SectionID, hhc.Tab, hhc.HomeScoped = 0, "", false
 	if !wait {
-		return e.storedHomeLead(ctx, user, hhc, allow != nil)
+		lead, refresh := e.storedHomeLead(ctx, user, hhc, allow != nil)
+		if refresh {
+			e.buildHomeLead(ctx, user, hhc, allow)
+		}
+		return lead
 	}
 	ctx = context.WithValue(core.WithCatalogViewer(ctx, user), homeLeadReadKey{}, true)
 	p := e.homeWithPolicy(ctx, user, hhc, "", limit, wait, allow)
@@ -72,9 +89,7 @@ func (e *Engine) homeLeadFor(ctx context.Context, user *core.User, hc core.HubCo
 // leadKey is the context a Home lead belongs to: the viewer, the app, the
 // viewer policy pass and the request context a Home layout arranges by.
 type leadKey struct {
-	user     int64
-	app      string
-	policy   bool
+	leadGroup
 	bucket   string // Home day part and weekday or weekend
 	device   string
 	product  string
@@ -83,21 +98,94 @@ type leadKey struct {
 	day      int
 }
 
+// leadGroup is the part of a lead's context a library page must match:
+// the viewer, the app and the viewer policy pass. A restricted viewer's
+// page never reads an unrestricted Home's lead, or the reverse. The rest
+// of leadKey only makes a lead more precise.
+type leadGroup struct {
+	user   int64
+	app    string
+	policy bool
+}
+
 type storedLead struct {
+	key  leadKey
 	lead *homeLead
 	at   time.Time
 }
 
-// leadTTL bounds how long a served Home's lead is reused. A new Home visit
-// in the same context replaces it, and the day part is part of its key.
+// leadStore holds what each viewer's served Home leads with, guarded by
+// Engine.memoMu. It lives in this process's memory: in a cluster each
+// node dedupes against the Homes it served or built itself, and a page on
+// another node falls back to building that viewer's Home once there.
+type leadStore struct {
+	order  *list.List // *storedLead, most recently stored first
+	byKey  map[leadKey]*list.Element
+	latest map[leadGroup]*list.Element // the group's most recently stored lead
+	// building marks contexts with a background Home build running.
+	building map[leadKey]bool
+}
+
+// leadTTL is how long a recorded lead counts as current. An older lead
+// still dedupes the page that reads it, and that read rebuilds it in the
+// background. A new Home visit in the same context replaces it.
 const leadTTL = 6 * time.Hour
 
 // leadMaxEntries bounds the recorded leads (one per viewer and context).
+// When it is full the least recently stored lead makes room.
 const leadMaxEntries = 4096
+
+func (s *leadStore) put(key leadKey, lead *homeLead, at time.Time) {
+	if s.order == nil {
+		s.order, s.byKey, s.latest = list.New(), map[leadKey]*list.Element{}, map[leadGroup]*list.Element{}
+	}
+	if el, ok := s.byKey[key]; ok {
+		el.Value = &storedLead{key: key, lead: lead, at: at}
+		s.order.MoveToFront(el)
+		s.latest[key.leadGroup] = el
+		return
+	}
+	for s.order.Len() >= leadMaxEntries {
+		s.evict(s.order.Back())
+	}
+	el := s.order.PushFront(&storedLead{key: key, lead: lead, at: at})
+	s.byKey[key] = el
+	s.latest[key.leadGroup] = el
+}
+
+// evict drops a lead. The list is in store order and every store moves its
+// lead to the front, so a group's latest lead is its front-most one: when
+// that is the oldest entry left, it is the group's only entry.
+func (s *leadStore) evict(el *list.Element) {
+	ent := el.Value.(*storedLead)
+	s.order.Remove(el)
+	delete(s.byKey, ent.key)
+	if s.latest[ent.key.leadGroup] == el {
+		delete(s.latest, ent.key.leadGroup)
+	}
+}
+
+// get returns the lead for key: the exact context's lead while it is
+// current, else the group's most recent lead (another day part, day or
+// device). refresh reports when the lead it returns is missing or older
+// than leadTTL, so the caller rebuilds this context's Home.
+func (s *leadStore) get(key leadKey, now time.Time) (lead *homeLead, refresh bool) {
+	if el, ok := s.byKey[key]; ok {
+		if ent := el.Value.(*storedLead); now.Sub(ent.at) < leadTTL {
+			return ent.lead, false
+		}
+	}
+	el, ok := s.latest[key.leadGroup]
+	if !ok {
+		return nil, true
+	}
+	ent := el.Value.(*storedLead)
+	return ent.lead, now.Sub(ent.at) >= leadTTL
+}
 
 func (e *Engine) homeLeadKey(ctx context.Context, user *core.User, hc core.HubContext, policy bool) leadKey {
 	hc.SectionID = 0
-	return leadKey{user: userID(user), app: core.LiveApp(ctx), policy: policy, bucket: hc.Bucket(), device: hc.Device,
+	return leadKey{leadGroup: leadGroup{user: userID(user), app: core.LiveApp(ctx), policy: policy}, bucket: hc.Bucket(), device: hc.Device,
 		product: hc.Product, platform: hc.Platform, client: hc.ClientID, day: dayOf(hc.Now, e.loc)}
 }
 
@@ -113,33 +201,92 @@ func (e *Engine) rememberHomeLead(ctx context.Context, user *core.User, hc core.
 	now := e.now()
 	e.memoMu.Lock()
 	defer e.memoMu.Unlock()
-	if e.leads == nil {
-		e.leads = map[leadKey]storedLead{}
-	}
-	if _, exists := e.leads[key]; !exists && len(e.leads) >= leadMaxEntries {
-		for k, ent := range e.leads {
-			if now.Sub(ent.at) >= leadTTL {
-				delete(e.leads, k)
-			}
-		}
-		if len(e.leads) >= leadMaxEntries {
-			return
-		}
-	}
-	e.leads[key] = storedLead{lead: lead, at: now}
+	e.leads.put(key, lead, now)
 }
 
-// storedHomeLead returns the lead of the viewer's last served Home in the
-// same context, or nil when there is none.
-func (e *Engine) storedHomeLead(ctx context.Context, user *core.User, hc core.HubContext, policy bool) *homeLead {
+// storedHomeLead returns the lead a library page in this context dedupes
+// against, never nil: the viewer's served Home in the same context, else
+// their latest one under the same app and policy, else no lead. refresh
+// reports that this context's Home should be built in the background.
+func (e *Engine) storedHomeLead(ctx context.Context, user *core.User, hc core.HubContext, policy bool) (lead *homeLead, refresh bool) {
 	key := e.homeLeadKey(ctx, user, hc, policy)
 	e.memoMu.Lock()
-	defer e.memoMu.Unlock()
-	ent, ok := e.leads[key]
-	if !ok || e.now().Sub(ent.at) >= leadTTL {
-		return nil
+	lead, refresh = e.leads.get(key, e.now())
+	if refresh && e.leads.building[key] {
+		refresh = false // one build per context at a time
 	}
-	return ent.lead
+	e.memoMu.Unlock()
+	if lead == nil {
+		lead = noHomeLead()
+	}
+	return lead, refresh
+}
+
+// buildHomeLead assembles the viewer's Home for hc in the background, once
+// per context at a time, so the served Home records its lead. The library
+// request that asked for it does not wait. Building Home on a library
+// page's behalf is on-demand work: only a page that needed the lead and
+// found none (or an old one) starts it.
+func (e *Engine) buildHomeLead(ctx context.Context, user *core.User, hc core.HubContext, allow func(context.Context, *core.User, *core.Title) bool) {
+	key := e.homeLeadKey(ctx, user, hc, allow != nil)
+	e.memoMu.Lock()
+	if e.leads.building[key] {
+		e.memoMu.Unlock()
+		return
+	}
+	if e.leads.building == nil {
+		e.leads.building = map[leadKey]bool{}
+	}
+	e.leads.building[key] = true
+	e.memoMu.Unlock()
+	done := func() {
+		e.memoMu.Lock()
+		delete(e.leads.building, key)
+		e.memoMu.Unlock()
+	}
+	var u core.User
+	if user != nil {
+		u = *user
+	}
+	e.mu.Lock()
+	closed := e.closed
+	if !closed {
+		e.work.Add()
+		e.wg.Go(func() {
+			defer e.work.Done()
+			defer done()
+			work, cancel := detachedHomeContext(ctx, e.ctx, e.opts.BuildTimeout)
+			defer cancel()
+			e.homeWithPolicy(work, &u, hc, "", libraryCardWindow, false, allow)
+		})
+	}
+	e.mu.Unlock()
+	if closed {
+		done()
+	}
+}
+
+// detachedHomeContext carries a library request's values (its app, viewer
+// and visibility policy, which the Home must be built under) into a
+// background Home build that outlives the request and stops with the
+// engine or after timeout. Everything the request reports into
+// (skipped-title and preview diagnostics, pending-work and partial-response
+// marks, cache expiry, its request memo and its statement statistics) is
+// replaced, so the build never writes to a finished or concurrent
+// response and its statements never show as the library page's work.
+func detachedHomeContext(req, engine context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(req), timeout)
+	stop := context.AfterFunc(engine, cancel)
+	ctx = core.WithRowPreviewObserver(ctx, nil)
+	ctx = core.WithHomeWorkPending(ctx, func() {})
+	ctx = context.WithValue(ctx, pageFallbackObserverKey{}, (*atomic.Bool)(nil))
+	ctx = context.WithValue(ctx, pageDiagnosticsKey{}, new([]core.HomeRow))
+	ctx, _ = responseexpiry.Track(ctx, nil)
+	ctx = store.WithoutCatalogueRead(store.DetachQueryStats(reqmemo.With(ctx)))
+	return store.WithBackgroundDB(ctx), func() {
+		stop()
+		cancel()
+	}
 }
 
 // leadFromRows collects the lead from arranged Home rows.

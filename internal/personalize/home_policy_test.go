@@ -4,6 +4,7 @@ import (
 	"context"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -158,6 +159,9 @@ func TestRestrictedSectionHomeLeadUsesVisibleHome(t *testing.T) {
 	sciFiFan(h, 1)
 	h.rebuild(*viewer)
 	hc := hubContext(testNow, core.DeviceTV)
+	if _, err := h.e.HomeCandidatesFor(ctx, viewer, hc, 12); err != nil {
+		t.Fatal(err)
+	}
 	legacy := h.e.homeLeadFor(ctx, viewer, hc, 12, false, nil)
 	var blocked core.RatingKey
 	for key := range legacy.keys {
@@ -167,12 +171,87 @@ func TestRestrictedSectionHomeLeadUsesVisibleHome(t *testing.T) {
 	if blocked == 0 {
 		t.Fatal("fixture has no Home lead")
 	}
-	filtered := h.e.homeLeadFor(ctx, viewer, hc, 12, false, func(_ context.Context, _ *core.User, title *core.Title) bool { return tasteKey(title.Key) != blocked })
+	allow := func(_ context.Context, _ *core.User, title *core.Title) bool { return tasteKey(title.Key) != blocked }
+	if _, err := h.e.HomeCandidatesWithPolicy(ctx, viewer, hc, 12, allow); err != nil {
+		t.Fatal(err)
+	}
+	filtered := h.e.homeLeadFor(ctx, viewer, hc, 12, false, allow)
+	if filtered.sig == 0 || len(filtered.keys) == 0 {
+		t.Fatal("restricted Home recorded no lead")
+	}
 	if filtered.keys[blocked] {
 		t.Fatal("restricted Home lead retained a denied title")
 	}
 	again := h.e.homeLeadFor(ctx, viewer, hc, 12, false, nil)
 	if !reflect.DeepEqual(legacy, again) {
 		t.Fatal("restricted lead changed unrestricted Home")
+	}
+}
+
+func TestSectionHomeLeadMissBuildsHomeInBackground(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	viewer := &core.User{ID: 1}
+	sciFiFan(h, 1)
+	h.rebuild(*viewer)
+	hc := hubContext(testNow, core.DeviceTV)
+	drain := func() {
+		t.Helper()
+		if idle := h.e.BackgroundIdle(); idle != nil {
+			<-idle
+		}
+	}
+	// No Home was served: the page dedupes nothing and does not wait.
+	cold := h.e.homeLeadFor(ctx, viewer, hc, 12, false, nil)
+	if cold == nil || cold.sig != 0 || len(cold.keys) != 0 || cold.holds("home.anything", movieKey(0, 1)) {
+		t.Fatalf("missing Home lead = %+v, want an empty lead", cold)
+	}
+	drain()
+	warm := h.e.homeLeadFor(ctx, viewer, hc, 12, false, nil)
+	if warm.sig == 0 || len(warm.keys) == 0 {
+		t.Fatal("background Home build recorded no lead")
+	}
+	var blocked core.RatingKey
+	for key := range warm.keys {
+		blocked = key
+		break
+	}
+	// Another device and day part of the same viewer reuses the latest lead.
+	elsewhere := hubContext(testNow.Add(9*time.Hour), core.DeviceMobile)
+	if other := h.e.homeLeadFor(ctx, viewer, elsewhere, 12, false, nil); !reflect.DeepEqual(other, warm) {
+		t.Fatal("another context of the same viewer lost the Home lead")
+	}
+	// The policy pass is part of the key: a restricted page never reads the
+	// unrestricted lead, and its own background Home omits denied titles.
+	allow := func(_ context.Context, _ *core.User, title *core.Title) bool { return tasteKey(title.Key) != blocked }
+	if restricted := h.e.homeLeadFor(ctx, viewer, hc, 12, false, allow); restricted.sig != 0 || len(restricted.keys) != 0 {
+		t.Fatal("restricted page read the unrestricted Home lead")
+	}
+	drain()
+	restricted := h.e.homeLeadFor(ctx, viewer, hc, 12, false, allow)
+	if restricted.sig == 0 || restricted.keys[blocked] {
+		t.Fatalf("restricted background Home lead = %+v", restricted)
+	}
+}
+
+func TestHomeLeadStoreEvictsOldest(t *testing.T) {
+	var s leadStore
+	at := testNow
+	key := func(user int64) leadKey { return leadKey{leadGroup: leadGroup{user: user}, device: core.DeviceTV} }
+	for user := int64(1); user <= leadMaxEntries+1; user++ {
+		s.put(key(user), &homeLead{sig: uint64(user)}, at)
+	}
+	if s.order.Len() != leadMaxEntries {
+		t.Fatalf("stored %d leads, want %d", s.order.Len(), leadMaxEntries)
+	}
+	if lead, refresh := s.get(key(1), at); lead != nil || !refresh {
+		t.Fatal("the oldest lead was kept instead of the newest")
+	}
+	if lead, refresh := s.get(key(leadMaxEntries+1), at); lead == nil || refresh {
+		t.Fatal("a full store refused the newest lead")
+	}
+	stale := at.Add(leadTTL)
+	if lead, refresh := s.get(leadKey{leadGroup: leadGroup{user: 2}, device: core.DeviceMobile}, stale); lead == nil || lead.sig != 2 || !refresh {
+		t.Fatal("an old lead of the same viewer must still dedupe and rebuild")
 	}
 }

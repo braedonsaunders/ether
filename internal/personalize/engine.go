@@ -303,7 +303,7 @@ type Engine struct {
 	memo   map[memoKey]*memoEntry
 	// leads holds what each viewer's served Home leads with (homelead.go),
 	// so a library page dedupes against it without assembling Home.
-	leads map[leadKey]storedLead
+	leads leadStore
 
 	libraryPools libraryPools
 
@@ -1204,11 +1204,6 @@ func (e *Engine) pruneMemos(now time.Time) {
 	for k, ent := range e.memo {
 		if now.Sub(ent.at) >= memoTTL {
 			delete(e.memo, k)
-		}
-	}
-	for k, ent := range e.leads {
-		if now.Sub(ent.at) >= leadTTL {
-			delete(e.leads, k)
 		}
 	}
 	e.memoMu.Unlock()
