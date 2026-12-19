@@ -39,6 +39,10 @@ func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) 
 			return nil, fmt.Errorf("configure SQLite %s: %w", pragma, sc.gate.observeIO(err))
 		}
 	}
+	// Session setup runs after the pragmas: changing temp_store drops
+	// the connection's TEMP schema, which would wipe anything a setup
+	// installed during Open.
+	sc.sessionReady = runSQLiteSessionSetups(ctx, sc.inner)
 	return conn, nil
 }
 
