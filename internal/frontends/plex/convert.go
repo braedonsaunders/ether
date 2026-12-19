@@ -2471,9 +2471,13 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	var meta plexMetaBatch
 	var reads sync.WaitGroup
 	readCtx := ctx
+	// Search hubs painted together share the page's identity and metadata
+	// read, which was taken just before painting with the same refresh
+	// scheduling. Each hub then defers its late GUID recheck to the page.
+	sharedSearch := batched && o.searchIdentity && batch.searchGUIDs != nil && keySetCovers(batch.guidKeys, lookup)
 	readIdentity := func() {
 		if guidSrc != nil {
-			if batched && !o.searchIdentity {
+			if batched && (!o.searchIdentity || sharedSearch) {
 				guids = batch.guids
 			} else {
 				guids = guidSrc.CachedMany(readCtx, lookup)
@@ -2481,7 +2485,7 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 		}
 		credits = s.readPlexCredits(readCtx, lookup, guids, o.detail && !o.storedOnly)
 	}
-	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity) }
+	readMeta := func() { meta = s.readPlexMeta(readCtx, lookup, o.searchIdentity && !sharedSearch) }
 	parallel := !batched && !o.searchIdentity && len(ts) > 1
 	if parallel {
 		reads.Go(readIdentity)
@@ -2596,6 +2600,10 @@ func (s *Server) renderTitles(ctx context.Context, pr *Request, ts []frontend.Ti
 	}
 	// Pick up any proofs the background identity worker has already
 	// published. A cold identity keeps its local GUID until then.
+	if sharedSearch {
+		batch.searchGUIDs.add(missingSearchGUIDs)
+		missingSearchGUIDs = nil
+	}
 	if len(missingSearchGUIDs) > 0 && ctx.Err() == nil {
 		if verified := guidSrc.CachedMany(ctx, missingSearchGUIDs); len(verified) > 0 {
 			for i := range out {

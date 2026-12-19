@@ -25,8 +25,12 @@ func plexMetaKeySet(keys []frontend.RatingKey) map[frontend.RatingKey]struct{} {
 }
 
 func (b plexMetaBatch) covers(keys []frontend.RatingKey) bool {
+	return keySetCovers(b.keys, keys)
+}
+
+func keySetCovers(set map[frontend.RatingKey]struct{}, keys []frontend.RatingKey) bool {
 	for _, key := range keys {
-		if _, ok := b.keys[key]; !ok {
+		if _, ok := set[key]; !ok {
 			return false
 		}
 	}

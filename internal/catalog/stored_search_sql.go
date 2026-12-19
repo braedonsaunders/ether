@@ -68,9 +68,13 @@ func (c *Catalog) storedPageNameRanks(ctx context.Context, query string, keys []
 	scoped := core.ScopedSearch(ctx)
 	rankData := "rank_data"
 	queryArg := "CAST(? AS TEXT)"
+	// Name fields are 0..3 (title, original, English, alternative). Listing
+	// them keeps each read a point lookup per (key, field) on the lexeme
+	// index: one title's few names feed the dedupe window, never an index
+	// range whose size the planner cannot bound.
 	topLexemes := `SELECT field,name,words,id FROM (
 		SELECT n.field,n.name,n.words,n.id,ROW_NUMBER() OVER (PARTITION BY n.words ORDER BY n.field,n.id) AS pick
-		FROM catalog_search_lexemes n WHERE n.key=t.key AND n.field<4
+		FROM catalog_search_lexemes n WHERE n.key=t.key AND n.field IN (0,1,2,3)
 	) distinct_names WHERE pick=1 ORDER BY field,id LIMIT ` + fmt.Sprint(searchMaxNames)
 	names := "(SELECT json_group_array(json_object('Field',field,'Name',name,'Words',words)) FROM (" + topLexemes + ") names)"
 	joinNames := ""

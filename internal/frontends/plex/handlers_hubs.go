@@ -659,10 +659,14 @@ func stampIncluded(md []model.Metadata) {
 type hubTitlePageKey struct{}
 
 type hubTitlePage struct {
-	spokenCounts    map[frontend.RatingKey]spokenLeafCounts
-	spokenPrepared  bool
-	guids           map[frontend.RatingKey]string
-	plexMeta        plexMetaBatch
+	spokenCounts   map[frontend.RatingKey]spokenLeafCounts
+	spokenPrepared bool
+	guids          map[frontend.RatingKey]string
+	guidKeys       map[frontend.RatingKey]struct{}
+	plexMeta       plexMetaBatch
+	// searchGUIDs collects search rows still lacking a GUID proof. Their
+	// painter rechecks them once for all hubs instead of once per hub.
+	searchGUIDs     *searchGUIDRecheck
 	state           map[frontend.RatingKey]frontend.WatchStatus
 	slots           *slotMediaPage
 	resumes         map[frontend.RatingKey]bool
@@ -683,12 +687,64 @@ func (s *Server) withHubVersionPage(ctx context.Context, pr *Request, titles []f
 // continuation receipts have already been cut using their own row policy.
 func (s *Server) paintHubPages(ctx context.Context, pr *Request, pages []hubRender) []model.Hub {
 	ctx, batch := s.prepareHubPages(ctx, pr, pages)
+	if batch.guidKeys != nil {
+		batch.searchGUIDs = &searchGUIDRecheck{}
+		ctx = context.WithValue(ctx, hubTitlePageKey{}, batch)
+	}
 	out := make([]model.Hub, 0, len(pages))
 	for _, page := range pages {
 		out = append(out, page.paint(ctx))
 	}
 	s.finishSlotPage(ctx, pr, batch.slots)
+	batch.searchGUIDs.apply(ctx, s.libraryGUIDs(), out)
 	return out
+}
+
+// searchGUIDRecheck gathers the movie and show rows of every search hub that
+// were painted without a GUID proof. One read after all hubs have scheduled
+// their identity work picks up proofs the background worker has published,
+// however many hubs the results fill.
+type searchGUIDRecheck struct {
+	mu   sync.Mutex
+	keys []frontend.RatingKey
+}
+
+func (r *searchGUIDRecheck) add(keys []frontend.RatingKey) {
+	if r == nil || len(keys) == 0 {
+		return
+	}
+	r.mu.Lock()
+	r.keys = append(r.keys, keys...)
+	r.mu.Unlock()
+}
+
+func (r *searchGUIDRecheck) apply(ctx context.Context, guidSrc frontend.LibraryGUIDs, hubs []model.Hub) {
+	if r == nil || guidSrc == nil || ctx.Err() != nil {
+		return
+	}
+	r.mu.Lock()
+	keys := slices.Clone(r.keys)
+	r.mu.Unlock()
+	if len(keys) == 0 {
+		return
+	}
+	verified := guidSrc.CachedMany(ctx, keys)
+	if len(verified) == 0 {
+		return
+	}
+	byRow := make(map[string]string, len(verified))
+	for _, key := range keys {
+		if guid := verified[key]; guid != "" {
+			byRow[key.String()] = guid
+		}
+	}
+	for i := range hubs {
+		for j := range hubs[i].Metadata {
+			if guid, ok := byRow[hubs[i].Metadata[j].RatingKey]; ok {
+				hubs[i].Metadata[j].GUID = guid
+			}
+		}
+	}
 }
 
 // prepareHubPages loads read-only rendering facts for all the cards together.
@@ -762,6 +818,7 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 		keys := renderTitleKeys(all)
 		if guid := s.libraryGUIDs(); guid != nil {
 			batch.guids = guid.CachedMany(ctx, keys)
+			batch.guidKeys = plexMetaKeySet(keys)
 		}
 		if s.plexMetaOn() {
 			batch.plexMeta = plexMetaBatch{keys: plexMetaKeySet(keys), rows: s.libraryMetadata().CachedMany(ctx, keys), guids: batch.guids}
