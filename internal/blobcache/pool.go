@@ -662,7 +662,7 @@ func (c *Cache) AccountedBytes() int64 {
 
 func (c *Cache) FileUsage() (int64, int64, error) {
 	var retained, reserved int64
-	err := c.WithAllocation(func(accounted, unwritten int64, _ segcache.FileCandidates) error {
+	err := c.WithAllocation(context.Background(), func(accounted, unwritten int64, _ segcache.FileCandidates) error {
 		retained, reserved = accounted-unwritten, unwritten
 		return nil
 	})
@@ -682,11 +682,7 @@ func (c *Cache) usage() (accounted, reserved int64) {
 	return
 }
 
-func (c *Cache) WithAllocation(fn func(int64, int64, segcache.FileCandidates) error) error {
-	return c.WithAllocationContext(context.Background(), fn)
-}
-
-func (c *Cache) WithAllocationContext(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error) error {
+func (c *Cache) WithAllocation(ctx context.Context, fn func(int64, int64, segcache.FileCandidates) error) error {
 	return c.runEvictionPasses(ctx, segcache.ErrPoolFull, func(pass *evictionPass) error {
 		return c.withAllocation(ctx, fn, pass)
 	})
@@ -829,7 +825,7 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 			_ = p.Discard()
 		}
 	}()
-	if err = p.ReserveContext(ctx, size); err != nil {
+	if err = p.Reserve(ctx, size); err != nil {
 		return "", err
 	}
 	var src io.Reader = &ctxReader{ctx, r}
@@ -838,7 +834,7 @@ func (n *Namespace) putUnified(ctx context.Context, key string, r io.Reader, siz
 		// is noticed. Reserve rejected impossible sizes before they reach here.
 		src = &boundedUploadReader{ctx: ctx, r: r, left: size}
 	}
-	stat, err := copyWithDigests(p, src)
+	stat, err := copyWithDigests(p.Writer(ctx), src)
 	if err != nil {
 		return "", err
 	}

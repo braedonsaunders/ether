@@ -316,7 +316,6 @@ func (c *Cache) HostPartialBackend(quotaFor func(pluginID, libraryKey string) Qu
 // Namespace. Bytes written to a Partial stay outside the readable blob index
 // until Commit promotes the completed file into `<sha256[:2]>/<sha256>`.
 type Partial struct {
-	ctx            context.Context
 	lease, staging *os.File
 	n              *Namespace
 	id             string
@@ -440,7 +439,7 @@ func (n *Namespace) OpenPartial(ctx context.Context, key string) (*Partial, erro
 		}
 		return nil, fmt.Errorf("blobcache: mkdir partials: %w", err)
 	}
-	p := &Partial{ctx: ctx, n: n, id: id, lock: lockCh, lease: lease, staging: staging, meta: PartialMeta{ContentLength: -1}}
+	p := &Partial{n: n, id: id, lock: lockCh, lease: lease, staging: staging, meta: PartialMeta{ContentLength: -1}}
 	// Attempt to reopen an intact, unexpired partial from disk.
 	dataPath := n.partialDataPath(id)
 	metaPath := n.partialMetaPath(id)
@@ -498,13 +497,6 @@ func (n *Namespace) OpenPartial(ctx context.Context, key string) (*Partial, erro
 	}
 
 	return p, nil
-}
-
-func (p *Partial) context() context.Context {
-	if p.ctx != nil {
-		return p.ctx
-	}
-	return context.Background()
 }
 
 // Size returns the number of bytes currently staged in the partial blob.
@@ -606,17 +598,12 @@ func unwrittenBytes(admitted, resident int64) int64 {
 
 // Reserve makes room for and reserves space up to total bytes for this partial
 // (including any holes in the file) against the namespace quota, shared cache
-// cap, and disk free-space floor. If the file or reservation already covers
-// total, Reserve is a no-op. If sufficient evictable space cannot
-// be freed, staged bytes and any prior reservation are preserved and
-// ErrQuotaFull (matching ErrTooLarge) is returned.
-func (p *Partial) Reserve(total int64) error {
-	return p.ReserveContext(p.context(), total)
-}
-
-// ReserveContext makes room for and reserves space up to total bytes using ctx
-// to bound pool lock waits and eviction passes.
-func (p *Partial) ReserveContext(ctx context.Context, total int64) error {
+// cap, and disk free-space floor, using ctx to bound pool lock waits and
+// eviction passes. If the file or reservation already covers total, Reserve is
+// a no-op. If sufficient evictable space cannot be freed, staged bytes and any
+// prior reservation are preserved and ErrQuotaFull (matching ErrTooLarge) is
+// returned.
+func (p *Partial) Reserve(ctx context.Context, total int64) error {
 	return p.n.cache.runEvictionPasses(ctx, quotaFullErrorf("%v", segcache.ErrPoolFull), func(pass *evictionPass) error {
 		return p.reserve(ctx, total, pass)
 	})
@@ -808,7 +795,7 @@ func (p *Partial) admit(delta int64, pass *evictionPass) error {
 	return nil
 }
 
-func (p *Partial) ensureSpace(add int64) error {
+func (p *Partial) ensureSpace(ctx context.Context, add int64) error {
 	p.n.cache.mu.Lock()
 	closed := p.n.cache.closed
 	p.n.cache.mu.Unlock()
@@ -818,7 +805,6 @@ func (p *Partial) ensureSpace(add int64) error {
 
 	nextSize := p.fileEnd + add
 	if p.n.cache.options.Unified {
-		ctx := p.context()
 		if nextSize <= p.reserved {
 			// External processes may consume disk or the owner may change the
 			// budget while a large transfer is underway.
@@ -841,7 +827,7 @@ func (p *Partial) ensureSpace(add int64) error {
 			}
 			return nil
 		}
-		return p.ReserveContext(ctx, nextSize)
+		return p.Reserve(ctx, nextSize)
 	}
 	curFootprint := max(p.fileEnd, p.reserved)
 	nextFootprint := max(nextSize, p.reserved)
@@ -897,9 +883,23 @@ func (p *Partial) ensureSpace(add int64) error {
 	return nil
 }
 
-// Write appends b to the partial blob while enforcing the namespace quota,
-// shared cache cap, and disk free-space floor.
-func (p *Partial) Write(b []byte) (int, error) {
+type partialWriter struct {
+	ctx context.Context
+	p   *Partial
+}
+
+func (w partialWriter) Write(b []byte) (int, error) {
+	return w.p.write(w.ctx, b)
+}
+
+// Writer returns an io.Writer that appends to the partial blob while enforcing
+// the namespace quota, shared cache cap, and disk free-space floor using ctx to
+// bound pool lock waits and eviction passes.
+func (p *Partial) Writer(ctx context.Context) io.Writer {
+	return partialWriter{ctx: ctx, p: p}
+}
+
+func (p *Partial) write(ctx context.Context, b []byte) (int, error) {
 	if p.closed || p.committed {
 		return 0, ErrClosed
 	}
@@ -909,7 +909,7 @@ func (p *Partial) Write(b []byte) (int, error) {
 	if len(b) == 0 {
 		return 0, nil
 	}
-	if err := p.ensureSpace(int64(len(b))); err != nil {
+	if err := p.ensureSpace(ctx, int64(len(b))); err != nil {
 		return 0, err
 	}
 	if p.f == nil {
@@ -924,7 +924,7 @@ func (p *Partial) Write(b []byte) (int, error) {
 
 // WriteRange appends bytes within one partition using a positioned write.
 // Only WriteRange and Sync may be used concurrently on a Partial.
-func (p *Partial) WriteRange(index int, b []byte) (int, error) {
+func (p *Partial) WriteRange(ctx context.Context, index int, b []byte) (int, error) {
 	p.rangeMu.Lock()
 	defer p.rangeMu.Unlock()
 	if p.closed || p.committed || p.f == nil {
@@ -941,7 +941,7 @@ func (p *Partial) WriteRange(index int, b []byte) (int, error) {
 	if int64(len(b)) > end-offset {
 		return 0, errors.New("blobcache: write exceeds partial range")
 	}
-	if err := p.ensureSpace(max(offset+int64(len(b))-p.fileEnd, 0)); err != nil {
+	if err := p.ensureSpace(ctx, max(offset+int64(len(b))-p.fileEnd, 0)); err != nil {
 		return 0, err
 	}
 	n, err := p.f.WriteAt(b, offset)

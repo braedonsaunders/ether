@@ -111,10 +111,10 @@ func TestMediaPoolMixedAdmission(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer p.Close()
-			if err := p.Reserve(600); err == nil {
+			if err := p.Reserve(context.Background(), 600); err == nil {
 				t.Fatal("pinned segments lost budget protection")
 			}
-			if err := p.Reserve(400); err != nil {
+			if err := p.Reserve(context.Background(), 400); err != nil {
 				t.Fatal(err)
 			}
 			if err := a.seg.Put("late", 0, make([]byte, 200)); err == nil {
@@ -181,7 +181,7 @@ func TestMediaPoolConcurrentStoreAdmissions(t *testing.T) {
 	start := make(chan struct{})
 	segment, file := make(chan error, 1), make(chan error, 1)
 	go func() { <-start; segment <- a.seg.Put("playing", 0, make([]byte, 600)) }()
-	go func() { <-start; file <- partial.Reserve(600) }()
+	go func() { <-start; file <- partial.Reserve(ctx, 600) }()
 	close(start)
 	segmentErr, fileErr := <-segment, <-file
 	if (segmentErr == nil) == (fileErr == nil) {

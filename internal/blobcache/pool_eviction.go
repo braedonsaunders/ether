@@ -40,6 +40,7 @@ func (c *Cache) runEvictionPasses(ctx context.Context, fullErr error, admit func
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		skipBefore := len(pass.skip)
 		err := admit(&pass)
 		if len(pass.pending) == 0 {
 			if errors.Is(err, segcache.ErrFileUnlinkPending) {
@@ -57,7 +58,7 @@ func (c *Cache) runEvictionPasses(ctx context.Context, fullErr error, admit func
 		if !errors.Is(err, segcache.ErrFileUnlinkPending) {
 			return err
 		}
-		if freed <= 0 && len(pass.pending) == 0 {
+		if freed <= 0 && len(pass.skip) == skipBefore {
 			return fullErr
 		}
 	}

@@ -33,7 +33,7 @@ var ErrFileUnlinkPending = errors.New("media files selected for unlink")
 type FilePool interface {
 	// accounted includes retained files, partials and the unwritten portion of
 	// outstanding reservations.
-	WithAllocation(func(accounted, unwritten int64, files FileCandidates) error) error
+	WithAllocation(ctx context.Context, fn func(accounted, unwritten int64, files FileCandidates) error) error
 	FileUsage() (retained, reserved int64, err error)
 }
 
@@ -42,15 +42,6 @@ func (c *Cache) allocationContext() (context.Context, context.CancelFunc) {
 		return c.shared.context()
 	}
 	return context.Background(), func() {}
-}
-
-func withFileAllocation(ctx context.Context, files FilePool, fn func(accounted, unwritten int64, files FileCandidates) error) error {
-	if withCtx, ok := files.(interface {
-		WithAllocationContext(context.Context, func(accounted, unwritten int64, files FileCandidates) error) error
-	}); ok {
-		return withCtx.WithAllocationContext(ctx, fn)
-	}
-	return files.WithAllocation(fn)
 }
 
 // SetFilePool attaches the file store to the media cache budget.
@@ -91,7 +82,7 @@ func (c *Cache) trimPoolWatermarked(watermarked bool) bool {
 	}
 	ctx, cancel := c.allocationContext()
 	defer cancel()
-	err := withFileAllocation(ctx, files, func(accounted, unwritten int64, candidates FileCandidates) error {
+	err := files.WithAllocation(ctx, func(accounted, unwritten int64, candidates FileCandidates) error {
 		// Retain the segment worker's 95%/90% hysteresis and its last-
 		// segment exception when there is no other class to compare.
 		if watermarked && accounted == 0 {
@@ -308,7 +299,7 @@ func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
 	var lease string
 	allocCtx, cancel := c.allocationContext()
 	defer cancel()
-	err := withFileAllocation(allocCtx, files, func(accounted, unwritten int64, candidates FileCandidates) error {
+	err := files.WithAllocation(allocCtx, func(accounted, unwritten int64, candidates FileCandidates) error {
 		if err := c.MakeFileRoom(accounted, unwritten, size, candidates); err != nil {
 			return err
 		}
