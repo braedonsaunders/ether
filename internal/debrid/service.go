@@ -156,10 +156,6 @@ type Service struct {
 	pendingRemovals map[removalKey]*pendingRemoval
 	// keepProtected is Keep's protection (SetKeepProtected), nil without.
 	keepProtected atomic.Pointer[KeepProtected]
-	// keepRetries is each undecided removing record's backoff
-	// (RecoverKeepRemovals), by claim id.
-	keepRetryMu sync.Mutex
-	keepRetries map[string]time.Time
 
 	payloadMetaMu sync.RWMutex
 	payloadMeta   map[string]CachedFileMeta // payloadKey or bt:<hash> -> already-fetched file metadata

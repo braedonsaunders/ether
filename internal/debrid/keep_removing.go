@@ -20,6 +20,9 @@ import (
 func init() {
 	store.Register("debrid", 12, `CREATE INDEX debrid_claims_removing ON debrid_claims(claim_id) WHERE `+keepRemovingRows+`;
 CREATE INDEX debrid_claims_queued ON debrid_claims(account_fp, alt_id, item_kind, item_id) WHERE `+removalQueuedRows+`;`)
+	// A removing record's next lookup time (unix ms, database clock), on
+	// the row so a restart and every node see it.
+	store.Register("debrid", 13, `ALTER TABLE debrid_claims ADD COLUMN remove_lookup_at INTEGER NOT NULL DEFAULT 0;`)
 }
 
 // keepRemovingRows is a removing record, spelled with literals as the
@@ -29,7 +32,7 @@ const keepRemovingRows = `remove_state='removing' AND removed_at=0`
 
 // keepRemovingQuery reads one page of an installation's removing records
 // in claim id order.
-const keepRemovingQuery = `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_kind, item_id, alt_id, remove_started_at FROM debrid_claims
+const keepRemovingQuery = `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_kind, item_id, alt_id, remove_started_at, remove_lookup_at FROM debrid_claims
 WHERE ` + keepRemovingRows + ` AND install_id=? AND claim_id>? ORDER BY claim_id LIMIT ?`
 
 const (
@@ -40,10 +43,8 @@ const (
 	// with, and for a request that left just before that timeout.
 	keepRemovingAge = removalTimeout + 50*time.Second
 	// keepRemovingBackoff is the wait after a lookup of a record that
-	// decided nothing.
+	// decided nothing; the next lookup time is written on the record.
 	keepRemovingBackoff = 5 * time.Minute
-	// keepRemovingRetries bounds the records whose backoff is remembered.
-	keepRemovingRetries = 4096
 )
 
 // KeepRemovalPage is one page of removing records RecoverKeepRemovals worked.
@@ -69,8 +70,10 @@ type KeepLeftover struct {
 // of its own item on its own account: gone settles it removed; present
 // with the record's hash settles it kept and reports it as a leftover; any
 // other answer, or a provider that is no longer the record's account and
-// kind, leaves it removing until its backoff ends. It never sends a delete
-// and never asks about another item.
+// kind, leaves it removing and writes its next lookup time on the row
+// (keepRemovingBackoff later); a record is due at the later of its stamp
+// plus keepRemovingAge and that time. A failed write is an error. It never
+// sends a delete and never asks about another item.
 func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int) (KeepRemovalPage, error) {
 	var page KeepRemovalPage
 	if s == nil || s.db == nil || s.claims == nil || s.opts.InstallID == "" || clock == nil || limit <= 0 {
@@ -86,12 +89,12 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 	}
 	type record struct {
 		claim, provider, kind, account, hash, itemKind, item, alt string
-		started                                                   int64
+		started, lookupAt                                         int64
 	}
 	var all []record
 	for rows.Next() {
 		var r record
-		if err := rows.Scan(&r.claim, &r.provider, &r.kind, &r.account, &r.hash, &r.itemKind, &r.item, &r.alt, &r.started); err != nil {
+		if err := rows.Scan(&r.claim, &r.provider, &r.kind, &r.account, &r.hash, &r.itemKind, &r.item, &r.alt, &r.started, &r.lookupAt); err != nil {
 			rows.Close()
 			return page, err
 		}
@@ -105,11 +108,9 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 	}
 	for _, r := range all {
 		due := time.UnixMilli(r.started).Add(keepRemovingAge)
-		s.keepRetryMu.Lock()
-		if retry := s.keepRetries[r.claim]; retry.After(due) {
-			due = retry
+		if next := time.UnixMilli(r.lookupAt); next.After(due) {
+			due = next
 		}
-		s.keepRetryMu.Unlock()
 		if now.Before(due) {
 			page.NextAt = earliest(page.NextAt, due)
 			continue
@@ -128,9 +129,6 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 		if res.Answer == KeepGone || res.Answer == KeepPresent && strings.EqualFold(res.Hash, r.hash) {
 			changed, err := s.settleRemoving(ctx, r.claim, r.started, res.Answer == KeepGone, now)
 			if err == nil {
-				s.keepRetryMu.Lock()
-				delete(s.keepRetries, r.claim)
-				s.keepRetryMu.Unlock()
 				switch {
 				case changed && res.Answer == KeepGone:
 					page.Removed++
@@ -140,26 +138,28 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 				continue
 			}
 		}
-		page.NextAt = earliest(page.NextAt, s.keepBackoff(r.claim, now))
+		next := now.Add(keepRemovingBackoff)
+		if err := s.writeRemovingLookup(ctx, r.claim, r.started, next); err != nil {
+			return page, err
+		}
+		page.NextAt = earliest(page.NextAt, next)
 	}
 	return page, nil
 }
 
-// keepBackoff returns when claim's record, which a lookup left undecided,
-// may be looked up again, and remembers it while fewer than
-// keepRemovingRetries are remembered. Beyond that bound the deadline is not
-// remembered: it is only this pass's NextAt.
-func (s *Service) keepBackoff(claim string, now time.Time) time.Time {
-	at := now.Add(keepRemovingBackoff)
-	s.keepRetryMu.Lock()
-	defer s.keepRetryMu.Unlock()
-	if _, ok := s.keepRetries[claim]; ok || len(s.keepRetries) < keepRemovingRetries {
-		if s.keepRetries == nil {
-			s.keepRetries = map[string]time.Time{}
-		}
-		s.keepRetries[claim] = at
+// writeRemovingLookup writes when claim's record, which a lookup left
+// undecided, may be looked up again, through the claims writer and only
+// while it is still the record read (same stamp).
+func (s *Service) writeRemovingLookup(ctx context.Context, claim string, started int64, next time.Time) error {
+	done := make(chan error, 1)
+	s.claims.enqueue(claimOp{kind: "recover", query: `UPDATE debrid_claims SET remove_lookup_at=? WHERE claim_id=? AND ` + keepRemovingRows + ` AND remove_started_at=?`,
+		args: []any{next.UnixMilli(), claim, started}, after: func(err error) { done <- err }})
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	return at
 }
 
 func earliest(a, b time.Time) time.Time {

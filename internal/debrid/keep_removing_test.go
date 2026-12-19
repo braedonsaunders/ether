@@ -197,31 +197,65 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	}
 }
 
-// Past the bound on remembered backoffs an undecided record still gets the
-// five-minute deadline for the pass; it is not remembered, so the next pass
-// asks again.
-func TestKeepRemovalRecoveryBackoffBound(t *testing.T) {
+// An undecided record's next lookup time lives on its row, on the clock
+// given: a restarted service, and a second service over the same
+// database, wait for it as the service that wrote it does, and the
+// record is asked about again only once it has passed.
+func TestKeepRemovalRecoveryBackoffOnRow(t *testing.T) {
 	db := store.OpenTest(t)
-	s, requests := recoveryService(t, db, map[string]lookupAnswer{"/torrents/info/5": {503, `{}`}})
+	answers := map[string]lookupAnswer{"/torrents/info/5": {503, `{}`}}
+	first, requests := recoveryService(t, db, answers)
 	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
-	clock := func(context.Context) (time.Time, error) { return now, nil }
+	at := func(d time.Duration) func(context.Context) (time.Time, error) {
+		return func(context.Context) (time.Time, error) { return now.Add(d), nil }
+	}
+	insertClaim(t, db, removingClaim{id: "e-unknown", provider: "rd", kind: config.DebridRealDebrid, account: first.entryByID("rd").accountFP(),
+		hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "5", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
+	page, err := first.RecoverKeepRemovals(t.Context(), at(0), "", 10)
+	if err != nil || !page.NextAt.Equal(now.Add(5*time.Minute)) || fmt.Sprint(requests()) != "[GET /torrents/info/5]" {
+		t.Fatalf("first pass: %+v, %v", page, err)
+	}
+	var stored int64
+	if err := db.QueryRowContext(t.Context(), `SELECT remove_lookup_at FROM debrid_claims WHERE claim_id='e-unknown'`).Scan(&stored); err != nil ||
+		stored != now.Add(5*time.Minute).UnixMilli() {
+		t.Fatalf("stored next lookup %d, %v", stored, err)
+	}
+	// A second service over the same database, then the first restarted:
+	// neither asks before the stored time, and both name it as next.
+	second, secondRequests := recoveryService(t, db, answers)
+	first.Close()
+	restarted, restartedRequests := recoveryService(t, db, answers)
+	for name, svc := range map[string]*Service{"second": second, "restarted": restarted} {
+		page, err := svc.RecoverKeepRemovals(t.Context(), at(5*time.Minute-time.Millisecond), "", 10)
+		if err != nil || !page.NextAt.Equal(now.Add(5*time.Minute)) {
+			t.Fatalf("%s before the stored time: %+v, %v", name, page, err)
+		}
+	}
+	if got := append(secondRequests(), restartedRequests()...); len(got) != 0 {
+		t.Fatalf("asked before the stored time: %v", got)
+	}
+	page, err = restarted.RecoverKeepRemovals(t.Context(), at(5*time.Minute), "", 10)
+	if err != nil || !page.NextAt.Equal(now.Add(10*time.Minute)) || fmt.Sprint(restartedRequests()) != "[GET /torrents/info/5]" {
+		t.Fatalf("after the stored time: %+v, %v", page, err)
+	}
+}
+
+// A next lookup time that cannot be written is an error, not a backoff
+// that only this pass knows. (SQLite: a trigger refuses the write.)
+func TestKeepRemovalRecoveryBackoffWriteFails(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("the refusing trigger is written for SQLite")
+	}
+	s, _ := recoveryService(t, db, map[string]lookupAnswer{"/torrents/info/5": {503, `{}`}})
+	now := time.Date(2026, 12, 19, 16, 0, 0, 0, time.UTC)
 	insertClaim(t, db, removingClaim{id: "e-unknown", provider: "rd", kind: config.DebridRealDebrid, account: s.entryByID("rd").accountFP(),
 		hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "5", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
-	s.keepRetries = map[string]time.Time{}
-	for i := range keepRemovingRetries {
-		s.keepRetries[fmt.Sprint("other-", i)] = now.Add(time.Hour)
+	if _, err := db.ExecContext(t.Context(), `CREATE TRIGGER refuse_lookup BEFORE UPDATE OF remove_lookup_at ON debrid_claims BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
 	}
-	for range 2 {
-		page, err := s.RecoverKeepRemovals(t.Context(), clock, "", 10)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if want := now.Add(5 * time.Minute); !page.NextAt.Equal(want) {
-			t.Fatalf("next at %v, want %v", page.NextAt, want)
-		}
-	}
-	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/5 GET /torrents/info/5]" || len(s.keepRetries) != keepRemovingRetries {
-		t.Fatalf("requests %v, %d remembered", got, len(s.keepRetries))
+	if _, err := s.RecoverKeepRemovals(t.Context(), func(context.Context) (time.Time, error) { return now, nil }, "", 10); err == nil {
+		t.Fatal("a refused backoff write: want an error")
 	}
 }
 
