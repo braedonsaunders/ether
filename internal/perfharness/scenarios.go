@@ -47,6 +47,11 @@ type Step struct {
 	// WritesBound overrides protocol allowances, including an explicit zero.
 	WritesBound *int64
 	ColdHome    bool
+	// ForbidSites lists statement call-site prefixes the step must never
+	// issue, at any scale: work that belongs to another screen. A
+	// catalogue library's rows page never assembles the viewer's Home, so
+	// it never reads the plugin shelves the fixture places on Home only.
+	ForbidSites []string
 	// Export marks a step whose response is the whole library by design
 	// (an IPTV app's VOD list): its work grows with what it renders, so
 	// the gate compares work per response byte instead of per request.
@@ -821,6 +826,14 @@ func discoverVelaCollectionsCursor(vars map[string]string, body []byte) {
 	}
 }
 
+// homeOnlySites are the reads of the plugin facet and collection shelves
+// the gate fixture places on Home only (#1688: every library rows request
+// assembled the viewer's whole Home to compute its Home dedupe).
+var homeOnlySites = []string{
+	"internal/pluginitems/shelf_",
+	"internal/pluginitems/browse_batch.go:",
+}
+
 func vela() Client {
 	return Client{
 		Name:    "vela",
@@ -845,7 +858,7 @@ func vela() Client {
 		Steps: []Step{
 			{Name: "bootstrap", Class: classHome, Path: "/bootstrap"},
 			{Name: "libraries", Class: classHome, Path: "/libraries", Discover: discoverVelaLibraries},
-			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100"},
+			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100", ForbidSites: homeOnlySites},
 			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},
 			{Name: "library shows collections", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100"},

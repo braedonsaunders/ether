@@ -143,6 +143,7 @@ type Row struct {
 	RowsBound           int
 	WritesBound         *int64
 	ColdHome            bool
+	ForbidSites         []string
 	// Export and Bytes (the median response size): an export step's work
 	// is compared per response byte (Step.Export).
 	Export bool
@@ -248,7 +249,7 @@ func Summarize(results []Result, trace map[string]TraceRecord, order []Client) [
 		for _, st := range steps {
 			k := c.Name + "\x00" + st.Name
 			if rows[k] == nil {
-				rows[k] = &Row{Client: c.Name, Step: st.Name, Class: st.Class, RowsBound: st.RowsBound, WritesBound: st.WritesBound, ColdHome: st.ColdHome, Export: st.Export, samples: map[string][]time.Duration{}}
+				rows[k] = &Row{Client: c.Name, Step: st.Name, Class: st.Class, RowsBound: st.RowsBound, WritesBound: st.WritesBound, ColdHome: st.ColdHome, ForbidSites: st.ForbidSites, Export: st.Export, samples: map[string][]time.Duration{}}
 				keys = append(keys, k)
 			}
 		}

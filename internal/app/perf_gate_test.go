@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -361,6 +362,11 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 			verdict = "skipped " + l.Skipped + s.Skipped
 		case l.Status == "ERROR" && (requiredHub || s.Status != "ERROR"):
 			why = append(why, "large library request failed: "+strings.Join(l.Errors, "; "))
+		case l.Status == "ERROR" && (gateUnavailable(l.Errors) || gateUnavailable(s.Errors)):
+			// A request the server gave up on (503) is a failure even when
+			// it fails on both scales: #1688's library rows hit their
+			// deadline on the small library too, and passed as "error on both".
+			why = append(why, "request unavailable on both scales: "+strings.Join(append(append([]string{}, s.Errors...), l.Errors...), "; "))
 		case l.Status == "ERROR":
 			verdict = "error on both: " + strings.Join(l.Errors, "; ")
 		default:
@@ -423,6 +429,8 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 				}
 			}
 		}
+		why = append(why, forbiddenGateSites(l.ForbidSites, "small", smallSamples)...)
+		why = append(why, forbiddenGateSites(l.ForbidSites, "large", l.StatementSamples)...)
 		if len(why) > 0 {
 			verdict = "FAIL: " + strings.Join(why, "; ")
 			failures = append(failures, gateFailure{key: l.Client + " | " + l.Step, why: strings.Join(why, "; "), strict: l.ColdHome})
@@ -450,6 +458,42 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 	}
 	w.Write(statements.Bytes())
 	return failures
+}
+
+// gateUnavailable reports a recorded error whose status was 503 Service
+// Unavailable. Errors read "<phase> <status> <failure>".
+func gateUnavailable(errors []string) bool {
+	return slices.ContainsFunc(errors, func(e string) bool {
+		fields := strings.Fields(e)
+		return len(fields) > 1 && fields[1] == fmt.Sprint(http.StatusServiceUnavailable)
+	})
+}
+
+// forbiddenGateSites reports statements a step issued from call sites it
+// must never reach (perfharness.Step.ForbidSites), on any pass. Their
+// count is constant across scales, so the scale comparison alone cannot
+// see them: a library rows page that assembled the whole Home (#1688)
+// grew with the Home, not with the library.
+func forbiddenGateSites(forbid []string, scale string, samples []perfharness.StatementSample) []string {
+	if len(forbid) == 0 {
+		return nil
+	}
+	counts := map[string]int64{}
+	for _, sample := range samples {
+		for _, stmt := range sample.Trace.Statements {
+			for _, prefix := range forbid {
+				if stmt.Count > 0 && strings.HasPrefix(stmt.Site, prefix) {
+					counts[sample.Phase+" "+stmt.Site] += stmt.Count
+				}
+			}
+		}
+	}
+	keys := slices.Sorted(maps.Keys(counts))
+	out := make([]string, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, fmt.Sprintf("%s %s issued %d statements that belong to another screen", scale, key, counts[key]))
+	}
+	return out
 }
 
 func hasGatePhase(row *perfharness.Row, phase string) bool {
