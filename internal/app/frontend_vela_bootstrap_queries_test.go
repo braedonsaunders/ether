@@ -51,13 +51,17 @@ func TestVelaBootstrapBoundedQueries(t *testing.T) {
 	source.Variants = func(*core.Title, string) (*tmdb.Images, bool) { return &tmdb.Images{}, true }
 	source.Images = artworkservice.NewRemoteCache(1024, &http.Client{Transport: disabledArtworkTransport{}})
 	a.catalog.FreezeCacheMinute()
+	seeded := 0
 	for _, count := range []int{40, 240, 400, 1600} {
-		for n := 1; n <= count; n++ {
+		// Each size adds only its new titles: the bootstrap reads the same
+		// catalogue as when every size rewrote them all.
+		for n := seeded + 1; n <= count; n++ {
 			title := core.Title{Key: core.MovieKey(int64(n)), Type: core.TypeMovie, IDs: core.IDs{TMDB: int64(n)}, Title: fmt.Sprintf("Film %03d", n), Year: 2000, Released: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC), Runtime: 90 * time.Minute, Genres: []string{"Drama", "Comedy"}, Rating: 8, VoteCount: 1000, Popularity: 50, PosterPath: fmt.Sprintf("/poster%d.jpg", n), BackdropPath: fmt.Sprintf("/backdrop%d.jpg", n)}
 			if err := a.catalog.UpsertTitle(ctx, title, true); err != nil {
 				t.Fatal(err)
 			}
 		}
+		seeded = count
 		name := fmt.Sprintf("titles=%d", count)
 		t.Run(name, func(t *testing.T) {
 			raw, err := a.newSurfaceExperience("vela", source)
@@ -147,7 +151,10 @@ func TestVelaBootstrapBoundedQueries(t *testing.T) {
 			if count >= 400 && (len(body.Rows) != count/20 || cards != count) {
 				t.Fatalf("bootstrap shape: rows=%d cards=%d", len(body.Rows), cards)
 			}
-			if stats.Queries() > 200 {
+			t.Logf("bootstrap at %d titles: queries=%d rows=%d", count, stats.Queries(), stats.Rows())
+			// Measured 48 statements through ranking and 28 through the fixed
+			// snapshot; the ceiling does not move with the catalogue.
+			if stats.Queries() > 64 {
 				t.Fatalf("unbounded bootstrap at %d titles: queries=%d", count, stats.Queries())
 			}
 		})
