@@ -95,10 +95,6 @@ func (c *Client) recordSeasonRating(ctx context.Context, user int64, key core.Ra
 	if !c.Enabled() {
 		return nil
 	}
-	tokens, linked, err := c.Tokens(ctx, user)
-	if err != nil || !linked || tokens.direction == DirectionReceive {
-		return err
-	}
 	if at.IsZero() {
 		at = c.now()
 	}
@@ -106,11 +102,12 @@ func (c *Client) recordSeasonRating(ctx context.Context, user int64, key core.Ra
 	if rating > 0 {
 		value = min(max(int(rating+0.5), 1), 10)
 	}
-	_, err = c.db.ExecContext(ctx, `INSERT INTO trakt_season_ratings(user_id,season_key,link_id,rating,event_at)
- VALUES(?,?,?,?,?) ON CONFLICT(user_id,season_key) DO UPDATE SET link_id=excluded.link_id,rating=excluded.rating,
+	_, err := c.db.ExecContext(ctx, `INSERT INTO trakt_season_ratings(user_id,season_key,link_id,rating,event_at)
+ SELECT user_id,?,link_id,?,? FROM trakt_tokens WHERE user_id=? AND direction<>?
+ ON CONFLICT(user_id,season_key) DO UPDATE SET link_id=excluded.link_id,rating=excluded.rating,
  event_at=excluded.event_at,revision=trakt_season_ratings.revision+1,eligible_at=0,attempts=0
  WHERE trakt_season_ratings.link_id<>excluded.link_id OR trakt_season_ratings.event_at<=excluded.event_at`,
-		user, key, tokens.linkID, value, at.UnixNano())
+		key, value, at.UnixNano(), user, DirectionReceive)
 	if err == nil {
 		select {
 		case c.notify <- struct{}{}:

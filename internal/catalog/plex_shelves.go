@@ -99,18 +99,14 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 	return c.OnDeckPageSince(ctx, uid, offset, limit, f, episodesOnly, time.Time{})
 }
 
-// deckNumber reads the selected published order by stable membership. A
-// missing alternate member has no position in that order.
+// The deck already admits only active members. For those keys use the same
+// projected field as the catalogue's indexed episode sorts.
 func (c *Catalog) deckNumber(alias, field string, projected bool) string {
 	raw := alias + "." + field
 	if !projected {
 		return raw
 	}
-	selected := c.alternateOrderSQL(alias + ".show_key")
-	return `(CASE WHEN EXISTS(` + selected + `) THEN (SELECT n.` + field + `
- FROM (` + selected + `) chosen JOIN catalog_order_episodes n
- ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind
- WHERE n.episode_key=` + alias + `.key) ELSE ` + raw + ` END)`
+	return c.selectedChildFieldSQL(alias, true, field, raw)
 }
 
 // OnDeckPageSince is PlexOnDeckPage within a window (PMS's
@@ -141,15 +137,18 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	episode.Type = core.TypeEpisode
 	episode = c.viewerPaging(ctx, episode)
+	projected := c.canProjectAlternateOrders() && f.Type != core.TypeMovie
+	projectSpecials := projected && episode.HideSpecialsInIndex
+	if projectSpecials {
+		episode.HideSpecialsInIndex = false
+	}
 	ew, ea, err := c.storedEpisodesWhere(episode)
 	if err != nil {
 		return core.WatchPage{}, err
 	}
-	projected := c.canProjectAlternateOrders() && f.Type != core.TypeMovie
 	season, number := c.deckNumber("e", "season", projected), c.deckNumber("e", "episode", projected)
-	if projected && episode.HideSpecialsInIndex {
-		ew = strings.ReplaceAll(ew, `e.season<>0 AND LOWER(TRIM(e.season_title))<>'specials'`,
-			`(CASE WHEN EXISTS(`+c.alternateOrderSQL("e.show_key")+`) THEN `+season+`<>0 ELSE e.season<>0 AND LOWER(TRIM(e.season_title))<>'specials' END)`)
+	if projectSpecials {
+		ew += ` AND ` + season + `<>0 AND LOWER(TRIM(` + c.selectedChildFieldSQL("e", true, "seasonTitle", "e.season_title") + `))<>'specials'`
 	}
 	// The viewer's watch rows are partitioned by entity: a movie is its own
 	// key, an episode belongs to its show.
@@ -163,10 +162,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	visibleArgs := append(append([]any{}, ma...), ea...)
 	var active string
 	var args []any
-	if since.IsZero() || projected {
-		// In mixed layouts the viewer's dated anchors are qualified against
-		// their chosen episode's published date and position below. The
-		// canonical packed-key premiere index cannot rule them out.
+	if since.IsZero() {
 		active = `WITH active AS (
  SELECT w.*,` + entityOf + ` AS entity FROM state_watch w WHERE w.user_id=? AND ` + watchable + ` AND ` + visible + `
 )`
@@ -184,6 +180,14 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
  WHERE ae.show_key=(` + entityOf + `) AND ae.type='episode' AND ae.key>=5000000000000000
  AND ` + canonicalEpisode("ae") + ` AND aw.user_id=w.user_id AND (aw.view_offset_ns>0 OR aw.view_count>0)
  AND (aw.last_viewed_at<=0 OR aw.last_viewed_at>=?) LIMIT 1 OFFSET 0`
+		alternate := ""
+		if projected {
+			// The canonical premiere index cannot rule out a renamed or
+			// moved premiere. Keep only the viewer's alternate anchors for
+			// the projected window check below.
+			alternate = ` OR EXISTS(SELECT 1 FROM catalog_titles a WHERE a.key=w.rating_key AND a.type='episode'
+     AND EXISTS (` + c.alternateOrderSQL("a.show_key") + `) LIMIT 1 OFFSET 0)`
+		}
 		active = `WITH active AS (
  SELECT w.*,` + entityOf + ` AS entity FROM state_watch w
  WHERE w.user_id=? AND ` + watchable + ` AND (
@@ -195,7 +199,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
   OR EXISTS(` + allocatedSibling + `)
   OR (w.rating_key>=4000000000000000 AND (
    EXISTS(` + sibling + ` AND sibling.last_viewed_at<=0 LIMIT 1 OFFSET 0)
-   OR EXISTS(` + sibling + ` AND sibling.last_viewed_at>=? LIMIT 1 OFFSET 0)))
+   OR EXISTS(` + sibling + ` AND sibling.last_viewed_at>=? LIMIT 1 OFFSET 0)))` + alternate + `
  ) AND ` + visible + `
 )`
 		args = append([]any{uid, since.UnixNano(), since.Unix(), since.Unix(), since.UnixNano(), uid, uid, since.UnixNano()}, visibleArgs...)

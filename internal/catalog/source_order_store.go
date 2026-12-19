@@ -190,7 +190,7 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 
 func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder, source core.MetadataSource) error {
 	ctx = c.bindOrderAccount(ctx, source)
-	_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, func(ctx context.Context) (struct{}, error) {
+	publish := func(ctx context.Context) (struct{}, error) {
 		_, current, err := readOrderManifest(ctx, c.db, show.Key, order)
 		if err != nil || c.orderFresh(current) && !core.MetadataRefreshRequested(ctx) {
 			return struct{}{}, err
@@ -207,7 +207,14 @@ func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, or
 			return struct{}{}, err
 		}
 		return struct{}{}, c.storeOrderManifest(context.WithValue(ctx, publishedShowRefKey{}, ref), show, order, rows)
-	})
+	}
+	if ctx.Value(orderJobKey{}) != nil {
+		// A foreground manifest write can't advance the leased cursor.
+		// Only the job's own publication may report this step complete.
+		_, err := publish(ctx)
+		return err
+	}
+	_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, publish)
 	return err
 }
 

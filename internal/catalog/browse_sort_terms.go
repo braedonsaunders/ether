@@ -394,7 +394,11 @@ func (c *Catalog) selectedChildFieldSQL(alias string, episode bool, field, fallb
  ON os.show_key=n.show_key AND os.provider=n.provider AND os.order_kind=n.order_kind AND os.season=n.season`
 		value = "n.episode"
 	}
-	if field == "parent" {
+	if episode && field == "season" {
+		value = "n.season"
+	} else if episode && field == "seasonTitle" {
+		value = "os.title"
+	} else if field == "parent" {
 		value = "os.season_key"
 	} else if field == "date" {
 		value = "COALESCE(" + c.scheduleDateSQL("n.air_date") + ",0)"

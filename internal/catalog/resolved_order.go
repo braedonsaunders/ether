@@ -336,20 +336,21 @@ func (c *Catalog) IsPublishedChild(ctx context.Context, key core.RatingKey) (boo
 	return found, err
 }
 
-// PublishedEpisodes checks both ends of a handoff in one membership query.
+// PublishedEpisodes checks all endpoints in a request in one membership query.
 func (c *Catalog) PublishedEpisodes(ctx context.Context, keys ...core.RatingKey) (map[core.RatingKey]bool, error) {
 	active := make(map[core.RatingKey]bool, len(keys))
-	args := make([]any, 0, len(keys))
+	episodes := make([]core.RatingKey, 0, len(keys))
 	for _, key := range keys {
 		if key.Kind() == core.KindEpisode && !key.IsPluginKey() {
-			args = append(args, key)
+			episodes = append(episodes, key)
 		}
 	}
-	if len(args) == 0 {
+	if len(episodes) == 0 {
 		return active, nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE t.key IN (`+
-		strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")+`) AND `+c.effectiveChildSQL("t", true, ""), args...)
+	member, args := c.keyMembership("t.key", false, episodes)
+	rows, err := c.db.QueryContext(ctx, `SELECT t.key FROM catalog_titles t WHERE `+
+		member+` AND `+c.effectiveChildSQL("t", true, ""), args...)
 	if err != nil {
 		return nil, err
 	}
