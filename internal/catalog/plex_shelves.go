@@ -104,8 +104,8 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 func (c *Catalog) CanonicalOnDeckPaging() bool {
 	var alternate bool
 	err := c.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM catalog_order_manifest m
- WHERE m.provider='manual' OR (m.provider<>'tmdb' OR m.order_kind<>'aired') AND EXISTS (
- SELECT 1 FROM (` + c.selectedOrderSQL("m.show_key") + `) chosen WHERE chosen.provider=m.provider AND chosen.order_kind=m.order_kind))`).Scan(&alternate)
+ WHERE EXISTS (SELECT 1 FROM (` + c.alternateOrderSQL("m.show_key") + `) chosen
+ WHERE chosen.provider=m.provider AND chosen.order_kind=m.order_kind))`).Scan(&alternate)
 	return err == nil && !alternate
 }
 

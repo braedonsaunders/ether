@@ -106,7 +106,7 @@ func (c *Catalog) canonicalDrawerEpisodes(show core.RatingKey) drawerEpisodes {
 			t.runtime_sec,t.still,t.rating,t.manual_artwork,t.manual_type
 		FROM catalog_titles t` + episodeDateLockJoin + `
 		LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
-		WHERE t.show_key=? AND t.type='episode' AND t.adult=0
+		WHERE t.show_key=? AND t.type='episode' AND t.adult=0 AND ` + canonicalEpisode("t") + ` AND ` + canonicalSeasonMembership("t") + `
 	) `, []any{show}}
 }
 
@@ -182,9 +182,8 @@ func (c *Catalog) readDrawerSeason(ctx context.Context, episodes drawerEpisodes,
 		FROM drawer_episodes WHERE season=? ORDER BY episode LIMIT 1000`, true, season)
 }
 
-// TitleShowSchedule refreshes a show's newest seasons when stale (the same
-// TTLs as the calendar's background pass) and reads its schedule from the
-// mirror. since bounds the episode window; limit bounds its size.
+// TitleShowSchedule reads the published schedule. since and limit bound the
+// episode window.
 func (c *Catalog) TitleShowSchedule(ctx context.Context, show core.RatingKey, since time.Time, limit int) (*ShowSchedule, error) {
 	if show.Kind() != core.KindShow {
 		return nil, fmt.Errorf("%w: key %s", core.ErrNotFound, show)
@@ -207,23 +206,9 @@ func (c *Catalog) TitleShowSchedule(ctx context.Context, show core.RatingKey, si
 		return c.providerTitleSchedule(ctx, st, effective.Order, since, limit)
 	}
 
-	// RefreshSchedule skips settled shows; a drawer must still see the
-	// newest season of one nobody follows, so mirror it once if missing.
-	if err := c.RefreshSchedule(ctx, show); err != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
 	out := &ShowSchedule{}
 	if out.Seasons, err = c.seasonSummaries(ctx, show); err != nil {
 		return nil, err
-	}
-	if n := len(out.Seasons); c.TMDBConfigured() && st.IDs.TMDB > 0 && n > 0 && out.Seasons[n-1].Episodes == 0 && out.Seasons[n-1].Season > 0 && episodeKeyFits(out.Seasons[n-1].Season, 0) {
-		if _, ferr := c.fetchSeason(ctx, st.IDs.TMDB, out.Seasons[n-1].Season); ferr == nil {
-			if out.Seasons, err = c.seasonSummaries(ctx, show); err != nil {
-				return nil, err
-			}
-		} else if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
 	}
 	if err := c.readDrawerWindow(ctx, out, c.canonicalDrawerEpisodes(show), since, limit); err != nil {
 		return nil, err
@@ -237,7 +222,7 @@ func (c *Catalog) seasonSummaries(ctx context.Context, show core.RatingKey) ([]S
 		SELECT s.key,s.manual_artwork,s.season,s.title,s.summary,s.released_ts,s.release_known,s.poster,s.child_count,
 			COALESCE(e.episodes,0),COALESCE(e.aired,0),COALESCE(e.last_episode,0)
 		FROM catalog_titles s LEFT JOIN season_stats e ON e.season=s.season
-		WHERE s.type='season' AND s.show_key=? AND s.adult=0 ORDER BY s.season`, episodes.args[0], c.now().Unix(), show)
+		WHERE s.type='season' AND s.show_key=? AND s.adult=0 AND `+canonicalSeason("s")+` ORDER BY s.season`, episodes.args[0], c.now().Unix(), show)
 	if err != nil {
 		return nil, err
 	}
@@ -277,8 +262,7 @@ func (c *Catalog) seasonSummaries(ctx context.Context, show core.RatingKey) ([]S
 	return out, nil
 }
 
-// TitleSeasonSchedule mirrors one season when stale and returns every
-// episode TMDB lists for it, aired or announced.
+// TitleSeasonSchedule reads the published episodes, aired or announced.
 func (c *Catalog) TitleSeasonSchedule(ctx context.Context, show core.RatingKey, season int) ([]DatedEpisode, error) {
 	if show.Kind() != core.KindShow || season < 0 {
 		return nil, fmt.Errorf("%w: season %d of %s", core.ErrNotFound, season, show)
@@ -301,12 +285,6 @@ func (c *Catalog) TitleSeasonSchedule(ctx context.Context, show core.RatingKey, 
 		return nil, core.ErrNotFound
 	}
 
-	if _, err := c.fetchSeason(ctx, st.IDs.TMDB, season); err != nil && !errors.Is(err, core.ErrNotFound) {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-		// Serve whatever is mirrored when TMDB is unreachable.
-	}
 	return c.readDrawerSeason(ctx, c.canonicalDrawerEpisodes(show), season)
 }
 

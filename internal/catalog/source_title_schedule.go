@@ -21,22 +21,11 @@ func (c *Catalog) providerDrawerEpisodes(show core.RatingKey, order core.Episode
 		LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
 		LEFT JOIN catalog_title_overrides s ON s.key=t.key AND s.field='summary'
 		LEFT JOIN catalog_title_overrides r ON r.key=t.key AND r.field='runtimeMinutes'` + episodeDateLockJoin + `
-		WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND t.adult=0
+		WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND t.adult=0 AND ` + c.effectiveChildSQL("t", true, "") + `
 	) `, []any{show, order.Source, order.Kind}}
 }
 
 func (c *Catalog) providerTitleSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, since time.Time, limit int) (*ShowSchedule, error) {
-	if order.Source == core.MetadataPlex {
-		// The show drawer asks for season headers. Load the season's
-		// episodes only when its row is opened.
-		if _, err := c.ensureOrderManifest(core.WithColdDetail(ctx, show.Key), show, order); err != nil {
-			return nil, err
-		}
-	} else {
-		if err := c.refreshProviderSchedule(ctx, show, order); err != nil {
-			return nil, err
-		}
-	}
 	episodes := c.providerDrawerEpisodes(show.Key, order)
 	out := &ShowSchedule{}
 	seasons, _, err := c.orderManifest(ctx, show.Key, order)
@@ -90,17 +79,5 @@ func orderDateBound(t time.Time) string {
 }
 
 func (c *Catalog) providerSeasonSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, season int) ([]DatedEpisode, error) {
-	if order.Source == core.MetadataPlex {
-		ctx = core.WithColdDetail(ctx, show.Key)
-	}
-	seasons, err := c.ensureOrderManifest(ctx, show, order)
-	if err != nil {
-		return nil, err
-	}
-	if selected, ok := orderedSeason(seasons, season); ok {
-		if err := c.ensureOrderSeason(ctx, show, order, selected); err != nil {
-			return nil, err
-		}
-	}
 	return c.readDrawerSeason(ctx, c.providerDrawerEpisodes(show.Key, order), season)
 }

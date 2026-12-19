@@ -160,17 +160,15 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 		return out, err
 	}
 	type publication struct {
-		override, effective core.EpisodeOrder
-		scope               string
+		override  core.EpisodeOrder
+		effective string
 	}
 	key := fmt.Sprintf("catalog:order-choice:%p:%d:%d", c, c.writeGen.Load(), show.Key)
 	choice, err := reqmemo.Do(ctx, key, func() (publication, error) {
 		var row publication
-		err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COALESCE(o.provider,''),COALESCE(o.order_kind,''),
- COALESCE(r.provider,''),COALESCE(r.order_kind,''),COALESCE(r.account_scope,'')
- FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key
- LEFT JOIN catalog_resolved_order r ON r.show_key=t.key WHERE t.key=?`, []any{show.Key},
-			&row.override.Source, &row.override.Kind, &row.effective.Source, &row.effective.Kind, &row.scope)
+		err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COALESCE(o.provider,''),COALESCE(o.order_kind,''),`+
+			c.selectedOrderValueSQL("t.key")+` FROM catalog_titles t LEFT JOIN catalog_episode_order o ON o.show_key=t.key WHERE t.key=?`,
+			[]any{show.Key}, &row.override.Source, &row.override.Kind, &row.effective)
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
@@ -180,7 +178,7 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 		return out, err
 	}
 	out.Override = choice.override
-	out.Order = c.publishedOrder(show, choice.effective, choice.scope)
+	out.Order = parsePublishedOrder(choice.effective)
 	return out, nil
 }
 

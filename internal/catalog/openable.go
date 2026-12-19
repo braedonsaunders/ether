@@ -130,7 +130,7 @@ func (c *Catalog) pinnedSeasonKeys(ctx context.Context, show *core.Title, order 
 	if c.playbackPins.Load() == nil || show.Adult {
 		return nil, nil
 	}
-	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: {title: *show, order: order}})
+	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: c.showOrder(*show, order)})
 	rows, err := c.db.QueryContext(ctx, scope+`SELECT DISTINCT e.season_key FROM scoped_episodes e
  JOIN resolver_pins p ON p.rating_key=e.key JOIN catalog_titles t ON t.key=e.key WHERE t.adult=0`, args...)
 	if err != nil {

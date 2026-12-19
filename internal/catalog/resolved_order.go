@@ -140,48 +140,68 @@ func (c *Catalog) orderCandidates(override, primary core.EpisodeOrder) []core.Ep
 	return out
 }
 
-func (c *Catalog) publishedOrder(show *core.Title, selected core.EpisodeOrder, scope string) core.EpisodeOrder {
-	if show.ManualType == "show" {
-		return manualAired
-	}
-	if source := c.metadataSources.Get(selected.Source); source != nil && source.Configured() &&
-		(selected.Source != core.MetadataPlex || scope != "" && scope == metadataScope(source)) {
-		return selected
-	}
-	// Legacy TMDB rows already have committed aired membership. A
-	// provider-only show with no usable publication has no active layout.
-	if !show.Key.Allocated() && show.IDs.TMDB > 0 {
-		return tmdbAired
-	}
-	return core.EpisodeOrder{}
-}
-
 // selectedOrderSQL supplies the same published selection to endpoints which
 // must admit and count children before paging. The input is a SQL identifier;
 // live source IDs and account scopes are quoted literals, never SQL syntax.
 func (c *Catalog) selectedOrderSQL(show string) string {
 	quoted := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	usable := func(source core.MetadataSource, alias string) string {
+		predicate := alias + ".provider=" + quoted(string(source.ID()))
+		if source.ID() == core.MetadataPlex {
+			scope := metadataScope(source)
+			if scope == "" {
+				return "1=0"
+			}
+			predicate += " AND " + alias + ".account_scope=" + quoted(scope)
+		}
+		return "(" + predicate + ")"
+	}
 	var approved []string
 	for _, source := range c.metadataSources.Configured() {
-		if source.ID() == core.MetadataPlex {
-			if scope := metadataScope(source); scope != "" {
-				approved = append(approved, "(r.provider='plex' AND r.account_scope="+quoted(scope)+")")
-			}
-		} else {
-			approved = append(approved, "r.provider="+quoted(string(source.ID())))
-		}
+		approved = append(approved, usable(source, "r"))
 	}
 	available := "1=0"
 	if len(approved) > 0 {
 		available = "(" + strings.Join(approved, " OR ") + ")"
 	}
-	return `SELECT r.show_key,r.provider,r.order_kind FROM catalog_resolved_order r
- WHERE r.show_key=` + show + ` AND ` + available + ` AND (r.provider<>'tmdb' OR r.order_kind<>'aired' OR r.show_key>=2900000000000000)
- UNION ALL SELECT t.key,'manual','aired' FROM catalog_titles t WHERE t.key=` + show + ` AND t.manual_type='show'`
+	q := `SELECT r.show_key,r.provider,r.order_kind,1 AS priority FROM catalog_resolved_order r
+ WHERE r.show_key=` + show + ` AND ` + available + `
+ UNION ALL SELECT t.key,'manual','aired',0 FROM catalog_titles t WHERE t.key=` + show + ` AND t.manual_type='show'`
+	for i, id := range c.fallbackOrderIDs() {
+		source := c.metadataSources.Get(core.MetadataSourceID(id))
+		order := sourceDefaultOrder(source)
+		if order.Source == "" || !source.Configured() {
+			continue
+		}
+		priority := strconv.Itoa(i + 2)
+		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,` + priority + ` FROM catalog_order_manifest m
+ WHERE m.show_key=` + show + ` AND ` + usable(source, "m") + ` AND m.order_kind=` + quoted(order.Kind)
+		if order == tmdbAired {
+			q += ` UNION ALL SELECT t.key,'tmdb','aired',` + priority + ` FROM catalog_titles t
+ WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0`
+		}
+	}
+	q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+2) + ` FROM catalog_titles t
+ WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0`
+	return `SELECT show_key,provider,order_kind FROM (` + q + `) choices ORDER BY priority LIMIT 1`
+}
+
+func (c *Catalog) alternateOrderSQL(show string) string {
+	return `SELECT show_key,provider,order_kind FROM (` + c.selectedOrderSQL(show) + `) selected
+ WHERE provider<>'tmdb' OR order_kind<>'aired' OR show_key>=2900000000000000`
+}
+
+func (c *Catalog) selectedOrderValueSQL(show string) string {
+	return `COALESCE((SELECT provider||'/'||order_kind FROM (` + c.selectedOrderSQL(show) + `) current_order),'')`
+}
+
+func parsePublishedOrder(value string) core.EpisodeOrder {
+	provider, kind, _ := strings.Cut(value, "/")
+	return core.EpisodeOrder{Source: core.MetadataSourceID(provider), Kind: kind}
 }
 
 func (c *Catalog) effectiveChildSQL(alias string, episode bool, seasonKey string) string {
-	selected := c.selectedOrderSQL(alias + ".show_key")
+	selected := c.alternateOrderSQL(alias + ".show_key")
 	match := "m.season_key=" + alias + ".key"
 	from := "catalog_order_seasons m"
 	canonical := canonicalSeason(alias)
@@ -195,7 +215,8 @@ func (c *Catalog) effectiveChildSQL(alias string, episode bool, seasonKey string
 			canonical += " AND (3000000000000000+" + alias + ".show_tmdb*10000+" + alias + ".season)=" + seasonKey
 		}
 	}
-	return `((NOT EXISTS(` + selected + `) AND ` + canonical + `)
+	return `((EXISTS(SELECT 1 FROM (` + c.selectedOrderSQL(alias+".show_key") + `) canonical_order
+ WHERE canonical_order.provider='tmdb' AND canonical_order.order_kind='aired' AND canonical_order.show_key<2900000000000000) AND ` + canonical + `)
  OR EXISTS(SELECT 1 FROM (` + selected + `) chosen JOIN ` + from + `
  ON m.show_key=chosen.show_key AND m.provider=chosen.provider AND m.order_kind=chosen.order_kind WHERE ` + match + `))`
 }

@@ -146,12 +146,10 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 	source := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
 		json_extract(value,'$[3]'),json_extract(value,'$[4]'),json_extract(value,'$[5]'),json_extract(value,'$[6]') FROM json_each(?)`
 	array := "json_group_array"
-	regularAirDate := "strftime('%Y-%m-%d', t.released_ts, 'unixepoch')"
 	if store.DialectOf(c.db) == store.Postgres {
 		source = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS INTEGER),
 			CAST(value->>3 AS INTEGER),value->>4,value->>5,value->>6 FROM json_array_elements(CAST(? AS JSON))`
 		array = "json_agg"
-		regularAirDate = "to_char(to_timestamp(t.released_ts) AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
 	}
 	encoded, _ := json.Marshal(windows)
 	now := c.now()
@@ -177,13 +175,18 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 	if uid != nil {
 		user = "CAST(? AS BIGINT)"
 	}
-	query := `WITH requested(anchor_key,show_key,season,episode,provider,order_kind,air_date) AS (` + source + `),
+	query := `WITH requested(anchor_key,show_key,season,episode,provider,order_kind,account_scope) AS (` + source + `),
 	clock(now_ts,today,uid) AS (SELECT CAST(? AS BIGINT),CAST(? AS TEXT),` + user + `),
 	positioned AS (
 		SELECT r.anchor_key,r.show_key,COALESCE(e.season,r.season) AS season,COALESCE(e.episode,r.episode) AS episode,
-			r.provider,r.order_kind,COALESCE(NULLIF(e.air_date,''),r.air_date) AS air_date
-		FROM requested r LEFT JOIN catalog_order_episodes e
+			r.provider,r.order_kind,r.account_scope
+		FROM requested r JOIN catalog_titles current_episode ON current_episode.key=r.anchor_key
+		LEFT JOIN catalog_order_manifest m
+			ON m.show_key=r.show_key AND m.provider=r.provider AND m.order_kind=r.order_kind AND m.account_scope=r.account_scope
+		LEFT JOIN catalog_order_episodes e
 			ON e.show_key=r.show_key AND e.provider=r.provider AND e.order_kind=r.order_kind AND e.episode_key=r.anchor_key
+		WHERE (r.provider='' AND ` + canonicalEpisode("current_episode") + ` AND ` + canonicalSeasonMembership("current_episode") + `)
+			OR (m.show_key IS NOT NULL AND e.episode_key IS NOT NULL)
 	),
 	resolved AS (
 		SELECT r.*, CASE WHEN r.season=0 AND clock.uid>0 THEN (
@@ -198,7 +201,7 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 		FROM positioned r CROSS JOIN clock
 	), anchors AS (
 		SELECT r.anchor_key,r.show_key,COALESCE(t.season,r.season) AS season,COALESCE(t.episode,r.episode) AS episode,
-			r.provider,r.order_kind,CASE WHEN t.release_known=1 THEN ` + regularAirDate + ` ELSE r.air_date END AS air_date,
+			r.provider,r.order_kind,r.account_scope,
 			COALESCE(r.regular_key,r.anchor_key) AS effective_key
 		FROM resolved r LEFT JOIN catalog_titles t ON t.key=r.regular_key
 	)
@@ -216,10 +219,12 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 		SELECT CAST(` + array + `(key ORDER BY season,episode) AS TEXT) FROM (
 			SELECT t.key,e.season,e.episode
 			FROM catalog_order_episodes e CROSS JOIN catalog_titles t
+			JOIN catalog_order_manifest m ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
 			LEFT JOIN catalog_title_overrides d ON d.key=e.episode_key AND d.field='releaseDate'
 			LEFT JOIN catalog_order_episodes previous ON previous.show_key=e.show_key AND previous.provider=e.provider
 			  AND previous.order_kind=e.order_kind AND previous.episode_key=a.effective_key
 			WHERE t.key=e.episode_key AND e.show_key=a.show_key AND e.provider=a.provider AND e.order_kind=a.order_kind
+			  AND m.account_scope=a.account_scope
 			  AND e.season>0 AND e.episode>0 AND t.adult=0
 			  AND ((e.provider<>'manual' AND d.key IS NULL AND e.air_date<>'' AND e.air_date<=clock.today)
 			    OR ((e.provider='manual' OR d.key IS NOT NULL) AND t.release_known=1 AND t.released_ts<=clock.now_ts))

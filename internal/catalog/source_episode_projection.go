@@ -19,6 +19,11 @@ import (
 type showOrder struct {
 	title core.Title
 	order core.EpisodeOrder
+	scope string
+}
+
+func (c *Catalog) showOrder(title core.Title, order core.EpisodeOrder) showOrder {
+	return showOrder{title: title, order: order, scope: metadataScope(c.metadataSources.Get(order.Source))}
 }
 
 type resolvingEpisodeDefault struct{}
@@ -75,20 +80,19 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 		return out, nil
 	}
 	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,COALESCE(o.provider,''),COALESCE(o.order_kind,''),COALESCE(o.account_scope,'')
- FROM catalog_titles t LEFT JOIN catalog_resolved_order o ON o.show_key=t.key WHERE t.type='show' AND `+filter, args...)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,`+c.selectedOrderValueSQL("t.key")+
+		` FROM catalog_titles t WHERE t.type='show' AND `+filter, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var order core.EpisodeOrder
-		var scope string
-		st, err := scanTitle(extraScan{rows, []any{&order.Source, &order.Kind, &scope}})
+		var order string
+		st, err := scanTitle(extraScan{rows, []any{&order}})
 		if err != nil {
 			return nil, err
 		}
-		out[st.t.Key] = showOrder{title: st.t, order: c.publishedOrder(&st.t, order, scope)}
+		out[st.t.Key] = c.showOrder(st.t, parsePublishedOrder(order))
 	}
 	return out, rows.Err()
 }
@@ -379,7 +383,7 @@ func (c *Catalog) orderedEpisodePage(ctx context.Context, show *core.Title, orde
 	out := core.Page{Items: []core.Title{}}
 	now := c.now()
 	date := now.UTC().Format(time.DateOnly)
-	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: {title: *show, order: order}})
+	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: c.showOrder(*show, order)})
 	var filter string
 	if season >= 0 {
 		filter = " AND e.season=?"

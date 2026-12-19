@@ -64,13 +64,10 @@ func (c *Catalog) searchOrderProjection(order core.SearchPageOrder, now time.Tim
 	return number, secondary, title, secondaryTitle, args, nil
 }
 
-func (c *Catalog) searchProjectedCoordinate(alias, column string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
-	projection, args, err := c.indexedSeasonCoordinates(alias, choices)
-	if err != nil {
-		return "", nil, err
-	}
+func (c *Catalog) searchProjectedCoordinate(alias, column string, _ []core.IndexedEpisodeOrderChoice) (string, []any, error) {
+	projection := c.indexedSeasonCoordinates(alias)
 	return "(SELECT (" + projection + "SELECT " + column + " FROM coordinates) FROM catalog_titles " + alias +
-		" WHERE " + alias + ".key=t.key)", args, nil
+		" WHERE " + alias + ".key=t.key)", nil, nil
 }
 
 // A random search has a stable start in the catalogue's indexed shuffle

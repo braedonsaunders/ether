@@ -347,7 +347,7 @@ func (c *Catalog) ResolveEpisodeAt(ctx context.Context, show core.RatingKey, sea
 		return EpisodeCoordinate{}, err
 	}
 	order := parent.EpisodeOrder
-	scope, args := episodeScope([]core.RatingKey{parent.Key}, map[core.RatingKey]showOrder{parent.Key: {title: *parent, order: order}})
+	scope, args := episodeScope([]core.RatingKey{parent.Key}, map[core.RatingKey]showOrder{parent.Key: c.showOrder(*parent, order)})
 	args = append(args, season, episode)
 	var key core.RatingKey
 	err = c.db.QueryRowContext(ctx, scope+`SELECT e.key FROM scoped_episodes e WHERE e.season=? AND e.episode=? ORDER BY e.key LIMIT 1`, args...).Scan(&key)

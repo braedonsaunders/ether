@@ -26,6 +26,7 @@ type ContinueDeck struct {
 	resolved    map[core.RatingKey]*core.Title
 	unavailable func(*core.Title) bool
 	storedHome  bool
+	prepared    bool
 }
 
 func (d *ContinueDeck) full(ctx context.Context, t *core.Title) *core.Title {
@@ -44,6 +45,7 @@ func (d *ContinueDeck) full(ctx context.Context, t *core.Title) *core.Title {
 // Prepare applies presentation to the actual batch, so cache invalidation
 // between reads cannot restore hidden specials or discard episode ordering.
 func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) {
+	d.prepared = true
 	d.resolved = map[core.RatingKey]*core.Title{}
 	d.unavailable = nil
 	d.storedHome = false
@@ -79,7 +81,7 @@ func (d *ContinueDeck) Prepare(ctx context.Context, shows []core.RatingKey) {
 	}
 	var keys []core.RatingKey
 	for _, eps := range d.episodes {
-		if t := ShowOnDeck(eps, d.states, func(*core.Title) bool { return false }); t != nil {
+		for _, t := range eps {
 			keys = append(keys, t.Key)
 		}
 	}
@@ -153,7 +155,7 @@ func (d *ContinueDeck) Select(ctx context.Context, show core.RatingKey) (*core.T
 		})
 		return d.full(ctx, selected), states
 	}
-	if d.storedHome {
+	if d.prepared {
 		return nil, nil
 	}
 	eps, prepared := d.episodes[show]
