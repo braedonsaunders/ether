@@ -5,8 +5,6 @@ import (
 	"errors"
 	"slices"
 	"strings"
-
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Keep's protection of provider items it holds or may hold. The removal
@@ -173,16 +171,20 @@ func (s *Service) RemovalStarted(ctx context.Context, credentialFP, itemID strin
 	return n > 0, nil
 }
 
-// removalStartedQuery is two lookups on the item index, each bounded by
-// the account, the kind and the id: the item under every kind (and none),
-// and a TorBox queued entry, which names no item yet, by its queue id.
-var removalStartedQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind IN (` +
-	store.Placeholders(len(removalItemKinds)) + `) AND item_id=? AND (remove_state=? OR removed_at>0))
- OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id='' AND alt_id=? AND (remove_state=? OR removed_at>0)) THEN 1 ELSE 0 END`
+// removalStartedQuery is one lookup on the item index per kind (and none),
+// and one for a TorBox queued entry, which names no item yet, by its queue
+// id: each an equality on the account, the kind and the id. One lookup with
+// the kinds as a list is not always bounded: PostgreSQL, without planner
+// statistics, filters the list after reading every claim of the account.
+var removalStartedQuery = `SELECT CASE WHEN ` + strings.Repeat(`EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND (remove_state=? OR removed_at>0))
+ OR `, len(removalItemKinds)) + `EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id='' AND alt_id=? AND (remove_state=? OR removed_at>0)) THEN 1 ELSE 0 END`
 
 var removalItemKinds = []any{"", itemTorrent, itemQueued, itemTransfer, itemStream, itemPlugin}
 
 func removalStartedArgs(credentialFP, itemID string) []any {
-	args := append(append([]any{credentialFP}, removalItemKinds...), itemID, removeStarting)
+	var args []any
+	for _, kind := range removalItemKinds {
+		args = append(args, credentialFP, kind, itemID, removeStarting)
+	}
 	return append(args, credentialFP, itemQueued, itemID, removeStarting)
 }
