@@ -714,6 +714,23 @@ func (s *Service) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *core.Use
 		writeStreamError(w, err)
 		return
 	}
+	if r.Method == http.MethodHead {
+		// HEAD answers with the status and headers GET would send. Building
+		// the whole lineup's guide for the window only to discard it made
+		// every HEAD cost a full export.
+		if s.Enabled() {
+			if !until.After(from) || until.Sub(from) > frontend.MaxLiveGuideSpan {
+				writeStreamError(w, fmt.Errorf("guide window must be positive and at most 7 days"))
+				return
+			}
+			if _, _, err := s.withPolicy(r.Context(), u); err != nil {
+				writeStreamError(w, err)
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+		return
+	}
 	ps, err := s.Guide(r.Context(), u, from, until)
 	if err != nil {
 		writeStreamError(w, err)
@@ -725,9 +742,6 @@ func (s *Service) ServeXMLTV(w http.ResponseWriter, r *http.Request, u *core.Use
 		return
 	}
 	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
-	if r.Method == "HEAD" {
-		return
-	}
 	fmt.Fprint(w, xml.Header)
 	enc := xml.NewEncoder(w)
 	root := xml.StartElement{Name: xml.Name{Local: "tv"}, Attr: []xml.Attr{{Name: xml.Name{Local: "generator-info-name"}, Value: "Ether"}}}
