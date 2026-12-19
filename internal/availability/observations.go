@@ -11,6 +11,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // RecordSearch retains descriptors for local reuse. An explicit search or a
@@ -218,48 +219,52 @@ func (s *Service) seedCached(ctx context.Context) error {
 // local; it never fetches every episode of a show.
 func (s *Service) retainFeed(ctx context.Context, f core.ReleaseFeed, rs []core.Release) error {
 	defer s.clearVisibility()
-	if len(rs) == 0 {
-		return nil
+	type feedRow struct {
+		id, name, digest, raw string
 	}
-	if !legacyFeedWrite(f) {
-		return s.retainFeedRows(ctx, s.db, f, rs)
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
+	for batch := range slices.Chunk(rs, 64) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Parsing, digesting and encoding provider results need no writer.
+		rows := make([]feedRow, 0, len(batch))
+		for _, r := range batch {
+			if r.ID == "" {
+				continue
+			}
+			if r.Info.Title == "" && r.Name != "" {
+				r.Info = releaseparse.Parse(r.Name)
+			}
+			name := releaseparse.NormalizeTitle(r.Info.Title)
+			if name == "" {
+				continue
+			}
+			raw, err := s.encode(r)
+			if err != nil {
+				return err
+			}
+			rows = append(rows, feedRow{r.ID, name, releasePolicyDigest(r), raw})
+		}
+		if len(rows) == 0 {
+			continue
+		}
+		err := store.RunBackgroundTx(ctx, s.db, func(tx *sql.Tx) error {
+			// A generation migration can run between batches, so check
+			// the legacy generation under each batch's own writer turn.
+			if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
+				return err
+			}
+			for _, row := range rows {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`,
+					row.id, f.ID, f.Generation, row.name, row.raw, s.now().Unix(), row.digest); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
 		if errors.Is(err, errFeedGenerationMigrated) {
 			return nil
 		}
-		return err
-	}
-	if err := s.retainFeedRows(ctx, tx, f, rs); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func (s *Service) retainFeedRows(ctx context.Context, db interface {
-	ExecContext(context.Context, string, ...any) (sql.Result, error)
-}, f core.ReleaseFeed, rs []core.Release) error {
-	for _, r := range rs {
-		if r.ID == "" {
-			continue
-		}
-		if r.Info.Title == "" && r.Name != "" {
-			r.Info = releaseparse.Parse(r.Name)
-		}
-		name := releaseparse.NormalizeTitle(r.Info.Title)
-		if name == "" {
-			continue
-		}
-		raw, err := s.encode(r)
-		if err != nil {
-			return err
-		}
-		_, err = db.ExecContext(ctx, `INSERT INTO availability_feed_items(id,source_id,generation,match_title,payload,seen_at,policy_digest) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id,source_id) DO UPDATE SET generation=excluded.generation,match_title=excluded.match_title,payload=CASE WHEN availability_feed_items.policy_digest=excluded.policy_digest THEN availability_feed_items.payload ELSE excluded.payload END,seen_at=excluded.seen_at,policy_digest=excluded.policy_digest`, r.ID, f.ID, f.Generation, name, raw, s.now().Unix(), releasePolicyDigest(r))
 		if err != nil {
 			return err
 		}
