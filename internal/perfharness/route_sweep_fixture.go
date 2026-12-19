@@ -98,15 +98,29 @@ func discoverSweepPlexStudio(vars map[string]string, body []byte) {
 			Directory []struct{ Title, Key string }
 		}
 	}
+	// The popular movie detail discovery stores that movie's first studio
+	// here, query-escaped ("Sweep+Studio"). In the facet path a '+' is
+	// literal and names no studio, so it must never stand in for this key.
+	delete(vars, "studio")
 	if json.Unmarshal(body, &response) != nil {
 		return
 	}
+	named := len(response.MediaContainer.Directory) > 0
 	for _, studio := range response.MediaContainer.Directory {
 		if studio.Title == SweepStudio && studio.Key != "" {
 			// Percent-encoded spaces work in both the facet path and query.
 			vars["studio"] = url.PathEscape(studio.Key)
 			return
 		}
+		named = named && studio.Key != "" && studio.Key == studio.Title
+	}
+	// The directory lists only the 200 most-counted studios. Sweep Studio
+	// has the same 96 movies at both sizes. That ranks it near 60 in the 1×
+	// catalogue and past 500 in the 10× one, so it is listed only at 1×.
+	// When every listed studio is keyed by its name, Sweep Studio's key is
+	// its name too, and both sizes browse the same studio.
+	if named {
+		vars["studio"] = url.PathEscape(SweepStudio)
 	}
 }
 
