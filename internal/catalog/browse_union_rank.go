@@ -29,6 +29,9 @@ type titleUnionCountScope struct {
 type titleUnionSource struct {
 	core.TitleBrowseRank
 	partsOnly bool
+	// order, when set, is an ORDER BY over SQL's own columns that sorts its
+	// rows exactly as the union's sort_value order does, along an index.
+	order string
 }
 
 func newTitleUnionPlan(catalogue core.TitleBrowseRank, plugins []core.TitleBrowseRank) titleUnionPlan {
@@ -218,7 +221,11 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 			}
 			if len(plan.sources) > 1 || len(seeks) > 1 {
 				// The per-source indexes bound the inputs to the final merge.
-				source = "SELECT * FROM (" + source + order + " LIMIT ?) source_page"
+				sourceOrder := order
+				if rank.order != "" && exclude == "" && seek.where == "" {
+					sourceOrder = " ORDER BY " + rank.order
+				}
+				source = "SELECT * FROM (" + source + sourceOrder + " LIMIT ?) source_page"
 				args = append(args, prefix)
 			}
 			parts = append(parts, source)

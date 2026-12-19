@@ -41,6 +41,10 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 	var countScopes []titleUnionCountScope
 	types := make(map[core.MediaType]bool)
 	filterKeys := make([]string, 0, len(filters))
+	// rankWalk: every library reads only browsable, non-adult movies and
+	// series, so a popularity page can walk the rank's index (see
+	// cataloguePopularityRanks).
+	rankWalk := len(filters) > 0
 	for _, f := range filters {
 		if err := c.ensureCatalogueSources(ctx, f); err != nil {
 			return core.Page{}, err
@@ -64,6 +68,10 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		}
 		if n := len(f.Genres); n > 0 {
 			where = strings.Replace(where, genreExistsSQL(n), "t.key IN (SELECT g.key FROM catalog_genres g WHERE g.genre IN ("+placeholders(n)+"))", 1)
+		}
+		if f.Type != "" && f.Type != core.TypeMovie && f.Type != core.TypeShow ||
+			!strings.HasPrefix(where, rankWalkPrefix+" AND ") && where != rankWalkPrefix {
+			rankWalk = false
 		}
 		predicates = append(predicates, "("+where+")")
 		args = append(args, values...)
@@ -96,6 +104,9 @@ func (c *Catalog) browseTitleUnion(ctx context.Context, q core.BrowseQuery, filt
 		}
 		if q.Sort == core.SortAdded && catalogueRank.SQL != "" {
 			plan.nativeRanks = c.catalogueAddedRanks(q, where, args, filters, now)
+		}
+		if q.Sort == core.SortPopularity && catalogueRank.SQL != "" && rankWalk && c.rankReady.Load() && !q.SortLastViewed && len(q.SecondarySorts) == 0 {
+			plan.nativeRanks = c.cataloguePopularityRanks(q, where, args, filters)
 		}
 		if q.NoTotal {
 			// These pages carry no exact total. Keep them out of the shared
@@ -229,6 +240,44 @@ func (c *Catalog) catalogueTitleRank(q core.BrowseQuery, scope string, args []an
 		MembershipSQL:  "SELECT t.key AS rating_key" + scope,
 		MembershipArgs: membershipArgs,
 	}
+}
+
+// rankWalkPrefix opens a library predicate that admits only browsable,
+// non-adult titles: its first two conjuncts.
+const rankWalkPrefix = "t.browsable=1 AND t.adult=0"
+
+// cataloguePopularityRanks reads a popularity page from the rank, Ether's
+// popularity order (rank.go), as the single-library browse does. Popularity
+// left catalog_titles' indexes, so ordering the titles by
+// NULLIF(popularity,0) sorted every admitted title before LIMIT (about a
+// second for the first Emby movie page of a large library). Each type is
+// read as three index ranges of catalog_rank's (type, browsable, adult,
+// rk, key) index: rk<0, rk>0 and rk=0. Their sort values are
+// NULLIF(-rk,0), so the union's merge orders them exactly as it orders
+// NULLIF(popularity,0) (positive, negative, then unknown by key), and each
+// range stops after the page's prefix. Every library predicate still
+// applies to each row; counts keep using the catalogue source.
+func (c *Catalog) cataloguePopularityRanks(q core.BrowseQuery, where string, args []any, filters []core.Filter) []titleUnionSource {
+	walk, value := "r.rk ASC", "r.rk DESC" // rk is the negated popularity
+	if !q.Desc {
+		walk = value
+	}
+	var ranks []titleUnionSource
+	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		if !slices.ContainsFunc(filters, func(f core.Filter) bool { return f.Type == "" || f.Type == typ }) {
+			continue
+		}
+		scope := "SELECT r.key AS rating_key, NULLIF(-r.rk,0) AS sort_value, t.sort_title FROM catalog_rank r" + c.orderedJoin() +
+			"catalog_titles t ON t.key=r.key" + where + " AND t.type='" + string(typ) + "' AND r.type='" + string(typ) + "' AND r.browsable=1 AND r.adult=0 AND "
+		for _, part := range []struct{ cond, order string }{
+			{"r.rk<0", walk + ", r.key ASC"},
+			{"r.rk>0", walk + ", r.key ASC"},
+			{"r.rk=0", "r.key ASC"},
+		} {
+			ranks = append(ranks, titleUnionSource{TitleBrowseRank: core.TitleBrowseRank{SQL: scope + part.cond, Args: slices.Clone(args)}, order: part.order})
+		}
+	}
+	return ranks
 }
 
 func (c *Catalog) catalogueAddedRanks(q core.BrowseQuery, where string, args []any, filters []core.Filter, now time.Time) []titleUnionSource {
