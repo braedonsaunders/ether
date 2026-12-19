@@ -797,6 +797,9 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 	if scope, ok := core.LibraryVisibilityScope(ctx); ok && localLibrarySource(scope) != "" {
 		return c.LocalLibraryTitles(ctx, core.Filter{Type: core.TypeShow, CatalogueSources: scope.CatalogueSources}, keys)
 	}
+	if publishedMetadata(ctx) {
+		return c.publishedShowParents(ctx, keys)
+	}
 	out := make(map[core.RatingKey]core.Title, len(keys))
 	if len(keys) == 0 {
 		return out, nil
@@ -919,6 +922,45 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 		}
 	}
 	return out, nil
+}
+
+// publishedShowParents preserves Get's pin and owned-title exceptions
+// without turning ordinary cache or visibility misses into per-show reads.
+func (c *Catalog) publishedShowParents(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	titles, err := c.cachedProjectedTitles(ctx, keys, func(t *core.Title) bool { return t.Type == core.TypeShow && !t.Adult })
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range keys {
+		if _, ok := titles[key]; !ok && key.Kind() == core.KindShow {
+			if title, ok := c.summaryTitle(key); ok && c.visibleTitleAt(ctx, &title) {
+				titles[key] = title
+			}
+		}
+	}
+	var gated []core.RatingKey
+	for _, title := range titles {
+		if !c.visibleTitleAt(ctx, &title) {
+			gated = append(gated, title.Key)
+		}
+	}
+	if len(gated) == 0 {
+		return titles, nil
+	}
+	owned, err := c.ArrLibraryDownloadedMany(ctx, gated)
+	if err != nil {
+		return nil, err
+	}
+	pinned, err := c.pinnedShows(ctx, uniqueRatingKeys(gated))
+	if err != nil {
+		return nil, err
+	}
+	for key, title := range titles {
+		if !c.visibleTitleAt(ctx, &title) && !owned[title.Key] && !pinned[title.Key] {
+			delete(titles, key)
+		}
+	}
+	return titles, nil
 }
 
 // ResolveStoredShowParents reads the parent facts of stored browse rows.

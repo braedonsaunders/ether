@@ -1338,83 +1338,6 @@ func (c *Catalog) ShowEpisodeListReady(ctx context.Context, key core.RatingKey) 
 	return ready, err
 }
 
-func (c *Catalog) canonicalShowEpisodeList(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	ready, hasEpisodes, _, discoverSpecials, err := c.showEpisodeListState(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if ready {
-		if hasEpisodes || discoverSpecials {
-			c.loadSeasonsLater(ctx, key.TMDB(), nil)
-		}
-		return c.storedShowEpisodes(ctx, key)
-	}
-	if noReadWait(ctx) && !core.CompleteEpisodeList(ctx, key) {
-		running, loadErr := c.loadSeasonsLater(ctx, key.TMDB(), nil)
-		if running || errors.Is(loadErr, core.ErrDetailPending) {
-			return c.pendingCanonicalEpisodes(ctx, key)
-		}
-		// Discovery can finish between the state query and admission.
-		ready, hasEpisodes, _, _, err := c.showEpisodeListState(ctx, key)
-		if err != nil {
-			return nil, err
-		}
-		if ready {
-			return c.storedShowEpisodes(ctx, key)
-		}
-		if hasEpisodes {
-			core.ReportPendingEpisodeList(ctx, key)
-			return c.storedShowEpisodes(ctx, key)
-		}
-		if loadErr != nil {
-			return nil, loadErr
-		}
-		return nil, core.ErrNotAvailable
-	}
-	seasons, err := c.scanTitleKeys(ctx, `SELECT `+titleCols+c.indexedSeasonSummaries()+
-		` AND released_ts<=? AND season>=0 AND season<1000 AND child_count>0 ORDER BY season`, int64(key), c.now().Unix())
-	if err != nil {
-		return nil, err
-	}
-	var fillErr error
-	if len(seasons) > 0 {
-		_, fillErr = c.loadSeasons(ctx, key.TMDB(), seasons)
-	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if errors.Is(fillErr, context.Canceled) {
-		return nil, fillErr
-	}
-	ready, hasEpisodes, summaryOnly, _, err := c.showEpisodeListState(ctx, key)
-	if err != nil {
-		return nil, err
-	}
-	if ready {
-		return c.storedShowEpisodes(ctx, key)
-	}
-	if errors.Is(fillErr, core.ErrDetailPending) {
-		return c.pendingCanonicalEpisodes(ctx, key)
-	}
-	// A listed show can still be waiting for its first season summaries.
-	// Legacy clients can display its page with an empty, pending episode list.
-	awaitingSeasonSummaries := summaryOnly && len(seasons) == 0
-	if (hasEpisodes || awaitingSeasonSummaries) && core.ReportPendingEpisodeList(ctx, key) {
-		return c.storedShowEpisodes(ctx, key)
-	}
-	if fillErr != nil {
-		return nil, fillErr
-	}
-	return nil, core.ErrNotAvailable
-}
-
-func (c *Catalog) pendingCanonicalEpisodes(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	if core.ReportPendingEpisodeList(ctx, key) {
-		return c.storedShowEpisodes(ctx, key)
-	}
-	return nil, showEpisodesPending(ctx, key)
-}
-
 func (c *Catalog) reportIncompleteShowEpisodes(ctx context.Context, key core.RatingKey) error {
 	if key.Allocated() {
 		return nil
@@ -1424,24 +1347,6 @@ func (c *Catalog) reportIncompleteShowEpisodes(ctx context.Context, key core.Rat
 		core.ReportPendingEpisodeList(ctx, key)
 	}
 	return err
-}
-
-func showEpisodesPending(ctx context.Context, key core.RatingKey) error {
-	if core.CompleteEpisodeList(ctx, key) {
-		return errors.Join(core.ErrNotAvailable, core.ErrDetailPending)
-	}
-	return core.ErrDetailPending
-}
-
-// Read all canonical episodes, including Specials and episodes whose older
-// mirror has no season row. queryTitles applies the regular release gates.
-func (c *Catalog) storedShowEpisodes(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
-	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+
-		` WHERE type='episode' AND show_key=? AND `+canonicalEpisode("catalog_titles")+` ORDER BY season ASC, episode ASC`, key)
-	if items == nil && err == nil {
-		items = []core.Title{}
-	}
-	return items, err
 }
 
 // seasonLoads bounds a show's concurrent season fetches.

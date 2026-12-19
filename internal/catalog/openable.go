@@ -131,7 +131,22 @@ func (c *Catalog) pinnedSeasonKeys(ctx context.Context, show *core.Title, order 
 		return nil, nil
 	}
 	scope, args := episodeScope([]core.RatingKey{show.Key}, map[core.RatingKey]showOrder{show.Key: c.showOrder(*show, order)})
-	rows, err := c.db.QueryContext(ctx, scope+`SELECT DISTINCT e.season_key FROM scoped_episodes e
+	return c.pinnedEpisodeParents(ctx, scope, args, "e.season_key")
+}
+
+func (c *Catalog) pinnedShows(ctx context.Context, shows []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if c.playbackPins.Load() == nil || len(shows) == 0 {
+		return nil, nil
+	}
+	scope, args, err := c.currentEpisodeScope(ctx, shows)
+	if err != nil {
+		return nil, err
+	}
+	return c.pinnedEpisodeParents(ctx, scope, args, "e.show_key")
+}
+
+func (c *Catalog) pinnedEpisodeParents(ctx context.Context, scope string, args []any, parent string) (map[core.RatingKey]bool, error) {
+	rows, err := c.metadataReader(ctx).QueryContext(ctx, scope+`SELECT DISTINCT `+parent+` FROM scoped_episodes e
  JOIN resolver_pins p ON p.rating_key=e.key JOIN catalog_titles t ON t.key=e.key WHERE t.adult=0`, args...)
 	if err != nil {
 		return nil, err
