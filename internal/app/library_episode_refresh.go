@@ -144,6 +144,7 @@ func (a *App) wireLibraryEpisodeOrders(ctx context.Context, initial config.Confi
 		return a.catalog.RecordOrderPolicyChange(ctx, tx, filters...)
 	})
 	a.libraries.SetOrderPolicyChangeHook(a.catalog.WakeOrderPublication)
+	a.catalog.SetLibrariesChooseOrder(a.libraries.NamesMetadataSource)
 	last := initial
 	a.cfg.Subscribe(func(next config.Config) {
 		prior := last

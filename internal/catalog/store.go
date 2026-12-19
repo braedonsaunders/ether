@@ -1656,10 +1656,19 @@ func (c *Catalog) upsertTxAt(ctx context.Context, items []upsertItem, at time.Ti
 			// asks for, and no more: the job reads a provider only for a show
 			// whose selection has to move. TMDB's change feed is the one sync
 			// that names shows whose own data changed.
-			if err := c.recordOrderPublication(ctx, tx, orderShows, core.MetadataRefreshRequested(ctx)); err != nil {
-				return err
+			refresh := core.MetadataRefreshRequested(ctx)
+			record := refresh
+			if !record {
+				if record, err = c.summaryMovesOrder(ctx, tx); err != nil {
+					return err
+				}
 			}
-			queuedOrder = true
+			if record {
+				if err := c.recordOrderPublication(ctx, tx, orderShows, refresh); err != nil {
+					return err
+				}
+				queuedOrder = true
+			}
 		}
 		aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
 		if err != nil {

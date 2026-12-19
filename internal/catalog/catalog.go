@@ -277,6 +277,9 @@ type Catalog struct {
 	episodeGroupMappingLoader atomic.Pointer[metadataGroupMappingLoader]
 	// savedOrderGroups refreshes the episode groups viewers saved for a show.
 	savedOrderGroups atomic.Pointer[func(context.Context, core.RatingKey) error]
+	// librariesChooseOrder reports whether any library selects an episode
+	// order of its own (order_publication_jobs.go).
+	librariesChooseOrder atomic.Pointer[func(context.Context, *sql.Tx) (bool, error)]
 
 	startupContext           context.Context
 	metadataSources          *core.MetadataSources

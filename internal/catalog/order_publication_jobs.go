@@ -155,6 +155,33 @@ func (c *Catalog) RecordOrderMembership(ctx context.Context, tx *sql.Tx, keys ..
 	return c.recordOrderPublication(ctx, tx, keys, false)
 }
 
+// SetLibrariesChooseOrder installs the test of whether any library selects
+// an episode order of its own. It runs inside the write that asks.
+func (c *Catalog) SetLibrariesChooseOrder(choose func(context.Context, *sql.Tx) (bool, error)) {
+	if choose == nil {
+		c.librariesChooseOrder.Store(nil)
+		return
+	}
+	c.librariesChooseOrder.Store(&choose)
+}
+
+// summaryMovesOrder reports whether a change to a TMDB show's summary can
+// change the order its policy asks for. A summary can only move the show
+// between libraries. While no library selects an order and TMDB's own is the
+// server's first choice, that chooses nothing, and a show new to the
+// catalogue is already read in the order it would be given: there is no job
+// to record.
+func (c *Catalog) summaryMovesOrder(ctx context.Context, tx *sql.Tx) (bool, error) {
+	choose := c.librariesChooseOrder.Load()
+	if choose == nil {
+		return true, nil
+	}
+	if first := c.orderCandidates(core.EpisodeOrder{}, core.EpisodeOrder{}); len(first) == 0 || first[0] != tmdbAired {
+		return true, nil
+	}
+	return (*choose)(ctx, tx)
+}
+
 type orderJobWriter interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
 }

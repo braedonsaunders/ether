@@ -43,19 +43,23 @@ func (s *Service) recordOrderLibrary(ctx context.Context, tx *sql.Tx, id core.Li
 		return nil
 	}
 	if old.MetadataSource == "" && next.MetadataSource == "" {
-		// A library selects an order only by naming a provider. While none
-		// does, every show follows the server's own setup, and a library's
-		// members, position and visibility choose nothing.
-		var named int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM libraries
- WHERE deleted=0 AND metadata_source<>'' LIMIT 1) named`).Scan(&named); err != nil {
+		named, err := s.NamesMetadataSource(ctx, tx)
+		if err != nil || !named {
 			return err
-		}
-		if named == 0 {
-			return nil
 		}
 	}
 	return s.orderPolicyWriter(ctx, tx, old, next)
+}
+
+// NamesMetadataSource reports whether any library asks for a metadata
+// provider of its own. A library selects an episode order only by naming
+// one. While none does, every show follows the server's own setup, and a
+// library's members, position and visibility choose nothing.
+func (s *Service) NamesMetadataSource(ctx context.Context, tx *sql.Tx) (bool, error) {
+	var named int
+	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM libraries
+ WHERE deleted=0 AND metadata_source<>'' LIMIT 1) named`).Scan(&named)
+	return named != 0, err
 }
 
 // OrderPolicyEdit brackets an edit that another component makes to a
