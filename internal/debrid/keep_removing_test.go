@@ -75,10 +75,14 @@ func claimRemoveState(t *testing.T, db *sql.DB, id string) (state string, remove
 // A removing record is decided only once the cleanup timeout and its
 // margin have passed since its stamp, by the clock given (the database's),
 // and then by one by-id lookup of its own item: gone settles it removed,
-// present with its hash settles it kept and reports it as a leftover,
-// anything else leaves it removing and tries again after a backoff. A
-// record of another installation, another account or another kind, or not
-// removing, is never asked about. No delete is ever sent.
+// present with its hash settles it kept and reports it as a leftover. A
+// record that can never be decided ends too, kept and reported with its
+// reason: its provider is no longer configured with its account and kind,
+// its kind or provider has no lookup, its id now names another hash (the
+// original is not claimed present), or the provider cannot address its
+// id. Anything else (a failure, a throttle, an unreadable answer) leaves
+// it removing and tries again after a backoff. A record of another
+// installation, or not removing, is never read. No delete is ever sent.
 func TestKeepRemovalRecovery(t *testing.T) {
 	db := store.OpenTest(t)
 	other := strings.Repeat("cd", 20)
@@ -123,6 +127,8 @@ func TestKeepRemovalRecovery(t *testing.T) {
 		{"g-other-kind", func(c *removingClaim) { c.kind = config.DebridTorBox }},
 		{"h-unconfigured", func(c *removingClaim) { c.provider = "gone-provider" }},
 		{"i-no-lookup", func(c *removingClaim) { c.itemKind = itemTransfer }},
+		{"n-bad-id", func(c *removingClaim) { c.item = "." }},
+		{"o-queue-on-rd", func(c *removingClaim) { c.itemKind = itemQueued }},
 	} {
 		r := rd(c.id, "6", old)
 		c.set(&r)
@@ -145,15 +151,29 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/2 GET /torrents/info/3 GET /torrents/info/4 GET /torrents/info/5]" {
 		t.Fatalf("requests %v", got)
 	}
-	if page.Removed != 1 || len(page.Leftovers) != 1 || page.Next != "" {
+	if page.Removed != 1 || page.Next != "" {
 		t.Fatalf("page %+v", page)
 	}
-	if l := page.Leftovers[0]; l != (KeepLeftover{ClaimID: "c-present", ProviderID: "rd", CredentialFP: acct, InfoHash: testHash, ItemID: "3", State: ObservedFinished}) {
-		t.Fatalf("leftover %+v", l)
+	leftover := func(claim, provider, account, item string, state ObservedState, why KeepLeftoverReason) KeepLeftover {
+		return KeepLeftover{ClaimID: claim, ProviderID: provider, CredentialFP: account, InfoHash: testHash, ItemID: item, State: state, Reason: why}
 	}
-	want := map[string]string{"a-young": removeStarting, "b-gone": "removed", "c-present": removeKept, "d-other-hash": removeStarting,
-		"e-unknown": removeStarting, "f-other-account": removeStarting, "g-other-kind": removeStarting, "h-unconfigured": removeStarting,
-		"i-no-lookup": removeStarting, "j-other-install": removeStarting, "k-kept": removeKept, "l-due": removeDue}
+	wantLeftovers := []KeepLeftover{
+		leftover("c-present", "rd", acct, "3", ObservedFinished, KeepLeftoverPresent),
+		leftover("d-other-hash", "rd", acct, "4", ObservedUnknown, KeepLeftoverOtherItem),
+		leftover("f-other-account", "rd", "another", "6", ObservedUnknown, KeepLeftoverNoAccount),
+		leftover("g-other-kind", "rd", acct, "6", ObservedUnknown, KeepLeftoverNoAccount),
+		leftover("h-unconfigured", "gone-provider", acct, "6", ObservedUnknown, KeepLeftoverNoAccount),
+		leftover("i-no-lookup", "rd", acct, "6", ObservedUnknown, KeepLeftoverNoLookup),
+		leftover("n-bad-id", "rd", acct, ".", ObservedUnknown, KeepLeftoverBadID),
+		leftover("o-queue-on-rd", "rd", acct, "", ObservedUnknown, KeepLeftoverNoLookup),
+	}
+	if fmt.Sprint(page.Leftovers) != fmt.Sprint(wantLeftovers) {
+		t.Fatalf("leftovers\n%+v\nwant\n%+v", page.Leftovers, wantLeftovers)
+	}
+	want := map[string]string{"a-young": removeStarting, "b-gone": "removed", "c-present": removeKept, "d-other-hash": removeKept,
+		"e-unknown": removeStarting, "f-other-account": removeKept, "g-other-kind": removeKept, "h-unconfigured": removeKept,
+		"i-no-lookup": removeKept, "n-bad-id": removeKept, "o-queue-on-rd": removeKept,
+		"j-other-install": removeStarting, "k-kept": removeKept, "l-due": removeDue}
 	for id, w := range want {
 		if got, _, _ := claimRemoveState(t, db, id); got != w {
 			t.Errorf("%s: remove_state %q, want %q", id, got, w)
@@ -168,7 +188,7 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	}
 	// What adoption reads follows: the kept item may be adopted, the
 	// removed and the undecided ones may not.
-	for item, started := range map[string]bool{"1": true, "2": true, "3": false, "5": true} {
+	for item, started := range map[string]bool{"1": true, "2": true, "3": false, "4": false, "5": true} {
 		if got, err := s.RemovalStarted(t.Context(), acct, item); err != nil || got != started {
 			t.Errorf("RemovalStarted(%s) = %v, %v; want %v", item, got, err, started)
 		}
@@ -189,7 +209,7 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/4 GET /torrents/info/5]" {
+	if got := requests(); fmt.Sprint(got) != "[GET /torrents/info/5]" {
 		t.Fatalf("requests after the backoff %v", got)
 	}
 	if wantNext := now.Add(2 * time.Second); !page.NextAt.Equal(wantNext) {

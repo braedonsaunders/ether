@@ -50,27 +50,53 @@ const (
 // KeepRemovalPage is one page of removing records RecoverKeepRemovals worked.
 type KeepRemovalPage struct {
 	Removed   int            // settled removed: the provider no longer has the item
-	Leftovers []KeepLeftover // settled kept: the item is still on the account
+	Leftovers []KeepLeftover // settled kept, each with its reason
 	Next      string         // the cursor of the next page; "" after the last
 	// NextAt is the earliest moment, on the clock given, at which a record
 	// this page left removing may be decided; zero when it left none.
 	NextAt time.Time
 }
 
-// KeepLeftover is an item a removal began on that the provider still holds.
+// KeepLeftover is a removing record settled kept: the item may still be on
+// the account, for Reason. State is the provider's state of the item only
+// when Reason is KeepLeftoverPresent.
 type KeepLeftover struct {
 	ClaimID, ProviderID, CredentialFP, InfoHash, ItemID string
 	State                                               ObservedState
+	Reason                                              KeepLeftoverReason
 }
+
+// KeepLeftoverReason is why a removing record was settled kept. Every
+// reason but Present is one no later lookup can change, so the record ends
+// instead of being looked up for ever.
+type KeepLeftoverReason uint8
+
+const (
+	// KeepLeftoverPresent: the provider still holds the item under the
+	// record's id and hash.
+	KeepLeftoverPresent KeepLeftoverReason = iota
+	// KeepLeftoverNoAccount: the record's provider is no longer configured
+	// (or not active) with the record's account and kind.
+	KeepLeftoverNoAccount
+	// KeepLeftoverNoLookup: the record's item kind, or its provider, has no
+	// by-id lookup.
+	KeepLeftoverNoLookup
+	// KeepLeftoverOtherItem: the record's id now names an item with another
+	// hash. Nothing is claimed about the original item.
+	KeepLeftoverOtherItem
+	// KeepLeftoverBadID: the provider cannot address the record's id.
+	KeepLeftoverBadID
+)
 
 // RecoverKeepRemovals works one page, of at most limit records after the
 // claim id after, of this installation's removing records, for the leader.
 // clock must be the database clock. A record is decided only once
 // keepRemovingAge has passed since its stamp, and then by one by-id lookup
 // of its own item on its own account: gone settles it removed; present
-// with the record's hash settles it kept and reports it as a leftover; any
-// other answer, or a provider that is no longer the record's account and
-// kind, leaves it removing and writes its next lookup time on the row
+// with the record's hash, or an answer no lookup can change
+// (keepRemovingOutcome), settles it kept and reports it as a leftover with
+// its reason; any other answer leaves it removing and writes its next
+// lookup time on the row
 // (keepRemovingBackoff later); a record is due at the later of its stamp
 // plus keepRemovingAge and that time. A failed write is an error. It never
 // sends a delete and never asks about another item.
@@ -119,21 +145,26 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 		if r.itemKind == itemQueued {
 			kind, id = ObservedQueue, r.alt
 		}
-		res := KeepLookup{Answer: KeepUnsupported}
+		res := KeepLookup{Answer: KeepUnsupported, Err: ErrUnsupported}
 		switch e := s.entryByID(r.provider); {
 		case e == nil || e.config().Kind != r.kind:
 			res = KeepLookup{Err: errKeepLookupAccount}
 		case r.itemKind == itemTorrent || r.itemKind == itemQueued:
 			res = s.LookupKeepItem(ctx, r.provider, r.account, kind, id)
 		}
-		if res.Answer == KeepGone || res.Answer == KeepPresent && strings.EqualFold(res.Hash, r.hash) {
-			changed, err := s.settleRemoving(ctx, r.claim, r.started, res.Answer == KeepGone, now)
+		gone, why, final := keepRemovingOutcome(res, r.hash)
+		if final {
+			changed, err := s.settleRemoving(ctx, r.claim, r.started, gone, now)
 			if err == nil {
 				switch {
-				case changed && res.Answer == KeepGone:
+				case changed && gone:
 					page.Removed++
 				case changed:
-					page.Leftovers = append(page.Leftovers, KeepLeftover{r.claim, r.provider, r.account, strings.ToLower(r.hash), id, res.State})
+					l := KeepLeftover{ClaimID: r.claim, ProviderID: r.provider, CredentialFP: r.account, InfoHash: strings.ToLower(r.hash), ItemID: id, Reason: why}
+					if why == KeepLeftoverPresent {
+						l.State = res.State
+					}
+					page.Leftovers = append(page.Leftovers, l)
 				}
 				continue
 			}
@@ -145,6 +176,31 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 		page.NextAt = earliest(page.NextAt, next)
 	}
 	return page, nil
+}
+
+// keepRemovingOutcome is the one rule that ends a removing record from its
+// lookup: gone settles it removed; the same id with the record's hash, or
+// an answer no later lookup can change (the account or kind no longer
+// configured, no lookup for the kind or provider, the id now naming
+// another hash, an id the provider cannot address) settles it kept, for
+// why. Anything else (transport, throttle, a temporary refusal, an answer
+// that does not name the item) is not final: the record stays removing.
+func keepRemovingOutcome(res KeepLookup, hash string) (gone bool, why KeepLeftoverReason, final bool) {
+	switch {
+	case res.Answer == KeepGone:
+		return true, 0, true
+	case res.Answer == KeepPresent && strings.EqualFold(res.Hash, hash):
+		return false, KeepLeftoverPresent, true
+	case res.Answer == KeepPresent:
+		return false, KeepLeftoverOtherItem, true
+	case res.Answer == KeepUnsupported:
+		return false, KeepLeftoverNoLookup, true
+	case errors.Is(res.Err, errKeepLookupAccount):
+		return false, KeepLeftoverNoAccount, true
+	case errors.Is(res.Err, errKeepLookupID):
+		return false, KeepLeftoverBadID, true
+	}
+	return false, 0, false
 }
 
 // writeRemovingLookup writes when claim's record, which a lookup left
