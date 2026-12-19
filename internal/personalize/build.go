@@ -1443,8 +1443,11 @@ type publishedHomeRows interface {
 	HomeRowsFor(context.Context, *core.User, core.HubContext) ([]core.CollectionRow, error)
 }
 
-// Fill cold Designer rows from the collection's own stored membership.
-// Keep the asynchronously published layout snapshot for expensive sources.
+// Fill cold Designer rows from what the collection host already holds: a
+// collection's stored membership, or a plugin list row's kept list (the
+// host serves the titles it last read and never waits on the plugin or
+// add-on). Either read is bounded by the row's own length, not the library.
+// Seasonal templates keep the asynchronously published layout snapshot.
 func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc core.HubContext, placed []string, rows []core.CollectionRow, scopes map[string]core.CollectionRowScopes) ([]core.CollectionRow, bool) {
 	if len(rows) == len(placed) {
 		return rows, false
@@ -1477,7 +1480,7 @@ func (e *Engine) fillPublishedOwnerRows(ctx context.Context, user *core.User, hc
 			result = append(result, row)
 			continue
 		}
-		if !indexed || strings.HasPrefix(id, seasonalTemplateRef) || strings.HasPrefix(id, "plugin:") {
+		if !indexed || strings.HasPrefix(id, seasonalTemplateRef) {
 			continue
 		}
 		read := ctx

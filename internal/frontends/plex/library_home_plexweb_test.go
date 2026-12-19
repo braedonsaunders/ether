@@ -268,15 +268,26 @@ func TestPlexWebAndWindowsCuratedLibraryHomeScreenRows(t *testing.T) {
 	webHeaders := []string{"Accept", "application/json", "X-Plex-Token", ownerToken, "X-Plex-Product", "Plex Web", "X-Plex-Platform", "Chrome"}
 	winHeaders := []string{"Accept", "application/json", "X-Plex-Token", ownerToken, "X-Plex-Product", "Plex for Windows", "X-Plex-Platform", "Windows"}
 
+	// drainOwnerRows waits until every owner-row publication the engine has
+	// started (one per page and viewer scope) has finished. Owner rows from
+	// a LayoutRow-only host are read in the background and a Home read never
+	// waits for them, so a single LayoutVersion advance only proves that the
+	// FIRST publication landed, not the one a later page depends on.
+	drainOwnerRows := func() {
+		for idle := engine.BackgroundIdle(); idle != nil; idle = engine.BackgroundIdle() {
+			engine.FlushDebounced()
+			<-idle
+		}
+	}
+
 	// Trigger initial cold load while gated (primes HomeCache before ownerRows lands).
 	_ = f.get(t, "/hubs/promoted?contentDirectoryID=2&includeMeta=1&count=12", webHeaders...)
 	verBefore := engine.LayoutVersion()
 	close(gate)
 
-	// Wait for background fetchOwnerRows to bump LayoutVersion without wall-clock assertions.
-	for i := 0; i < 500 && engine.LayoutVersion() == verBefore; i++ {
-		time.Sleep(2 * time.Millisecond)
-	}
+	// The released publication must bump LayoutVersion, which retires the
+	// HomeCache response built before it.
+	drainOwnerRows()
 	if engine.LayoutVersion() == verBefore {
 		t.Fatal("LayoutVersion did not advance when async fetchOwnerRows completed")
 	}
@@ -355,7 +366,16 @@ func TestPlexWebAndWindowsCuratedLibraryHomeScreenRows(t *testing.T) {
 	// Apple TV pinned single-directory Home must still render the Home page (3 rows)
 	// and resolve the Home-scoped encoded plugin hub key even when emittedHubs is cold.
 	appleTVHeaders := []string{"Accept", "application/json", "X-Plex-Token", ownerToken, "X-Plex-Product", "Plex for Apple TV", "X-Plex-Platform", "tvOS"}
-	appleHubs := readHubs(t, "/hubs/promoted?contentDirectoryID=2&pinnedContentDirectoryID=2&excludeContinueWatching=1&includeMeta=1&count=12", appleTVHeaders)
+	applePath := "/hubs/promoted?contentDirectoryID=2&pinnedContentDirectoryID=2&excludeContinueWatching=1&includeMeta=1&count=12"
+	// The Home page's owner rows are a different publication from the TV
+	// library page's above. This fixture's collections expose only LayoutRow
+	// (no stored membership reader), so the engine reads them in the
+	// background and Home never waits. Open Home once, let that publication
+	// land (its LayoutVersion bump retires the cached response), and assert
+	// on the published Home.
+	_ = readHubs(t, applePath, appleTVHeaders)
+	drainOwnerRows()
+	appleHubs := readHubs(t, applePath, appleTVHeaders)
 	var appleTitles []string
 	var scopedPluginHub *model.Hub
 	for i := range appleHubs {
