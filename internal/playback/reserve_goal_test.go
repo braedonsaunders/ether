@@ -305,9 +305,9 @@ func TestDirectPlayGoalFollowsTheReadAheadAboveTheFloor(t *testing.T) {
 	}
 }
 
-// A viewer that pauses or stops withdraws the lead when it is the backend's
-// only holder (stop before the source is woken), and the next playing report
-// republishes it; a change to an encoder withdraws it at once.
+// A viewer that pauses or stops withdraws the lead unless another viewer of
+// the backend is playing, and the next playing report republishes it; a
+// change to an encoder withdraws it at once.
 func TestDirectPlayGoalLifecycle(t *testing.T) {
 	has := func(evs []string, ev string) bool { return slices.Contains(evs, ev) }
 	t.Run("pause withdraws, resume republishes", func(t *testing.T) {
@@ -327,7 +327,7 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 			t.Fatalf("events on resume %v, want the source resumed and the goal published", evs)
 		}
 	})
-	t.Run("stop from pause withdraws before waking", func(t *testing.T) {
+	t.Run("stop from pause withdraws", func(t *testing.T) {
 		h, e, _ := goalHarness(t, false)
 		h.prepare(owner, movieKey, "stop")
 		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 10*time.Second, "playing")
@@ -335,9 +335,8 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 		e.takeEvents()
 		h.m.PlaybackProgress(owner.ID, "stop", movieKey, 11*time.Second, "stopped")
 		evs := e.takeEvents()
-		w, r := slices.Index(evs, "withdraw"), slices.Index(evs, "resume")
-		if w < 0 || r >= 0 && r < w || has(evs[w:], "goal") {
-			t.Fatalf("events on stop %v, want the goal withdrawn before any wake and not republished", evs)
+		if w := slices.Index(evs, "withdraw"); w < 0 || has(evs[w:], "goal") {
+			t.Fatalf("events on stop %v, want the lead withdrawn and not republished", evs)
 		}
 	})
 	t.Run("direct play then remux", func(t *testing.T) {

@@ -198,17 +198,6 @@ func (m *Manager) openShared(ctx context.Context, res *core.Resolution) (core.Me
 	}
 }
 
-// sharedWithOthers reports whether another holder shares g's backend.
-func (g *generation) sharedWithOthers() bool {
-	ss, ok := g.share.(*sharedSource)
-	if !ok || ss.hold == nil {
-		return false
-	}
-	ss.m.sharedMu.Lock()
-	defer ss.m.sharedMu.Unlock()
-	return ss.hold.refs > 1
-}
-
 // quarantineShared stops a new open from joining src once its last holder has
 // detached. The holder still closes src. Another live session keeps sharing.
 func (m *Manager) quarantineShared(src core.MediaSource) {

@@ -88,6 +88,12 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if state != "playing" {
 		if state == "paused" || state == "stopped" {
 			s.reserve.stop()
+			// The lead stays while another viewer of the backend plays.
+			if g := s.current(); g != nil {
+				if playing, _ := m.backendUse(s, g.src); !playing {
+					withdrawReadAheadLead(g.src)
+				}
+			}
 		}
 		return
 	}
@@ -124,7 +130,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if info.Duration <= 0 {
 		return
 	}
-	if m.publishReadAheadLead(g, info.Duration, position, cfg.PlaybackReadAhead()) {
+	if m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead()) {
 		s.reserve.stop()
 		return
 	}
@@ -254,33 +260,30 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // session on the backend, this one included, is not direct play, no lead is
 // published (the change that ended it withdrew it) and the reserve applies
 // as before.
-func (m *Manager) publishReadAheadLead(g *generation, duration, position, readAhead time.Duration) bool {
+func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) bool {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
-	if !ok || m.encoderHolds(g.src) {
+	if _, encoder := m.backendUse(s, g.src); !ok || encoder {
 		return false
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
 	return setter.SetReadAheadLead(end - from)
 }
 
-func directPlay(s *session) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.decision == "" || s.decision == core.DecisionDirectPlay
-}
-
-// encoderHolds reports whether a session reading src is not direct play.
-// The sessions' decisions are in memory.
-func (m *Manager) encoderHolds(src core.MediaSource) bool {
+// backendUse reports, from the sessions in memory reading src, whether one
+// other than s is playing, and whether one (s included) is not direct play.
+func (m *Manager) backendUse(s *session, src core.MediaSource) (othersPlaying, encoder bool) {
 	m.mu.Lock()
 	sessions := slices.Collect(maps.Values(m.sessions))
 	m.mu.Unlock()
 	for _, o := range sessions {
-		if g := o.current(); g != nil && g.src == src && !directPlay(o) {
-			return true
+		o.mu.Lock()
+		if o.cur != nil && o.cur.src == src {
+			encoder = encoder || o.decision != "" && o.decision != core.DecisionDirectPlay
+			othersPlaying = othersPlaying || o != s && o.viewerState == "playing"
 		}
+		o.mu.Unlock()
 	}
-	return false
+	return othersPlaying, encoder
 }
 
 // directPlayGoal is a direct-play lead of target as source bytes: from the
