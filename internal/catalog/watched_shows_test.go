@@ -232,8 +232,13 @@ func TestBrowseUnwatchedShowsUseEpisodeLeaves(t *testing.T) {
 		t.Fatalf("expected show with newly aired episode to return to Unwatched: total=%d items=%v", afterAir.Total, keySet(afterAir.Items))
 	}
 
-	// Verify SQLite query plan materializes the watched-shows subquery once
-	// instead of correlating an episode walk per show.
+	// Unwatched-series filtering on SQLite must stay bounded by the series
+	// the read visits, never by the viewer's history: every read of the
+	// watched-series test (aliases ws*) is an indexed seek keyed by the
+	// visited series, inside a subquery correlated to it, with no
+	// temporary B-tree and no scan. Nothing may materialize the viewer's
+	// watch rows into a list first (the old NOT IN form grouped and sorted
+	// every played episode before the first row).
 	if store.DialectOf(c.db) == store.SQLite {
 		where, args, err := c.browseWhere(core.Filter{
 			Type:  core.TypeShow,
@@ -242,30 +247,139 @@ func TestBrowseUnwatchedShowsUseEpisodeLeaves(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		rows, err := c.db.QueryContext(ctx, `EXPLAIN QUERY PLAN SELECT t.key FROM catalog_titles t WHERE `+where+` ORDER BY t.sort_title ASC, t.key ASC LIMIT 50`, args...)
-		if err != nil {
+		assertWatchedShowSeeksBounded(t, c, `EXPLAIN QUERY PLAN SELECT t.key FROM catalog_titles t WHERE `+where+` ORDER BY t.sort_title ASC, t.key ASC LIMIT 50`, args)
+	}
+}
+
+// assertWatchedShowSeeksBounded checks an SQLite plan that applies
+// watchedShowRowSQL: see TestBrowseUnwatchedShowsUseEpisodeLeaves.
+func assertWatchedShowSeeksBounded(t *testing.T, c *Catalog, explain string, args []any) {
+	t.Helper()
+	rows, err := c.db.QueryContext(context.Background(), explain, args...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	type planNode struct {
+		parent int
+		detail string
+	}
+	nodes := map[int]planNode{}
+	var order []int
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
 			t.Fatal(err)
 		}
-		defer rows.Close()
-		var plan strings.Builder
-		for rows.Next() {
-			var id, parent, notused int
-			var detail string
-			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-				t.Fatal(err)
+		nodes[id] = planNode{parent: parent, detail: detail}
+		order = append(order, id)
+		plan.WriteString(detail)
+		plan.WriteByte('\n')
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	planStr := plan.String()
+	ancestors := func(id int) []string {
+		var out []string
+		for p := nodes[id].parent; p != 0; p = nodes[p].parent {
+			n, ok := nodes[p]
+			if !ok {
+				break
 			}
-			plan.WriteString(detail)
-			plan.WriteByte('\n')
+			out = append(out, n.detail)
 		}
-		planStr := plan.String()
-		if !strings.Contains(planStr, "LIST SUBQUERY") {
-			t.Fatalf("expected watched shows to materialize as a one-shot LIST SUBQUERY, got:\n%s", planStr)
+		return out
+	}
+	// alias is the table alias a SCAN/SEARCH line reads.
+	alias := func(detail string) string {
+		f := strings.Fields(detail)
+		if len(f) < 2 || (f[0] != "SCAN" && f[0] != "SEARCH") {
+			return ""
 		}
-		if strings.Contains(planStr, "CORRELATED LIST SUBQUERY") {
-			t.Fatalf("watched shows must not correlate per outer show row, got:\n%s", planStr)
+		return f[1]
+	}
+	watchedShowRead := func(detail string) bool {
+		a := alias(detail)
+		return a == "wsw" || a == "wsw2" || a == "wse" || a == "wssn" || a == "wsse"
+	}
+	// Subqueries that hold a watched-series read: nothing in them may sort
+	// or scan.
+	holding := map[int]bool{}
+	sawWatch, sawEpisodes := false, false
+	for _, id := range order {
+		d := nodes[id].detail
+		if strings.Contains(d, "state_watch") || alias(d) == "wsw" || alias(d) == "wsw2" {
+			for _, anc := range ancestors(id) {
+				if strings.Contains(anc, "SUBQUERY") && !strings.Contains(anc, "CORRELATED") {
+					t.Fatalf("watch rows must be sought per visited series, not materialized (%q under %q):\n%s", d, anc, planStr)
+				}
+				if strings.HasPrefix(anc, "MATERIALIZE") || strings.HasPrefix(anc, "CO-ROUTINE") {
+					t.Fatalf("watch rows must not be materialized (%q under %q):\n%s", d, anc, planStr)
+				}
+			}
 		}
-		if strings.Contains(planStr, "SCAN catalog_titles") || strings.Contains(planStr, "SCAN e") {
-			t.Fatalf("unexpected full table scan in unwatched shows plan:\n%s", planStr)
+		if !watchedShowRead(d) {
+			continue
 		}
+		if !strings.HasPrefix(d, "SEARCH ") || !strings.Contains(d, " USING ") {
+			t.Fatalf("watched-series read must be an indexed seek, got %q:\n%s", d, planStr)
+		}
+		switch alias(d) {
+		case "wsw", "wsw2":
+			sawWatch = true
+			if !strings.Contains(d, "user_id=?") || !strings.Contains(d, "rating_key") {
+				t.Fatalf("watch seek must be keyed by viewer and the visited series' keys, got %q:\n%s", d, planStr)
+			}
+		default:
+			sawEpisodes = sawEpisodes || alias(d) == "wse"
+			if !strings.Contains(d, "show_key=?") {
+				t.Fatalf("catalogue seek must be keyed by the visited series, got %q:\n%s", d, planStr)
+			}
+		}
+		correlated := false
+		for p := nodes[id].parent; p != 0; p = nodes[p].parent {
+			n, ok := nodes[p]
+			if !ok {
+				break
+			}
+			if strings.Contains(n.detail, "SUBQUERY") {
+				holding[p] = true
+				correlated = correlated || strings.Contains(n.detail, "CORRELATED")
+			}
+		}
+		if !correlated {
+			t.Fatalf("watched-series read %q must run in a subquery correlated to the visited series:\n%s", d, planStr)
+		}
+	}
+	if !sawWatch || !sawEpisodes {
+		t.Fatalf("expected unwatched series to be tested row by row (watch and episode seeks), got:\n%s", planStr)
+	}
+	for _, id := range order {
+		d := nodes[id].detail
+		inHolding := false
+		for p := nodes[id].parent; p != 0; p = nodes[p].parent {
+			if holding[p] {
+				inHolding = true
+				break
+			}
+			if _, ok := nodes[p]; !ok {
+				break
+			}
+		}
+		if !inHolding {
+			continue
+		}
+		if strings.Contains(d, "TEMP B-TREE") {
+			t.Fatalf("watched-series test must not build a temporary B-tree (%q):\n%s", d, planStr)
+		}
+		if strings.HasPrefix(d, "SCAN ") {
+			t.Fatalf("watched-series test must not scan (%q):\n%s", d, planStr)
+		}
+	}
+	if strings.Contains(planStr, "SCAN catalog_titles") {
+		t.Fatalf("unexpected full table scan in unwatched shows plan:\n%s", planStr)
 	}
 }

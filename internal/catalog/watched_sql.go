@@ -198,6 +198,15 @@ func (c *Catalog) watchedPredicateSQL(alias string, childKind core.KeyKind, root
 		// the read returns (an unwatched Latest row reads twenty). Test
 		// each series the read visits instead: two index seeks settle an
 		// untouched one.
+		//
+		// This holds for callers that visit the whole library before LIMIT
+		// too (a sort no index serves, the fallback COUNT): the list form
+		// still walks the aired episodes of every series the viewer touched
+		// to build itself, which is the same walk this test makes per
+		// visited touched series, plus a sort of the viewer's whole history.
+		// The only extra cost is one more covered seek per untouched series,
+		// the order of the unwatched-movie NOT EXISTS above, so per-row is
+		// never worse in growth and stops at the page when the read does.
 		watched, args := c.watchedShowRowSQL(alias, userID)
 		return `NOT (` + watched + `)`, args
 	}
