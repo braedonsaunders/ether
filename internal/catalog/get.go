@@ -449,6 +449,33 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		if err := c.upsertSeasonRows(ctx, seasons, upsertOpts{airDates: true}); err != nil {
 			return err
 		}
+		// A complete show payload is the authority on which canonical
+		// seasons exist. Providers renumber shows (merging or splitting
+		// seasons); without this, episodes mirrored under a withdrawn
+		// season number stay behind with no season row, invisible in
+		// season lists but still counted as episodes. Remove canonical
+		// children of seasons the payload no longer lists, in the same
+		// per-show refresh that already writes the summaries.
+		keep := make([]core.RatingKey, 0, len(seasons))
+		for _, season := range seasons {
+			keep = append(keep, core.RatingKey(season.Season))
+		}
+		// Canonical rows can be the identity rows of an alternate order
+		// (catalog_order_episodes references them by key). When the show
+		// has an override or any ordered episodes, leave its children to
+		// the order refresh paths instead of pruning by this payload.
+		var alternate bool
+		if err := c.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM catalog_episode_order WHERE show_key=?)
+			OR EXISTS (SELECT 1 FROM catalog_order_episodes WHERE show_key=?)`, t.Key, t.Key).Scan(&alternate); err != nil {
+			return err
+		}
+		if !alternate {
+			if err := c.upsertItems(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
+				return c.removeMissingChildren(ctx, tx, t.Key, nil, keep)
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	return c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true}, extra...)
 }

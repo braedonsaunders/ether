@@ -87,6 +87,17 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 			if err := rows.Scan(&ep.Key, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Season, &ep.Episode, &stamp); err != nil {
 				return out, false, err
 			}
+			// Seasons and episodes must come from one order: when the
+			// stored season rows are known, an episode mirrored under a
+			// season number that no longer exists (a provider renumbering
+			// not yet repaired by a show refresh) is not part of the
+			// layout. Season lists already read the season rows, so
+			// presenting the orphan here would make release matching,
+			// Next Up and episode lists disagree with them. A headerless
+			// mirror (no season rows at all) keeps every episode.
+			if ep.Season > 0 && len(legacy.Seasons) > 0 && !legacy.Seasons[ep.Season] {
+				continue
+			}
 			if stamp != 0 {
 				ep.AirDate = time.Unix(stamp, 0).UTC()
 			}
