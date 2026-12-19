@@ -101,7 +101,6 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	config := m.config()
 	cfg := config.Cache
 	if m.deps.Cache == nil || cfg.Mode == "off" || cfg.PlaybackReadAhead() == 0 {
-		s.stopReadAhead()
 		return
 	}
 	g := s.current()
