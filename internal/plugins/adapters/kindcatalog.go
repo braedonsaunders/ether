@@ -4275,7 +4275,17 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		}
 	}
 
+	var shelfFacets []frontend.ViewFacet
 	if lib.Source == core.LibraryCollection {
+		// A collection view offers no filter pickers, but its text facets
+		// are posted per collection (plugin_collection_facets), so its
+		// Recommended page keeps the facet shelves the owner can place.
+		for _, vf := range facets {
+			switch fieldsByKey[vf.ID].Type {
+			case "string", "strings", "enum":
+				shelfFacets = append(shelfFacets, vf)
+			}
+		}
 		facets, hiddenFacets, shelves, tabShelves = nil, nil, nil, nil
 	}
 	return experience.PluginPresentation{
@@ -4287,6 +4297,7 @@ func (c *KindCatalog) Presentation(ctx context.Context, lib core.Library) (exper
 		Sorts:        sorts,
 		SortLabels:   sortLabels,
 		Facets:       facets,
+		ShelfFacets:  shelfFacets,
 		HiddenFacets: hiddenFacets,
 		Shelves:      shelves,
 		TabShelves:   tabShelves,

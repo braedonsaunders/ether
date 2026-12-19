@@ -60,12 +60,38 @@ func PublishPluginShelfFixture(ctx context.Context, catalog *adapters.KindCatalo
 	})
 }
 
-func fixtureShelfRating(i, size int) int {
-	// Place the eligible rating bands at the far end of Added and Title rows.
+// fixtureShelfCertification places the eligible rating bands at the far end
+// of Added and Title rows. The certification lives in the item fields, as a
+// synced plugin item's does, so the projected title and the stored
+// rating_level agree for every viewer policy.
+func fixtureShelfCertification(i, size int) string {
 	if i >= size-max(1, size/125) {
-		return int(contentrating.Parental)
+		return "PG"
 	}
-	return int(contentrating.Mature)
+	return "R"
+}
+
+func fixtureShelfRating(i, size int) int {
+	return int(contentrating.EnforceLevelOf(fixtureShelfCertification(i, size)))
+}
+
+// fixtureShelfLength is the numeric facet value for the newest items, or 0
+// when the item has none. The item fields carry it, so a reindex from the
+// stored items keeps the same numeric facet the seed writes directly.
+func fixtureShelfLength(i, size int) int64 {
+	seq := int64(i + 1)
+	if seq <= int64(max(0, size-4000)) {
+		return 0
+	}
+	return seq%125 + 1
+}
+
+func fixtureShelfFields(genre string, i, size int) string {
+	cert, studio := fixtureShelfCertification(i, size), fixtureShelfStudio(i)
+	if length := fixtureShelfLength(i, size); length > 0 {
+		return fmt.Sprintf(`{"contentRating":%q,"genre":%q,"length":%d,"studio":%q}`, cert, genre, length, studio)
+	}
+	return fmt.Sprintf(`{"contentRating":%q,"genre":%q,"studio":%q}`, cert, genre, studio)
 }
 
 func fixtureShelfStudio(i int) string {
@@ -176,7 +202,7 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 			released = 0
 		}
 		if err := g.insert("plugin_items", columns, ref, seq, pluginFixturePluginID, pluginFixtureKindKey, pluginFixtureLibraryID, extID,
-			"clip", title, sortTitle, year, rating, 1, now, now, now, released, fmt.Sprintf(`{"genre":%q,"studio":%q}`, genres[i%len(genres)], fixtureShelfStudio(i)), fixtureShelfRating(i, n), trackOrder); err != nil {
+			"clip", title, sortTitle, year, rating, 1, now, now, now, released, fixtureShelfFields(genres[i%len(genres)], i, n), fixtureShelfRating(i, n), trackOrder); err != nil {
 			return fmt.Errorf("seed plugin item %d: %w", i, err)
 		}
 	}

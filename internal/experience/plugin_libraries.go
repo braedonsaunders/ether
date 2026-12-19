@@ -120,6 +120,9 @@ type PluginPresentation struct {
 	SortLabels   map[string]string
 	Facets       []frontend.ViewFacet
 	HiddenFacets map[string]bool // omitted from picker metadata but accepted by queries
+	// ShelfFacets feed the daily facet shelves and are accepted by queries
+	// when the view has no filter Facets (a collection view).
+	ShelfFacets  []frontend.ViewFacet
 	Shelves      []PluginShelf
 	TabShelves   map[string][]PluginShelf // per-tab shelves keyed by recommended tab key
 	KindLevels   []core.KindLevelView
@@ -1205,8 +1208,12 @@ func (s *Service) sanitizePluginLibraryQuery(ctx context.Context, lib core.Libra
 	if !musicArtistListing(q) && q.Sort != "" && !q.Sort.IsLastViewed() && q.Sort != core.SortKey && q.Sort != core.SortUpdated && !slices.Contains(p.Sorts, string(q.Sort)) {
 		q.Sort, q.Desc = "", false
 	}
-	declared := make(map[string]bool, len(p.Facets))
+	declared := make(map[string]bool, len(p.Facets)+len(p.ShelfFacets))
 	for _, vf := range p.Facets {
+		declared[vf.ID] = true
+	}
+	// A facet shelf's "see all" browses the same facet filter.
+	for _, vf := range p.ShelfFacets {
 		declared[vf.ID] = true
 	}
 	f := core.Filter{
@@ -3441,11 +3448,15 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 	// shelves rotate daily and equal-size buckets never fall back to A-Z.
 	// Probing stays bounded per facet so viewer restrictions never walk
 	// hundreds of buckets.
-	if pres != nil && len(p.Facets) > 0 && len(rows) < maxCandidates {
+	facetSource := p.Facets
+	if len(facetSource) == 0 {
+		facetSource = p.ShelfFacets
+	}
+	if pres != nil && len(facetSource) > 0 && len(rows) < maxCandidates {
 		now := s.pluginRowsNow(ctx)
 		day := now.Local().Format("2006-01-02")
-		shelfFacets := []frontend.ViewFacet{p.Facets[0]}
-		if facet, ok := nextNonPeopleStringFacet(p.Facets); ok {
+		shelfFacets := []frontend.ViewFacet{facetSource[0]}
+		if facet, ok := nextNonPeopleStringFacet(facetSource); ok {
 			shelfFacets = append(shelfFacets, facet)
 		}
 		for _, facet := range shelfFacets {
@@ -3481,18 +3492,29 @@ func (s *Service) pluginLibraryCandidateRowsForTab(ctx context.Context, v *core.
 					},
 				})
 			}
-			pages, err := browseShelves(queries)
-			if err != nil {
-				return frontend.PluginShelfRows{}, false, isDefaultTab, err
-			}
+			// A library answers every probe in one batched read. A collection
+			// browses each probe on its own, so it probes only as many
+			// buckets as shelves are still missing.
 			added := 0
-			for i, candidate := range queries {
-				if added == pluginFacetShelves || len(rows) == maxCandidates {
-					break
+			for start := 0; start < len(queries) && added < pluginFacetShelves && len(rows) < maxCandidates; {
+				want := len(queries)
+				if lib.Source == core.LibraryCollection {
+					want = min(pluginFacetShelves-added, maxCandidates-len(rows))
 				}
-				if len(pages[i].Items) > 0 {
-					appendRow(candidate.id, candidate.title, candidate.purpose, candidate.layout, candidate.kind, pages[i])
-					added++
+				chunk := queries[start:min(len(queries), start+want)]
+				start += len(chunk)
+				pages, err := browseShelves(chunk)
+				if err != nil {
+					return frontend.PluginShelfRows{}, false, isDefaultTab, err
+				}
+				for i, candidate := range chunk {
+					if added == pluginFacetShelves || len(rows) == maxCandidates {
+						break
+					}
+					if len(pages[i].Items) > 0 {
+						appendRow(candidate.id, candidate.title, candidate.purpose, candidate.layout, candidate.kind, pages[i])
+						added++
+					}
 				}
 			}
 		}
