@@ -1852,7 +1852,7 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 			return t, nil
 		}
 		if t.Type == core.TypeShow && ctx.Value(canonicalTreeRefreshKey{}) == nil {
-			order, err := c.effectiveEpisodeOrder(ctx, t)
+			order, err := c.episodeOrderPolicy(ctx, t)
 			if err != nil {
 				return nil, err
 			}

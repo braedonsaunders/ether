@@ -45,15 +45,19 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 		return core.ProviderRef{Source: source.ID(), ID: strconv.FormatInt(id, 10), Type: core.TypeShow}, nil
 	}
 	ref := core.ProviderRef{Source: source.ID(), Type: core.TypeShow}
-	err := sql.ErrNoRows
 	if source.ID() != core.MetadataPlex {
-		err = c.db.QueryRowContext(ctx, `SELECT provider_id FROM catalog_identity WHERE key=? AND provider=? AND kind=? ORDER BY seq LIMIT 1`, show.Key, source.ID(), core.KindShow).Scan(&ref.ID)
-	}
-	if err == nil {
-		return ref, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return ref, err
+		var count int
+		err := c.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(provider_id),''),COUNT(*) FROM catalog_identity WHERE key=? AND provider=? AND kind=?`,
+			show.Key, source.ID(), core.KindShow).Scan(&ref.ID, &count)
+		if err != nil {
+			return ref, err
+		}
+		if count > 1 {
+			return core.ProviderRef{}, core.ErrMetadataIdentity
+		}
+		if count == 1 {
+			return ref, nil
+		}
 	}
 	refs, err := source.FindByExternal(ctx, show.IDs, core.TypeShow)
 	if err != nil {
@@ -70,7 +74,10 @@ func (c *Catalog) resolveProviderShow(ctx context.Context, show *core.Title, sou
 		return ref, core.ErrNotFound
 	}
 	ids, err := sourceReferenceIDs(refs[0], candidate.IDs)
-	if err != nil || !matchIdentity(show.IDs, ids).compatible() {
+	if err != nil || !matchIdentity(show.IDs, ids).compatible() ||
+		!(show.IDs.TMDB > 0 && show.IDs.TMDB == ids.TMDB ||
+			show.IDs.TVDB > 0 && show.IDs.TVDB == ids.TVDB ||
+			show.IDs.IMDB != "" && show.IDs.IMDB == ids.IMDB) {
 		return ref, core.ErrMetadataIdentity
 	}
 	if !publish || source.ID() == core.MetadataPlex {

@@ -146,18 +146,13 @@ func (c *Catalog) EffectiveEpisodeOrder(ctx context.Context, show core.RatingKey
 	if err != nil {
 		return EffectiveEpisodeOrder{}, err
 	}
-	return c.effectiveEpisodeOrder(ctx, t)
+	return c.episodeOrderPolicy(ctx, t)
 }
 
-// effectiveEpisodeOrder reads the choice committed by a metadata write.
-// The library default and override rows describe the requested policy.
+// effectiveEpisodeOrder reads the committed choice without probing libraries.
 func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
 	if show.ManualType == "show" {
 		return EffectiveEpisodeOrder{Order: manualAired, LibraryDefault: manualAired}, nil
-	}
-	out, err := c.episodeLibraryDefault(ctx, show)
-	if err != nil {
-		return out, err
 	}
 	type publication struct {
 		override  core.EpisodeOrder
@@ -174,12 +169,19 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 		}
 		return row, err
 	})
-	if err != nil {
+	out := EffectiveEpisodeOrder{Override: choice.override, Order: parsePublishedOrder(choice.effective)}
+	return out, err
+}
+
+// Only owner provenance and explicit refresh need the requested library policy.
+func (c *Catalog) episodeOrderPolicy(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {
+	out, err := c.effectiveEpisodeOrder(ctx, show)
+	if err != nil || show.ManualType == "show" {
 		return out, err
 	}
-	out.Override = choice.override
-	out.Order = parsePublishedOrder(choice.effective)
-	return out, nil
+	policy, err := c.episodeLibraryDefault(ctx, show)
+	policy.Override, policy.Order = out.Override, out.Order
+	return policy, err
 }
 
 func (c *Catalog) episodeLibraryDefault(ctx context.Context, show *core.Title) (EffectiveEpisodeOrder, error) {

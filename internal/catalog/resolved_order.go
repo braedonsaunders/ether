@@ -416,7 +416,7 @@ func (c *Catalog) RefreshEpisodeOrder(ctx context.Context, show core.RatingKey) 
 	if t.Type != core.TypeShow || t.ManualType == "show" {
 		return nil
 	}
-	effective, err := c.effectiveEpisodeOrder(ctx, t)
+	effective, err := c.episodeOrderPolicy(ctx, t)
 	if err != nil {
 		return err
 	}

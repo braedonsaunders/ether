@@ -196,7 +196,14 @@ type EpisodeGap struct {
 }
 
 func (c *Catalog) EpisodeGap(ctx context.Context, show core.RatingKey) ([]EpisodeGap, error) {
-	current, err := c.EffectiveEpisodeOrder(ctx, show)
+	if show.Kind() != core.KindShow {
+		return nil, core.ErrNotFound
+	}
+	title, err := c.storedTitle(ctx, show)
+	if err != nil {
+		return nil, err
+	}
+	current, err := c.effectiveEpisodeOrder(ctx, title)
 	if err != nil {
 		return nil, err
 	}
