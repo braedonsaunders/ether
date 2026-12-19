@@ -38,26 +38,31 @@ ALTER TABLE catalog_order_publication_jobs ADD COLUMN eligible_at BIGINT NOT NUL
 ALTER TABLE catalog_order_publication_jobs ADD COLUMN leased_until BIGINT NOT NULL DEFAULT 0;
 DROP INDEX catalog_order_publication_ready;
 CREATE INDEX catalog_order_publication_ready ON catalog_order_publication_jobs(eligible_at,position,show_key) WHERE failures<3 AND phase>=0;
+CREATE TABLE catalog_order_policy_version (id INTEGER PRIMARY KEY, version BIGINT NOT NULL);
+INSERT INTO catalog_order_policy_version VALUES(1,0);
 `)
 }
 
 type orderJob struct {
-	show         core.RatingKey
-	generation   int64
-	phase        int
-	before       int
-	priority     int
-	nextPriority int
-	nextPhase    int
-	nextBefore   int
-	lease        int64
-	failures     int
-	policy       EffectiveEpisodeOrder
-	candidates   []core.EpisodeOrder
-	plexScope    string
+	show          core.RatingKey
+	generation    int64
+	phase         int
+	before        int
+	priority      int
+	nextPriority  int
+	nextPhase     int
+	nextBefore    int
+	lease         int64
+	failures      int
+	policyVersion int64
+	policy        EffectiveEpisodeOrder
+	candidates    []core.EpisodeOrder
+	plexScope     string
 }
 
 type orderJobKey struct{}
+
+var errOrderPolicyChanged = errors.New("episode order policy changed")
 
 // StartOrderPublication runs one consumer of the durable write-side queue.
 // Restart drains already recorded jobs; it does not walk the catalogue.
@@ -122,6 +127,8 @@ func (c *Catalog) recordOrderPublication(ctx context.Context, db orderJobWriter,
 		return err
 	}
 	now := c.now().UnixNano()
+	keys = slices.Clone(keys)
+	slices.Sort(keys)
 	for _, key := range keys {
 		if key.Kind() != core.KindShow || seen[key] {
 			continue
@@ -177,9 +184,13 @@ func (c *Catalog) runOrderJob(ctx context.Context, job orderJob) error {
 	if err != nil && ctx.Err() == nil {
 		c.log.Debug("catalog: episode order still pending", "show", job.show, "phase", job.phase, "err", err)
 		delay := time.Minute << job.failures
+		increment := 1
+		if errors.Is(err, errOrderPolicyChanged) {
+			increment, delay = 0, time.Second
+		}
 		if _, retryErr := c.db.ExecContext(ctx, `UPDATE catalog_order_publication_jobs
- SET failures=failures+1,eligible_at=?,leased_until=0
- WHERE show_key=? AND generation=? AND leased_until=?`, time.Now().Add(delay).UnixNano(), job.show, job.generation, job.lease); retryErr != nil {
+ SET failures=failures+?,eligible_at=?,leased_until=0
+ WHERE show_key=? AND generation=? AND leased_until=?`, increment, time.Now().Add(delay).UnixNano(), job.show, job.generation, job.lease); retryErr != nil {
 			return retryErr
 		}
 		// If a write superseded this generation it retained our lease until
@@ -209,6 +220,9 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) error 
 		return err
 	}
 	if err != nil {
+		return err
+	}
+	if err := c.db.QueryRowContext(ctx, `SELECT version FROM catalog_order_policy_version WHERE id=1`).Scan(&job.policyVersion); err != nil {
 		return err
 	}
 	job.policy, err = c.episodeOrderPolicy(ctx, show)
@@ -392,7 +406,7 @@ func (c *Catalog) acquireOrderPublication(ctx context.Context, provider core.Met
 			if err == nil && (policy.Override != job.policy.Override || policy.LibraryDefault != job.policy.LibraryDefault ||
 				policy.LibraryID != job.policy.LibraryID || metadataScope(c.metadataSources.Get(core.MetadataPlex)) != job.plexScope ||
 				!slices.Equal(c.orderCandidates(policy.Override, policy.LibraryDefault), job.candidates)) {
-				err = core.ErrNotAvailable
+				err = errOrderPolicyChanged
 			}
 		}
 		if err != nil {
@@ -412,6 +426,17 @@ func (c *Catalog) fenceOrderJob(ctx context.Context, tx *sql.Tx) error {
 	job, _ := ctx.Value(orderJobKey{}).(*orderJob)
 	if job == nil {
 		return nil
+	}
+	query := `SELECT version FROM catalog_order_policy_version WHERE id=1`
+	if store.DialectOf(c.db) == store.Postgres {
+		query += ` FOR SHARE`
+	}
+	var version int64
+	if err := tx.QueryRowContext(ctx, query).Scan(&version); err != nil {
+		return err
+	}
+	if version != job.policyVersion {
+		return errOrderPolicyChanged
 	}
 	// Advance in the publication transaction: any failed write rolls the
 	// cursor and lease back together with the metadata.
@@ -453,44 +478,31 @@ func (c *Catalog) withdrawOrderJob(ctx context.Context, show *core.Title) error 
 	return c.commitOrderWrite(tx)
 }
 
-// QueueOrderPolicyChanges scans a specific committed library scope, queuing
-// only shows whose requested source differs from the published policy. It is
-// also used for the one-time upgrade of pre-policy publications.
-func (c *Catalog) QueueOrderPolicyChanges(ctx context.Context, q core.BrowseQuery) error {
-	q.Limit, q.Sort, q.NoTotal, q.Filter.Type = 200, core.SortKey, true, core.TypeShow
-	for {
-		page, err := c.Browse(WithPublishedMetadata(ctx), q)
-		if err != nil || len(page.Items) == 0 {
+// RecordOrderPolicyChange invalidates the old and new scopes in the policy
+// transaction, including jobs that have not yet published a selection.
+func (c *Catalog) RecordOrderPolicyChange(ctx context.Context, tx *sql.Tx, filters ...core.Filter) error {
+	var where []string
+	args := []any{c.now().UnixNano()}
+	for _, filter := range filters {
+		filter.Type = core.TypeShow
+		condition, bind, err := c.HomeMembershipWhere(filter)
+		if err != nil {
 			return err
 		}
-		var keys []core.RatingKey
-		for i := range page.Items {
-			show := &page.Items[i]
-			if show.ManualType == "show" {
-				continue
-			}
-			policy, err := c.episodeOrderPolicy(ctx, show)
-			if err != nil {
-				return err
-			}
-			var published core.EpisodeOrder
-			err = c.db.QueryRowContext(ctx, `SELECT primary_provider,primary_kind FROM catalog_resolved_order WHERE show_key=?`, show.Key).
-				Scan(&published.Source, &published.Kind)
-			if errors.Is(err, sql.ErrNoRows) && policy.LibraryDefault == tmdbAired && policy.Order == tmdbAired {
-				continue
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			if published != policy.LibraryDefault {
-				keys = append(keys, show.Key)
-			}
-		}
-		if err := c.QueueOrderPublication(ctx, keys...); err != nil {
-			return err
-		}
-		q.AfterKey = page.Items[len(page.Items)-1].Key
+		where = append(where, "("+condition+")")
+		args = append(args, bind...)
 	}
+	if len(where) == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE catalog_order_policy_version SET version=version+1 WHERE id=1`); err != nil {
+		return err
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_publication_jobs(show_key,position)
+ SELECT t.key,? FROM catalog_titles t WHERE t.type='show' AND t.manual_type<>'show' AND (`+strings.Join(where, " OR ")+`) ORDER BY t.key
+ ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
+ position=excluded.position,phase=0,before_season=2147483647,priority_season=-1,failures=0,eligible_at=0`, args...)
+	return err
 }
 
 // QueueOrderProviderChanges re-evaluates published selections, overrides and

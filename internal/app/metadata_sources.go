@@ -59,7 +59,7 @@ func (a *App) metadataLibraries(ctx context.Context, titles []core.Title) (map[c
 	if a.libraries == nil || len(titles) == 0 {
 		return found, nil
 	}
-	libs, err := a.libraries.List(ctx)
+	libs, err := a.libraries.ListCurrent(ctx)
 	if err != nil {
 		return nil, err
 	}

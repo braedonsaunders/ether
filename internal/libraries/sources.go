@@ -57,6 +57,10 @@ func (s *Service) EditSources(ctx context.Context, id core.LibraryID, sources []
 		return err
 	}
 	defer tx.Rollback()
+	oldOrderLibrary, err := s.orderLibrary(ctx, tx, id, true)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "UPDATE libraries SET sources=sources WHERE id=?", id); err != nil {
 		return err
 	}
@@ -93,6 +97,9 @@ func (s *Service) EditSources(ctx context.Context, id core.LibraryID, sources []
 		if err := attach(tx); err != nil {
 			return err
 		}
+	}
+	if err := s.recordOrderLibrary(ctx, tx, id, oldOrderLibrary); err != nil {
+		return err
 	}
 	err = tx.Commit()
 	if err == nil {
@@ -158,9 +165,8 @@ func (s *Service) SetCollection(ctx context.Context, id core.LibraryID, collecti
 		return ErrInvalid
 	}
 	data, _ := json.Marshal([]string{"collection:" + strconv.FormatInt(collectionID, 10)})
-	_, err = s.db.ExecContext(ctx, `UPDATE libraries SET collection_id=?, sources=?, updated_at=? WHERE id=?`, collectionID, string(data), s.now().Unix(), int64(id))
+	err = s.writeOrderLibrary(ctx, id, `UPDATE libraries SET collection_id=?, sources=?, updated_at=? WHERE id=? AND deleted=0`, collectionID, string(data), s.now().Unix(), int64(id))
 	if err == nil {
-		s.changed()
 		if debuggate.Enabled(ctx, s.log) {
 			s.log.DebugContext(ctx, "libraries: updated collection", "library_id", id, "collection_id", collectionID)
 		}
@@ -183,14 +189,10 @@ func WithMetadataSource(source string) CreateOption {
 
 // SetMetadataSource saves a validated source. Plugin kinds own their metadata.
 func (s *Service) SetMetadataSource(ctx context.Context, id core.LibraryID, source string) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET metadata_source=?, updated_at=? WHERE id=? AND deleted=0 AND source<>'plugin'`, source, s.now().Unix(), int64(id))
+	err := s.writeOrderLibrary(ctx, id, `UPDATE libraries SET metadata_source=?, updated_at=? WHERE id=? AND deleted=0 AND source<>'plugin'`, source, s.now().Unix(), int64(id))
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return core.ErrNotFound
-	}
-	s.changed()
 	if debuggate.Enabled(ctx, s.log) {
 		s.log.DebugContext(ctx, "libraries: updated metadata source", "library_id", id, "configured", source != "")
 	}

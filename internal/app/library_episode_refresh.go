@@ -2,14 +2,62 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"reflect"
 	"slices"
-	"sync"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/libraries"
+	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func init() {
+	const component = "episode_order_policy_backfill"
+	store.RegisterAfter(component, "catalog", "libraries", "collections")
+	store.Register(component, 1, `ALTER TABLE libraries_catalogue_members ADD COLUMN order_identity TEXT NOT NULL DEFAULT '';`)
+	store.RegisterApply(component, 1, seedLegacyLibraryOrders)
+}
+
+func seedLegacyLibraryOrders(ctx context.Context, tx *sql.Tx) error {
+	libs, err := libraries.LegacyEpisodeOrderLibraries(ctx, tx)
+	if err != nil {
+		return err
+	}
+	for _, lib := range libs {
+		f := libraryScopeFilter(lib, core.Filter{})
+		var where []string
+		var args []any
+		if f.CollectionMembers != 0 {
+			where = append(where, `EXISTS (SELECT 1 FROM collections_members cm WHERE cm.spec_id=? AND cm.key=t.key AND cm.shared=1)`)
+			args = append(args, f.CollectionMembers)
+		} else {
+			for _, source := range f.CatalogueSources {
+				if source == "tmdb-tv" {
+					where = append(where, `t.tmdb_id>0`)
+					continue
+				}
+				if source == string(core.MetadataManual) && f.ManualLibraryID != 0 {
+					source = core.ManualMembershipSource(f.ManualLibraryID)
+				}
+				where = append(where, `EXISTS (SELECT 1 FROM libraries_catalogue_members lm WHERE lm.source_id=? AND lm.key=t.key)`)
+				args = append(args, core.CatalogueSourceStorageKey(source))
+			}
+		}
+		if len(where) == 0 {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_order_publication_jobs(show_key)
+ SELECT t.key FROM catalog_titles t WHERE t.type='show' AND t.manual_type<>'show' AND (`+strings.Join(where, " OR ")+`)
+ ON CONFLICT(show_key) DO NOTHING`, args...); err != nil {
+			return err
+		}
+	}
+	_, err = tx.ExecContext(ctx, `DROP TABLE catalog_order_policy_upgrade`)
+	return err
+}
 
 func libraryHasEpisodeOrders(lib core.Library) bool {
 	return !lib.IsPluginBacked() && (lib.MediaType == core.TypeShow || lib.MediaType == "")
@@ -61,81 +109,34 @@ func (a *App) queuePluginMetadataOrderChanges(ctx context.Context, provider core
 	}
 	for _, lib := range libs {
 		if libraryHasEpisodeOrders(lib) && lib.MetadataSource == string(provider) {
-			a.logMediaScanError(ctx, a.catalog.QueueOrderPolicyChanges(ctx, core.BrowseQuery{Filter: libraryScopeFilter(lib, core.Filter{})}))
+			tx, err := a.db.BeginTx(ctx, nil)
+			if err == nil {
+				err = a.catalog.RecordOrderPolicyChange(ctx, tx, libraryScopeFilter(lib, core.Filter{}))
+				if err == nil {
+					err = tx.Commit()
+				}
+				_ = tx.Rollback()
+			}
+			a.logMediaScanError(ctx, err)
 		}
 	}
+	a.catalog.WakeOrderPublication()
 }
 
 func (a *App) wireLibraryEpisodeOrders(ctx context.Context, initial config.Config) error {
 	if a.libraries == nil {
 		return nil
 	}
-	read := func(ctx context.Context) (map[core.LibraryID]core.Library, error) {
-		libs, err := a.libraries.List(ctx)
-		out := make(map[core.LibraryID]core.Library, len(libs))
-		for _, lib := range libs {
-			if libraryHasEpisodeOrders(lib) {
-				out[lib.ID] = lib
+	a.libraries.SetOrderPolicyWriter(func(ctx context.Context, tx *sql.Tx, old, next core.Library) error {
+		var filters []core.Filter
+		for _, lib := range []core.Library{old, next} {
+			if lib.ID != 0 && libraryHasEpisodeOrders(lib) {
+				filters = append(filters, libraryScopeFilter(lib, core.Filter{}))
 			}
 		}
-		return out, err
-	}
-	queue := func(ctx context.Context, lib core.Library) error {
-		return a.catalog.QueueOrderPolicyChanges(ctx, core.BrowseQuery{Filter: libraryScopeFilter(lib, core.Filter{})})
-	}
-	previous, err := read(ctx)
-	if err != nil {
-		return err
-	}
-	// Legacy library defaults were not represented in resolved_order. Only
-	// the migration can request this one-time reconciliation of those scopes.
-	var upgrade bool
-	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM catalog_order_policy_upgrade)`).Scan(&upgrade); err != nil {
-		return err
-	}
-	if upgrade {
-		for _, lib := range previous {
-			if lib.MetadataSource == "" || lib.MetadataSource == string(core.MetadataTMDB) {
-				continue
-			}
-			if err := queue(ctx, lib); err != nil {
-				return err
-			}
-		}
-		if _, err := a.db.ExecContext(ctx, `DELETE FROM catalog_order_policy_upgrade`); err != nil {
-			return err
-		}
-	}
-	var mu sync.Mutex
-	a.libraries.SetOrderPolicyChangeHook(func() {
-		mu.Lock()
-		defer mu.Unlock()
-		ctx := a.catalogJobs
-		next, err := read(ctx)
-		if err != nil {
-			a.logMediaScanError(ctx, err)
-			return
-		}
-		for id, old := range previous {
-			current, kept := next[id]
-			if !kept || !reflect.DeepEqual(libraryScopeFilter(old, core.Filter{}), libraryScopeFilter(current, core.Filter{})) {
-				if err := queue(ctx, old); err != nil {
-					a.logMediaScanError(ctx, err)
-					return
-				}
-			}
-		}
-		for id, current := range next {
-			old, existed := previous[id]
-			if !existed || old.MetadataSource != current.MetadataSource || !reflect.DeepEqual(old, current) {
-				if err := queue(ctx, current); err != nil {
-					a.logMediaScanError(ctx, err)
-					return
-				}
-			}
-		}
-		previous = next
+		return a.catalog.RecordOrderPolicyChange(ctx, tx, filters...)
 	})
+	a.libraries.SetOrderPolicyChangeHook(a.catalog.WakeOrderPublication)
 	last := initial
 	a.cfg.Subscribe(func(next config.Config) {
 		prior := last

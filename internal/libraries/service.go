@@ -290,6 +290,9 @@ func (s *Service) CreateWithSources(ctx context.Context, name string, mediaType 
 			return core.Library{}, err
 		}
 	}
+	if err := s.recordOrderLibrary(ctx, tx, lib.ID, core.Library{}); err != nil {
+		return core.Library{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return core.Library{}, err
 	}
@@ -343,6 +346,9 @@ func (s *Service) CreateCollection(ctx context.Context, name string, collectionI
 	}
 	lib, err = s.insert(ctx, tx, lib)
 	if err != nil {
+		return core.Library{}, err
+	}
+	if err := s.recordOrderLibrary(ctx, tx, lib.ID, core.Library{}); err != nil {
 		return core.Library{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -704,15 +710,11 @@ func (s *Service) SetRuleSettings(ctx context.Context, id core.LibraryID, rules 
 		}
 		rulesJSON = string(b)
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET rules = ?, visibility_default = ?, show_specials = COALESCE(?, show_specials), updated_at = ? WHERE id = ? AND deleted=0`,
+	err = s.writeOrderLibrary(ctx, id, `UPDATE libraries SET rules = ?, visibility_default = ?, show_specials = COALESCE(?, show_specials), updated_at = ? WHERE id = ? AND deleted=0`,
 		rulesJSON, vis, showSpecials, s.now().Unix(), int64(id))
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return core.ErrNotFound
-	}
-	s.changed()
 	if debuggate.Enabled(ctx, s.log) {
 		s.log.DebugContext(ctx, "libraries: updated rules", "library_id", id, "rules", len(normalized), "visibility_default", vis)
 	}
@@ -723,26 +725,9 @@ func (s *Service) SetRuleSettings(ctx context.Context, id core.LibraryID, rules 
 // Media, source membership and watch history survive removal. Retained rules
 // are available only to already admitted playback and explicit restoration.
 func (s *Service) Delete(ctx context.Context, id core.LibraryID) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	if err := s.writeOrderLibrary(ctx, id, `UPDATE libraries SET deleted=1 WHERE id=? AND deleted=0`, int64(id)); err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE libraries SET deleted=1 WHERE id=? AND deleted=0", int64(id))
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n == 0 {
-		return core.ErrNotFound
-	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
-	s.changed()
 	if debuggate.Enabled(ctx, s.log) {
 		s.log.DebugContext(ctx, "libraries: deleted library", "library_id", id)
 	}
@@ -790,12 +775,19 @@ func (s *Service) Purge(ctx context.Context, id core.LibraryID) error {
 		return err
 	}
 	defer tx.Rollback()
+	old, err := s.orderLibrary(ctx, tx, id, true)
+	if err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_retired_identities(id,plugin_id,kind_key)
 		SELECT id,plugin_id,kind_key FROM libraries WHERE id=? AND deleted=0
 		ON CONFLICT(id) DO NOTHING`, id); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM libraries WHERE id=? AND deleted=0`, id); err != nil {
+		return err
+	}
+	if err := s.recordOrderLibrary(ctx, tx, id, old); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {

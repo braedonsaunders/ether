@@ -85,6 +85,9 @@ func (s *Service) RestoreBuiltin(ctx context.Context, mt core.MediaType) (core.L
 	if err != nil {
 		return core.Library{}, err
 	}
+	if err := s.recordOrderLibrary(ctx, tx, id, core.Library{}); err != nil {
+		return core.Library{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return core.Library{}, err
 	}

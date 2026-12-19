@@ -136,6 +136,9 @@ func (s *Service) insert(ctx context.Context, tx *sql.Tx, lib core.Library) (cor
 // SetHidden and SetPresent. col is a literal from this package, never
 // caller input.
 func (s *Service) setColumn(ctx context.Context, id core.LibraryID, col string, value any) error {
+	if col == "sort" {
+		return s.writeOrderLibrary(ctx, id, `UPDATE libraries SET sort=?, updated_at=? WHERE id=?`, value, s.now().Unix(), int64(id))
+	}
 	res, err := s.db.ExecContext(ctx, `UPDATE libraries SET `+col+`=?, updated_at=? WHERE id=?`, value, s.now().Unix(), int64(id))
 	if err != nil {
 		return err

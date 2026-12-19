@@ -342,51 +342,22 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		}
 		writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer writeCancel()
-		if err := a.catalog.UpsertCollectionTitles(writeCtx, unique); err != nil {
-			return err
-		}
-		tx, err := a.db.BeginTx(writeCtx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		key := core.CatalogueSourceStorageKey(id)
-		var removed []core.RatingKey
-		rows, err := tx.QueryContext(writeCtx, `SELECT key FROM libraries_catalogue_members WHERE source_id=?`, key)
-		if err != nil {
-			return err
-		}
-		for rows.Next() {
-			var old core.RatingKey
-			if err := rows.Scan(&old); err != nil {
-				rows.Close()
+		err := a.catalog.UpsertCatalogueSourceSnapshot(writeCtx, unique, time.Now(), func(ctx context.Context, tx *sql.Tx) error {
+			key := core.CatalogueSourceStorageKey(id)
+			dialect := store.DialectOf(a.db)
+			if err := store.LockKey(ctx, dialect, tx, "catalogue-members:"+key); err != nil {
 				return err
 			}
-			if old.Kind() == core.KindShow && !seen[old] {
-				removed = append(removed, old)
+			changed, err := recordSourceOrderDeltas(ctx, tx, dialect, key, unique)
+			if err != nil {
+				return err
 			}
-		}
-		if err = rows.Err(); err != nil {
-			rows.Close()
-			return err
-		}
-		rows.Close()
-		err = replaceCatalogueMembers(writeCtx, tx, store.DialectOf(a.db), key, unique)
-		if err != nil {
-			return err
-		}
-		if _, err = tx.ExecContext(writeCtx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error,listed,item_limit) VALUES(?,?,?,'',?,?) ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,item_count=excluded.item_count,last_error='',listed=excluded.listed,item_limit=excluded.item_limit`, key, time.Now().Unix(), len(unique), res.Listed, ref.limit); err != nil {
-			return err
-		}
-		for _, title := range unique {
-			if title.Type == core.TypeShow {
-				removed = append(removed, title.Key)
+			if _, err := tx.ExecContext(ctx, `INSERT INTO libraries_catalogue_state(source_id,refreshed,item_count,last_error,listed,item_limit) VALUES(?,?,?,'',?,?) ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,item_count=excluded.item_count,last_error='',listed=excluded.listed,item_limit=excluded.item_limit`, key, time.Now().Unix(), len(unique), res.Listed, ref.limit); err != nil {
+				return err
 			}
-		}
-		if err = a.catalog.RecordOrderPublication(writeCtx, tx, removed...); err != nil {
-			return err
-		}
-		if err = tx.Commit(); err == nil {
+			return a.catalog.RecordOrderPublication(ctx, tx, changed...)
+		})
+		if err == nil {
 			a.catalog.CatalogueSourcesChanged()
 			a.catalog.WakeOrderPublication()
 		}
@@ -604,6 +575,68 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		return nil
 	}
 	a.catalog.SetCatalogueSourceLoader(loadSources)
+}
+
+func recordSourceOrderDeltas(ctx context.Context, tx *sql.Tx, dialect store.Dialect, source string, titles []core.Title) ([]core.RatingKey, error) {
+	type identity struct {
+		Key int64  `json:"key"`
+		IDs string `json:"ids"`
+	}
+	old := map[core.RatingKey]string{}
+	rows, err := tx.QueryContext(ctx, `SELECT key,order_identity FROM libraries_catalogue_members WHERE source_id=?`, source)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var key core.RatingKey
+		var ids string
+		if err := rows.Scan(&key, &ids); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if key.Kind() == core.KindShow {
+			old[key] = ids
+		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
+	}
+	var changed []core.RatingKey
+	var observations []identity
+	for _, title := range titles {
+		if title.Type != core.TypeShow {
+			continue
+		}
+		ids := fmt.Sprintf("%d:%s:%d", title.IDs.TMDB, title.IDs.IMDb, title.IDs.TVDB)
+		previous, existed := old[title.Key]
+		delete(old, title.Key)
+		if !existed || previous != ids {
+			changed = append(changed, title.Key)
+			observations = append(observations, identity{int64(title.Key), ids})
+		}
+	}
+	for key := range old {
+		changed = append(changed, key)
+	}
+	if err := replaceCatalogueMembers(ctx, tx, dialect, source, titles); err != nil {
+		return nil, err
+	}
+	if len(observations) != 0 {
+		data, err := json.Marshal(observations)
+		if err != nil {
+			return nil, err
+		}
+		observationRows := `SELECT json_extract(value,'$.key') AS key,json_extract(value,'$.ids') AS ids FROM json_each(?)`
+		if dialect == store.Postgres {
+			observationRows = `SELECT * FROM json_to_recordset(CAST(? AS JSON)) AS i(key BIGINT,ids TEXT)`
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE libraries_catalogue_members AS m SET order_identity=i.ids FROM (`+observationRows+`) i WHERE m.source_id=? AND m.key=i.key`, string(data), source); err != nil {
+			return nil, err
+		}
+	}
+	return changed, nil
 }
 
 func replaceCatalogueMembers(ctx context.Context, tx *sql.Tx, dialect store.Dialect, id string, titles []core.Title) error {

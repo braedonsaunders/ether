@@ -231,6 +231,7 @@ type Service struct {
 	now                    func() time.Time
 	gen                    atomic.Uint64
 	onChange               atomic.Pointer[func()]
+	orderPolicyWriter      func(context.Context, *sql.Tx, core.Library, core.Library) error
 	onOrderPolicyChange    atomic.Pointer[func()]
 	snap                   atomic.Pointer[snapshot]
 	showSpecialsDefault    bool

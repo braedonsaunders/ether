@@ -1213,7 +1213,13 @@ func (c *Catalog) UpsertCollectionTitles(ctx context.Context, titles []core.Titl
 
 // UpsertCollectionTitlesAt uses the collection evaluation clock for publication.
 func (c *Catalog) UpsertCollectionTitlesAt(ctx context.Context, titles []core.Title, now time.Time) error {
-	if len(titles) == 0 {
+	return c.UpsertCatalogueSourceSnapshot(ctx, titles, now, nil)
+}
+
+// UpsertCatalogueSourceSnapshot publishes source membership and identities
+// in the same transaction as the titles that were accepted from the source.
+func (c *Catalog) UpsertCatalogueSourceSnapshot(ctx context.Context, titles []core.Title, now time.Time, after func(context.Context, *sql.Tx) error) error {
+	if len(titles) == 0 && after == nil {
 		return nil
 	}
 	titles = append([]core.Title(nil), titles...)
@@ -1227,7 +1233,10 @@ func (c *Catalog) UpsertCollectionTitlesAt(ctx context.Context, titles []core.Ti
 	for i, t := range titles {
 		items[i] = upsertItem{t: t, o: upsertOpts{browsable: t.IsReleased(now), preserveDetailed: true}}
 	}
-	return c.upsertTxAt(ctx, items, now, true)
+	if after == nil {
+		return c.upsertTxAt(ctx, items, now, true)
+	}
+	return c.upsertTxAt(ctx, items, now, true, after)
 }
 
 // UpsertTitle stores a title (exported for tests/seeders and other components that
