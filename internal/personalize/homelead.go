@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -16,8 +17,9 @@ import (
 // default) never repeats what the viewer's Home leads with in the same
 // context: the titles in the first rows a person actually sees there, and
 // the Home's own seeded rows (the same Because-you-watched seed, the same
-// person). It is computed from the memoised Home assembly and the same
-// layout pass the front end runs, so it is deterministic and cheap.
+// person). Each served Home records it from its own assembly and the same
+// layout pass the front end runs, so a library page reads it without
+// assembling Home: deterministic, and a fixed in-memory lookup.
 
 // Home lead window: the first leadRows rows of the Home as arranged for
 // its layout, and the first leadItems titles of each.
@@ -44,16 +46,100 @@ func (l *homeLead) holds(rowID string, k core.RatingKey) bool {
 
 type homeLeadReadKey struct{}
 
-// homeLeadFor computes the Home lead for a section request: the Home
-// assembly for the same viewer and context (memoised, or the draft layout
-// in a preview), arranged in Home order.
+// homeLeadFor returns the Home lead for a section request.
+//
+// A client's section request reads the lead its viewer's served Home
+// recorded (rememberHomeLead) and never assembles Home itself. Assembling
+// it here ran Home's whole preparation (owner rows, playlists, plugin
+// shelves, Continue Watching) inside every library page, so a library
+// page's statements and rows grew with the Home (#1688). Without a
+// recorded Home in this context nothing is held back.
+//
+// An owner preview (wait) still assembles the Home for the same viewer
+// and context (memoised, or the draft layout), arranged in Home order.
 func (e *Engine) homeLeadFor(ctx context.Context, user *core.User, hc core.HubContext, limit int, wait bool, allow func(context.Context, *core.User, *core.Title) bool) *homeLead {
-	ctx = context.WithValue(core.WithCatalogViewer(ctx, user), homeLeadReadKey{}, true)
 	hhc := hc
 	hhc.SectionID = 0
+	if !wait {
+		return e.storedHomeLead(ctx, user, hhc, allow != nil)
+	}
+	ctx = context.WithValue(core.WithCatalogViewer(ctx, user), homeLeadReadKey{}, true)
 	p := e.homeWithPolicy(ctx, user, hhc, "", limit, wait, allow)
 	rows := arrangePage(p.Rows, e.planFor(ctx, userID(user), surfHome), userID(user), hhc, legacyHomePicks)
 	return leadFromRows(rows, min(limit, leadItems))
+}
+
+// leadKey is the context a Home lead belongs to: the viewer, the app, the
+// viewer policy pass and the request context a Home layout arranges by.
+type leadKey struct {
+	user     int64
+	app      string
+	policy   bool
+	bucket   string // Home day part and weekday or weekend
+	device   string
+	product  string
+	platform string
+	client   string
+	day      int
+}
+
+type storedLead struct {
+	lead *homeLead
+	at   time.Time
+}
+
+// leadTTL bounds how long a served Home's lead is reused. A new Home visit
+// in the same context replaces it, and the day part is part of its key.
+const leadTTL = 6 * time.Hour
+
+// leadMaxEntries bounds the recorded leads (one per viewer and context).
+const leadMaxEntries = 4096
+
+func (e *Engine) homeLeadKey(ctx context.Context, user *core.User, hc core.HubContext, policy bool) leadKey {
+	hc.SectionID = 0
+	return leadKey{user: userID(user), app: core.LiveApp(ctx), policy: policy, bucket: hc.Bucket(), device: hc.Device,
+		product: hc.Product, platform: hc.Platform, client: hc.ClientID, day: dayOf(hc.Now, e.loc)}
+}
+
+// rememberHomeLead records what a served Home leads with, from the rows it
+// assembled, arranged in Home order and cut to the cards it requested.
+func (e *Engine) rememberHomeLead(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan, rows []core.HomeRow, limit int, policy bool) {
+	if limit <= 0 {
+		limit = libraryCardWindow
+	}
+	arranged := arrangePage(slices.Clone(rows), pl, userID(user), hc, legacyHomePicks)
+	lead := leadFromRows(arranged, min(limit, leadItems))
+	key := e.homeLeadKey(ctx, user, hc, policy)
+	now := e.now()
+	e.memoMu.Lock()
+	defer e.memoMu.Unlock()
+	if e.leads == nil {
+		e.leads = map[leadKey]storedLead{}
+	}
+	if _, exists := e.leads[key]; !exists && len(e.leads) >= leadMaxEntries {
+		for k, ent := range e.leads {
+			if now.Sub(ent.at) >= leadTTL {
+				delete(e.leads, k)
+			}
+		}
+		if len(e.leads) >= leadMaxEntries {
+			return
+		}
+	}
+	e.leads[key] = storedLead{lead: lead, at: now}
+}
+
+// storedHomeLead returns the lead of the viewer's last served Home in the
+// same context, or nil when there is none.
+func (e *Engine) storedHomeLead(ctx context.Context, user *core.User, hc core.HubContext, policy bool) *homeLead {
+	key := e.homeLeadKey(ctx, user, hc, policy)
+	e.memoMu.Lock()
+	defer e.memoMu.Unlock()
+	ent, ok := e.leads[key]
+	if !ok || e.now().Sub(ent.at) >= leadTTL {
+		return nil
+	}
+	return ent.lead
 }
 
 // leadFromRows collects the lead from arranged Home rows.

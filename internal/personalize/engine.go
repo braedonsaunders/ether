@@ -301,6 +301,9 @@ type Engine struct {
 
 	memoMu sync.Mutex
 	memo   map[memoKey]*memoEntry
+	// leads holds what each viewer's served Home leads with (homelead.go),
+	// so a library page dedupes against it without assembling Home.
+	leads map[leadKey]storedLead
 
 	libraryPools libraryPools
 
@@ -936,6 +939,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	}
 	draftPage, hasDraft := ctx.Value(draftPagesKey{}).(core.RowPage)
 	draft := hasDraft && draftPage.Key == pl.key
+	// A real Home (not a section, a scoped Home, a draft or a Designer
+	// preview) records what it leads with for the viewer's library pages.
+	servedHome := !inLibrary && !hc.HomeScoped && !draft && !previewing
 	var policyContinue []candItem
 	if allow != nil && !inLibrary {
 		policyContinue = e.continueFrom(ctx, inprog)
@@ -1038,6 +1044,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	if ent, ok := e.memoGet(key); ok && ownerVer >= 0 && !draft && observe == nil && len(etherSpecs) == 0 {
 		e.touchPresentation(key, m.generic)
 		p.Rows, p.HomeDeduped = ent.rows, ent.deduped
+		if servedHome {
+			e.rememberHomeLead(ctx, &u, hc, pl, p.Rows, requestedLimit, allow != nil)
+		}
 		if stableCardWindow || publishPlexWindow {
 			p.Rows = limitPageCards(p.Rows, requestedLimit, max(limit, publishedLimit), publishPlexWindow)
 		}
@@ -1083,6 +1092,9 @@ func (e *Engine) homeWithPolicy(ctx context.Context, user *core.User, hc core.Hu
 	a.rk = e.newRankPass(u, hc, section, draft || observe != nil) // learned ranker (ranker.go)
 	p.Rows = e.assemblePage(a, key, draft || len(etherSpecs) > 0)
 	p.HomeDeduped = a.homeDeduped
+	if servedHome {
+		e.rememberHomeLead(ctx, &u, hc, pl, p.Rows, requestedLimit, allow != nil)
+	}
 	a.rk.publishRows(p.Rows) // feature snapshots for the serve log (ranker.go)
 	for _, r := range p.Rows {
 		e.registerHub(r.HubID, r.Kind)
@@ -1192,6 +1204,11 @@ func (e *Engine) pruneMemos(now time.Time) {
 	for k, ent := range e.memo {
 		if now.Sub(ent.at) >= memoTTL {
 			delete(e.memo, k)
+		}
+	}
+	for k, ent := range e.leads {
+		if now.Sub(ent.at) >= leadTTL {
+			delete(e.leads, k)
 		}
 	}
 	e.memoMu.Unlock()
