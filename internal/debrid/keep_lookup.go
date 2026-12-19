@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // KeepAnswer is what a by-id lookup learned about one item. The zero value
@@ -61,9 +60,8 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 		return KeepLookup{Err: errKeepLookupID}
 	}
 	var out KeepLookup
-	var paused time.Time // a lookup reports no pause
 	current := func() bool { return s.entryByID(providerID) == e }
-	if err := s.readForKeep(ctx, e, current, &paused, func(ctx context.Context) error {
+	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		out = keepLookup(ctx, e.p, kind, id)
 		return out.Err
 	}); err != nil {
@@ -89,7 +87,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	gone, err := false, errKeepLookupAnswer // until an answer names the item
 	switch p := p.(type) {
 	case *realDebrid:
-		info, rerr := p.keepInfo(ctx, id, &reply)
+		info, rerr := p.readInfo(ctx, id, &reply)
 		if rerr != nil {
 			gone, err = keepGone(&reply, rerr, http.StatusNotFound, func(b []byte) bool {
 				var e rdError
@@ -186,7 +184,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			}
 		}
 	case *torrin:
-		job, jerr := p.keepJob(ctx, id, &reply) // refuses an answer for another id
+		job, jerr := p.readJob(ctx, id, &reply) // refuses an answer for another id
 		if jerr != nil {
 			gone, err = keepGone(&reply, jerr, http.StatusNotFound, func(b []byte) bool { return torrinErrorMessage(b) == "job not found" }), jerr
 		} else {

@@ -95,9 +95,9 @@ func classifyKeepRow(row any) ObservedState {
 		switch strings.ToLower(r.Status) {
 		case "downloaded":
 			return ObservedFinished
-		case "created", "queued", "downloading", "stalled": // a stall is not terminal
+		case "created", "queued", "downloading":
 			return ObservedTransfer
-		case "error", "failed", "canceled", "cancelled":
+		case "error", "failed", "canceled", "cancelled", "stalled": // no end is documented for a stall
 			return ObservedFailed
 		}
 	case torrinJob:
@@ -199,14 +199,9 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		// admitted after the list's, so the order and the row bound are the
 		// list's first. A queued transfer exists only in getqueued; its id
 		// is a namespace of its own. A real error on either read ends the
-		// listing so its retry time survives.
-		get.path = "/queued/getqueued"
-		get.query = url.Values{"type": {"torrent"}, "bypass_cache": {"true"}}
-		data, err := p.do(ctx, get)
-		if err != nil {
-			return err
-		}
-		queued, queueErr := keepTorBoxQueue(data)
+		// listing so its retry time survives. A full queue page keeps its
+		// rows but is not the whole queue: QueueRead stays false.
+		queued, queueErr := p.keepQueue(ctx, get)
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
@@ -338,7 +333,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 	selected := false
 	switch p := p.(type) {
 	case *realDebrid:
-		r, err := p.keepInfo(ctx, id, nil)
+		r, err := p.readInfo(ctx, id, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -399,7 +394,7 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 			files = append(files, File{ID: f.ID, Path: f.Name, Size: f.Size, Link: f.DownloadURL})
 		}
 	case *torrin:
-		r, err := p.keepJob(ctx, id, nil)
+		r, err := p.readJob(ctx, id, nil)
 		if err != nil {
 			return nil, err
 		}

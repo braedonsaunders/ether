@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"regexp"
 	"time"
 
@@ -89,11 +88,6 @@ type Observation struct {
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
 	QueueRead bool
-	// PausedUntil is reported only, never applied: the known end of the
-	// breaker or auth pause that stopped the reading, or for a Debrid-Link
-	// flood the hour its documentation asks for. Zero when unknown. Err and
-	// the matcher's view do not carry it.
-	PausedUntil time.Time
 }
 
 func (o Observation) identified() bool {
@@ -141,39 +135,15 @@ func keepLists(p Provider) bool {
 	return false
 }
 
-// keepFloodWait: Debrid-Link's floodDetected asks to "retry later (~1h)"
-// (its API error documentation). Reported in PausedUntil only.
-const keepFloodWait = time.Hour
-
-// keepBlocked is e.blocked for Keep: the same refusal, with the end of a
-// breaker or auth pause read under the same lock (zero for a pacer
-// cooldown, which carries its own time).
-func keepBlocked(e *entry, now time.Time) (time.Time, error) {
-	if e.api != nil {
-		if err := e.api.cooldown(); err != nil {
-			return time.Time{}, err
-		}
-	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if now.Before(e.until) {
-		if e.state == "auth_failed" {
-			return e.until, fmt.Errorf("debrid provider %q paused until %s (%s): %w", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError, ErrAuth)
-		}
-		return e.until, fmt.Errorf("debrid provider %q paused until %s (%s)", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError)
-	}
-	return time.Time{}, nil
-}
-
 // ObserveKeepAccounts reads every active account once for Keep, in
 // priority order, on the kept background lane, refusing during explicit
 // Play; the listing writes nothing Play reads. clock is read after those
 // refusals and before the slot and the first provider request of each
 // reading; its error ends that reading before any request. A nil clock
-// leaves At zero (no authority). Errors are the provider path's own; what
-// the reading knows about a pause is reported in PausedUntil. Files reads
-// details on the same lane with the same refusals; it writes nothing Play
-// reads either.
+// leaves At zero (no authority). Errors are the provider path's own,
+// pauses included: the breaker's own check refuses a paused account. Files
+// reads details on the same lane with the same refusals; it writes nothing
+// Play reads either.
 func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Context) (time.Time, error)) []Observation {
 	var out []Observation
 	listed := 0
@@ -193,8 +163,8 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 		o.Absence = policy.absence
 		current := func() bool { return s.entryByID(cfg.ID) == e }
 		o.Current = current
-		read := func(ctx context.Context, paused *time.Time, fn func(context.Context) error) error {
-			return s.readForKeep(ctx, e, current, paused, fn)
+		read := func(ctx context.Context, fn func(context.Context) error) error {
+			return s.readForKeep(ctx, e, current, fn)
 		}
 		started := false
 		switch {
@@ -204,7 +174,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			o.At, o.Err = clock(ctx)
 		}
 		if o.Err == nil {
-			o.Err = read(ctx, &o.PausedUntil, func(ctx context.Context) error {
+			o.Err = read(ctx, func(ctx context.Context) error {
 				account, err := e.p.Account(ctx)
 				if err != nil {
 					return err
@@ -227,8 +197,7 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			o.QueueRead = false
 		}
 		o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
-			var paused time.Time // a detail read reports no pause
-			err = read(ctx, &paused, func(ctx context.Context) error {
+			err = read(ctx, func(ctx context.Context) error {
 				var err error
 				files, err = keepFiles(ctx, e.p, hash, id)
 				return err
@@ -241,30 +210,22 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 }
 
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
-// current, explicit Play, a pause, a busy account), on the kept background
-// lane, within 20 s; paused receives what is known about a pause that
-// stopped it.
-func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, paused *time.Time, fn func(context.Context) error) error {
+// current, explicit Play, the breaker's pause, a busy account), on the kept
+// background lane, within 20 s.
+func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool, fn func(context.Context) error) error {
 	if !current() || core.ExplicitPlay(ctx) {
 		return ErrListIncomplete
 	}
 	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
 	defer cancel()
-	if until, err := keepBlocked(e, s.now()); err != nil {
-		*paused = until
+	if err := e.blocked(s.now()); err != nil {
 		return err
 	}
 	if err := e.acquire(ctx); err != nil {
 		return err
 	}
 	defer e.release()
-	err := e.withCooldown(fn(ctx))
-	// Seen only when the answer's body reached the provider code: a
-	// rate limit with a Retry-After header is classified before it.
-	if dlCode(err) == "floodDetected" {
-		*paused = s.now().Add(keepFloodWait)
-	}
-	return err
+	return e.withCooldown(fn(ctx))
 }
 
 const keepQueuedPrefix = "queued:"

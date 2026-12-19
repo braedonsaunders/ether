@@ -219,16 +219,25 @@ func torrinJobPath(id string) string {
 	return torrinJobsPath + "/" + url.PathEscape(id)
 }
 
+// job is Play's job read: readJob, then the forget of a job reported gone.
 func (p *torrin) job(ctx context.Context, id string) (torrinJob, error) {
+	job, err := p.readJob(ctx, id, nil)
+	if errors.Is(err, ErrGone) && torrinJobPath(id) != "" {
+		p.list.forget(id)
+	}
+	return job, err
+}
+
+// readJob is the job request and decode Play's job and Keep share; it
+// refuses an answer for another id and forgets nothing. reply, when set,
+// receives the answer.
+func (p *torrin) readJob(ctx context.Context, id string, reply *apiReply) (torrinJob, error) {
 	var job torrinJob
 	path := torrinJobPath(id)
 	if path == "" {
 		return job, ErrGone
 	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path}, &job)
-	if errors.Is(err, ErrGone) {
-		p.list.forget(id)
-	}
+	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &job)
 	if err == nil && job.ID != id {
 		return job, ErrTransient
 	}

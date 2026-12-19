@@ -52,14 +52,14 @@ func keepDLRows(data []byte) ([]keepDLRow, bool) {
 	return rows, true
 }
 
-// keepDLState is Debrid-Link's state rule, in this order: a server in
-// maintenance, or a status that is negative or not an integer, is Unknown
-// (no failure is invented); a status of 100 or more (its values combine
-// like flags) is Finished, whatever the progress; then the progress, as
-// Play's dlComplete reads it: none is moving, 100 or more is Finished,
-// from 0 to under 100 is moving, and anything else (not a number, below 0,
-// or under 100 but 100 once rounded) is Unknown. A missing or null status
-// or progress reads as absent, as Play reads it (0).
+// keepDLState is Debrid-Link's state rule. A server in maintenance, or a
+// status that is negative or not an integer, is Unknown (no failure is
+// invented). Then Play's completion rule, dlFinished, decides Finished: a
+// status of 100 or more whatever the progress, or a progress of 100 or
+// more. Otherwise a progress from 0 to under 100 is moving, and anything
+// else (not a number, below 0, or under 100 but 100 once rounded) is
+// Unknown. A missing or null status or progress reads as absent, as Play
+// reads it (0).
 func keepDLState(srvMaint bool, status, percent json.RawMessage) ObservedState {
 	st := 0
 	if !keepJSONAbsent(status) {
@@ -72,23 +72,35 @@ func keepDLState(srvMaint bool, status, percent json.RawMessage) ObservedState {
 	if srvMaint || st < 0 {
 		return ObservedUnknown
 	}
-	if st >= dlStatusFinished {
+	pct, ok := keepDLPercent(percent)
+	if dlFinished(st, pct) { // pct is 0 when not ok: the status alone decides
 		return ObservedFinished
 	}
-	if keepJSONAbsent(percent) {
-		return ObservedTransfer
-	}
-	p, ok := keepNumber(percent)
-	if !ok || p.Sign() < 0 {
+	if !ok {
 		return ObservedUnknown
 	}
+	return ObservedTransfer
+}
+
+// keepDLPercent reads a Debrid-Link progress exactly, for dlFinished: 0 when
+// absent, 100 when it is 100 or more, otherwise its whole part. ok is false
+// (and the progress 0) for a value that is not a number, is below 0, or is
+// under 100 but 100 once rounded.
+func keepDLPercent(raw json.RawMessage) (int, bool) {
+	if keepJSONAbsent(raw) {
+		return 0, true
+	}
+	p, ok := keepNumber(raw)
+	if !ok || p.Sign() < 0 {
+		return 0, false
+	}
 	if p.Cmp(big.NewRat(100, 1)) >= 0 {
-		return ObservedFinished
+		return 100, true
 	}
 	if f, _ := p.Float64(); f >= 100 {
-		return ObservedUnknown // under 100, but only rounding would tell
+		return 0, false // under 100, but only rounding would tell
 	}
-	return ObservedTransfer
+	return int(new(big.Int).Quo(p.Num(), p.Denom()).Int64()), true
 }
 
 // keepNumber reads a JSON number exactly. A string, boolean or object is
@@ -176,33 +188,4 @@ func keepCloudHash(link string) (hash string, skip bool) {
 		}
 	}
 	return hash, !named && u.Scheme != "" && u.Scheme != "magnet"
-}
-
-// keepInfo is Real-Debrid's detail read for Keep: the request Play's info
-// sends, through the same pacer, without do's forget of a torrent reported
-// gone, so Play's list cache is left as it was. reply, when set, receives
-// the answer.
-func (p *realDebrid) keepInfo(ctx context.Context, id string, reply *apiReply) (_ *rdInfo, retErr error) {
-	defer scrubProviderError(ctx, &retErr, p.key)
-	var info rdInfo
-	r := apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}
-	_, err := pacedCall(ctx, p.pace, r, false, func(ctx context.Context, r apiRequest) (struct{}, error) {
-		return struct{}{}, p.request(ctx, r, &info)
-	})
-	return &info, err
-}
-
-// keepJob is Torrin's job read for Keep: Play's job without its forget of a
-// job reported gone. reply, when set, receives the answer.
-func (p *torrin) keepJob(ctx context.Context, id string, reply *apiReply) (torrinJob, error) {
-	var job torrinJob
-	path := torrinJobPath(id)
-	if path == "" {
-		return job, ErrGone
-	}
-	_, err := p.do(ctx, apiRequest{method: http.MethodGet, path: path, reply: reply}, &job)
-	if err == nil && job.ID != id {
-		return job, ErrTransient
-	}
-	return job, err
 }

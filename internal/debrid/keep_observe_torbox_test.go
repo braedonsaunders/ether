@@ -114,6 +114,52 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 	}
 }
 
+// The queue is read with an explicit limit. A page holding the limit or more
+// is not the whole queue: its rows are kept, the reading is incomplete and
+// QueueRead stays false, whether or not TorBox honours the limit.
+func TestKeepObservationTorBoxQueueLimit(t *testing.T) {
+	listed := tbList(tbRow("9", strings.Repeat("ef", 20), "cached"))
+	for _, c := range []struct {
+		name      string
+		queued    int
+		coverage  Coverage
+		queueRead bool
+	}{
+		{"one below the limit", keepQueueLimit - 1, CoverageComplete, true},
+		{"at the limit", keepQueueLimit, CoveragePartial, false},
+		{"over the limit", keepQueueLimit + 1, CoveragePartial, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			rows := make([]string, c.queued)
+			for i := range rows {
+				rows[i] = fmt.Sprintf(`{"id":%d,"hash":"%040x","type":"torrent"}`, i+1, i+1)
+			}
+			var limits []string
+			s, _ := obsService(t, []string{config.DebridTorBox}, func(_ string, r *http.Request) (int, string) {
+				if r.URL.Path == tbQueuePath {
+					limits = append(limits, r.URL.Query().Get("limit"))
+					return 200, `{"success":true,"data":[` + strings.Join(rows, ",") + `]}`
+				}
+				return 200, listed
+			})
+			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+			if !slices.Equal(limits, []string{strconv.Itoa(keepQueueLimit)}) {
+				t.Fatalf("queue requests carried limits %q", limits)
+			}
+			queue := 0
+			for _, r := range o.Rows {
+				if r.Kind == ObservedQueue {
+					queue++
+				}
+			}
+			if o.Coverage != c.coverage || o.QueueRead != c.queueRead || queue != c.queued || len(o.Rows) != c.queued+1 ||
+				(c.coverage == CoveragePartial) != errors.Is(o.Err, ErrListIncomplete) || o.CanProveAbsence() {
+				t.Errorf("coverage %d, queue read %t, %d queue rows of %d, %d rows, err %v", o.Coverage, o.QueueRead, queue, c.queued, len(o.Rows), o.Err)
+			}
+		})
+	}
+}
+
 // Ids are exact in both namespaces: a fractional id never aliases an
 // integer one, and torrent 7 and queue 7 are different items.
 func TestKeepObservationTorBoxExactIDs(t *testing.T) {

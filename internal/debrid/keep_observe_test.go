@@ -159,6 +159,12 @@ func TestKeepObservationEveryKind(t *testing.T) {
 		if policy := keepPolicies[kind]; policy.lists != lists || policy.absence != absence {
 			t.Errorf("%s: policy %+v, want lists %t, absence %t", kind, policy, lists, absence)
 		}
+		// For every configured kind, the policy table and the adapter list name
+		// the same readable kinds. (The plugin fixture is a Real-Debrid adapter
+		// under a kind with no policy: the kind gate, not the adapter, refuses it.)
+		if got := keepLists(s.entries[i].p); slices.Contains(config.DebridKinds, kind) && got != keepPolicies[kind].lists {
+			t.Errorf("%s: adapter list says %t, policy table says %t", kind, got, keepPolicies[kind].lists)
+		}
 		if o.ProviderID != "id-"+kind || o.Kind != kind || o.CredentialFP != s.entries[i].accountFP() {
 			t.Errorf("%s: unnamed observation %+v", kind, o)
 		}
@@ -417,8 +423,8 @@ func obsRowProviders() []obsRowProvider {
 			},
 			states: map[string]ObservedState{
 				"downloaded": ObservedFinished, "DOWNLOADED": ObservedFinished,
-				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer, "stalled": ObservedTransfer, "Stalled": ObservedTransfer,
-				"error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
+				"created": ObservedTransfer, "queued": ObservedTransfer, "downloading": ObservedTransfer,
+				"stalled": ObservedFailed, "Stalled": ObservedFailed, "error": ObservedFailed, "failed": ObservedFailed, "canceled": ObservedFailed, "cancelled": ObservedFailed,
 				"other": ObservedUnknown, "": ObservedUnknown,
 			}},
 		{kind: config.DebridTorrin, badIDs: []string{" ", ".", "..", strings.Repeat("a", 257)}, goodIDs: [][2]string{{"a/b", "a/b"}, {strings.Repeat("a", 256), strings.Repeat("a", 256)}},
