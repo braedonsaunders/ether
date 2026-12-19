@@ -447,9 +447,7 @@ func (s *Service) serveBroadcastPlaylist(w http.ResponseWriter, r *http.Request,
 	}
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 }
 func (s *Service) serveBroadcastInit(w http.ResponseWriter, r *http.Request, ss *session) {
 	index, err := s.broadcastSegments(r.Context(), ss)
@@ -531,9 +529,7 @@ func (s *Service) serveBroadcastDASH(w http.ResponseWriter, r *http.Request, ss 
 	b.WriteString(`</SegmentTimeline></SegmentTemplate></Representation></AdaptationSet></Period></MPD>`)
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 	return nil
 }
 func (s *Service) serveBroadcastDASHPart(w http.ResponseWriter, r *http.Request, ss *session, rep int, seq int64, init bool) {
@@ -632,8 +628,6 @@ func (s *Service) serveBroadcastTrackDASH(w http.ResponseWriter, r *http.Request
 	b.WriteString(`</Period></MPD>`)
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 	return nil
 }

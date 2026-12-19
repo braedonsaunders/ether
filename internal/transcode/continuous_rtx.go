@@ -154,14 +154,18 @@ func (m *Manager) continuousRTXPlanFor(r EncoderRequest, holdingPermit bool) (co
 		remote = cfg.RemoteMaxBitrateKbps
 	}
 	capKbps := minPositive(r.ClientCaps.MaxBitrateKbps, remote)
+	videoCapKbps := r.ClientCaps.VideoMaxBitrates["h264"]
 	minVideo := minRTXVideoKbps(height)
-	if capKbps > 0 && capKbps-audioKbps-64 < minVideo {
+	if (capKbps > 0 && capKbps-audioKbps-64 < minVideo) || (videoCapKbps > 0 && videoCapKbps < minVideo) {
 		return continuousRTXPlan{}, key, false
 	}
 	if capKbps == 0 {
 		capKbps = bitrateCeiling(height, "h264") + audioKbps + 64
 	}
 	videoKbps := max(minVideo, capKbps-audioKbps-64)
+	if videoCapKbps > 0 && videoCapKbps < videoKbps {
+		videoKbps = videoCapKbps
+	}
 	segSec := max(1, int(r.SegmentDuration/time.Second))
 	bufsizeKbps := videoKbps * 2
 	if r.LiveSource {

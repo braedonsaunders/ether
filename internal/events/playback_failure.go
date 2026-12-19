@@ -58,6 +58,7 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 	var refusal core.PlaybackRefusal
 	var throttled *core.DebridThrottleError
 	var profile *core.NoProfileReleaseError
+	var differentTitles *core.OnlyDifferentTitlesError
 	var copies interface{ OtherCopiesTried() bool }
 	p.OtherCopiesTried = errors.As(err, &copies) && copies.OtherCopiesTried()
 	var ownerReason interface{ PlaybackOwnerReason() string }
@@ -218,6 +219,8 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		p.ReasonCode, p.Reason = "source_damaged", "part of the release is damaged"
 	case errors.Is(err, core.ErrDebridAuth):
 		p.ReasonCode, p.Reason = "provider_sign_in_failed", "the download provider rejected the server's sign-in"
+	case errors.Is(err, core.ErrPlaybackAlreadyStopped):
+		p.ReasonCode, p.Reason = core.PlaybackAlreadyStoppedCode, core.ErrPlaybackAlreadyStopped.Error()
 	case errors.Is(err, context.Canceled) && (p.Error == "" || p.Error == core.AppStoppedWaiting):
 		p.ReasonCode, p.Reason = "canceled", core.AppStoppedWaiting
 	case errors.Is(err, core.ErrPlaybackSourceTimeout):
@@ -249,6 +252,9 @@ func (p *PlaybackSessionFailedPayload) SetPlaybackFailureReason(err error, title
 		}
 	case errors.Is(err, core.ErrNoCopyFound):
 		p.ReasonCode, p.Reason = "no_release", core.ErrNoCopyFound.Error()
+		if errors.As(err, &differentTitles) {
+			p.Reason = logredact.Source(differentTitles.Error())
+		}
 	case errors.As(err, &profile):
 		p.QualityProfile = profile.Profile
 		p.ReasonCode, p.Reason = "release_unavailable", logredact.Source(profile.Error())
@@ -302,7 +308,7 @@ func (p PlaybackSessionFailedPayload) AttemptOutcome() core.AttemptOutcome {
 		state = core.AttemptCanceled
 	case "source_cooldown", "indexer_budget_exhausted", "source_budget_exhausted", "search_paused", "download_service_busy", "preparing", "download_queued", "more_candidates":
 		state = core.AttemptDeferred
-	case "content_rating", "content_policy", "bedtime", "access_denied",
+	case "content_rating", "content_policy", "bedtime", "access_denied", core.PlaybackAlreadyStoppedCode,
 		string(core.PlaybackViewerMissing), string(core.PlaybackViewerInactive), string(core.PlaybackRemoteDisabled),
 		string(core.PlaybackPolicyUnavailable), string(core.PlaybackPolicyDenied), string(core.PlaybackClientMissing),
 		string(core.PlaybackSessionViewerClash), string(core.PlaybackSessionClientClash), string(core.PlaybackSessionProtocolClash),

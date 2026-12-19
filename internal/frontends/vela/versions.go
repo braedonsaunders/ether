@@ -97,7 +97,7 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *instance) versionItem(ctx context.Context, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) (frontend.ItemDetail, error) {
-	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key}
+	req := frontend.ItemRequest{Viewer: viewer, Device: dev, Key: key, IntroOnly: true}
 	if stored, ok := i.host.Experience.(interface {
 		StoredItem(context.Context, frontend.ItemRequest) (frontend.ItemDetail, error)
 	}); ok && !key.IsPluginKey() && !key.IsLocalPersonalKey() {
@@ -144,7 +144,7 @@ func (i *instance) clearVersionChoice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dev := requestDevice(r)
-	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), k), frontend.ItemRequest{Viewer: v, Device: dev, Key: k})
+	d, err := i.host.Experience.Item(frontend.WithColdDetail(r.Context(), k), frontend.ItemRequest{Viewer: v, Device: dev, Key: k, IntroOnly: true})
 	if err != nil {
 		fail(w, err, r)
 		return

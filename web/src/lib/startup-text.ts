@@ -42,6 +42,32 @@ function sentence(s: string): string {
   return s.charAt(0).toLocaleUpperCase() + s.slice(1);
 }
 
+/** What the old process is still waiting for before it can exit. */
+export function stopDetail(status: StartupStatus | null): string {
+  switch (status?.stopWork?.kind) {
+    case "backup":
+      return t("Waiting for the backup to finish");
+    case "catalogue":
+      return t("Finishing library updates");
+    case "clients":
+      return t("Disconnecting apps");
+    case "cluster":
+      return t("Leaving the cluster");
+    case "jobs":
+      return t("Finishing background work");
+    case "live_tv":
+      return t("Stopping live TV");
+    case "plays":
+      return t("Finishing playback");
+    case "plugins":
+      return t("Stopping add-ons");
+    case "services":
+      return t("Stopping services");
+    default:
+      return t("Finishing requests in progress…");
+  }
+}
+
 /** A starting server's phase as a headline and one line of detail. */
 export function phaseText(s: StartupStatus, now = Date.now()): { title: string; detail: string } {
   // A database update is counted (Step of Steps), not named.
@@ -119,7 +145,7 @@ export function phaseText(s: StartupStatus, now = Date.now()): { title: string; 
     case "starting_services":
       return { title: t("Starting services"), detail: t("Almost ready…") };
     case "stopping":
-      return { title: t("Stopping Ether"), detail: t("Finishing requests in progress…") };
+      return { title: t("Stopping Ether"), detail: stopDetail(s) };
     case "ready":
       return { title: t("Ether is ready"), detail: "" };
     case "failed":

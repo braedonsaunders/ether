@@ -725,6 +725,31 @@ func (c *Cache) ReleaseBytes(releaseID string) int64 {
 	return 0
 }
 
+const livePlaybackPin = "playback:live"
+
+// ActiveCachedReleases reports candidate releases with cached segments and a
+// live playback pin on this node. The shared index is not needed for this hint.
+func (c *Cache) ActiveCachedReleases(ids []string) map[string]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || c.policy.Mode == "off" {
+		return nil
+	}
+	active := make(map[string]bool)
+	for _, id := range ids {
+		if c.shared != nil {
+			if c.shared.liveSegments[id] {
+				active[id] = true
+			}
+		} else if _, live := c.pins[id][livePlaybackPin]; live {
+			if r := c.rels[id]; r != nil && r.bytes > 0 {
+				active[id] = true
+			}
+		}
+	}
+	return active
+}
+
 // ReleaseCacheStates looks up only the releases in the current decision. Before
 // the local startup scan finishes, its records may contain only some segments.
 func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string]core.ReleaseCacheState {
@@ -732,7 +757,7 @@ func (c *Cache) ReleaseCacheStates(ctx context.Context, ids []string) map[string
 		return nil
 	}
 	if c.shared != nil {
-		readCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+		readCtx, cancel := context.WithTimeout(ctx, 75*time.Millisecond)
 		defer cancel()
 		return c.shared.releaseCacheStates(readCtx, ids)
 	}

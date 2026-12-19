@@ -265,6 +265,9 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 		if maxKbps > 0 {
 			target = min(target, cappedVideo)
 		}
+		if b := caps.VideoMaxBitrates[codec]; b > 0 {
+			target = min(target, b)
+		}
 		if h > 480 && target >= bitrateCeiling(h, codec)/4 {
 			steps = append([]qualityStep{{h, target}}, steps...)
 			sourceSize = true
@@ -344,7 +347,7 @@ func qualityVariants(info core.MediaInfo, base core.Decision, caps core.ClientCa
 					reason = "decoder_level_unverified"
 				}
 			}
-			if maxKbps > 0 && peak > maxKbps {
+			if (maxKbps > 0 && peak > maxKbps) || (caps.VideoMaxBitrates[stepCodec] > 0 && videoKbps > caps.VideoMaxBitrates[stepCodec]) {
 				reason = "bitrate_limit"
 			}
 			if reason != "" {

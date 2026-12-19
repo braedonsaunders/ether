@@ -57,9 +57,40 @@ type CachedTitleBatchReader interface {
 	CachedGetMany(context.Context, []RatingKey) (map[RatingKey]Title, error)
 }
 
+// StoredHistoryTitleReader reads local titles for a history window in batch.
+// Callers must apply viewer policy before exposing the returned titles.
+type StoredHistoryTitleReader interface {
+	StoredHistoryTitles(context.Context, []RatingKey) ([]Title, error)
+}
+
+// StoredHistoryTitles reads a history window without discovery or persistent
+// writes. The second result reports whether the catalogue supports the read.
+func (h Host) StoredHistoryTitles(ctx context.Context, keys []RatingKey) ([]Title, bool, error) {
+	if h.Experience == nil {
+		return nil, false, nil
+	}
+	reader, ok := h.Experience.CatalogSource().(StoredHistoryTitleReader)
+	if !ok {
+		return nil, false, nil
+	}
+	titles, err := reader.StoredHistoryTitles(ctx, keys)
+	return titles, true, err
+}
+
 // ContinueEpisodesCatalog resolves the next continue-watching episode per show in batch.
 type ContinueEpisodesCatalog interface {
 	ContinueEpisodes(context.Context, []RatingKey) (map[RatingKey]*Title, error)
+}
+
+// HomeGroupEpisodeCatalog reads the episodes used to group shows on home pages.
+type HomeGroupEpisodeCatalog interface {
+	HomeGroupEpisodes(context.Context, []RatingKey) (map[RatingKey][]Title, error)
+}
+
+// HomeContinueEpisodeCatalog also reads the stored episode pages used for next-up selection.
+type HomeContinueEpisodeCatalog interface {
+	HomeGroupEpisodeCatalog
+	StoredGrandchildren(context.Context, []RatingKey) (map[RatingKey][]Title, error)
 }
 
 // ArtworkPersistenceCatalog reports whether computed artwork palettes may be persisted for a key.
@@ -205,4 +236,29 @@ type PlaylistMemberLoader interface {
 // ProviderIDKeyReader resolves stored provider identifiers to title keys.
 type ProviderIDKeyReader interface {
 	KeysByProviderID(context.Context, string, string, []MediaType) ([]RatingKey, error)
+}
+
+// YearFacetCatalog reads year and decade labels in descending order without title counts.
+type YearFacetCatalog interface {
+	YearFacets(context.Context, Filter, string) ([]FacetValue, error)
+}
+
+// LeafPageCatalog pages descendant episodes when the stored hierarchy is complete.
+type LeafPageCatalog interface {
+	LeafPage(context.Context, Title, Filter, int, int) (Page, bool, error)
+}
+
+// SessionTitleCatalog reads stored playback metadata, including locally owned titles, in one batch.
+type SessionTitleCatalog interface {
+	SessionTitles(context.Context, []RatingKey) (map[RatingKey]Title, error)
+}
+
+// StaticMoviePlaylistPageCatalog pages eligible static movie playlists and includes their runtime aggregate.
+type StaticMoviePlaylistPageCatalog interface {
+	StaticMoviePlaylistPage(context.Context, int64, RatingKey, Filter, int, int) (Page, bool, error)
+}
+
+// PlaylistHeaderReader reads one playlist header without loading its members.
+type PlaylistHeaderReader interface {
+	GetHeader(context.Context, int64, RatingKey) (*Playlist, error)
 }

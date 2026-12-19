@@ -234,19 +234,47 @@ func (s *Service) visibleEpisodeRows(ctx context.Context, v *core.User, batch []
 	if err != nil {
 		return nil, err
 	}
+	policyRows := make([]core.Title, 0, len(batch)+len(parents))
+	policyRows = append(policyRows, batch...)
+	for _, parent := range parents {
+		policyRows = append(policyRows, parent)
+	}
+	ctx = s.preparePageVisibility(ctx, v, policyRows)
 	vis := s.d.Visibility
 	if skipSectionCheck {
 		vis = withoutSectionCheck(vis)
 	}
 	shown := map[core.RatingKey]bool{}
-	for k, parent := range parents {
-		switch {
-		case availabilityInSQL:
-			shown[k] = parent.Key == k && vis.Playable(ctx, v, &parent)
-		case skipSectionCheck:
-			shown[k] = parent.Key == k && vis.Visible(ctx, v, &parent)
-		default:
-			shown[k] = parent.Key == k && s.visible(ctx, v, &parent)
+	published := !availabilityInSQL && core.PublishedAvailability(ctx)
+	if published {
+		parentRows := make([]core.Title, 0, len(parents))
+		for key, parent := range parents {
+			if parent.Key == key {
+				parentRows = append(parentRows, parent)
+			}
+		}
+		var visible []core.Title
+		if skipSectionCheck {
+			visible = vis.VisibleTitles(ctx, v, parentRows)
+		} else {
+			visible, err = s.visibleCandidates(ctx, v, parentRows)
+			if err != nil {
+				return nil, err
+			}
+		}
+		for _, parent := range visible {
+			shown[parent.Key] = true
+		}
+	} else {
+		for k, parent := range parents {
+			switch {
+			case availabilityInSQL:
+				shown[k] = parent.Key == k && vis.Playable(ctx, v, &parent)
+			case skipSectionCheck:
+				shown[k] = parent.Key == k && vis.Visible(ctx, v, &parent)
+			default:
+				shown[k] = parent.Key == k && s.visible(ctx, v, &parent)
+			}
 		}
 	}
 	vis.GetTitle = func(_ context.Context, key core.RatingKey) (*core.Title, error) {
@@ -268,22 +296,28 @@ func (s *Service) visibleEpisodeRows(ctx context.Context, v *core.User, batch []
 				continue
 			}
 		}
-		var allowed bool
-		if availabilityInSQL {
-			allowed = vis.Playable(ctx, v, &title)
-		} else {
-			allowed = vis.Visible(ctx, v, &title)
-		}
-		if !allowed {
-			continue
-		}
-		match, err := s.matchesUserQuery(ctx, v, title, q)
-		if err != nil {
-			return nil, err
-		}
-		if match {
+		if published {
+			out = append(out, title)
+		} else if availabilityInSQL && vis.Playable(ctx, v, &title) || !availabilityInSQL && vis.Visible(ctx, v, &title) {
 			out = append(out, title)
 		}
 	}
-	return out, nil
+	if published {
+		out = vis.VisibleTitles(ctx, v, out)
+	}
+	// An unscoped canonical page has already proved the same section,
+	// inherited policy and availability used for its card watch data.
+	if memo := frontend.RequestMemoFrom(ctx); memo != nil && !scoped && !skipSectionCheck && !ViewerRestricted(s.d.Visibility.Policy, v) {
+		memo.Mu.Lock()
+		if memo.Viewer != nil && memo.Viewer.ID == v.ID {
+			if memo.Visible == nil {
+				memo.Visible = make(map[core.RatingKey]bool, len(out))
+			}
+			for _, episode := range out {
+				memo.Visible[episode.Key] = true
+			}
+		}
+		memo.Mu.Unlock()
+	}
+	return s.filterTitleCandidates(ctx, v, out, q)
 }

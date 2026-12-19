@@ -652,6 +652,12 @@ func versionSourceKey(titleKey core.RatingKey, releaseID string) string {
 }
 
 func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core.RatingKey, rel core.Release, placeholder, searchWarm bool) (core.VersionAvailability, string) {
+	return s.classifyVariantAvailabilityWithVerification(titleKey, rel, placeholder, searchWarm, func() bool {
+		return s.recentlyVerified(ctx, rel.ID)
+	})
+}
+
+func (s *Service) classifyVariantAvailabilityWithVerification(titleKey core.RatingKey, rel core.Release, placeholder, searchWarm bool, verified func() bool) (core.VersionAvailability, string) {
 	if placeholder {
 		if searchWarm {
 			return core.VersionUnavailable, "No matching release found"
@@ -679,7 +685,7 @@ func (s *Service) classifyVariantAvailability(ctx context.Context, titleKey core
 	if hasLocal != nil && hasLocal(rel.ID) {
 		return core.VersionInstant, ""
 	}
-	if confirmFile || s.knownCached(rel) || s.recentlyVerified(ctx, rel.ID) {
+	if confirmFile || s.knownCached(rel) || verified() {
 		return core.VersionCached, ""
 	}
 	if rel.Protocol == core.ProtocolTorrent {

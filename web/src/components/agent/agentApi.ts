@@ -126,6 +126,52 @@ const plexBoostDialogApprovalValues = new Set<string>([
   msg("Use default"),
 ]);
 
+const viewerApprovalText = new Set<string>([
+  msg("Add viewer"),
+  msg("Create viewer"),
+  msg("Pause access"),
+  msg("Resume access"),
+  msg("Let them sign in again"),
+  msg("Sign out everywhere"),
+  msg("Name"),
+  msg("Sign-in method"),
+  msg("Username"),
+  msg("Username and password"),
+  msg("Invite link"),
+  msg("Libraries"),
+  msg("All libraries"),
+  msg("Streams at once"),
+  msg("Quality"),
+  msg("Maximum resolution"),
+  msg("Maximum bitrate"),
+  msg("Viewer"),
+  msg("Unknown viewer"),
+  msg("Unavailable"),
+]);
+
+function viewerApprovalLabel(value: unknown): unknown {
+  return typeof value === "string" && viewerApprovalText.has(value) ? t(value) : value;
+}
+
+function viewerApprovalValue(detail: Record_): unknown {
+  const parts = listOf<Record_>(detail.valueParts, "parts");
+  if (parts.length > 0) {
+    return parts
+      .map((part) => (part.translate === true ? viewerApprovalLabel(part.text) : part.text))
+      .join(", ");
+  }
+  switch (detail.label) {
+    case "Name":
+    case "Username":
+    case "Viewer":
+      return detail.value;
+    case "Libraries":
+      return detail.value === "All libraries" ? t("All libraries") : detail.value;
+    default:
+      return viewerApprovalLabel(detail.value);
+  }
+}
+
 function translateApprovalPart(raw: AgentMessage["parts"][number]): AgentMessage["parts"][number] {
   const approval = record(raw);
   if (approval.type !== "approval-request") return raw;
@@ -170,6 +216,19 @@ function translateApprovalPart(raw: AgentMessage["parts"][number]): AgentMessage
           ),
         },
       ],
+    };
+  }
+  if (category === "Add viewer" || category === "Pause access" || category === "Resume access") {
+    const details = listOf<Record_>(approval.details, "details").map((detail) => ({
+      ...detail,
+      label: viewerApprovalLabel(detail.label),
+      value: viewerApprovalValue(detail),
+    }));
+    return {
+      ...approval,
+      categoryLabel: viewerApprovalLabel(category),
+      description: viewerApprovalLabel(approval.description),
+      details,
     };
   }
   if (typeof category !== "string" || !curationApprovalCategories.has(category)) return raw;
@@ -224,6 +283,7 @@ export async function decideAgentApproval(
 ): Promise<{
   status: string;
   continued?: boolean;
+  inviteUrl?: string;
   failureReason?: string;
   result?: { channel?: import("../../pages/livetv/model").Channel };
 }> {

@@ -187,8 +187,31 @@ func RebuildPostgresRestoreTables(ctx context.Context, tx *sql.Tx, tables []stri
 			disabled = append(disabled, t)
 		}
 	}
+	// These local tables receive no COPY rows. Set their secondary indexes
+	// aside here so the fixture's derived rows get the same bulk treatment.
+	var rebuildIndexes func() error
+	if ctx.Value(disposablePostgresCopyKey{}) == true {
+		var local []string
+		for _, table := range tables {
+			if omitLogicalTable(table, true) {
+				local = append(local, table)
+			}
+		}
+		if len(local) > 0 {
+			var err error
+			rebuildIndexes, err = deferFixtureIndexes(ctx, tx, local)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	for _, stmt := range statements {
 		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			return err
+		}
+	}
+	if rebuildIndexes != nil {
+		if err := rebuildIndexes(); err != nil {
 			return err
 		}
 	}

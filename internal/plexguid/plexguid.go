@@ -603,58 +603,40 @@ func (s *Service) cachedMany(ctx context.Context, keys []core.RatingKey, queueRe
 	}
 	cutoff := time.Now().Add(-cacheTTL).Unix()
 	out := make(map[core.RatingKey]string, len(uniq))
-	const chunkSize = 200
-	for start := 0; start < len(uniq); start += chunkSize {
-		end := min(start+chunkSize, len(uniq))
-		chunk := uniq[start:end]
-		var b strings.Builder
-		b.WriteString(`SELECT m.rating_key,m.guid, ` + identityExists + `, ` + staleCreditsRule + `, ` + childGUIDCollision + ` FROM plexguid_mappings m WHERE m.rating_key IN (`)
-		args := make([]any, 0, len(chunk)+1)
-		for i, k := range chunk {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteByte('?')
-			args = append(args, int64(k))
+	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), uniq)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT m.rating_key,m.guid, `+identityExists+`, `+staleCreditsRule+`, `+childGUIDCollision+` FROM plexguid_mappings m WHERE m.rating_key IN (`+source+`) AND m.checked_at>? AND `+identityVerified, arg, cutoff)
+	if err != nil {
+		return out
+	}
+	type candidate struct {
+		key          core.RatingKey
+		guid         string
+		hasIdentity  bool
+		staleCredits bool
+		collision    bool
+	}
+	var cands []candidate
+	for rows.Next() {
+		var rk int64
+		var guid string
+		var hasIdentity, staleCredits, collision bool
+		if err := rows.Scan(&rk, &guid, &hasIdentity, &staleCredits, &collision); err == nil && guid != "" {
+			cands = append(cands, candidate{key: core.RatingKey(rk), guid: guid, hasIdentity: hasIdentity, staleCredits: staleCredits, collision: collision})
 		}
-		b.WriteString(`) AND m.checked_at>? AND ` + identityVerified)
-		args = append(args, cutoff)
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
-		if err != nil {
+	}
+	if err := rows.Err(); err != nil {
+		slog.Default().Warn("plexguid: cached mappings not fully loaded", "err", err)
+	}
+	_ = rows.Close()
+	for _, c := range cands {
+		// Old proofs must be re-verified before being exposed.
+		if !c.hasIdentity || c.staleCredits || c.collision {
+			if queueRefresh {
+				s.enqueuePriority(c.key)
+			}
 			continue
 		}
-		// Read the chunk before consulting the namesake lookup: the latter
-		// issues its own queries, and a cursor must not be open across them.
-		type candidate struct {
-			key          core.RatingKey
-			guid         string
-			hasIdentity  bool
-			staleCredits bool
-			collision    bool
-		}
-		var cands []candidate
-		for rows.Next() {
-			var rk int64
-			var guid string
-			var hasIdentity, staleCredits, collision bool
-			if err := rows.Scan(&rk, &guid, &hasIdentity, &staleCredits, &collision); err == nil && guid != "" {
-				cands = append(cands, candidate{key: core.RatingKey(rk), guid: guid, hasIdentity: hasIdentity, staleCredits: staleCredits, collision: collision})
-			}
-		}
-		if err := rows.Err(); err != nil {
-			slog.Default().Warn("plexguid: cached mappings not fully loaded", "err", err)
-		}
-		_ = rows.Close()
-		for _, c := range cands {
-			// Old proofs must be re-verified before being exposed.
-			if !c.hasIdentity || c.staleCredits || c.collision {
-				if queueRefresh {
-					s.enqueuePriority(c.key)
-				}
-				continue
-			}
-			out[c.key] = c.guid
-		}
+		out[c.key] = c.guid
 	}
 	return out
 }

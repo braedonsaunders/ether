@@ -155,10 +155,15 @@ func titleMatchForDialect(d store.Dialect, alias, query string, postgresFold boo
 			return alias + `key IN (SELECT key FROM catalog_titles WHERE ` + primary + `
 				UNION SELECT a.key FROM catalog_alt_titles a WHERE ` + alternate + `)`, append(primaryArgs, alternateArgs...)
 		}
-		if postgresFold && !store.IsASCII(query) {
-			return postgresTitleMatchRow(alias, query, true)
-		}
 	}
+	return titleMatchRow(d, alias, query, postgresFold)
+}
+
+func titleMatchRow(d store.Dialect, alias, query string, postgresFold bool) (string, []any) {
+	if d == store.Postgres {
+		return postgresTitleMatchRow(alias, query, postgresFold)
+	}
+	like := "%" + escapeLike(query) + "%"
 	op := store.Like(d)
 	return "(" + alias + "title " + op + ` ? ESCAPE '\' OR ` + alias + "original_title " + op + ` ? ESCAPE '\' OR EXISTS (SELECT 1 FROM catalog_alt_titles a WHERE a.key=` + alias + "key AND a.title " + op + ` ? ESCAPE '\'))`, []any{like, like, like}
 }
@@ -274,7 +279,7 @@ func (c *Catalog) personPrefixSQL(terms namematch.Terms, limit int) (string, []a
 	expr := personPrefixExpression(terms, `"`, "*", " ", " OR ")
 	return `SELECT p.person_tmdb,p.name,p.credits FROM catalog_person_names_fts f
 		CROSS JOIN catalog_person_names p NOT INDEXED
-		WHERE p.person_tmdb=f.rowid AND catalog_person_names_fts MATCH ? AND p.credits>0 LIMIT ?`, []any{expr, limit}
+		WHERE p.person_tmdb=f.rowid AND catalog_person_names_fts MATCH ? AND p.credits>0 ORDER BY f.rank LIMIT ?`, []any{expr, limit}
 }
 
 func postgresShortPersonToken(token string) bool {
@@ -393,7 +398,7 @@ func (c *Catalog) PersonCreditKeys(ctx context.Context, person int64, types []co
 	if person <= 0 || limit <= 0 || len(types) == 0 {
 		return nil, nil
 	}
-	q, args := personCreditKeysSQL(person, types, limit)
+	q, args := c.personCreditKeysSQL(person, types, limit)
 	rows, err := c.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -541,13 +546,16 @@ func (c *Catalog) PersonByTMDB(ctx context.Context, person int64) (core.Person, 
 	// that title credits. Crew portraits have no such route.
 	var name, thumb string
 	var key int64
-	if kinds[0] != "crew" {
-		_ = c.db.QueryRowContext(ctx, `SELECT thumb, key FROM catalog_credits WHERE person_tmdb=? AND kind=? AND thumb<>'' LIMIT 1`, person, kinds[0]).Scan(&thumb, &key)
-	}
-	err = c.db.QueryRowContext(ctx, `SELECT name FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1`, person).Scan(&name)
-	if err != nil {
-		err = c.db.QueryRowContext(ctx, `SELECT name FROM catalog_credits WHERE person_tmdb=? LIMIT 1`, person).Scan(&name)
-	}
+	// Keep the fallback inside the same read even when a fixture or an
+	// imported credit has a blank name or no portrait for the primary role.
+	err = c.db.QueryRowContext(ctx, `SELECT
+		COALESCE((SELECT name FROM catalog_credits WHERE person_tmdb=? AND name<>'' LIMIT 1),
+			(SELECT name FROM catalog_credits WHERE person_tmdb=? LIMIT 1), ''),
+		COALESCE(portrait.thumb,''), COALESCE(portrait.key,0)
+		FROM (SELECT 1 AS anchor) name_lookup LEFT JOIN (
+			SELECT thumb,key FROM catalog_credits
+			WHERE person_tmdb=? AND kind=? AND kind<>'crew' AND thumb<>'' LIMIT 1
+		) portrait ON 1=1`, person, person, person, kinds[0]).Scan(&name, &thumb, &key)
 	if err != nil {
 		return core.Person{}, nil, 0, err
 	}

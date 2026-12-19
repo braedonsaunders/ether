@@ -174,10 +174,11 @@ func TestClaimsAddNoProviderRequest(t *testing.T) {
 			for _, ctx := range []context.Context{context.Background(), askCtx()} {
 				db := store.OpenTest(t)
 				scope := claimTestScope(db, strings.Split(tc.name, "/")[0], true)
-				on, acq, err := runBase(t, tc, ctx, func(r *AcquireRequest) { r.claims = scope })
+				log, _, acq, err := runBaseLog(t, tc, ctx, func(r *AcquireRequest) { r.claims = scope })
 				scope.settle(acq, err)
-				if errText(err) != tc.err || !slices.Equal(on, tc.requests) {
-					t.Fatalf("requests with claims\n%q (%v)\nbefore claims\n%q", on, err, tc.requests)
+				settleRemovals(t, scope)
+				if on, want := log.snapshot(), ruleRequests(tc, true); errText(err) != tc.err || !slices.Equal(on, want) {
+					t.Fatalf("requests with claims\n%q (%v)\nbefore claims, under the removal rule\n%q", on, err, want)
 				}
 				flushClaims(t, scope.w)
 				if n := len(readClaims(t, db)); n != 1 {
@@ -193,8 +194,8 @@ func TestClaimsAddNoProviderRequest(t *testing.T) {
 
 // A plugin provider's add is claimed through the exported calls the adapter
 // uses. Its row is queued, never waited for, even with the writer stuck;
-// its answer proves nothing, and today's removal is recorded on the row
-// with the same checks as before.
+// its answer proves nothing (an Added flag is not proof), so the removal
+// rule keeps the item and no removal is recorded.
 func TestPluginAddClaim(t *testing.T) {
 	db := store.OpenTest(t)
 	scope := claimTestScope(db, "plugin:demo", true)
@@ -207,20 +208,20 @@ func TestPluginAddClaim(t *testing.T) {
 	c.Answered("P1", true, nil)
 	var removedIDs []string
 	remove := func(_ context.Context, id string) error { removedIDs = append(removedIDs, id); return nil }
-	if !req.RemoveAdded(context.Background(), c, "P1", remove) || !slices.Equal(removedIDs, []string{"P1"}) {
+	if req.RemoveAdded(context.Background(), c, "P1", remove) || len(removedIDs) != 0 {
 		t.Fatalf("removal %v", removedIDs)
 	}
 	release()
 	flushClaims(t, scope.w)
 	rows := readClaims(t, db)
 	if len(rows) != 1 || rows[0].itemID != "P1" || rows[0].itemKind != itemPlugin || rows[0].origin != originUnknown ||
-		rows[0].state != claimAcked || rows[0].removedBy != "uncached-trial" || rows[0].lane != "ask" {
+		rows[0].state != claimAcked || rows[0].removedBy != "" || rows[0].lane != "ask" {
 		t.Fatalf("claims %+v", rows)
 	}
 	// Removal off, or the item in use: no delete, as before.
 	off := AcquireRequest{claims: scope}
 	inUse := AcquireRequest{claims: scope, RemoveUncached: true, MayRemove: func(context.Context, string) bool { return false }}
-	if off.RemoveAdded(context.Background(), nil, "P2", remove) || inUse.RemoveAdded(context.Background(), nil, "P3", remove) || len(removedIDs) != 1 {
+	if off.RemoveAdded(context.Background(), nil, "P2", remove) || inUse.RemoveAdded(context.Background(), nil, "P3", remove) || len(removedIDs) != 0 {
 		t.Fatalf("removed %v", removedIDs)
 	}
 	var none *AddClaim
@@ -309,10 +310,10 @@ func TestClaimCrashBeforeRequestSentLeavesUnclear(t *testing.T) {
 }
 
 // The process stops after the ack committed and before the outcome: the row
-// stays acked, created with strong proof, its cleanup due set and no
-// outcome, and the next start leaves it so (only "sent" rows are marked).
-// Retention never deletes it. Nothing removes on such a row: any rule that
-// does must require a committed outcome.
+// stays acked, created with strong proof, with no outcome and no cleanup
+// due (only a failed settlement arms it), and the next start leaves it so
+// (only "sent" rows are marked). Retention never deletes it, and the
+// startup cleanup never takes it up.
 func TestClaimCrashAfterAckBeforeOutcomeLeavesAckedWithoutOutcome(t *testing.T) {
 	db := store.OpenTest(t)
 	f := &fakeRD{cached: true}
@@ -335,7 +336,7 @@ func TestClaimCrashAfterAckBeforeOutcomeLeavesAckedWithoutOutcome(t *testing.T) 
 		t.Fatalf("after restart %+v", rows)
 	}
 	var due int64
-	if err := db.QueryRow(`SELECT cleanup_due FROM debrid_claims`).Scan(&due); err != nil || due == 0 {
+	if err := db.QueryRow(`SELECT cleanup_due FROM debrid_claims`).Scan(&due); err != nil || due != 0 {
 		t.Fatalf("cleanup_due %d (%v)", due, err)
 	}
 	var prunable int

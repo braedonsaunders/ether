@@ -197,6 +197,51 @@ func (s *Service) PutRules(ctx context.Context, user int64, r Rules) error {
 	if user < 0 {
 		return errors.New("invalid user")
 	}
+	if err := writeRules(ctx, s.db, user, &r); err != nil {
+		return err
+	}
+	s.forgetRules()
+	return s.syncLanguages(ctx, user, r)
+}
+
+// InitialRules fills omitted subtitle settings and validates a new viewer's rules.
+func InitialRules(r Rules) (Rules, error) {
+	defaults := Default()
+	if r.SubtitleMode == "" {
+		r.SubtitleMode = defaults.SubtitleMode
+	}
+	if r.SubtitleStyle == "" {
+		r.SubtitleStyle = defaults.SubtitleStyle
+	}
+	r.canonicalizeLanguages()
+	return r, r.Validate()
+}
+
+// WriteInitialRules persists rules and their language mirror before membership
+// is published. The subsequent membership refresh invalidates cached defaults.
+func WriteInitialRules(ctx context.Context, tx *sql.Tx, user int64, r Rules) error {
+	r, err := InitialRules(r)
+	if err != nil {
+		return err
+	}
+	if err := writeRules(ctx, tx, user, &r); err != nil {
+		return err
+	}
+	mirror := func(languages []string) string {
+		values := make([]string, len(languages))
+		for i, language := range languages {
+			values[i] = strings.ToLower(language)
+		}
+		data, _ := json.Marshal(values)
+		return string(data)
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE auth_users SET audio_languages=?, subtitle_languages=?, inherits_languages=0 WHERE id=?`, mirror(r.AudioLanguages), mirror(r.SubtitleLanguages), user)
+	return err
+}
+
+func writeRules(ctx context.Context, db interface {
+	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}, user int64, r *Rules) error {
 	r.canonicalizeLanguages()
 	if err := r.Validate(); err != nil {
 		return err
@@ -205,12 +250,8 @@ func (s *Service) PutRules(ctx context.Context, user int64, r Rules) error {
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET rules=excluded.rules`, user, string(b))
-	if err != nil {
-		return err
-	}
-	s.forgetRules()
-	return s.syncLanguages(ctx, user, r)
+	_, err = db.ExecContext(ctx, `INSERT INTO trackprefs_rules(user_id,rules) VALUES(?,?) ON CONFLICT(user_id) DO UPDATE SET rules=excluded.rules`, user, string(b))
+	return err
 }
 
 // HasViewerRules reports whether this viewer stored their own rules. GetRules
@@ -232,7 +273,7 @@ type storedValue struct {
 }
 
 func (s *Service) storedRules(ctx context.Context, generation uint64, user int64) (Rules, bool, error) {
-	row, err := reqmemo.Do(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
+	row, err := reqmemo.Snapshot(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
 		var v storedValue
 		err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rules FROM trackprefs_rules WHERE user_id=?`, []any{user}, &v.raw)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -268,6 +309,23 @@ func (s *Service) GetRules(ctx context.Context, user int64) (Rules, error) {
 // getRules layers the viewer's own rules over the inherited ones, reading
 // every stored layer at one rules generation.
 func (s *Service) getRules(ctx context.Context, generation uint64, user int64) (Rules, error) {
+	if reqmemo.PageSnapshot(ctx) {
+		type ruleRead struct {
+			rules Rules
+			err   error
+		}
+		read, _ := reqmemo.Do(ctx, s.rulesMemoKey("merged", generation, user), func() (ruleRead, error) {
+			rules, err := s.loadRules(ctx, generation, user)
+			// A deadline belongs to the page read. Retain it so subsequent
+			// items and the unscoped fallback do not repeat the lookup.
+			return ruleRead{rules, err}, nil
+		})
+		return cloneRules(read.rules), read.err
+	}
+	return s.loadRules(ctx, generation, user)
+}
+
+func (s *Service) loadRules(ctx context.Context, generation uint64, user int64) (Rules, error) {
 	r, err := s.inheritedRulesAt(ctx, generation, user)
 	if err != nil {
 		return r, err

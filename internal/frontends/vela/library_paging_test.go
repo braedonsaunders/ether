@@ -31,7 +31,7 @@ func TestLibraryItemsContinuation(t *testing.T) {
 					return frontend.Page{}, frontend.ErrNotAvailable
 				}
 			}
-			if q.Limit == 50 {
+			if q.Limit >= 50 {
 				last = q.Offset
 			}
 			return frontend.Page{Items: all[last:min(last+q.Limit, len(all))], Total: len(all), TotalExact: true}, nil

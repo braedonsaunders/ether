@@ -271,13 +271,21 @@ func (s *Service) MediaInfoOf(ctx context.Context, fileID int64) (core.MediaInfo
 	if err != nil {
 		return core.MediaInfo{}, false, err
 	}
+	info, ok := localFileMediaInfo(f, stack)
+	return info, ok, nil
+}
+
+func localFileMediaInfo(f File, stack stackManifest) (core.MediaInfo, bool) {
+	if len(stack.members) > 0 {
+		return stack.mediaInfo()
+	}
 	p, ok := ParseProbe(f.Probe)
 	if !ok {
-		return core.MediaInfo{}, false, nil
+		return core.MediaInfo{}, false
 	}
 	info := p.ClientMediaInfo(f.Size)
 	info.UnmappedEpisodeTimeline = len(f.Episodes) > 1
-	return info, true, nil
+	return info, true
 }
 
 // ReleaseMediaInfo returns the stored MediaInfo for a native local-file
@@ -291,9 +299,23 @@ func (s *Service) ReleaseMediaInfo(ctx context.Context, rel core.Release) (core.
 	if !ok {
 		return core.MediaInfo{}, false
 	}
-	info, ok, err := s.MediaInfoOf(ctx, fileID)
-	if err != nil || !ok {
-		return core.MediaInfo{}, false
+	var info core.MediaInfo
+	var loaded bool
+	if page, ok := ctx.Value(releasePageKey{}).(releasePage); ok && page.service == s {
+		facts, found := page.media[fileID]
+		if found {
+			if !facts.found {
+				return core.MediaInfo{}, false
+			}
+			info, loaded = core.CloneMediaInfo(facts.info), true
+		}
+	}
+	if !loaded {
+		var err error
+		info, ok, err = s.MediaInfoOf(ctx, fileID)
+		if err != nil || !ok {
+			return core.MediaInfo{}, false
+		}
 	}
 	if rel.Size > info.Size {
 		info.Size = rel.Size

@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 type visibilityEntry struct {
@@ -57,9 +58,17 @@ func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Titl
 }
 
 func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items []core.Title, input discoverySnapshot, gateRevision string) []core.Title {
+	if memo := core.SearchMemoFrom(ctx); memo != nil && s.hasGateTable && core.PublishedAvailability(ctx) {
+		if _, ok := s.d.Catalog.(publishedEvidenceReader); ok {
+			// Populate the request's raw evidence even when this projection
+			// has a cached decision. Later projections can then share it.
+			ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, memo)
+			return s.filterDiscovery(ctx, items, input)
+		}
+	}
 	now := input.now
 	allowed := map[core.RatingKey]bool{}
-	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), input.tvFeed, input.catalogDigital, gateRevision)
+	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), frontend.QuietIdentity(ctx), input.tvFeed, input.catalogDigital, frontend.CalendarArtwork(ctx), gateRevision)
 	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
 	keys := make(map[core.RatingKey]visibilityKey)
 	var candidates []int
@@ -177,6 +186,16 @@ func (s *Service) FilterDiscoveryCurrent(ctx context.Context, items []core.Title
 func (s *Service) JudgedOnFacts(ctx context.Context) func(core.Title) bool {
 	snap := s.snapshotFor(ctx)
 	return func(t core.Title) bool {
+		if s.hasGateTable && core.PublishedAvailability(ctx) {
+			if t.Type != core.TypeShow {
+				return false
+			}
+			if _, ok := s.d.Catalog.(interface {
+				PublishedDiscoveryShows(context.Context, []core.RatingKey, core.Filter) (map[core.RatingKey]bool, error)
+			}); ok {
+				return false
+			}
+		}
 		// Digital-mode movies use indexed home-date evidence exclusively.
 		// Their genres, names and credits cannot affect this decision. Old
 		// read-only schemas still run the legacy release matcher.

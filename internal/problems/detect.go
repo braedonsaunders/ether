@@ -72,7 +72,6 @@ func (s *Service) Close() {
 
 func (s *Service) housekeeping(ctx context.Context) {
 	s.loadMutes(ctx)
-	var marker *runMarker
 	var snapshots, errorScans <-chan time.Time
 	var lastErrorScan time.Time
 	if s.opts.Logs != nil {
@@ -81,7 +80,7 @@ func (s *Service) housekeeping(ctx context.Context) {
 		errorScans = poll.C
 	}
 	if s.opts.RunMarker != "" {
-		marker = s.startRunMarker(ctx)
+		s.startRunMarker(ctx)
 		poll := time.NewTicker(10 * time.Second)
 		defer poll.Stop()
 		snapshots = poll.C
@@ -106,7 +105,7 @@ func (s *Service) housekeeping(ctx context.Context) {
 			case <-errorScans:
 				lastErrorScan = s.scanServerErrors(ctx, lastErrorScan)
 			case <-snapshots:
-				s.saveRunMarker(marker)
+				s.saveRunMarker()
 			case <-tick.C:
 				break housekeep
 			}
@@ -798,6 +797,18 @@ func (s *Service) Get(ctx context.Context, id string) (*Problem, error) {
 	}
 	if r.Type == TypeRecorded {
 		localizeRecordedTimeline(tl)
+	}
+	if r.Type == TypeLibrarySync && r.Subject.Kind == "library" {
+		s.resolveLibrarySyncSubject(ctx, r)
+		for i := range tl {
+			if tl[i].Kind != KindOccurrence {
+				continue
+			}
+			name, tail, ok := strings.Cut(tl[i].Text, " couldn't be updated")
+			if ok && strings.HasPrefix(strings.TrimSpace(name), "$t:") {
+				tl[i].Text = r.Subject.Name + " couldn't be updated" + tail
+			}
+		}
 	}
 	if r.Type == TypeProviderThrottled {
 		for i := range tl {

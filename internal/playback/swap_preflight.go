@@ -35,7 +35,7 @@ func (m *Manager) probedNeedsVideoTranscode(info core.MediaInfo, caps core.Clien
 		return core.Decision{}, false
 	}
 	if len(caps.VideoCodecs) == 0 && len(caps.Containers) == 0 && caps.MaxHeight == 0 &&
-		caps.MaxBitrateKbps == 0 && len(caps.VideoMaxHeights) == 0 &&
+		caps.MaxBitrateKbps == 0 && len(caps.VideoMaxHeights) == 0 && len(caps.VideoMaxBitrates) == 0 &&
 		caps.Product == "" && caps.Platform == "" && caps.Protocol == "" && !caps.ExplicitNoHDR {
 		return core.Decision{}, false
 	}

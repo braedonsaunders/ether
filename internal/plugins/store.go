@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
@@ -24,6 +25,13 @@ import (
 )
 
 func init() {
+	store.Register("plugins", 19, "")
+	store.RegisterDialect("plugins", 19, store.Postgres, store.PostgresCacheInvalidationSQL("plugins_settings", pluginSettingsStoreInvalidation))
+	store.Register("plugins", 18, `ALTER TABLE plugins_installed ADD COLUMN source_scope TEXT NOT NULL DEFAULT '';`)
+	store.Register("plugins", 17, "")
+	store.RegisterDialect("plugins", 17, store.Postgres, store.PostgresCacheInvalidationSQL("plugins_installed", pluginHostAccessInvalidation))
+	store.Register("plugins", 16, `ALTER TABLE plugins_installed ADD COLUMN marketplace_id TEXT NOT NULL DEFAULT '';
+ ALTER TABLE plugins_installed ADD COLUMN update_marketplace_id TEXT NOT NULL DEFAULT '';`)
 	store.Register("plugins", 15, `ALTER TABLE plugins_installed ADD COLUMN package_revision TEXT NOT NULL DEFAULT '';`)
 	store.Register("plugins", 14, "")
 	store.RegisterApply("plugins", 14, migrateDeclaredPublicIPGrants)
@@ -187,30 +195,35 @@ func (g Grants) viewerGranted(id int64) bool {
 
 // Record is one installed plugin as stored.
 type Record struct {
-	packageRevision string
-	rolesRevision   string
-	ID              string
-	Name            string
-	Version         string
-	Kind            string
-	Manifest        Manifest
-	ManifestRaw     json.RawMessage
-	SourceKind      string // url|github|pkg|studio|catalogue
-	SourceURL       string
-	Enabled         bool
-	Verified        bool
-	Shadow          bool
-	AutoUpdate      bool
-	UpdateVersion   string
-	updateManifest  string
-	updateFiles     string
-	PrevVersion     string
-	InstalledAt     time.Time
-	UpdatedAt       time.Time
+	packageRevision     string
+	rolesRevision       string
+	ID                  string
+	Name                string
+	Version             string
+	Kind                string
+	Manifest            Manifest
+	ManifestRaw         json.RawMessage
+	SourceKind          string // url|github|pkg|studio|catalogue
+	SourceURL           string
+	MarketplaceID       string
+	updateMarketplaceID string
+	Enabled             bool
+	Verified            bool
+	Shadow              bool
+	AutoUpdate          bool
+	UpdateVersion       string
+	updateManifest      string
+	updateFiles         string
+	PrevVersion         string
+	InstalledAt         time.Time
+	UpdatedAt           time.Time
 	// RolesOff are the capabilities the owner switched off (a Stremio
 	// add-on's catalogs, streams, subtitles…). Manifest already reflects
 	// them: EffectiveEther leaves them out.
 	RolesOff         []Capability
+	sourceScope      string
+	rolesManaged     bool
+	scopeManaged     bool
 	ReplaceLibraries bool `json:"-"`
 	Removed          bool `json:"-"` // set on the final disabled projection after uninstall
 }
@@ -286,11 +299,14 @@ type CallRecord struct {
 }
 
 type storage struct {
+	installed             *clusterbus.Snapshot[installedRows]
+	installedLoadMu       sync.Mutex
 	db                    *sql.DB
 	sealer                config.FieldSealer
 	now                   func() time.Time
 	settingsRevision      atomic.Uint64
-	settingsCache         sync.Map // plugin ID -> cachedSettings
+	settingsCache         atomic.Pointer[cachedSettings]
+	settingsLoadMu        sync.Mutex
 	settingsCacheTTL      time.Duration
 	publishSettingsChange func(context.Context)
 
@@ -302,7 +318,7 @@ type storage struct {
 	hostAccessCache         map[string]hostAccessSnapshot
 }
 
-const pluginRecordCols = `id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,roles_off,replace_libraries,package_revision`
+const pluginRecordCols = `id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,roles_off,replace_libraries,package_revision,marketplace_id,update_marketplace_id,source_scope`
 
 type rawPluginRow struct {
 	r                Record
@@ -316,28 +332,17 @@ type rawPluginRow struct {
 
 func scanRawPluginRow(s interface{ Scan(...any) error }, extra ...any) (rawPluginRow, error) {
 	var row rawPluginRow
-	columns := []any{&row.r.ID, &row.r.Name, &row.r.Version, &row.r.Kind, &row.man, &row.r.SourceKind, &row.r.SourceURL, &row.en, &row.ver, &row.sh, &row.au, &row.r.UpdateVersion, &row.updMan, &row.updFiles, &row.r.PrevVersion, &row.inst, &row.upd, &row.rolesOff, &row.replace, &row.r.packageRevision}
+	columns := []any{&row.r.ID, &row.r.Name, &row.r.Version, &row.r.Kind, &row.man, &row.r.SourceKind, &row.r.SourceURL, &row.en, &row.ver, &row.sh, &row.au, &row.r.UpdateVersion, &row.updMan, &row.updFiles, &row.r.PrevVersion, &row.inst, &row.upd, &row.rolesOff, &row.replace, &row.r.packageRevision, &row.r.MarketplaceID, &row.r.updateMarketplaceID, &row.r.sourceScope}
 	err := s.Scan(append(columns, extra...)...)
 	return row, err
 }
 
-func (s *storage) finalizeRecord(ctx context.Context, row rawPluginRow) (Record, error) {
+func (s *storage) finalizeRecord(row rawPluginRow) (Record, error) {
 	r := row.r
 	if r.SourceURL != "" {
-		plain, legacy, err := config.OpenWith(s.sealer, r.SourceURL, "plugins_installed", "source_url", r.ID)
+		plain, _, err := config.OpenWith(s.sealer, r.SourceURL, "plugins_installed", "source_url", r.ID)
 		if err != nil {
 			return Record{}, err
-		}
-		if legacy && s.sealer != nil {
-			sealed, err := config.SealWith(s.sealer, plain, "plugins_installed", "source_url", r.ID)
-			if err != nil {
-				return Record{}, err
-			}
-			if sealed != r.SourceURL {
-				if err = s.writeHostAccess(ctx, `UPDATE plugins_installed SET source_url=? WHERE id=? AND source_url=?`, sealed, r.ID, r.SourceURL); err != nil {
-					return Record{}, err
-				}
-			}
 		}
 		r.SourceURL = plain
 	}
@@ -355,6 +360,8 @@ func (s *storage) finalizeRecord(ctx context.Context, row rawPluginRow) (Record,
 		}
 	}
 	r.Manifest.rolesOff = r.RolesOff
+	r.Manifest.sourceScope = r.sourceScope
+	r.applyRoleEnvironment()
 	r.Enabled, r.Verified, r.Shadow, r.AutoUpdate = row.en == 1, row.ver == 1, row.sh == 1, row.au == 1
 	r.updateManifest, r.updateFiles = row.updMan, row.updFiles
 	r.ReplaceLibraries = row.replace == 1
@@ -362,6 +369,36 @@ func (s *storage) finalizeRecord(ctx context.Context, row rawPluginRow) (Record,
 	return r, nil
 }
 
+type installedRows struct {
+	ordered []rawPluginRow
+	byID    map[string]int
+}
+
+func (s *storage) installedSnapshot(ctx context.Context) (installedRows, error) {
+	if err := ctx.Err(); err != nil {
+		return installedRows{}, err
+	}
+	if rows, ok := s.installed.Current(); ok {
+		return rows, nil
+	}
+	s.installedLoadMu.Lock()
+	defer s.installedLoadMu.Unlock()
+	return s.installed.Read(ctx, func() (installedRows, error) { return s.loadInstalled(ctx) })
+}
+
+func (s *storage) cachedRecord(ctx context.Context, id string) (Record, error) {
+	rows, err := s.installedSnapshot(ctx)
+	if err != nil {
+		return Record{}, err
+	}
+	index, ok := rows.byID[id]
+	if !ok {
+		return Record{}, ErrNotFound
+	}
+	return s.finalizeRecord(rows.ordered[index])
+}
+
+// record reads the committed row for mutations that build on stored state.
 func (s *storage) record(ctx context.Context, id string) (Record, error) {
 	row, err := scanRawPluginRow(s.db.QueryRowContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed WHERE id=?`, id))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -370,39 +407,134 @@ func (s *storage) record(ctx context.Context, id string) (Record, error) {
 	if err != nil {
 		return Record{}, err
 	}
-	return s.finalizeRecord(ctx, row)
+	return s.finalizeRecord(row)
 }
 
-func (s *storage) list(ctx context.Context) ([]Record, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed ORDER BY name,id`)
+// PinLegacyMarketplace preserves the signed source for installations that
+// predate source tracking, before Ether starts accepting settings changes.
+func (m *Manager) PinLegacyMarketplace(ctx context.Context, marketplaceID string) error {
+	return m.store.writeHostAccess(ctx, `UPDATE plugins_installed SET marketplace_id=?
+ WHERE source_kind='catalogue' AND marketplace_id=''`, marketplaceID)
+}
+
+const marketplaceRecordCols = `id,version,source_kind,marketplace_id,manifest`
+
+func scanMarketplaceRecord(row interface{ Scan(...any) error }) (Record, error) {
+	var r Record
+	var manifest string
+	if err := row.Scan(&r.ID, &r.Version, &r.SourceKind, &r.MarketplaceID, &manifest); err != nil {
+		return Record{}, err
+	}
+	var labels struct {
+		Adult         bool `json:"adult"`
+		BehaviorHints struct {
+			Adult bool `json:"adult"`
+		} `json:"behaviorHints"`
+	}
+	if err := json.Unmarshal([]byte(manifest), &labels); err != nil {
+		return Record{}, err
+	}
+	r.Manifest.Adult = labels.Adult || labels.BehaviorHints.Adult
+	return r, nil
+}
+
+// MarketplaceRecord reads install provenance without any lazy writes.
+func (m *Manager) MarketplaceRecord(ctx context.Context, id string) (Record, error) {
+	r, err := scanMarketplaceRecord(m.store.db.QueryRowContext(ctx, `SELECT `+marketplaceRecordCols+` FROM plugins_installed WHERE id=?`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Record{}, nil
+	}
+	return r, err
+}
+
+// MarketplaceRecords reads only the fields used to select and decorate listings.
+func (m *Manager) MarketplaceRecords(ctx context.Context) (map[string]Record, error) {
+	rows, err := m.store.db.QueryContext(ctx, `SELECT `+marketplaceRecordCols+` FROM plugins_installed`)
 	if err != nil {
 		return nil, err
 	}
-	var raws []rawPluginRow
+	defer rows.Close()
+	out := make(map[string]Record)
 	for rows.Next() {
-		row, err := scanRawPluginRow(rows)
+		r, err := scanMarketplaceRecord(rows)
 		if err != nil {
-			rows.Close()
 			return nil, err
 		}
-		raws = append(raws, row)
+		out[r.ID] = r
 	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
+	return out, rows.Err()
+}
+
+func (s *storage) list(ctx context.Context) ([]Record, error) {
+	rows, err := s.installedSnapshot(ctx)
+	if err != nil {
 		return nil, err
 	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	out := make([]Record, 0, len(raws))
-	for _, row := range raws {
-		r, err := s.finalizeRecord(ctx, row)
+	out := make([]Record, 0, len(rows.ordered))
+	for _, row := range rows.ordered {
+		r, err := s.finalizeRecord(row)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, r)
 	}
 	return out, nil
+}
+
+func (s *storage) loadInstalled(ctx context.Context) (installedRows, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed ORDER BY name,id`)
+	if err != nil {
+		return installedRows{}, err
+	}
+	defer rows.Close()
+	snapshot := installedRows{byID: make(map[string]int)}
+	for rows.Next() {
+		row, err := scanRawPluginRow(rows)
+		if err != nil {
+			return installedRows{}, err
+		}
+		snapshot.byID[row.r.ID] = len(snapshot.ordered)
+		snapshot.ordered = append(snapshot.ordered, row)
+	}
+	if err := rows.Err(); err != nil {
+		return installedRows{}, err
+	}
+	return snapshot, nil
+}
+
+// Seal legacy links before serving requests. The comparison preserves a
+// concurrent install or source edit on another node.
+func (s *storage) migrateSourceURLs(ctx context.Context) error {
+	if s.sealer == nil {
+		return nil
+	}
+	rows, err := s.installedSnapshot(ctx)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows.ordered {
+		r := row.r
+		if r.SourceURL == "" {
+			continue
+		}
+		plain, legacy, err := config.OpenWith(s.sealer, r.SourceURL, "plugins_installed", "source_url", r.ID)
+		if err != nil {
+			return err
+		}
+		if !legacy {
+			continue
+		}
+		sealed, err := config.SealWith(s.sealer, plain, "plugins_installed", "source_url", r.ID)
+		if err != nil {
+			return err
+		}
+		if sealed != r.SourceURL {
+			if err := s.writeHostAccess(ctx, `UPDATE plugins_installed SET source_url=? WHERE id=? AND source_url=?`, sealed, r.ID, r.SourceURL); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 type sqlExecutor interface {
@@ -424,10 +556,10 @@ func (s *storage) upsertRecord(ctx context.Context, db sqlExecutor, r Record) er
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO plugins_installed(id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,replace_libraries) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,kind=excluded.kind,manifest=excluded.manifest,source_kind=excluded.source_kind,source_url=excluded.source_url,enabled=excluded.enabled,verified=excluded.verified,shadow=excluded.shadow,auto_update=excluded.auto_update,update_version=excluded.update_version,update_manifest=excluded.update_manifest,update_files=excluded.update_files,prev_version=excluded.prev_version,updated_at=excluded.updated_at,replace_libraries=excluded.replace_libraries`,
+	_, err = db.ExecContext(ctx, `INSERT INTO plugins_installed(id,name,version,kind,manifest,source_kind,source_url,enabled,verified,shadow,auto_update,update_version,update_manifest,update_files,prev_version,installed_at,updated_at,replace_libraries,marketplace_id,update_marketplace_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(id) DO UPDATE SET name=excluded.name,version=excluded.version,kind=excluded.kind,manifest=excluded.manifest,source_kind=excluded.source_kind,source_url=excluded.source_url,enabled=excluded.enabled,verified=excluded.verified,shadow=excluded.shadow,auto_update=excluded.auto_update,update_version=excluded.update_version,update_manifest=excluded.update_manifest,update_files=excluded.update_files,prev_version=excluded.prev_version,updated_at=excluded.updated_at,replace_libraries=excluded.replace_libraries,marketplace_id=excluded.marketplace_id,update_marketplace_id=excluded.update_marketplace_id`,
 		r.ID, r.Name, r.Version, r.Kind, string(r.ManifestRaw), r.SourceKind, sealedURL,
-		bi(r.Enabled), bi(r.Verified), bi(r.Shadow), bi(r.AutoUpdate), r.UpdateVersion, r.updateManifest, r.updateFiles, r.PrevVersion, timeOr(r.InstalledAt, now), now, bi(r.ReplaceLibraries))
+		bi(r.Enabled), bi(r.Verified), bi(r.Shadow), bi(r.AutoUpdate), r.UpdateVersion, r.updateManifest, r.updateFiles, r.PrevVersion, timeOr(r.InstalledAt, now), now, bi(r.ReplaceLibraries), r.MarketplaceID, r.updateMarketplaceID)
 	return err
 }
 
@@ -527,6 +659,7 @@ func (s *storage) rollbackPackage(ctx context.Context, current, target Record, r
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.invalidateSettings()
 	s.hostAccessChanged(ctx)
 	return nil
 }
@@ -627,6 +760,9 @@ func (s *storage) saveGrants(ctx context.Context, r Record, g *Grants, previous 
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
+	if install != nil {
+		s.invalidateSettings()
+	}
 	s.hostAccessChanged(ctx)
 	return dropped, nil
 }
@@ -653,14 +789,14 @@ func readSettingsRow(ctx context.Context, db rowQueryer, plugin string) (setting
 }
 
 type cachedSettings struct {
-	doc      settingsDocument
+	docs     map[string]settingsDocument
 	revision uint64
 	expires  time.Time
 }
 
 func (s *storage) invalidateSettings() {
 	s.settingsRevision.Add(1)
-	s.settingsCache.Clear()
+	s.settingsCache.Store(nil)
 }
 
 func (s *storage) settingsChanged(ctx context.Context) {
@@ -671,32 +807,74 @@ func (s *storage) settingsChanged(ctx context.Context) {
 	}
 }
 
-// Cache only the encoded document. Runtime callers get independent maps.
-func (s *storage) requestSettings(ctx context.Context, plugin string) (settingsRow, error) {
+// Keep source documents private. Decoding on access gives callers independent
+// maps and leaves credentials sealed until the authorized delivery path opens them.
+func (s *storage) settingsSnapshot(ctx context.Context) (map[string]settingsDocument, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached := s.currentSettings(); cached != nil {
+		return cached.docs, nil
+	}
+	s.settingsLoadMu.Lock()
+	defer s.settingsLoadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cached := s.currentSettings(); cached != nil {
+		return cached.docs, nil
+	}
 	revision := s.settingsRevision.Load()
-	var now time.Time
-	if s.settingsCacheTTL > 0 {
-		now = s.now()
+	rows, err := s.db.QueryContext(ctx, `SELECT plugin,settings,secrets,strings,schema_doc FROM plugins_settings`)
+	if err != nil {
+		return nil, err
 	}
-	if value, ok := s.settingsCache.Load(plugin); ok {
-		cached := value.(cachedSettings)
-		if cached.revision == revision && (cached.expires.IsZero() || now.Before(cached.expires)) {
-			return cached.doc.decode()
+	defer rows.Close()
+	docs := make(map[string]settingsDocument)
+	for rows.Next() {
+		var id string
+		var doc settingsDocument
+		if err := rows.Scan(&id, &doc.settings, &doc.secrets, &doc.strings, &doc.schema); err != nil {
+			return nil, err
 		}
+		docs[id] = doc
 	}
-	doc, err := s.readSettings(ctx, plugin)
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if s.settingsRevision.Load() == revision {
+		cached := &cachedSettings{docs: docs, revision: revision}
+		if s.settingsCacheTTL > 0 {
+			cached.expires = s.now().Add(s.settingsCacheTTL)
+		}
+		s.settingsCache.Store(cached)
+	}
+	return docs, nil
+}
+
+func (s *storage) currentSettings() *cachedSettings {
+	cached := s.settingsCache.Load()
+	if cached != nil && cached.revision == s.settingsRevision.Load() &&
+		(cached.expires.IsZero() || s.now().Before(cached.expires)) {
+		return cached
+	}
+	return nil
+}
+
+func (s *storage) requestSettings(ctx context.Context, plugin string) (settingsRow, error) {
+	docs, err := s.settingsSnapshot(ctx)
 	if err != nil {
 		return settingsRow{}, err
 	}
-	row, err := doc.decode()
-	if err == nil && s.settingsRevision.Load() == revision {
-		cached := cachedSettings{doc: doc, revision: revision}
-		if !now.IsZero() {
-			cached.expires = now.Add(s.settingsCacheTTL)
-		}
-		s.settingsCache.Store(plugin, cached)
+	doc, ok := docs[plugin]
+	if !ok {
+		doc = emptySettingsDocument()
 	}
-	return row, err
+	return doc.decode()
+}
+
+func emptySettingsDocument() settingsDocument {
+	return settingsDocument{settings: "{}", secrets: "{}", strings: "{}"}
 }
 
 func (s *storage) readSettings(ctx context.Context, plugin string) (settingsDocument, error) {
@@ -708,7 +886,7 @@ func readSettingsDocument(ctx context.Context, db rowQueryer, plugin string) (se
 	err := db.QueryRowContext(ctx, `SELECT settings,secrets,strings,schema_doc FROM plugins_settings WHERE plugin=?`, plugin).
 		Scan(&doc.settings, &doc.secrets, &doc.strings, &doc.schema)
 	if errors.Is(err, sql.ErrNoRows) {
-		return settingsDocument{settings: "{}", secrets: "{}", strings: "{}"}, nil
+		return emptySettingsDocument(), nil
 	}
 	return doc, err
 }

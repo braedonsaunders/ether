@@ -1063,8 +1063,12 @@ export function artworkHealth(v: unknown): HealthItem | null {
   if (!isPlainObject(v) || !Array.isArray(v.failing)) return null;
   const hosts = v.failing.filter(isPlainObject).filter((h) => str(h.host));
   if (hosts.length === 0) return null;
+  const hostLabel = (h: Record<string, unknown>) =>
+    str(h.plugin)
+      ? t("{name}: {reason}", { name: str(h.plugin), reason: str(h.host) })
+      : str(h.host);
   const reason = t("Images can't be fetched from {hosts}", {
-    hosts: hosts.map((h) => str(h.host)).join(", "),
+    hosts: hosts.map(hostLabel).join(", "),
   });
   const name = str(v.node);
   return {
@@ -1075,12 +1079,12 @@ export function artworkHealth(v: unknown): HealthItem | null {
     summary: name ? t("{name}: {reason}", { name, reason }) : reason,
     note: t("New posters stay blank until Ether can reach the host. Cached images still show."),
     details: hosts.map((h) =>
-      str(h.loopback)
+      str(h.loopback) && !str(h.plugin)
         ? t(
             "{host} resolves to {address}, this server itself. Check the DNS this server uses (a VPN, an ad blocker or a DNS filter).",
             { host: str(h.host), address: str(h.loopback) },
           )
-        : t("{host}: {error}", { host: str(h.host), error: str(h.lastError) }),
+        : t("{host}: {error}", { host: hostLabel(h), error: str(h.lastError) }),
     ),
   };
 }

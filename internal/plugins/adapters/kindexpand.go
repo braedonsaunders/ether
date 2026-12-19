@@ -347,7 +347,8 @@ func (c *KindCatalog) maybeExpandContainer(ctx context.Context, rec pluginitems.
 		return false, false
 	}
 
-	started, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, true, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signal func()) error {
+	interactive := rec.PluginID != "ether.music" || !core.LocalResponse(ctx)
+	started, pending, _ := c.startContainerFill(ctx, rec, dedupKey, routePath, interactive, func(jobCtx context.Context, run *plugins.ExpandJobRunner, signal func()) error {
 		return c.runContainerExpansion(jobCtx, run, rec, lib.ID, routePath, container, signal)
 	})
 	return started, pending

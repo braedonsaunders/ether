@@ -253,7 +253,7 @@ func RetireManualTitle(ctx context.Context, tx *sql.Tx, from, to core.RatingKey)
 			return err
 		}
 	}
-	return nil
+	return publishAttachedPartForKey(ctx, tx, to)
 }
 
 // RetireManualShow transfers the complete child tree using the same key

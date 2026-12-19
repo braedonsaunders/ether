@@ -24,6 +24,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
+	"github.com/braedonsaunders/ether/internal/plugins"
 	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/stats"
@@ -369,13 +370,35 @@ func (a *App) onPluginItemsSyncEvent(ev pluginitems.SyncEvent) {
 			DurationMS:  ev.DurationMS,
 		}, events.WithSource("pluginitems"))
 	case "failed":
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
 		a.publishEvent(events.EventLibrarySyncFailed, events.LibrarySyncFailedPayload{
 			LibraryID:   libID,
-			LibraryName: libName,
+			LibraryName: a.pluginLibrarySyncName(ctx, core.LibraryID(ev.LibraryID), ev.PluginID, ev.LibraryName),
 			SourceKind:  sourceKind,
 			Error:       ev.Error,
 		}, events.WithSource("pluginitems"))
 	}
+}
+
+func (a *App) pluginLibrarySyncName(ctx context.Context, id core.LibraryID, pluginID, label string) string {
+	var name string
+	if id != 0 && a.libraries != nil {
+		if lib, err := a.libraries.Get(ctx, id); err == nil && lib.IsPluginBacked() && (pluginID == "" || pluginID == lib.PluginID) {
+			name, pluginID = lib.Name, lib.PluginID
+		}
+	}
+	mgr := a.pluginManager()
+	resolve := func(key string) (string, bool) {
+		if mgr == nil || pluginID == "" {
+			return "", false
+		}
+		return mgr.ResolveText(ctx, pluginID, key, "en")
+	}
+	if name = plugins.ResolveTextValue(name, " ", resolve); name != " " {
+		return name
+	}
+	return plugins.ResolveTextValue(label, "A library", resolve)
 }
 
 func (a *App) onCatalogTitlesAdded(items []core.Title) {
@@ -602,6 +625,9 @@ func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 			StreamLimit:      ev.StreamLimit,
 			MaxContentRating: ev.MaxContentRating,
 			AllowedLibraries: libs,
+			PreferredQuality: ev.PreferredQuality,
+			MaxHeight:        ev.MaxHeight,
+			MaxBitrateKbps:   ev.MaxBitrateKbps,
 			Actor:            ev.Actor,
 		}, events.WithSource("auth"))
 	case "grant_revoked":
@@ -662,7 +688,7 @@ func (a *App) wireIdentityLocal(local *identity.Local) {
 	if a == nil || local == nil {
 		return
 	}
-	local.SetOnViewerCreated(func(viewerID int64, username, role, source string) {
+	local.SetOnViewerCreated(func(viewerID int64, username, role, source string, settings identity.ViewerSettings) {
 		if a.eventBus == nil {
 			return
 		}
@@ -678,7 +704,30 @@ func (a *App) wireIdentityLocal(local *identity.Local) {
 			Role:     role,
 			Source:   source,
 		}, events.WithSource("identity"))
+		a.onInitialViewerAccess(viewerID, username, settings)
 	})
+}
+
+// Initial settings are committed with membership. Publish through the same
+// access-change event path used for owner edits without rewriting the account.
+func (a *App) onInitialViewerAccess(viewerID int64, username string, settings identity.ViewerSettings) {
+	if !settings.HasOverrides() {
+		return
+	}
+	ev := auth.ViewerEvent{
+		Kind:             "access_changed",
+		ViewerID:         viewerID,
+		Username:         username,
+		Actor:            "owner",
+		StreamLimit:      settings.StreamLimit,
+		AllowedLibraries: settings.AllowedLibraries,
+	}
+	if prefs := settings.StreamPreferences; prefs != nil {
+		ev.PreferredQuality = prefs.PreferredQuality
+		ev.MaxHeight = prefs.MaxHeight
+		ev.MaxBitrateKbps = prefs.MaxBitrateKbps
+	}
+	a.onAuthViewerEvent(ev)
 }
 
 // wireIdentityGrants attaches grant revocation and first-seen device instrumentation.
@@ -857,6 +906,7 @@ func (a *App) wireIdentityInvite(inv *identity.Invite) {
 				Source:   "invite",
 				InviteID: ev.InviteID,
 			}, events.WithSource("identity"))
+			a.onInitialViewerAccess(ev.ViewerID, ev.Label, ev.Settings)
 		}
 	})
 }

@@ -194,6 +194,9 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	if genre := extra.Get("genre"); genre != "" {
 		q.Filter.Genres = []string{genre}
 	}
+	if extra.Get("search") != "" {
+		r = r.WithContext(frontend.WithSearchMemo(frontend.WithPublishedAvailability(r.Context())))
+	}
 	device := deviceFor(credential)
 	key := catalogQueryKey{viewerID: viewer.ID, deviceID: device.ID, typ: typ, id: catalogID,
 		skip: q.Offset, genre: extra.Get("genre"), search: extra.Get("search")}

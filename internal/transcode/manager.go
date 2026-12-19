@@ -1595,8 +1595,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			previous := rungs[0]
 			rungs = append(rungs[:top], rungs[top+1:]...)
 			rungs[0], d = selected, selected.decision
-			if !previous.decision.VideoCopy && !previous.outsideRealtimeLadder &&
-				previous.width <= policy.MaxWidth && previous.height <= policy.MaxHeight {
+			if !previous.decision.VideoCopy && !previous.outsideRealtimeLadder {
 				previous.id = "source-size"
 				rungs = append(rungs, previous)
 			}
@@ -1609,6 +1608,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	}
 
 	continuationSpec := runSpec{hardwareOwner: hardwareOwner{m, hardwareSession}, Info: req.Info, Decision: d, Start: offset, AdaptiveHLS: req.AdaptiveHLS, Protocol: proto}
+	continuationSpec.tryUnmeasuredSoftware = req.TryUnmeasuredSoftware
 	encodeVOD := !req.LiveInput && d.EncodesVideo(req.Info) && !enhancementSelected(d)
 	managedContinuation := encodeVOD && m.managesContinuation(hw, continuationSpec)
 	autoQuality := !req.QualityPinned && !req.ArchiveInput && req.Resume == nil && req.RecoveryStart == nil
@@ -2090,6 +2090,13 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 			startSeg = at
 		}
 	}
+	if proto == core.ProtocolHLS && plan != nil && total > 0 && !req.LiveInput {
+		if req.RestartPosition > 0 {
+			startSeg = min(total-1, plan.IndexAt(req.RestartPosition-base))
+		} else if req.RestartSegment != nil && *req.RestartSegment >= 0 && *req.RestartSegment < total {
+			startSeg = *req.RestartSegment
+		}
+	}
 	if err := m.admitStartEncoding(ctx, req, life, !req.AdaptiveHLS && d.EncodesVideo(req.Info)); err != nil {
 		return nil, err
 	}
@@ -2223,11 +2230,15 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	if softSubtitleStream != nil {
 		s.softSubtitleInputIndex = *softSubtitleStream
 	}
+	if req.FixedVelaRung != "" && !s.SetFixedVelaRung(req.FixedVelaRung) {
+		return nil, core.ErrNotAvailable
+	}
 	s.mu.Lock()
 	s.qualityPinned = req.QualityPinned
 	s.copyRecovery, s.recoveryLadder = req.CopyRecovery, req.CopyRecovery != nil
 	s.autoEncodeQuality = autoQuality
 	s.allowUnmeasuredH264Opening = allowUnmeasuredH264Opening
+	s.tryUnmeasuredSoftware = req.TryUnmeasuredSoftware
 	s.encoderQualityReason = qualityReason
 	s.staticTSQuality = req.StableTSOpening && s.container == ContainerMPEGTS
 	s.managedContinuation = managedContinuation
@@ -2266,6 +2277,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 		}
 		s.dash = newDASHState(reps, m.opts.dashURLs, manifestID)
 		s.dash.pms = req.PMSDASH
+		s.dash.joinAudio = req.JoinAudioFragments
 	}
 	s.Touch()
 	s.log.Info("transcode session starting", "protocol", proto, "kind", d.Kind, "container", d.Container, "convertDolbyVision", d.ConvertDolbyVision,
@@ -2285,7 +2297,7 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	var err error
 	// A ladder has no selected rendition until the first media/init GET.
 	// Avoid encoding an expensive base only to discard it at that GET.
-	if !req.LazyStart && (len(rungs) <= 1 || len(warmAt) > 0) {
+	if !req.LazyStart && (len(rungs) <= 1 || len(warmAt) > 0 || req.RestartPosition > 0 || req.RestartSegment != nil) {
 		err = s.startRunForContextLocked(ctx, startSeg, false, "session start")
 	}
 	encodesVideo := s.decision.EncodesVideo(s.info)

@@ -19,8 +19,9 @@ import (
 // wrote it, so the listing on any node shows the whole cluster's backups
 // and where each one is. A node reconciles the records of the locations it
 // can see (its own directory, and the current shared one) with the files there
-// whenever it creates or lists backups. Backups in retired shared directories
-// stay available on nodes that can still reach the recorded files.
+// at startup, during node housekeeping, and after settings changes. A backup job reconciles its own
+// destination. Backups in retired shared directories stay available on
+// nodes that can still reach the recorded files.
 // Retention applies per location:
 // each node keeps Retain bundles of its own, the shared directory keeps
 // Retain in total.
@@ -115,6 +116,30 @@ ON CONFLICT(node_id,name) DO UPDATE SET node_name=excluded.node_name, dir=exclud
 	return tx.Commit()
 }
 
+// ReconcileSnapshots publishes bundles in the locations this node can see.
+func (s *Service) ReconcileSnapshots(ctx context.Context) error {
+	node := s.clusterNode()
+	if node == nil {
+		return nil
+	}
+	if err := s.record(ctx, *node, s.dir, false); err != nil {
+		return err
+	}
+	if shared := s.reachableSharedDir(ctx); shared != "" {
+		return s.record(ctx, *node, shared, true)
+	}
+	return nil
+}
+
+func (s *Service) reachableSharedDir(ctx context.Context) string {
+	if st, err := s.Settings(ctx); err == nil && st.SharedDir != "" {
+		if fi, err := os.Stat(st.SharedDir); err == nil && fi.IsDir() {
+			return st.SharedDir
+		}
+	}
+	return ""
+}
+
 // Snapshots lists backups for the owner: this node's bundles on a
 // standalone server, every node's (with where each is) on a clustered one.
 func (s *Service) Snapshots(ctx context.Context) ([]Snapshot, error) {
@@ -122,18 +147,7 @@ func (s *Service) Snapshots(ctx context.Context) ([]Snapshot, error) {
 	if node == nil {
 		return s.List()
 	}
-	if err := s.record(ctx, *node, s.dir, false); err != nil {
-		return nil, err
-	}
-	shared := ""
-	if st, err := s.Settings(ctx); err == nil && st.SharedDir != "" {
-		if fi, err := os.Stat(st.SharedDir); err == nil && fi.IsDir() {
-			shared = st.SharedDir
-			if err := s.record(ctx, *node, shared, true); err != nil {
-				return nil, err
-			}
-		}
-	}
+	shared := s.reachableSharedDir(ctx)
 	rows, err := s.db.QueryContext(ctx, `SELECT node_id,name,node_name,dir,shared,size,created,ether_version FROM backup_files ORDER BY created DESC, name DESC`)
 	if err != nil {
 		return nil, err

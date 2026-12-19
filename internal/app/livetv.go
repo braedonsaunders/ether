@@ -111,7 +111,7 @@ func (a *App) buildLiveTV() error {
 	})
 	a.subscribeLiveTVConfig(svc)
 	a.onair.SetEnabled(svc.WorkAllowed() && svc.Enabled())
-	a.closers = append(a.closers, func() { svc.Close() })
+	a.closers = append(a.closers, a.shutdownCloser("live TV tuners and workers", "live_tv", func() { svc.Close() }))
 	a.subscribeLiveTVWorker()
 	return nil
 }

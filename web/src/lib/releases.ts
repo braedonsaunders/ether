@@ -20,6 +20,11 @@ export function releaseReasonLabel(reason: string): string {
   if (reason === "Posted before the film was shown anywhere") {
     return t("Posted before the film was shown anywhere");
   }
+  if (
+    reason === "Posted before the film was released for home viewing. This copy is likely fake."
+  ) {
+    return t("Posted before the film was released for home viewing. This copy is likely fake.");
+  }
   if (reason === "Could not check which files are in this copy") {
     return t("Could not check which files are in this copy");
   }
@@ -178,6 +183,7 @@ export type PinBatchItem =
   { key: string; releaseId: string } | { key: string; infoHash: string; name?: string };
 
 export interface ConsoleSearch {
+  runtimeConsensus?: { releaseMinutes: number; catalogueMinutes: number };
   titleKey: string;
   titleName: string;
   profile: string;

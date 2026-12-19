@@ -28,13 +28,17 @@ func (s surfaceViewerPolicy) SetMaxRating(ctx context.Context, actor *frontend.V
 }
 
 func (s surfaceViewerPolicy) Allowed(u *core.User, t *core.Title) bool {
+	return s.ScheduledAllowedInContext(context.Background(), u, t)
+}
+
+func (s surfaceViewerPolicy) ScheduledAllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
 	if s.app == nil || s.app.safety == nil {
 		return t != nil && !t.Adult
 	}
 	if t != nil && s.app.isPersonalLocalKey(t.Key) {
-		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowed(u, t)
+		return t.LibraryID > 0 && experience.SectionAllowed(u, int(t.LibraryID)) && s.app.safety.PolicyAllowedContext(ctx, u, t)
 	}
-	return s.app.safety.Allowed(u, t)
+	return s.app.safety.ScheduledAllowedInContext(ctx, u, t)
 }
 
 func (s surfaceViewerPolicy) AllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {

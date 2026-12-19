@@ -222,6 +222,7 @@ func (m *Manager) ServeRelayedRange(w http.ResponseWriter, r *http.Request, sess
 }
 
 func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID string, allowPrefix bool) {
+	core.SetMediaPaced(w, false)
 	s := m.lookup(sessionID)
 	if s == nil {
 		http.Error(w, "unknown playback session", http.StatusNotFound)
@@ -439,8 +440,28 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	if m.opts.TracePlayback || (openingRange > 0 && openingRange <= 8) {
 		rangeStarted = time.Now()
 	}
+	g.mu.Lock()
+	media := g.info.StartupMedia
+	if g.info.Estimated {
+		media = core.MediaByteSpan{}
+	}
+	if media.End <= media.Start && g.info.KeyframesSource != "" && len(g.info.Keyframes) > 0 {
+		// A cached index can establish media positions when the original probe
+		// did not have container bounds. Never extend it into the unknown tail.
+		first, last := g.info.Keyframes[0], g.info.Keyframes[len(g.info.Keyframes)-1]
+		media = core.MediaByteSpan{Start: first.Offset, End: last.Offset + int64(max(1, last.SampleSize))}
+	}
+	g.mu.Unlock()
+	writeOffset := start
+	checkStartupMedia := !core.IsPlaybackProbe(ctx)
 	count := func(n int) {
 		now := m.now()
+		nextOffset := writeOffset + int64(n)
+		if n > 0 && checkStartupMedia && media.Overlaps(writeOffset, nextOffset) {
+			s.noteStartupMedia(g, now)
+			checkStartupMedia = false
+		}
+		writeOffset = nextOffset
 		s.bytes.Add(int64(n))
 		if n > 0 {
 			if !rangeStarted.IsZero() {
@@ -1058,10 +1079,26 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}()
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input
-	// writes tell the encoder watchdog that FFmpeg is consuming its input.
+	// responses contribute to the encoder watchdog's view of source delivery.
 	trackInput := input != nil && meter
 	direct, _ := ctx.Value(directBitrateRestartKey{}).(bool)
-	for c := range ch {
+	for {
+		var c chunk
+		var ok bool
+		if trackInput {
+			select {
+			case c, ok = <-ch:
+			default:
+				input.waitingForData.Add(1)
+				c, ok = <-ch
+				input.waitingForData.Add(-1)
+			}
+		} else {
+			c, ok = <-ch
+		}
+		if !ok {
+			break
+		}
 		if direct && g.sess.directBitrateRestart.Load() {
 			cancel()
 			if c.buf != nil {

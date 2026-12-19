@@ -29,6 +29,10 @@ const (
 )
 
 func init() {
+	store.Register("localmedia", 35, "")
+	store.RegisterDialect("localmedia", 35, store.Postgres,
+		store.PostgresCacheInvalidationSQL("local_roots", "invalidate:"+onlineRootsInvalidation, "path", "online")+
+			store.PostgresCacheInvalidationSQL("local_node_roots", "invalidate:"+onlineRootsInvalidation, "path", "online"))
 	store.RegisterAfter("localmedia", "libraries", "state", "favorites")
 	store.Register("localmedia", 1, schemaSQLite)
 	store.RegisterDialect("localmedia", 1, store.Postgres, schemaPostgres)

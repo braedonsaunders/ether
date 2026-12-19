@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 const uncachedKey = "owner-debrid-key"
@@ -273,7 +274,9 @@ func newUncachedEnv(t *testing.T, kind string, cachedOnly, usenet bool, addSpaci
 	cfg.Debrid.CachedOnly = cachedOnly
 	cfg.Debrid.Providers = []config.DebridProvider{{ID: kind, Name: kind, Kind: kind, APIKey: uncachedKey, Enabled: true}}
 	quiet := slog.New(slog.NewTextHandler(io.Discard, nil))
-	dbr := debrid.NewService(cfg.Debrid, debrid.Options{Logger: quiet,
+	// A database and an installation id, as the app gives the service: the
+	// removal rule deletes only adds a committed record shows are its own.
+	dbr := debrid.NewService(cfg.Debrid, debrid.Options{Logger: quiet, DB: store.OpenTest(t), InstallID: "0123456789abcdef0123456789abcdef",
 		ProviderOptions: debrid.ProviderOptions{HTTPClient: srv.Client(), PollInterval: time.Millisecond, ReadyPolls: 2, RealDebridAddSpacing: addSpacing},
 		NewProvider: func(pc config.DebridProvider, po debrid.ProviderOptions) (debrid.Provider, error) {
 			po.BaseURL = srv.URL + map[string]string{config.DebridRealDebrid: "/rd", config.DebridTorBox: "/tb"}[pc.Kind]

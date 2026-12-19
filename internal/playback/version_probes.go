@@ -419,6 +419,35 @@ func (m *Manager) CachedProbeByKeys(keys []string) (core.MediaInfo, bool) {
 	return m.cachedProbeByKeys(context.Background(), keys)
 }
 
+// CachedProbesByKeys reads durable probe facts for an entire card page.
+func (m *Manager) CachedProbesByKeys(ctx context.Context, keys []string) map[string]core.MediaInfo {
+	out := make(map[string]core.MediaInfo)
+	var missing []string
+	seen := make(map[string]bool)
+	m.releaseProbeMu.RLock()
+	for _, key := range keys {
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if info, ok := m.recentReleaseProbeLocked(key); ok {
+			out[key] = core.CloneMediaInfo(info)
+		} else {
+			missing = append(missing, key)
+		}
+	}
+	m.releaseProbeMu.RUnlock()
+	if len(missing) != 0 && m.deps.DB != nil {
+		probes, _ := m.readReleaseProbeKeys(ctx, missing, releaseProbePublication.generation.Load())
+		for key, info := range probes {
+			if len(info.Streams) != 0 {
+				out[key] = info
+			}
+		}
+	}
+	return out
+}
+
 func (m *Manager) cachedProbeByKeys(ctx context.Context, keys []string) (core.MediaInfo, bool) {
 	batch, _ := ctx.Value(preloadedReleaseProbesKey{}).(preloadedReleaseProbes)
 	var preloaded map[string]core.MediaInfo
@@ -479,9 +508,14 @@ func (m *Manager) RecordProbeByKeys(ctx context.Context, keys []string, info cor
 			unique = append(unique, key)
 		}
 	}
-	if len(unique) != 0 {
-		m.writeReleaseProbeFacts(ctx, unique, unique, facts, "")
+	if len(unique) == 0 {
+		return
 	}
+	if core.LocalResponse(ctx) {
+		m.mergeAndCacheReleaseProbe(unique, unique, facts, "")
+		return
+	}
+	m.writeReleaseProbeFacts(ctx, unique, unique, facts, "")
 }
 
 func itemProbeContentKey(key core.RatingKey) string {
@@ -523,6 +557,49 @@ func (m *Manager) CachedItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 	if m == nil || !key.IsPluginKey() {
 		return core.MediaInfo{}, false
 	}
+	liveInfo, liveFound := m.liveItemProbe(key)
+	if liveFound && len(liveInfo.Chapters) > 0 {
+		return core.CloneMediaInfo(liveInfo), true
+	}
+
+	if info, ok := m.CachedProbeByKeys([]string{itemProbeContentKey(key)}); ok &&
+		(!liveFound || len(info.Chapters) > len(liveInfo.Chapters)) {
+		return info, true
+	}
+	if liveFound {
+		return core.CloneMediaInfo(liveInfo), true
+	}
+	return core.MediaInfo{}, false
+}
+
+// CachedItemProbes reads durable facts for a set of plugin containers.
+func (m *Manager) CachedItemProbes(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]core.MediaInfo {
+	out := make(map[core.RatingKey]core.MediaInfo)
+	if m == nil {
+		return out
+	}
+	var pending []core.RatingKey
+	var contentKeys []string
+	for _, key := range keys {
+		if info, ok := m.liveItemProbe(key); ok {
+			out[key] = info
+			if len(info.Chapters) > 0 {
+				continue
+			}
+		}
+		pending = append(pending, key)
+		contentKeys = append(contentKeys, itemProbeContentKey(key))
+	}
+	durable := m.CachedProbesByKeys(ctx, contentKeys)
+	for i, key := range pending {
+		if info, ok := durable[contentKeys[i]]; ok && len(info.Chapters) > len(out[key].Chapters) {
+			out[key] = info
+		}
+	}
+	return out
+}
+
+func (m *Manager) liveItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 	var liveInfo core.MediaInfo
 	var liveFound bool
 	var liveAt time.Time
@@ -549,18 +626,7 @@ func (m *Manager) CachedItemProbe(key core.RatingKey) (core.MediaInfo, bool) {
 			}
 		}
 	}
-	if liveFound && len(liveInfo.Chapters) > 0 {
-		return core.CloneMediaInfo(liveInfo), true
-	}
-
-	if info, ok := m.CachedProbeByKeys([]string{itemProbeContentKey(key)}); ok &&
-		(!liveFound || len(info.Chapters) > len(liveInfo.Chapters)) {
-		return info, true
-	}
-	if liveFound {
-		return core.CloneMediaInfo(liveInfo), true
-	}
-	return core.MediaInfo{}, false
+	return core.CloneMediaInfo(liveInfo), liveFound
 }
 
 // CachedReleaseProbe returns known facts from the local release and vault caches.
@@ -569,6 +635,44 @@ func (m *Manager) CachedReleaseProbe(rel core.Release) (core.MediaInfo, bool) {
 }
 
 type preloadedReleaseProbesKey struct{}
+type preloadedVaultTracksKey struct{}
+
+// WithReleaseProbePage batches durable probe facts for a menu or candidate pool.
+func (m *Manager) WithReleaseProbePage(ctx context.Context, pool []core.Release) context.Context {
+	ctx = m.withPreloadedReleaseProbes(ctx, pool)
+	ts, ok := m.deps.Vault.(vault.BatchTrackStore)
+	if !ok {
+		return ctx
+	}
+	var targets []vault.TrackTarget
+	seen := make(map[vault.TrackTarget]bool)
+	for _, rel := range pool {
+		key, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf)
+		target := vault.TrackTarget{Key: key, Season: season, Episode: episode}
+		if key != "" && !seen[target] {
+			seen[target] = true
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return ctx
+	}
+	facts, err := ts.TracksMany(ctx, targets)
+	if err != nil {
+		return ctx
+	}
+	for _, target := range targets {
+		if _, ok := facts[target]; !ok {
+			facts[target] = core.MediaInfo{}
+		}
+	}
+	return context.WithValue(ctx, preloadedVaultTracksKey{}, facts)
+}
+
+// CachedReleaseProbeIn reads release facts using any probe page carried by ctx.
+func (m *Manager) CachedReleaseProbeIn(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+	return m.cachedReleaseProbe(ctx, rel)
+}
 
 type preloadedReleaseProbes struct {
 	generation uint64
@@ -631,30 +735,32 @@ func (m *Manager) loadReleaseProbeKeys(ctx context.Context, keys []string) (map[
 	for _, key := range keys {
 		probes[key] = core.MediaInfo{}
 	}
-	for chunk := range store.Chunks(keys, 500) {
-		args := make([]any, 0, len(chunk))
-		for _, key := range chunk {
-			args = append(args, key)
-		}
-		rows, err := m.deps.DB.QueryContext(ctx, `SELECT content_key, info_json FROM release_probes WHERE content_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
-		if err != nil {
+	if len(keys) == 0 {
+		return probes, nil
+	}
+	encoded, _ := json.Marshal(keys)
+	keyRows := "SELECT value FROM json_each(?)"
+	if store.DialectOf(m.deps.DB) == store.Postgres {
+		keyRows = "SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
+	rows, err := m.deps.DB.QueryContext(ctx, `SELECT content_key, info_json FROM release_probes WHERE content_key IN (`+keyRows+`)`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, raw string
+		if err := rows.Scan(&key, &raw); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var key, raw string
-			if err = rows.Scan(&key, &raw); err != nil {
-				break
-			}
-			if facts, ok := decodeReleaseProbeFacts(raw); ok {
-				probes[key] = facts
-			}
-		}
-		scanErr := rows.Err()
-		rows.Close()
-		if err != nil || scanErr != nil {
-			return nil, errors.Join(err, scanErr)
+		if facts, ok := decodeReleaseProbeFacts(raw); ok {
+			probes[key] = facts
 		}
 	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return probes, nil
 }
 
@@ -700,6 +806,10 @@ func (m *Manager) cachedReleaseProbe(ctx context.Context, rel core.Release) (cor
 	}
 	if ts, ok := m.deps.Vault.(vault.TrackStore); ok {
 		if vk, season, episode := vaultTrackTarget(rel, nil, m.deps.ContentIDOf); vk != "" {
+			batch, _ := ctx.Value(preloadedVaultTracksKey{}).(map[vault.TrackTarget]core.MediaInfo)
+			if info, covered := batch[vault.TrackTarget{Key: vk, Season: season, Episode: episode}]; covered {
+				return core.CloneMediaInfo(info), len(info.Streams) != 0
+			}
 			if info, hit, err := ts.Tracks(ctx, vk, season, episode); err == nil && hit {
 				return core.CloneMediaInfo(info), true
 			}

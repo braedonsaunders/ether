@@ -371,6 +371,18 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 	regions := i.preferredRatingRegions(r)
 	loud := i.pageLoudness(r, ts)
 	r, resumes := i.pageClientResumes(r, v, ts)
+	calendar := frontend.CalendarArtwork(r.Context())
+	var discs map[frontend.RatingKey]frontend.TitleDisc
+	if calendar {
+		ctx, err := i.host.PrepareReleaseSummaryPage(r.Context(), ts, i.serverNow())
+		if err != nil {
+			return nil, err
+		}
+		r = r.WithContext(ctx)
+		discs = i.calendarDiscs(r, v, ts)
+	} else {
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), ts, i.serverNow()))
+	}
 	out := []object{}
 	showFavorites := i.offersFavorites()
 	for _, t := range ts {
@@ -386,6 +398,10 @@ func (i *instance) titlesWithUserData(r *http.Request, v *frontend.Viewer, token
 		}
 		if detail {
 			i.projectDiscVersion(r, item, v, t, true)
+		} else if calendar {
+			if disc, ok := discs[t.Key]; ok {
+				item["disc"] = disc
+			}
 		} else {
 			i.projectCachedDisc(r, item, v, t)
 		}
@@ -688,6 +704,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 	type rowLease struct {
 		id      string
 		expires time.Time
+		limit   int
 	}
 	var rowLeases map[string]rowLease
 	var excludedHeroes []string
@@ -706,7 +723,9 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 	}
 	views, hasViews := i.host.Experience.(frontend.RowViews)
 	useRowViews := hasViews && !(placement == frontend.PlacementDetail && (item.IsPluginKey() || item.IsLocalPersonalKey()))
-	viewRequest := frontend.RowViewRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", Placement: placement, ViewID: libraryID, Tab: tab, Item: item, Refresh: refresh}
+	// A detail listing can acquire new shelves after its background fill.
+	// Keep existing row leases usable for pagination, but rebuild new visits.
+	viewRequest := frontend.RowViewRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", Placement: placement, ViewID: libraryID, Tab: tab, Item: item, Refresh: refresh || placement == frontend.PlacementDetail && item != 0 && r.PathValue("id") == ""}
 	if id := r.PathValue("id"); id != "" && useRowViews {
 		cursor := rowCursor{Row: id}
 		if token := r.URL.Query().Get("cursor"); token != "" {
@@ -785,11 +804,20 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			outerMore = true
 			vv = vv[:rowLimit]
 		}
+		pageRequest := func(view frontend.RowView) frontend.RowViewPageRequest {
+			limit := rowItemLimit(r)
+			if placement == frontend.PlacementDetail && frontend.IsDetailCollectionRow(view.Key) {
+				// Detail snapshots keep up to 50 members, with the opened film
+				// included. Deliver that window together in chronological order.
+				limit = 50
+			}
+			return frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: view.ID, Limit: limit}
+		}
 		var pages []frontend.RowViewPage
 		if batch, ok := i.host.Experience.(frontend.RowViewPages); ok && len(vv) > 1 {
 			reqs := make([]frontend.RowViewPageRequest, len(vv))
 			for n, view := range vv {
-				reqs[n] = frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: view.ID, Limit: rowItemLimit(r)}
+				reqs[n] = pageRequest(view)
 			}
 			// The row-view service accepts at most 100 requests per batch.
 			for chunk := range slices.Chunk(reqs, 100) {
@@ -815,7 +843,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			if pages != nil {
 				page = pages[n]
 			} else {
-				page, e = i.resolveRowPage(r, frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: view.ID, Limit: rowItemLimit(r)})
+				page, e = i.resolveRowPage(r, pageRequest(view))
 			}
 			if e != nil {
 				if r.Context().Err() != nil {
@@ -839,7 +867,7 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			if row.Layout.Present.Surface != nil {
 				wireID = surfaceRowWire(row)["id"].(string)
 			}
-			rowLeases[wireID] = rowLease{id: view.ID, expires: expiry}
+			rowLeases[wireID] = rowLease{id: view.ID, expires: expiry, limit: pageRequest(view).Limit}
 			rows = append(rows, row)
 		}
 	} else {
@@ -888,29 +916,50 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 		id, _ := row["id"].(string)
 		if lease, ok := rowLeases[id]; ok {
 			noteBootstrapDeadline(r, lease.expires)
-			noteBootstrapRow(r, frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: lease.id, Limit: rowItemLimit(r)})
+			noteBootstrapRow(r, frontend.RowViewPageRequest{Viewer: v, Device: requestDevice(r), Protocol: "vela", ID: lease.id, Limit: lease.limit})
 			delete(rowLeases, id)
 		}
 	}
 	return out, outerMore, nil
 }
 
-func (i *instance) rowLibraryView(r *http.Request, v *frontend.Viewer, id, tab string) (*frontend.View, error) {
+type rowLibraryViewKey struct{}
+
+func (i *instance) loadRowLibrary(r *http.Request, v *frontend.Viewer, id string) (frontend.View, error) {
+	if view, ok := r.Context().Value(rowLibraryViewKey{}).(frontend.View); ok && view.ID == id {
+		return view, nil
+	}
+	if source, ok := i.host.Experience.(interface {
+		View(context.Context, *frontend.Viewer, string) (frontend.View, error)
+	}); ok {
+		return source.View(r.Context(), v, id)
+	}
 	views, err := i.host.Experience.Views(r.Context(), v)
 	if err != nil {
-		return nil, err
+		return frontend.View{}, err
 	}
 	for _, view := range views {
 		if view.ID == id {
-			activeTab, err := libraryRowsTab(view, tab)
-			if err != nil {
-				return nil, err
-			}
-			effective := rowsTabView(view, activeTab)
-			return &effective, nil
+			return view, nil
 		}
 	}
-	return nil, nil
+	return frontend.View{}, frontend.ErrNotFound
+}
+
+func (i *instance) rowLibraryView(r *http.Request, v *frontend.Viewer, id, tab string) (*frontend.View, error) {
+	view, err := i.loadRowLibrary(r, v, id)
+	if errors.Is(err, frontend.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	activeTab, err := libraryRowsTab(view, tab)
+	if err != nil {
+		return nil, err
+	}
+	effective := rowsTabView(view, activeTab)
+	return &effective, nil
 }
 
 func earlierRowExpiry(a, b time.Time) time.Time {
@@ -929,37 +978,11 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 	if _, ok := r.Context().Value(showNamesKey{}).(map[frontend.RatingKey]string); !ok {
 		r = r.WithContext(context.WithValue(r.Context(), showNamesKey{}, map[frontend.RatingKey]string{}))
 	}
-	// Share card state, ratings and artwork across all shelves in this page.
-	var pageTitles []frontend.Title
-	seenTitles := map[frontend.RatingKey]bool{}
-	for _, row := range rows {
-		ts := row.Items
-		if len(row.Entries) > 0 {
-			ts = nil
-			for _, entry := range row.Entries {
-				if entry.Title != nil {
-					ts = append(ts, *entry.Title)
-				}
-			}
-		}
-		for _, title := range ts {
-			if !seenTitles[title.Key] {
-				seenTitles[title.Key] = true
-				pageTitles = append(pageTitles, title)
-			}
-		}
-	}
-	converted, err := i.titles(r, v, token, pageTitles)
+	batchRequest, err := i.prepareRowCards(r, v, token, rows)
 	if err != nil && (retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil) {
 		return nil, err
 	}
-	if err == nil {
-		cardCache := make(map[frontend.RatingKey]object, len(converted))
-		for n, title := range pageTitles {
-			cardCache[title.Key] = converted[n]
-		}
-		r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cardCache))
-	}
+	r = batchRequest
 	out := []object{}
 	var surfaces map[string]bool
 	wireSources := make([]frontend.Row, 0, len(rows))
@@ -1019,6 +1042,86 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 	return kept, nil
 }
 
+type rowCardsKey struct{}
+
+type rowCards struct {
+	wide        map[frontend.RatingKey][]object
+	collections map[frontend.RatingKey]object
+	withLogo    map[frontend.RatingKey]object
+	playlists   map[frontend.RatingKey][]object
+}
+
+// prepareRowCards shares the same bounded title and artwork passes across a
+// first page or a backfill round. Preserve each row's collection logo rules.
+func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token string, rows []frontend.Row) (*http.Request, error) {
+	var pageTitles, wideTitles []frontend.Title
+	var collections, withLogo []frontend.Collection
+	var playlists []frontend.Playlist
+	seenTitles := map[frontend.RatingKey]bool{}
+	for _, row := range rows {
+		if row.Layout.Present.Surface != nil {
+			continue
+		}
+		var cols []frontend.Collection
+		addTitle := func(title frontend.Title) {
+			if !seenTitles[title.Key] {
+				seenTitles[title.Key] = true
+				pageTitles = append(pageTitles, title)
+			}
+			if isWideCardRow(row) {
+				wideTitles = append(wideTitles, title)
+			}
+		}
+		if len(row.Entries) == 0 {
+			for _, title := range row.Items {
+				addTitle(title)
+			}
+		}
+		for _, entry := range row.Entries {
+			switch {
+			case entry.Kind == frontend.RowEntryTitle && entry.Title != nil:
+				addTitle(*entry.Title)
+			case entry.Kind == frontend.RowEntryCollection && entry.Collection != nil:
+				cols = append(cols, *entry.Collection)
+			case entry.Kind == frontend.RowEntryPlaylist && entry.Playlist != nil:
+				playlists = append(playlists, *entry.Playlist)
+			}
+		}
+		if slices.ContainsFunc(cols, collectionNeedsLogo) {
+			withLogo = append(withLogo, cols...)
+		} else {
+			collections = append(collections, cols...)
+		}
+	}
+	converted, err := i.titles(r, v, token, pageTitles)
+	if err == nil {
+		cards := make(map[frontend.RatingKey]object, len(converted))
+		for n, title := range pageTitles {
+			cards[title.Key] = converted[n]
+		}
+		r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
+	}
+	var art rowCards
+	if _, canBatch := i.host.ImageGrants.(frontend.ImagePageSigner); canBatch {
+		art.wide, _ = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
+		art.playlists, _ = i.playlistArtwork(r.WithContext(frontend.WithoutArtworkMetadata(r.Context())), v, token, playlists)
+		batchCollections := func(cols []frontend.Collection) map[frontend.RatingKey]object {
+			cards, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
+			if err != nil {
+				return nil
+			}
+			out := make(map[frontend.RatingKey]object, len(cols))
+			for n, col := range cols {
+				out[col.Key] = cards[n]
+			}
+			return out
+		}
+		art.collections = batchCollections(collections)
+		art.withLogo = batchCollections(withLogo)
+	}
+	return r.WithContext(context.WithValue(r.Context(), rowCardsKey{}, art)), err
+}
+
 // rowWire retains source entry receipts while converting one authorized page.
 func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, row frontend.Row, sourceOffset int, excludedHeroes []string, hasViews bool) (object, error) {
 	row.RankedTop10 = sourceOffset < frontend.RankedRowSize && (row.RankedTop10 || row.Layout.Present.Numbered)
@@ -1056,24 +1159,39 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 			byID[t["id"].(string)] = t
 		}
 	}
+	cards, _ := r.Context().Value(rowCardsKey{}).(rowCards)
 	var wideArt map[frontend.RatingKey][]object
 	if isWideCardRow(row) && len(ts) > 0 && i.host.ImageGrants != nil {
-		if art, err := i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, ts); err == nil {
-			wideArt = art
+		wideArt = cards.wide
+		if wideArt == nil {
+			wideArt, _ = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, ts)
 		}
 	}
 	colByID := map[string]object{}
 	if len(cols) > 0 {
-		convertedCols, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
-		if err != nil {
-			return nil, err
+		cache := cards.collections
+		if slices.ContainsFunc(cols, collectionNeedsLogo) {
+			cache = cards.withLogo
 		}
-		for _, c := range convertedCols {
-			colByID[c["id"].(string)] = c
+		if cache != nil {
+			for _, col := range cols {
+				if card, ok := cache[col.Key]; ok {
+					colByID[ids.RatingKeyGUID(col.Key)] = card
+				}
+			}
+		}
+		if len(colByID) == 0 {
+			convertedCols, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
+			if err != nil {
+				return nil, err
+			}
+			for _, c := range convertedCols {
+				colByID[c["id"].(string)] = c
+			}
 		}
 	}
-	var playlistArt map[frontend.RatingKey][]object
-	if len(playlists) > 0 {
+	playlistArt := cards.playlists
+	if len(playlists) > 0 && playlistArt == nil {
 		// Sign the covers without loading per-image metadata on Home.
 		artRequest := r.WithContext(frontend.WithoutArtworkMetadata(r.Context()))
 		var err error
@@ -1232,6 +1350,9 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 func rowTitleWire(presentation frontend.RowPresentation, card object, title frontend.Title) object {
 	wire := maps.Clone(card)
 	wire["name"] = title.Title
+	if presentation.Numbered {
+		versionRankedCardArtwork(wire)
+	}
 	applyRowEpisodeCount(presentation, wire, title)
 	return wire
 }
@@ -1291,7 +1412,7 @@ func (i *instance) buildBootstrap(r *http.Request, v *frontend.Viewer, t string,
 		return nil, err
 	}
 	viewer["spoilerFree"] = spoilerFree
-	appDoc := i.appearanceDocument()
+	appDoc := i.appearanceDocument().forProfile(v.DefaultVelaSkinID)
 	navigation, err := i.screenNavigation(r.Context(), v, screenClient(r))
 	if err != nil {
 		return nil, err
@@ -1372,8 +1493,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(r.Context(), k), k)
 	r = r.WithContext(ctx)
+	extrasOnly := strings.HasSuffix(r.URL.Path, "/extras")
 	clientTrailers := i.trailerPlaybackMode() == trailerPlaybackClient
-	d, e := i.host.Experience.Item(i.host.Experience.NoProviderWait(r.Context()), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k, IncludeClientYouTube: clientTrailers})
+	d, e := i.host.Experience.Item(i.host.Experience.NoProviderWait(r.Context()), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k, IncludeClientYouTube: clientTrailers, ExtrasOnly: extrasOnly})
 	if e != nil {
 		fail(w, e, r)
 		return
@@ -1405,7 +1527,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 		extras = append(extras, extra)
 	}
-	if strings.HasSuffix(r.URL.Path, "/extras") {
+	if extrasOnly {
 		cacheDetail(w, r, object{"items": extras}, pending)
 		return
 	}
@@ -1459,6 +1581,9 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
+	if related := i.detailRelatedRows(r, v, t, d.Title.Key); len(related) > 0 {
+		out["related"] = related
+	}
 	// If detailChildren hydrated a previously unhydrated plugin container,
 	// refresh its media counts (childCount / childCounts) in one O(1) read.
 	if d.Title.Key.IsPluginKey() && len(d.Title.ChildCounts) == 0 &&
@@ -1477,6 +1602,41 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	varyLanguage(w)
 	cacheDetail(w, r, out, pending)
 }
+
+func (i *instance) detailRelatedRows(r *http.Request, v *frontend.Viewer, token string, key frontend.RatingKey) []object {
+	switch key.Kind() {
+	case frontend.KindMovie, frontend.KindShow, frontend.KindSeason, frontend.KindEpisode:
+	default:
+		return nil
+	}
+	// Use the snapshot reader so the title response never issues row receipts
+	// or publishes a paginated row visit.
+	snapshots, ok := i.host.Experience.(interface {
+		SnapshotRows(context.Context, frontend.RowRequest) ([]frontend.Row, error)
+	})
+	if !ok {
+		return nil
+	}
+	ctx := i.host.Experience.NoProviderWait(r.Context())
+	const detailLimit = 50
+	rows, err := snapshots.SnapshotRows(ctx, frontend.RowRequest{Viewer: v, Device: requestDevice(r), Placement: frontend.PlacementDetail, Item: key, Limit: detailLimit})
+	if err != nil || len(rows) == 0 {
+		return nil
+	}
+	assignRowKeys(rows)
+	// The title route's path id identifies the title, not a row being paged.
+	rowRequest := r.Clone(ctx)
+	rowRequest.SetPathValue("id", "")
+	wires, err := i.rowsToWire(rowRequest, v, token, rows, nil, nil, false, detailLimit)
+	if err != nil {
+		return nil
+	}
+	return slices.DeleteFunc(wires, func(row object) bool {
+		items, _ := row["items"].([]object)
+		return len(items) == 0
+	})
+}
+
 func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 	v, t, e := i.viewer(r)
 	if e != nil {
@@ -1910,7 +2070,12 @@ func (i *instance) watch(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	exp := i.host.Experience
-	detail, e := exp.Item(ctx, frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k})
+	// Only offline progress and clearing an existing like need the prior
+	// watch state. The response always reads the state after the mutation.
+	detail, e := exp.Item(ctx, frontend.ItemRequest{
+		Viewer: v, Device: requestDevice(r), Key: k,
+		IntroOnly: !b.Offline && !markNotInterested,
+	})
 	if e != nil {
 		fail(w, e, r)
 		return

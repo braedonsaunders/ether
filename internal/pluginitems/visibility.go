@@ -66,6 +66,12 @@ func (s *Service) appendVisibilityForViewer(ctx context.Context, where *strings.
 // PreviewVisibility aggregates in the indexed item store and fetches at most
 // twelve examples per side. It never projects or loads the whole library.
 func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, specs []core.LibraryExclusion, fallback string) (any, error) {
+	ctx, done, err := s.beginCatalogueRead(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+
 	lib := library.ID
 	keptSpecs, keptIndices := libraryfilter.PreviewableRules(specs)
 	policy, err := s.PreviewPolicy(ctx, library, keptSpecs, fallback)
@@ -87,9 +93,27 @@ func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, s
 	if err != nil {
 		return nil, err
 	}
-	shown, err := s.Browse(ctx, BrowseQuery{LibraryID: lib, Level: level, Policy: policy, Limit: 12})
+	scope, scopeArgs := policy.PluginCatalogueScope()
+	shownQuery := BrowseQuery{LibraryID: lib, Level: level, Policy: policy, Limit: 12}
+	var shownTotal int
+	// A level tally covers the whole level. Catalogue selections and browse's
+	// implicit root scope without a level can each select only part of it.
+	if level != "" && scope == "1=1" && hidden.TotalExact {
+		tally, err := s.libraryTally(ctx, lib)
+		if err != nil {
+			return nil, err
+		}
+		if total := tally.countFor(level); tally.active && total >= hidden.Total {
+			shownQuery.NoTotal = true
+			shownTotal = total - hidden.Total
+		}
+	}
+	shown, err := s.Browse(ctx, shownQuery)
 	if err != nil {
 		return nil, err
+	}
+	if !shownQuery.NoTotal {
+		shownTotal = shown.Total
 	}
 	project := func(items []core.KindItem) []core.Title {
 		out := make([]core.Title, 0, len(items))
@@ -106,16 +130,24 @@ func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, s
 	for i := range counts {
 		counts[i] = map[string]int{"movies": 0, "shows": 0}
 	}
-	if columns, args := policy.ForDialect(store.DialectOf(s.db)).PluginCatchCountsSQLForViewer(typ, RuleFields(rec.Decl), core.CatalogViewerID(ctx)); columns != "" {
+	// For a single hide rule with a show default, the first-match count
+	// is already the hidden total. Reuse it instead of scanning the scope
+	// again for the per-rule aggregate.
+	if level != "" && hidden.TotalExact && len(keptSpecs) == 1 && keptSpecs[0].Action != "show" && policy.FallbackForType(typ) != "hide" {
+		key := "movies"
+		if typ == core.TypeShow {
+			key = "shows"
+		}
+		counts[keptIndices[0]][key] = hidden.Total
+	} else if columns, args := policy.ForDialect(store.DialectOf(s.db)).PluginCatchCountsSQLForViewer(typ, RuleFields(rec.Decl), core.CatalogViewerID(ctx)); columns != "" {
 		args = append(args, int64(lib), level)
 		values := make([]int, len(keptSpecs)*2)
 		dest := make([]any, len(values))
 		for i := range values {
 			dest[i] = &values[i]
 		}
-		scope, scopeArgs := policy.PluginCatalogueScope()
 		args = append(args, scopeArgs...)
-		if err := s.db.QueryRowContext(ctx, "SELECT "+columns+" FROM plugin_items i WHERE i.library_id=? AND i.level=? AND ("+scope+")", args...).Scan(dest...); err != nil {
+		if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT "+columns+" FROM plugin_items i WHERE i.library_id=? AND i.level=? AND ("+scope+")", args...).Scan(dest...); err != nil {
 			return nil, err
 		}
 		for i, orig := range keptIndices {
@@ -126,7 +158,7 @@ func (s *Service) PreviewVisibility(ctx context.Context, library core.Library, s
 	if typ == core.TypeShow {
 		movies, shows = 0, hidden.Total
 	}
-	return map[string]any{"total": hidden.Total + shown.Total, "hidden": hidden.Total, "visible": shown.Total, "movies": movies, "shows": shows, "rules": counts, "items": project(hidden.Items), "shown": project(shown.Items)}, nil
+	return map[string]any{"total": hidden.Total + shownTotal, "hidden": hidden.Total, "visible": shownTotal, "movies": movies, "shows": shows, "rules": counts, "items": project(hidden.Items), "shown": project(shown.Items)}, nil
 }
 
 // ConsoleHasVisible probes the top-level library outside the request. A

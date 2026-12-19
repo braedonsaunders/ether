@@ -187,6 +187,7 @@ func (s *Service) reuseVerifiedPlay(ctx context.Context, req core.ResolveRequest
 	}
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
+	s.preferCachedUsenetPeers(ctx, req, ranked, &local)
 	rankAutoVideoCopy(ranked)
 	keepAudioFallbacksLast(ranked)
 	i := slices.IndexFunc(ranked, func(c candidate) bool { return pick.matches(c.rel) })

@@ -36,6 +36,22 @@ CREATE INDEX vault_library_members ON vault_releases(` + libraryTitleKey + `, ke
 			" ON vault_releases((" + order + "), " + libraryTitleKey + ") WHERE dead=0;\n"
 	}
 	store.Register("vault", 11, sql)
+	store.Register("vault", 19, "SELECT 1;")
+	store.RegisterDialect("vault", 19, store.Postgres, postgresLibraryOrderIndexes())
+}
+
+func postgresLibraryOrderIndexes() string {
+	var sql strings.Builder
+	for _, sortBy := range []ListSort{SortLastUsed, SortKind, SortSize, SortAdded, SortUses, SortHealth} {
+		index := "vault_library_order_" + strings.ToLower(string(sortBy))
+		// The first column is NOT NULL. Distinguish the grouped and release
+		// pathkeys so a release page cannot choose a grouped prefix scan
+		// followed by an incremental sort on the release key.
+		sql.WriteString("DROP INDEX " + index + ";\n")
+		sql.WriteString("CREATE INDEX " + index + " ON vault_releases((" +
+			libraryOrder(sortBy) + ") NULLS FIRST, " + libraryTitleKey + ") WHERE dead=0;\n")
+	}
+	return sql.String()
 }
 
 // SetLibraryTitle records a verified playable identity without changing the
@@ -102,6 +118,13 @@ func (v *library) ListLibraryTitles(ctx context.Context, q ListQuery) (ListPageR
 	if q.Desc {
 		dir, cmp = "DESC", "<"
 	}
+	groupOrder := dir
+	if store.DialectOf(v.DB) == store.Postgres && sortBy != SortName {
+		groupOrder = "ASC NULLS FIRST"
+		if q.Desc {
+			groupOrder = "DESC NULLS LAST"
+		}
+	}
 	groupAlias := "title_group"
 	cursor, cursorArgs := libraryTitleCursor(cur, sortBy, cmp)
 	args := append(append([]any{}, filterArgs...), filterArgs...)
@@ -111,7 +134,7 @@ func (v *library) ListLibraryTitles(ctx context.Context, q ListQuery) (ListPageR
 		libraryTitleKey + " AS " + groupAlias + ", " + order + " AS sort_value FROM vault_releases outer_release WHERE " +
 		where + " AND key=(SELECT key FROM vault_releases WHERE " + where + " AND " + libraryTitleKey +
 		"=" + strings.ReplaceAll(titleKeyExpression, "@", "outer_release.") + " ORDER BY " + order + " " + dir + ", key " + dir + " LIMIT 1)) grouped" +
-		" WHERE 1=1" + cursor + " ORDER BY sort_value " + dir + ", title_group " + dir + " LIMIT ?"
+		" WHERE 1=1" + cursor + " ORDER BY sort_value " + groupOrder + ", title_group " + dir + " LIMIT ?"
 	return v.queryLibraryTitles(ctx, q, sortBy, limit, query, args...)
 }
 

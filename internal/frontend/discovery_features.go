@@ -13,6 +13,8 @@ type DiscoveryArtworkSelection struct {
 	Enabled                                     bool
 	BackdropPath                                string
 	BackdropPinned                              bool
+	ReleaseFrame                                bool
+	ReleaseLabel                                string
 	PosterVersion, BackdropVersion, LogoVersion string
 }
 

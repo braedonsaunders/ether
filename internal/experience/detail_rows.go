@@ -23,10 +23,10 @@ func DetailRows(ctx context.Context, viewer *core.User, key core.RatingKey, limi
 			out = append(out, RankedCandidate{ID: "tv.upnext", Purpose: core.RowPurpose("nextUp"), Title: "Up Next", Type: core.TypeEpisode, Items: row.Items})
 		}
 	}
-	ctx, cancel := core.WithDetailEnrichment(ctx)
-	defer cancel()
 	if postPlay != nil {
-		row := LoadPostPlay(ctx, viewer, visibility, limit, seen, postPlay)
+		pickCtx, cancel := core.WithDetailEnrichment(ctx)
+		row := LoadPostPlay(pickCtx, viewer, visibility, limit, seen, postPlay)
+		cancel()
 		if len(row.Items) > 0 {
 			prefix := "movie"
 			if k := key.Kind(); k == core.KindShow || k == core.KindSeason || k == core.KindEpisode {
@@ -38,6 +38,10 @@ func DetailRows(ctx context.Context, viewer *core.User, key core.RatingKey, limi
 	if related == nil {
 		return out, nil
 	}
+	// Post-play has its own local read allowance. Its deadline must not
+	// prevent the related read from admitting a missing TMDB list fill.
+	ctx, cancel := core.WithDetailEnrichment(ctx)
+	defer cancel()
 	var candidates []RankedCandidate
 	rows, err := LoadRelated(ctx, viewer, visibility, limit, seen, func(ctx context.Context, fetch int) ([]RelatedCandidate, error) {
 		var err error
@@ -47,7 +51,7 @@ func DetailRows(ctx context.Context, viewer *core.User, key core.RatingKey, limi
 		}
 		rows := make([]RelatedCandidate, len(candidates))
 		for i, c := range candidates {
-			rows[i] = RelatedCandidate{Index: i, Items: c.Items}
+			rows[i] = RelatedCandidate{Index: i, ID: c.ID, Current: key, Items: c.Items}
 		}
 		return rows, nil
 	})

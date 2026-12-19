@@ -173,13 +173,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	if idleTimeout < abandonedAfter {
 		abandonedAfter = idleTimeout
 	}
-	pauseRetention := in.PauseRetention
-	if pauseRetention <= 0 {
-		pauseRetention = PausedSessionRetention
-	}
-	if idleTimeout > pauseRetention {
-		pauseRetention = idleTimeout
-	}
+	pauseRetention := EffectivePauseRetention(in.PauseRetention, idleTimeout)
 
 	if in.Closed {
 		return SessionLiveness{State: SessionLivenessStopped, Expired: true, PlayingWindow: playingWindow}
@@ -213,7 +207,7 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 		if ref.IsZero() {
 			ref = latestTime(in.LastProgressAt, in.StartedAt)
 		}
-		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && !ref.IsZero() && now.Sub(ref) > pauseRetention
+		expired := !in.BackgroundHeld && in.ActiveReads <= 0 && PausedPastRetention(ref, now, pauseRetention)
 		return SessionLiveness{
 			State:         SessionLivenessPaused,
 			Expired:       expired,
@@ -271,6 +265,26 @@ func EvaluateSessionLiveness(in SessionLivenessInput, now time.Time) SessionLive
 	}
 	expired := !in.BackgroundHeld && !ref.IsZero() && now.Sub(ref) > idleTimeout
 	return SessionLiveness{State: SessionLivenessIdle, Expired: expired, PlayingWindow: playingWindow}
+}
+
+// EffectivePauseRetention returns the paused-stream limit: configured when
+// positive, otherwise PausedSessionRetention (30m), floored at idleTimeout
+// when positive.
+func EffectivePauseRetention(configured, idleTimeout time.Duration) time.Duration {
+	retention := configured
+	if retention <= 0 {
+		retention = PausedSessionRetention
+	}
+	if idleTimeout > retention {
+		retention = idleTimeout
+	}
+	return retention
+}
+
+// PausedPastRetention reports whether an unbroken pause starting at pausedAt
+// has passed retention at now.
+func PausedPastRetention(pausedAt, now time.Time, retention time.Duration) bool {
+	return !pausedAt.IsZero() && retention > 0 && now.Sub(pausedAt) > retention
 }
 
 func latestTime(ts ...time.Time) time.Time {

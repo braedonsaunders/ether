@@ -669,23 +669,32 @@ func (f *Filter) PluginRequiredTextFacets() []core.KindBrowseFacetAlt {
 			}
 			return
 		}
-		const prefix = "EXISTS (SELECT 1 FROM plugin_item_fields f WHERE f.item_ref = i.item_ref AND f.field = ? AND f.v_text IN ("
-		if c.op != "is" || !strings.HasPrefix(c.field, "browse:") || !strings.HasPrefix(c.predicateSQL, prefix) || len(c.predicateArgs) < 2 {
-			return
-		}
-		field := strings.TrimPrefix(c.field, "browse:")
-		alt := core.KindBrowseFacetAlt{Field: field}
-		for _, raw := range c.predicateArgs[1:] {
-			value, ok := raw.(string)
-			if !ok {
-				return
+		if c.op == "is" {
+			if facet, ok := c.pluginTextFacet(); ok {
+				facets = append(facets, facet)
 			}
-			alt.Values = append(alt.Values, value)
 		}
-		facets = append(facets, alt)
 	}
 	for _, c := range r.rules {
 		visit(c)
 	}
 	return facets
+}
+
+// pluginTextFacet recognizes the portable text predicate saved at compile time.
+// Numeric and people facets may also use EXISTS but have different predicates.
+func (c condition) pluginTextFacet() (core.KindBrowseFacetAlt, bool) {
+	field, browse := strings.CutPrefix(c.field, "browse:")
+	if !browse || !strings.HasPrefix(c.predicateSQL, pluginTextFacetExists+" AND f.v_text IN (") || len(c.predicateArgs) < 2 {
+		return core.KindBrowseFacetAlt{}, false
+	}
+	facet := core.KindBrowseFacetAlt{Field: field}
+	for _, raw := range c.predicateArgs[1:] {
+		value, ok := raw.(string)
+		if !ok {
+			return core.KindBrowseFacetAlt{}, false
+		}
+		facet.Values = append(facet.Values, value)
+	}
+	return facet, true
 }

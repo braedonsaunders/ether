@@ -71,6 +71,7 @@ func (s *Session) softwareUHDRequiredLocked(spec runSpec, track int) bool {
 		}
 	}
 	spec.Accel, spec.Features, spec.SoftwareDecode = core.HWAccel{Name: AccelNone}, hw.feat, true
+	spec.tryUnmeasuredSoftware = s.tryUnmeasuredSoftware
 	return s.m == nil || s.m.softwareUHDNeedsDownshift(spec)
 }
 
@@ -91,6 +92,7 @@ func (s *Session) ReplacementRestartHeight(info core.MediaInfo) int {
 
 func (s *Session) softwareReplacementDecisionLocked(info core.MediaInfo, next core.Decision) core.Decision {
 	spec := runSpec{Info: info, Decision: next, Accel: core.HWAccel{Name: AccelNone}, Features: s.hardware().feat, SoftwareDecode: true}
+	spec.tryUnmeasuredSoftware = s.tryUnmeasuredSoftware
 	// Start software recovery at a conservative rung. Retain the codec for
 	// an in-place handoff and use existing workload samples to step lower.
 	spec = s.m.softwareUHDDownshift(spec)

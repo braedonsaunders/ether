@@ -50,6 +50,7 @@ type frontendListeners struct {
 	failures             map[frontend.Protocol]string
 	discovery            *sharedDiscovery
 	discoveryEndpoint    func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	ephemeralPorts       bool
 }
 type runningFrontend struct {
 	unauthorized            *requestlog.UnauthorizedSummary
@@ -145,6 +146,9 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		if spec.TLS {
 			err = errors.New("frontend TLS listener requires a certificate provider")
 			break
+		}
+		if m.ephemeralPorts {
+			spec.Address = "127.0.0.1:0"
 		}
 		var ln net.Listener
 		ln, err = listenFrontend(id, spec.Address)

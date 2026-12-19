@@ -18,6 +18,10 @@ import (
 )
 
 func init() {
+	store.Register("collections", 34, `CREATE INDEX collections_specs_owner ON collections_specs(owner_user_id);`)
+	store.Register("collections_studio_order", 1, `CREATE INDEX collections_specs_studio_order ON collections_specs(builtin,id);`)
+	store.Register("collections_studio_order", 2, `CREATE INDEX collections_specs_snapshot_order ON collections_specs(builtin DESC,id);`)
+	store.RegisterAfter("collections_studio_order", "collections")
 	libraryfilter.RegisterMediaTypeMigration("collections", 9, "collections_specs", "spec_json", "id")
 	// Profile membership checks seek one title within a collection, independent of its size.
 	store.Register("collections", 8, `CREATE INDEX collections_members_profile_lookup ON collections_members(spec_id,key,shared);`)
@@ -257,14 +261,25 @@ func (s *Service) loadNameCandidates(ctx context.Context, foldedName string) ([]
 		pattern.WriteRune(r)
 	}
 	pattern.WriteByte('%')
-	name := "CASE WHEN json_valid(spec_json) THEN COALESCE(json_extract(spec_json, '$.name'),'') ELSE '' END"
+	name := collectionSearchName("spec_json")
 	unicodeName := "(" + name + ") GLOB '*[^ -~]*'"
 	if store.DialectOf(s.db) == store.Postgres {
 		name = "COALESCE(spec_json::jsonb->>'name','') COLLATE \"C\""
 		unicodeName = "(" + name + ") ~ '[^ -~]'"
 	}
 	rows, err := reqmemo.Do(ctx, fmt.Sprintf("collections-name-candidates:%p:%s", s, foldedName), func() ([]*specRow, error) {
-		return s.readSpecRows(ctx, " WHERE ("+unicodeName+" OR LOWER("+name+") LIKE ?)", pattern.String())
+		predicate := " WHERE (" + unicodeName + " OR LOWER(" + name + ") LIKE ?)"
+		if store.DialectOf(s.db) == store.SQLite {
+			predicate = " WHERE (" + collectionSearchNonASCII("spec_json") + " OR LOWER(" + name + ") LIKE ?)"
+			// The first folded letter/digit starts either the whole folded
+			// name or one of its words. An ASCII FTS token starts there too.
+			// Keep all other names eligible for the existing Go scorer.
+			predicate += ` AND id IN (
+				SELECT rowid FROM collections_search_ascii WHERE collections_search_ascii MATCH ?
+				UNION ALL SELECT id FROM collections_specs WHERE ` + collectionSearchNonASCII("spec_json") + ")"
+			return s.readSpecRows(ctx, predicate, pattern.String(), `"`+foldedName[:1]+`"*`)
+		}
+		return s.readSpecRows(ctx, predicate, pattern.String())
 	})
 	return append([]*specRow(nil), rows...), err
 }
@@ -368,41 +383,47 @@ func (s *Service) rowsByIDs(ctx context.Context, ids []int64) (map[int64]*specRo
 	return s.readRowsByIDs(ctx, ids, false)
 }
 
+// collectionIDSet binds collection IDs as one relational set on both stores.
+func collectionIDSet(db *sql.DB, ids []int64) (source, encoded string, err error) {
+	raw, err := json.Marshal(ids)
+	if err != nil {
+		return "", "", err
+	}
+	if store.DialectOf(db) == store.Postgres {
+		return "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))", string(raw), nil
+	}
+	return "SELECT value FROM json_each(?)", string(raw), nil
+}
+
 func (s *Service) readRowsByIDs(ctx context.Context, ids []int64, skipUnreadable bool) (map[int64]*specRow, error) {
 	out := make(map[int64]*specRow, len(ids))
 	if len(ids) == 0 {
 		return out, nil
 	}
-	unique := make([]any, 0, len(ids))
-	seen := make(map[int64]bool, len(ids))
-	for _, id := range ids {
-		if !seen[id] {
-			seen[id] = true
-			unique = append(unique, id)
-		}
+	source, encoded, err := collectionIDSet(s.db, ids)
+	if err != nil {
+		return nil, err
 	}
-	for chunk := range store.Chunks(unique, 400) {
-		rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs WHERE id IN (`+store.Placeholders(len(chunk))+`)`, chunk...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs WHERE id IN (`+source+`)`, encoded)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		r, err := scanSpecRow(rows)
 		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			r, err := scanSpecRow(rows)
-			if err != nil {
-				if skipUnreadable && r != nil {
-					s.log.Warn("collections: skipping unreadable collection", "err", err)
-					continue
-				}
-				rows.Close()
-				return nil, err
+			if skipUnreadable && r != nil {
+				s.log.Warn("collections: skipping unreadable collection", "err", err)
+				continue
 			}
-			out[r.id] = r
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
+			rows.Close()
 			return nil, err
 		}
+		out[r.id] = r
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -810,42 +831,32 @@ func (s *Service) loadMembersManyWithRefs(ctx context.Context, ids []int64) (map
 	if len(ids) == 0 {
 		return keysByID, refsByID, unsharedByID, nil
 	}
-	uniq := make([]int64, 0, len(ids))
-	seen := make(map[int64]struct{}, len(ids))
-	for _, id := range ids {
-		if _, ok := seen[id]; ok {
-			continue
-		}
-		seen[id] = struct{}{}
-		uniq = append(uniq, id)
+	source, encoded, err := collectionIDSet(s.db, ids)
+	if err != nil {
+		return nil, nil, nil, err
 	}
 	var allRows []storedMemberRow
-	for chunk := range store.Chunks(uniq, 500) {
-		args := make([]any, len(chunk))
-		for i, id := range chunk {
-			args[i] = id
-		}
-		query := fmt.Sprintf(`SELECT m.spec_id,m.key,m.shared,COALESCE(p.token,'') FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos WHERE m.spec_id IN (%s) ORDER BY m.spec_id,m.pos`, store.Placeholders(len(chunk)))
-		rows, err := s.db.QueryContext(ctx, query, args...)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		for rows.Next() {
-			var specID, k int64
-			var shared int
-			var itemRef string
-			if err := rows.Scan(&specID, &k, &shared, &itemRef); err != nil {
-				rows.Close()
-				return nil, nil, nil, err
-			}
-			allRows = append(allRows, storedMemberRow{specID: specID, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
-		}
-		if err := rows.Err(); err != nil {
+	rows, err := s.db.QueryContext(ctx, `SELECT m.spec_id,m.key,m.shared,COALESCE(p.token,'')
+		FROM collections_members m LEFT JOIN collections_plugin_members p ON p.spec_id=m.spec_id AND p.pos=m.pos
+		WHERE m.spec_id IN (`+source+`) ORDER BY m.spec_id,m.pos`, encoded)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	for rows.Next() {
+		var specID, k int64
+		var shared int
+		var itemRef string
+		if err := rows.Scan(&specID, &k, &shared, &itemRef); err != nil {
 			rows.Close()
 			return nil, nil, nil, err
 		}
-		rows.Close()
+		allRows = append(allRows, storedMemberRow{specID: specID, key: core.RatingKey(k), shared: shared, itemRef: itemRef})
 	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, nil, nil, err
+	}
+	rows.Close()
 	resolved, err := s.resolveStoredMemberRows(ctx, allRows)
 	if err != nil {
 		return nil, nil, nil, err

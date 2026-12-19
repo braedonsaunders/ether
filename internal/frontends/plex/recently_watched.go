@@ -24,6 +24,7 @@ func (s *Server) recentlyWatchedHub(ctx context.Context, pr *Request, sec Sectio
 		q.Set("type", strconv.Itoa(typeNumber(kind)))
 	}
 	br := s.parseBrowse(ctx, sec, kind, pr.User, q, q.Encode())
+	br.windowOnly = true
 	if local {
 		br.q.Filter, _ = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
 	}
@@ -31,7 +32,7 @@ func (s *Server) recentlyWatchedHub(ctx context.Context, pr *Request, sec Sectio
 	page.HasPage = true
 	page.Start = 0
 	page.Size = min(max(count, 0)+1, 201)
-	items, total, _, err := s.browse(ctx, &page, br)
+	items, _, _, err := s.browse(ctx, &page, br)
 	if err != nil {
 		return hubSpec{}, err
 	}
@@ -41,5 +42,5 @@ func (s *Server) recentlyWatchedHub(ctx context.Context, pr *Request, sec Sectio
 	}
 	id := strconv.Itoa(sec.ID)
 	secCopy := sec
-	return hubSpec{Hub: frontend.Hub{ID: prefix + ".recentlyviewed." + id, Context: "hub." + prefix + ".recentlyviewed", Title: title, TitleMessage: rowtext.Label(title), Type: kind, Style: "shelf", Items: items, More: more || total > len(items)}, key: "/library/sections/" + id + "/all?" + q.Encode(), noPromoted: true, renderSec: &secCopy}, nil
+	return hubSpec{Hub: frontend.Hub{ID: prefix + ".recentlyviewed." + id, Context: "hub." + prefix + ".recentlyviewed", Title: title, TitleMessage: rowtext.Label(title), Type: kind, Style: "shelf", Items: items, More: more}, key: "/library/sections/" + id + "/all?" + q.Encode(), noPromoted: true, renderSec: &secCopy}, nil
 }

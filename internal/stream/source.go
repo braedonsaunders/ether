@@ -457,6 +457,9 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 	v.fo.windowRead = windowRead{}
 	for attempt := 0; ; attempt++ {
 		lay := p.layout()
+		if lay == nil {
+			return 0, fmt.Errorf("stream: %s has no layout: %w", p.name, ErrCorrupt)
+		}
 		pcs := lay.pieces(off, int64(len(buf)))
 		var unverified []int
 		for _, pc := range pcs {
@@ -474,7 +477,8 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 			// joined before returning, and never enter repair themselves.
 			stop := speculate(ctx, e, rel, p, pcs, prio, fo)
 			err := p.ensure(ctx, v, unverified)
-			if err != nil || p.layout().version != lay.version {
+			next := p.layout()
+			if err != nil || next == nil || next.version != lay.version {
 				stop()
 				if err != nil {
 					return 0, err
@@ -561,7 +565,7 @@ func (s *source) windowBudget(n int64) (partSize, windowCap int64) {
 // already in flight.
 func (s *source) readAheadShare(now time.Time) (cutoff time.Time, limit int64) {
 	cutoff = now.Add(-activeStreamWindow)
-	limit = s.e.opts.HotBufferBytes / 2
+	limit = s.e.hot.budget() / 2
 	// There is no peer share to scan on the common single-cursor path.
 	if s.e.active.Load() == 1 {
 		s.mu.Lock()
@@ -1202,7 +1206,9 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 			// reader started may not be on disk yet; prefetch exists to put
 			// it there, so finish that before reporting success.
 			global := j.pf.cacheSlot(j.i)
-			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) {
+			if rctx.Err() == nil && fo.noHot && hc != nil && !hc.Has(releaseID, global) &&
+				e.beginCacheWrite(rel, releaseID) {
+				defer e.endCacheWrite(rel, releaseID)
 				if perr := e.putSegment(releaseID, global, seg); perr != nil {
 					if debuggate.Enabled(rctx, e.log) {
 						e.log.Debug("prefetch cache put failed", "release_ref", logredact.Fingerprint(releaseID), "segment", global, "outcome", logredact.ErrorKind(perr))

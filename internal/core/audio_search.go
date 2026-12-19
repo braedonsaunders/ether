@@ -84,7 +84,12 @@ func (s *AudioSearch) Remaining() int32 {
 }
 
 func (s *AudioSearch) KnownWrong(rel Release) bool {
-	return s != nil && s.limited.Load() && s.knownWrong != nil && s.knownWrong(rel)
+	return s != nil && s.limited.Load() && s.RejectsProbedAudio(rel)
+}
+
+// RejectsProbedAudio checks the play's cached audio verdict before or during retries.
+func (s *AudioSearch) RejectsProbedAudio(rel Release) bool {
+	return s != nil && s.knownWrong != nil && s.knownWrong(rel)
 }
 
 func (s *AudioSearch) Admit() bool {

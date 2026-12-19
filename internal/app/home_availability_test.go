@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -426,6 +427,23 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 		req.Header.Set("X-Plex-Token", "test-owner")
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, req)
+		// Initial token acceptance and the receipt recheck before serving
+		// both consult durable revocation. Keep a fixed one-row budget for
+		// each lookup and preserve the original budget for section work.
+		var revocationReads, revocationRows int64
+		for _, statement := range stats.Statements() {
+			if strings.HasPrefix(statement.SQL, "SELECT epoch, EXISTS(SELECT 1 FROM auth_removed_plex_tokens WHERE token_hash=") {
+				revocationReads += statement.Count
+				revocationRows += statement.Rows
+			}
+		}
+		if revocationReads != 2 || revocationRows != 2 {
+			t.Fatalf("Plex revocation lookups = %d statements, %d rows, want 2 of each", revocationReads, revocationRows)
+		}
+		if stats.Writes() != 0 || stats.WriteTransactions() != 0 {
+			t.Fatalf("Plex section GET wrote: %d statements, %d transactions", stats.Writes(), stats.WriteTransactions())
+		}
+		sectionQueries := stats.Queries() - revocationReads
 		var body struct {
 			MediaContainer struct {
 				Hub []struct {
@@ -443,10 +461,10 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 				for _, item := range row.Metadata {
 					keys = append(keys, item.RatingKey)
 				}
-				return keys, stats.Queries()
+				return keys, sectionQueries
 			}
 		}
-		return nil, stats.Queries()
+		return nil, sectionQueries
 	}
 	initial, _ := read("")
 	if len(initial) != 4 {

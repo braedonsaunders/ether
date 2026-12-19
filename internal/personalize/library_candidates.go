@@ -82,8 +82,12 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 	}
 	key := libraryPoolKey{id: id, media: media}
 	rev := e.libraryPoolRevision(revision)
-	ctx, cancel := context.WithTimeout(ctx, libraryPoolBuildBudget)
-	defer cancel()
+	full := core.HomeNeedsFullRows(ctx)
+	if !full {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, libraryPoolBuildBudget)
+		defer cancel()
+	}
 	p := &e.libraryPools
 	readyOnly := core.HomePrefersReadyRows(ctx)
 	for ctx.Err() == nil {
@@ -93,7 +97,7 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 			p.building = make(map[libraryPoolKey]chan struct{})
 		}
 		if pool, ok := p.cache.Get(key); ok && pool.revision == rev &&
-			(pool.retryAt.IsZero() || (readyOnly || !refreshBuiltin) && e.now().Before(pool.retryAt)) {
+			(pool.retryAt.IsZero() || !full && (readyOnly || !refreshBuiltin) && e.now().Before(pool.retryAt)) {
 			p.mu.Unlock()
 			if !pool.retryAt.IsZero() {
 				core.ReportHomeWorkPending(ctx)
@@ -114,11 +118,28 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 					return nil, true
 				}
 			case <-ctx.Done():
+				core.ReportHomeWorkPending(ctx)
 				return nil, true
 			}
 			continue
 		}
 		if len(p.building) >= 2 {
+			if full {
+				// Wait for room without increasing the shared pool build cap.
+				var freed <-chan struct{}
+				for _, running := range p.building {
+					freed = running
+					break
+				}
+				p.mu.Unlock()
+				select {
+				case <-freed:
+					continue
+				case <-ctx.Done():
+					core.ReportHomeWorkPending(ctx)
+					return nil, true
+				}
+			}
 			p.mu.Unlock()
 			core.ReportHomeWorkPending(ctx)
 			return nil, true
@@ -148,7 +169,11 @@ func (e *Engine) scopedLibraryPool(ctx context.Context, id core.LibraryID, media
 			}()
 			return nil, true
 		}
-		return e.finishLibraryPool(ctx, key, rev, done, refreshBuiltin), true
+		pool := e.finishLibraryPool(ctx, key, rev, done, refreshBuiltin)
+		if pool == nil || !pool.retryAt.IsZero() {
+			core.ReportHomeWorkPending(ctx)
+		}
+		return pool, true
 	}
 	return nil, true
 }

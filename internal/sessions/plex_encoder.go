@@ -2,8 +2,9 @@ package sessions
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
 	"net/http"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // StartSegmentedHLS is the shared universal encoder seam after the Plex adapter has
@@ -41,6 +42,16 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 		RevalidateSession(context.Context, string) error
 	}); ok {
 		if err = remote.RevalidateSession(ctx, playID); err != nil {
+			return nil, err
+		}
+	}
+	if plexAppleTVClient(string(copy.public.Protocol), copy.caps) {
+		unlock, err := b.gates.Acquire(ctx, ownerGateKey(v.ID, copy.clientID))
+		if err != nil {
+			return nil, err
+		}
+		defer unlock()
+		if err := b.retireAppleTVPredecessors(ctx, entry, playID); err != nil {
 			return nil, err
 		}
 	}

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -84,6 +85,28 @@ func TestMediaBrowserLibraryPathsFromStoredRoots(t *testing.T) {
 	if err != nil || !slices.Equal(locations[arr.ID], wantArr) || !slices.Equal(locations[tmdb.ID], wantArr) ||
 		!slices.Equal(locations[local.ID], []string{dir}) || len(locations[core.LibraryMovies]) != 0 {
 		t.Fatalf("locations: %v, %v", locations, err)
+	}
+
+	ref, err := json.Marshal(arr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ruleLib, err := a.libraries.Create(ctx, "TV by rule", core.TypeShow, []core.LibraryExclusion{{
+		Action: "show", MediaType: "show", Match: "all",
+		Rules: []core.CollectionRule{{Field: core.RuleFieldLibrary, Op: "is", Value: ref}},
+	}}, "hide", core.Presentations{}, libraries.WithCatalogueSources([]string{string(core.MetadataManual)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.arrReportedRoots.Store(&arrReportedRoots{snapshots: map[string]arrReportedRootSnapshot{
+		source: {url: row.URL, kind: row.Kind, paths: []string{`D:\TV`, `D:\New TV`, "relative"}},
+	}})
+	locations, err = a.Locations(ctx)
+	wantArr = []string{dir, `D:\TV`, `D:\New TV`}
+	slices.Sort(wantArr)
+	if err != nil || !slices.Equal(locations[arr.ID], wantArr) || !slices.Equal(locations[ruleLib.ID], wantArr) ||
+		!slices.Equal(locations[tmdb.ID], wantArr) || len(locations[core.LibraryMovies]) != 0 {
+		t.Fatalf("locations after root refresh: %v, %v", locations, err)
 	}
 
 	paths, err := a.ItemPaths(ctx, []core.RatingKey{arrKey, localKey, core.MovieKey(1)})

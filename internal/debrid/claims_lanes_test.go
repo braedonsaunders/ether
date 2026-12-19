@@ -63,8 +63,8 @@ func TestBaseLaneSequences(t *testing.T) {
 				if acq != nil {
 					torrent = acq.TorrentID
 				}
-				if !slices.Equal(got, want.Requests) || errText(err) != want.Err || torrent != want.Torrent {
-					t.Fatalf("requests %q (%v, torrent %q)\nwant %q (%s, torrent %q)", got, err, torrent, want.Requests, want.Err, want.Torrent)
+				if rule := ruleTrace(want.Requests, tc.ruleKeeps, true); !slices.Equal(got, rule) || errText(err) != want.Err || torrent != want.Torrent {
+					t.Fatalf("requests %q (%v, torrent %q)\nwant %q (%s, torrent %q)", got, err, torrent, rule, want.Err, want.Torrent)
 				}
 			})
 		}

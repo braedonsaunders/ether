@@ -116,7 +116,7 @@ func (g *Grants) ResolveScoped(ctx context.Context, surface, credential string) 
 		}
 		return viewer, []string{scope}, nil
 	}
-	viewer, err := g.Resolve(ctx, surface, credential)
+	viewer, err := g.resolve(ctx, surface, credential, false)
 	if err != nil {
 		return nil, nil, err
 	}

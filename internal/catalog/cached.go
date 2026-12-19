@@ -1,11 +1,14 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -40,53 +43,39 @@ func (c *Catalog) RecentEpisodes(ctx context.Context, show core.RatingKey, since
 }
 
 // RecentEpisodesMany batches RecentEpisodes across shows so page-level status
-// overlays read catalog_titles_episode_aired once per chunk instead of per tile.
+// overlays read catalog_titles_episode_aired once per page.
 func (c *Catalog) RecentEpisodesMany(ctx context.Context, shows []core.RatingKey, since time.Time) (map[core.RatingKey][]core.Title, error) {
 	out := make(map[core.RatingKey][]core.Title, len(shows))
 	if len(shows) == 0 {
 		return out, nil
 	}
-	args := make([]any, 0, len(shows))
-	seen := make(map[core.RatingKey]bool, len(shows))
-	for _, k := range shows {
-		if k.Kind() == core.KindShow && !seen[k] {
-			seen[k] = true
-			args = append(args, int64(k))
+	keys := make([]core.RatingKey, 0, len(shows))
+	for _, key := range uniqueRatingKeys(shows) {
+		if key.Kind() == core.KindShow {
+			keys = append(keys, key)
 		}
 	}
-	if len(args) == 0 {
+	if len(keys) == 0 {
 		return out, nil
 	}
-	sinceTS := since.Unix()
-	nowTS := c.now().Unix()
-	const batch = 200
-	// Artwork status asks about a page of shows. On SQLite, start with
-	// those shows rather than every recent episode in the catalogue.
+	source, arg := store.IntegerKeyRows(store.DialectOf(c.db), keys)
+	// On SQLite start with the requested shows and seek their air dates.
 	titles := "catalog_titles" + c.indexedBy("catalog_titles_episode_aired")
-	for chunk := range store.Chunks(args, batch) {
-		qArgs := make([]any, 0, 2+len(chunk))
-		qArgs = append(qArgs, sinceTS, nowTS)
-		qArgs = append(qArgs, chunk...)
-		rows, err := c.db.QueryContext(ctx, `SELECT show_key,key,season,episode FROM `+titles+` WHERE type='episode' AND release_known=1 AND adult=0 AND released_ts BETWEEN ? AND ? AND show_key IN (`+placeholders(len(chunk))+`)`, qArgs...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var t core.Title
-			t.Type = core.TypeEpisode
-			if err := rows.Scan(&t.ShowKey, &t.Key, &t.Season, &t.Episode); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			out[t.ShowKey] = append(out[t.ShowKey], t)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	rows, err := c.db.QueryContext(ctx, `SELECT show_key,key,season,episode FROM `+titles+`
+		WHERE type='episode' AND release_known=1 AND adult=0 AND released_ts BETWEEN ? AND ? AND show_key IN (`+source+`)`,
+		since.Unix(), c.now().Unix(), arg)
+	if err != nil {
+		return nil, err
 	}
-	return out, nil
+	defer rows.Close()
+	for rows.Next() {
+		t := core.Title{Type: core.TypeEpisode}
+		if err := rows.Scan(&t.ShowKey, &t.Key, &t.Season, &t.Episode); err != nil {
+			return nil, err
+		}
+		out[t.ShowKey] = append(out[t.ShowKey], t)
+	}
+	return out, rows.Err()
 }
 
 // CachedTitles returns mirrored titles in requested order without refreshing.
@@ -280,7 +269,10 @@ func (c *Catalog) StandaloneEpisodes(ctx context.Context, minRating float64, lim
 
 // RecentMovies reads the release-date index, without refreshing any title.
 func (c *Catalog) RecentMovies(ctx context.Context, since time.Time) ([]core.Title, error) {
-	return c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND browsable=1 AND released_ts>? AND released_ts<=? ORDER BY key`, since.Unix(), c.now().Unix())
+	items, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles
+		WHERE type='movie' AND browsable=1 AND released_ts>? AND released_ts<=?`, since.Unix(), c.now().Unix())
+	sortEvidenceMovies(items)
+	return items, err
 }
 
 // RecentShows only reads the local premiere-date index.
@@ -572,7 +564,36 @@ func (c *Catalog) putSnapshotLocked(key core.RatingKey, gen uint64, minute int64
 // CachedGetMany applies CachedGet's visibility gates to bounded local reads.
 // Missing or hidden titles are omitted. It never refreshes or admits fallbacks.
 func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
-	return c.cachedProjectedTitles(ctx, keys, c.cachedListVisible)
+	return c.cachedProjectedTitles(ctx, keys, nil)
+}
+
+// SessionTitles reads stored playback metadata, including locally owned
+// titles whose catalogue release gate would exclude them from list reads.
+func (c *Catalog) SessionTitles(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	titles, err := c.cachedProjectedTitles(ctx, keys, func(t *core.Title) bool { return t != nil && !t.Adult })
+	if err != nil {
+		return nil, err
+	}
+	var gated []core.RatingKey
+	for _, title := range titles {
+		if !c.visibleTitle(&title) {
+			gated = append(gated, title.Key)
+		}
+	}
+	if len(gated) == 0 {
+		return titles, nil
+	}
+	owned, err := c.ArrLibraryDownloadedMany(ctx, gated)
+	if err != nil {
+		return nil, err
+	}
+	for key, title := range titles {
+		if !c.visibleTitle(&title) && !owned[title.Key] {
+			// A container may still need its legacy pinned-child lookup.
+			delete(titles, key)
+		}
+	}
+	return titles, nil
 }
 
 func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingKey, visible func(*core.Title) bool) (map[core.RatingKey]core.Title, error) {
@@ -590,6 +611,23 @@ func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingK
 			}
 		}
 		keys = resolved
+	}
+	// A nil predicate selects the normal list gate. Fetch observed release
+	// evidence for the resolved movie keys before walking the title batch.
+	if visible == nil {
+		if c.config().ReleaseMode == config.ModeDigital {
+			var movies []core.RatingKey
+			for _, key := range keys {
+				if key.Kind() == core.KindMovie {
+					movies = append(movies, key)
+				}
+			}
+			ctx, err = c.readObservedHomeReleases(ctx, movies)
+			if err != nil {
+				return nil, err
+			}
+		}
+		visible = func(t *core.Title) bool { return c.visibleTitleAt(ctx, t) }
 	}
 	out, err := c.cachedGetMany(ctx, keys, true, visible)
 	if err != nil {
@@ -651,7 +689,7 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 		for i, key := range part {
 			args[i] = int64(key)
 		}
-		ph, bound := c.hydrationKeys(args)
+		ph, bound := c.jsonHydrationKeys(args)
 		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+titleCols+`,detail_at FROM catalog_titles WHERE key IN (`+ph+`)`, bound...)
 		if err != nil {
 			return nil, err
@@ -850,44 +888,34 @@ func (c *Catalog) CachedSeasons(ctx context.Context, shows []core.RatingKey) (ma
 		return out, nil
 	}
 	var all []core.Title
-	for start := 0; start < len(unique); start += 200 {
-		part := unique[start:min(start+200, len(unique))]
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = int64(k)
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key,show_key,season,released_ts,child_count,adult FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key IN (`+placeholders(len(part))+`) ORDER BY show_key ASC, season ASC`, args...)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key, showKey, released int64
-			var season, child, adult int
-			if err := rows.Scan(&key, &showKey, &season, &released, &child, &adult); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if adult != 0 {
-				continue
-			}
-			t := core.Title{
-				Key:        core.RatingKey(key),
-				Type:       core.TypeSeason,
-				ShowKey:    core.RatingKey(showKey),
-				Season:     season,
-				ChildCount: child,
-			}
-			if released != 0 {
-				t.Released = time.Unix(released, 0).UTC()
-			}
-			all = append(all, t)
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	rows, err := c.db.QueryContext(ctx, `SELECT key,show_key,season,released_ts,child_count,adult
+		FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
+		WHERE type='season' AND show_key IN (`+jsonIntegerRows(c.db)+`)
+		ORDER BY show_key ASC, season ASC`, ratingKeyJSON(unique))
+	if err != nil {
+		return nil, err
 	}
+	defer rows.Close()
+	for rows.Next() {
+		var t core.Title
+		var released int64
+		var adult int
+		if err := rows.Scan(&t.Key, &t.ShowKey, &t.Season, &released, &t.ChildCount, &adult); err != nil {
+			return nil, err
+		}
+		if adult != 0 {
+			continue
+		}
+		t.Type = core.TypeSeason
+		if released != 0 {
+			t.Released = time.Unix(released, 0).UTC()
+		}
+		all = append(all, t)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
 	if len(all) == 0 {
 		return out, nil
 	}
@@ -905,7 +933,17 @@ func (c *Catalog) CachedSeasons(ctx context.Context, shows []core.RatingKey) (ma
 
 // DigitalEvidenceMovies reads the new-movie window for the owner release list.
 func (c *Catalog) DigitalEvidenceMovies(ctx context.Context, since time.Time) ([]core.Title, error) {
-	return c.queryTitlesUnfiltered(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE t.type='movie' AND t.browsable=1 AND t.adult=0 AND t.release_known=1 AND t.released_ts>=? AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key AND h.checked=1 AND h.earliest_ts<>0 AND h.earliest_ts<=?) ORDER BY t.key`, homeReleaseCutoff(c.now()), since.Unix())
+	items, err := c.queryTitlesUnfiltered(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t
+		WHERE t.type='movie' AND t.browsable=1 AND t.adult=0 AND t.release_known=1 AND t.released_ts>=?
+		AND NOT EXISTS (SELECT 1 FROM catalog_home_release h WHERE h.key=t.key
+			AND h.checked=1 AND h.earliest_ts<>0 AND h.earliest_ts<=?)`, homeReleaseCutoff(c.now()), since.Unix())
+	sortEvidenceMovies(items)
+	return items, err
+}
+
+// Preserve the release list's key order after seeking its date window.
+func sortEvidenceMovies(items []core.Title) {
+	slices.SortFunc(items, func(a, b core.Title) int { return cmp.Compare(a.Key, b.Key) })
 }
 
 // PlaylistTitleRows reads membership, policy and duration facts from the local
@@ -928,13 +966,9 @@ func (c *Catalog) PlaylistTitleRows(ctx context.Context, keys []core.RatingKey, 
 	}
 	// Fold the policy facts into each membership row. Full display facts
 	// are still loaded only for the page Plex sends.
-	var items []core.Title
-	for part := range store.Chunks(args, 400) {
-		rows, err := c.readVisibilityRowFacts(ctx, part, facts, episodeAir, true)
-		if err != nil {
-			return nil, err
-		}
-		items = append(items, rows...)
+	items, err := c.readVisibilityRowFacts(ctx, args, facts, episodeAir, true)
+	if err != nil {
+		return nil, err
 	}
 	var seasons []core.Title
 	for _, item := range items {
@@ -973,8 +1007,12 @@ func (c *Catalog) PlaylistTitleRows(ctx context.Context, keys []core.RatingKey, 
 	if err := c.ProjectEpisodeTitles(ctx, items); err != nil {
 		return nil, err
 	}
+	visibility, err := c.unscopedListReleaseFacts(ctx, items)
+	if err != nil {
+		return nil, err
+	}
 	for _, item := range items {
-		if c.visibleTitle(&item) {
+		if c.visibleTitleAt(visibility, &item) {
 			out[item.Key] = item
 		}
 	}

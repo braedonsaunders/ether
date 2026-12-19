@@ -73,6 +73,11 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
 			a.reapplyAddonIndexers()
 		}
 	})
+	if a.pluginsRT != nil && a.pluginsRT.cat != nil {
+		err := a.pluginsRT.cat.RegisterTools(a.extendRT.tools)
+		a.optionalStartup(ctx, "marketplace-tools", "Marketplace tools", err)
+	}
+
 	if a.pluginsRT != nil && a.pluginsRT.studio != nil {
 		err := studio.RegisterTools(a.extendRT.tools, studio.ToolDeps{Studio: a.pluginsRT.studio, Registry: a.extendRT.registry, TextResolver: a.pluginTextResolver(), Manager: a.pluginsRT.mgr})
 		a.optionalStartup(ctx, "studio-tools", "Studio tools", err)

@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/sync/semaphore"
 )
@@ -639,14 +640,18 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	waitTimer := s.newTimer(wait)
 	defer waitTimer.Stop()
 	for _, f := range flights {
+		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-f.done:
+			finishWait()
 			if f.err != nil {
 				return errVirtualGuidePreparing
 			}
 		case <-waitTimer.C:
+			finishWait()
 			return errVirtualGuidePreparing
 		case <-ctx.Done():
+			finishWait()
 			return ctx.Err()
 		}
 	}

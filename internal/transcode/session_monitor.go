@@ -291,7 +291,7 @@ func (r *run) removeMuxOutput() {
 const adaptiveRungIdle = 30 * time.Second
 
 func (s *Session) retireIdleAdaptiveRunLocked(now time.Time) bool {
-	if !s.adaptiveHLS || s.cur == nil || s.cur.finished || len(s.inflight) > 0 || s.adaptiveInitRequests > 0 ||
+	if !s.adaptiveHLS || s.fixedVelaQuality() || s.cur == nil || s.cur.finished || len(s.inflight) > 0 || s.adaptiveInitRequests > 0 ||
 		now.Sub(s.adaptiveLastRequest) < adaptiveRungIdle {
 		return false
 	}

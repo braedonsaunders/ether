@@ -760,6 +760,7 @@ type PlaylistMutation struct {
 	VisibleFront []int64 // move before the first of these still-visible entries
 	KeepOrder    bool    // validate the target and anchor for an already-satisfied move
 	MaxItems     int     // optional append capacity
+	SkipSnapshot bool    // caller only needs the change count or error
 }
 type PlaylistMutator interface {
 	MutatePlaylist(context.Context, int64, RatingKey, PlaylistMutation) (*Playlist, int, error)
@@ -806,6 +807,9 @@ type SearchRequest struct {
 	// A nil map means adjacent-date uniqueness could not be checked.
 	BroadcastEpisodes map[string][]EpisodeNumber `json:"-"`
 
+	// ItemKey is the catalogue item that owns the result, even for an episode
+	// searched under its series identity.
+	ItemKey        RatingKey `json:"-"`
 	ArrTitleKey    RatingKey `json:"-"`
 	ArrEpisodeTVDB int64     `json:"-"`
 	AttachedKey    RatingKey `json:"-"`
@@ -817,6 +821,8 @@ type SearchRequest struct {
 	Category string
 	// CategoryKey selects an owner override for the calling plugin kind.
 	CategoryKey string
+	// SourceLibrary is the plugin owning the library being searched. It is set by the host.
+	SourceLibrary string
 	// Lookup is an optional typed lookup on a category search; only plugin
 	// sources that declared its type read it (additive).
 	Lookup        *SourceLookup
@@ -1367,9 +1373,21 @@ func (c Chapter) OnTimeline(duration time.Duration) (Chapter, bool) {
 // excludes best-effort probes whose stream list may be incomplete.
 const ProbeFactsVersion = 14
 
+// MediaByteSpan identifies the portion of the original containing startup media.
+type MediaByteSpan struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"` // exclusive
+}
+
+func (s MediaByteSpan) Overlaps(start, end int64) bool {
+	return s.End > s.Start && start < s.End && end > s.Start
+}
+
 type MediaInfo struct {
+	StartupMedia           MediaByteSpan  `json:"startupMedia,omitzero"`
 	PreferredAudioLanguage string         `json:"-"` // playback profile preference, not a container fact
 	Has64bitOffsets        *bool          `json:"has64bitOffsets,omitempty"`
+	PoorlyInterleaved      bool           `json:"poorlyInterleaved,omitempty"` // MP4 audio and video chunks are far apart
 	OptimizedForStreaming  *bool          `json:"optimizedForStreaming,omitempty"`
 	Chapters               []Chapter      `json:"chapters,omitempty"`
 	ChaptersProbed         bool           `json:"chaptersProbed,omitempty"`
@@ -1456,6 +1474,9 @@ const (
 	DecisionTranscode  DecisionKind = "transcode"
 )
 
+// MP4InterleaveRemuxReason is a decision clause shared by delivery and history.
+const MP4InterleaveRemuxReason = "Remuxed because the file's audio and video are stored far apart"
+
 type Decision struct {
 	// BitrateLimit records the original-file comparison used during negotiation.
 	// A rejection applies to the original file. A mux of selected tracks may fit.
@@ -1521,6 +1542,10 @@ type Decision struct {
 	StripDolbyVision bool `json:"stripDolbyVision,omitempty"`
 	// ConvertDolbyVision rewrites a copied profile 7 stream as profile 8.1.
 	ConvertDolbyVision bool `json:"convertDolbyVision,omitempty"`
+}
+
+func (d Decision) RemuxesForMP4Interleave() bool {
+	return d.Kind == DecisionRemux && strings.Contains(d.Reason, MP4InterleaveRemuxReason)
 }
 
 // EncodesVideo reports whether this decision re-encodes a video stream.

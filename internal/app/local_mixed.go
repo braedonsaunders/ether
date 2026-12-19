@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
@@ -147,4 +148,20 @@ func (l localPersonalAdapter) BrowseMixedTitleRank(ctx context.Context, viewer *
 		frontend.RememberRankedLibraryCards(ctx, active.ID, items)
 	}
 	return core.Page{Items: items, Total: total, TotalExact: true}, true, nil
+}
+
+// admittedLocalMovies applies the same catalogue and library rules as browse
+// in SQL, then checks share restrictions using prepared safety facts.
+func (a *App) admittedLocalMovies(ctx context.Context, viewer *core.User, f core.Filter, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	titles, err := a.catalog.LocalLibraryTitles(ctx, f, keys)
+	if err != nil || len(titles) == 0 {
+		return titles, err
+	}
+	ctx = a.safety.PrepareTitlePolicy(ctx, viewer, slices.Collect(maps.Values(titles)))
+	for key, title := range titles {
+		if !a.safety.PolicyAllowedContext(ctx, viewer, &title) {
+			delete(titles, key)
+		}
+	}
+	return titles, nil
 }

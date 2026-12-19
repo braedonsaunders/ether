@@ -284,7 +284,7 @@ func (p *SignInProviders) apply(ctx context.Context, provider config.SignInProvi
 		return 0, 0, err
 	}
 	if created {
-		p.local.emitViewerCreated(viewer, username, "viewer", "sign_in")
+		p.local.emitViewerCreated(viewer, username, "viewer", "sign_in", ViewerSettings{})
 	}
 	if !enabled {
 		return 0, 0, core.ErrUnauthorized

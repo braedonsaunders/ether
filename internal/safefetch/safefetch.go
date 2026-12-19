@@ -1168,6 +1168,12 @@ func (p policyTransport) roundTripViaHTTPProxy(bound *http.Request, dec *routeDe
 		}
 		return nil, err
 	}
+	if trace := httptrace.ContextClientTrace(bound.Context()); trace != nil && trace.GotConn != nil {
+		trace.GotConn(httptrace.GotConnInfo{Conn: conn})
+		if err := context.Cause(bound.Context()); err != nil {
+			return fail(err)
+		}
+	}
 	method := bound.Method
 	if method == "" {
 		method = http.MethodGet

@@ -210,8 +210,12 @@ func TestListRenderAppliesConfiguredEpisodeGroups(t *testing.T) {
 		}
 	}
 	row := recommendedRow(t, f, cat, ownerToken, save)
-	if m := tileOf(t, row, breakingBad.Key); m.ChildCount == nil || *m.ChildCount != 2 {
-		t.Fatalf("grouped show childCount = %v, want its 2 discs", m.ChildCount)
+	grouped := tileOf(t, row, breakingBad.Key)
+	if grouped.ChildCount == nil {
+		t.Fatal("grouped show is missing childCount")
+	}
+	if *grouped.ChildCount != 2 {
+		t.Fatalf("grouped show childCount = %d, want its 2 discs", *grouped.ChildCount)
 	}
 	if m := tileOf(t, row, unorderedShow.Key); m.ChildCount == nil || *m.ChildCount != 3 {
 		t.Fatalf("unordered show childCount = %v", m.ChildCount)

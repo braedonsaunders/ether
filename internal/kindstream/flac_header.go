@@ -1,14 +1,35 @@
 package kindstream
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+// ProbePluginFLAC verifies a plugin's duration hint against the selected
+// file's STREAMINFO. It reads only the same prefix used to sniff range opens.
+func ProbePluginFLAC(ctx context.Context, bs ByteSource, duration time.Duration) *core.MediaInfo {
+	size := bs.Size()
+	if duration <= 0 || size < 43 {
+		return nil
+	}
+	mime := normalizeMIME(bs.MIME())
+	if (mime == "" || mime == "application/octet-stream") && strings.EqualFold(filepath.Ext(bs.Name()), ".flac") {
+		mime = "audio/flac"
+	}
+	if mime != "audio/flac" && mime != "audio/x-flac" {
+		return nil
+	}
+	head := make([]byte, min(int64(probeHeadBytes), size))
+	n, _ := (probeMetadataReader{bs: bs}).ReadMetadataAtContext(ctx, head, 0)
+	return verifiedFLAC(core.PlayableSource{MIME: mime, Size: size, DurationSec: duration.Seconds()}, head[:n], size)
+}
 
 // verifiedFLAC uses the range open's existing prefix. Require declared facts
 // and a self-contained header so the normal probe can handle unusual metadata

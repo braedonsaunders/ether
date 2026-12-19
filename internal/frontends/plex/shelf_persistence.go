@@ -23,7 +23,6 @@ type shelfWrite struct {
 	generation, scope, path string
 	keys                    []frontend.RatingKey
 	expires                 int64
-	at                      time.Time
 }
 type shelfBatchKey struct{}
 type shelfBatch struct{ records map[string]shelfWrite }
@@ -37,7 +36,6 @@ type shelfPersistence struct {
 	commits     atomic.Uint64
 	rows        atomic.Uint64
 	dropped     atomic.Uint64
-	swept       time.Time // owned by the single writer
 }
 
 func (s *Server) stageShelf(ctx context.Context, record shelfWrite) {
@@ -93,12 +91,17 @@ func (s *Server) enqueueShelves(records map[string]shelfWrite) bool {
 
 func (s *Server) writeShelves() {
 	defer s.wg.Done()
+	sweep := time.NewTicker(time.Hour)
+	defer sweep.Stop()
 	w := s.shelfWriter
 	for {
 		select {
 		case <-s.ctx.Done():
 			return
 		case <-w.wake:
+		case <-sweep.C:
+			s.sweepShelves()
+			continue
 		}
 		timer := time.NewTimer(shelfCoalesce)
 		select {
@@ -170,12 +173,46 @@ func (s *Server) drainShelves() {
 	}
 }
 
-func (s *Server) noteShelfPersistence(generation string, expires int64, attempt time.Time) {
+// Expiry maintenance runs independently of screen delivery.
+func (s *Server) sweepShelves() {
+	db := s.runtimeDB()
+	if db == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, shelfWriteTimeout)
+	defer cancel()
+	cutoff := s.now().Unix()
+	var expired bool
+	err := db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM plex_shelf_generations WHERE expires_at<?)`, cutoff).Scan(&expired)
+	if err == nil && expired {
+		_, err = db.ExecContext(ctx, `DELETE FROM plex_shelf_generations WHERE expires_at<?`, cutoff)
+	}
+	if err != nil {
+		if s.ctx.Err() == nil {
+			s.log.Warn("expire Plex shelves", "err", err)
+		}
+		return
+	}
+	s.shelfMu.Lock()
+	for key, generation := range s.shelfGenerations {
+		if generation.persisted && generation.expires < cutoff {
+			s.shelfBytes -= generation.bytes
+			delete(s.shelfGenerations, key)
+		}
+	}
+	for key, cut := range s.shelfCuts {
+		if _, ok := s.shelfGenerations[cut.generation]; !ok {
+			delete(s.shelfCuts, key)
+		}
+	}
+	s.shelfMu.Unlock()
+}
+
+func (s *Server) noteShelfPersistence(generation string, expires int64) {
 	s.shelfMu.Lock()
 	if g, ok := s.shelfGenerations[generation]; ok {
 		g.persisted = true
 		g.expires = expires
-		g.lastPersist = attempt
 		s.shelfGenerations[generation] = g
 	}
 	s.shelfMu.Unlock()
@@ -207,23 +244,11 @@ func (s *Server) persistShelfBatch(ctx context.Context, batch map[string]shelfWr
 	if err != nil {
 		return err
 	}
-	var now time.Time
-	for _, record := range batch {
-		if record.at.After(now) {
-			now = record.at
-		}
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	cutoff := now.Add(24 * time.Hour).Unix()
 	work := make([]shelfWrite, 0, len(batch))
 	for key, record := range batch {
 		if expires, ok := existing[key]; ok {
-			s.noteShelfPersistence(key, expires, now)
-			if expires >= cutoff {
-				continue
-			}
+			s.noteShelfPersistence(key, expires)
+			continue
 		}
 		work = append(work, record)
 	}
@@ -237,48 +262,41 @@ func (s *Server) persistShelfBatch(ctx context.Context, batch map[string]shelfWr
 	defer tx.Rollback()
 	var changed uint64
 	for _, record := range work {
-		var n int64
-		if _, ok := existing[record.generation]; ok {
-			result, err := tx.ExecContext(ctx, `UPDATE plex_shelf_generations SET expires_at=? WHERE generation=? AND expires_at<?`, record.expires, record.generation, cutoff)
-			if err != nil {
-				return err
-			}
-			n, err = result.RowsAffected()
-			if err != nil {
-				return err
-			}
-		} else {
-			data, err := json.Marshal(record.keys)
-			if err != nil {
-				return err
-			}
-			result, err := tx.ExecContext(ctx, `INSERT INTO plex_shelf_generations(generation,scope,path,keys_json,expires_at) VALUES(?,?,?,?,?) ON CONFLICT(generation) DO NOTHING`, record.generation, record.scope, record.path, string(data), record.expires)
-			if err != nil {
-				return err
-			}
-			n, err = result.RowsAffected()
-			if err != nil {
-				return err
-			}
-		}
-		changed += uint64(n)
-	}
-	sweep := s.shelfWriter.swept.IsZero() || now.Sub(s.shelfWriter.swept) >= time.Hour
-	if sweep {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM plex_shelf_generations WHERE expires_at<?`, now.Unix()); err != nil {
+		data, err := json.Marshal(record.keys)
+		if err != nil {
 			return err
 		}
+		result, err := tx.ExecContext(ctx, `INSERT INTO plex_shelf_generations(generation,scope,path,keys_json,expires_at,member_count) VALUES(?,?,?,?,?,?) ON CONFLICT(generation) DO NOTHING`, record.generation, record.scope, record.path, string(data), record.expires, len(record.keys))
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			if err := tx.QueryRowContext(ctx, `SELECT expires_at FROM plex_shelf_generations WHERE generation=?`, record.generation).Scan(&record.expires); err != nil {
+				return err
+			}
+		} else if len(record.keys) > 0 {
+			input := "SELECT ?,key,value FROM json_each(?)"
+			if frontend.PostgresDatabase(s.runtimeDB()) {
+				input = "SELECT ?,ordinal-1,CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)) WITH ORDINALITY j(value,ordinal)"
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO plex_shelf_members(generation,ordinal,rating_key) `+input, record.generation, string(data)); err != nil {
+				return err
+			}
+		}
+		existing[record.generation] = record.expires
+		changed += uint64(n)
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
 	s.shelfWriter.commits.Add(1)
 	s.shelfWriter.rows.Add(changed)
-	if sweep {
-		s.shelfWriter.swept = now
-	}
 	for _, record := range work {
-		s.noteShelfPersistence(record.generation, record.expires, now)
+		s.noteShelfPersistence(record.generation, existing[record.generation])
 	}
 	return nil
 }

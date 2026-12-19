@@ -15,6 +15,7 @@ type homeRowBudgetKey struct{}
 type homeRowBudget struct {
 	until   time.Time
 	partial atomic.Bool
+	full    bool
 }
 
 func withHomeRowBudget(ctx context.Context) context.Context {
@@ -25,6 +26,13 @@ func withHomeRowBudget(ctx context.Context) context.Context {
 	}
 	budget := &homeRowBudget{until: until}
 	return frontend.WithHomeWorkPending(context.WithValue(ctx, homeRowBudgetKey{}, budget), func() {
+		budget.partial.Store(true)
+	})
+}
+
+func withFullHomeRowBudget(ctx context.Context) context.Context {
+	budget := &homeRowBudget{full: true}
+	return frontend.WithFullHomeWorkPending(context.WithValue(ctx, homeRowBudgetKey{}, budget), func() {
 		budget.partial.Store(true)
 	})
 }
@@ -42,7 +50,9 @@ func readHomeRow[T any](ctx context.Context, read func(context.Context) T) T {
 		return read(ctx)
 	}
 	deadline := time.Now().Add(optionalPlexReadBudget)
-	if budget.until.Before(deadline) {
+	if budget.full {
+		deadline = time.Now().Add(2 * time.Minute)
+	} else if budget.until.Before(deadline) {
 		deadline = budget.until
 	}
 	rowCtx, cancel := context.WithDeadline(ctx, deadline)
@@ -97,9 +107,11 @@ func (s *Server) prepareHomeVisibility(ctx context.Context, pr *Request, candida
 }
 
 func (s *Server) prepareHomeHub(ctx context.Context, pr *Request, hs hubSpec, hc hubCtx, vis frontend.Visibility) hubRender {
+	frontend.SetHomeBuildStage(ctx, hs.ID)
 	page := readHomeRow(ctx, func(ctx context.Context) hubRender {
 		return s.prepareHub(ctx, pr, hs, hc, vis)
 	})
+	page.homeID = hs.ID
 	if page.paint == nil {
 		page.paint = func(context.Context) model.Hub { return model.Hub{} }
 	}
@@ -125,49 +137,65 @@ func readPaintedHomeHub(ctx context.Context, pr *Request, paint func(context.Con
 	})
 }
 
-func (s *Server) paintHomePages(ctx context.Context, pr *Request, pages []hubRender) []model.Hub {
+func (s *Server) paintHomePages(ctx context.Context, pr *Request, pages []hubRender, progress ...func([]model.Hub)) []model.Hub {
 	budget, _ := ctx.Value(homeRowBudgetKey{}).(*homeRowBudget)
 	if budget == nil {
 		return s.paintHubPages(ctx, pr, pages)
 	}
-	// Use the remaining screen budget for shared reads, then retain the
-	// short deadline and independent variant error handling for each painter.
-	ctx, cancel := context.WithDeadline(ctx, budget.until)
-	defer cancel()
+	if !budget.full {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, budget.until)
+		defer cancel()
+	}
 	ctx, batch := s.prepareHubPages(ctx, pr, pages)
 	rows := make([]model.Hub, len(pages))
 	slotsByRow := make([]slotMediaPage, len(pages))
+	var ready []model.Hub
+	if budget.full && len(progress) != 0 {
+		ready = make([]model.Hub, len(pages))
+	}
 	var refs []frontend.VariantRef
 	for i := range pages {
+		frontend.SetHomeBuildStage(ctx, pages[i].homeID)
 		rows[i] = readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
-			batch.slots = &slotsByRow[i]
-			return pages[i].paint(context.WithValue(ctx, hubTitlePageKey{}, batch))
+			rowBatch := batch
+			rowBatch.slots = &slotsByRow[i]
+			return pages[i].paint(context.WithValue(ctx, hubTitlePageKey{}, rowBatch))
 		})
 		if rows[i].HubIdentifier != "" {
 			refs = append(refs, slotsByRow[i].refs...)
+			if len(slotsByRow[i].refs) == 0 && ready != nil {
+				ready[i] = rows[i]
+				progress[0](ready)
+			}
+		}
+		if ctx.Err() != nil {
+			break
 		}
 	}
 	if len(refs) > 0 {
-		// Successful shelves share one allocation. If that fails, give each
-		// affected shelf its own short attempt and error state.
+		// One read supplies the IDs for every painted card. Only publish
+		// pending version rows after their Media entries have been filled.
 		ids, err := s.variantIDsFor(ctx, refs)
 		for i := range rows {
 			slots := &slotsByRow[i]
 			if rows[i].HubIdentifier == "" || len(slots.refs) == 0 {
 				continue
 			}
-			if err == nil {
-				for _, finish := range slots.finish {
-					finish(ctx, ids)
-				}
-			} else {
-				rows[i] = readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
-					s.finishSlotPage(ctx, pr, slots)
-					return rows[i]
-				})
+			if err != nil {
+				budget.partial.Store(true)
+				rows[i] = model.Hub{}
+				continue
+			}
+			for _, finish := range slots.finish {
+				finish(ctx, ids)
 			}
 		}
+		if err == nil && ready != nil {
+			progress[0](rows)
+		}
 	}
+
 	return rows
 }
 

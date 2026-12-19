@@ -573,11 +573,11 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
 function Readout({ label, value, detail }: { label: string; value: ReactNode; detail: ReactNode }) {
   return (
     <div className="min-w-0 border-l border-border-subtle pl-3 first:border-l-0 first:pl-0">
-      <dt className="truncate text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+      <dt className="wrap-anywhere text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
         {label}
       </dt>
-      <dd className="truncate text-xl font-semibold text-fg">{value}</dd>
-      <dd className="truncate text-xs text-fg-muted">{detail}</dd>
+      <dd className="wrap-anywhere text-xl font-semibold text-fg">{value}</dd>
+      <dd className="wrap-anywhere text-xs text-fg-muted">{detail}</dd>
     </div>
   );
 }
@@ -615,12 +615,15 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
   const na = error ? "—" : undefined;
   return (
     <DashboardPanel
-      title={t("Activity · last 30 days")}
+      title={<span className="whitespace-normal">{t("Activity · last 30 days")}</span>}
       icon={<BarChart3 size={16} />}
-      className={asTable ? "overflow-clip" : undefined}
+      className={cn(
+        "@container [&>header>h3>span:first-child]:shrink-0",
+        asTable && "overflow-clip",
+      )}
       bodyClassName="flex flex-col gap-3 @5xl:overflow-y-auto"
       actions={
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <div
             role="radiogroup"
             aria-label={t("Metric")}
@@ -657,7 +660,7 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
         <Skeleton className="h-44 w-full" />
       ) : (
         <>
-          <dl className="grid shrink-0 grid-cols-3 gap-3">
+          <dl className="grid shrink-0 grid-cols-2 gap-3 @sm:grid-cols-3">
             <Readout
               label={t("Plays · 30 days")}
               value={na ?? formatNumber(totals.plays, 0)}

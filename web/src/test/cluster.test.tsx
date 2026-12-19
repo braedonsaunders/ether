@@ -593,6 +593,38 @@ describe("cluster helpers", () => {
       summary: "Clock skew",
       href: nodeHref(live, "status"),
     });
+    const skewed = diag("clock_skew");
+    expect(
+      nodeHealthItem(
+        {
+          ...skewed,
+          caps: {
+            ...skewed.caps,
+            diagnostics: {
+              ...skewed.caps.diagnostics,
+              os: "windows",
+              sampledAt: new Date(at + 3400).toISOString(),
+              clock: {
+                clockSkewNs: 3.4e9,
+                rttNs: 20e6,
+                uncertaintyNs: 3.41e9,
+                boundNs: 2e9,
+                boundKnown: true,
+                sampledAt: new Date(at + 3400).toISOString(),
+                ready: false,
+                lastStepNs: 0,
+                sampleUnavailable: false,
+              },
+            },
+          },
+        },
+        false,
+        "warn",
+        at,
+      ).summary,
+    ).toContain(
+      "Clock is about 3.4 s ahead of the database. Turn on automatic time sync on n1. Windows: Settings → Time & language → Date & time → Sync now.",
+    );
     expect(item(live, "ok", true)).toMatchObject({ level: "unknown", summary: "Stale status" });
   });
 });

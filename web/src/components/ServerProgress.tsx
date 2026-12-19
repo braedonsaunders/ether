@@ -12,7 +12,14 @@ import {
   type ReconnectState,
   type ReconnectStep,
 } from "../lib/reconnect";
-import { clock, failureText, phaseText, stepLabel, workTitle } from "../lib/startup-text";
+import {
+  clock,
+  failureText,
+  phaseText,
+  stepLabel,
+  stopDetail,
+  workTitle,
+} from "../lib/startup-text";
 
 const POLL_MS = 1000;
 
@@ -49,9 +56,9 @@ export function useServerReconnect({
       const abort = window.setTimeout(() => ctl.abort(), 4000);
       try {
         const status = await startupStatus(ctl.signal);
-        if (live) dispatch({ type: "status", status });
+        if (live) dispatch({ type: "status", status, at: Date.now() });
       } catch {
-        if (live) dispatch({ type: "unreachable" });
+        if (live) dispatch({ type: "unreachable", at: Date.now() });
       } finally {
         window.clearTimeout(abort);
         if (live) {
@@ -135,7 +142,8 @@ function useNow(active = true): number {
 /** One line under the active step: what the server is doing right now. */
 function liveDetail(step: ReconnectStep, status: StartupStatus | null, now: number): string {
   if (step === "waiting") return t("Ether restarts as soon as nobody is watching.");
-  if (step === "stopping") return t("Finishing requests in progress, then stopping…");
+  if (step === "stopping")
+    return status ? stopDetail(status) : t("Finishing requests in progress, then stopping…");
   if (!status) return t("Waiting for Ether to come back…");
   return phaseText(status, now).detail;
 }
@@ -161,11 +169,15 @@ export function ServerProgress({
   const now = useNow(state.step !== "done");
   const steps = reconnectSteps(kind, state);
   const status = state.status;
-  // A cold start is timed by the server (it began before this page loaded).
+  const stoppingStarted = Date.parse(status?.stoppingStarted ?? "");
   const elapsed =
-    kind === "startup" && status
-      ? Math.max(status.elapsedSeconds, (now - Date.parse(status.started)) / 1000)
-      : (now - state.since) / 1000;
+    state.step === "stopping"
+      ? Number.isFinite(stoppingStarted)
+        ? Math.max(status?.elapsedSeconds ?? 0, (now - stoppingStarted) / 1000)
+        : (now - (state.stopObservedAt ?? state.since)) / 1000
+      : status
+        ? Math.max(status.elapsedSeconds, (now - Date.parse(status.started)) / 1000)
+        : (now - state.since) / 1000;
   const migrating = status?.total ? (status.completed ?? 0) / status.total : null;
   const label =
     kind === "restore"
@@ -230,7 +242,9 @@ export function ServerProgress({
                             : t("(not started)")}
                     </span>
                   </p>
-                  {st === "current" && !restoreBar ? (
+                  {st === "current" &&
+                  !restoreBar &&
+                  !(kind === "startup" && step === "stopping") ? (
                     <p className="mt-0.5 text-sm text-fg-muted" role="status" aria-live="polite">
                       {step === "starting" && status && kind !== "startup"
                         ? phaseText(status, now).title
@@ -295,7 +309,10 @@ export function ServerProgress({
           </span>
         </p>
       ) : null}
-      {state.slow && state.step !== "failed" && state.step !== "done" ? (
+      {state.slow &&
+      state.step !== "waiting" &&
+      state.step !== "failed" &&
+      state.step !== "done" ? (
         <Alert variant="info" role="status">
           <AlertTitle>{t("This is taking longer than usual")}</AlertTitle>
           <AlertDescription>

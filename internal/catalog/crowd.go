@@ -113,13 +113,17 @@ func (c *Catalog) loadCrowd(ctx context.Context, key core.RatingKey, pages int) 
 	if err != nil {
 		return nil, time.Time{}, false, err
 	}
-	keys = []core.RatingKey{}
+	return decodeCrowdKeys(recs), time.Unix(fetchedAt, 0), stored >= pages, nil
+}
+
+func decodeCrowdKeys(recs string) []core.RatingKey {
+	keys := []core.RatingKey{}
 	for _, s := range strings.Split(recs, ",") {
 		if n, perr := strconv.ParseInt(s, 10, 64); perr == nil && n != 0 {
 			keys = append(keys, core.RatingKey(n))
 		}
 	}
-	return keys, time.Unix(fetchedAt, 0), stored >= pages, nil
+	return keys
 }
 
 // fetchCrowd asks TMDB for up to pages pages of recommendations.
@@ -308,18 +312,13 @@ func (c *Catalog) titlesByKeysProjected(ctx context.Context, keys []core.RatingK
 	}
 	c.cacheMu.RUnlock()
 
-	const batch = 200
-	for chunk := range store.Chunks(missing, batch) {
-		part := chunk
-		args := make([]any, len(part))
-		for j, k := range part {
-			args[j] = int64(k)
-		}
+	if len(missing) > 0 {
+		where, args := c.keyMembership("key", false, missing)
 		query := c.queryTitles
 		if includeUnairedChildren {
 			query = c.queryPagedTitles
 		}
-		statement := `SELECT ` + titleCols + ` FROM catalog_titles WHERE key IN (` + placeholders(len(part)) + `)`
+		statement := `SELECT ` + titleCols + ` FROM catalog_titles WHERE ` + where
 		var ts []core.Title
 		var err error
 		if projection == nil {

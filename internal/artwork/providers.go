@@ -10,6 +10,7 @@ import (
 	"image"
 	"image/jpeg"
 	_ "image/png"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -99,6 +100,12 @@ func (im *Images) readPosterAccount(ctx context.Context, p config.Posters, t *co
 		if raw, ok := providerURL(p, t); ok {
 			original, err := im.providerOriginal(ctx, raw, p.Generation)
 			if err == nil {
+				if kitimages.HasPosterRenderSource(ctx) {
+					if original.NoStore {
+						kitimages.MarkNoStore(ctx)
+					}
+					return original.Data, http.DetectContentType(original.Data), nil
+				}
 				// Content identity keeps local variants valid across a 304 and
 				// replaces them immediately when the upstream poster changes.
 				w = im.Bucket(w)

@@ -651,11 +651,15 @@ func (p appPluginCatalog) SearchTitles(ctx context.Context, query string, mediaT
 
 	if p.app.pluginsRT != nil && p.app.pluginsRT.kindCatalog != nil {
 		kc := p.app.pluginsRT.kindCatalog
-		for _, lib := range libs {
-			hits, serr := kc.Search(lookupCtx, lib, query, frontend.ItemQuery{}, limit)
-			if serr != nil {
-				continue
-			}
+		reads := make([]<-chan []core.Title, len(libs))
+		for i, lib := range libs {
+			reads[i] = frontend.StartSearchRead(lookupCtx, func(ctx context.Context) []core.Title {
+				items, _ := kc.Search(ctx, lib, query, frontend.ItemQuery{}, limit)
+				return items
+			})
+		}
+		for i, lib := range libs {
+			hits := frontend.ReadSearchResult(lookupCtx, reads[i])
 			for _, t := range hits {
 				if t.Key == 0 || seen[t.Key] {
 					continue

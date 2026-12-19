@@ -12,6 +12,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 )
 
+func TestPausedDASHOpenReleasesProducerAndServesLaterDemand(t *testing.T) {
+	fr := newFakeRunner()
+	fr.noPause = true
+	m := newTestManager(t, fr, config.Transcode{})
+	req := dashRequest(t, "paused-dash", time.Hour)
+	req.FirstSegmentAt = 44 * time.Minute
+	s := startDASHSession(t, m, req)
+	first := s.startupSegment + 1
+	for _, track := range []int{0, 1} {
+		if rec := media(t, s, track, first); rec.Code != http.StatusOK {
+			t.Fatalf("initial DASH track %d: %d %s", track, rec.Code, rec.Body)
+		}
+	}
+	s.PlaybackState("paused")
+	waitFor(t, "released DASH producer", func() bool {
+		status := s.EncoderStatus()
+		return status != nil && status.Phase == "released"
+	})
+	before := fr.startCount()
+	s.ServeManifest(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/start.mpd", nil))
+	if rec := media(t, s, 0, first); rec.Code != http.StatusOK || fr.startCount() != before {
+		t.Fatalf("paused cache read: HTTP %d, runs %d (before %d)", rec.Code, fr.startCount(), before)
+	}
+	s.PlaybackState("playing")
+	if rec := media(t, s, 0, first+20); rec.Code != http.StatusOK || fr.startCount() != before+1 {
+		t.Fatalf("resumed DASH: HTTP %d, runs %d (before %d)", rec.Code, fr.startCount(), before)
+	}
+}
+
 func TestPausedVideoReleasesSlotAndResumesHLS(t *testing.T) {
 	for _, tc := range []struct {
 		name, container string

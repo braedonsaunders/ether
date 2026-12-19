@@ -523,6 +523,35 @@ func TestHotBufferBounded(t *testing.T) {
 	}
 }
 
+func TestHotBufferDuplicateAndRejectedPutsLeaveResidentsUntouched(t *testing.T) {
+	h := newHotBuffer(200)
+	firstKey, secondKey := segKey{"r", 1}, segKey{"r", 2}
+	first := &segData{data: make([]byte, 100)}
+	second := &segData{data: make([]byte, 100)}
+	h.put(firstKey, first)
+	h.put(secondKey, second)
+
+	// A fitting duplicate must preserve both the copy and its recency.
+	h.put(firstKey, &segData{data: make([]byte, 100)})
+	if entry := h.ll.Back().Value.(*hotEntry); entry.key != firstKey || entry.seg != first {
+		t.Fatal("duplicate changed the oldest entry")
+	}
+
+	// A budget shrink is enforced by the trimmer, even if all puts since
+	// the shrink are rejected.
+	h.limit = 100
+	oversized := &segData{data: make([]byte, 100, 101)}
+	h.put(firstKey, oversized)
+	h.put(segKey{"r", 3}, oversized)
+	if h.usage() != 200 || h.items[firstKey] != h.ll.Back() || h.items[secondKey] != h.ll.Front() {
+		t.Fatal("rejected put changed hot buffer residency or order")
+	}
+	h.trim()
+	if got, ok := h.get(secondKey); !ok || got != second || h.has(firstKey) {
+		t.Fatal("trim did not keep the newest resident")
+	}
+}
+
 func TestObfuscatedPlainPostUsesYEncName(t *testing.T) {
 	f := newFakeFetcher()
 	data := mkvBytes(17, 600_000)

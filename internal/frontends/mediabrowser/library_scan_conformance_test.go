@@ -193,13 +193,7 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 			}
 			for idx, want := range [][]string{{"/tv"}, {"/movies"}, {}} {
 				item := media.Items[idx]
-				// Jellyfin's MediaFolders are plain BaseItemDto rows; paths live
-				// on VirtualFolders. Sonarr resolves series through /Items.
-				if protocol == "jellyfin" {
-					if item.ID == "" || item.Locations != nil || item.LibraryOptions.PathInfos != nil {
-						t.Fatalf("jellyfin media folder %q carries VirtualFolders fields: %+v", item.ID, item.folderPaths)
-					}
-				} else {
+				if protocol == "emby" {
 					assertPaths(item.ID, item.folderPaths, want)
 				}
 				assertPaths(item.ID, byID[item.ID], want)
@@ -209,6 +203,7 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 				requireJellyfinSpec(t, "GET", "/Library/VirtualFolders", virtual)
 			}
 
+			// Sonarr's GetPaths reads Path and ProviderIds from /Items.
 			for _, tc := range []struct {
 				kind, provider, providerID string
 				key                        frontend.RatingKey

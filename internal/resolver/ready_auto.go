@@ -103,7 +103,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
 	preferReadyCopy := !mobile && s.preferReadyVelaVideoCopy(ctx, req, ranked, &local)
-	s.preferCachedUsenetPeers(attempt, req, ranked)
+	s.preferCachedUsenetPeers(attempt, req, ranked, &local)
 	rankAutoVideoCopy(ranked)
 	preferScreenFit(ranked, req)
 	keepAudioFallbacksLast(ranked)
@@ -164,7 +164,7 @@ func (s *Service) resolveReadyAuto(ctx context.Context, req core.ResolveRequest,
 			c.trackPreference < baseline.trackPreference && !cachedUsenetPrecedes(c, baseline)) {
 			continue
 		}
-		if !isPrepared && !c.verified && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
+		if !isPrepared && !c.verified && c.cacheTier == 0 && !s.candidateKnownCached(c) && vault.KeyOf(c.rel) == "" {
 			continue
 		}
 		probe, ok := c.media, c.videoProbed

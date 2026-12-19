@@ -9,6 +9,7 @@ import (
 	"image/draw"
 	"image/jpeg"
 	"image/png"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -261,6 +262,7 @@ func TestStudioTopZoneNeverOverlapsAcrossAllPresets(t *testing.T) {
 		NumericScore:  8.6,
 		ContentRating: "PG-13",
 		Year:          2024,
+		Frame:         &frameMark{Label: "Newly added"},
 	}
 	for _, w := range []int{342, 500} {
 		h := w * 3 / 2
@@ -279,6 +281,13 @@ func TestStudioTopZoneNeverOverlapsAcrossAllPresets(t *testing.T) {
 			if p.ID != "clean_posters" {
 				if len(plan.qualityTokens) == 0 || plan.qualityTokens[0] != "4K" {
 					t.Fatalf("preset %s at %dpx missing resolution in quality mark: %+v", p.ID, w, plan.qualityTokens)
+				}
+			}
+			if cfg.StatusFrame.active() && cfg.StatusFrame.Banner == "top" {
+				sc := func(v float64) int { return max(1, int(math.Round(v*scale))) }
+				frame := cfg.StatusFrame.layout(image.Rect(0, 0, w, h), sc, scale)
+				if plan.qualityRect.Min.Y < frame.band.Max.Y || plan.qualityRect.Max.X > w-frame.inset {
+					t.Fatalf("preset %s at %dpx did not clear the frame: banner=%v inset=%d quality=%v", p.ID, w, frame.band, frame.inset, plan.qualityRect)
 				}
 			}
 		}
@@ -420,7 +429,7 @@ func TestStudioLocaleLeavingDateAndQualityDropOrder(t *testing.T) {
 		t.Fatalf("cand[2] must drop HDR second and keep resolution, got %v", cands[2].tokens)
 	}
 
-	// All 7 overlay presets must include all 3 quality tokens at 500px when space permits.
+	// All overlay presets must include all 3 quality tokens at 500px when space permits.
 	s := New(nil, Options{})
 	elements := PosterElements{
 		StatusLabels:  []string{"New Season"},
@@ -430,6 +439,7 @@ func TestStudioLocaleLeavingDateAndQualityDropOrder(t *testing.T) {
 		NumericScore:  8.6,
 		ContentRating: "PG-13",
 		Year:          2025,
+		Frame:         &frameMark{Label: "Newly added"},
 	}
 	for _, p := range Presets() {
 		if p.ID == "clean_posters" {

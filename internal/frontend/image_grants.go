@@ -144,6 +144,12 @@ type PageArtwork interface {
 	ListPage(context.Context, *core.Viewer, core.Device, []core.Title) (map[core.RatingKey][]Image, error)
 }
 
+// ImageGrantCatalogPage signs primary artwork for a page selected by a
+// frontend handler. Its input comes from the server's catalogue page.
+type ImageGrantCatalogPage interface {
+	IssueCatalogPage(context.Context, ImageBatchRequest) ([]ImageBatchItem, error)
+}
+
 // ItemArtworkPage authorizes and lists artwork for one grid in a batch.
 // Present keys have authoritative listings (including empty listings); missing
 // keys must not be granted. SignPage and IssueBatch use it without falling back
@@ -206,8 +212,9 @@ func ArtworkCollection(ctx context.Context, key core.RatingKey) (*core.Collectio
 // title's own images: poster, art, logo...) reads titles this way; its
 // authorization and its image read then share them (ArtworkRows).
 type ArtworkRows struct {
-	mu     sync.Mutex
-	titles map[core.RatingKey]core.Title
+	mu          sync.Mutex
+	titles      map[core.RatingKey]core.Title
+	localMovies map[core.RatingKey]int64
 }
 
 // Put records a title the request judged.
@@ -232,6 +239,58 @@ func (r *ArtworkRows) Get(key core.RatingKey) (core.Title, bool) {
 	defer r.mu.Unlock()
 	t, ok := r.titles[key]
 	return t, ok
+}
+
+// AdmitLocalMovie records a viewer's local-library authorization for this artwork request.
+func (r *ArtworkRows) AdmitLocalMovie(viewerID int64, title core.Title) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.titles == nil {
+		r.titles = make(map[core.RatingKey]core.Title)
+	}
+	if r.localMovies == nil {
+		r.localMovies = make(map[core.RatingKey]int64)
+	}
+	r.titles[title.Key] = title
+	r.localMovies[title.Key] = viewerID
+}
+
+// LocalMovieArtworkAllowed shares the current request's authorization with
+// descriptor listing and image reads. A grant alone does not supply this proof.
+func LocalMovieArtworkAllowed(ctx context.Context, viewer *core.User, key core.RatingKey) bool {
+	r := ArtworkRowsFrom(ctx)
+	if r == nil || viewer == nil || viewer.ID <= 0 {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.localMovies[key] == viewer.ID
+}
+
+// PreloadGeneratedPosterPolicy batches availability for generated posters
+// before the individual artwork list and read calls recheck it.
+func (h *Host) PreloadGeneratedPosterPolicy(ctx context.Context, viewer *Viewer, titles []Title) {
+	if !PublishedAvailability(ctx) {
+		return
+	}
+	page, ok := h.Experience.(interface {
+		PageArtworkTitles(context.Context, *Viewer, []RatingKey) ([]Title, error)
+	})
+	if !ok {
+		return
+	}
+	var keys []RatingKey
+	for _, title := range titles {
+		if NeedsGeneratedPoster(&title) {
+			keys = append(keys, title.Key)
+		}
+	}
+	if len(keys) > 0 {
+		_, _ = page.PageArtworkTitles(WithArtworkRows(ctx), viewer, keys)
+	}
 }
 
 type artworkRowsKey struct{}

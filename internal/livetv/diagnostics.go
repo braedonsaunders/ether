@@ -214,9 +214,39 @@ func (s *Service) sessionLog(ss *session) *slog.Logger {
 		"source", ss.info.Channel.SourceID, "client", ss.caps.ClientID, "product", ss.caps.Product)
 }
 
-// observeMedia forwards streaming writes without buffering. It records the
-// first successful media response separately from a request or a ready encoder.
-// Repeated failures are bounded to one warning per session per five seconds.
+// manifestDelivery observes delegated playlist output without recording playback.
+type manifestDelivery struct {
+	http.ResponseWriter
+	status  int
+	hasBody bool
+	failed  bool
+}
+
+func (w *manifestDelivery) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *manifestDelivery) WriteHeader(status int) {
+	if w.status == 0 && status >= 200 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *manifestDelivery) Write(p []byte) (int, error) {
+	if w.status == 0 {
+		w.status = http.StatusOK
+	}
+	n, err := w.ResponseWriter.Write(p)
+	w.hasBody = w.hasBody || n > 0
+	w.failed = w.failed || err != nil || n != len(p)
+	return n, err
+}
+
+func (w *manifestDelivery) delivered() bool {
+	return w.status >= 200 && w.status < 300 && w.hasBody && !w.failed
+}
+
+// mediaObservation forwards streaming writes without buffering and records the
+// first successful delivery. It warns at most once per session every five seconds.
 type mediaObservation struct {
 	requestCtx context.Context
 	http.ResponseWriter
@@ -228,6 +258,8 @@ type mediaObservation struct {
 	credited    int
 	writeFailed bool
 	continuous  bool
+	head        bool
+	shortWrite  bool
 }
 
 func (w *mediaObservation) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -254,6 +286,7 @@ func (w *mediaObservation) Write(p []byte) (int, error) {
 	}
 	w.bytes += n
 	w.writeFailed = w.writeFailed || err != nil
+	w.shortWrite = w.shortWrite || n != len(p)
 	if n > 0 && err == nil && w.status >= 200 && w.status < 300 {
 		var firstContinuous bool
 		var snap core.PlaySession
@@ -291,6 +324,7 @@ func (s *Service) observeMedia(w http.ResponseWriter, ss *session) *mediaObserva
 func (s *Service) observeRequestedMedia(w http.ResponseWriter, r *http.Request, ss *session) *mediaObservation {
 	observation := s.observeMedia(w, ss)
 	observation.requestCtx = r.Context()
+	observation.head = r.Method == http.MethodHead
 	return observation
 }
 
@@ -304,6 +338,9 @@ func (w *mediaObservation) done() {
 	now := time.Now()
 	var snap core.PlaySession
 	ss.mu.Lock()
+	if success && !w.shortWrite && !w.head && w.requestCtx != nil && w.requestCtx.Err() == nil {
+		w.s.renewViewerLeaseLocked(ss)
+	}
 	if rem := w.bytes - w.credited; rem > 0 {
 		ss.bytesServed += int64(rem)
 		w.credited = w.bytes

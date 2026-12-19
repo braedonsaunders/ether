@@ -5,12 +5,15 @@ package recommend
 import (
 	"context"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/state"
 	"log/slog"
 	"math"
+	"slices"
 	"sort"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/state"
 )
 
 // TraktSource is the optional Trakt dependency (internal/trakt.Client).
@@ -191,19 +194,6 @@ func makeHub(id, title, hubContext string, typ core.MediaType, items []core.Titl
 	return core.Hub{ID: id, Title: title, Type: typ, Context: hubContext, Style: "shelf", Promoted: true, Items: items}, true
 }
 
-func interleave(a, b []core.Title) []core.Title {
-	var out []core.Title
-	for i := 0; i < len(a) || i < len(b); i++ {
-		if i < len(a) {
-			out = append(out, a[i])
-		}
-		if i < len(b) {
-			out = append(out, b[i])
-		}
-	}
-	return out
-}
-
 func (r *Recommender) browseFor(ctx context.Context, user *core.User, q core.BrowseQuery) []core.Title {
 	if user != nil && user.MaxContentRating != "" {
 		q.Filter.MaxContentRating = user.MaxContentRating
@@ -252,6 +242,7 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 	if err != nil {
 		return nil, err
 	}
+	key = title.Key
 	seen := map[core.RatingKey]bool{key: true}
 	relType := title.Type // item type of the rows
 	if relType == core.TypeSeason || relType == core.TypeEpisode {
@@ -277,23 +268,71 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		simKey = title.ShowKey // seasons/episodes relate through their show
 		seen[simKey] = true
 	}
-	similar, err := r.catalog.Similar(ctx, simKey, limit)
+	var similar, recommendations, extra []core.Title
+	if stored, ok := r.catalog.(interface {
+		DetailMatches(context.Context, *core.User, core.RatingKey) ([]core.Title, []core.Title, error)
+	}); ok {
+		similar, recommendations, err = stored.DetailMatches(ctx, user, simKey)
+	} else {
+		similar, err = r.catalog.Similar(ctx, simKey, limit)
+	}
 	if err != nil {
-		r.log.Debug("recommend: similar failed", "key", simKey, "err", err)
+		r.log.Debug("recommend: related lists failed", "key", simKey, "err", err)
 	}
-	if r.llm != nil {
-		var extra []core.Title
-		var err error
-		if cached, ok := r.llm.(interface {
-			CachedMoreLikeThis(context.Context, *core.Title, int) ([]core.Title, error)
+	// Read and admit TMDB memberships before optional AI and credit rows.
+	var collection *core.Hub
+	if title.CollectionID != 0 {
+		load := func(ctx context.Context, id int64) (string, []core.Title, error) {
+			return r.catalog.Collection(ctx, id)
+		}
+		if stored, ok := r.catalog.(interface {
+			DetailCollection(context.Context, *core.User, int64) (string, []core.Title, error)
 		}); ok {
-			extra, err = cached.CachedMoreLikeThis(ctx, title, limit)
+			load = func(ctx context.Context, id int64) (string, []core.Title, error) {
+				return stored.DetailCollection(ctx, user, id)
+			}
 		}
-		if err == nil {
-			// Interleave so model picks surface without displacing TMDB's.
-			similar = interleave(similar, extra)
+		name, items, err := load(ctx, title.CollectionID)
+		if err == nil && len(items) > 0 {
+			if !slices.ContainsFunc(items, func(item core.Title) bool { return item.Key == key }) {
+				items = append(slices.Clone(items), *title)
+			}
+			core.SortDetailCollection(items)
+			if name == "" {
+				name = title.CollectionName
+			}
+			if h, ok := makeHub(prefix+".collection", name, "hub."+prefix+".collection", title.Type, items, user, 0, nil); ok {
+				h.Key = core.CollectionKey(title.CollectionID)
+				h.More = len(h.Items) > limit
+				h.Items = core.LimitDetailCollection(h.Items, key, limit)
+				collection = &h
+			}
 		}
 	}
+	if cached, ok := r.llm.(interface {
+		CachedMoreLikeThis(context.Context, *core.Title, int) ([]core.Title, error)
+	}); ok {
+		extra, err = cached.CachedMoreLikeThis(ctx, title, limit)
+		if err != nil {
+			extra = nil
+		}
+	}
+	addSource := func(suffix, label string, items []core.Title) {
+		items = slices.DeleteFunc(slices.Clone(items), func(item core.Title) bool {
+			return item.Key == key || item.Key == simKey
+		})
+		id := prefix + "." + suffix
+		if h, ok := makeHub(id, label, "hub."+id, relType, items, user, limit, nil); ok {
+			h.TitleMessage = rowtext.Label(label)
+			hubs = append(hubs, h)
+		}
+	}
+	label := "Similar Movies"
+	if relType == core.TypeShow {
+		label = "Similar Series"
+	}
+	addSource("similar", label, r.personalOrder(ctx, user, similar))
+	addSource("recommendations", "Recommendations", r.personalOrder(ctx, user, recommendations))
 	type personRow struct {
 		person core.Person
 		label  string
@@ -322,7 +361,7 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 	if len(title.Cast) > 1 {
 		personWork(title.Cast[1], "with")
 	}
-	keys := make([]core.RatingKey, 0, len(similar))
+	keys := make([]core.RatingKey, 0, len(extra))
 	seenKeys := map[core.RatingKey]bool{}
 	collect := func(items []core.Title) {
 		for _, t := range items {
@@ -332,17 +371,39 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 			}
 		}
 	}
-	collect(similar)
-	work := map[int64][]core.Title{}
-	for i := range people {
-		p := &people[i]
-		items, ok := work[p.person.TMDB]
-		if !ok {
-			items = r.browseFor(ctx, user, core.BrowseQuery{Filter: core.Filter{Person: p.person.TMDB}, Sort: core.SortPopularity, Desc: true, Limit: limit, NoTotal: true})
-			work[p.person.TMDB] = items
-			collect(items)
+	collect(extra)
+	work := make(map[int64][]core.Title, len(people))
+	var personIDs []int64
+	for _, row := range people {
+		id := row.person.TMDB
+		if _, seen := work[id]; !seen {
+			work[id] = nil
+			personIDs = append(personIDs, id)
 		}
-		p.items = items
+	}
+	if source, ok := r.catalog.(interface {
+		DetailPersonWorks(context.Context, []int64, string, int) (map[int64][]core.Title, error)
+	}); ok {
+		maxRating := ""
+		if user != nil {
+			maxRating = user.MaxContentRating
+		}
+		read, err := source.DetailPersonWorks(ctx, personIDs, maxRating, limit)
+		if err != nil {
+			r.log.Debug("recommend: related credits failed", "err", err)
+		} else {
+			work = read
+		}
+	} else {
+		for _, id := range personIDs {
+			work[id] = r.browseFor(ctx, user, core.BrowseQuery{Filter: core.Filter{Person: id}, Sort: core.SortPopularity, Desc: true, Limit: limit, NoTotal: true})
+		}
+	}
+	for _, id := range personIDs {
+		collect(work[id])
+	}
+	for i := range people {
+		people[i].items = work[people[i].person.TMDB]
 	}
 	var statuses map[core.RatingKey]core.WatchStatus
 	if r.state != nil && len(keys) > 0 {
@@ -350,32 +411,10 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 			statuses = batch
 		}
 	}
-	add(prefix+".similar", "More Like This", "hub."+prefix+".similar", r.personalOrder(ctx, user, unwatchedOnly(similar, statuses)), true)
+	addSource("morelikethis", "More Like This", r.personalOrder(ctx, user, unwatchedOnly(extra, statuses)))
 
-	if title.CollectionID != 0 {
-		name, items, err := r.catalog.Collection(ctx, title.CollectionID)
-		if err == nil {
-			others := items[:0:0]
-			for _, it := range items {
-				if it.Key != key {
-					others = append(others, it)
-				}
-			}
-			sort.SliceStable(others, func(i, j int) bool {
-				if others[i].Year != others[j].Year {
-					return others[i].Year < others[j].Year
-				}
-				return others[i].Key < others[j].Key
-			})
-			if name == "" {
-				name = title.CollectionName
-			}
-			// Exempt from cross-row dedupe but still excludes the title itself.
-			if h, ok := makeHub(prefix+".collection", name, "hub."+prefix+".collection", title.Type, others, user, limit, nil); ok {
-				h.Key = core.CollectionKey(title.CollectionID)
-				hubs = append(hubs, h)
-			}
-		}
+	if collection != nil {
+		hubs = append(hubs, *collection)
 	}
 	for _, p := range people {
 		items := r.personalOrder(ctx, user, unwatchedOnly(p.items, statuses))

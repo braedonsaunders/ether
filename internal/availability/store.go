@@ -144,6 +144,12 @@ CREATE TABLE availability_hidden_retired (
 	// title, every minute. Own component: availability is pinned to the
 	// delivered schema boundary.
 	store.RegisterAfter("availability_retention", "availability")
+	store.RegisterAfter("availability_console_reads", "availability_check_policy")
+	store.Register("availability_console_reads", 1, `
+CREATE INDEX availability_releases_state ON availability_releases(state);
+CREATE INDEX availability_console_checks ON availability_title_checks(gate_policy,kind,rating_key,checked_at);
+`)
+
 	store.Register("availability_retention", 1, `CREATE INDEX availability_feed_items_seen ON availability_feed_items(seen_at); CREATE INDEX availability_releases_last_seen ON availability_releases(last_seen);`)
 	// Invalidate and the console evidence projection look releases up by
 	// checked_id; without an index every call scanned the whole table.
@@ -157,6 +163,9 @@ CREATE TABLE availability_hidden_retired (
 	store.Register("availability_retention", 6, `
 CREATE INDEX availability_releases_home_order ON availability_releases(policy,first_verified DESC,rating_key,id,source_id) WHERE state='verified';
 CREATE INDEX availability_releases_home_title ON availability_releases(policy,rating_key,first_verified,id,source_id) WHERE state='verified';`)
+	store.Register("availability_retention", 7, "SELECT 1;")
+	store.RegisterDialect("availability_retention", 7, store.Postgres, `
+CREATE INDEX availability_feed_match_order ON availability_feed_items(match_title,seen_at DESC,source_id,id);`)
 	store.Register("availability", 7, `ALTER TABLE availability_feeds ADD COLUMN last_new_at BIGINT NOT NULL DEFAULT 0;`)
 	store.Register("availability", 6, hiddenMigration)
 	// covered_since: since when a feed's head polls have overlapped without a

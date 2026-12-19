@@ -28,6 +28,48 @@ func TestNativePlexAppleTVUsesCopyOnlyHDR10Base(t *testing.T) {
 	}
 }
 
+func TestPreserveDV81OnCapableFMP4HLSPlayer(t *testing.T) {
+	for _, tc := range []struct {
+		name, container                     string
+		supportsCopy, baseOnly, unsupported bool
+		wantDV                              bool
+	}{
+		{name: "capable fMP4 player", container: ContainerFMP4, supportsCopy: true, wantDV: true},
+		{name: "player without capability", container: ContainerFMP4},
+		{name: "explicit Matroska transport", container: ContainerMatroska, supportsCopy: true},
+		{name: "stall fallback", container: ContainerFMP4, supportsCopy: true, baseOnly: true},
+		{name: "client refused 8.1", container: ContainerFMP4, supportsCopy: true, unsupported: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := mustParse(t, "mkv_dv_p8.json")
+			caps := appleTV
+			caps.Protocol = "plex"
+			caps.DV81FMP4HLS = tc.supportsCopy
+			caps.HLSContainers = []string{tc.container}
+			caps.DolbyVisionBaseOnly, caps.DV81Unsupported = tc.baseOnly, tc.unsupported
+			d := Decide(info, caps, allow(), Policy{})
+			if d.Kind != core.DecisionRemux || !d.VideoCopy || d.Container != tc.container || d.StripDolbyVision == tc.wantDV {
+				t.Fatalf("remux decision: %+v", d)
+			}
+			args := buildArgs(baseSpec(info, d))
+			attrs := HLSVariantAttributes(info, d)
+			if tc.wantDV {
+				mustContain(t, args, "-tag:v hvc1", "strict=unofficial")
+				mustNotContain(t, args, "dovi_rpu=strip=1")
+				if !strings.Contains(attrs, `SUPPLEMENTAL-CODECS="dvh1.08.06/db1p"`) ||
+					!strings.Contains(attrs, `CODECS="hvc1.`) || !strings.Contains(attrs, "VIDEO-RANGE=PQ") {
+					t.Fatal(attrs)
+				}
+			} else {
+				mustContain(t, args, "dovi_rpu=strip=1")
+				if strings.Contains(attrs, "SUPPLEMENTAL-CODECS") {
+					t.Fatal(attrs)
+				}
+			}
+		})
+	}
+}
+
 func TestNativePlexAppleTVProfile7RemovesEnhancementLayer(t *testing.T) {
 	info := mustParse(t, "mkv_dv_p8.json")
 	info.Video().DolbyVisionProfile = 7

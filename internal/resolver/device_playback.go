@@ -112,7 +112,7 @@ func releaseDevicePenalties(rel core.Release, title *core.Title, caps core.Clien
 	}
 	weighAudio = weighAudio && (len(caps.AudioCodecs) > 0 || len(caps.TranscodeAudioCodecs) > 0 || len(caps.AudioLimits) > 0 || caps.ConvertSurroundAudio)
 	checkVideo := len(caps.VideoCodecs) > 0 || caps.MaxHeight > 0 || caps.MaxBitrateKbps > 0 ||
-		len(caps.VideoMaxHeights) > 0 || len(caps.VideoLevels) > 0 ||
+		len(caps.VideoMaxHeights) > 0 || len(caps.VideoMaxBitrates) > 0 || len(caps.VideoLevels) > 0 ||
 		caps.Product != "" || caps.Platform != "" || caps.Protocol != "" || playback != nil
 	if !checkVideo && !weighAudio {
 		return 0, audioUnknown, false

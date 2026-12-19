@@ -422,6 +422,9 @@ func TestInsightsAndActivity(t *testing.T) {
 		t.Fatalf("three days ago = %+v", days[26])
 	}
 
+	if err := h.e.refreshViewerStats(ctx); err != nil {
+		t.Fatal(err)
+	}
 	stats, err := h.e.ViewerStats(ctx, []int64{1, 2, 3})
 	if err != nil {
 		t.Fatal(err)

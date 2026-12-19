@@ -82,8 +82,12 @@ func (m *Manager) Close() {
 	usage.Wait()
 	m.retiringUsage.Wait()
 	cancel()
+	// The cache writer closes the rejected keepers of every client of this
+	// manager, removed ones included, after draining what feeds them.
 	if m.opts.cacheWriter != nil {
 		m.opts.cacheWriter.close()
+	} else {
+		m.opts.keepers.closeWithin(5 * time.Second)
 	}
 }
 
@@ -132,8 +136,9 @@ func NewManager(db *sql.DB, cfgs []config.Indexer, opts Options) *Manager {
 	if opts.HostLimiter == nil {
 		opts.HostLimiter = NewHostLimiter(opts.MaxPerHost)
 	}
+	opts.keepers = &rejectedKeepers{}
 	if db != nil {
-		opts.cacheWriter = &searchCacheWriter{db: db}
+		opts.cacheWriter = &searchCacheWriter{db: db, keepers: opts.keepers}
 	}
 	m := &Manager{db: db, opts: opts, par: opts.MaxParallel, hosts: opts.HostLimiter}
 	m.log = opts.Logger
@@ -268,7 +273,7 @@ func (m *Manager) Name() string { return "indexers" }
 // a search would return nothing whatever the title.
 func (m *Manager) MissingSources() error {
 	for _, cl := range m.Clients() {
-		if cl.Config().Enabled {
+		if cfg := cl.Config(); cfg.Enabled && !cfg.OwnLibrary {
 			return nil
 		}
 	}
@@ -279,7 +284,7 @@ func (m *Manager) MissingSources() error {
 // (Torznab, a Stremio addon or a torrent built-in site).
 func (m *Manager) HasTorrentIndexer() bool {
 	for _, cl := range m.Clients() {
-		if cfg := cl.Config(); cfg.Enabled && cfg.IsTorrent() {
+		if cfg := cl.Config(); cfg.Enabled && cfg.IsTorrent() && !cfg.OwnLibrary {
 			return true
 		}
 	}
@@ -495,6 +500,8 @@ func skipIndexerForRequest(ctx context.Context, req core.SearchRequest, cfg conf
 
 func indexerRequestSkipReason(ctx context.Context, req core.SearchRequest, cfg config.Indexer, id string) string {
 	switch {
+	case cfg.OwnLibrary && (req.Category == "" || req.SourceLibrary != cfg.Plugin):
+		return core.IndexerSkipReasonFiltered
 	case core.IndexerSkipped(ctx, id):
 		return core.IndexerSkipReasonFiltered
 	case core.TorrentOnlySearch(ctx) && !cfg.IsTorrent():
@@ -740,6 +747,55 @@ func (m *Manager) RefreshAddonStream(ctx context.Context, ref core.AddonStreamRe
 // FetchNZB implements core.Indexer by routing to the originating client.
 // Events are emitted by the client at the point of cache hit, budget refusal
 // or HTTP download.
+// DeadHereKey is Client.DeadHereKey for the release's indexer, with the
+// release named as Play's fetch names it; "" for a library release, which
+// names its record itself.
+func (m *Manager) DeadHereKey(ctx context.Context, r core.Release) (vault.Key, error) {
+	cl, r, ok := m.indexerUsenetRelease(r)
+	if !ok {
+		return "", nil
+	}
+	return cl.DeadHereKey(ctx, r)
+}
+
+// indexerUsenetRelease reports whether Play fetches r from one of the
+// configured Newznab indexers, and returns that indexer and r as it names
+// its own results. Only such a release can name a stored copy through an
+// indexer's identities. Play's own classification decides the rest: a
+// library record, a plugin's lazy or file stream, a reserved local or
+// imported file and a plugin's NZB are not fetched from an indexer, nor is
+// anything that is not Usenet. The GUID is otherwise the indexer's own, so
+// one such as "plugin:123" is admitted. A release without an indexer id is
+// bound by its indexer's name, as Play binds it.
+func (m *Manager) indexerUsenetRelease(r core.Release) (*Client, core.Release, bool) {
+	if r.Protocol != core.ProtocolUsenet || vault.KeyOf(r) != "" ||
+		core.IsPluginStreamGUID(r.GUID) || core.IsReservedLocalGUID(r.GUID) || isPluginSearchNZB(r) {
+		return nil, r, false
+	}
+	cl, bound, err := m.boundClient(r)
+	if err != nil || cl.Config().IsAddon() {
+		return nil, r, false
+	}
+	return cl, bound, true
+}
+
+// boundClient is the client a release came from, and the release as that
+// client names its own results: one without an IndexerID is bound again.
+func (m *Manager) boundClient(r core.Release) (*Client, core.Release, error) {
+	cl, err := m.releaseClient(r)
+	if err != nil {
+		return nil, r, err
+	}
+	if r.IndexerID == "" {
+		if cl.Config().UsesBackend() {
+			r = cl.bindReleases([]core.Release{r})[0]
+		} else {
+			r = cl.feedReleases([]core.Release{r})[0]
+		}
+	}
+	return cl, r, nil
+}
+
 func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) {
 	if r.ExecutablePayload || releaseparse.HasExecutableName(r) {
 		return nil, core.ErrNotMediaFile
@@ -762,16 +818,9 @@ func (m *Manager) FetchNZB(ctx context.Context, r core.Release) ([]byte, error) 
 		touchVaultForRead(ctx, m.opts.Vault, key)
 		return rec.XML, nil
 	}
-	cl, err := m.releaseClient(r)
+	cl, r, err := m.boundClient(r)
 	if err != nil {
 		return nil, err
-	}
-	if r.IndexerID == "" {
-		if cl.Config().UsesBackend() {
-			r = cl.bindReleases([]core.Release{r})[0]
-		} else {
-			r = cl.feedReleases([]core.Release{r})[0]
-		}
 	}
 	b, _, err := cl.fetchNZBReporting(ctx, r)
 	if errors.Is(err, core.ErrSourceAuth) {

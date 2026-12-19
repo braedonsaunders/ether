@@ -73,14 +73,29 @@ func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, 
 	}()
 }
 
+type rankedCandidateDeadlineKey struct{}
+
 // runValidation starts after the caller has reserved a health check for the lead.
 func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, finalWave bool) validation {
 	runMemberCtx := func(parent context.Context, m candidate, final bool) validation {
 		budget := checkBudgetFor(parent, m.rel, final)
+		if end := obfuscatedPlayDeadline(parent, m.rel); !end.IsZero() {
+			now := time.Now()
+			if ordinaryEnd := now.Add(budget); end.After(ordinaryEnd) {
+				parent = context.WithValue(parent, rankedCandidateDeadlineKey{}, ordinaryEnd)
+				budget = end.Sub(now)
+			}
+		}
 		if end, ok := parent.Deadline(); ok && m.rel.OpensOnDemand() && m.keys.addonOrder > 0 && playbackSearch(parent) {
 			budget = time.Until(end)
 		}
-		checkCtx, cancel := context.WithTimeout(parent, budget)
+		timeout := context.WithTimeout
+		if m.rel.GrantedLocalFile() {
+			timeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+				return core.WithLocalStartupTimeout(ctx, d, nil)
+			}
+		}
+		checkCtx, cancel := timeout(parent, budget)
 		defer cancel()
 		var checked validation
 		if m.prepared != nil {
@@ -381,7 +396,9 @@ func (s *Service) fetchPlaybackCandidate(ctx context.Context, rel core.Release) 
 				if rec.NZB.HasExecutablePayload() {
 					return nil, core.ErrNotMediaFile
 				}
-				s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.Touch(ctx, key, true) })
+				if ctx.Value(cachedFitReadKey{}) == nil {
+					s.persistWrite(ctx, func(ctx context.Context) error { return s.vault.Touch(ctx, key, true) })
+				}
 				return rec.XML, nil
 			}
 			if s.indexer == nil {
@@ -497,7 +514,13 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				defer stop()
 			}
 		}
-		v = s.grabCandidate(ctx, rel).validation
+		if end, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok {
+			grabCtx, stop := context.WithDeadline(ctx, end)
+			v = s.grabCandidate(grabCtx, rel).validation
+			stop()
+		} else {
+			v = s.grabCandidate(ctx, rel).validation
+		}
 	}
 	if v.err == nil && debrid.IsPayload(v.nzb) && core.ExplicitPlay(ctx) && ctx.Err() == nil {
 		if hook := core.PlanReady(ctx); hook != nil {
@@ -534,7 +557,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			v.err = core.ErrNotMediaFile
 			return v
 		}
-		if !pinned && title != nil && s.rejectedFor(key, rel) {
+		if !pinned && title != nil && s.TitleReleaseRejected(ctx, key, rel) {
 			v.err = core.ErrReleaseRejected
 			return v
 		}
@@ -602,7 +625,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				if playChecks != nil && !pinned && s.canStartUsenetBeforeFullHealth(ctx, rel) {
 					minimum = max(minUsenetHealthAfterGrab, minimum-v.fetchDuration)
 				}
-				healthCtx, cancelHealth := withHealthDeadline(ctx, minimum)
+				healthCtx, cancelHealth := withHealthDeadline(ctx, minimum, rel.GrantedLocalFile())
 				var evidence *core.ReleaseEvidence
 				healthKeys := s.releaseHealth.KeysForObservation(rel)
 				if s.releaseHealth != nil && protocolOf(rel) == core.ProtocolUsenet && playbackSearch(ctx) && s.releaseHealth.Observing() {
@@ -613,7 +636,15 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 					staged = s.newStagedCheck(healthCtx, rel, v.nzb, verifyKeys, extraKeys, slices.Concat(healthKeys, searchHealthKeys), evidence)
 					healthCtx = core.WithStagedHealth(healthCtx, staged.request)
 				}
-				if s.usenetBackingOff() && protocolOf(rel) == core.ProtocolUsenet {
+				observationCtx := healthCtx
+				backingOff := s.usenetBackingOff() && protocolOf(rel) == core.ProtocolUsenet
+				if end := obfuscatedPlayDeadline(ctx, rel); !end.IsZero() && !backingOff {
+					healthCtx = core.WithObfuscatedHealthBudget(healthCtx, ctx, end, func() {
+						noteObfuscatedPlayCheck(ctx, rel.ID)
+						observationCtx = ctx
+					})
+				}
+				if backingOff {
 					v.healthy, v.err = core.CheckReleaseHealth(healthCtx, s.health, rel.ID, v.nzb)
 					if v.healthy && v.err == nil && ctx.Value(speculativeHealthKey{}) == nil {
 						s.markVerifiedKeys(ctx, verifyKeys)
@@ -639,7 +670,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				// A staged check that passed its first stage reports once its
 				// background stage ends (stagedCheck.done).
 				if evidence != nil && !v.healthCached && v.stagedHealth == nil {
-					s.releaseHealth.Observe(healthCtx, rel, append(healthKeys, searchHealthKeys...), v.nzb, evidence, v.err, v.healthy, false, true)
+					s.releaseHealth.Observe(observationCtx, rel, append(healthKeys, searchHealthKeys...), v.nzb, evidence, v.err, v.healthy, false, true)
 				}
 				cancelHealth()
 				if !v.healthCached && v.stagedHealth == nil && !pinned && ctx.Value(speculativeHealthKey{}) == nil {
@@ -810,7 +841,7 @@ func (c *candidateChecks) close() {
 func (s *Service) grabCandidate(ctx context.Context, rel core.Release) sourceAttemptResult {
 	started := time.Now()
 	nzb, err := s.fetchPlaybackCandidate(ctx, rel)
-	return describeSourceAttempt(ctx, validation{rel: rel, nzb: nzb, err: err, fetchDuration: time.Since(started)})
+	return describeSourceAttempt(ctx, validation{rel: rel, nzb: nzb, err: err, grabAttempted: true, fetchDuration: time.Since(started)})
 }
 
 func (s *Service) learnGrabbedContent(ctx context.Context, key core.RatingKey, rel core.Release, nzb []byte) (core.Release, []string) {

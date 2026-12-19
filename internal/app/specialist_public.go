@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/plextv"
+	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -25,17 +26,18 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	if err := a.startCluster(ctx); err != nil {
 		return err
 	}
-	defer a.startLiveTVPlacement(ctx)()
-	defer a.cluster.Close()
+	stopPlacement := a.startLiveTVPlacement(ctx)
+	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
+	defer a.stopCluster()
 	a.claimFromEnvironment(ctx)
 	stopPrivate, err := a.startPrivateRuntime(ctx)
 	if err != nil {
 		return err
 	}
-	defer stopPrivate()
+	defer a.stopStep("private services", startup.StopWork{Kind: "services"}, stopPrivate)
 	clusterStarted()
 	var background backgroundGroup
-	defer background.Wait()
+	defer a.stopStep("background jobs", startup.StopWork{Kind: "jobs"}, background.Wait)
 	defer cancel()
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
@@ -80,12 +82,13 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	front.reconcileConsole(cfg.Server)
 	if a.frontends != nil {
 		a.frontends.start(ctx, front.ln.Addr())
-		defer a.frontends.stop()
+		defer a.stopStep("frontend discovery", startup.StopWork{Kind: "clients"}, a.frontends.stop)
 		a.frontends.setConsoleAddr(front.consoleAddr(), front.consoleOnMain.Load())
 	}
 	front.dbOutage.Store(a.dbOutage)
 	front.open(a.publicRoleHandler(), a.consoleHandler)
 	a.markPublicReady()
+	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runUpgradeWork(ctx) })
 	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
 	listenersOpened()
@@ -110,21 +113,25 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	case result = <-a.clusterFatal:
 	case result = <-front.errc:
 	}
-	if a.frontends != nil {
-		a.frontends.plex.StopCompanion()
-	}
-	// Preserve existing public representations, private transport and membership
-	// until exact obligations retire. Deadline reports unresolved, never deletes it.
-	a.drainPrivate()
-	shutdown, done := context.WithTimeout(context.Background(), 10*time.Second)
-	defer done()
-	front.closeGates(shutdown)
-	a.deployment.publicReady.Store(false)
-	a.deployment.ready.Store(false)
-	a.recordPrivateReadiness(privateReadinessSnapshot{reason: readinessPublic, errorClass: privateReadinessError(result)})
-	if a.registrar != nil {
-		a.registrar.Stop()
-	}
+	a.stopStep("shutdown marker and companion", startup.StopWork{Kind: "services"}, func() {
+		if ctx.Err() != nil {
+			a.problemsService().StopRequested()
+		}
+		if a.frontends != nil {
+			a.frontends.plex.StopCompanion()
+		}
+	})
+	a.stopStep("private playback and lease drain", startup.StopWork{Kind: "plays"}, a.drainPrivate)
+	a.drainHTTP(front, 10*time.Second)
+	a.stopStep("public readiness and Plex registrar", startup.StopWork{Kind: "clients"}, func() {
+		a.deployment.publicReady.Store(false)
+		a.deployment.ready.Store(false)
+		a.recordPrivateReadiness(privateReadinessSnapshot{reason: readinessPublic, errorClass: privateReadinessError(result)})
+		if a.registrar != nil {
+			a.registrar.Stop()
+		}
+	})
+
 	if errors.Is(result, http.ErrServerClosed) {
 		result = nil
 	}

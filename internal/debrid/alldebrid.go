@@ -300,6 +300,11 @@ func (p *allDebrid) findHeld(ctx context.Context, hash string) (live string, rea
 	if err != nil {
 		return "", false, nil, err
 	}
+	defer func() {
+		if err == nil && live == "" && keepADActiveFull(ctx, ms) {
+			err = keepPacedUntil("alldebrid", p.opts.Now().Add(time.Minute))
+		}
+	}()
 	for _, magnet := range ms {
 		if !strings.EqualFold(magnet.Hash, hash) {
 			continue
@@ -481,6 +486,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 	}
 	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
+	}()
 	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
 		st, err := p.status(ctx, id)
 		if err != nil {

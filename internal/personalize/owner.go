@@ -13,6 +13,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Owner-facing API (internal/admin: viewers, Home Designer, insights).
@@ -876,6 +877,7 @@ type lightCollectionSpecSource interface {
 
 type activityResult struct {
 	since time.Time
+	users []core.User
 	views map[int64][]viewing
 }
 
@@ -889,11 +891,20 @@ func (e *Engine) activity(ctx context.Context, since time.Time) (*activityResult
 	if e.actRes != nil && !e.actRes.since.After(since) && e.now().Sub(e.actAt) < activityTTL {
 		return e.actRes, nil
 	}
+	res, err := e.collectActivity(ctx, since)
+	if err != nil {
+		return nil, err
+	}
+	e.actRes, e.actAt = res, e.now()
+	return res, nil
+}
+
+func (e *Engine) collectActivity(ctx context.Context, since time.Time) (*activityResult, error) {
 	users, err := e.allUsers(ctx)
 	if err != nil {
 		return nil, err
 	}
-	res := &activityResult{since: since, views: map[int64][]viewing{}}
+	res := &activityResult{since: since, users: users, views: map[int64][]viewing{}}
 	plays, err := e.store.plays(ctx, 0, since)
 	if err != nil {
 		return nil, err
@@ -954,7 +965,6 @@ func (e *Engine) activity(ctx context.Context, since time.Time) (*activityResult
 		}
 		res.views[u.ID] = viewingsFrom(in)
 	}
-	e.actRes, e.actAt = res, e.now()
 	return res, nil
 }
 
@@ -1021,14 +1031,45 @@ func (e *Engine) Activity(ctx context.Context, days int) ([]core.ActivityDay, er
 	return out, nil
 }
 
-// ViewerStats summarises each viewer's last 30 days.
+// ViewerStats returns a snapshot for the requested viewers. Refreshing the
+// aggregate never queries history on this path. A cold read signals the
+// scheduler and returns the usual empty totals while the snapshot is built.
 func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]core.ViewerStats, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	e.viewerStatsMu.RLock()
+	snapshot := e.viewerStats
+	e.viewerStatsMu.RUnlock()
+	if snapshot == nil && e.viewerStatsWake != nil {
+		e.viewerStatsWakeOnce.Do(func() { close(e.viewerStatsWake) })
+	}
+	out := make(map[int64]core.ViewerStats, len(userIDs))
+	for _, id := range userIDs {
+		st := snapshot[id]
+		st.UserID = id
+		out[id] = st
+	}
+	return out, nil
+}
+
+func (e *Engine) refreshViewerStats(ctx context.Context) error {
+	stats, err := e.collectViewerStats(store.WithBackgroundDB(ctx))
+	if err != nil {
+		return err
+	}
+	e.viewerStatsMu.Lock()
+	e.viewerStats = stats
+	e.viewerStatsMu.Unlock()
+	return nil
+}
+
+func (e *Engine) collectViewerStats(ctx context.Context) (map[int64]core.ViewerStats, error) {
 	since := e.now().AddDate(0, 0, -30)
-	res, err := e.activity(ctx, since)
+	res, err := e.collectActivity(ctx, since)
 	if err != nil {
 		return nil, err
 	}
-	e.rec.flush(ctx)
 	seen, err := e.store.lastSeen(ctx)
 	if err != nil {
 		return nil, err
@@ -1037,8 +1078,18 @@ func (e *Engine) ViewerStats(ctx context.Context, userIDs []int64) (map[int64]co
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[int64]core.ViewerStats, len(userIDs))
-	for _, id := range userIDs {
+	ids := make(map[int64]bool, len(res.users))
+	for _, user := range res.users {
+		ids[user.ID] = true
+	}
+	for id := range seen {
+		ids[id] = true
+	}
+	for id := range delivered {
+		ids[id] = true
+	}
+	out := make(map[int64]core.ViewerStats, len(ids))
+	for id := range ids {
 		delivery := delivered[id]
 		st := core.ViewerStats{UserID: id, LastActive: seen[id], Plays30d: delivery.plays}
 		if delivery.last.After(st.LastActive) {

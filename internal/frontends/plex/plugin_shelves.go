@@ -101,8 +101,12 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 	if len(candidates) == 0 && s.getHost().PageFreshness != nil && stable && !ownerOpen && valid() {
 		return useSnapshot(), false, nil
 	}
-	canFallback := slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) && valid()
+	fullHome := frontend.FullHomeBuild(ctx)
+	canFallback := !fullHome && slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) && valid()
 	readKey := key
+	if fullHome {
+		readKey += "/home-build"
+	}
 	if ownerOpen {
 		readKey += "/open"
 	}
@@ -125,7 +129,7 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 				} else {
 					s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
 				}
-			case err != nil && pluginShelfErrorStatus(err) != http.StatusServiceUnavailable:
+			case !fullHome && err != nil && pluginShelfErrorStatus(err) != http.StatusServiceUnavailable:
 				s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
 			}
 		}
@@ -195,7 +199,13 @@ func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		work, cancel := context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(ctx)), pluginShelfReadTimeout)
+		var work context.Context
+		var cancel context.CancelFunc
+		if frontend.FullHomeBuild(ctx) {
+			work, cancel = context.WithCancel(ctx)
+		} else {
+			work, cancel = context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(ctx)), pluginShelfReadTimeout)
+		}
 		defer cancel()
 		if s.ctx != nil {
 			stop := context.AfterFunc(s.ctx, cancel)

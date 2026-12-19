@@ -17,4 +17,5 @@ CREATE TABLE identity_links (
 );
 CREATE INDEX identity_links_viewer ON identity_links(viewer_id);
 `)
+	store.Register("identity_links", 2, `CREATE INDEX identity_links_local_viewer ON identity_links(viewer_id) WHERE provider='local';`)
 }

@@ -1128,7 +1128,8 @@ func (s *Service) resolve(ctx context.Context, cfg Settings, u *core.User, title
 	if cfg.Notify || cfg.Prewarm {
 		job = core.WithSpeculativeGrabs(job)
 	}
-	// Watchlist checks ask only the primary query.
+	// Reuse saved sources. The speculative grant lets validation try
+	// saved NZBs, while the indexer layer refuses new downloads.
 	res, err := s.o.Resolver.Resolve(core.WithUnattendedSearch(job), core.ResolveRequest{Title: title, User: u, Client: caps})
 	if err != nil {
 		return nil, err

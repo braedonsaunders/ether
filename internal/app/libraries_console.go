@@ -15,7 +15,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/blobcache"
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -128,20 +130,36 @@ func decodeLibBody(w http.ResponseWriter, r *http.Request, v any) bool {
 // both from plugins (json:"-"), but the owner console needs them.
 type kindItemDTO struct {
 	core.KindItem
-	Ref     string         `json:"ref"`
-	Key     int64          `json:"key"`
-	PartKey core.RatingKey `json:"partKey,omitempty"`
+	Ref     string           `json:"ref"`
+	Key     int64            `json:"key"`
+	PartKey core.RatingKey   `json:"partKey,omitempty"`
+	Art     []kindItemArtDTO `json:"art,omitempty"`
 }
 
-func consoleKindItem(item core.KindItem) kindItemDTO {
+type kindItemArtDTO struct {
+	core.KindArtRef
+	ProxyURL string `json:"proxyUrl,omitempty"`
+}
+
+func consoleKindItem(item core.KindItem, key []byte) kindItemDTO {
 	id := item.Identity()
-	return kindItemDTO{KindItem: item, Ref: string(id.SourceRef), Key: int64(id.MemberKey), PartKey: id.PartKey}
+	out := kindItemDTO{KindItem: item, Ref: string(id.SourceRef), Key: int64(id.MemberKey), PartKey: id.PartKey}
+	pluginID := id.SourceRef.Plugin()
+	for _, image := range item.Art {
+		art := kindItemArtDTO{KindArtRef: image}
+		if path := pluginHTTPURL(image.URL); path != "" && pluginID != "" {
+			art.ProxyURL = admin.PluginArtworkProxyURL(key, pluginID, path)
+		}
+		out.Art = append(out.Art, art)
+	}
+	return out
 }
 
-func kindDTOs(items []core.KindItem) []kindItemDTO {
+func (c *librariesConsole) kindDTOs(items []core.KindItem) []kindItemDTO {
+	key := c.app.cfg.DerivedKey(admin.PluginArtworkProxyKey)
 	out := make([]kindItemDTO, len(items))
 	for i, it := range items {
-		out[i] = consoleKindItem(it)
+		out[i] = consoleKindItem(it, key)
 	}
 	return out
 }
@@ -253,7 +271,7 @@ func (c *librariesConsole) resolveLibraryPresentations(ctx context.Context, lib 
 }
 
 func (c *librariesConsole) decorate(ctx context.Context, lib core.Library) libraryDTO {
-	return c.decorateLocalized(ctx, lib, "en")
+	return c.decorateLocalized(ctx, lib, "en", nil)
 }
 
 func localizedConsoleKind(decl plugins.MediaKindMeta, resolve func(string) (string, bool)) plugins.MediaKindMeta {
@@ -313,7 +331,13 @@ func kindLibraryCounts(decl plugins.MediaKindMeta, tally map[string]int, stored 
 	return count, &containers
 }
 
-func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Library, locale string) libraryDTO {
+type consolePluginTallies struct {
+	levels  map[core.LibraryID]map[string]int
+	plugins map[string]int
+	sync    map[core.LibraryID]pluginitems.SyncState
+}
+
+func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Library, locale string, page *consolePluginTallies) libraryDTO {
 	// A hide fallback with no Show rule cannot admit a title. Report it
 	// immediately, including while catalogue writes invalidate count caches.
 	emptyByPolicy := lib.RulesBroken || (lib.VisibilityDefault == "hide" &&
@@ -343,7 +367,10 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 		if items, _, err := c.services(); err == nil && items != nil {
 			maxItems := items.MaxItemsFor(lib.PluginID)
 			dto.MaxPluginItems = &maxItems
-			if total, err := items.PluginItemCount(ctx, lib.PluginID); err == nil {
+			if page != nil {
+				total := page.plugins[lib.PluginID]
+				dto.PluginItems = &total
+			} else if total, err := items.PluginItemCount(ctx, lib.PluginID); err == nil {
 				dto.PluginItems = &total
 			}
 			if rec, err := items.GetKindByLibrary(ctx, lib.ID); err == nil {
@@ -356,7 +383,14 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 					decl = localizedConsoleKind(decl, nil)
 				}
 				dto.Kind = &decl
-				if tally, err := items.LibraryTally(ctx, lib.ID); err == nil {
+				var tally map[string]int
+				var tallyErr error
+				if page != nil {
+					tally = page.levels[lib.ID]
+				} else {
+					tally, tallyErr = items.LibraryTally(ctx, lib.ID)
+				}
+				if tallyErr == nil {
 					stored := 0
 					for _, v := range tally {
 						stored += v
@@ -375,7 +409,11 @@ func (c *librariesConsole) decorateLocalized(ctx context.Context, lib core.Libra
 						}
 					}
 				}
-				if st, err := items.SyncStateOf(ctx, lib.PluginID, lib.KindKey); err == nil {
+				if page != nil && page.sync != nil {
+					if st, found := page.sync[lib.ID]; found {
+						dto.Sync = &st
+					}
+				} else if st, err := items.SyncStateOf(ctx, lib.PluginID, lib.KindKey); err == nil {
 					dto.Sync = &st
 				}
 			}
@@ -627,7 +665,7 @@ func (c *librariesConsole) browseTitles(ctx context.Context, lib core.Library, r
 	if q.Filter.Query != "" && (lib.Source != core.LibraryBuiltin || core.HasLibraryScopedRules(lib.Rules)) {
 		return c.app.catalog.BrowseLibrarySearch(store.WithCatalogueRead(ctx), q)
 	}
-	return c.app.collections.BrowseTitles(store.WithCatalogueRead(ctx), q)
+	return c.app.collections.BrowseTitles(catalog.WithConsoleEvidenceRevision(store.WithCatalogueRead(ctx)), q)
 }
 
 func (c *librariesConsole) library(w http.ResponseWriter, r *http.Request) (core.Library, bool) {
@@ -742,9 +780,24 @@ func (c *librariesConsole) handler() http.Handler {
 			libError(w, libErrStatus(err), "Could not list libraries")
 			return
 		}
+		ctx := r.Context()
+		var page *consolePluginTallies
+		if slices.ContainsFunc(libs, func(lib core.Library) bool { return lib.Source == core.LibraryPlugin }) {
+			if items, _, err := c.services(); err == nil && items != nil {
+				if levels, plugins, err := items.ConsoleTallies(ctx, libs); err == nil {
+					states, _ := items.ConsoleSyncStates(ctx, libs)
+					page = &consolePluginTallies{levels: levels, plugins: plugins, sync: states}
+				}
+			}
+		}
+		if items := c.app.pluginItemsStore(); items != nil {
+			if decorated, err := items.WithConsoleKinds(ctx, libs); err == nil {
+				ctx = decorated
+			}
+		}
 		out := make([]libraryDTO, len(libs))
 		for i, lib := range libs {
-			out[i] = c.decorate(r.Context(), lib)
+			out[i] = c.decorateLocalized(ctx, lib, "en", page)
 		}
 		libJSON(w, http.StatusOK, map[string]any{"libraries": out})
 	})
@@ -942,7 +995,7 @@ func (c *librariesConsole) handler() http.Handler {
 		// The console sends its selected language as a single language tag.
 		locale, _, _ := strings.Cut(r.Header.Get("Accept-Language"), ",")
 		locale, _, _ = strings.Cut(locale, ";")
-		libJSON(w, http.StatusOK, c.decorateLocalized(r.Context(), lib, strings.TrimSpace(locale)))
+		libJSON(w, http.StatusOK, c.decorateLocalized(r.Context(), lib, strings.TrimSpace(locale), nil))
 	})
 	mux.HandleFunc("PATCH /{id}", func(w http.ResponseWriter, r *http.Request) {
 		lib, ok := c.library(w, r)
@@ -1338,7 +1391,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			libJSON(w, http.StatusOK, map[string]any{
-				"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
+				"items": c.kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
 				"catalogueLoading": catalogueLoading, "catalogueFailed": catalogueFailed,
 			})
 			return
@@ -1361,7 +1414,7 @@ func (c *librariesConsole) handleItems(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		out := map[string]any{
-			"items": kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
+			"items": c.kindDTOs(page.Items), "total": page.Total, "nextCursor": page.NextCursor,
 			"catalogueLoading": catalogueLoading, "catalogueFailed": catalogueFailed,
 		}
 		if lib.Source == core.LibraryPlugin && p.Get("ruleVisibility") == "" && p.Get("parent") == "" && len(facets) > 0 && c.app.pluginsRT != nil && c.app.pluginsRT.kindCatalog != nil {
@@ -1598,29 +1651,30 @@ func (c *librariesConsole) collectionContainsPluginItem(ctx context.Context, lib
 	return err == nil && members[key]
 }
 
-func (c *librariesConsole) itemRef(w http.ResponseWriter, r *http.Request, lib core.Library) (core.ItemRef, *pluginitems.Service, bool) {
+func (c *librariesConsole) itemRef(w http.ResponseWriter, r *http.Request, lib core.Library) (core.ItemRef, *pluginitems.Service, core.KindItem, core.LibraryID, bool) {
 	if !lib.IsPluginBacked() {
 		libError(w, http.StatusNotFound, "Only plugin libraries have plugin items")
-		return "", nil, false
+		return "", nil, core.KindItem{}, 0, false
 	}
 	ref, err := core.ParseItemRef(r.PathValue("ref"))
 	if err != nil {
 		libError(w, http.StatusBadRequest, "Invalid item reference")
-		return "", nil, false
+		return "", nil, core.KindItem{}, 0, false
 	}
 	items, _, err := c.services()
 	if err != nil || items == nil {
 		libError(w, http.StatusServiceUnavailable, "Plugin items are unavailable")
-		return "", nil, false
+		return "", nil, core.KindItem{}, 0, false
 	}
-	if item, libID, err := items.GetByRef(r.Context(), ref); err != nil {
+	item, libID, err := items.GetByRef(r.Context(), ref)
+	if err != nil {
 		libError(w, http.StatusNotFound, "Item not found")
-		return "", nil, false
+		return "", nil, core.KindItem{}, 0, false
 	} else if libID != lib.ID && !c.collectionContainsPluginItem(r.Context(), lib, item.Key) {
 		libError(w, http.StatusNotFound, "Item not found")
-		return "", nil, false
+		return "", nil, core.KindItem{}, 0, false
 	}
-	return ref, items, true
+	return ref, items, item, libID, true
 }
 
 func (c *librariesConsole) handleItem(w http.ResponseWriter, r *http.Request) {
@@ -1628,20 +1682,25 @@ func (c *librariesConsole) handleItem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ref, items, ok := c.itemRef(w, r, lib)
+	ref, items, item, origin, ok := c.itemRef(w, r, lib)
 	if !ok {
 		return
 	}
 	ctx := r.Context()
-	item, _, _ := items.GetByRef(ctx, ref)
-	children, _ := items.Children(ctx, ref, r.URL.Query().Get("cursor"), 48)
+	children, _ := items.Browse(ctx, pluginitems.BrowseQuery{
+		LibraryID: origin,
+		ParentRef: ref,
+		Sort:      "index",
+		Cursor:    r.URL.Query().Get("cursor"),
+		Limit:     48,
+	})
 	matches, _ := items.ListMatches(ctx, ref)
 	if matches == nil {
 		matches = []pluginitems.MatchRecord{}
 	}
 	out := map[string]any{
-		"item":     consoleKindItem(item),
-		"children": kindDTOs(children.Items),
+		"item":     consoleKindItem(item, c.app.cfg.DerivedKey(admin.PluginArtworkProxyKey)),
+		"children": c.kindDTOs(children.Items),
 		"matches":  matches,
 	}
 	if rec, err := items.GetKind(ctx, lib.PluginID, lib.KindKey); err == nil {
@@ -1703,7 +1762,7 @@ func (c *librariesConsole) handleChapter(w http.ResponseWriter, r *http.Request)
 		libError(w, http.StatusInternalServerError, "Plugin items are unavailable")
 		return
 	}
-	libJSON(w, http.StatusOK, map[string]any{"item": consoleKindItem(item), "kind": rec.Decl})
+	libJSON(w, http.StatusOK, map[string]any{"item": consoleKindItem(item, c.app.cfg.DerivedKey(admin.PluginArtworkProxyKey)), "kind": rec.Decl})
 }
 
 func (c *librariesConsole) handleMatchGet(w http.ResponseWriter, r *http.Request) {
@@ -1711,7 +1770,7 @@ func (c *librariesConsole) handleMatchGet(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	ref, items, ok := c.itemRef(w, r, lib)
+	ref, items, _, _, ok := c.itemRef(w, r, lib)
 	if !ok {
 		return
 	}
@@ -1731,7 +1790,7 @@ func (c *librariesConsole) handleMatchPin(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	ref, items, ok := c.itemRef(w, r, lib)
+	ref, items, _, _, ok := c.itemRef(w, r, lib)
 	if !ok {
 		return
 	}
@@ -1758,7 +1817,7 @@ func (c *librariesConsole) handleMatchClear(w http.ResponseWriter, r *http.Reque
 	if !ok {
 		return
 	}
-	ref, items, ok := c.itemRef(w, r, lib)
+	ref, items, _, _, ok := c.itemRef(w, r, lib)
 	if !ok {
 		return
 	}
@@ -1776,7 +1835,7 @@ func (c *librariesConsole) handleMatchRun(w http.ResponseWriter, r *http.Request
 	if !ok {
 		return
 	}
-	ref, items, ok := c.itemRef(w, r, lib)
+	ref, items, _, _, ok := c.itemRef(w, r, lib)
 	if !ok {
 		return
 	}
@@ -2579,6 +2638,33 @@ func (c *librariesConsole) setupHandler() http.Handler {
 			return
 		}
 		libJSON(w, http.StatusOK, result)
+	})
+	mux.HandleFunc("POST /{plugin}/{step}/pairing/complete", func(w http.ResponseWriter, r *http.Request) {
+		if !guard(w) {
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		access, _ := admin.RequestAccess(r.Context())
+		if !access.Owner {
+			libError(w, http.StatusForbidden, "Owner required")
+			return
+		}
+		var body struct {
+			ViewerID int64 `json:"viewerId"`
+		}
+		if !decodeLibBody(w, r, &body) {
+			return
+		}
+		if body.ViewerID <= 0 {
+			libError(w, http.StatusBadRequest, "Choose a viewer")
+			return
+		}
+		paired, err := c.app.pluginsRT.mgr.CompleteAdapterSetupPairing(r.Context(), r.PathValue("plugin"), r.PathValue("step"), body.ViewerID)
+		if err != nil {
+			libError(w, http.StatusBadRequest, "Could not check pairing")
+			return
+		}
+		libJSON(w, http.StatusOK, map[string]bool{"paired": paired})
 	})
 	mux.HandleFunc("POST /{plugin}/{step}/pairing/start", func(w http.ResponseWriter, r *http.Request) {
 		if !guard(w) {

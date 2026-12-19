@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 
@@ -45,10 +45,13 @@ func (a *App) registerArtworkStorage(mux *route.Mux) {
 			http.Error(w, "Could not save artwork budget", http.StatusInternalServerError)
 			return
 		}
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /artwork/clear-working", func(w http.ResponseWriter, r *http.Request) {
-		if err := a.images.ClearWorkingArtwork(r.Context()); err != nil {
+		err := a.images.ClearWorkingArtwork(r.Context())
+		a.invalidateCacheSnapshots()
+		if err != nil {
 			http.Error(w, "Could not clear working artwork", http.StatusServiceUnavailable)
 			return
 		}
@@ -71,16 +74,16 @@ func (a *App) keepArtwork(ctx context.Context, key core.RatingKey) bool {
 	if key.Kind() == core.KindEpisode {
 		parent = key.Parent().Parent()
 	}
-	if q := a.homeArtworkWrites; q != nil {
-		if _, found := q.Pending(key); found {
-			return true
-		}
-		if _, found := q.Pending(parent); found {
-			return true
+	var pending bool
+	for _, candidate := range [2]core.RatingKey{key, parent} {
+		if _, found := store.PendingBookkeeping(a.db, homeArtworkKey(candidate)); found {
+			pending = true
+			break
 		}
 	}
 	var shown bool
-	if err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artwork_home_titles WHERE key IN (?,?))`, key, parent).Scan(&shown); err == nil && shown {
+	err := a.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM artwork_home_titles WHERE key IN (?,?))`, key, parent).Scan(&shown)
+	if pending || err == nil && shown {
 		return true
 	}
 	return (a.catalog != nil && a.catalog.HasArrTitle(ctx, key, parent)) ||
@@ -92,7 +95,7 @@ func (a *App) keepArtwork(ctx context.Context, key core.RatingKey) bool {
 // rememberHomeArtwork records source membership only. The image itself is
 // fetched when a client asks for it.
 func (a *App) rememberHomeArtwork(_ context.Context, rows []frontend.Row) {
-	if a.images == nil || a.homeArtworkWrites == nil {
+	if a.images == nil || a.db == nil {
 		return
 	}
 	keys := make(map[core.RatingKey]struct{})
@@ -108,26 +111,16 @@ func (a *App) rememberHomeArtwork(_ context.Context, rows []frontend.Row) {
 	}
 	for key := range keys {
 		if key != 0 {
-			a.homeArtworkWrites.Enqueue(key, struct{}{})
+			store.QueueBookkeeping(a.db, homeArtworkKey(key), store.BookkeepingWrite{
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `INSERT INTO artwork_home_titles(key) VALUES(?) ON CONFLICT(key) DO NOTHING`, key)
+					return err
+				},
+			})
 		}
 	}
 }
 
-func (a *App) initHomeArtworkWriter() {
-	a.homeArtworkWrites = store.NewOutbox(store.OutboxOptions[core.RatingKey, struct{}]{
-		SQLiteDB: a.db,
-		Name:     "Home artwork membership", Logger: a.log, Cap: 8192, Timeout: time.Second,
-		MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
-		Apply: func(ctx context.Context, key core.RatingKey, _ struct{}) error {
-			_, err := a.db.ExecContext(ctx, `INSERT INTO artwork_home_titles(key) VALUES(?) ON CONFLICT(key) DO NOTHING`, key)
-			return err
-		},
-	})
-	a.closers = append(a.closers, func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := a.homeArtworkWrites.Close(ctx); err != nil {
-			a.log.Warn("Home artwork writes still pending at shutdown", "err", err)
-		}
-	})
+func homeArtworkKey(key core.RatingKey) store.BookkeepingKey {
+	return store.BookkeepingKey{Kind: "Home artwork membership", ID: key.String()}
 }

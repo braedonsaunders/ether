@@ -8,6 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // RecordSearch retains descriptors for local reuse. An explicit search or a
@@ -28,13 +29,15 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 	if !input.evidenceEligible(*t) || !t.IsReleased(input.now) {
 		return nil
 	}
+	publication := releasepolicy.MoviePublicationFor(t, input.now)
 	if t.Type == core.TypeMovie && t.Key.Kind() == core.KindMovie && !t.Adult {
 		for _, r := range rs {
 			info := r.Info
 			if info.Title == "" || info.Source == core.SourceUnknown {
 				info = releaseparse.Parse(r.Name)
 			}
-			if !isHomeRelease(info.Source) || len(info.Seasons) > 0 || len(info.Episodes) > 0 ||
+			r.Info = info
+			if !releasepolicy.IsHomeVideoSource(info.Source) || publication.Reject(r) != "" || len(info.Seasons) > 0 || len(info.Episodes) > 0 ||
 				!releaseparse.YearMatches(info.Year, t.Year) ||
 				!(releaseparse.TitleMatchesAny(info, t.Title, t.AlternativeTitles) ||
 					releaseparse.TitleMatches(info, t.OriginalTitle) || releaseparse.TitleMatches(info, t.EnglishTitle)) {
@@ -88,7 +91,7 @@ func (s *Service) recordSearch(ctx context.Context, t *core.Title, rs []core.Rel
 		}
 		observations = append(observations, observation{r, f})
 		r.Protocol = cmp.Or(r.Protocol, f.Protocol)
-		if canOpen && s.searchReleaseReachable(input, r, premiereWaiting) {
+		if canOpen && publication.Reject(r) == "" && s.searchReleaseReachable(input, r, premiereWaiting) {
 			if r.Info.Title == "" && r.Name != "" {
 				r.Info = releaseparse.Parse(r.Name)
 			}

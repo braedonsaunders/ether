@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -521,7 +522,7 @@ func (s *Service) SyncKind(ctx context.Context, pluginID, kindKey string, opts S
 			PluginID:    pluginID,
 			KindKey:     kindKey,
 			LibraryID:   int64(rec.LibraryID),
-			LibraryName: libName,
+			LibraryName: cmp.Or(rec.Decl.Label, rec.Decl.Library.Name),
 			Trigger:     trigger,
 			DurationMS:  durMS,
 			Error:       syncErr.Error(),

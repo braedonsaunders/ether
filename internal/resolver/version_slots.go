@@ -2,8 +2,6 @@ package resolver
 
 import (
 	"context"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -25,31 +23,15 @@ import (
 
 // versionSlot names a configured choice, not a discovered release. Its encoded
 // selector is stable across cache fills and is revalidated at admission.
-type versionSlot struct {
-	Kind     string `json:"k"`
-	Height   int    `json:"h,omitempty"`
-	Source   string `json:"s,omitempty"`
-	Ordinal  int    `json:"n,omitempty"`
-	Language string `json:"l,omitempty"`
-}
-
-const versionSlotPrefix = core.VersionSelectorPrefix
+type versionSlot core.VersionSlotSelector
 
 func (v versionSlot) id() string {
-	b, _ := json.Marshal(v)
-	return versionSlotPrefix + base64.RawURLEncoding.EncodeToString(b)
+	return core.VersionSlotSelector(v).ID()
 }
+
 func parseVersionSlot(id string) (versionSlot, bool) {
-	var v versionSlot
-	if !strings.HasPrefix(id, versionSlotPrefix) || len(id) > 256 {
-		return v, false
-	}
-	b, e := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(id, versionSlotPrefix))
-	if e != nil {
-		return v, false
-	}
-	e = json.Unmarshal(b, &v)
-	return v, e == nil && v.id() == id
+	slot, ok := core.ParseVersionSlotSelector(id)
+	return versionSlot(slot), ok
 }
 
 func (v versionSlot) matchesResolution(info core.ReleaseInfo) bool {
@@ -126,15 +108,12 @@ func (s *Service) VersionSlots(ctx context.Context, req core.ResolveRequest, lim
 				plexSlot := req.Client.Protocol == "plex" && !slots[j].Auto
 				if plexSlot {
 					version.Info = version.DisplayMedia(req.Title.Runtime)
+					// Carry the source rate separately from the slot's planning facts.
+					slots[j].CachedDisplayBitrateKbps = version.Info.BitrateKbps
+					slots[j].Label = version.Label
 				}
 				if version.Info.HasPlayableMedia() {
 					slots[j].Info = version.Info
-				}
-				if plexSlot {
-					// Carry the picked release's display rate without changing
-					// the lightweight slot's identity or advertised file facts.
-					slots[j].Label = version.Label
-					slots[j].Info.BitrateKbps = version.Info.BitrateKbps
 				}
 				break
 			}
@@ -370,6 +349,46 @@ func (s *Service) retainDiscVariants(ctx context.Context, req core.ResolveReques
 	return versions
 }
 
+// CachedDiscVariants projects published disc offers and the viewer's observed
+// copy on calendar cards. The exact version goes through normal admission
+// when opened. Rendering the calendar does not rebuild each title's menu.
+func (s *Service) CachedDiscVariants(ctx context.Context, observed map[core.RatingKey]core.ReleaseVariant) map[core.RatingKey][]core.ReleaseVariant {
+	out := make(map[core.RatingKey][]core.ReleaseVariant, len(observed))
+	var ids []string
+	s.con.mu.Lock()
+	for key, copy := range observed {
+		var offers []core.Release
+		if s.con.discOffers != nil {
+			offers, _ = s.con.discOffers.Get(key)
+		}
+		for _, release := range offers {
+			format := releaseparse.DiscBackupFormat(release.Name)
+			if release.ID == copy.Release.ID {
+				format = copy.DiscFormat
+			}
+			if format != "" {
+				ids = append(ids, release.ID)
+				out[key] = append(out[key], core.ReleaseVariant{Release: release, DiscFormat: format})
+			}
+		}
+		if !slices.ContainsFunc(out[key], func(v core.ReleaseVariant) bool { return v.Release.ID == copy.Release.ID }) {
+			ids = append(ids, copy.Release.ID)
+			out[key] = append(out[key], copy)
+		}
+	}
+	s.con.mu.Unlock()
+	verified := s.verifiedAmong(ctx, ids)
+	for key, offers := range out {
+		for i := range offers {
+			v := &offers[i]
+			v.Availability, v.AvailabilityNote = s.classifyVariantAvailabilityWithVerification(key, v.Release, false, true, func() bool {
+				return verified[v.Release.ID]
+			})
+		}
+	}
+	return out
+}
+
 func (s *Service) listedDiscRelease(item core.RatingKey, id string) (core.Release, bool) {
 	s.con.mu.Lock()
 	defer s.con.mu.Unlock()
@@ -576,9 +595,15 @@ func (s *Service) versionSlotsWithResults(ctx context.Context, req core.ResolveR
 	out := make([]core.ReleaseVariant, 0, len(slots))
 	wanted := wantedAudio(profile, req.User, s.catalogLanguage())
 	onePerResolution := s.resolverCfg().OneVersionPerResolution
+	videoOff, _ := s.transcodeSettingsFor(req.Client)
+	webCopyOnly := videoOff && req.Client.Protocol == "plex" && strings.EqualFold(req.Client.Product, "Plex Web")
+	autoHeight := auto.Info.ResolutionTier()
 	for i, slot := range slots {
 		placeholder := i >= len(picks) || picks[i].ID == ""
-		if i != 0 && placeholder && searchWarm {
+		// A compatible Auto result can leave an upper tier without a pick.
+		// Keep the configured selector for Plex Web without inventing a file.
+		keepUpperTier := webCopyOnly && autoHeight > 0 && slot.Height > autoHeight
+		if i != 0 && placeholder && searchWarm && !keepUpperTier {
 			continue
 		}
 		height := slot.placeholderHeight(profile)
@@ -1647,8 +1672,14 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 		if releasepolicy.PrefersOriginalAudio(p.profile, p.req.User) && original != "" {
 			want = []string{original}
 		}
+		releases := make([]core.Release, 0, len(pool)+1)
+		releases = append(releases, shown)
+		for _, c := range pool {
+			releases = append(releases, c.rel)
+		}
+		probeCtx := s.withProbePage(ctx, releases)
 		if len(offer.Info.Streams) == 0 {
-			offer.Info, _ = s.probedMediaFor(shown)
+			offer.Info, _ = s.probedMediaIn(probeCtx, shown)
 		}
 		// Use the same language evidence as the menu for untagged files.
 		// A parsed language or a real probe takes priority over estimates.
@@ -1665,7 +1696,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 			if (p.slot.Kind == "resolution" || (p.slot.Kind == "tier" && p.slot.Source != "")) && !matchesSlot(c) {
 				return false
 			}
-			probe, _ := s.probedMediaFor(c.rel)
+			probe, _ := s.probedMediaIn(probeCtx, c.rel)
 			return equivalent.Allows(withLanguageEstimate(c.rel), probe)
 		}
 	}
@@ -1816,6 +1847,7 @@ func (s *Service) resolveVersionSlot(ctx context.Context, p slotResolveParams) (
 				}
 				nzb, err := s.fetchPlaybackCandidate(ctx, m.rel)
 				p.trace.Candidates[m.trace].Attempted = true
+				p.trace.Candidates[m.trace].grabAttempted = true
 				p.trace.Candidates[m.trace].FetchDuration = time.Since(at)
 				if err == nil {
 					winner := m

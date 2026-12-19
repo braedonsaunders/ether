@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -21,6 +22,21 @@ func (f *lifecycleAccount) nodes(remote bool) (*Service, *Service) {
 	db := store.OpenTest(f.t)
 	hub := clusterbus.NewHub()
 	return f.service(db, hub.Node("a")), f.service(db, hub.Node("b"))
+}
+
+// released reports whether s holds no evidence of a Keep send any more.
+func (f *lifecycleAccount) released(s *Service) bool {
+	e := s.active()[0]
+	if s.db == nil {
+		e.api.mu.Lock()
+		_, held := e.api.keepSends[testHash]
+		e.api.mu.Unlock()
+		return !held
+	}
+	var token string
+	var at int64
+	err := s.db.QueryRow(`SELECT claimed_by,claimed_at FROM debrid_torrents WHERE provider_id=? AND info_hash=?`, e.config().ID, testHash).Scan(&token, &at)
+	return err == nil && token == "" && at == 0
 }
 
 func (f *lifecycleAccount) evidence(s *Service, want time.Time) {
@@ -85,7 +101,7 @@ func TestKeepDispatchWindow(t *testing.T) {
 					if state == "private" {
 						a.active()[0].api.writeAnswer(t.Context(), answerKey{hash: testHash}, learnedAnswer{verdict: answerCached}, start)
 					}
-					if err := f.run(core.WithKeepAdd(t.Context()), a); err == nil || f.adds.Load() != 1 {
+					if err := f.run(keepAdmitted(t.Context()), a); err == nil || f.adds.Load() != 1 {
 						t.Fatalf("first add: %v, sent %d", err, f.adds.Load())
 					}
 					answer := lifecycleAnswer(a)
@@ -148,12 +164,48 @@ func TestKeepDispatchSettlement(t *testing.T) {
 				f := newLifecycle(t, kind, first)
 				a, b := f.nodes(state != "local adoption")
 				start := f.clock.now()
-				err := f.run(core.WithKeepAdd(t.Context()), a)
+				err := f.run(keepAdmitted(t.Context()), a)
 				if (err == nil) != (state == "ready") || f.adds.Load() != 1 {
 					t.Fatalf("first result %v, sent %d", err, f.adds.Load())
 				}
-				if state == "cleanup" && f.removes.Load() != 1 {
+				// The removal rule deletes only where the add's answer proves it
+				// made the item; elsewhere the item is kept.
+				proven := kind == "realdebrid" || kind == "alldebrid" || kind == "torbox" || kind == "torrin"
+				if state == "cleanup" && proven {
+					// In a cluster the delete leaves after its own record,
+					// once the call has returned.
+					waitFor(t, "cleanup delete", func() bool { return f.removes.Load() == 1 })
+				}
+				if state == "cleanup" && f.removes.Load() != int32(boolInt(proven)) {
 					t.Fatalf("cleanup calls %d", f.removes.Load())
+				}
+				if state == "cleanup" && !proven {
+					// A kept item may still be on the account: the send stays
+					// unresolved, as with removal switched off.
+					f.evidence(a, start)
+					return
+				}
+				if state == "cleanup" {
+					// The delete left after the call returned (a cluster
+					// defers it). Once it succeeded the item is gone: the
+					// send is answered and released at once, so a Play of
+					// the same hash inside the three-minute send window adds
+					// again.
+					waitFor(t, "the send released", func() bool { return f.released(a) })
+					f.evidence(a, time.Time{})
+					e := a.active()[0]
+					e.api.mu.Lock()
+					_, held := e.api.keepSends[testHash]
+					e.api.mu.Unlock()
+					if held {
+						t.Fatal("local marker survived the delete")
+					}
+					f.clock.add(70 * time.Second)
+					f.state.Store("ready")
+					if err := f.run(core.WithExplicitPlay(t.Context()), b); err != nil || f.adds.Load() != 2 {
+						t.Fatalf("Play after the delete: %v, sent %d", err, f.adds.Load())
+					}
+					return
 				}
 				if adopt {
 					f.evidence(a, start)
@@ -164,11 +216,21 @@ func TestKeepDispatchSettlement(t *testing.T) {
 						t.Fatalf("adoption %v, sent %d", err, f.adds.Load())
 					}
 				}
-				f.evidence(a, time.Time{})
+				// A Premiumize cache hit serves the Play but does not answer
+				// Keep's transfer: the send stays held until its window ends.
+				heldOn := kind == "premiumize" && adopt
+				if heldOn {
+					f.evidence(a, start)
+				} else {
+					f.evidence(a, time.Time{})
+				}
 				if state == "adopt" {
 					// The original node must also resume beta behavior after a
 					// different owner succeeds and the ID is subsequently lost.
 					f.clock.add(70 * time.Second)
+					if heldOn {
+						f.clock.add(keepSendWindow) // past the unanswered send's window
+					}
 					f.loseID(a)
 					f.listed.Store(false)
 					if kind == "premiumize" {
@@ -180,10 +242,25 @@ func TestKeepDispatchSettlement(t *testing.T) {
 					}
 				} else {
 					e := a.active()[0]
-					e.api.mu.Lock()
-					_, held := e.api.keepSends[testHash]
-					e.api.mu.Unlock()
-					if held {
+					marker := func() bool {
+						e.api.mu.Lock()
+						defer e.api.mu.Unlock()
+						_, held := e.api.keepSends[testHash]
+						return held
+					}
+					if heldOn {
+						// The marker lives to the window's end, then clears.
+						if !marker() {
+							t.Fatal("a cache hit cleared Keep's unanswered send")
+						}
+						f.clock.add(keepSendWindow)
+						f.loseID(a)
+						f.state.Store("pending")
+						if err := f.run(core.WithExplicitPlay(t.Context()), a); f.adds.Load() != 2 {
+							t.Fatal("still guarded after the window", err)
+						}
+					}
+					if marker() {
 						t.Fatal("local marker survived settlement")
 					}
 				}
@@ -200,7 +277,7 @@ func TestKeepDebridgeRelink(t *testing.T) {
 			a.setKnown(t.Context(), "account", testHash, testHash, true)
 			p := Payload{InfoHash: testHash, TorrentID: testHash, Path: "Film.mkv", Size: 2000000000, Kind: "debridge", Provider: "account"}
 			relink := func(ctx context.Context, s *Service) error { _, err := s.relink(ctx, s.active()[0], p); return err }
-			if err := relink(core.WithKeepAdd(t.Context()), a); err == nil {
+			if err := relink(bindTicket(keepAdmitted(t.Context()), a, testHash), a); err == nil {
 				t.Fatal("unexpected link")
 			}
 			play := core.WithExplicitPlay(t.Context())
@@ -245,4 +322,58 @@ func TestPluginPlaybackSerializes(t *testing.T) {
 			t.Error("plugin did not reuse the first ID")
 		}
 	})
+}
+
+// A deferred delete of a Keep send's trial item that fails or is vetoed
+// leaves the send held, here and in the shared row: the item may still be
+// on the account, so the send waits for reconciliation. Every class the
+// rule deletes on, a cluster node (which defers every delete).
+func TestKeepDeferredDeleteHoldsSendUnlessDone(t *testing.T) {
+	for _, kind := range deletingKinds {
+		for _, row := range []string{"the delete fails", "the delete is vetoed"} {
+			t.Run(kind+"/"+row, func(t *testing.T) {
+				f := newLifecycle(t, kind, "cleanup")
+				a, _ := f.nodes(true)
+				start := f.clock.now()
+				hold, entered := make(chan struct{}), make(chan struct{})
+				var once sync.Once
+				setBeforeWrite(a.claims, func(ctx context.Context) bool {
+					if k, _ := ctx.Value(claimOpKindKey{}).(string); k == "hold" {
+						once.Do(func() { close(entered); <-hold })
+					}
+					return true
+				})
+				a.claims.write("hold", `SELECT 1`)
+				<-entered
+				if row == "the delete fails" {
+					f.deleteStatus.Store(500)
+				}
+				if err := f.run(keepAdmitted(t.Context()), a); err == nil || f.adds.Load() != 1 {
+					t.Fatalf("first result %v, sent %d", err, f.adds.Load())
+				}
+				if row == "the delete is vetoed" {
+					cfg := a.Config()
+					cfg.RemoveUncached = false
+					a.UpdateConfig(cfg)
+				}
+				close(hold)
+				if row == "the delete fails" {
+					waitFor(t, "the delete", func() bool { return f.removes.Load() >= 1 })
+				}
+				flushClaims(t, a.claims)
+				a.Close() // waits for the deferred decision
+				if row == "the delete is vetoed" && f.removes.Load() != 0 {
+					t.Fatal("deleted")
+				}
+				f.evidence(a, start)
+				e := a.active()[0]
+				e.api.mu.Lock()
+				_, held := e.api.keepSends[testHash]
+				e.api.mu.Unlock()
+				if !held {
+					t.Fatal("local marker released")
+				}
+			})
+		}
+	}
 }

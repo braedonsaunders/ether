@@ -57,6 +57,9 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	byKey := map[core.RatingKey][][]*core.Title{}
 	var batches [][]core.Title
 	var scopedTitles []core.Title
+	var policyTitles []core.Title
+	evidence, prepareEvidence := p.Visibility.Policy.(frontend.VisibilityEvidencePreparer)
+	prepareEvidence = prepareEvidence && core.PublishedAvailability(ctx)
 	scoped := p.Visibility.PrepareTitleScope != nil && frontend.LibraryRestricted(u)
 	checkedCols := map[core.RatingKey]bool{}
 	checkedPls := map[core.RatingKey]bool{}
@@ -71,11 +74,14 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 		for _, e := range row.Entries {
 			switch e.Kind {
 			case frontend.RowEntryTitle:
+				if prepareEvidence && e.Title != nil {
+					policyTitles = append(policyTitles, *e.Title)
+				}
 				if scoped && e.Title != nil {
 					scopedTitles = append(scopedTitles, *e.Title)
 					continue
 				}
-				if e.Title == nil || e.Watchlist {
+				if e.Title == nil || e.Watchlist || e.DetailCollectionMember {
 					continue
 				}
 				key := e.Title.Key
@@ -111,6 +117,9 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	}
 	if scoped {
 		ctx = p.Visibility.PrepareTitleScope(ctx, u, scopedTitles)
+	}
+	if prepareEvidence && len(policyTitles) > 0 {
+		ctx = evidence.PrepareVisibilityEvidence(ctx, u, policyTitles)
 	}
 	proof := rowEntryBatchProof{viewer: u}
 	if len(batches) > 0 {
@@ -226,6 +235,9 @@ func (p RowEntryPolicy) Entry(ctx context.Context, u *core.User, e frontend.RowE
 }
 
 func rowTitleAllowed(ctx context.Context, vis Visibility, u *core.User, e frontend.RowEntry) bool {
+	if e.DetailCollectionMember {
+		return vis.Playable(core.WithDetailCollectionPolicy(ctx), u, e.Title)
+	}
 	if !e.Watchlist {
 		if proof, ok := ctx.Value(rowEntryBatchKey{}).(rowEntryBatchProof); ok && proof.viewer == u {
 			if available, checked := proof.available[e.Title]; checked {

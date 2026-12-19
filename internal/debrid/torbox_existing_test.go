@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -110,7 +111,9 @@ func TestTorBoxAddOfHeldItemIsNeverRemoved(t *testing.T) {
 				if tc.listed {
 					_, _ = p.Find(t.Context(), testHash)
 				}
-				acq, err := p.Acquire(context.Background(), acquireReq(true))
+				req, settle := withClaims(t, acquireReq(true), config.DebridTorBox)
+				acq, err := p.Acquire(context.Background(), req)
+				settle(acq, err)
 				f.mu.Lock()
 				deletes := f.deletes
 				f.mu.Unlock()
@@ -156,13 +159,11 @@ func TestTorBoxQueuedCleanupAsksTheLeaseCheck(t *testing.T) {
 			if _, err := p.Acquire(t.Context(), req); !errors.Is(err, core.ErrNotCached) {
 				t.Fatalf("cached-only queued reply err = %v", err)
 			}
-			want := 0
-			if allowed {
-				want = 1
-			}
+			// The lease check is still asked in its place; a queued entry is
+			// then kept by the removal rule (nothing proves the add made it).
 			f.mu.Lock()
 			defer f.mu.Unlock()
-			if len(asked) != 1 || asked[0] != "456" || len(f.controlQueuedDeletes) != want {
+			if len(asked) != 1 || asked[0] != "456" || len(f.controlQueuedDeletes) != 0 {
 				t.Fatalf("lease check asked %v, queued deletes %v", asked, f.controlQueuedDeletes)
 			}
 		})
@@ -199,7 +200,9 @@ func TestTorBoxCreatedAtProvesTheAddMadeTheItem(t *testing.T) {
 				srv := httptest.NewServer(f.handler(t))
 				defer srv.Close()
 				p := newTorBox(testKey, fastOpts(srv.URL))
-				acq, err := p.Acquire(context.Background(), acquireReq(!tc.uncached))
+				req, settle := withClaims(t, acquireReq(!tc.uncached), config.DebridTorBox)
+				acq, err := p.Acquire(context.Background(), req)
+				settle(acq, err)
 				f.mu.Lock()
 				deletes := f.deletes
 				f.mu.Unlock()

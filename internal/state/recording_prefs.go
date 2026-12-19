@@ -14,7 +14,11 @@ import (
 
 // A viewer may prefer one release of a recording (the same song on an album,
 // a single and a compilation) and hide the others from their own lists.
+const hiddenRecordingInvalidation = "recording-hidden"
+
 func init() {
+	store.Register("state_recording_prefs", 2, "")
+	store.RegisterDialect("state_recording_prefs", 2, store.Postgres, store.PostgresCacheInvalidationSQL("state_recording_hidden", "invalidate:"+hiddenRecordingInvalidation))
 	store.Register("state_recording_prefs", 1, `
 CREATE TABLE state_recording_pref(user_id INTEGER NOT NULL, library_id INTEGER NOT NULL, recording TEXT NOT NULL, preferred_key INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY(user_id, library_id, recording));
 CREATE TABLE state_recording_hidden(user_id INTEGER NOT NULL, item_key INTEGER NOT NULL, library_id INTEGER NOT NULL, recording TEXT NOT NULL, PRIMARY KEY(user_id, item_key));
@@ -51,6 +55,8 @@ func (s *State) SetRecordingPreference(ctx context.Context, uid int64, library c
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	s.InvalidateViewerState()
+	s.hiddenInvalidator.Notify("")
 	reqmemo.Forget(ctx, hiddenRecordingMemoKey(uid))
 	return nil
 }
@@ -88,17 +94,15 @@ func (s *State) RecordingPreferences(ctx context.Context, uid int64, library cor
 // release of the same recording.
 func (s *State) HiddenRecordingCopies(ctx context.Context, uid int64) ([]core.RatingKey, error) {
 	keys, err := reqmemo.Do(ctx, hiddenRecordingMemoKey(uid), func() ([]core.RatingKey, error) {
-		return s.hiddenRecordingCopies(ctx, uid)
+		return s.cachedHiddenRecordings(ctx, uid)
 	})
 	return slices.Clone(keys), err
 }
 
 // HasHiddenRecordingCopies reports whether a viewer has hidden any releases.
 func (s *State) HasHiddenRecordingCopies(ctx context.Context, uid int64) (bool, error) {
-	var hidden bool
-	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(
-		SELECT 1 FROM state_recording_hidden WHERE user_id=?)`, uid).Scan(&hidden)
-	return hidden, err
+	keys, err := s.HiddenRecordingCopies(ctx, uid)
+	return len(keys) != 0, err
 }
 
 func hiddenRecordingMemoKey(uid int64) string {
@@ -106,7 +110,7 @@ func hiddenRecordingMemoKey(uid int64) string {
 }
 
 func (s *State) hiddenRecordingCopies(ctx context.Context, uid int64) ([]core.RatingKey, error) {
-	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT item_key FROM state_recording_hidden WHERE user_id = ? ORDER BY item_key LIMIT 10000`, uid)
+	rows, err := store.QueryRead(ctx, s.db, `SELECT item_key FROM state_recording_hidden WHERE user_id = ? ORDER BY item_key`, uid)
 	if err != nil {
 		return nil, err
 	}
@@ -120,4 +124,32 @@ func (s *State) hiddenRecordingCopies(ctx context.Context, uid int64) ([]core.Ra
 		out = append(out, core.RatingKey(k))
 	}
 	return out, rows.Err()
+}
+
+type hiddenRecordings struct {
+	keys       []core.RatingKey
+	generation uint64
+	expires    time.Time
+}
+
+func (s *State) cachedHiddenRecordings(ctx context.Context, uid int64) ([]core.RatingKey, error) {
+	generation := s.hiddenGeneration.Load()
+	now := time.Now()
+	s.hiddenMu.Lock()
+	row, ok := s.hiddenCache.Get(uid)
+	s.hiddenMu.Unlock()
+	if ok && row.generation == generation && (s.hiddenTTL == 0 || now.Before(row.expires)) {
+		return row.keys, nil
+	}
+	// Cache only committed rows from the primary. A lagging catalogue
+	// reader could otherwise repopulate the cache after an invalidation.
+	keys, err := s.hiddenRecordingCopies(ctx, uid)
+	if err == nil {
+		s.hiddenMu.Lock()
+		if s.hiddenGeneration.Load() == generation {
+			s.hiddenCache.Add(uid, hiddenRecordings{keys, generation, now.Add(s.hiddenTTL)})
+		}
+		s.hiddenMu.Unlock()
+	}
+	return keys, err
 }

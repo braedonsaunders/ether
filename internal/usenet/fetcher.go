@@ -200,6 +200,7 @@ type Fetcher struct {
 
 	mu      sync.RWMutex
 	pools   []*pool // every enabled provider, in config order
+	scope   string  // ProviderScope of pools
 	sockets socketBudget
 	retired []*pool   // removed pools with article windows still finishing
 	tiers   [][]*pool // try order
@@ -332,7 +333,7 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 	var next, created []*pool
 	reused := make(map[*pool]bool)
 	for _, cfg := range providers {
-		if !cfg.Enabled || cfg.Host == "" {
+		if !usable(cfg) {
 			continue
 		}
 		var p *pool
@@ -375,6 +376,11 @@ func (f *Fetcher) replacePoolsLocked(providers []config.UsenetProvider) []*pool 
 		p.startJanitor()
 	}
 	f.pools = next
+	stores := make([]config.UsenetProvider, len(next))
+	for i, p := range next { // the live backbone: a reused pool keeps its old cfg
+		stores[i] = config.UsenetProvider{Enabled: true, Host: p.cfg.Host, Backbone: p.backbone()}
+	}
+	f.scope = ProviderScope(stores)
 	f.tiers = buildTiers(next, f.balanced)
 	if f.changed != nil {
 		close(f.changed)
@@ -852,6 +858,12 @@ func (f *Fetcher) StatStream(ctx context.Context, messageIDs []string, fn func(i
 	if paused != nil && firstErr == nil {
 		firstErr = paused
 	}
+	sampleTrace := core.StatTraceFrom(ctx)
+	defer func() {
+		if len(pend) > 0 && firstErr != nil && !errors.Is(firstErr, ctxErr(ctx)) {
+			sampleTrace.Update(func(s *core.StatTraceStats) { s.Undecided = true })
+		}
+	}()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// Equal-priority providers (one tier) pool their connections: a tier's
@@ -1504,6 +1516,10 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 				return nil
 			}
 			if cerr := ctxErr(ctx); cerr != nil {
+				if lastErr != nil || corrupt != nil || cooldown.Failure() != nil ||
+					lastMissing != nil && !errors.Is(lastMissing, ErrNoSuchArticle) {
+					core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+				}
 				return cerr
 			}
 			switch {

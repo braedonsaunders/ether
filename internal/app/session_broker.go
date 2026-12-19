@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extras"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
 	"github.com/braedonsaunders/ether/internal/resolver"
@@ -31,6 +32,10 @@ func (a *App) buildSessionEvents(context.Context, config.Config) error {
 }
 
 func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, error) {
+	deviceIDs, err := compactids.New(a.db)
+	if err != nil {
+		return nil, err
+	}
 	tc := a.activeTranscoder()
 	var live sessions.LiveBackend
 	if a.livetv != nil {
@@ -60,6 +65,11 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		discCacheDir = filepath.Join(a.cache.Directory(), "disc-menus")
 	}
 	return sessions.NewBroker(sessions.BrokerDeps{SurfacePolicy: sessionPolicy,
+		PublishDeviceID: func(ctx context.Context, deviceID string) {
+			if _, err := deviceIDs.Compact(ctx, "emby", "device", deviceID); err != nil {
+				a.log.Warn("publish Emby session device ID", "error", err)
+			}
+		},
 		DiscCacheDir:      discCacheDir,
 		ResolveTitleAlias: a.catalog.ResolveTitleAlias,
 		DiscPrewarmAllowed: func(format disc.DiscFormat) bool {
@@ -132,7 +142,8 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 		Logger:               a.log.With("component", "sessions"),
 		Downloads:            a.downloadRemuxer,
 		DecisionTraces:       a.resolver,
-		LookupVersionRelease: (surfaceEditions{app: a}).LookupReleaseChoice,
+		LookupVersionRelease: (surfaceEditions{app: a}).lookupRecentRelease,
+		VersionIDKey:         a.cfg.DerivedKey("ether-version-id-v1"),
 		ProjectVersionSlots:  (surfaceEditions{app: a}).VersionSlots,
 		VersionDiscoveryOnPlay: func(ctx context.Context, protocol frontend.Protocol, viewer *core.Viewer, title *core.Title) bool {
 			return (surfaceEditions{app: a, surface: string(protocol)}).VersionDiscoveryOnPlay(ctx, viewer, title)

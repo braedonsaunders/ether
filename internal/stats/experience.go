@@ -69,7 +69,7 @@ func measure(p *core.PlaySession, release string) playMeasure {
 		q.sourceKbps = int(float64(p.Info.Size) * 8 / 1000 / p.Info.Duration.Seconds())
 	}
 	if p.Decision == core.DecisionRemux || p.Decision == core.DecisionTranscode {
-		q.reasonKind, q.reasonDetail = classifyReason(p.DecisionReason)
+		q.reasonKind, q.reasonDetail = classifySessionReason(p)
 	}
 	if q.sourceKbps <= 0 {
 		return q
@@ -86,12 +86,51 @@ func measure(p *core.PlaySession, release string) playMeasure {
 // kind and its subject (a codec, container or limit) for translated copy.
 // The decision text lists its causes after the action, comma separated.
 func classifyReason(reason string) (kind, detail string) {
+	return classifyConversionReason(reason, false)
+}
+
+func classifySessionReason(p *core.PlaySession) (kind, detail string) {
+	if p.DeliveryDecision != nil && p.DeliveryDecision.StartupAVC {
+		return "startup_recovery", ""
+	}
+	if p.DecisionVideoCopy && !p.DecisionAudioCopy {
+		return classifyConversionReason(p.DecisionReason, true)
+	}
+	return classifyReason(p.DecisionReason)
+}
+
+func classifyTimelineReason(message, reason string) (kind, detail string) {
+	return classifyConversionReason(reason, message == "Delivery: Direct stream (audio transcode)")
+}
+
+func classifyConversionReason(reason string, audioOnly bool) (kind, detail string) {
+	if reason == core.StartupRecoveryReason || strings.HasPrefix(reason, core.StartupRecoveryReason+". ") {
+		return "startup_recovery", ""
+	}
+	if !audioOnly && strings.Contains(reason, core.MP4InterleaveRemuxReason) {
+		return "mp4_interleave", ""
+	}
 	parts := strings.Split(reason, "; ")
-	if len(parts) < 2 {
+	causes := strings.Split(strings.Join(parts[1:], ", "), ", ")
+	// A copied HDR10 base layer can be mentioned before the audio codec
+	// that actually forced encoding. Read only audio causes for that output.
+	if !audioOnly {
+		videoCopied, audioEncoded := false, false
+		for _, why := range causes {
+			videoCopied = videoCopied || strings.HasPrefix(why, "video ") && strings.HasSuffix(why, " copied")
+			audioEncoded = audioEncoded || strings.HasPrefix(why, "audio ") &&
+				(strings.Contains(why, " -> ") || strings.HasPrefix(why, "audio converted to "))
+		}
+		audioOnly = videoCopied && audioEncoded
+	}
+	if len(parts) < 2 && !audioOnly {
 		return "", ""
 	}
 	hls := false
-	for _, why := range strings.Split(strings.Join(parts[1:], ", "), ", ") {
+	for _, why := range causes {
+		if audioOnly && !strings.HasPrefix(why, "audio ") && !strings.HasPrefix(why, "audio.") {
+			continue
+		}
 		f := strings.Fields(why)
 		word := func(i int) string {
 			if i < len(f) {
@@ -133,6 +172,9 @@ func classifyReason(reason string) (kind, detail string) {
 		case len(f) >= 3 && f[1] == "exceeds" && strings.HasSuffix(f[0], "p"):
 			return "resolution", strings.TrimSuffix(word(2), "p")
 		}
+	}
+	if audioOnly {
+		return "audio_codec", ""
 	}
 	if hls {
 		return "server_delivery", ""
@@ -761,15 +803,16 @@ func (s *Service) PlayByID(ctx context.Context, id string) (map[string]any, erro
 	out["networkReason"] = s.localityReason(ipStr, exp[0].Remote)
 	// Older history classified only the first clause of the decision.
 	if (p.Decision == string(core.DecisionRemux) || p.Decision == string(core.DecisionTranscode)) &&
-		(exp[0].ReasonKind == "" || exp[0].ReasonKind == "other") {
-		var reason string
-		err := s.db.QueryRowContext(ctx, `SELECT detail FROM stats_play_timeline
+		(exp[0].ReasonKind == "" || exp[0].ReasonKind == "other" || exp[0].ReasonKind == "hdr") {
+		var message, reason string
+		err := s.db.QueryRowContext(ctx, `SELECT message, detail FROM stats_play_timeline
 			WHERE play_id=? AND entry_type='event' AND kind IN ('decision', 'quality')
-			ORDER BY at_ms DESC, seq DESC LIMIT 1`, rowID).Scan(&reason)
+			ORDER BY at_ms DESC, seq DESC LIMIT 1`, rowID).Scan(&message, &reason)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if kind, detail := classifyReason(reason); kind != "" && kind != "other" {
+		if kind, detail := classifyTimelineReason(message, reason); kind != "" && kind != "other" &&
+			(exp[0].ReasonKind != "hdr" || strings.HasPrefix(kind, "audio_")) {
 			out["reasonKind"], out["reasonDetail"] = kind, detail
 		}
 	}
@@ -974,7 +1017,7 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 		out["decision"] = string(live.Decision)
 		out["deliveryKind"] = sessionDeliveryKind(live)
 		if live.Decision == core.DecisionRemux || live.Decision == core.DecisionTranscode {
-			kind, detail := classifyReason(live.DecisionReason)
+			kind, detail := classifySessionReason(live)
 			out["reasonKind"], out["reasonDetail"] = kind, detail
 		} else {
 			out["reasonKind"], out["reasonDetail"] = "", ""

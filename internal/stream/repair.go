@@ -575,7 +575,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 		e.putHot(r, segKey{r.digest, pf.cacheSlot(j)}, seg)
 	}
 
-	e.persistRepair(fo.cacheID, pf, first, last, seg)
+	e.persistRepair(r, fo.cacheID, pf, first, last, seg)
 	if s.summaries != nil {
 		for b, d := range fixed {
 			s.summaries.Observe(b, d)
@@ -600,38 +600,25 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 // Cache writes must not extend a live repair deadline. At most one repair
 // persistence worker holds additional bytes; engine Close joins it, just like
 // ordinary article persistence. Busy/failed persistence leaves valid hot data.
-func (e *Engine) persistRepair(cacheID string, pf *postedFile, first, last int, seg *segData) {
+func (e *Engine) persistRepair(rel *release, cacheID string, pf *postedFile, first, last int, seg *segData) {
 	if e.cache == nil || cacheID == "" {
 		return
-	}
-	if rec, ok := e.cache.(core.CacheProvenanceRecorder); ok {
-		rec.RecordProvenance(core.CacheProvenance{ReleaseID: cacheID, Cause: core.CacheCauseRepair})
 	}
 	select {
 	case e.repairPersist <- struct{}{}:
 	default:
 		return
 	}
-	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
+	if !e.beginCacheWrite(rel, cacheID) {
 		<-e.repairPersist
 		return
 	}
-	e.wg.Add(1)
-	e.cacheWriters[cacheID]++
-	e.mu.Unlock()
 	go func() {
-		defer e.wg.Done()
-		defer func() {
-			<-e.repairPersist
-			e.mu.Lock()
-			e.cacheWriters[cacheID]--
-			if e.cacheWriters[cacheID] == 0 {
-				delete(e.cacheWriters, cacheID)
-			}
-			e.mu.Unlock()
-		}()
+		defer e.endCacheWrite(rel, cacheID)
+		defer func() { <-e.repairPersist }()
+		if rec, ok := e.cache.(core.CacheProvenanceRecorder); ok {
+			rec.RecordProvenance(core.CacheProvenance{ReleaseID: cacheID, Cause: core.CacheCauseRepair})
+		}
 		// Store the span once; the other slots it covers reference it.
 		target := pf.cacheSlot(first)
 		if err := e.putSegment(cacheID, target, seg); err != nil {

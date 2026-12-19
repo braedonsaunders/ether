@@ -100,7 +100,7 @@ func (s *Server) authenticateStreamGrant(r *http.Request, pr *Request) bool {
 	if id == "" {
 		return false
 	}
-	e, ok := s.transcodes.get(id)
+	e, ok := s.readRestartableTranscode(r, id)
 	if !ok || e.localOnly {
 		return false
 	}
@@ -132,7 +132,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 		return false
 	}
 	if id := transcodeSessionID(r.URL.Path); id != "" {
-		_, _ = s.transcodes.get(id)
+		_, _ = s.readRestartableTranscode(r, id)
 	}
 	cap, ok := s.readCaps.lookup(readCapFrom(r))
 	if !ok {
@@ -145,7 +145,7 @@ func (s *Server) authenticateSessionRead(r *http.Request, pr *Request) bool {
 	if pr.ClientID == "" || cap.clientID == "" || pr.ClientID != cap.clientID {
 		return false
 	}
-	e, ok := s.transcodes.get(cap.sessionID)
+	e, ok := s.readRestartableTranscode(r, cap.sessionID)
 	if !ok || e.localOnly || !e.started || e.userID != cap.userID || e.clientID != cap.clientID || e.key != cap.key {
 		return false
 	}

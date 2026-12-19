@@ -117,6 +117,7 @@ func (a *App) tryCacheBackend(ctx context.Context, policy config.Cache, sharedPo
 	}
 	a.cacheConfig.Store(&policy)
 	a.vault = a.clusterVault(ctx, local, shared)
+	a.syncProviderScope()
 	a.configureCache(policy)
 	return local, nil
 }

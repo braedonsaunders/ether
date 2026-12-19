@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"slices"
 	"sort"
 	"strconv"
@@ -13,7 +14,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -306,28 +309,32 @@ func (s *Service) visibleGateKeys(ctx context.Context, policy string, keys []cor
 	return s.gateKeys(ctx, store.AvailabilityGateNotClosedSQL("g.rating_key")+" AND g.closed=0 AND ", []any{policy}, keys)
 }
 
+func (s *Service) discoveryKeys(keys []core.RatingKey) (string, string) {
+	encoded, _ := json.Marshal(keys)
+	source := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	return source, string(encoded)
+}
+
 func (s *Service) gateKeys(ctx context.Context, filter string, filterArgs []any, keys []core.RatingKey) map[core.RatingKey]bool {
 	out := map[core.RatingKey]bool{}
 	if !s.hasGateTable || len(keys) == 0 {
 		return out
 	}
-	for start := 0; start < len(keys); start += 500 {
-		batch := keys[start:min(start+500, len(keys))]
-		args := slices.Clone(filterArgs)
-		for _, k := range batch {
-			args = append(args, int64(k))
+	source, encoded := s.discoveryKeys(keys)
+	args := append(slices.Clone(filterArgs), encoded)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT DISTINCT rating_key FROM availability_gate AS g WHERE `+filter+`rating_key IN (`+source+`)`, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k int64
+		if rows.Scan(&k) == nil {
+			out[core.RatingKey(k)] = true
 		}
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT DISTINCT rating_key FROM availability_gate AS g WHERE `+filter+`rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
-		if err != nil {
-			continue
-		}
-		for rows.Next() {
-			var k int64
-			if rows.Scan(&k) == nil {
-				out[core.RatingKey(k)] = true
-			}
-		}
-		rows.Close()
 	}
 	return out
 }
@@ -350,52 +357,46 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	slices.Sort(keys)
 	var pairs []feedPair
 	var sources []string
-	for batch := range store.Chunks(keys, 500) {
-		args := make([]any, 0, len(batch)+2)
-		args = append(args, input.retentionCutoff().Unix(), input.now.Add(-positiveCheckAge).Unix())
-		for _, k := range batch {
-			args = append(args, int64(k))
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,check_scope
+	source, encoded := s.discoveryKeys(keys)
+	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,check_scope
  FROM availability_releases WHERE last_seen>=?
  AND (state='verified' OR (check_result='verified' AND check_at>?))
- AND rating_key IN (`+store.Placeholders(len(batch))+`)`, args...)
-		if err != nil {
+ AND rating_key IN (`+source+`)`, input.retentionCutoff().Unix(), input.now.Add(-positiveCheckAge).Unix(), encoded)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var k core.RatingKey
+		var source, generation, payload, scope string
+		if err := rows.Scan(&k, &source, &generation, &payload, &scope); err != nil {
+			rows.Close()
 			return err
 		}
-		for rows.Next() {
-			var k core.RatingKey
-			var source, generation, payload, scope string
-			if err := rows.Scan(&k, &source, &generation, &payload, &scope); err != nil {
-				rows.Close()
-				return err
-			}
-			t := titles[k]
-			if t == nil || t.Adult || (!t.IsReleased(input.now) && t.Type != core.TypeEpisode) {
-				continue
-			}
-			feed := feeds[source]
-			if source != "probe" && (feed.ID == "" || feed.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
-				continue
-			}
-			r, err := s.decode(payload)
-			if err != nil {
-				continue
-			}
-			if r.Protocol == "" {
-				r.Protocol = feed.Protocol
-			}
-			if (scope != "" && scope != input.checkScopes.forProtocol(r.Protocol)) || !input.usable(r.Protocol) || unverifiableHTTPStream(r, r.Protocol) {
-				continue
-			}
-			pairs = append(pairs, feedPair{t: t, r: r})
-			sources = append(sources, source)
+		t := titles[k]
+		if t == nil || t.Adult || (!t.IsReleased(input.now) && t.Type != core.TypeEpisode) {
+			continue
 		}
-		err = rows.Err()
-		rows.Close()
+		feed := feeds[source]
+		if source != "probe" && (feed.ID == "" || feed.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
+			continue
+		}
+		r, err := s.decode(payload)
 		if err != nil {
-			return err
+			continue
 		}
+		if r.Protocol == "" {
+			r.Protocol = feed.Protocol
+		}
+		if (scope != "" && scope != input.checkScopes.forProtocol(r.Protocol)) || !input.usable(r.Protocol) || unverifiableHTTPStream(r, r.Protocol) {
+			continue
+		}
+		pairs = append(pairs, feedPair{t: t, r: r})
+		sources = append(sources, source)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
 	}
 	if len(pairs) == 0 {
 		return nil
@@ -414,6 +415,13 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	}
 	if len(openings) == 0 {
 		return ctx.Err()
+	}
+	if frontend.QuietIdentity(ctx) {
+		for _, k := range openKeys {
+			acceptable[k] = true
+		}
+		s.queueDiscoveryPublication(titles, openKeys)
+		return nil
 	}
 	if err := s.recordPlayableEpisodes(ctx, openKeys, input.now); err != nil {
 		return err
@@ -448,27 +456,71 @@ type storedObsState struct {
 }
 
 func (s *Service) storedObservationStates(ctx context.Context, titles map[core.RatingKey]*core.Title) map[string]storedObsState {
-	keys := make([]any, 0, len(titles))
+	keys := make([]core.RatingKey, 0, len(titles))
 	for k := range titles {
-		keys = append(keys, int64(k))
+		keys = append(keys, k)
 	}
 	out := map[string]storedObsState{}
-	for start := 0; start < len(keys); start += 500 {
-		batch := keys[start:min(start+500, len(keys))]
-		rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,state,policy_digest,last_seen,revision FROM availability_releases WHERE rating_key IN (`+store.Placeholders(len(batch))+`)`, batch...)
-		if err != nil {
-			continue
-		}
-		for rows.Next() {
-			var id, src, gen, state, digest string
-			var key, seen, revision int64
-			if rows.Scan(&id, &key, &src, &gen, &state, &digest, &seen, &revision) == nil {
-				out[observationKey(id, core.RatingKey(key), src)] = storedObsState{gen: gen, state: state, digest: digest, seen: seen, revision: revision}
-			}
-		}
-		rows.Close()
+	if len(keys) == 0 {
+		return out
 	}
+	source, encoded := s.discoveryKeys(keys)
+	rows, err := s.db.QueryContext(ctx, `SELECT id,rating_key,source_id,generation,state,policy_digest,last_seen,revision FROM availability_releases WHERE rating_key IN (`+source+`)`, encoded)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, src, gen, state, digest string
+		var key, seen, revision int64
+		if rows.Scan(&id, &key, &src, &gen, &state, &digest, &seen, &revision) == nil {
+			out[observationKey(id, core.RatingKey(key), src)] = storedObsState{gen: gen, state: state, digest: digest, seen: seen, revision: revision}
+		}
+	}
+
 	return out
+}
+
+// retainedFeedMatches reads the existing 2,000 newest matches across the
+// requested names. Each Postgres index range can stop at the same limit: a
+// row ranked below it for one name cannot reach it in the merged result.
+func (s *Service) retainedFeedMatches(ctx context.Context, names []string, cutoff int64) (*sql.Rows, error) {
+	if store.DialectOf(s.db) == store.Postgres {
+		encoded, err := json.Marshal(names)
+		if err != nil {
+			return nil, err
+		}
+		return s.db.QueryContext(ctx, `
+SELECT page.source_id, f.generation, f.payload, page.seen_at
+FROM (
+	SELECT hit.id, hit.source_id, hit.seen_at
+	FROM jsonb_array_elements_text(CAST(? AS jsonb)) AS wanted(title)
+	CROSS JOIN LATERAL (
+		SELECT id, source_id, seen_at
+		FROM availability_feed_items
+		WHERE match_title = wanted.title AND seen_at >= ?
+		ORDER BY seen_at DESC, source_id, id
+		LIMIT 2000
+	) hit
+	ORDER BY hit.seen_at DESC, hit.source_id, hit.id
+	LIMIT 2000
+) page
+CROSS JOIN LATERAL (
+	SELECT generation, payload FROM availability_feed_items
+	WHERE id = page.id AND source_id = page.source_id
+	LIMIT 1
+) f
+ORDER BY page.seen_at DESC, page.source_id, page.id`, string(encoded), cutoff)
+	}
+	args := make([]any, 0, len(names)+1)
+	for _, name := range names {
+		args = append(args, name)
+	}
+	args = append(args, cutoff)
+	return s.db.QueryContext(ctx, `
+SELECT source_id,generation,payload,seen_at FROM availability_feed_items
+WHERE match_title IN (`+store.Placeholders(len(names))+`) AND seen_at>=?
+ORDER BY seen_at DESC, source_id, id LIMIT 2000`, args...)
 }
 
 // matchRetainedAndOpenGate matches retained availability_feed_items against
@@ -507,14 +559,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	var work []pending
 	for start := 0; start < len(names); start += 500 {
 		ns := names[start:min(start+500, len(names))]
-		args := make([]any, 0, len(ns)+1)
-		marks := make([]string, len(ns))
-		for i, n := range ns {
-			marks[i] = "?"
-			args = append(args, n)
-		}
-		args = append(args, input.retentionCutoff().Unix())
-		rows, err := s.db.QueryContext(ctx, `SELECT source_id,generation,payload,seen_at FROM availability_feed_items WHERE match_title IN (`+strings.Join(marks, ",")+`) AND seen_at>=? ORDER BY seen_at DESC, source_id, id LIMIT 2000`, args...)
+		rows, err := s.retainedFeedMatches(ctx, ns, input.retentionCutoff().Unix())
 		if err != nil {
 			continue
 		}
@@ -589,7 +634,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	var toOpen []gateOpening
 	openedSet := map[core.RatingKey]bool{}
 	for _, o := range found {
-		if o.t.Type == core.TypeMovie && !o.t.Adult && o.t.IsReleased(input.now) && isHomeRelease(o.r.Info.Source) {
+		if o.t.Type == core.TypeMovie && !o.t.Adult && o.t.IsReleased(input.now) && releasepolicy.IsHomeVideoSource(o.r.Info.Source) {
 			homeKeys[o.t.Key] = true
 		}
 		okKey := observationKey(o.r.ID, o.t.Key, o.feed.ID)
@@ -610,6 +655,33 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 			openedSet[o.t.Key] = true
 			toOpen = append(toOpen, gateOpening{key: o.t.Key, source: o.feed.ID})
 		}
+	}
+
+	if frontend.QuietIdentity(ctx) {
+		// Verification and catalogue evidence publication belong to the
+		// monitor. This pass has already projected the verified matches.
+		var keys []core.RatingKey
+		for _, observation := range toInsert {
+			keys = append(keys, observation.t.Key)
+		}
+		for _, opening := range toOpen {
+			keys = append(keys, opening.key)
+		}
+		if len(homeKeys) > 0 {
+			movies := make([]core.RatingKey, 0, len(homeKeys))
+			for key := range homeKeys {
+				movies = append(movies, key)
+			}
+			published := make(map[core.RatingKey]bool, len(movies))
+			s.acceptObservedHomeReleases(ctx, movies, published)
+			for _, key := range movies {
+				if !published[key] {
+					keys = append(keys, key)
+				}
+			}
+		}
+		s.queueDiscoveryPublication(titles, keys)
+		return
 	}
 
 	if len(toOpen) > 0 {

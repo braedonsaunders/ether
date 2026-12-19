@@ -23,6 +23,7 @@ import { formatDate } from "../../lib/format";
 import { apiStream, errorMessage } from "../../lib/api";
 import { ActionMenu } from "../ActionMenu";
 import { Drawer } from "../Drawer";
+import { copyText } from "../CopyButton";
 import { ErrorPanel } from "../feedback";
 import { approvalRequestLabels as approvalLabels } from "./approvalLabels";
 import {
@@ -270,10 +271,21 @@ export function AskEther() {
     async (approvalId: string, decision: "approved" | "rejected", note?: string) => {
       const generation = current.current.generation;
       const id = threadIdRef.current;
-      await decideAgentApproval(approvalId, decision, note, {
+      const approved = await decideAgentApproval(approvalId, decision, note, {
         route,
         record: inferRecord(route),
       });
+      if (approved?.inviteUrl) {
+        const link = new URL(approved.inviteUrl, window.location.origin).href;
+        toast.success(t("Invite link"), {
+          duration: Infinity,
+          description: <span className="break-all">{link}</span>,
+          action: {
+            label: t("Copy link"),
+            onClick: () => void copyText(link),
+          },
+        });
+      }
       if (id) await refetchMessages(id, generation);
     },
     [current, refetchMessages, route],

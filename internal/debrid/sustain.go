@@ -101,6 +101,7 @@ type sourceSustain struct {
 	rateBytes           int64
 	logAt               time.Time
 	logBytes, delivered int64
+	sequentialBytes     int64 // forward bytes delivered since the last seek
 	playhead            int64 // completed forward bytes within the current seek epoch
 }
 
@@ -128,7 +129,13 @@ func (s *httpSource) recordConsumption(n int, off int64, epoch context.Context) 
 	s.mu.Lock()
 	m := &s.sustain
 	if epoch == s.raCtx {
-		m.playhead = max(m.playhead, off+int64(n))
+		end := off + int64(n)
+		if off <= m.playhead {
+			m.sequentialBytes += max(0, end-m.playhead)
+		} else {
+			m.sequentialBytes = 0
+		}
+		m.playhead = max(m.playhead, end)
 	}
 	// HLS and DASH pull in bursts and can overlap byte ranges. Keep the
 	// byte counter across range epochs and idle gaps, and use epochs only

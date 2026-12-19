@@ -2,6 +2,7 @@ package vela
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
@@ -31,16 +32,49 @@ func (detailColdState) GetMany(context.Context, int64, []core.RatingKey) (map[co
 	return nil, nil
 }
 
-func detailColdService(t *testing.T, d experience.ServiceDeps) *experience.Service {
+func detailColdService(t *testing.T, db *sql.DB, d experience.ServiceDeps) *experience.Service {
 	t.Helper()
 	d.Active = func(context.Context, int64) (*core.User, error) { return &core.User{ID: 1, IsOwner: true}, nil }
 	d.State = detailColdState{}
-	d.Rows = &experience.RowsService{}
 	d.Protocol = "vela"
 	d.Search.Catalog = func(context.Context, string, []core.MediaType, int) ([]core.Title, error) { return nil, nil }
 	d.Visibility = experience.Visibility{GetTitle: func(ctx context.Context, key core.RatingKey) (*core.Title, error) { return d.Get(ctx, nil, key) }, SectionFor: func(core.MediaType) (int, bool) { return 1, true }}
 	if d.CachedGet != nil {
 		d.Visibility.GetTitle = d.CachedGet
+	}
+	receipts, err := experience.NewReceipts(experience.ReceiptOptions{
+		DB:           db,
+		Active:       d.Active,
+		TTL:          time.Minute,
+		MaxPerDevice: 1,
+		Allowed: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject) bool {
+			return false
+		},
+		AllowedAction: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject, frontend.RowInteractionKind) bool {
+			return false
+		},
+		Record: func(context.Context, *core.User, core.Device, core.Protocol, experience.ReceiptSubject, frontend.RowInteractionKind) error {
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d.Rows, err = experience.NewRowsService(experience.RowServiceDeps{
+		Source: experience.CandidateRowSource{Load: func(context.Context, frontend.RowRequest) ([]experience.RankedCandidate, error) {
+			return nil, nil
+		}},
+		Visibility: d.Visibility,
+		Receipts:   receipts,
+		Active:     func(context.Context, *core.User) bool { return true },
+		AllowRow:   func(context.Context, *core.User, frontend.Row) bool { return false },
+		AllowEntry: func(context.Context, *core.User, frontend.RowEntry) bool { return false },
+		Situation: func(context.Context, frontend.RowRequest) (core.HomeSituation, error) {
+			return core.HomeSituation{}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 	d.NoProviderWait = func(ctx context.Context) context.Context {
 		return core.WithLocalResponse(catalog.WithReadWaitBudget(ctx, 0))
@@ -121,7 +155,7 @@ func TestVelaDetailFillContract(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { close(p.release); c.WaitRefreshes() }()
-			s := detailColdService(t, experience.ServiceDeps{
+			s := detailColdService(t, db, experience.ServiceDeps{
 				CachedGet: c.CachedGet,
 				Get:       func(ctx context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) { return c.Get(ctx, k) },
 				Children: func(ctx context.Context, _ *core.User, k core.RatingKey) ([]core.Title, error) {
@@ -130,6 +164,9 @@ func TestVelaDetailFillContract(t *testing.T) {
 			})
 			i := &instance{host: frontend.Host{Identity: identityFake{}, Experience: s}}
 			w, out := detailColdRead(t, i, core.ShowKey(7331), suffix, "")
+			if _, ok := out["related"]; ok {
+				t.Fatal("empty row source produced related shelves")
+			}
 			field := "seasons"
 			if suffix != "" {
 				field = "items"
@@ -168,7 +205,7 @@ func TestVelaDetailFillContract(t *testing.T) {
 		x := extras.New(extras.Options{Videos: p, Config: func() config.Extras { return config.Extras{Enabled: true, ResolverCommand: "fake"} }, LookPath: func(string) (string, error) { return "/fake", nil }})
 		defer x.Close()
 		title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Movie", IDs: core.IDs{TMDB: 42}}
-		s := detailColdService(t, experience.ServiceDeps{
+		s := detailColdService(t, store.OpenTest(t), experience.ServiceDeps{
 			Get:      func(context.Context, *core.User, core.RatingKey) (*core.Title, error) { return &title, nil },
 			Children: func(context.Context, *core.User, core.RatingKey) ([]core.Title, error) { return nil, nil },
 			Enrich: func(ctx context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {

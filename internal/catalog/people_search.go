@@ -445,8 +445,7 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 			capRows = primaryPersonCreditCap
 		}
 		parts = append(parts, `SELECT * FROM (SELECT `+cols+`, cr.person_tmdb, cr.kind, cr.ord, cr.role
-			FROM catalog_credits cr
-			JOIN catalog_titles t ON t.key=cr.key
+			FROM catalog_credits cr`+c.orderedJoin()+`catalog_titles t ON t.key=cr.key
 			WHERE cr.person_tmdb=? AND t.adult=0 AND `+searchWithoutAlias("t.key")+` AND t.type IN (`+inTypes+`)`+gateWhere+`
 			LIMIT ?) AS person_`+strconv.Itoa(i))
 		args = append(args, m.TMDB)
@@ -572,6 +571,14 @@ func (c *Catalog) PeopleTitles(ctx context.Context, viewer *core.User, query str
 		for j, idx := range factIdx {
 			entries[idx].title = factRows[j]
 		}
+	}
+
+	if !localLibrary && viewer != nil {
+		policyRows := make([]core.Title, 0, len(entries))
+		for _, entry := range entries {
+			policyRows = append(policyRows, entry.title)
+		}
+		ctx = c.PrepareVisibilityEvidence(ctx, viewer, policyRows)
 	}
 
 	visFilter := c.visibilityFor(ctx)

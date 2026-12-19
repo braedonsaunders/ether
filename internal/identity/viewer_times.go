@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strconv"
 	"sync"
 	"time"
 
@@ -107,7 +108,20 @@ func (s *ViewerTimes) Observe(_ context.Context, viewerID int64) error {
 	stored := activity.stored[viewerID]
 	activity.mu.Unlock()
 	if stored == 0 || at-stored >= activityInterval.Milliseconds() {
-		activity.touches.Enqueue(viewerID, at)
+		if activity.touches != nil {
+			activity.touches.Enqueue(viewerID, at)
+		} else {
+			var stored int64
+			store.QueueBookkeeping(s.db, viewerActivityKey(viewerID), store.BookkeepingWrite{
+				Value: at, ObservedAt: at,
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					var err error
+					stored, err = writeViewerActivity(ctx, tx, viewerID, at)
+					return err
+				},
+				Committed: func() { activity.noteStored(viewerID, stored) },
+			})
+		}
 	}
 	return nil
 }
@@ -120,29 +134,44 @@ type viewerActivity struct {
 
 func newViewerActivity(db *sql.DB) *viewerActivity {
 	a := &viewerActivity{stored: make(map[int64]int64)}
-	a.touches = newIdentityTouches(db, "viewer activity", func(ctx context.Context, viewerID, at int64) error {
-		var stored int64
-		err := db.QueryRowContext(ctx, `INSERT INTO identity_viewer_times(viewer_id,last_activity)
+	if !store.HasBookkeeping(db) {
+		a.touches = newIdentityTouches(db, "viewer activity", func(ctx context.Context, viewerID, at int64) error {
+			stored, err := writeViewerActivity(ctx, db, viewerID, at)
+			if err == nil {
+				a.noteStored(viewerID, stored)
+			}
+			return err
+		})
+	}
+	return a
+}
+
+func viewerActivityKey(viewerID int64) store.BookkeepingKey {
+	return store.BookkeepingKey{Kind: "viewer activity", ID: strconv.FormatInt(viewerID, 10)}
+}
+
+func writeViewerActivity(ctx context.Context, db interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, viewerID, at int64) (int64, error) {
+	var stored int64
+	err := db.QueryRowContext(ctx, `INSERT INTO identity_viewer_times(viewer_id,last_activity)
  SELECT id,? FROM auth_users WHERE id=?
  ON CONFLICT(viewer_id) DO UPDATE SET last_activity=excluded.last_activity
  WHERE excluded.last_activity>=identity_viewer_times.last_activity+?
  RETURNING last_activity`, at, viewerID, activityInterval.Milliseconds()).Scan(&stored)
-		if errors.Is(err, sql.ErrNoRows) {
-			// A login or another node may already have set a timestamp
-			// inside the throttle interval. Remember the actual timestamp,
-			// so that a suppressed touch cannot extend that interval.
-			err = db.QueryRowContext(ctx, `SELECT last_activity FROM identity_viewer_times WHERE viewer_id=?`, viewerID).Scan(&stored)
-		}
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil // The viewer was removed while the touch was queued.
-		}
-		if err != nil {
-			return err
-		}
-		a.noteStored(viewerID, stored)
-		return nil
-	})
-	return a
+	if errors.Is(err, sql.ErrNoRows) {
+		// A login or another node may already have set a timestamp
+		// inside the throttle interval. Remember the actual timestamp,
+		// so that a suppressed touch cannot extend that interval.
+		err = db.QueryRowContext(ctx, `SELECT last_activity FROM identity_viewer_times WHERE viewer_id=?`, viewerID).Scan(&stored)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil // The viewer was removed while the touch was queued.
+	}
+	if err != nil {
+		return 0, err
+	}
+	return stored, nil
 }
 
 func (a *viewerActivity) noteStored(viewerID, at int64) {
@@ -177,7 +206,7 @@ func (s *ViewerTimes) Close(ctx context.Context) error {
 	s.mu.Lock()
 	a := s.activity
 	s.mu.Unlock()
-	if a != nil {
+	if a != nil && a.touches != nil {
 		return a.touches.Close(ctx)
 	}
 	return nil
@@ -189,8 +218,10 @@ func (s *ViewerTimes) Close(ctx context.Context) error {
 func (s *ViewerTimes) Get(ctx context.Context, actorID, viewerID int64) (frontend.ViewerTimes, error) {
 	observations := s.activityQueue()
 	var pending int64
-	if observations != nil {
+	if observations != nil && observations.touches != nil {
 		pending, _ = observations.touches.Pending(viewerID)
+	} else if value, ok := store.PendingBookkeeping(s.db, viewerActivityKey(viewerID)); ok {
+		pending = value.(int64)
 	}
 	var login, activity, sourceSeen int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(t.last_login,0),COALESCE(t.last_activity,0),u.last_seen_at

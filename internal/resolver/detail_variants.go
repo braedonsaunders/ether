@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // A detail view may label already configured choices, but must not run release
@@ -28,13 +29,13 @@ type detailVariantSnapshot struct {
 }
 
 type detailVariantTitleKey struct {
-	MoviePublishCutoff time.Time
-	Key                core.RatingKey
-	ShowKey            core.RatingKey
-	Runtime            time.Duration
-	Language           string
-	Countries          []string
-	Search             core.SearchRequest
+	MoviePublication releasepolicy.MoviePublication
+	Key              core.RatingKey
+	ShowKey          core.RatingKey
+	Runtime          time.Duration
+	Language         string
+	Countries        []string
+	Search           core.SearchRequest
 }
 
 type detailVariantUserKey struct {
@@ -66,13 +67,13 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	ck := detailVariantCacheKey{
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
 		Title: detailVariantTitleKey{
-			MoviePublishCutoff: moviePublishCutoff(req.Title),
-			Key:                req.Title.Key,
-			ShowKey:            req.Title.ShowKey,
-			Runtime:            req.Title.Runtime,
-			Language:           req.Title.Language,
-			Countries:          req.Title.Countries,
-			Search:             s.titleSearchRequest(req.Title),
+			MoviePublication: releasepolicy.MoviePublicationFor(req.Title, s.now()),
+			Key:              req.Title.Key,
+			ShowKey:          req.Title.ShowKey,
+			Runtime:          req.Title.Runtime,
+			Language:         req.Title.Language,
+			Countries:        req.Title.Countries,
+			Search:           s.titleSearchRequest(req.Title),
 		},
 		Client:                  req.Client,
 		PlayedRelease:           req.PlayedRelease,
@@ -101,8 +102,8 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	}
 	// Gob preserves server-only caps, but walks maps in random order.
 	// Put the decoder maps in the deterministic JSON portion of the key.
-	decoderMaps := []any{ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights}
-	ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights = nil, nil, nil
+	decoderMaps := []any{ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights, ck.Client.VideoMaxBitrates}
+	ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights, ck.Client.VideoMaxBitrates = nil, nil, nil, nil
 	var keyBuf bytes.Buffer
 	if err := gob.NewEncoder(&keyBuf).Encode(ck); err != nil {
 		return [32]byte{}, err

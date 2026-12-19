@@ -353,6 +353,8 @@ type Deps struct {
 	// imported or inactive viewers. It must never be used for authentication.
 	// Nil preserves the active-user fallback for smaller integrations.
 	ViewerDirectory func(context.Context) ([]ViewerRecord, error)
+	// ViewerRecordByID reads one stored identity under the same owner scope.
+	ViewerRecordByID func(int64) (ViewerRecord, error)
 
 	// TestTimeout bounds each wizard test call (default 20s).
 	TestTimeout time.Duration
@@ -389,6 +391,7 @@ type Deps struct {
 	// PluginTitleDetail resolves plugin-library rating keys for
 	// GET /api/catalog/title/{key}. Optional; nil answers plugin keys 404.
 	PluginTitleDetail func(context.Context, core.RatingKey) (*core.Title, error)
+	PluginArtwork     func(context.Context, string, string) ([]byte, string, error)
 	// TitleSchedules backs the catalogue drawer's episode and release tabs;
 	// nil disables them.
 	TitleSchedules      TitleSchedules
@@ -508,10 +511,19 @@ func NewHandler(deps Deps) *Handler {
 
 // Routes returns the owner API and any enumerable mounted extension routes.
 func (h *Handler) Routes() []route.Route {
-	routes := h.mux.Routes()
+	return h.registeredRoutes(route.Registered)
+}
+
+// RoutesWithImplicitHEAD includes the HEAD methods supplied by ServeMux.
+func (h *Handler) RoutesWithImplicitHEAD() []route.Route {
+	return h.registeredRoutes(route.RegisteredWithImplicitHEAD)
+}
+
+func (h *Handler) registeredRoutes(register func(http.Handler) ([]route.Route, bool)) []route.Route {
+	routes, _ := register(h.mux)
 	for _, extensions := range []map[string]http.Handler{h.deps.Extensions, h.deps.PublicExtensions} {
 		for name, handler := range extensions {
-			registered, ok := route.Registered(handler)
+			registered, ok := register(handler)
 			if !ok {
 				continue
 			}
@@ -721,6 +733,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/viewers/{id}/favorite-episode-alert", h.ownerFavoriteEpisodeAlert)
 	api("GET /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
 	api("POST /api/viewers/{id}/favorites-mirror", h.ownerFavoritesMirror)
+	api("GET /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
+	api("PUT /api/viewers/{id}/default-vela-skin", h.handleViewerSkin)
 	api("GET /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("PUT /api/viewers/{id}/contact-info", h.handleViewerContactInfo)
 	api("GET /api/viewers/{id}/apps", h.ownerConnectApps)

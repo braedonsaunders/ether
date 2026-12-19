@@ -47,9 +47,13 @@ func (c *Catalog) PersonCreditTitles(ctx context.Context, persons []int64, types
 	if err := c.hydrateFacts(ctx, items, facts|c.viewerPolicyFacts(ctx)|c.policyFacts(c.visibilityFor(ctx))); err != nil {
 		return nil, nil, err
 	}
+	visibility, err := c.unscopedListReleaseFacts(ctx, items)
+	if err != nil {
+		return nil, nil, err
+	}
 	rows := make(map[core.RatingKey]core.Title, len(items))
 	for i := range items {
-		if items[i].Type != core.TypeSeason && c.cachedListVisible(&items[i]) {
+		if items[i].Type != core.TypeSeason && c.visibleTitleAt(visibility, &items[i]) {
 			rows[items[i].Key] = items[i]
 		}
 	}
@@ -68,7 +72,20 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 	if withTitles {
 		cols = qualifiedTitleCols("t") + ", "
 	}
-	for part := range store.Chunks(persons, peopleBatch) {
+	dialect := store.DialectOf(c.db)
+	batch := peopleBatch
+	if dialect == store.SQLite || core.SearchMemoFrom(ctx) != nil {
+		// One UNION arm per person. SQLite permits 500 compound terms;
+		// this is a statement boundary, so it never drops candidates.
+		batch = 500
+	}
+	type rankedCredit struct {
+		credit     core.PersonCredit
+		popularity float64
+		order      int64
+	}
+	ranked := make(map[int64][]rankedCredit)
+	for part := range store.Chunks(persons, batch) {
 		// One statement: each person's most popular credited titles with
 		// that person's credit rows on them, a row per credit.
 		var parts []string
@@ -77,7 +94,7 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 			if p <= 0 {
 				continue
 			}
-			q, a := personCreditKeysSQL(p, types, limit)
+			q, a := c.personCreditKeysSQL(p, types, limit)
 			join, where := "", ""
 			if withTitles {
 				join = ` CROSS JOIN catalog_titles t`
@@ -91,7 +108,11 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 		if len(parts) == 0 {
 			continue
 		}
-		rows, err := c.db.QueryContext(ctx, strings.Join(parts, "\nUNION ALL\n")+"\nORDER BY person, credit_popularity DESC, credit_key, kind, ord", args...)
+		query := strings.Join(parts, "\nUNION ALL\n")
+		if dialect != store.SQLite {
+			query += "\nORDER BY person, credit_popularity DESC, credit_key, kind, ord"
+		}
+		rows, err := c.db.QueryContext(ctx, query, args...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -113,13 +134,39 @@ func (c *Catalog) personCredits(ctx context.Context, persons []int64, types []co
 				return nil, nil, err
 			}
 			cr.Key, cr.Person.TMDB = core.RatingKey(key), person
-			out[person] = append(out[person], cr)
+			if dialect == store.SQLite {
+				ranked[person] = append(ranked[person], rankedCredit{cr, pop, ord})
+			} else {
+				out[person] = append(out[person], cr)
+			}
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
 			return nil, nil, err
 		}
+	}
+	// Order only the bounded proof rows. A compound SQL ORDER BY can make
+	// SQLite budget a temporary sort over the underlying credit index.
+	for person, credits := range ranked {
+		sort.SliceStable(credits, func(i, j int) bool {
+			a, b := credits[i], credits[j]
+			switch {
+			case a.popularity != b.popularity:
+				return a.popularity > b.popularity
+			case a.credit.Key != b.credit.Key:
+				return a.credit.Key < b.credit.Key
+			case a.credit.Kind != b.credit.Kind:
+				return a.credit.Kind < b.credit.Kind
+			default:
+				return a.order < b.order
+			}
+		})
+		ordered := make([]core.PersonCredit, len(credits))
+		for i, row := range credits {
+			ordered[i] = row.credit
+		}
+		out[person] = ordered
 	}
 	return out, titles, nil
 }
@@ -158,40 +205,57 @@ func (c *Catalog) cachedPeopleVisibility(ctx context.Context, keys []core.Rating
 		facts |= core.FactHomeRelease
 	}
 	out := make(map[core.RatingKey]core.Title, len(keys))
-	for part := range store.Chunks(keys, 200) {
-		args := make([]any, len(part))
-		for i, k := range part {
-			args[i] = int64(k)
+	if len(keys) == 0 {
+		return out, nil
+	}
+	args := make([]any, len(keys))
+	for i, key := range keys {
+		args[i] = int64(key)
+	}
+	items, err := c.readVisibilityRows(ctx, args, facts)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.hydratePeopleAvailability(ctx, items, facts, needsAvailabilityFacts); err != nil {
+		return nil, err
+	}
+	var seasons []*core.Title
+	var pending []core.RatingKey
+	for i := range items {
+		t := &items[i]
+		if t.Type == core.TypeSeason {
+			seasons = append(seasons, t)
 		}
-		items, err := c.readVisibilityRows(ctx, args, facts)
-		if err != nil {
+		if digital && t.Type == core.TypeMovie && t.IsReleased(now) &&
+			!homeReleaseVisible(t, now, cfg.HomeReleaseOffsetDays) {
+			pending = append(pending, t.Key)
+		}
+	}
+	if len(seasons) > 0 {
+		if err := applyAiredCounts(ctx, c.db, now, seasons, c, c.WriteGeneration()); err != nil {
 			return nil, err
 		}
-		if err := c.hydratePeopleAvailability(ctx, items, facts, needsAvailabilityFacts); err != nil {
-			return nil, err
+	}
+	// Parent-proof visibility historically uses the unscoped list gate.
+	// Share its release evidence without inheriting collection exceptions.
+	releases, err := c.readObservedHomeReleases(ctx, pending)
+	if err != nil {
+		return nil, err
+	}
+	parentCtx := context.Background()
+	if observed, ok := releases.Value(observedHomeReleaseKey{c}).(map[core.RatingKey]bool); ok {
+		parentCtx = context.WithValue(parentCtx, observedHomeReleaseKey{c}, observed)
+	}
+	for i := range items {
+		t := &items[i]
+		if parentPolicy && !c.visibleTitleAt(parentCtx, t) {
+			continue
 		}
-		var seasons []*core.Title
-		for i := range items {
-			if items[i].Type == core.TypeSeason {
-				seasons = append(seasons, &items[i])
-			}
+		upcoming := cfg.ShowUpcomingMovies && t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.After(now)
+		if t.Adult || (!upcoming && !t.IsReleased(now)) || (!c.isTitleOrShowOwnerIncluded(t) && filter.Hidden(t)) || (!upcoming && digital && !c.homeVisibleAt(releases, t, now, cfg.HomeReleaseOffsetDays)) || (t.Type == core.TypeSeason && !listableSeason(t, now)) {
+			continue
 		}
-		if len(seasons) > 0 {
-			if err := applyAiredCounts(ctx, c.db, now, seasons, c, c.WriteGeneration()); err != nil {
-				return nil, err
-			}
-		}
-		for i := range items {
-			t := &items[i]
-			if parentPolicy && !c.cachedListVisible(t) {
-				continue
-			}
-			upcoming := cfg.ShowUpcomingMovies && t.Type == core.TypeMovie && !t.Released.IsZero() && t.Released.After(now)
-			if t.Adult || (!upcoming && !t.IsReleased(now)) || (!c.isTitleOrShowOwnerIncluded(t) && filter.Hidden(t)) || (!upcoming && digital && !c.homeVisibleAt(ctx, t, now, cfg.HomeReleaseOffsetDays)) || (t.Type == core.TypeSeason && !listableSeason(t, now)) {
-				continue
-			}
-			out[t.Key] = *t
-		}
+		out[t.Key] = *t
 	}
 	return out, nil
 }
@@ -232,20 +296,17 @@ func (c *Catalog) cachedVisibilityRows(ctx context.Context, keys []core.RatingKe
 	}
 	facts |= c.viewerPolicyFacts(ctx) | c.policyFacts(c.visibilityFor(ctx))
 	var items []core.Title
-	batchSize := 200
-	if children {
-		batchSize = 400
-	}
-	for part := range store.Chunks(missing, batchSize) {
-		args := make([]any, len(part))
-		for i, k := range part {
+	if len(missing) > 0 {
+		// The visibility query binds large key sets as one JSON array.
+		args := make([]any, len(missing))
+		for i, k := range missing {
 			args[i] = int64(k)
 		}
-		batch, err := c.readVisibilityRows(ctx, args, facts)
+		var err error
+		items, err = c.readVisibilityRows(ctx, args, facts)
 		if err != nil {
 			return nil, err
 		}
-		items = append(items, batch...)
 	}
 	if children {
 		for _, item := range items {
@@ -331,7 +392,7 @@ func (c *Catalog) CachedPolicyRows(ctx context.Context, keys []core.RatingKey) (
 				return nil, err
 			}
 		}
-		if err := c.hydrateFactsSet(ctx, items, core.VisibilityFacts, len(items)); err != nil {
+		if err := c.hydrateFacts(ctx, items, core.VisibilityFacts); err != nil {
 			return nil, err
 		}
 		if err := c.hydrateShowPolicy(ctx, items); err != nil {

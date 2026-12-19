@@ -475,7 +475,7 @@ func (s surfaceIdentity) QuickConnectStatus(ctx context.Context, secret string) 
 	if s.policy.ExternalIdentity {
 		return false, core.ErrUnauthorized
 	}
-	if err := s.allow(ctx, s.poll, secret); err != nil {
+	if err := s.allowAttempt(ctx, s.poll.AllowReadPoll, secret, ""); err != nil {
 		return false, err
 	}
 	return s.quick.StatusSurface(ctx, string(s.surface), secret)
@@ -485,7 +485,7 @@ func (s surfaceIdentity) QuickConnectDetails(ctx context.Context, secret string)
 	if s.policy.ExternalIdentity {
 		return frontend.QuickConnectDetails{}, core.ErrUnauthorized
 	}
-	if err := s.allow(ctx, s.poll, secret); err != nil {
+	if err := s.allowAttempt(ctx, s.poll.AllowReadPoll, secret, ""); err != nil {
 		return frontend.QuickConnectDetails{}, err
 	}
 	details, err := s.quick.DetailsSurface(ctx, string(s.surface), secret)

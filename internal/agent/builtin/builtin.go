@@ -181,13 +181,19 @@ type SourceService interface {
 
 // PluginInfo is one installed plugin (WS7).
 type PluginInfo struct {
-	ID      string
-	Name    string
-	Version string
-	Kind    string
-	Enabled bool
-	Health  string
-	Detail  string
+	ID           string
+	Name         string
+	Version      string
+	Kind         string
+	Enabled      bool
+	Health       string
+	Detail       string
+	RoleSettings any
+}
+
+type pluginRoleService interface {
+	SetPluginRoles(context.Context, string, []string) (any, error)
+	SetPluginSourceScope(context.Context, string, string) (any, error)
 }
 
 type PluginService interface {

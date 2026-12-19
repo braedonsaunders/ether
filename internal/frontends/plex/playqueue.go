@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -43,6 +44,7 @@ type playlistQueueShuffleReader interface {
 }
 
 func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	// URI expansion and visibility reads also repeat viewer and show facts.
 	r = r.WithContext(reqmemo.With(r.Context()))
 	ctx := r.Context()
@@ -288,7 +290,13 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
+	renderStarted := time.Now()
 	s.writePlayQueue(w, r, snap, true)
+	if queueType := q.Get("type"); queueType == "audio" || queueType == "music" {
+		s.log.Info("Plex music queue timing", "items", len(snap.Items),
+			"build_ms", renderStarted.Sub(started).Milliseconds(),
+			"render_ms", time.Since(renderStarted).Milliseconds())
+	}
 }
 
 // The queue can carry a stable Part/Media ID or the position from the
@@ -615,7 +623,7 @@ func (s *Server) handlePlayQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var snap playQueue
-	if r.URL.Query().Get("own") == "1" {
+	if r.Method != http.MethodHead && r.URL.Query().Get("own") == "1" {
 		snap, ok = s.queues.Take(id, u.ID, FromContext(r.Context()).ClientID, s.now())
 	} else {
 		snap, ok = s.queues.Get(id, u.ID)
@@ -872,11 +880,11 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			}
 		}
 	}
-	// Only the selected song can open its album for artwork. Reading queue
-	// rows in bulk stays a stored-only operation.
+	// Use stored artwork for this response. A missing backdrop can refresh
+	// the selected album in the background.
 	if selected := byKey[selItem.Key]; selected != nil && selected.ItemRef.Plugin() == "ether.music" && selected.BackdropPath == "" {
 		if track, ok := selected.MusicTrack(); ok && track.Album.Key != 0 && track.Album.BackdropPath == "" && track.Artist.BackdropPath == "" {
-			albumCtx := frontend.WithColdDetail(ctx, track.Album.Key)
+			albumCtx := frontend.WithColdDetail(frontend.WithLocalResponse(ctx), track.Album.Key)
 			if album, err := s.kindItem(albumCtx, pr, track.Album.Key); err == nil && album.BackdropPath != "" {
 				updated := *selected
 				updated.MediaParents = append([]frontend.TitleParent(nil), selected.MediaParents...)
@@ -987,12 +995,12 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 	}
 	state := s.stateFor(ctx, pr, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
-	if len(rows) > 1 {
-		o := renderOpts{detail: true, media: true}
-		s.preloadUltraBlur(ctx, page)
-		s.preloadShowLanguages(ctx, pr, page, o)
-		s.preloadTrackChoices(ctx, pr, page, o)
-	}
+	ctx = s.host.WithReleaseSummaryPage(ctx, page, now)
+	ctx = s.withHubVersionPage(ctx, pr, page)
+	ctx = s.withOwnerArtworkPage(ctx, page)
+	s.sectionsForTitles(ctx, page)
+	s.preloadUltraBlur(ctx, page)
+	ctx = s.preloadPageStreams(ctx, pr, page, renderOpts{detail: true, media: true})
 	// PlayQueue rows are playback lists, not detail opens: attach an empty
 	// credits snapshot so per-row metadata() calls never hit plexguid_mappings
 	// or plexguid_title_credits one row at a time.
@@ -1011,7 +1019,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			*md = *row.extra
 		} else {
 			rowCtx := catalogCtx
-			if s.isExpKindKey(row.t.Key) {
+			if s.isExpKindKey(row.t.Key) && !etherMusicTrack(row.t) {
 				rowCtx = ctx
 			}
 			s.metadataInto(rowCtx, pr, row.t, renderOpts{detail: true, media: true, playbackResponse: true, listRender: len(rows) > 1 && row.it.ID != selItem.ID, state: state, slotPage: slotPage}, md)

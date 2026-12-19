@@ -28,18 +28,8 @@ func (i *instance) countCollectionCards(ctx context.Context, row frontend.Row, v
 	return n
 }
 
-func (i *instance) collectionSection(r *http.Request, v *frontend.Viewer, credential string, row frontend.Row, views []frontend.View) map[string]any {
+func (i *instance) collectionSection(r *http.Request, row frontend.Row, views []frontend.View, art map[frontend.RatingKey][]frontend.GrantedImage) map[string]any {
 	var cards []any
-	var keys []frontend.Title
-	for _, e := range row.Entries {
-		if e.Kind == frontend.RowEntryCollection && e.Collection != nil {
-			keys = append(keys, frontend.Title{Key: e.Collection.Key, Type: "boxset"})
-		}
-	}
-	if len(keys) == 0 {
-		return nil
-	}
-	art := i.sectionArtwork(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, credential, keys)
 	for _, entry := range row.Entries {
 		c := entry.Collection
 		if entry.Kind != frontend.RowEntryCollection || c == nil {

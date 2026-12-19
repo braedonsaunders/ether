@@ -506,6 +506,8 @@ type Indexer struct {
 	// Plugin is the installed plugin an IndexerKindAddon row searches. Such
 	// rows exist only in the running search manager, never in config.
 	Plugin string `json:"plugin,omitempty"`
+	// OwnLibrary limits a generated plugin row to category searches from its library.
+	OwnLibrary bool `json:"-"`
 	// Definition is the installed definition id of a built-in site.
 	Definition string `json:"definition,omitempty"`
 	// Settings are the definition's setting values by name.

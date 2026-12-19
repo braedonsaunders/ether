@@ -44,6 +44,25 @@ func TitleAllowed(policy AccessPolicy, viewer *core.User, title *core.Title) boo
 	return TitleAllowedContext(context.Background(), policy, viewer, title)
 }
 
+// ScheduledTitleAllowed applies the direct catalogue and maturity rules for
+// a scheduled item using the caller's batched policy evidence.
+func ScheduledTitleAllowed(ctx context.Context, policy AccessPolicy, viewer *core.User, title *core.Title) bool {
+	if prepared, ok := policy.(interface {
+		ScheduledAllowedInContext(context.Context, *core.User, *core.Title) bool
+	}); ok {
+		return TitleAllowed(titleAccessFunc(func(viewer *core.User, title *core.Title) bool {
+			return prepared.ScheduledAllowedInContext(ctx, viewer, title)
+		}), viewer, title)
+	}
+	return TitleAllowed(policy, viewer, title)
+}
+
+type titleAccessFunc func(*core.User, *core.Title) bool
+
+func (allow titleAccessFunc) Allowed(viewer *core.User, title *core.Title) bool {
+	return allow(viewer, title)
+}
+
 // TitleAllowedContext applies the mandatory content guards and the owner's
 // policy using ctx when the policy supports context-aware checks (such as
 // request cancellation or an Arr library visibility scope).
@@ -440,6 +459,28 @@ func (v Visibility) AdmitTitles(ctx context.Context, viewer *core.User, titles [
 	return ctx, out
 }
 
+// TitlesAllowedByRow prepares policy evidence once for rows that share
+// the same policy, preserving each row's order and duplicate titles.
+func (v Visibility) TitlesAllowedByRow(ctx context.Context, viewer *core.User, rows [][]core.Title) {
+	var candidates []core.Title
+	for _, row := range rows {
+		candidates = append(candidates, row...)
+	}
+	if len(candidates) == 0 {
+		return
+	}
+	ctx = v.prepareTitles(ctx, viewer, candidates)
+	for i, titles := range rows {
+		allowed := make([]core.Title, 0, len(titles))
+		for _, title := range titles {
+			if v.TitleAllowedContext(ctx, viewer, &title) {
+				allowed = append(allowed, title)
+			}
+		}
+		rows[i] = allowed
+	}
+}
+
 // MaySetViewerRating is the owner-console rule for changing a household rating cap.
 // Delegated sessions and non-owners cannot write it.
 func MaySetViewerRating(actor *core.Viewer, active *core.User) bool {
@@ -492,9 +533,14 @@ type HomeRevision struct {
 	MovieHubs, ShowHubs                      SectionHubRevision
 	ScopedSectionHubs, SectionUsesRules      bool
 	Viewer                                   string
-	Listing                                  string
-	Ranking                                  string
-	Policy                                   int64
+	// ViewerVisibility tracks viewer rules independently of watch state and
+	// personalization. Empty means the source only provides the Viewer stamp.
+	ViewerVisibility string
+	// AvailabilityRows tracks the evidence used by Newly Available Home rows.
+	AvailabilityRows string
+	Listing          string
+	Ranking          string
+	Policy           int64
 }
 
 // ApplyMetadataDisplay applies a cached Plex metadata overlay's display
@@ -1328,6 +1374,7 @@ type DownloadQueueStore interface {
 type VariantIDs interface {
 	IDFor(key core.RatingKey, releaseID string) int64
 	IDsFor(ctx context.Context, refs []VariantRef) (map[VariantRef]int64, error)
+	ReadIDs(ctx context.Context, refs []VariantRef) (map[VariantRef]int64, error)
 	Lookup(id int64) (VariantRef, bool)
 	Start(ctx context.Context, wg *sync.WaitGroup)
 	Flush(ctx context.Context) error
@@ -1948,6 +1995,11 @@ type EpisodeOrderGrouped interface {
 	Grouped(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 }
 
+// OwnedEpisodePageReader loads viewer-visible owned episodes for a batch of shows.
+type OwnedEpisodePageReader interface {
+	OwnedEpisodesPage(context.Context, *Viewer, []RatingKey) (map[RatingKey][]Title, error)
+}
+
 // EpisodeBatch loads episode batches with watch state.
 type EpisodeBatch interface {
 	Load(ctx context.Context, viewer *core.User, ts []core.Title, selectionOnly bool) (map[core.RatingKey][]core.Title, map[core.RatingKey]core.WatchStatus)
@@ -1971,11 +2023,14 @@ type ContinueDeck interface {
 
 // ContinueDeckOptions configures a ContinueDeck.
 type ContinueDeckOptions struct {
-	Load        func(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, map[core.RatingKey]core.WatchStatus)
-	Order       func(context.Context, core.RatingKey, []core.Title) ([]core.Title, error)
-	Hydrate     func(context.Context, []core.RatingKey) []core.Title
-	Unavailable func(context.Context, *core.Title) bool
-	Fallback    func(context.Context, core.RatingKey, []core.Title, bool) (*core.Title, map[core.RatingKey]core.WatchStatus)
+	LoadStoredHome      func(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, map[core.RatingKey]core.WatchStatus, bool)
+	PrepareOrder        func(context.Context, []core.RatingKey) context.Context
+	Load                func(context.Context, []core.RatingKey) (map[core.RatingKey][]core.Title, map[core.RatingKey]core.WatchStatus)
+	Order               func(context.Context, core.RatingKey, []core.Title) ([]core.Title, error)
+	Hydrate             func(context.Context, []core.RatingKey) []core.Title
+	Unavailable         func(context.Context, *core.Title) bool
+	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool
+	Fallback            func(context.Context, core.RatingKey, []core.Title, bool) (*core.Title, map[core.RatingKey]core.WatchStatus)
 }
 
 // Continue loads continue-watching and on-deck rows.
@@ -1988,24 +2043,25 @@ type Continue interface {
 
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
-	PreloadRatings     func(context.Context, *core.User, []core.Title) context.Context
-	ShowOnDeck         func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
-	PrepareShowOnDeck  func(context.Context, []core.RatingKey)
-	PrefetchTitles     func(context.Context, []core.RatingKey)
-	Filter             func(context.Context, *core.User, []core.Title) []core.Title
-	State              core.State
-	EpisodeOrder       EpisodeOrderGrouped
-	Now                func() time.Time
-	Grandchildren      func(context.Context, core.RatingKey) ([]core.Title, error)
-	NextEpisode        func(context.Context, core.RatingKey) (*core.Title, error)
-	NextEpisodes       func(context.Context, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
-	Visible            func(context.Context, *core.User, *core.Title) bool
-	SameDayUnavailable func(context.Context, *core.Title) bool
-	GetTitles          func(context.Context, []core.RatingKey) []core.Title
-	SectionAllowed     func(*core.User, core.MediaType) bool
-	OnError            func(error)
-	FavoriteShows      func(context.Context, *core.User) (map[core.RatingKey]bool, error)
-	Unrestricted       func(*core.User) bool
+	PreloadRatings      func(context.Context, *core.User, []core.Title) context.Context
+	ShowOnDeck          func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
+	PrepareShowOnDeck   func(context.Context, []core.RatingKey)
+	PrefetchTitles      func(context.Context, []core.RatingKey)
+	Filter              func(context.Context, *core.User, []core.Title) []core.Title
+	State               core.State
+	EpisodeOrder        EpisodeOrderGrouped
+	Now                 func() time.Time
+	Grandchildren       func(context.Context, core.RatingKey) ([]core.Title, error)
+	NextEpisode         func(context.Context, core.RatingKey) (*core.Title, error)
+	NextEpisodes        func(context.Context, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
+	Visible             func(context.Context, *core.User, *core.Title) bool
+	SameDayUnavailable  func(context.Context, *core.Title) bool
+	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool
+	GetTitles           func(context.Context, []core.RatingKey) []core.Title
+	SectionAllowed      func(*core.User, core.MediaType) bool
+	OnError             func(error)
+	FavoriteShows       func(context.Context, *core.User) (map[core.RatingKey]bool, error)
+	Unrestricted        func(*core.User) bool
 }
 
 // RowSelection filters one hub row's items for a viewer.

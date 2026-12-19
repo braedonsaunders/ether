@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/diagnostics"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/markers"
 	"github.com/braedonsaunders/ether/internal/playback"
@@ -63,15 +64,16 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		NativeTrailer: func(ctx context.Context, src core.MediaSource, info *core.MediaInfo) bool {
 			return transcode.ProbeTrailer(ctx, src, src.Size(), info)
 		},
-		ReadMatroskaTracks:     transcode.ReadMatroskaTracks,
-		Resolver:               a.resolver,
-		Engine:                 playbackEngine(a),
-		Transcoder:             tc,
-		Catalog:                a.catalog,
-		Cache:                  a.cache,
-		State:                  a.state,
-		ResolveViewerLanguages: a.withEffectiveLanguages,
-		SelectTitleProfile:     a.playbackProfile,
+		ReadMatroskaTracks:        transcode.ReadMatroskaTracks,
+		Resolver:                  a.resolver,
+		Engine:                    playbackEngine(a),
+		Transcoder:                tc,
+		Catalog:                   a.catalog,
+		Cache:                     a.cache,
+		State:                     a.state,
+		ResolveViewerLanguages:    a.withEffectiveLanguages,
+		SelectTitleProfile:        a.playbackProfile,
+		SelectTitleProfileContext: a.playbackProfileContext,
 		SelectProfile: func(caps core.ClientCaps, u *core.User, media string) core.QualityProfile {
 			return resolver.SelectProfileForMedia(a.cfg.Read().Quality, caps, u, media)
 		},
@@ -163,14 +165,19 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 	}
 	a.initMediaEventBridges()
 	if a.resolver != nil {
-		a.resolver.SetProbedMedia(func(rel core.Release) (core.MediaInfo, bool) {
+		a.resolver.SetCachedCopyPlayback(a.playback.PlayingCopies,
+			func(ctx context.Context, viewer *core.User, title *core.Title) bool {
+				return frontend.TitleAllowedContext(ctx, surfaceViewerPolicy{app: a}, viewer, title) &&
+					!frontend.PlaybackRatingBlocked(ctx, viewer, title, a.catalog.CachedTitle)
+			}, (subtitleSurface{app: a}).CachedReleaseSidecars, a.cachedCopyViewer)
+		a.resolver.SetProbedMediaPage(func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
 			if svc := a.localMediaService(); svc != nil {
-				if info, ok := svc.ReleaseMediaInfo(context.Background(), rel); ok {
+				if info, ok := svc.ReleaseMediaInfo(ctx, rel); ok {
 					return info, true
 				}
 			}
-			return a.playback.CachedReleaseProbe(rel)
-		})
+			return a.playback.CachedReleaseProbeIn(ctx, rel)
+		}, a.playback.WithReleaseProbePage)
 		if video, ok := tc.(interface{ VideoTranscodingOff() bool }); ok {
 			a.resolver.SetVideoUnavailable(video.VideoTranscodingOff)
 		}
@@ -179,6 +186,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 				return releaseID != "" && a.cache.ReleaseBytes(releaseID) > 0
 			})
 			a.resolver.SetLocalCacheStates(a.cache.ReleaseCacheStates)
+			a.resolver.SetActiveCachedReleases(a.cache.ActiveCachedReleases)
 		}
 	}
 	a.playback.Subscribe(func(ev playback.Event) {
@@ -196,7 +204,7 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		}
 		a.notifySessionsChanged()
 	})
-	a.closers = append(a.closers, func() { a.playback.Close() })
+	a.closers = append(a.closers, a.shutdownCloser("playback and media sources", "plays", func() { _ = a.playback.Close() }))
 	a.cache.Protect(a.protectedReleases)
 
 	return nil
@@ -355,7 +363,7 @@ func (a *App) buildEncoder(ctx context.Context, cfg config.Config) error {
 		} else {
 			tcPtr.Store(tc)
 			a.transcoder = tc
-			a.closers = append(a.closers, func() { tc.Close() })
+			a.closers = append(a.closers, a.shutdownCloser("transcodes and FFmpeg", "plays", func() { _ = tc.Close() }))
 		}
 	}
 

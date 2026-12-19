@@ -38,6 +38,11 @@ func selectableVersions(versions []frontend.Version) []frontend.Version {
 // belongs to playback. A catalog item never plans or probes; watch and the
 // versions list do when the catalogue has no probed copy.
 func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, detail frontend.ItemDetail, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
+	// Existing Silo clients decode file IDs as integers. Only clients that
+	// can return the complete string opt into the write-free format.
+	if r.Header.Get("X-Silo-Source-Offers") != "token-v1" {
+		r = r.WithContext(frontend.WithLegacySourceOffers(r.Context()))
+	}
 	if i.host.SourceOffers == nil {
 		return nil, nil, frontend.ErrSourceGone
 	}
@@ -75,7 +80,8 @@ func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.Versi
 		if !ok {
 			return nil, nil, frontend.ErrSourceGone
 		}
-		handles, err := batch.IssueBatch(r.Context(), scope, key, releases)
+		ctx := frontend.WithQuietIdentity(r.Context())
+		handles, err := batch.IssueBatch(ctx, scope, key, releases)
 		if errors.Is(err, frontend.ErrNotFound) {
 			// The batch refuses every version when one is not in the
 			// authorization listing, and that listing is built from this
@@ -87,7 +93,7 @@ func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.Versi
 			// ("Failed to load details" on every already-played title).
 			handles, err = map[string]string{}, nil
 			for _, release := range releases {
-				if handle, e := i.host.VersionHandles.Issue(r.Context(), scope, key, release); e == nil && handle != "" {
+				if handle, e := i.host.VersionHandles.Issue(ctx, scope, key, release); e == nil && handle != "" {
 					handles[release] = handle
 				}
 			}
@@ -191,7 +197,7 @@ func (i *instance) pluginVersions(r *http.Request, scope frontend.VersionScope, 
 	// Watch and /versions are explicit playback/version requests: clear
 	// LocalResponse and tag IndexerPurposePlayback so cold plugin items invoke
 	// /resolve instead of returning empty cache-only results.
-	vctx := frontend.WithoutLocalResponse(frontend.WithIndexerPurpose(r.Context(), frontend.IndexerPurposePlayback))
+	vctx := frontend.WithQuietIdentity(frontend.WithoutLocalResponse(frontend.WithIndexerPurpose(r.Context(), frontend.IndexerPurposePlayback)))
 	req := frontend.ResolveRequest{Title: &title, Client: scope.Caps, User: scope.Viewer}
 	var (
 		variants []frontend.ReleaseVariant

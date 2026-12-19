@@ -26,6 +26,11 @@ func (a *App) buildInsights() {
 			return nil
 		}
 		return a.livetv.ViewingSessions()
+	}, HasRemotePlaybackOwner: func(ctx context.Context, user int64, client string, key core.RatingKey, protocol core.Protocol) (bool, error) {
+		if a.frontends == nil || a.frontends.broker == nil {
+			return false, core.ErrNotAvailable
+		}
+		return a.frontends.broker.HasRemotePlaybackOwner(ctx, user, client, key, protocol)
 	}, SessionExists: func(id string) bool { _, ok := ownerSession(id); return ok }, Providers: a.fetcher.Stats, Indexers: a.indexers.Remaining, Logger: a.log.With("component", "stats"), StopSession: a.stopOwnerSession, MessageSession: a.consoleMessageSession, MetadataType: func(key core.RatingKey) int {
 		if a.catalog == nil {
 			return 0

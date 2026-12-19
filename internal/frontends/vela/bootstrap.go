@@ -143,7 +143,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 		// Credentials scope the image grants and cursor scope includes the complete
 		// viewer policy. Do not reuse wire responses between refresh families/devices,
 		// certificate-region preferences, or viewer spoiler-free preferences.
-		scope := hashJSON([]any{v, dev, token, avatar, spoilerFree, downloads, live, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), screensGeneration, i.resumeRevision(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
+		scope := hashJSON([]any{v, v.DefaultVelaSkinID, dev, token, avatar, spoilerFree, downloads, live, plexHomeSwitchAllowed, r.URL.RequestURI(), i.appearanceDocument().etag, i.livePreviewMode(), i.trailerPlaybackMode(), i.liveEventsAvailable(), i.extrasAvailable(), i.extraPlaybackAvailable(), i.previewAvailable(), i.themeAvailable(), i.capabilitiesRevision(), i.signInMethods(), i.preferredRatingRegions(r), screensGeneration, i.resumeRevision(), screenClient(r), frontend.ScreenPreviewFrom(r.Context())})
 		var before frontend.HomeRevision
 		cacheable := false
 		if hasRevision {
@@ -308,7 +308,7 @@ func (i *instance) bootstrap(w http.ResponseWriter, r *http.Request) {
 				currentViewer, currentToken, authErr := i.viewer(request.WithContext(ctx))
 				current, available, err := source.HomeRevision(ctx, v)
 				sf, sfErr := i.viewerSpoilerFree(ctx, v)
-				if authErr == nil && currentToken == token && hashJSON(currentViewer) == hashJSON(v) &&
+				if authErr == nil && currentToken == token && hashJSON(currentViewer) == hashJSON(v) && currentViewer.DefaultVelaSkinID == v.DefaultVelaSkinID &&
 					err == nil && sfErr == nil && available && current.Policy == fallback.revision.Policy &&
 					sf == spoilerFree && i.plexHomeSwitchAllowed(v) == plexHomeSwitchAllowed &&
 					screensGeneration == i.screensGeneration() && sameBootstrapAccess(fallback.freshness, i.bootstrapFreshness()) {

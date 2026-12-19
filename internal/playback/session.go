@@ -45,6 +45,8 @@ type probeRangeReadsKey struct{}
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	startupMediaServed bool // guarded by sess.mu
+
 	startupProbeProgress atomic.Pointer[core.SourceProgress]
 	probeRangeReads      atomic.Pointer[probeRangeReads]
 	filePlaybackFailure  atomic.Pointer[string]
@@ -679,6 +681,26 @@ func (s *session) mediaDeliveredLocked() bool {
 	return core.MediaDelivered(s.mediaBytes.Load(), s.redirect.confirmed)
 }
 
+func (s *session) startupMediaServedLocked() bool {
+	return s.cur != nil && s.cur.startupMediaServed
+}
+
+func (s *session) startupMediaDeliveredLocked() bool {
+	return s.startupMediaServedLocked() || s.redirect.confirmed
+}
+
+func (s *session) noteStartupMedia(g *generation, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g != nil && s.cur == g && !s.closed {
+		g.startupMediaServed = true
+		if !s.caps.NoPlaybackTelemetry && s.caps.Protocol == "jellyfin" &&
+			s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() {
+			s.exp.pictureAt, s.exp.failure = now, ""
+		}
+	}
+}
+
 // touchMedia records client-facing media delivery. Unlike touch it must not
 // clear a client stop: a player that already reported "stopped" can keep
 // draining segments or an open range, and those reads are not the viewer
@@ -690,7 +712,7 @@ func (s *session) touchMedia(now time.Time) {
 	s.lastRead = now
 	s.lastMediaAt = now
 	if !s.closed && !s.caps.NoPlaybackTelemetry && s.caps.Protocol == "jellyfin" &&
-		s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() && s.mediaDeliveredLocked() {
+		s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() && s.startupMediaDeliveredLocked() {
 		s.exp.pictureAt, s.exp.failure = now, ""
 	}
 	s.mu.Unlock()
@@ -744,6 +766,7 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	caps.NoVideoTranscode = s.noVideoTranscodeActive()
 	ps := &core.PlaySession{
 		ObservedAudioEffects: s.observedAudioEffects,
+		StartupMediaServed:   s.startupMediaServedLocked(),
 
 		PreparedOnly:      s.preparedOnly,
 		IndependentRead:   s.ident.staticRead || s.ident.discNavigation,
@@ -791,6 +814,9 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	}
 	if s.cur == nil && s.rawTicketDuration > 0 {
 		ps.Info.Duration = s.rawTicketDuration
+	}
+	if s.exact && !s.ident.automaticVersion && !isAutoVersionSelector(s.prefer) {
+		ps.VersionPick = cmp.Or(s.pickedVersionSlot(), s.prefer)
 	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
 	ps.PlaybackInfoRead = s.playbackInfoRead

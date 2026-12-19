@@ -220,7 +220,8 @@ func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []cor
 }
 
 func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, showKeys []core.RatingKey, indexedBy func(string) string) (airedResult, error) {
-	showFilter, showArgs := ratingKeyMembership(db, "s.show_key", false, showKeys)
+	showFilter := "s.show_key IN (" + jsonIntegerRows(db) + ")"
+	showArgs := []any{ratingKeyJSON(showKeys)}
 	var seasonHint, episodeHint, airedHint string
 	if indexedBy != nil {
 		// A date-leading SQLite index can walk almost the entire catalogue
@@ -231,7 +232,7 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		airedHint = indexedBy("catalog_titles_episode_counts")
 	}
 	dates := seasonDates("s", now.Unix(), episodeHint, airedHint)
-	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + dates.eligible +
+	seasonSQL := "SELECT s.show_key,s.season," + dates.premiere + " AS premiere," + dates.added + " AS added," + dates.eligible + " AS eligible" +
 		" FROM catalog_titles s" + seasonHint + " WHERE s.type='season' AND " + showFilter
 	if store.DialectOf(db) == store.Postgres {
 		// Aggregate counts avoid walking each aired episode. The date
@@ -242,7 +243,7 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 			ELSE counts.known-(SELECT COUNT(*) FROM catalog_titles upcoming
 				WHERE upcoming.show_key=s.show_key AND upcoming.season=s.season
 				AND upcoming.type='episode' AND upcoming.adult=0 AND upcoming.release_known=1 AND upcoming.released_ts>?) END`
-		seasonSQL = "SELECT s.show_key,s.season," + dates.premiere + "," + dates.added + "," + eligible +
+		seasonSQL = "SELECT s.show_key,s.season," + dates.premiere + " AS premiere," + dates.added + " AS added," + eligible + " AS eligible" +
 			" FROM " + pgKeySource + ` CROSS JOIN LATERAL (
 				SELECT show_key,season,release_known,released_ts,child_count FROM catalog_titles
 				WHERE type='season' AND show_key=keys.key OFFSET 0
@@ -253,7 +254,6 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		showArgs = []any{now.Unix(), now.Unix(), ratingKeyJSON(showKeys)}
 	}
 	seasons := map[airedSeasonID]seasonAired{}
-	hasSeasonRows := map[core.RatingKey]bool{}
 	shows := map[core.RatingKey]showAired{}
 	add := func(show core.RatingKey, season int, value seasonAired) {
 		if !episodeKeyFits(season, 0) {
@@ -268,7 +268,39 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		}
 		shows[show] = sh
 	}
-	rows, err := store.QueryRead(ctx, reader, seasonSQL, showArgs...)
+	// Older mirrors can have episode rows before any season summaries. Include
+	// that fallback in the same query, restricted to the requested shows.
+	fallbackKeys := "SELECT value AS key FROM json_each(?)"
+	if store.DialectOf(db) == store.Postgres {
+		fallbackKeys = "SELECT CAST(value AS BIGINT) AS key FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	typeCol := "e.type"
+	if airedHint == "" && store.DialectOf(db) != store.Postgres {
+		typeCol = "+e.type"
+	}
+	fallbackFrom := "missing CROSS JOIN catalog_titles e" + airedHint
+	fallbackMembership := "e.show_key=missing.key"
+	if airedHint != "" && store.DialectOf(db) == store.SQLite {
+		// The fallback groups old episode-only mirrors by the leading
+		// columns of the count index. Drive its ranges with the requested
+		// show keys so SQLite can stream season groups in index order.
+		fallbackFrom = "catalog_titles e" + airedHint
+		fallbackMembership = "e.show_key IN (SELECT key FROM missing)"
+	}
+	query := `WITH seasons AS MATERIALIZED (` + seasonSQL + `),
+		missing AS MATERIALIZED (
+			SELECT wanted.key FROM (` + fallbackKeys + `) wanted
+			WHERE NOT EXISTS (SELECT 1 FROM seasons s WHERE s.show_key=wanted.key)
+		)
+		SELECT show_key,season,premiere,added,eligible FROM seasons
+		UNION ALL
+		SELECT e.show_key,e.season,MIN(e.released_ts),MAX(e.released_ts),COUNT(*)
+		FROM ` + fallbackFrom + `
+		WHERE ` + typeCol + `='episode' AND e.adult IS NOT NULL AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+			AND ` + fallbackMembership + `
+		GROUP BY e.show_key,e.season`
+	args := append(showArgs, ratingKeyJSON(showKeys), now.Unix())
+	rows, err := store.QueryRead(ctx, reader, query, args...)
 	if err != nil {
 		return airedResult{}, err
 	}
@@ -280,7 +312,6 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 			rows.Close()
 			return airedResult{}, err
 		}
-		hasSeasonRows[show] = true
 		add(show, season, value)
 	}
 	rows.Close()
@@ -288,39 +319,6 @@ func queryAiredCounts(ctx context.Context, db, reader *sql.DB, now time.Time, sh
 		return airedResult{}, err
 	}
 
-	// Titles mirrored before their season summaries still expose virtual seasons.
-	var missing []core.RatingKey
-	for _, show := range showKeys {
-		if !hasSeasonRows[show] {
-			missing = append(missing, show)
-		}
-	}
-	if len(missing) != 0 {
-		filter, args := ratingKeyMembership(db, "show_key", false, missing)
-		typeCol := "type"
-		if airedHint == "" {
-			typeCol = airedTypeColumn(db)
-		}
-		rows, err := store.QueryRead(ctx, reader, `SELECT show_key, season, MIN(released_ts), MAX(released_ts), COUNT(*)
-			FROM catalog_titles`+airedHint+` WHERE `+typeCol+`='episode' AND adult IS NOT NULL AND adult=0 AND release_known=1 AND released_ts<=? AND `+filter+
-			` GROUP BY show_key,season`, append([]any{now.Unix()}, args...)...)
-		if err != nil {
-			return airedResult{}, err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var show core.RatingKey
-			var season int
-			var value seasonAired
-			if err := rows.Scan(&show, &season, &value.date, &value.added, &value.eligible); err != nil {
-				return airedResult{}, err
-			}
-			add(show, season, value)
-		}
-		if err := rows.Err(); err != nil {
-			return airedResult{}, err
-		}
-	}
 	return airedResult{seasons: seasons, shows: shows}, nil
 }
 

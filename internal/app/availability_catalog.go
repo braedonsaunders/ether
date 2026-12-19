@@ -143,3 +143,30 @@ func (c *availabilityCatalog) PeopleTitles(ctx context.Context, viewer *core.Use
 	}
 	return c.stepAside.FilterAvailable(ctx, c.availability.FilterDiscovery(ctx, c.Catalog.FilterVisibility(ctx, ts))), nil
 }
+
+// LeafPage applies the same viewer and availability filter used by the
+// section episode listing before reading a canonical item page.
+func (c *availabilityCatalog) LeafPage(ctx context.Context, parent core.Title, f core.Filter, offset, limit int) (core.Page, bool, error) {
+	f.Type = core.TypeEpisode
+	f, err := c.availability.PagingFilter(ctx, f)
+	if err != nil {
+		return core.Page{}, true, err
+	}
+	f = c.withStepAside(ctx, f)
+	if c.app != nil {
+		indexed, fallback, err := (surfaceViewerPolicy{app: c.app}).IndexedSeasonFilter(ctx)
+		if err != nil || fallback {
+			return core.Page{}, err != nil, err
+		}
+		f.IndexedSeasons = indexed
+	}
+	return c.Catalog.LeafPage(core.WithPublishedAvailability(ctx), parent, f, offset, limit)
+}
+
+func (c *availabilityCatalog) YearFacets(ctx context.Context, f core.Filter, facet string) ([]core.FacetValue, error) {
+	f, err := c.availability.PagingFilter(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	return c.Catalog.YearFacets(ctx, c.withStepAside(ctx, f), facet)
+}

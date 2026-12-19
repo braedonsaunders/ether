@@ -78,11 +78,20 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 		if len(req.Client.VideoCodecs) > 0 {
 			// A large queue of HD encodes must not fill the pool before
 			// we see the releases that could copy video on this device.
+			var releases []core.Release
+			for _, list := range results {
+				for _, rel := range list {
+					if hd(rel) {
+						releases = append(releases, rel)
+					}
+				}
+			}
+			probeCtx := s.withProbePage(ctx, releases)
 			add(func(r core.Release) bool {
 				if !hd(r) {
 					return false
 				}
-				if info, ok := s.probedMediaFor(r); ok {
+				if info, ok := s.probedMediaIn(probeCtx, r); ok {
 					if v := info.Video(); v != nil {
 						return req.Client.SupportsVideo(v.Codec)
 					}

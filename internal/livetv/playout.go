@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -1143,8 +1144,7 @@ func (s *Service) getSession(ctx context.Context, id string, u *core.User) (*ses
 	return ss, nil
 }
 
-// Media consumption renews the lease and records playback evidence. Playlist
-// polls do neither: a repeatedly requested manifest must not hold a tune.
+// Media consumption renews the lease and records playback evidence.
 func (s *Service) touchMedia(ss *session) {
 	ss.mu.Lock()
 	first := !ss.consumed
@@ -1163,6 +1163,32 @@ func (s *Service) touchMedia(ss *session) {
 		s.recordSourceHealth(ss.info.Channel.ID, src, nil, true)
 	}
 }
+
+// Caller holds ss.mu. Delivery renews only the viewer lease.
+func (s *Service) renewViewerLeaseLocked(ss *session) {
+	if !ss.closed {
+		ss.lastControl = s.clockNow()
+	}
+}
+
+func (s *Service) renewManifestLease(r *http.Request, ss *session) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if r.Method != http.MethodHead && r.Context().Err() == nil {
+		s.renewViewerLeaseLocked(ss)
+	}
+}
+
+// writeManifest writes the already-rendered successful response to the
+// original writer and renews the lease after its full body is accepted.
+func (s *Service) writeManifest(w http.ResponseWriter, r *http.Request, ss *session, body string) {
+	if r.Method != http.MethodHead {
+		if n, err := io.WriteString(w, body); err == nil && n == len(body) && n > 0 {
+			s.renewManifestLease(r, ss)
+		}
+	}
+}
+
 func (s *Service) Session(ctx context.Context, id string, u *core.User) (SessionInfo, error) {
 	ss, err := s.getSession(ctx, id, u)
 	if err != nil {
@@ -1353,7 +1379,11 @@ func (s *Service) ServePlaylist(w http.ResponseWriter, r *http.Request, id strin
 	archive := ss.catchUp
 	ss.mu.Unlock()
 	if archive != nil {
-		s.serveCatchUp(w, r, ss, archive, nil)
+		observed := &manifestDelivery{ResponseWriter: w}
+		s.serveCatchUp(observed, r, ss, archive, nil)
+		if observed.delivered() {
+			s.renewManifestLease(r, ss)
+		}
 		return
 	}
 	if shared {
@@ -1623,7 +1653,11 @@ func (s *Service) serveOwnedPlaylist(w http.ResponseWriter, r *http.Request, ss 
 		return
 	}
 	prefix := "/livetv/sessions/" + ss.info.ID + "/0/"
-	if serveLiveCaptionMaster(w, r, ss, lease.tl, prefix) {
+	master := &manifestDelivery{ResponseWriter: w}
+	if serveLiveCaptionMaster(master, r, ss, lease.tl, prefix) {
+		if master.delivered() {
+			s.renewManifestLease(r, ss)
+		}
 		return
 	}
 	body, window := lease.tl.renderSnapshot(func(seq int64, ext string) string {
@@ -1637,7 +1671,9 @@ func (s *Service) serveOwnedPlaylist(w http.ResponseWriter, r *http.Request, ss 
 	w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodHead {
-		w.Write(body)
+		if n, err := w.Write(body); err == nil && n == len(body) && n > 0 {
+			s.renewManifestLease(r, ss)
+		}
 	}
 }
 
@@ -1737,7 +1773,7 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 		writeStreamError(w, core.ErrNotFound)
 		return
 	}
-	seg, err := lease.tl.segment(r.Context(), int64(n))
+	seg, paced, err := lease.tl.segment(r.Context(), int64(n))
 	if err != nil {
 		writeStreamError(w, err)
 		return
@@ -1749,6 +1785,7 @@ func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id s
 	if seg.ext == "m4s" {
 		ctype = "video/mp4"
 	}
+	core.SetMediaPaced(w, paced)
 	w.Header().Set("Content-Type", ctype)
 	w.Header().Set("Content-Length", strconv.Itoa(len(seg.data)))
 	w.Header().Set("Cache-Control", "private, max-age=60")
@@ -1786,7 +1823,8 @@ func (s *Service) sessionLivenessLocked(ss *session, now time.Time) core.Session
 		in.MediaBytes = max(int64(1), ss.bytesServed)
 	}
 	liveness := core.EvaluateSessionLiveness(in, now)
-	// Player observations renew the lease independently of media reads.
+	// Player observations and completed deliveries renew the viewer lease
+	// independently of playback accounting.
 	if !ss.closed && !ss.lastControl.IsZero() && now.Sub(ss.lastControl) <= in.IdleTimeout {
 		liveness.Expired = false
 	}

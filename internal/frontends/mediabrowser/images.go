@@ -864,6 +864,20 @@ func (i *instance) serveTaglessImage(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserError(w, r, http.StatusNotFound)
 		return
 	}
+	if frontend.IsCatchUpGUID(wireID) {
+		if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok {
+			if item, err := lib.CatchUpItem(r.Context(), v, wireID); err == nil {
+				if img, ok := taglessImage(item.Artwork, imageType, index); ok {
+					if tag := i.catchUpImageTag(r, token, item, img); tag != "" {
+						i.host.ImageGrants.Serve(w, r, tag)
+						return
+					}
+				}
+			}
+		}
+		mediaBrowserError(w, r, http.StatusNotFound)
+		return
+	}
 	primaryOnly := strings.EqualFold(imageType, "Primary") && index == 0
 	if _, err := ids.ParseGUID(ids.Channel, wireID); err == nil {
 		if !primaryOnly || i.host.LiveTV == nil {

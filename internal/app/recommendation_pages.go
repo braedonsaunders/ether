@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strconv"
 
@@ -48,14 +49,25 @@ func (a *App) libraryRowsTab(ctx context.Context, id core.LibraryID) string {
 // pageLibraries describes every library, built-in and plugin, for the
 // Recommendations designer and engine.
 func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
-	out := []core.PageLibrary{}
 	if a.libraries == nil {
-		return out
+		return []core.PageLibrary{}
 	}
+	key := fmt.Sprintf("recommendations:page-libraries:%p", a)
+	libs, err := reqmemo.Do(ctx, key, func() ([]core.PageLibrary, error) {
+		return a.loadPageLibraries(ctx)
+	})
+	if err != nil {
+		return []core.PageLibrary{}
+	}
+	return slices.Clone(libs)
+}
+
+func (a *App) loadPageLibraries(ctx context.Context) ([]core.PageLibrary, error) {
 	libs, err := a.libraries.List(ctx)
 	if err != nil {
-		return out
+		return nil, err
 	}
+	out := make([]core.PageLibrary, 0, len(libs))
 	c := &librariesConsole{app: a}
 	var pluginNames map[string]string
 	for _, lib := range libs {
@@ -92,7 +104,7 @@ func (a *App) pageLibraries(ctx context.Context) []core.PageLibrary {
 		}
 		out = append(out, pl)
 	}
-	return out
+	return out, nil
 }
 
 func (a *App) pluginDisplayNames(ctx context.Context) map[string]string {

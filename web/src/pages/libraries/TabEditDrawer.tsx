@@ -593,7 +593,8 @@ export function AddTabPickerDrawer({
 
 function previewPosterSrc(item: LibraryTabPreviewItem): string | undefined {
   if (item.poster) return item.poster;
-  const pluginArt = item.art?.find((a) => a.role === "poster")?.url ?? item.art?.[0]?.url;
+  const art = item.art?.find((a) => a.role === "poster") ?? item.art?.[0];
+  const pluginArt = art?.proxyUrl ?? art?.url;
   if (pluginArt) return pluginArt;
   return titlePosterURL(item, 185);
 }

@@ -132,11 +132,20 @@ func (p *torBox) acquireFromZip(
 	mediaCtx := withMediaOrigin(inspectCtx, p.mediaOrigin, dl.URL)
 	mediaCtx = withProviderProxyDNS(mediaCtx, providerIssuedURL(p, dl.URL), dl.URL)
 	hc := p.opts.MediaHTTPClient
+	budget, now := &p.mediaBudget, p.opts.Now
+	var sent func(*http.Request)
+	atConnection := p.defaultMediaClient
+	if req.mediaEngine != nil {
+		budget, now = &req.mediaEngine.torBoxMedia, req.mediaEngine.now
+		sent = req.mediaEngine.noteMediaRequest
+	}
 	if req.mediaEngine != nil && p.defaultMediaClient {
 		mediaCtx = context.WithValue(req.mediaEngine.providerMediaContext(mediaCtx, req.mediaAccount, dl.URL), archiveMediaEngineKey{}, req.mediaEngine)
 		hc = req.mediaEngine.hc
+		atConnection = req.mediaEngine.ownedPrimary
 	}
-	zr, err := newHTTPZipReaderAt(mediaCtx, hc, dl.URL, outer.Size)
+	mediaCtx = context.WithValue(core.WithPlaybackProbe(mediaCtx), fetchModeKey{}, fetchEdgeProbe)
+	zr, err := newHTTPZipReaderAt(mediaCtx, budget.client(hc, now, atConnection, sent), dl.URL, outer.Size)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
@@ -382,7 +391,6 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	}
 	ctx := r.ctx
 	if engine, _ := ctx.Value(archiveMediaEngineKey{}).(*Engine); engine != nil {
-		ctx = core.WithPlaybackProbe(ctx)
 		done, err := engine.admitProviderRequest(ctx)
 		if err != nil {
 			return 0, "", nil, err
@@ -396,6 +404,10 @@ func (r *httpZipReaderAt) fetchRange(start, end int64) (int, string, []byte, err
 	req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", start, end))
 	req.Header.Set("User-Agent", httpclient.UserAgent())
 	resp, err := r.hc.Do(req)
+	var hostThrottle *torBoxHostThrottle
+	if errors.As(err, &hostThrottle) {
+		return http.StatusTooManyRequests, "", nil, hostThrottle
+	}
 	if errors.Is(err, ErrProviderMediaRefused) {
 		return 0, "", nil, err
 	}

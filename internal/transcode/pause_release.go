@@ -22,16 +22,36 @@ func (s *Session) releasePausedResources(now time.Time, after time.Duration) {
 	if !s.encoder.encoding.Load() && s.encoder.runs.Load() == 0 {
 		return
 	}
+	s.releasePausedRunLocked("long player pause")
+	s.log.Info("releasing encoder after long player pause")
+}
+
+// A reopened DASH tab can ask for init and a few media segments before
+// reporting that it is paused. Keep those files and release the producer
+// once its requests drain. A later media GET can restart on the same MPD.
+func (s *Session) releasePausedDASHOpeningLocked() bool {
+	if s.dash == nil || s.dash.pms || s.dash.played || s.startupSegment == 0 ||
+		s.liveInput || s.archiveInput || s.info.Duration <= 0 || s.pausedAt.Load() == 0 ||
+		s.closed || s.stoppedAt.Load() != 0 || s.pauseReleased || s.pendingStart ||
+		s.encoder == nil || s.encoder.isSealed() || s.cur == nil || s.cur.finished || s.cur.stopped ||
+		s.cur.produced == 0 || s.mediaReads.Load() != 0 || s.subtitleDemandLocked(s.cur.track) >= 0 {
+		return false
+	}
+	s.releasePausedRunLocked("paused DASH opening")
+	s.log.Info("releasing encoder after paused DASH opening")
+	return true
+}
+
+func (s *Session) releasePausedRunLocked(reason string) {
 	s.pauseRunLocked()
 	s.resumeAt = -1
 	// A segment already waiting when release begins cannot wake the run.
 	// A player that needs more data retries through the original media URL.
 	s.movedBy = s.reqSeq + 1
 	s.runSeq++
-	s.stopRunForLocked("long player pause")
+	s.stopRunForLocked(reason)
 	s.releaseContinuationLocked()
 	s.broadcastLocked()
-	s.log.Info("releasing encoder after long player pause")
 }
 
 func (s *Session) pauseRunLocked() {

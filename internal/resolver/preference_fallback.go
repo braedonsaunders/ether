@@ -16,7 +16,7 @@ func (s *Service) RecordPreferenceFallback(ctx context.Context, req core.Resolve
 	if req.Title == nil {
 		return
 	}
-	tr := Trace{At: s.now(), TitleKey: req.Title.Key, TitleName: consoleTitleName(req.Title), Winner: played, Chooser: chooserAuto,
+	tr := Trace{At: s.now(), TitleKey: req.Title.Key, ShowKey: req.Title.EpisodeShowKey(), TitleName: consoleTitleName(req.Title), Winner: played, Chooser: chooserAuto,
 		Downgrade: fmt.Sprintf("Picked version %s is using Auto: %s; retry after %s", req.Prefer, reason, retry)}
 	// Error is surfaced by the history list; Downgrade retains the explanation
 	// in the detailed decision, including successful automatic playback.

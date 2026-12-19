@@ -36,6 +36,8 @@ func OptionalCallPath(path string) bool {
 // the plugin's granted deadline and the caller's remaining time.
 const CacheHintSearchDeadline = 2 * time.Second
 
+const sourceSearchDeadline = 10 * time.Second
+
 // IsSourceSearchPath identifies a stream_source plugin's category search,
 // release file listing and NZB retrieval routes.
 func IsSourceSearchPath(path string) bool {
@@ -161,12 +163,15 @@ func DeadlineFor(path string) time.Duration {
 		// health effect (OptionalCallPath). A search-time ask may take up
 		// to CacheHintSearchDeadline (Request.CacheHintSearch).
 		return 500 * time.Millisecond
-	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
+	case strings.HasPrefix(p, "/ether/open"):
 		return 3 * time.Second
+	case strings.HasPrefix(p, "/stream/"):
+		// Stream lookups can search providers live within the caller's deadline.
+		return sourceSearchDeadline
 	case IsSourceSearchPath(p):
 		// A category search, file listing or NZB retrieval may ask the plugin's tracker
 		// or engine live; the caller's search deadline still bounds it.
-		return 10 * time.Second
+		return sourceSearchDeadline
 	case strings.HasPrefix(p, "/ether/tool"):
 		return 15 * time.Second
 	case strings.HasPrefix(p, "/ether/job"):

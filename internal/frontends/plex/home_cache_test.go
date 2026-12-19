@@ -3,6 +3,8 @@ package plex
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +13,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 // buildCountingRecommender titles its first row with the build number, so a
@@ -123,5 +127,113 @@ func TestHomeCacheRevisionContract(t *testing.T) {
 	setRev(restricted.ID, func(r *experience.HomeRevision) { r.Policy++ })
 	if home("kid-token", "kid-tv") == kid {
 		t.Fatal("a restricted viewer was served a screen from before a policy change")
+	}
+}
+
+// elapsedHomeBudget gives the response timer an elapsed deadline without
+// depending on a sleep or canceling the detached build's parent.
+type elapsedHomeBudget struct{ context.Context }
+
+func (elapsedHomeBudget) Deadline() (time.Time, bool) { return time.Unix(1, 0), true }
+
+func TestManagedHomePublishesAfterResponseBudget(t *testing.T) {
+	f := newFixture(func(d *testServerDeps) {
+		d.HomeCache = &testHomeCache{Revision: func(_ context.Context, _ *core.User) (experience.HomeRevision, error) {
+			return experience.HomeRevision{}, nil
+		}}
+	})
+	defer f.srv.Close()
+
+	progress := make(chan struct{})
+	finish := make(chan struct{})
+	release := sync.OnceFunc(func() { close(finish) })
+	defer release()
+	var builds atomic.Int64
+	build := func(ctx context.Context, _ *http.Request) homeBuild {
+		mc := hubContainer()
+		mc.Hub = []model.Hub{{HubIdentifier: "first-row", Title: "First row", Size: 1,
+			Metadata: []model.Metadata{{RatingKey: "1", Title: "First item"}}}}
+		mc.Size = len(mc.Hub)
+		if frontend.FullHomeBuild(ctx) {
+			builds.Add(1)
+			preview := *mc
+			publishHomeRows(ctx, homeBuild{mc: &preview})
+			close(progress)
+			select {
+			case <-ctx.Done():
+				return homeBuild{mc: mc, skipCache: true}
+			case <-finish:
+			}
+			mc.Hub = append(mc.Hub, model.Hub{HubIdentifier: "last-row", Title: "Last row", Size: 1,
+				Metadata: []model.Metadata{{RatingKey: "2", Title: "Last item"}}})
+			mc.Size = len(mc.Hub)
+		}
+		return homeBuild{mc: mc}
+	}
+	request := func(ctx context.Context) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/hubs/promoted", nil)
+		pr := &Request{User: &ownerUser, Format: model.XML}
+		r = r.WithContext(withRequest(ctx, pr))
+		w := httptest.NewRecorder()
+		f.srv.serveManagedHome(w, r, "hubs/promoted", "slow-home", homeStamp{}, "catalogue", frontend.HomeRevision{}, build, false)
+		return w
+	}
+
+	first := request(elapsedHomeBudget{context.Background()})
+	if first.Code != http.StatusOK || first.Header().Get("Cache-Control") != "no-store" || !strings.Contains(first.Body.String(), "first-row") {
+		t.Fatalf("want partial response, got %d %v", first.Code, first.Header())
+	}
+	<-progress
+	during := request(context.Background())
+	if body := during.Body.String(); !strings.Contains(body, "first-row") || strings.Contains(body, "last-row") {
+		t.Fatalf("want the row published so far, got %s", body)
+	}
+	release()
+	f.srv.homeCache().work.Wait()
+
+	after := request(context.Background())
+	if body := after.Body.String(); !strings.Contains(body, "first-row") || !strings.Contains(body, "last-row") || after.Header().Get("Cache-Control") == "no-store" {
+		t.Fatalf("want cached, completed Home, got %v %s", after.Header(), body)
+	}
+	if n := builds.Load(); n != 1 {
+		t.Fatalf("want one build across requests, got %d", n)
+	}
+}
+
+func TestManagedHomeStampsDistinguishContentAndVisibility(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	fresh := frontend.PageFreshness{Config: 1, Layout: 1, LayoutSettings: 1, KindSync: 1}
+	f.srv.mutateHost(func(host *frontend.Host) {
+		host.PageFreshness = func() frontend.PageFreshness { return fresh }
+	})
+	ctx := context.Background()
+	pr := &Request{User: &ownerUser}
+	rev := frontend.HomeRevision{Viewer: "first", ViewerVisibility: "rules"}
+	first, firstSoft := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/promoted", true)
+	firstSection, _ := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/sections/1", true)
+
+	fresh.Layout++
+	fresh.KindSync++
+	rev.Viewer = "content changed"
+	next, nextSoft := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/promoted", true)
+	if !first.matches(next, true) || firstSoft == nextSoft || first.kindSync == next.kindSync {
+		t.Fatalf("expected a stale but reusable Home after content changes: %v %v", first, next)
+	}
+	nextSection, _ := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/sections/1", true)
+	if firstSection.matches(nextSection, true) {
+		t.Fatal("library Recommended must keep its strict stamp")
+	}
+
+	rev.AvailabilityRows = "newly verified title"
+	admitted, _ := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/promoted", true)
+	if next.matches(admitted, true) {
+		t.Fatal("newly available titles must invalidate the stored Home")
+	}
+
+	rev.ViewerVisibility = "new rules"
+	changed, _ := f.srv.homeResponseStamps(ctx, pr, rev, "hubs/promoted", true)
+	if admitted.matches(changed, true) {
+		t.Fatal("new visibility rules must invalidate the stored Home")
 	}
 }

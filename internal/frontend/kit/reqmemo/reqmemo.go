@@ -25,6 +25,22 @@ type entry struct {
 }
 
 type memoKey struct{}
+type pageSnapshotKey struct{}
+
+// WithPageSnapshot retains memoized values through a bounded page render,
+// including deferred painters. Ordinary request memos still expire on streams.
+func WithPageSnapshot(ctx context.Context) context.Context {
+	if !Active(ctx) {
+		ctx = With(ctx)
+	}
+	return context.WithValue(ctx, pageSnapshotKey{}, true)
+}
+
+// PageSnapshot reports whether ctx is rendering a bounded page.
+func PageSnapshot(ctx context.Context) bool {
+	on, _ := ctx.Value(pageSnapshotKey{}).(bool)
+	return on
+}
 
 type memo struct {
 	mu sync.Mutex
@@ -62,7 +78,7 @@ func Lookup[T any](ctx context.Context, key string) (T, bool) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.m[key]; ok && time.Since(e.at) < ttl {
+	if e, ok := m.m[key]; ok && (PageSnapshot(ctx) || time.Since(e.at) < ttl) {
 		return e.v.(T), true
 	}
 	return zero, false
@@ -77,7 +93,7 @@ func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, erro
 		return load()
 	}
 	m.mu.Lock()
-	if e, ok := m.m[key]; ok && time.Since(e.at) < ttl {
+	if e, ok := m.m[key]; ok && (PageSnapshot(ctx) || time.Since(e.at) < ttl) {
 		m.mu.Unlock()
 		return e.v.(T), nil
 	}
@@ -92,6 +108,28 @@ func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, erro
 	}
 	m.mu.Unlock()
 	return v, nil
+}
+
+// Snapshot shares an in-flight load and its result across concurrent painters
+// of a bounded response. The load can use other keys in the same memo.
+func Snapshot[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {
+	m := fromContext(ctx)
+	if m == nil || !PageSnapshot(ctx) {
+		return Do(ctx, key, load)
+	}
+	snapshotKey := key + ":snapshot"
+	m.mu.Lock()
+	var once func() (T, error)
+	if cached, ok := m.m[snapshotKey]; ok {
+		once = cached.v.(func() (T, error))
+	} else {
+		once = sync.OnceValues(load)
+		if len(m.m) < 16384 {
+			m.m[snapshotKey] = entry{v: once, at: time.Now()}
+		}
+	}
+	m.mu.Unlock()
+	return once()
 }
 
 // Forget drops key, for a request that writes what it read.

@@ -93,6 +93,34 @@ func signIn(t *testing.T, h http.Handler, path, body string, header map[string]s
 	return w
 }
 
+func TestRecoveryCSRFChecksActualBody(t *testing.T) {
+	rc := &recovery{}
+	handler := rc.mutating(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+	for _, tc := range []struct {
+		name, body, contentType, header string
+		want                            int
+	}{
+		{"empty stream", "", "", "1", http.StatusNoContent},
+		{"empty without header", "", "", "", http.StatusForbidden},
+		{"non-JSON stream", "x", "text/plain", "1", http.StatusForbidden},
+		{"JSON stream", "{}", "application/json", "1", http.StatusNoContent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(tc.body))
+			r.ContentLength = -1
+			r.Header.Set("Content-Type", tc.contentType)
+			r.Header.Set("X-Ether-Request", tc.header)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, r)
+			if w.Code != tc.want {
+				t.Fatalf("status = %d, want %d", w.Code, tc.want)
+			}
+		})
+	}
+}
+
 // Finding 4: after setup no address gets tokenless restore, the server's
 // own machine included (a same-host reverse proxy would admit anyone).
 func TestRecoveryAfterSetupAlwaysNeedsASignIn(t *testing.T) {

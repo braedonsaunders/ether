@@ -24,13 +24,13 @@ type Local struct {
 	external        *SignInProviders
 	db              *sql.DB
 	verify          func(string, string) bool
-	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string)]
+	onViewerCreated atomic.Pointer[func(viewerID int64, username, role, source string, settings ViewerSettings)]
 	background      *backgroundWrites
 }
 
 // SetOnViewerCreated installs an optional observer invoked after a local viewer
 // or owner account is created or activated.
-func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, source string)) {
+func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, source string, settings ViewerSettings)) {
 	if l == nil {
 		return
 	}
@@ -41,12 +41,12 @@ func (l *Local) SetOnViewerCreated(fn func(viewerID int64, username, role, sourc
 	l.onViewerCreated.Store(&fn)
 }
 
-func (l *Local) emitViewerCreated(viewerID int64, username, role, source string) {
+func (l *Local) emitViewerCreated(viewerID int64, username, role, source string, settings ViewerSettings) {
 	if l == nil {
 		return
 	}
 	if fn := l.onViewerCreated.Load(); fn != nil && *fn != nil {
-		(*fn)(viewerID, username, role, source)
+		(*fn)(viewerID, username, role, source, settings)
 	}
 }
 

@@ -35,7 +35,7 @@ func (v Visibility) VisibleTitles(ctx context.Context, viewer *core.User, titles
 		scope  core.Filter
 		scoped bool
 		titles []core.Title
-		keys   map[core.RatingKey]bool
+		keys   map[core.RatingKey]int
 		rows   []int
 	}
 	var groups []group
@@ -50,22 +50,25 @@ func (v Visibility) VisibleTitles(ctx context.Context, viewer *core.User, titles
 		scope, scoped := core.LibraryVisibilityScope(rowCtx)
 		j := 0
 		for ; j < len(groups); j++ {
-			if groups[j].scoped == scoped && (!scoped || reflect.DeepEqual(groups[j].scope, scope)) {
+			g := &groups[j]
+			if g.scoped != scoped || scoped && !reflect.DeepEqual(g.scope, scope) {
+				continue
+			}
+			// Availability results are keyed by title identity. Keep distinct
+			// projections of that identity in separate batches, and reuse an
+			// exact match without passing a duplicate to the availability source.
+			if at, exists := g.keys[title.Key]; !exists || reflect.DeepEqual(g.titles[at], *title) {
 				break
 			}
 		}
 		if j == len(groups) {
-			groups = append(groups, group{ctx: rowCtx, scope: scope, scoped: scoped, keys: make(map[core.RatingKey]bool)})
+			groups = append(groups, group{ctx: rowCtx, scope: scope, scoped: scoped, keys: make(map[core.RatingKey]int)})
 		}
 		g := &groups[j]
-		// Availability sources can deduplicate by key. A second projection
-		// of that key must still be judged on its own facts.
-		if g.keys[title.Key] {
-			visible[i] = v.Visible(ctx, viewer, title)
-			continue
+		if _, exists := g.keys[title.Key]; !exists {
+			g.keys[title.Key] = len(g.titles)
+			g.titles = append(g.titles, *title)
 		}
-		g.keys[title.Key] = true
-		g.titles = append(g.titles, *title)
 		g.rows = append(g.rows, i)
 		rowContexts[i] = rowCtx
 	}

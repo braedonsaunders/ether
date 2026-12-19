@@ -7,9 +7,9 @@ import (
 // velaOpeningBase changes the base before continuation admission so the first
 // encoder and every advertised alternative share the selected rung's clock.
 func velaOpeningBase(rungs []rung, policy *core.VelaOpeningPolicy) int {
-	best, lowest := -1, -1
+	best, outsideViewport, lowest := -1, -1, -1
 	for i, r := range rungs {
-		if r.outsideRealtimeLadder || r.peakKbps <= 0 || r.width > policy.MaxWidth || r.height > policy.MaxHeight {
+		if r.outsideRealtimeLadder || r.peakKbps <= 0 {
 			continue
 		}
 		if !r.decision.VideoCopy && (lowest < 0 || r.peakKbps < rungs[lowest].peakKbps) {
@@ -19,12 +19,24 @@ func velaOpeningBase(rungs []rung, policy *core.VelaOpeningPolicy) int {
 			(policy.SeedHeight > 0 && (r.height > policy.SeedHeight || r.width > policy.SeedHeight*16/9)) {
 			continue
 		}
+		if r.decision.VideoCopy {
+			return i
+		}
+		if (policy.MaxWidth > 0 && r.width > policy.MaxWidth) || (policy.MaxHeight > 0 && r.height > policy.MaxHeight) {
+			if outsideViewport < 0 || r.peakKbps < rungs[outsideViewport].peakKbps {
+				outsideViewport = i
+			}
+			continue
+		}
 		if best < 0 || betterVelaOpening(r, rungs[best]) {
 			best = i
 		}
 	}
 	if best >= 0 {
 		return best
+	}
+	if outsideViewport >= 0 {
+		return outsideViewport
 	}
 	return lowest
 }

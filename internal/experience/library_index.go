@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 const maxIndexedExclusions = 2000
@@ -97,6 +99,11 @@ func (s *Service) indexedLibraryPage(ctx context.Context, v *core.User, library 
 	} else {
 		checkpoint = s.libraryPageCheckpoint(v, bq)
 		page, err = s.browsePageEnd(ctx, bq, checkpoint, q.SeekOnly)
+		if q.SeekOnly && q.MediaBrowserTypes && errors.Is(err, core.ErrLibraryPageUnavailable) {
+			// Clients can open a cold StartIndex directly. Let SQL find the
+			// ordinal without hydrating any of the preceding titles.
+			page, err = s.d.Browse(ctx, bq)
+		}
 	}
 	if err != nil {
 		return core.Page{}, false, err
@@ -190,15 +197,24 @@ func (s *Service) userStateFilter(ctx context.Context, v *core.User, filter core
 		if s.d.FavoriteTitleKeys == nil || filter.IncludeKeys != nil {
 			return filter, false, false, nil
 		}
-		keys, all, err := s.d.FavoriteTitleKeys(ctx, v, maxIndexedExclusions)
-		if err != nil || !all || len(keys) > maxIndexedExclusions {
+		type favoriteKeys struct {
+			keys []core.RatingKey
+			all  bool
+		}
+		key := fmt.Sprintf("experience:favorite-browse-keys:%p:%d", s, v.ID)
+		candidates, err := reqmemo.Do(ctx, key, func() (favoriteKeys, error) {
+			keys, all, err := s.d.FavoriteTitleKeys(ctx, v, maxIndexedExclusions)
+			return favoriteKeys{keys: keys, all: all}, err
+		})
+		keys := candidates.keys
+		if err != nil || !candidates.all || len(keys) > maxIndexedExclusions {
 			return filter, false, false, err
 		}
 		if *q.Favorite {
 			if len(keys) == 0 {
 				return filter, true, true, nil
 			}
-			filter.IncludeKeys = keys
+			filter.IncludeKeys = slices.Clone(keys)
 		} else {
 			filter.ExcludeKeys = append(filter.ExcludeKeys, keys...)
 		}
@@ -314,6 +330,13 @@ func viewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExclusio
 	if typ == "" && !reflect.DeepEqual(ex.Movie, ex.Television) {
 		return filter, false, false
 	}
+	out, none = applyViewerBrowseFilter(filter, v, ex, typ)
+	return out, true, none
+}
+
+// Typed counts and activity queries bind exclusions through the catalogue's
+// membership predicates, including when the viewer has a large exclusion set.
+func applyViewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExclusions, typ core.MediaType) (core.Filter, bool) {
 	filter.ExcludeKeys = append(append([]core.RatingKey{}, filter.ExcludeKeys...), ex.Keys...)
 	filter.StepAsideProtocol = ex.Availability.StepAsideProtocol
 	filter.StepAsideRevision = ex.Availability.StepAsideRevision
@@ -344,8 +367,7 @@ func viewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExclusio
 	if typ == core.TypeShow || typ == core.TypeSeason || typ == core.TypeEpisode {
 		share = ex.Television
 	}
-	filter, none = MergeShareFilter(filter, share)
-	return filter, true, none
+	return MergeShareFilter(filter, share)
 }
 
 // MergeShareFilter narrows filter by a plex.tv share predicate. Allow lists
@@ -560,20 +582,27 @@ func (s *Service) IndexedLibraryCount(ctx context.Context, viewer *core.Viewer, 
 		if !v.AllowsLibrary(lib.ID) {
 			return 0, nil
 		}
-		target := &Library{ID: int(lib.ID), Name: lib.Name, Type: mt, Virtual: true}
-		switch {
-		case lib.Source == core.LibraryPlugin:
+		switch lib.Source {
+		case core.LibraryPlugin:
 			return s.d.PluginLibraries.Count(ctx, lib)
-		case lib.FolderOnly():
-			total := 0
-			q := frontend.ItemQuery{Filter: s.libraryBrowseFilter(ctx, v, lib, core.Filter{}), Limit: 1}
-			catCtx := core.WithLibraryVisibilityScope(ctx, q.Filter)
-			if page, ok, err := s.indexedLibraryPage(catCtx, v, target, q); err != nil {
-				return 0, err
-			} else if ok {
-				total += page.Total
+		case core.LibraryBuiltin, core.LibraryCatalog, core.LibraryCollection:
+			filter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{})
+			if lib.FolderOnly() {
+				ctx = core.WithLibraryVisibilityScope(ctx, filter)
 			}
-			if s.d.LocalPersonal != nil {
+			var total int
+			types := []core.MediaType{mt}
+			if mt == "" {
+				types = []core.MediaType{core.TypeMovie, core.TypeShow}
+			}
+			for _, typ := range types {
+				count, err := s.countLibraryType(ctx, v, filter, typ)
+				if err != nil {
+					return 0, err
+				}
+				total += count
+			}
+			if lib.FolderOnly() && s.d.LocalPersonal != nil {
 				personalTotal, err := s.d.LocalPersonal.Count(ctx, v, lib)
 				if err != nil {
 					return 0, err
@@ -581,32 +610,6 @@ func (s *Service) IndexedLibraryCount(ctx context.Context, viewer *core.Viewer, 
 				total += personalTotal
 			}
 			return total, nil
-		case lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog:
-			q := frontend.ItemQuery{Filter: s.libraryBrowseFilter(ctx, v, lib, core.Filter{}), Limit: 1}
-			if page, ok, err := s.indexedLibraryPage(ctx, v, target, q); err != nil {
-				return 0, err
-			} else if ok {
-				return page.Total, nil
-			}
-			if len(q.Filter.CatalogueSources) == 0 && len(q.Filter.ExtraRules) == 0 && v.MaxContentRating == "" && s.d.CountBrowsable != nil {
-				return s.d.CountBrowsable(ctx, mt)
-			}
-			return 0, errors.New("experience: indexed library count unavailable")
-		case lib.Source == core.LibraryCollection:
-			q := frontend.ItemQuery{Filter: s.libraryBrowseFilter(ctx, v, lib, core.Filter{}), Limit: 1}
-			if page, ok, err := s.indexedLibraryPage(ctx, v, target, q); err != nil {
-				return 0, err
-			} else if ok {
-				return page.Total, nil
-			}
-			if s.d.Browse == nil {
-				return 0, errors.New("experience: library count unavailable")
-			}
-			page, err := s.collectionLibraryScan(ctx, v, target, q, lib.CollectionID)
-			if err != nil {
-				return 0, err
-			}
-			return page.Total, nil
 		default:
 			if s.d.CountBrowsable == nil {
 				return 0, errors.New("experience: library count unavailable")
@@ -615,4 +618,24 @@ func (s *Service) IndexedLibraryCount(ctx context.Context, viewer *core.Viewer, 
 		}
 	}
 	return s.LibraryCount(ctx, viewer, viewID)
+}
+
+func (s *Service) countLibraryType(ctx context.Context, v *core.User, filter core.Filter, typ core.MediaType) (int, error) {
+	filter.Type = typ
+	if s.d.PageExclusions == nil || s.d.CountLibraryBrowse == nil {
+		return 0, errors.New("experience: indexed library count unavailable")
+	}
+	ex := s.d.PageExclusions(ctx, v, typ)
+	if ex.Err != nil {
+		return 0, ex.Err
+	}
+	filter, none := applyViewerBrowseFilter(filter, v, ex, typ)
+	if none {
+		return 0, nil
+	}
+	total, err := s.d.CountLibraryBrowse(ctx, filter)
+	if err == nil && ex.AvailabilityInSQL && (typ == core.TypeMovie || typ == core.TypeShow) {
+		responseexpiry.ReportAvailabilityScope(ctx)
+	}
+	return total, err
 }

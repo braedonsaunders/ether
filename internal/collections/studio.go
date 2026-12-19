@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The Collection Studio API, used by internal/admin.
@@ -76,6 +77,49 @@ func (s *Service) ListSpecsLight(ctx context.Context) ([]core.CollectionSpec, er
 		}
 	}
 	return out, nil
+}
+
+// AddonImportCounts counts only collections managed by the requested imports.
+// The browse group is written with the spec and has a matching storage index.
+func (s *Service) AddonImportCounts(ctx context.Context, addonIDs []string) (managed, removed map[string]int, err error) {
+	managed, removed = map[string]int{}, map[string]int{}
+	if len(addonIDs) == 0 {
+		return managed, removed, nil
+	}
+	groups := make([]string, len(addonIDs))
+	for i, id := range addonIDs {
+		groups[i] = "addon:" + id
+	}
+	raw, err := json.Marshal(groups)
+	if err != nil {
+		return nil, nil, err
+	}
+	wanted := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		wanted = `SELECT value FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT spec_json FROM collections_specs
+		WHERE browse_group<>'' AND browse_group IN (`+wanted+`)`, string(raw))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var raw []byte
+		if err := rows.Scan(&raw); err != nil {
+			return nil, nil, err
+		}
+		var spec core.CollectionSpec
+		if err := json.Unmarshal(raw, &spec); err != nil || spec.AddonSync == nil {
+			continue
+		}
+		id := spec.AddonSync.AddonID
+		managed[id]++
+		if spec.AddonSync.Removed {
+			removed[id]++
+		}
+	}
+	return managed, removed, rows.Err()
 }
 
 // GetSpec returns one collection by id (number or built-in slug).

@@ -19,9 +19,10 @@ type RowInteractionPolicy struct {
 	ScopeLibrary         func(context.Context, *core.User, string) context.Context
 	Visibility           Visibility
 	Get                  func(context.Context, core.RatingKey) (*core.Title, error)
-	// GetMany supplies the same stored catalogue shows used by AllowEntry.
+	// GetMany supplies the same stored catalogue titles used by AllowEntry.
 	GetScopeTitles      func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	GetMany             func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	PluginTitlesAllowed func(context.Context, *core.User, []core.RatingKey) map[core.RatingKey]bool
 	AllowEntry          func(context.Context, *core.User, string, string) bool
 	CollectionMembers   func(context.Context, *core.User, core.RatingKey, []core.NeutralEntryRef) bool
 	Collections         core.Collections
@@ -70,17 +71,18 @@ type rowInteractionBatchKey struct{}
 
 type rowInteractionPrefetchKey struct{}
 type rowInteractionPrefetch struct {
-	viewer       *core.User
-	cols         map[core.RatingKey]*core.Collection
-	cards        map[core.RatingKey]*core.Collection
-	cardsChecked bool
-	matched      map[core.RatingKey]bool
-	want         map[core.RatingKey][]core.RatingKey
-	checkedCols  map[core.RatingKey]bool
-	channels     map[string]bool
-	playlists    map[core.RatingKey]bool
-	checkedPls   map[core.RatingKey]bool
-	libraryShows map[string]map[core.RatingKey]bool
+	viewer          *core.User
+	cols            map[core.RatingKey]*core.Collection
+	cards           map[core.RatingKey]*core.Collection
+	cardsChecked    bool
+	matched         map[core.RatingKey]bool
+	want            map[core.RatingKey][]core.RatingKey
+	checkedCols     map[core.RatingKey]bool
+	channels        map[string]bool
+	playlists       map[core.RatingKey]bool
+	checkedPls      map[core.RatingKey]bool
+	catalogueTitles map[string]map[core.RatingKey]bool
+	pluginTitles    map[core.RatingKey]bool
 }
 
 // PrepareBatch runs at the start of one fenced IssueBatch pass to batch
@@ -94,7 +96,9 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 	var colKeys, plKeys, cardKeys, scopedKeys []core.RatingKey
 	scoped := p.Visibility.PrepareTitleScope != nil && p.GetScopeTitles != nil && frontend.LibraryRestricted(u)
 	var channelIDs []string
-	showsByView := map[string]map[core.RatingKey]bool{}
+	titlesByView := map[string]map[core.RatingKey]bool{}
+	pluginKeys := map[core.RatingKey]bool{}
+	batchCatalogue := p.GetMany != nil && (p.Visibility.TitleScope == nil || p.Visibility.PrepareTitleScope != nil && !frontend.LibraryRestricted(u))
 	checkedCols := map[core.RatingKey]bool{}
 	want := map[core.RatingKey][]core.RatingKey{}
 	checkedPls := map[core.RatingKey]bool{}
@@ -124,18 +128,39 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 		for _, entry := range imp.Entries {
 			switch frontend.RowEntryKind(entry.Kind) {
 			case frontend.RowEntryTitle:
-				if scoped {
-					if key, err := core.ParseRatingKey(entry.ID); err == nil {
-						scopedKeys = append(scopedKeys, key)
-					}
+				key, err := core.ParseRatingKey(entry.ID)
+				if err != nil {
+					continue
 				}
-				if p.GetMany != nil && (p.Visibility.TitleScope == nil || p.Visibility.PrepareTitleScope != nil && !frontend.LibraryRestricted(u)) && imp.Placement == string(frontend.PlacementLibrary) && !entry.Watchlist {
-					if key, err := core.ParseRatingKey(entry.ID); err == nil && key.Kind() == core.KindShow && !key.Allocated() {
-						if showsByView[imp.ViewID] == nil {
-							showsByView[imp.ViewID] = map[core.RatingKey]bool{}
+				if scoped {
+					scopedKeys = append(scopedKeys, key)
+				}
+				if entry.Watchlist {
+					continue
+				}
+				if p.PluginTitlesAllowed != nil && key.IsPluginKey() {
+					pluginKeys[key] = true
+					continue
+				}
+				if batchCatalogue && !key.Allocated() {
+					view := imp.ViewID
+					switch frontend.Placement(imp.Placement) {
+					case frontend.PlacementHome:
+						view = ""
+						if key.Kind() != core.KindMovie && key.Kind() != core.KindShow {
+							continue
 						}
-						showsByView[imp.ViewID][key] = true
+					case frontend.PlacementLibrary:
+						if view == "" || key.Kind() != core.KindShow {
+							continue
+						}
+					default:
+						continue
 					}
+					if titlesByView[view] == nil {
+						titlesByView[view] = map[core.RatingKey]bool{}
+					}
+					titlesByView[view][key] = true
 				}
 			case frontend.RowEntryCollection:
 				if k, err := core.ParseRatingKey(entry.ID); err == nil {
@@ -160,14 +185,23 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 		ctx = p.Visibility.PrepareTitleScope(ctx, u, items)
 	}
 	pf := rowInteractionPrefetch{viewer: u}
-	if len(showsByView) != 0 {
-		pf.libraryShows = make(map[string]map[core.RatingKey]bool, len(showsByView))
-		for view, showKeys := range showsByView {
-			id, err := strconv.Atoi(view)
-			if err != nil || !SectionAllowed(u, id) {
-				continue
+	if len(pluginKeys) > 0 {
+		keys := make([]core.RatingKey, 0, len(pluginKeys))
+		for key := range pluginKeys {
+			keys = append(keys, key)
+		}
+		pf.pluginTitles = p.PluginTitlesAllowed(ctx, u, keys)
+	}
+	if len(titlesByView) > 0 {
+		pf.catalogueTitles = make(map[string]map[core.RatingKey]bool, len(titlesByView))
+		for view, keys := range titlesByView {
+			if view != "" {
+				id, err := strconv.Atoi(view)
+				if err != nil || !SectionAllowed(u, id) {
+					continue
+				}
 			}
-			pf.libraryShows[view] = p.prepareLibraryShows(ctx, u, view, showKeys)
+			pf.catalogueTitles[view] = p.prepareCatalogueTitles(ctx, u, view, keys)
 		}
 	}
 	if p.ChannelPermissions != nil && len(channelIDs) > 0 {
@@ -197,18 +231,17 @@ func (p RowInteractionPolicy) PrepareBatch(ctx context.Context, u *core.User, su
 			pf.checkedPls = checkedPls
 		}
 	}
-	if pf.checkedCols == nil && pf.checkedPls == nil && pf.channels == nil && !pf.cardsChecked && len(pf.libraryShows) == 0 {
+	if pf.checkedCols == nil && pf.checkedPls == nil && pf.channels == nil && !pf.cardsChecked && len(pf.catalogueTitles) == 0 && len(pf.pluginTitles) == 0 {
 		return ctx
 	}
 	return context.WithValue(ctx, rowInteractionPrefetchKey{}, pf)
 }
 
 // Issuing a page's receipts still applies the current visibility policy.
-// Batch availability for canonical shows from the same library, since an
-// aired-episode check for each show would repeat a query per card.
-func (p RowInteractionPolicy) prepareLibraryShows(ctx context.Context, u *core.User, view string, keys map[core.RatingKey]bool) map[core.RatingKey]bool {
+// Check canonical titles under the same placement and batch their availability.
+func (p RowInteractionPolicy) prepareCatalogueTitles(ctx context.Context, u *core.User, view string, keys map[core.RatingKey]bool) map[core.RatingKey]bool {
 	ctx = core.WithCatalogViewer(ctx, u)
-	if p.ScopeLibrary != nil {
+	if view != "" && p.ScopeLibrary != nil {
 		ctx = p.ScopeLibrary(ctx, u, view)
 	}
 	list := make([]core.RatingKey, 0, len(keys))
@@ -223,9 +256,11 @@ func (p RowInteractionPolicy) prepareLibraryShows(ctx context.Context, u *core.U
 	result := make(map[core.RatingKey]bool, len(titles))
 	for _, key := range list {
 		t, ok := titles[key]
-		if ok && t.Key == key && t.Type == core.TypeShow && t.ShowKey == 0 && p.Visibility.Playable(ctx, u, &t) {
-			eligible = append(eligible, t)
+		if ok && t.Key == key && (t.Type == core.TypeShow || t.Type == core.TypeMovie) && t.ShowKey == 0 {
 			result[key] = false
+			if p.Visibility.Playable(ctx, u, &t) {
+				eligible = append(eligible, t)
+			}
 		}
 	}
 	for _, t := range p.Visibility.Available(ctx, u, eligible) {
@@ -328,14 +363,21 @@ func (p RowInteractionPolicy) allowedImpression(ctx context.Context, u *core.Use
 		if hasPF {
 			switch frontend.RowEntryKind(entry.Kind) {
 			case frontend.RowEntryTitle:
-				if imp.Placement == string(frontend.PlacementLibrary) {
-					if k, err := core.ParseRatingKey(entry.ID); err == nil {
-						if allowed, checked := pf.libraryShows[imp.ViewID][k]; checked {
-							if !allowed {
-								return false
-							}
-							continue
+				if k, err := core.ParseRatingKey(entry.ID); err == nil {
+					allowed, checked := pf.pluginTitles[k]
+					if !checked {
+						switch frontend.Placement(imp.Placement) {
+						case frontend.PlacementHome:
+							allowed, checked = pf.catalogueTitles[""][k]
+						case frontend.PlacementLibrary:
+							allowed, checked = pf.catalogueTitles[imp.ViewID][k]
 						}
+					}
+					if checked {
+						if !allowed {
+							return false
+						}
+						continue
 					}
 				}
 			case frontend.RowEntryLiveChannel:

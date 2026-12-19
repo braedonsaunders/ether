@@ -1,6 +1,7 @@
 package sessions
 
 import (
+	"context"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -49,6 +50,40 @@ func (b *Broker) velaOpeningPolicy(s *brokerSession, ps *core.PlaySession, hint 
 	return policy
 }
 
+// VelaDirectOpeningFits checks the progressive file against the same delivery
+// budgets used by HLS. A viewport is only an encode selection hint.
+func (b *Broker) VelaDirectOpeningFits(ctx context.Context, access frontend.SessionAccess, id string, hint *frontend.VelaABRHint) bool {
+	s, _, err := b.access(ctx, access, id)
+	if err != nil {
+		return false
+	}
+	ps, ok := b.deps.Playback.Session(s.playID)
+	if !ok || ps == nil {
+		return false
+	}
+	video := ps.Info.Video()
+	if video == nil {
+		return false
+	}
+	if hint == nil {
+		hint = &frontend.VelaABRHint{NetworkClass: "unmetered"}
+	}
+	policy := b.velaOpeningPolicy(s, ps, hint)
+	if s.caps.Remote && policy.SeedHeight > 0 && core.ResolutionTier(video.Width, video.Height) == 2160 {
+		return false
+	}
+	// Match the LAN copy policy. With no client hint, use a measured route
+	// if available and otherwise keep the client's ordinary transport choice.
+	if hint.EstimateSource == "" || !s.caps.Remote && hint.NetworkClass != "metered" {
+		if policy.RouteKbps == 0 && policy.SustainableKbps == 0 {
+			return true
+		}
+		policy.Uncertain = false
+	}
+	peak := transcode.HLSCopyPeakKbps(ps.Info, 0)
+	return !policy.Uncertain && peak > 0 && policy.Fits(peak)
+}
+
 func (b *Broker) noteVelaDelivery(key velaDeliveryKey, kbps int) {
 	now := b.deps.Now()
 	b.mu.Lock()
@@ -78,32 +113,39 @@ func (b *Broker) velaOpeningSet(ps *core.PlaySession, s *brokerSession, request 
 	policy := b.velaOpeningPolicy(s, ps, hint)
 	request.VelaOpening = policy
 
-	// The viewport limits Auto. Explicit quality and original paths use the
-	// original session policy when requested.
-	viewport := *s
-	viewport.opts.MaxWidth = stricterLimit(s.opts.MaxWidth, hint.Viewport.Width)
-	viewport.opts.MaxHeight = stricterLimit(s.opts.MaxHeight, hint.Viewport.Height)
-	w, h := transcode.HLSVideoSize(ps.Info, dec)
+	// A viewport influences the opening encode selection. The ladder still
+	// includes policy-eligible renditions at the source size.
+	policy.MaxWidth, policy.MaxHeight = hint.Viewport.Width, hint.Viewport.Height
 	if dec.VideoCopy {
 		peak := transcode.VerifiedCopyPeakKbps(ps.Info, request.SegmentDuration)
-		if policy.Uncertain || peak <= 0 || !policy.Fits(peak) ||
-			(hardCap > 0 && peak > hardCap) || w > viewport.opts.MaxWidth || h > viewport.opts.MaxHeight {
-			if encoded, ok := b.budgetedHLSEncode(ps, &viewport, dec, hardCap); ok {
+		if !s.caps.Remote && hint.NetworkClass != "metered" {
+			// When the switching clock is unverified, keep the original
+			// on a standalone copy timeline with separate fixed choices.
+			copyPeak := transcode.HLSCopyPeakKbps(ps.Info, request.SegmentDuration)
+			if peak <= 0 && (policy.RouteKbps == 0 && policy.SustainableKbps == 0 || copyPeak > 0 && policy.Fits(copyPeak)) &&
+				(hardCap == 0 || copyPeak > 0 && copyPeak <= hardCap) {
+				request.VelaOpening = nil
+				return dec, nil, nil, "local_video_copy"
+			}
+			// A capable LAN client can start with a verified copy clock
+			// before it has any delivery history.
+			policy.Uncertain, policy.SeedHeight = false, 0
+		}
+		if policy.Uncertain || peak <= 0 || !policy.Fits(peak) || (hardCap > 0 && peak > hardCap) {
+			if encoded, ok := b.budgetedHLSEncode(ps, s, dec, hardCap); ok {
+				if peak > 0 && (hardCap == 0 || peak <= hardCap) {
+					encoded.ClientOpeningCopyKbps = peak
+				}
 				dec = encoded
 			} else {
 				return dec, nil, nil, "bitrate_limit"
 			}
 		}
 	}
-	w, h = transcode.HLSVideoSize(ps.Info, dec)
-	if !dec.VideoCopy && (w > viewport.opts.MaxWidth || h > viewport.opts.MaxHeight) {
-		if encoded, ok := b.budgetedHLSEncode(ps, &viewport, dec, hardCap); ok {
-			dec = encoded
-		}
-	}
-	policy.MaxWidth, policy.MaxHeight = viewport.opts.MaxWidth, viewport.opts.MaxHeight
 	if !dec.VideoCopy {
-		dec = b.adaptiveVideoDecision(ps, &viewport, dec)
+		copyPeak := dec.ClientOpeningCopyKbps
+		dec = b.adaptiveVideoDecision(ps, s, dec)
+		dec.ClientOpeningCopyKbps = copyPeak
 	}
-	return b.adaptiveVariants(ps, &viewport, dec, hardCap)
+	return b.adaptiveVariants(ps, s, dec, hardCap)
 }

@@ -160,31 +160,10 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 		id = frontend.CatchUpEpisodeID(fmt.Sprintf("%s-%d", channel, start.UnixMilli()))
 	}
 	_, groupKind := frontend.CatchUpGUIDGroup(id)
-	if req, ok := frontend.CatchUpEpisodeRequest(id); ok {
-		ctx, policy, err := s.withPolicy(ctx, u)
+	if _, ok := frontend.CatchUpEpisodeRequest(id); ok {
+		ctx, p, err := s.catchUpAiring(ctx, u, id)
 		if err != nil {
 			return frontend.CatchUpItem{}, err
-		}
-		if policy.Disabled {
-			return frontend.CatchUpItem{}, core.ErrNotFound
-		}
-		ch, err := s.Channel(ctx, req.ChannelID)
-		if err != nil {
-			return frontend.CatchUpItem{}, err
-		}
-		stamp, _ := strconv.ParseInt(strings.TrimPrefix(req.ProgrammeID, ch.ID+"-"), 10, 64)
-		now := s.clockNow()
-		if ch.ArchiveDays() <= 0 || time.UnixMilli(stamp).Before(now.Add(-time.Duration(ch.ArchiveDays())*24*time.Hour)) ||
-			!s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
-			return frontend.CatchUpItem{}, core.ErrNotFound
-		}
-		p, found, err := s.programmeAt(ctx, ch, time.UnixMilli(stamp))
-		if err != nil {
-			return frontend.CatchUpItem{}, err
-		}
-		eligible, _ := frontend.ArchiveFlags(ch.ArchiveDays(), p.Start, p.End, now)
-		if !found || p.ID != req.ProgrammeID || !eligible || !s.allowedProgramme(ctx, u, ch, &p) {
-			return frontend.CatchUpItem{}, core.ErrNotFound
 		}
 		item := []frontend.CatchUpItem{catchUpLibraryItem(p, frontend.TypeEpisode)}
 		if err := s.fillCatchUpWatch(ctx, u, item, nil); err != nil {
@@ -203,6 +182,46 @@ func (h liveTVHost) CatchUpItem(ctx context.Context, u *frontend.Viewer, id stri
 		return frontend.CatchUpItem{}, core.ErrNotFound
 	}
 	return page.Items[0], nil
+}
+
+// CatchUpAiringForArtwork resolves an archive airing under current viewer policy
+// without loading watch state. It retains the guide source used for image fetches.
+func (s *Service) CatchUpAiringForArtwork(ctx context.Context, u *core.User, id string) (Programme, error) {
+	_, p, err := s.catchUpAiring(ctx, u, id)
+	return p, err
+}
+
+func (s *Service) catchUpAiring(ctx context.Context, u *core.User, id string) (context.Context, Programme, error) {
+	req, ok := frontend.CatchUpEpisodeRequest(id)
+	if !ok {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	ctx, policy, err := s.withPolicy(ctx, u)
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	if policy.Disabled {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	ch, err := s.Channel(ctx, req.ChannelID)
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	stamp, _ := strconv.ParseInt(strings.TrimPrefix(req.ProgrammeID, ch.ID+"-"), 10, 64)
+	now := s.clockNow()
+	if ch.ArchiveDays() <= 0 || time.UnixMilli(stamp).Before(now.Add(-time.Duration(ch.ArchiveDays())*24*time.Hour)) ||
+		!s.allowedWithLookup(ctx, u, ch, nil, nil, false) {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	p, found, err := s.programmeAt(ctx, ch, time.UnixMilli(stamp))
+	if err != nil {
+		return ctx, Programme{}, err
+	}
+	eligible, _ := frontend.ArchiveFlags(ch.ArchiveDays(), p.Start, p.End, now)
+	if !found || p.ID != req.ProgrammeID || !eligible || !s.allowedProgramme(ctx, u, ch, &p) {
+		return ctx, Programme{}, core.ErrNotFound
+	}
+	return ctx, p, nil
 }
 
 func (h liveTVHost) CatchUpItems(ctx context.Context, u *frontend.Viewer, q frontend.CatchUpQuery) (frontend.CatchUpPage, error) {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/yenc"
 )
 
@@ -186,8 +187,7 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	defer cancel()
 	dial := o.DialContext
 	if dial == nil {
-		d := &net.Dialer{KeepAlive: 30 * time.Second}
-		dial = d.DialContext
+		dial = egress.Dial
 	}
 	// The address planner behind DialContext may already have tried IPv4
 	// addresses during the "tcp" dial; remember them so the fallback does

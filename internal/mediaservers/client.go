@@ -177,7 +177,7 @@ func (s *Service) page(ctx context.Context, protocol core.Protocol, base string,
 		}
 		return out, nil
 	}
-	q := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Movie,Series,Episode"}, "Fields": {"ProviderIds"},
+	q := url.Values{"Recursive": {"true"}, "IncludeItemTypes": {"Movie,Series,Episode"}, "CollapseBoxSetItems": {"false"}, "Fields": {"ProviderIds"},
 		"StartIndex": {number(offset)}, "Limit": {number(limit)}, "EnableImages": {"false"}, "EnableUserData": {"false"},
 		"EnableTotalRecordCount": {"true"}, "SortBy": {"DateCreated,SortName"}, "SortOrder": {"Ascending"}}
 	var response struct {
@@ -205,7 +205,8 @@ func (s *Service) page(ctx context.Context, protocol core.Protocol, base string,
 			return itemPage{}, ErrConnection
 		}
 		out.rawIDs = append(out.rawIDs, v.ID)
-		if strings.EqualFold(v.LocationType, "Virtual") {
+		// Skipped entries still count toward the server's paging offsets.
+		if strings.EqualFold(v.Type, "BoxSet") || strings.EqualFold(v.LocationType, "Virtual") {
 			continue
 		}
 		item := remoteItem{ID: v.ID, Kind: strings.ToLower(v.Type), Series: v.SeriesID, Season: coordinate(v.ParentIndexNumber), Episode: coordinate(v.IndexNumber), End: coordinate(v.IndexNumberEnd)}

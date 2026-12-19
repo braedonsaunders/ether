@@ -221,7 +221,7 @@ func (e *Engine) trackProgress(ctx context.Context, ev state.Event) {
 		var keys []core.RatingKey
 		if !ev.Offline && o.Surface != "stremio" && o.Surface != "xtream" {
 			keys = attributionKeys(ev.Key)
-			e.flushAttribution(ctx)
+			e.flushAttribution(ctx, ev.UserID)
 		}
 		e.mu.Lock()
 		hc, ok := e.lastCtx[ev.UserID]
@@ -289,7 +289,7 @@ func (e *Engine) ObserveDeliveredPlay(id string, viewer int64, key core.RatingKe
 }
 
 func (e *Engine) trackDeliveredPlay(ctx context.Context, play deliveredPlay) {
-	e.flushAttribution(ctx)
+	e.flushAttribution(ctx, play.viewer)
 	if err := e.store.insertDeliveredPlay(ctx, play); err != nil {
 		e.log.Warn("personalize: recording delivered play failed", "err", err)
 	}
@@ -302,11 +302,11 @@ func attributionKeys(key core.RatingKey) []core.RatingKey {
 	return []core.RatingKey{key}
 }
 
-func (e *Engine) flushAttribution(ctx context.Context) {
+func (e *Engine) flushAttribution(ctx context.Context, viewer int64) {
 	// Make sure the impressions served just before this play are on disk.
 	fctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	e.rec.flush(fctx)
+	e.rec.flushViewer(fctx, viewer)
 }
 
 // scheduleRebuild rebuilds a viewer's model shortly after their state
@@ -318,10 +318,14 @@ func (e *Engine) scheduleRebuild(userID int64) {
 		return
 	}
 	if t, ok := e.debounce[userID]; ok {
-		t.Reset(e.opts.RebuildDebounce)
+		if t.Stop() {
+			t.Reset(e.opts.RebuildDebounce)
+		}
 		return
 	}
+	e.work.Add()
 	e.debounce[userID] = time.AfterFunc(e.opts.RebuildDebounce, func() {
+		defer e.work.Done()
 		e.mu.Lock()
 		delete(e.debounce, userID)
 		e.mu.Unlock()

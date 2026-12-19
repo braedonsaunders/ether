@@ -47,7 +47,7 @@ func (r playSnapshot) historyPlay() Play {
 		Decision: string(p.Decision), ClientProtocol: p.Client.Protocol, DeliveryKind: sessionDeliveryKind(p), TranscodeNodeID: p.TranscodeNodeID, Started: start.Unix(), Updated: r.at.Unix(),
 		Bytes: p.BytesServed, DurationMS: p.Info.Duration.Milliseconds(), Completed: r.completed,
 		Failovers: p.Failovers, Error: r.problem, ReleaseID: r.releaseID, ReleaseName: r.measure.release,
-		AudioEffects: p.AudioEffects, QualityFallback: p.QualityFallback, Screen: p.Screen, ChannelID: r.channelID, ChannelName: r.channelName,
+		AudioEffects: p.AudioEffects, ReasonKind: r.measure.reasonKind, QualityFallback: p.QualityFallback, Screen: p.Screen, ChannelID: r.channelID, ChannelName: r.channelName,
 		ChannelNumber: r.channelNumber, LiveSourceName: r.liveSourceName,
 		LiveLoginLabel: r.liveLoginLabel, LiveLoginNumber: r.liveLoginNumber,
 	}

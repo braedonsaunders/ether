@@ -1008,6 +1008,18 @@ func (p *Partial) Discard() error {
 	return nil
 }
 
+// CompletedReader reads a fully downloaded partial without publishing it.
+// The caller must keep the partial open and must not write to it while reading.
+func (p *Partial) CompletedReader() (*io.SectionReader, error) {
+	if p.closed || p.committed || p.discarded {
+		return nil, ErrClosed
+	}
+	if p.f == nil || p.size != p.meta.ContentLength {
+		return nil, errors.New("blobcache: partial size does not match expected length")
+	}
+	return io.NewSectionReader(p.f, 0, p.size), nil
+}
+
 // Commit hashes the completed partial file in one pass, atomically promotes it
 // into the readable blob cache under key, removes the partial metadata, sweeps
 // if over quota, and returns its blob reference and digests.

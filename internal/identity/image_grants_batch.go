@@ -14,7 +14,15 @@ const maxImageBatchInput = 256
 // IssueBatch returns at most one primary descriptor of each requested kind per
 // visible item using the unified stateless HMAC scheme, writing zero rows.
 func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBatchRequest) ([]frontend.ImageBatchItem, error) {
-	if len(req.Items) > maxImageBatchInput || len(req.Kinds) > 6 {
+	return s.issuePrimaryImages(ctx, req, false)
+}
+
+func (s *ImageGrantService) IssueCatalogPage(ctx context.Context, req frontend.ImageBatchRequest) ([]frontend.ImageBatchItem, error) {
+	return s.issuePrimaryImages(ctx, req, true)
+}
+
+func (s *ImageGrantService) issuePrimaryImages(ctx context.Context, req frontend.ImageBatchRequest, catalogPage bool) ([]frontend.ImageBatchItem, error) {
+	if len(req.Kinds) > 6 || (!catalogPage && len(req.Items) > maxImageBatchInput) {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	keys := make([]core.RatingKey, 0, len(req.Items))
@@ -28,7 +36,7 @@ func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBa
 			keys = append(keys, key)
 		}
 	}
-	if len(keys) > maxImageBatchItems {
+	if !catalogPage && len(keys) > maxImageBatchItems {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	kinds := req.Kinds
@@ -114,3 +122,4 @@ func (s *ImageGrantService) IssueBatch(ctx context.Context, req frontend.ImageBa
 }
 
 var _ frontend.ImageGrantBatch = (*ImageGrantService)(nil)
+var _ frontend.ImageGrantCatalogPage = (*ImageGrantService)(nil)

@@ -64,6 +64,7 @@ func (e *Engine) queueModel(userID int64, fresh, dirty bool) *flight {
 		return completedModelFlight
 	}
 	f := &flight{done: make(chan struct{}), fresh: fresh}
+	e.work.Add()
 	e.flights[userID] = f
 	e.mu.Unlock()
 	select {
@@ -88,6 +89,7 @@ func (e *Engine) finish(userID int64) {
 	e.mu.Unlock()
 	if f != nil {
 		close(f.done)
+		e.work.Done()
 	}
 }
 
@@ -142,6 +144,7 @@ func (e *Engine) worker(ctx context.Context) {
 				if !again {
 					if f != nil {
 						close(f.done)
+						e.work.Done()
 					}
 					break
 				}
@@ -210,13 +213,9 @@ func (e *Engine) buildAndStore(ctx context.Context, userID int64) (*userModel, e
 	if e.opts.OnBuilt != nil && userID != genericID {
 		e.mu.Lock()
 		if !e.closed {
-			e.buildCallbacks++
+			e.work.Add()
 			e.wg.Go(func() {
-				defer func() {
-					e.mu.Lock()
-					e.buildCallbacks--
-					e.mu.Unlock()
-				}()
+				defer e.work.Done()
 				e.opts.OnBuilt(userID)
 			})
 		}
@@ -588,9 +587,27 @@ func (e *Engine) Rebuild(ctx context.Context, user *core.User) error {
 	return err
 }
 
-// scheduler keeps active viewers' models fresh and applies retention.
+// scheduler keeps viewer models and statistics fresh and applies retention.
 func (e *Engine) scheduler(ctx context.Context) {
 	defer e.wg.Done()
+	if e.opts.Ready != nil {
+		select {
+		case <-e.opts.Ready:
+		case <-ctx.Done():
+			return
+		}
+	}
+	refreshStats := func() {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := e.refreshViewerStats(ctx); err != nil && ctx.Err() == nil {
+			e.log.Warn("refresh viewer statistics", "err", err)
+		}
+	}
+	deadline := schedule.New(e.now(), e.opts.RefreshEvery)
+	refreshStats()
+
 	lastPurge := time.Time{}
 	tick := func() {
 		e.refreshActive(ctx)
@@ -602,9 +619,31 @@ func (e *Engine) scheduler(ctx context.Context) {
 				e.log.Info("personalize: retention removed old rows", "rows", n)
 			}
 		}
+		refreshStats()
 	}
-	for schedule.Wait(ctx, e.now, e.opts.RefreshEvery) {
-		tick()
+
+	wake := e.viewerStatsWake
+	timer := time.NewTimer(min(deadline.Remaining(e.now()), schedule.MaxWait))
+	defer timer.Stop()
+	for ctx.Err() == nil {
+		select {
+		case <-ctx.Done():
+			return
+		case <-wake:
+			wake = nil
+			e.viewerStatsMu.RLock()
+			cold := e.viewerStats == nil
+			e.viewerStatsMu.RUnlock()
+			if cold {
+				refreshStats()
+			}
+		case <-timer.C:
+			if ctx.Err() == nil && deadline.Remaining(e.now()) == 0 {
+				tick()
+				deadline = schedule.New(e.now(), e.opts.RefreshEvery)
+			}
+			timer.Reset(min(deadline.Remaining(e.now()), schedule.MaxWait))
+		}
 	}
 }
 
@@ -1366,7 +1405,11 @@ func (e *Engine) ownerRows(ctx context.Context, user *core.User, hc core.HubCont
 		ent.loading = true
 		ent.done = make(chan struct{})
 		u, loading := *user, ent
-		e.wg.Go(func() { e.fetchOwnerRows(key, goodPrefix, &u, hc, loading, placed, requests) })
+		e.work.Add()
+		e.wg.Go(func() {
+			defer e.work.Done()
+			e.fetchOwnerRows(key, goodPrefix, &u, hc, loading, placed, requests)
+		})
 	}
 	done, have := ent.done, !ent.at.IsZero()
 	if !have {

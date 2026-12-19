@@ -305,6 +305,12 @@ func (c *Catalog) EditTitle(ctx context.Context, key core.RatingKey, edit TitleE
 			return core.ErrUnsupported
 		}
 		coordinatesChanged = coordinatesChanged || coordinate
+		if field == "runtimeMinutes" {
+			// An owner edit takes over the runtime and its provenance.
+			if _, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET runtime_before_consensus_sec=0 WHERE key=? AND runtime_before_consensus_sec<>0`, key); err != nil {
+				return err
+			}
+		}
 		value, err := encodeTitleEdit(field, raw, manual != "")
 		if err != nil {
 			return err

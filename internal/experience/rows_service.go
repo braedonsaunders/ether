@@ -48,10 +48,15 @@ type RowsService struct {
 }
 
 func NewRowsService(d RowServiceDeps) (*RowsService, error) {
-	if d.Source == nil || d.Active == nil || d.AllowRow == nil || d.AllowEntry == nil || d.Receipts == nil || d.Situation == nil || d.Visibility.GetTitle == nil || d.Visibility.SectionFor == nil {
+	if !d.complete() {
 		return nil, errors.New("experience: incomplete row dependencies")
 	}
 	return &RowsService{d: d}, nil
+}
+
+func (d *RowServiceDeps) complete() bool {
+	return d.Source != nil && d.Active != nil && d.AllowRow != nil && d.AllowEntry != nil &&
+		d.Receipts != nil && d.Situation != nil && d.Visibility.GetTitle != nil && d.Visibility.SectionFor != nil
 }
 
 // Rows filters each tagged entry before limiting and never accepts client-made
@@ -63,7 +68,11 @@ func (s *RowsService) Rows(ctx context.Context, req frontend.RowRequest, protoco
 
 // SnapshotRows builds and authorizes the same ranked rows without issuing
 // impressions; a paged row view issues receipts only for delivered entries.
+// An unavailable snapshot service contributes no rows.
 func (s *RowsService) SnapshotRows(ctx context.Context, req frontend.RowRequest, protocol core.Protocol) ([]frontend.Row, error) {
+	if s == nil || !s.d.complete() {
+		return nil, nil
+	}
 	return s.rows(ctx, req, protocol, false)
 }
 

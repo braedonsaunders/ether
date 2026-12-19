@@ -285,6 +285,17 @@ func Parse(data []byte) (*NZB, error) {
 
 // ParseReader parses an NZB document from r.
 func ParseReader(r io.Reader) (*NZB, error) {
+	return parse(r, false)
+}
+
+// ParseKeepingSparse parses data like Parse but keeps the files whose part
+// tables are too sparse to play (listed in SparseFiles), so a rejected
+// document can be retained. Never plan or open playback from its result.
+func ParseKeepingSparse(data []byte) (*NZB, error) {
+	return parse(bytes.NewReader(data), true)
+}
+
+func parse(r io.Reader, keepSparse bool) (*NZB, error) {
 	dec := xml.NewDecoder(io.LimitReader(r, maxDocumentSize))
 	dec.Strict = false
 	dec.Entity = xml.HTMLEntity
@@ -302,7 +313,7 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		out.Meta[t] = append(out.Meta[t], strings.TrimSpace(m.Value))
 	}
 	for _, xf := range doc.Files {
-		f, corrected, sparse := buildFile(xf)
+		f, corrected, sparse := buildFile(xf, keepSparse)
 		if sparse {
 			out.SparseFiles = append(out.SparseFiles, NameFromSubject(xf.Subject))
 		}
@@ -321,7 +332,9 @@ func ParseReader(r io.Reader) (*NZB, error) {
 		// sizes a per-part table from it (checked once the counts above are settled).
 		if f.ExpectedSegments > len(f.Segments)*2+10 {
 			out.SparseFiles = append(out.SparseFiles, f.Name)
-			continue
+			if !keepSparse {
+				continue
+			}
 		}
 		f.Index = len(kept)
 		kept = append(kept, f)
@@ -350,7 +363,7 @@ func ParseReader(r io.Reader) (*NZB, error) {
 	return out, nil
 }
 
-func buildFile(xf xmlFile) (file *File, correctedNumbers, sparse bool) {
+func buildFile(xf xmlFile, keepSparse bool) (file *File, correctedNumbers, sparse bool) {
 	f := &File{
 		Poster:  strings.TrimSpace(xf.Poster),
 		Subject: strings.TrimSpace(xf.Subject),
@@ -462,7 +475,10 @@ func buildFile(xf xmlFile) (file *File, correctedNumbers, sparse bool) {
 	// A small allowance preserves ordinary incomplete posts without permitting
 	// a single listed article to claim a million missing parts.
 	if len(dedup) == 0 || dedup[len(dedup)-1].Number > len(dedup)*2+10 {
-		return nil, false, true
+		if len(dedup) == 0 || !keepSparse {
+			return nil, false, true
+		}
+		sparse = true
 	}
 	f.Segments = dedup
 
@@ -473,7 +489,7 @@ func buildFile(xf xmlFile) (file *File, correctedNumbers, sparse bool) {
 	f.Info = Classify(f.Name)
 	f.RepairOnly = xf.RepairOnly == "1" && f.Info.Kind == KindPar2 && IsPar2Volume(f.Name)
 	f.Obfuscated = IsObfuscated(f.Name)
-	return f, corrected, false
+	return f, corrected, sparse
 }
 
 // MetaCorrectedSegmentNumbers separates cache slots from the old mixed-base

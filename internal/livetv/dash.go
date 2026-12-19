@@ -68,9 +68,7 @@ func (s *Service) ServeDASH(w http.ResponseWriter, r *http.Request, id string, u
 	})
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != "HEAD" {
-		fmt.Fprint(w, body)
-	}
+	s.writeManifest(w, r, ss, body)
 	return nil
 }
 
@@ -165,9 +163,7 @@ func (s *Service) serveOwnedDASH(w http.ResponseWriter, r *http.Request, ss *ses
 	b.WriteString(`</MPD>`)
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		fmt.Fprint(w, b.String())
-	}
+	s.writeManifest(w, r, ss, b.String())
 	return true
 }
 
@@ -413,8 +409,6 @@ func (s *Service) serveCatchUpDASH(w http.ResponseWriter, r *http.Request, ss *s
 	})
 	w.Header().Set("Content-Type", "application/dash+xml")
 	w.Header().Set("Cache-Control", "no-store")
-	if r.Method != http.MethodHead {
-		_, _ = w.Write([]byte(body))
-	}
+	s.writeManifest(w, r, ss, body)
 	return nil
 }

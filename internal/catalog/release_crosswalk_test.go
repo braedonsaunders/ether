@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -87,6 +88,57 @@ func TestReleaseCrosswalkSameNumbersWithoutSharedEvidence(t *testing.T) {
 	}
 	if n := walk.numbering(core.SearchRequest{Season: 1, Episode: 11}); n.Crosswalk != nil {
 		t.Fatalf("numbering = %+v", n)
+	}
+}
+
+func TestReleaseCrosswalkShiftedDatesInSameSeason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		first      int
+		movedTitle string
+		moved      bool
+	}{
+		{name: "eleven same-number joins outweigh one date-only move", first: 1},
+		{name: "one same-number join ties one date-only move", first: 14, moved: true},
+		{name: "matching title confirms move", first: 1, movedTitle: "Finale", moved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shownDates := []string{"2024-02-12", "2024-02-16", "2024-02-19"}
+			sceneDates := []string{"2024-02-19", "2024-02-23", "2024-02-26"}
+			var shown, scene []core.EpisodeDetail
+			for ep := tc.first; ep <= 17; ep++ {
+				display := core.EpisodeDetail{Season: 1, Episode: ep}
+				aired := display
+				switch {
+				case ep <= 3:
+					display.AirDate, aired.AirDate = "2024-01-02", "2024-01-02"
+				case ep <= 14:
+					date := time.Date(2024, time.January, ep, 0, 0, 0, 0, time.UTC).Format(time.DateOnly)
+					display.AirDate, aired.AirDate = date, date
+				default:
+					display.AirDate, aired.AirDate = shownDates[ep-15], sceneDates[ep-15]
+				}
+				shown, scene = append(shown, display), append(scene, aired)
+			}
+			shown[17-tc.first].Title, scene[15-tc.first].Title = tc.movedTitle, tc.movedTitle
+
+			walk := buildReleaseCrosswalk(shown, scene, true)
+			if walk.Different != tc.moved {
+				t.Fatalf("Different = %v, want %v (episodes: %+v)", walk.Different, tc.moved, walk.Episodes)
+			}
+			if tc.moved {
+				n := walk.numbering(core.SearchRequest{Season: 1, Episode: 17})
+				if !slices.Equal(n.Aliases, []core.EpisodeNumber{{Season: 1, Episode: 15}}) {
+					t.Fatalf("aliases = %v, want S01E15", n.Aliases)
+				}
+				return
+			}
+			for _, row := range walk.Episodes {
+				if row.Scene != row.Number {
+					t.Errorf("episode %v paired with %v", row.Number, row.Scene)
+				}
+			}
+		})
 	}
 }
 

@@ -389,6 +389,17 @@ func (p *plan) rebuildExact(ctx context.Context, v verifier) error {
 			}
 		}
 		if allVerified {
+			// Every header is already read. A plan whose first layout failed
+			// has none to serve from: build it from those facts or reject.
+			if p.lay == nil {
+				l, err := p.buildLocked(1)
+				if err != nil {
+					p.exactErr = err
+					p.mu.Unlock()
+					return err
+				}
+				p.lay = l
+			}
 			p.mu.Unlock()
 			return nil
 		}

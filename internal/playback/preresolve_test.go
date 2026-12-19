@@ -10,6 +10,25 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func TestWarmProbeMissSkipsProfileSelection(t *testing.T) {
+	now := time.Now()
+	m := &Manager{
+		now: func() time.Time { return now },
+		deps: Deps{SelectProfile: func(core.ClientCaps, *core.User, string) core.QualityProfile {
+			t.Fatal("a warm miss consulted the library profile")
+			return core.QualityProfile{}
+		}},
+		warm: map[identity]*warmEntry{
+			{userID: owner.ID, clientID: "another-client", key: core.MovieKey(9999)}: {expires: now.Add(time.Minute)},
+		},
+	}
+	for i := int64(1); i <= 200; i++ {
+		if _, found := m.WarmProbeInfo(owner, defaultCaps("plex-web"), core.MovieKey(i)); found {
+			t.Fatalf("unrelated warm entry matched movie %d", i)
+		}
+	}
+}
+
 func TestPreResolveReusedWithoutLiveSessionOrHistory(t *testing.T) {
 	h := newHarness(t, []*fakeRelease{mkv("r1", 2<<30, 90*time.Minute)}, []string{"r1"})
 	// Keep the first warm in flight while the second asks: the per-user

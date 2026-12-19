@@ -84,8 +84,13 @@ func TestFireTV4KMaxModelDoesNotUsePhoneHeight(t *testing.T) {
 				}
 				r.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.height&value=1080)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
 				limited := ParseRequest(r).ClientCaps(0)
-				if limited.MaxHeight != 1080 || limited.HDR10 {
-					t.Fatalf("explicit constraints lost: %+v", limited)
+				if limited.MaxHeight != 2160 || limited.VideoMaxHeights["hevc"] != 1080 || limited.HDR10 {
+					t.Fatalf("explicit codec constraints lost: %+v", limited)
+				}
+				r.Header.Set("X-Plex-Client-Profile-Extra", "add-limitation(scope=videoCodec&scopeName=*&type=upperBound&name=video.height&value=1080)+add-limitation(scope=videoCodec&scopeName=hevc&type=upperBound&name=video.bitDepth&value=8)")
+				limitedAll := ParseRequest(r).ClientCaps(0)
+				if limitedAll.MaxHeight != 1080 || limitedAll.HDR10 {
+					t.Fatalf("explicit wildcard constraints lost: %+v", limitedAll)
 				}
 				r.Header.Del("X-Plex-Client-Profile-Extra")
 				r.Header.Set("X-Plex-Client-Capabilities", "videoDecoders=h264{resolution:720}")

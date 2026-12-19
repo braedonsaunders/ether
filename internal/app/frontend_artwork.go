@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -45,6 +46,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 	palettes := artworkservice.NewPaletteCache(paletteDB, queue.Submit, now, a.log, func(ctx context.Context, key core.RatingKey, path string) (artworkservice.Palette, error) {
 		return artworkservice.ComputeItemPalette(artwork.CachedArtworkOnly(ctx), images, imageURL, key, path, now(), collectionArt)
 	})
+	palettes.PluginArtwork = a.readPluginArtworkForPlugin
 	visibility := experienceVisibility(a.safety, a.catalog.StoredTitle, func(ctx context.Context, titles []core.Title) []core.Title {
 		if a.availability == nil {
 			return titles
@@ -57,11 +59,13 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 		return a.playback.Sessions()
 	}, []experience.Library{{ID: 1, Type: core.TypeMovie}, {ID: 2, Type: core.TypeShow}})
 	source := &artworkservice.Source{Keep: a.keepArtwork, ManualArtworkDB: a.db, ManualArtworkChanged: a.catalog.CatalogueSourcesChanged, OrderedPosters: func() bool { return len(a.cfg.Read().Posters.Order) > 0 }, OwnerEnabled: func() bool { enabled := a.cfg.Read().Posters.OwnerEnabled; return enabled == nil || *enabled }, PosterGen: func() uint64 { return a.cfg.Read().Posters.Generation }, Assets: &artwork.LocalAssets{}, AssetFolder: func() string { return a.cfg.Read().Posters.AssetFolder }, OwnerDir: filepath.Join(a.opts.DataDir, "artwork", "owner"), Catalog: pluginArtworkTitles{catalog: a.catalog, app: a}, Collections: collections, Playlists: a.playlists, Visibility: visibility, Discovery: a.discoveryFeatures.Frontend(), Images: images, ImageURL: imageURL, Palettes: palettes, Now: now, Raster: artwork.NewSVGRasterizer()}
+	source.PrepareSchedulePolicy = surfaceViewerPolicy{app: a}.PrepareVisibilityEvidence
 	if a.collections != nil {
 		source.CollectionCards = a.collections.CollectionCardHeaders
 	}
 	if a.livetv != nil {
 		source.LiveTV = a.livetv
+		source.GuideArtwork = a.catalog.GuideArtwork
 	}
 	if a.spikeLibrary != nil {
 		source.Catalog, _ = a.spikeLibrary.Catalog().(core.StoredTitleLookup)
@@ -86,6 +90,7 @@ func (a *App) newSharedArtwork(ctx context.Context) (*artworkservice.Source, fun
 	}
 	source.PluginImage = pluginImages{app: a}.AuthorizePluginImage
 	source.PluginArtworkURL = a.readPluginArtworkURL
+	source.PluginItemArtwork = a.readPluginArtworkForPlugin
 	source.ViewerAvatar = func(ctx context.Context, viewer *core.Viewer) ([]byte, string, error) {
 		if viewer != nil && strings.HasPrefix(viewer.Thumb, "/ether/api/profile-photo/") {
 			_, tag, _ := strings.Cut(strings.TrimPrefix(viewer.Thumb, "/ether/api/profile-photo/"), "/")
@@ -253,6 +258,18 @@ func (a *App) readPluginArtworkForPlugin(ctx context.Context, pluginID, rawURL s
 	if err != nil {
 		return nil, "", err
 	}
+	// The app's injected image reader can supply fixture images for unsigned URLs.
+	if a.opts.urlImages != nil && !plugins.HasQuerySecret(rawURL) {
+		u, err := url.Parse(rawURL)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err := authorize(ctx, u); err != nil {
+			return nil, "", err
+		}
+		return a.opts.urlImages.GetUntrustedURL(ctx, rawURL)
+	}
+	ctx = artwork.WithRemoteSource(ctx, pluginID)
 	if plugins.HasQuerySecret(rawURL) {
 		return a.images.GetPluginArtworkURL(ctx, rawURL, scope, authorize, func(base http.RoundTripper) http.RoundTripper {
 			return a.pluginsRT.mgr.QuerySecretTransport(pluginID, base)
@@ -291,6 +308,16 @@ func (a *App) titlePosters() *artwork.Renderer {
 type pluginArtworkTitles struct {
 	catalog core.StoredTitleLookup
 	app     *App
+}
+
+func (p pluginArtworkTitles) StoredShowArtworkParents(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	catalog, ok := p.catalog.(interface {
+		StoredShowArtworkParents(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	})
+	if !ok {
+		return nil, core.ErrNotAvailable
+	}
+	return catalog.StoredShowArtworkParents(ctx, keys)
 }
 
 func (p pluginArtworkTitles) StoredTitle(ctx context.Context, key core.RatingKey) (*core.Title, error) {

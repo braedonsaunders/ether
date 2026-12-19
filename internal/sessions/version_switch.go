@@ -90,9 +90,9 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 		return frontend.PlayPlan{}, core.ErrNotFound
 	}
 
-	h := &versionHandles{db: b.deps.DB, broker: b, protocol: s.public.Protocol}
+	h := b.versionHandles(s.public.Protocol)
 	scope := frontend.VersionScope{Viewer: viewer, Device: s.public.Device, Protocol: s.public.Protocol, Caps: caps}
-	item, targetSelector, err := h.resolveRecord(ctx, scope, versionHandle)
+	item, targetSelector, err := h.resolveItemVersion(ctx, scope, s.public.Item, versionHandle, false)
 	if errors.Is(err, core.ErrNotFound) {
 		if parent, _, lerr := h.lookupRow(ctx, scope, versionHandle); lerr == nil && parent == s.public.Item {
 			return frontend.PlayPlan{}, core.ErrVersionUnavailable
@@ -460,6 +460,7 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	oldHold := live.trickplay
 	stopOld := false
 	if !sameSource {
+		live.startupRetryFailure = nil
 		b.transferPlanSourceLocked(ps.ID)
 		stopOld = b.releaseSessionSourceLocked(oldPlayID)
 		live.trickplay = nil

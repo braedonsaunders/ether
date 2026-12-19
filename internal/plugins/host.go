@@ -507,6 +507,9 @@ type fetchOptions struct {
 	applyHostLimit          bool
 	client                  *http.Client
 	redirectHeaderOrigin    *url.URL
+	// Host-generated If-Range belongs to the resource that supplied it.
+	rangeValidator string
+	rangeSource    string
 }
 
 func validateKeepHeadersOnRedirect(man Manifest, g Grants, raw []string) ([]safefetch.RedirectHeaderPattern, error) {
@@ -636,6 +639,15 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	for k, v := range req.Headers {
 		hr.Header.Set(k, v)
 	}
+	applyRangeValidator := func(target *http.Request) {
+		if opts.rangeValidator == "" {
+			return
+		}
+		target.Header.Del("If-Range")
+		if fetchCacheURLSource(target.URL) == opts.rangeSource {
+			target.Header.Set("If-Range", opts.rangeValidator)
+		}
+	}
 	// Recheck the current grant before every redirect, as well as the SSRF
 	// guard's own redirect policy. A redirect is another network request.
 	// Credentials and caller-supplied headers follow redirects only within the
@@ -687,6 +699,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		// headers using the original origin. Keep the wire headers intact.
 		redirectHeaders.Apply(hr.Clone(ctx))
 	}
+	applyRangeValidator(hr)
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
@@ -717,6 +730,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 			return err
 		}
 		redirectHeaders.Apply(next)
+		applyRangeValidator(next)
 		current, grants, err := h.record(next.Context())
 		if err != nil {
 			return err

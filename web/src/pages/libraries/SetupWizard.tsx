@@ -4,13 +4,14 @@ import { useEffect, useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import { useNavigate } from "react-router-dom";
+import { PairingCodeField, PairingRequests, useConnectApps } from "../../components/AdapterPairing";
 import { CopyButton } from "../../components/CopyButton";
 import { Drawer } from "../../components/Drawer";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { useViewers, viewerName } from "../../components/pickers";
 import { t } from "../../i18n";
 import { useLocale } from "../../i18n/react";
-import { apiFetch, errorMessage } from "../../lib/api";
+import { apiFetch, errorMessage, getToken } from "../../lib/api";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { FolderGrantsPicker } from "../plugins/PermissionSheet";
 import { ActionJobs } from "../plugins/drawer/ActionJobs";
@@ -129,18 +130,20 @@ function SetupSteps({
     return () => pollRequest.current?.abort();
   }, [step?.key]);
   const schema = data.schema ?? {};
-  const { viewers } = useViewers();
+  const { viewers, error: viewersError } = useViewers();
+  const adapter = step?.pairing && "adapter" in step.pairing ? step.pairing.adapter : undefined;
   const searchOptions = usePluginOptions(data.pluginId);
   const { locale } = useLocale();
+  function pairingComplete(key: string, detail?: string) {
+    setPassed((prev) => ({ ...prev, [key]: true }));
+    setDetails((prev) => ({ ...prev, [key]: detail ?? "" }));
+    reload();
+  }
   const pairing = useSetupPairing(
     data.pluginId,
-    step?.pairing ? step.key : undefined,
+    step?.pairing && !adapter ? step.key : undefined,
     locale,
-    (key, detail) => {
-      setPassed((prev) => ({ ...prev, [key]: true }));
-      setDetails((prev) => ({ ...prev, [key]: detail ?? "" }));
-      reload();
-    },
+    pairingComplete,
   );
   const { data: options } = useAsync(
     (signal) => loadPluginStaticOptions(data.pluginId, schema, locale, signal),
@@ -362,7 +365,39 @@ function SetupSteps({
               onCreated={() => setTokenSaved((prev) => ({ ...prev, [step.key]: true }))}
             />
           ) : null}
-          {step.pairing ? (
+          {adapter ? (
+            complete ? (
+              <p role="status" className="text-sm">
+                {t("Device paired")}
+              </p>
+            ) : stepFields.length && !armed[step.key] ? (
+              <Button
+                className="self-start"
+                disabled={busy}
+                onClick={() =>
+                  void run(async () => {
+                    if (await saveFields()) setArmed((prev) => ({ ...prev, [step.key]: true }));
+                  })
+                }
+              >
+                {t("Save")}
+              </Button>
+            ) : viewersError ? (
+              <ErrorPanel error={viewersError} />
+            ) : viewers ? (
+              <SetupAdapterPairing
+                key={step.key}
+                plugin={data.pluginId}
+                step={step.key}
+                adapter={adapter}
+                viewers={viewers}
+                disabled={busy}
+                onPaired={pairingComplete}
+              />
+            ) : (
+              <LoadingRows />
+            )
+          ) : step.pairing ? (
             <SetupPairingPanel state={pairing.state} complete={complete} locale={locale} />
           ) : null}
           {actionReply?.detail ? (
@@ -390,7 +425,7 @@ function SetupSteps({
               {skipButton}
               <div className="ms-auto flex flex-wrap justify-end gap-2">
                 {doneButton}
-                {complete || pairingActive ? (
+                {complete || pairingActive || adapter ? (
                   <Button disabled={busy || !complete} onClick={continueStep}>
                     {step.continueLabel || t("Continue")}
                   </Button>
@@ -481,6 +516,123 @@ function SetupSteps({
           )
         : null}
     </div>
+  );
+}
+
+function SetupAdapterPairing({
+  plugin,
+  step,
+  adapter,
+  viewers,
+  disabled,
+  onPaired,
+}: {
+  plugin: string;
+  step: string;
+  adapter: string;
+  viewers: NonNullable<ReturnType<typeof useViewers>["viewers"]>;
+  disabled: boolean;
+  onPaired: (step: string) => void;
+}) {
+  const [viewer, setViewer] = useState(() => viewers.find((person) => person.isOwner)?.id);
+  const token = getToken();
+  const surface = `plugin:${plugin}:${adapter}`;
+  return (
+    <div className="min-w-0 space-y-3">
+      <Select
+        className="w-full"
+        sheetTitle={t("Choose a viewer")}
+        aria-label={t("Choose a viewer")}
+        disabled={disabled}
+        value={viewer ?? ""}
+        onChange={(event) => setViewer(Number(event.target.value) || undefined)}
+      >
+        <option value="" disabled>
+          {t("Choose a viewer")}
+        </option>
+        {viewers.map((person) => (
+          <option key={person.id} value={person.id}>
+            {viewerName(person)}
+          </option>
+        ))}
+      </Select>
+      {viewer ? (
+        <SetupAdapterPairingSession
+          key={JSON.stringify([viewer, surface, token])}
+          plugin={plugin}
+          step={step}
+          viewer={viewer}
+          token={token}
+          surface={surface}
+          disabled={disabled}
+          onPaired={onPaired}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function SetupAdapterPairingSession({
+  plugin,
+  step,
+  viewer,
+  token,
+  surface,
+  disabled,
+  onPaired,
+}: {
+  plugin: string;
+  step: string;
+  viewer: number;
+  token: string;
+  surface: string;
+  disabled: boolean;
+  onPaired: (step: string) => void;
+}) {
+  const base = `/viewers/${viewer}`;
+  const { adapters, error, loaded, refreshApps } = useConnectApps(base, token, surface);
+  const meta = adapters[surface];
+  const [completionError, setCompletionError] = useState(false);
+  const notifyPaired = useRef(onPaired);
+  notifyPaired.current = onPaired;
+  useEffect(() => {
+    if (!meta?.paired || disabled) return;
+    const controller = new AbortController();
+    void librariesApi
+      .completeAdapterSetupPairing(plugin, step, viewer, controller.signal)
+      .then(({ paired }) => {
+        if (controller.signal.aborted) return;
+        setCompletionError(false);
+        if (paired) notifyPaired.current(step);
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setCompletionError(true);
+      });
+    return () => controller.abort();
+  }, [meta, plugin, step, viewer, disabled]);
+
+  return (
+    <fieldset className="min-w-0 space-y-3" disabled={disabled}>
+      {meta?.pairing && (
+        <>
+          <PairingRequests
+            base={base}
+            surface={surface}
+            token={token}
+            pending={meta.pending}
+            refreshApps={refreshApps}
+          />
+          <PairingCodeField base={base} surface={surface} token={token} showAddress />
+          <p role="status" className="text-sm text-fg-muted">
+            {t("Waiting for a device to connect")}
+          </p>
+        </>
+      )}
+      {!loaded && !error && <LoadingRows />}
+      {(error || completionError || (loaded && !meta?.pairing)) && (
+        <p role="alert">{error || t("The request could not be completed. Try again.")}</p>
+      )}
+    </fieldset>
   );
 }
 

@@ -5,9 +5,11 @@ import (
 	"errors"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
 type usenetRoutingKey struct{}
@@ -17,6 +19,25 @@ type usenetRouting struct {
 	failedPreference, pinStatus          string
 	first                                Trace
 	completedAnimePool                   *[]core.Release
+	discoveryDeadline                    time.Time
+	search                               *usenetSearchHandoff
+	rescue                               *rescueAnswer
+}
+
+type usenetSearchHandoff struct {
+	request  core.SearchRequest
+	results  []core.Release
+	live     *liveSearch
+	first    time.Time
+	coverage *core.SearchCoverage
+	private  []string
+}
+
+func usenetDiscoveryDeadline(ctx context.Context) time.Time {
+	if route, _ := ctx.Value(usenetRoutingKey{}).(*usenetRouting); route != nil {
+		return route.discoveryDeadline
+	}
+	return time.Time{}
 }
 
 func usenetFirstConfigured(cfg config.Resolver) bool {
@@ -72,9 +93,12 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		return s.resolvePass(ctx, req, profile, q, dec, nil)
 	}
 	// A complete Usenet pass can reuse the usual discovery, early validation
-	// and optimistic play paths. The fallback pass can reuse the same search
-	// cache, but only admits sources the first pass did not consider.
+	// and optimistic play paths. The fallback ranks the same discovery
+	// answers under the opposite source filter.
 	route := &usenetRouting{only: cfg.SourceAlwaysFirst, preferLocal: core.IsAutoVersionSelector(req.Prefer)}
+	if !route.only && playbackSearch(ctx) && !core.IsBackgroundCheck(ctx) {
+		route.discoveryDeadline = time.Now().Add(playStartDeadline)
+	}
 	res, err := s.resolvePass(ctx, req, profile, q, dec, route)
 	if res != nil || !route.retry(ctx, err) {
 		return res, err
@@ -91,5 +115,42 @@ func routedReleases(ctx context.Context, releases []core.Release) []core.Release
 	}
 	return slices.DeleteFunc(slices.Clone(expandReleaseFallbacks(releases)), func(rel core.Release) bool {
 		return !route.allows(rel)
+	})
+}
+
+// fallbackHasPlayable ranks the search rows Pass 2 will inherit under its
+// source filter. A torrent must already be ready to stream to save a rescue.
+func (s *Service) fallbackHasPlayable(ctx context.Context, route *usenetRouting, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, rows []core.Release) bool {
+	if route == nil || route.only || route.fallback || req.PreferredOnly || len(rows) == 0 || ctx.Err() != nil {
+		return false
+	}
+	fallback := &usenetRouting{fallback: true, preferLocal: route.preferLocal}
+	ctx = context.WithValue(ctx, usenetRoutingKey{}, fallback)
+	ranked, _, err := s.rankCandidatesLocal(ctx, req, search, profile, rows, nil, "", false)
+	if err != nil {
+		return false
+	}
+	if autoVersion(req.Prefer) {
+		ranked = acceptableVariantAudio(clearIdentityVariants(ranked))
+	}
+	return slices.ContainsFunc(ranked, func(c candidate) bool {
+		switch c.rel.Protocol {
+		case core.ProtocolTorrent:
+			if s.recentlyUncachedTorrent(c.rel) {
+				return false
+			}
+			if c.rel.Private || core.PrivateHashSeen(c.rel.InfoHash) || releaseparse.TorrentNeedsFileCacheConfirmation(c.rel) {
+				// A hash-level cache hit can come from a hint or refer to a different file in a pack.
+				s.route.mu.Lock()
+				signals, ok := s.route.signals.(interface{ KnownCachedRelease(core.Release) bool })
+				s.route.mu.Unlock()
+				return ok && signals.KnownCachedRelease(c.rel)
+			}
+			return c.verified || s.candidateKnownCached(c)
+		case core.ProtocolHTTP:
+			return c.rel.StreamURL != "" && (!c.rel.OpensOnDemand() || s.lateSourceKnownCached(ctx, c.rel))
+		default:
+			return c.rel.GrantedLocalFile() || c.verified
+		}
 	})
 }

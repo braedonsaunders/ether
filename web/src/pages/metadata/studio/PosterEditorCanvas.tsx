@@ -131,7 +131,14 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
       for (const [id, placement] of Object.entries(srcCanvas.objects)) {
         if (!placement) continue;
         if (placement.hidden) hasHiddenLayer = true;
-        objects[id] = {};
+        // Auto color is sampled at the saved placement. Dragging still uses
+        // the current raster until the new placement is committed.
+        objects[id] =
+          id === "network" && srcCanvas.networkColor === "auto"
+            ? { x: placement.x, y: placement.y, scale: placement.scale }
+            : id === "age" && placement.hidden
+              ? { hidden: true }
+              : {};
       }
     }
 
@@ -158,6 +165,8 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
     const out: CanvasDesign = {};
     if (Object.keys(objects).length > 0) out.objects = objects;
     if (elements.length > 0) out.elements = elements;
+    if (srcCanvas.networkColor !== undefined) out.networkColor = srcCanvas.networkColor;
+    if (srcCanvas.networkBackdrop !== undefined) out.networkBackdrop = srcCanvas.networkBackdrop;
     if (srcCanvas.text !== undefined) out.text = srcCanvas.text;
     if (srcCanvas.shape !== undefined) out.shape = srcCanvas.shape;
     if (Object.keys(out).length > 0) {
@@ -366,8 +375,9 @@ export function PosterEditorCanvas({
           height: baseLayer.naturalHeight * scale,
         },
         opacity: placement?.opacity ?? 1,
-        locked: Boolean(placement?.locked),
-        name: baseLayer.name ?? baseLayer.id,
+        locked: baseLayer.id === "status-frame" || Boolean(placement?.locked),
+        name:
+          baseLayer.id === "status-frame" ? t("Release frame") : (baseLayer.name ?? baseLayer.id),
       });
     }
 
@@ -384,8 +394,8 @@ export function PosterEditorCanvas({
 
   useEffect(() => {
     if (dragOverride) return;
-    onLayersMeasuredRef.current?.(measuredForPanels);
-  }, [measuredForPanels, dragOverride]);
+    onLayersMeasuredRef.current?.(measuredForPanels, canvas?.ageStylePreviews);
+  }, [measuredForPanels, dragOverride, canvas?.ageStylePreviews]);
 
   const canvasW = canvas?.width || 500;
   const canvasH = canvas?.height || 750;

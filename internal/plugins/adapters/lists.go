@@ -385,6 +385,9 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 		}
 		if err != nil {
 			g.Incomplete()
+			if !preview {
+				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source)
+			}
 			var he *stremio.HTTPError
 			rateLimited := errors.As(err, &he) && he.RateLimited()
 			if rateLimited && k.bridge != nil {

@@ -826,18 +826,21 @@ func (s *Server) handlePlaylistItems(w http.ResponseWriter, r *http.Request) {
 		s.writePluginPlaylistItems(w, r, title)
 		return
 	}
+	ctx := r.Context()
+	pr := FromContext(ctx)
+	q := r.URL.Query()
+	query, status := parsePlaylistQuery(q, true)
+	if status == 0 && s.writeStaticMoviePlaylistPage(w, r, pr, query) {
+		return
+	}
 	pl, ok := s.playlistFromParam(w, r)
 	if !ok {
 		return
 	}
-	q := r.URL.Query()
-	query, status := parsePlaylistQuery(q, true)
 	if status != 0 {
 		writeHTTPError(w, status)
 		return
 	}
-	ctx := r.Context()
-	pr := FromContext(ctx)
 	// The SQL path applies projections, predicates and pagination in the catalogue.
 	audioSmart := smartAudioSection(pl.SmartURI) != 0
 	if pl.SmartURI != "" && !audioSmart && s.smartPlaylistSQLAvailable(pr) {
@@ -904,13 +907,17 @@ func (s *Server) handlePlaylistItems(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
+	s.writePlaylistItemRows(w, r, pr, pl, page)
+}
+
+func (s *Server) writePlaylistItemRows(w http.ResponseWriter, r *http.Request, pr *Request, pl *frontend.Playlist, page playlistRows) {
 	total := page.total
 	mc := &model.MediaContainer{RatingKey: pl.Key.String(), Key: "/playlists/" + pl.Key.String() + "/items", Title1: pl.Title, PlaylistType: page.playlistType, Smart: model.Ptr(pl.Smart), LeafCount: model.Ptr(total), Metadata: page.rows}
 	if total > 0 || pl.PosterTag != "" {
 		mc.Composite = playlistComposite(pl)
 	}
 	mc.Duration = page.durationSec
-	if q.Get("includeMeta") == "1" {
+	if r.URL.Query().Get("includeMeta") == "1" {
 		mc.Meta = playlistItemsMeta(r, page.types)
 	}
 	mc.Size = len(mc.Metadata)

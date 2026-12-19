@@ -38,7 +38,7 @@ func TestKeepUnsettled(t *testing.T) {
 						return id, err
 					}
 				}
-				if _, err := lookup(core.WithKeepAdd(t.Context())); !errors.Is(err, failure) {
+				if _, err := lookup(keepAdmitted(t.Context())); !errors.Is(err, failure) {
 					t.Fatal(err)
 				}
 				if id, err := lookup(t.Context()); err != nil || id != "winner" {
@@ -57,7 +57,7 @@ func TestKeepAbandonedAdmission(t *testing.T) {
 		if persist {
 			p.pace.answers = &answerStore{db: db}
 		}
-		ctx := context.WithValue(core.WithKeepAdd(t.Context()), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: "keep/lost"})
+		ctx := context.WithValue(keepAdmittedOn(t.Context(), p.pace, "rd", testHash), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash, token: "keep/lost"})
 		if err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/addMagnet", hash: testHash}, nil); !errors.Is(err, core.ErrBudgetExhausted) {
 			t.Fatal(err)
 		}
@@ -81,7 +81,7 @@ func TestKeepPlaySpacing(t *testing.T) {
 		if persist {
 			p.answers = &answerStore{db: store.OpenTest(t)}
 		}
-		_, release, err := p.reserve(core.WithKeepAdd(t.Context()), true)
+		_, release, err := p.reserve(keepAdmitted(t.Context()), true)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -114,7 +114,7 @@ func TestKeepPlaySpacing(t *testing.T) {
 func TestKeepReleasedSend(t *testing.T) {
 	p := &accountPacer{kind: "torbox"}
 	hash := testHash
-	ctx, owner, err := p.lockHash(core.WithKeepAdd(t.Context()), hash)
+	ctx, owner, err := p.lockHash(keepAdmittedOn(t.Context(), p, "tb", hash), hash)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -150,7 +150,7 @@ func TestKeepTorBoxTakeover(t *testing.T) {
 	}))
 	defer srv.Close()
 	p := newTorBox(testKey, fastOpts(srv.URL))
-	ctx, owner, err := p.api.lockHash(core.WithKeepAdd(t.Context()), testHash)
+	ctx, owner, err := p.api.lockHash(keepAdmittedOn(t.Context(), p.api, "tb", testHash), testHash)
 	if err != nil {
 		t.Fatal(err)
 	}

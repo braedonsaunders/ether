@@ -64,6 +64,13 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 	}
 	special += ")"
 
+	if len(policy.Libraries) == 0 {
+		if policy.ShowSpecials {
+			return "", nil, nil
+		}
+		return "NOT " + special, nil, nil
+	}
+
 	// The numerically smallest applicable decision wins.
 	const hideRule, showRule, customOn, customOff, defaultOn, defaultOff = "0", "1", "2", "3", "4", "5"
 	builtin := defaultOff

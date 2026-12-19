@@ -18,9 +18,15 @@ func TestAiredShowEpisodes(t *testing.T) {
 	ctx := context.Background()
 
 	showKey := core.ShowKey(700)
+	// Publish the show and season summaries before exercising the episode read.
+	if _, err := cat.RefreshTitle(ctx, showKey, true); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := cat.Grandchildren(ctx, showKey); err != nil {
 		t.Fatal(err)
 	}
+	// Grandchildren can return stored summaries while episode fills finish.
+	cat.WaitRefreshes()
 
 	gotEarly, err := cat.AiredShowEpisodes(ctx, []core.RatingKey{showKey, core.ShowKey(999999)})
 	if err != nil {

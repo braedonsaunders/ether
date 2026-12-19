@@ -3,10 +3,8 @@ package availability
 import (
 	"context"
 	"crypto/sha256"
-	"database/sql"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"slices"
@@ -88,15 +86,16 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if s.d.Active != nil && s.d.Active() && c.Verify {
 		out.Message = "Source checks are paused while playback is active; feed monitoring can continue."
 	}
-	for _, f := range s.d.Feeds.FeedSources() {
-		x := FeedStatus{ReleaseFeed: f, Selected: selected(c.IndexerIDs, f.ID)}
-		var gap int
-		var oldest, started int64
-		err := s.db.QueryRowContext(ctx, `SELECT checked_at,synced_at,gap,message,discovered,catchup_oldest,catchup_started FROM availability_feeds WHERE source_id=? AND generation=?`, f.ID, f.Generation).Scan(&x.LastAttempt, &x.LastSync, &gap, &x.Message, &x.Matched, &oldest, &started)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return out, err
-		}
-		x.Gap = gap != 0
+	feeds := s.d.Feeds.FeedSources()
+	feedRows, err := s.consoleFeedRows(ctx, feeds)
+	if err != nil {
+		return out, err
+	}
+	for _, f := range feeds {
+		row := feedRows[[2]string{f.ID, f.Generation}]
+		x := FeedStatus{ReleaseFeed: f, Selected: selected(c.IndexerIDs, f.ID),
+			LastAttempt: row.checked, LastSync: row.synced, Gap: row.gap != 0, Message: row.message, Matched: row.discovered}
+		oldest, started := row.oldest, row.started
 		x.Queued = x.Message == "Sync queued"
 		if x.Gap && oldest > 0 {
 			window := time.Duration(c.EffectiveMovieEvidenceDays()) * 24 * time.Hour
@@ -137,37 +136,51 @@ func (s *Service) Status(ctx context.Context) (Status, error) {
 	if used := out.Usage["feedRequests"]; (live.FeedRequests > 0 || live.CustomBudgets()) && used > int64(live.FeedRequests) && out.Ceilings["feedRequests"] >= used {
 		out.OverAllowance = true
 	}
-	rows, err = s.db.QueryContext(ctx, `SELECT CASE WHEN state='verified' AND (verified_at<? OR policy<>?) THEN 'stale' ELSE state END AS label,COUNT(*) FROM availability_releases GROUP BY label`, s.now().Add(-6*time.Hour).Unix(), s.policy())
+	cutoff, policy := s.now().Add(-6*time.Hour).Unix(), s.policy()
+	rows, err = s.db.QueryContext(ctx, `SELECT state,COUNT(*),0 FROM availability_releases GROUP BY state
+		UNION ALL SELECT 'verified',COUNT(*),1 FROM availability_releases WHERE state='verified' AND policy=? AND verified_at>=?`, policy, cutoff)
 	if err != nil {
 		return out, err
 	}
+	var current int
 	for rows.Next() {
 		var k string
-		var n int
-		if err = rows.Scan(&k, &n); err != nil {
+		var n, freshnessCount int
+		if err = rows.Scan(&k, &n, &freshnessCount); err != nil {
 			rows.Close()
 			return out, err
 		}
-		out.Counts[k] = n
+		if freshnessCount != 0 {
+			current = n
+		} else {
+			out.Counts[k] = n
+		}
 	}
 	err = rows.Err()
 	rows.Close()
 	if err != nil {
 		return out, err
 	}
+	if stale := out.Counts["verified"] - current; stale > 0 {
+		out.Counts["stale"] += stale
+	}
+	if current == 0 {
+		delete(out.Counts, "verified")
+	} else {
+		out.Counts["verified"] = current
+	}
 	rows, err = s.db.QueryContext(ctx, `SELECT rating_key,title,name,protocol,state,reason,first_seen,first_verified,verified_at,next_check,policy FROM availability_releases ORDER BY last_seen DESC LIMIT 60`)
 	if err != nil {
 		return out, err
 	}
 	defer rows.Close()
-	policy := s.policy()
 	for rows.Next() {
 		var r Observation
 		var p string
 		if err = rows.Scan(&r.Key, &r.Title, &r.Release, &r.Protocol, &r.State, &r.Reason, &r.FirstSeen, &r.FirstVerified, &r.VerifiedAt, &r.NextCheck, &p); err != nil {
 			return out, err
 		}
-		if r.State == "verified" && (p != policy || r.VerifiedAt < s.now().Add(-6*time.Hour).Unix()) {
+		if r.State == "verified" && (p != policy || r.VerifiedAt < cutoff) {
 			r.State = "stale"
 			r.Reason = "Earlier verification needs refreshing"
 		}
@@ -251,7 +264,7 @@ func (s *Service) verifiedKeys(ctx context.Context) []core.RatingKey {
 
 // HomeRowsRevision tracks the evidence that feeds Newly Available shelves
 // and moves verified titles forward in discovery rows.
-func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) string {
+func (s *Service) HomeRowsRevision(ctx context.Context, windows func() []HomeWindow) string {
 	input := s.discoverySnapshot()
 	if !input.availability.NewlyAvailable && !input.availability.PreferVerified {
 		return ""
@@ -273,7 +286,7 @@ func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) st
 		writeKeys(keys)
 	}
 	if input.availability.NewlyAvailable {
-		for _, window := range windows {
+		for _, window := range windows() {
 			writeKeys(s.homeKeys(ctx, input, window))
 		}
 	}
@@ -281,7 +294,7 @@ func (s *Service) HomeRowsRevision(ctx context.Context, windows []HomeWindow) st
 }
 
 // verifiedKeysSnapshot is read once per request: Home prioritizes every
-// row with it, and each read groups the recent verified releases.
+// row with it using the recent verified releases.
 func (s *Service) verifiedKeysSnapshot(ctx context.Context, now time.Time, policy string) []core.RatingKey {
 	keys, _ := reqmemo.Do(ctx, fmt.Sprintf("availability:verified:%p:%s", s, policy), func() ([]core.RatingKey, error) {
 		return s.loadVerifiedKeys(ctx, now, policy), nil
@@ -290,7 +303,21 @@ func (s *Service) verifiedKeysSnapshot(ctx context.Context, now time.Time, polic
 }
 
 func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy string) []core.RatingKey {
-	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,MAX(first_verified) AS first_at FROM availability_releases WHERE verified_at>=? AND policy=? AND state='verified' GROUP BY rating_key ORDER BY first_at DESC, rating_key LIMIT 1000`, now.Add(-6*time.Hour).Unix(), policy)
+	cutoff := now.Add(-6 * time.Hour).Unix()
+	feed := "availability_releases a"
+	if store.DialectOf(s.db) == store.SQLite {
+		feed += " INDEXED BY availability_releases_home_order"
+	}
+	// Match MAX(first_verified) for each title, with a deterministic
+	// release tie-break. Bound the ordered seek by the oldest qualifying
+	// verification, including older releases that were checked again.
+	rows, err := s.db.QueryContext(ctx, `SELECT a.rating_key FROM `+feed+`
+		WHERE a.policy=? AND a.state='verified' AND a.verified_at>=?
+		AND a.first_verified>=(SELECT MIN(first_verified) FROM availability_releases WHERE policy=? AND state='verified' AND verified_at>=?)
+		AND NOT EXISTS (SELECT 1 FROM availability_releases b
+			WHERE b.policy=a.policy AND b.rating_key=a.rating_key AND b.state='verified' AND b.verified_at>=?
+			AND (b.first_verified,b.id,b.source_id)>(a.first_verified,a.id,a.source_id) LIMIT 1 OFFSET 0)
+		ORDER BY a.first_verified DESC,a.rating_key LIMIT 1000`, policy, cutoff, policy, cutoff, cutoff)
 	if err != nil {
 		return nil
 	}
@@ -298,8 +325,7 @@ func (s *Service) loadVerifiedKeys(ctx context.Context, now time.Time, policy st
 	var out []core.RatingKey
 	for rows.Next() {
 		var k core.RatingKey
-		var at int64
-		if rows.Scan(&k, &at) == nil {
+		if rows.Scan(&k) == nil {
 			out = append(out, k)
 		}
 	}

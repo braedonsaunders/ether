@@ -174,6 +174,15 @@ func sharedTitleUnionBounds(where string, args []any, filters []core.Filter) (st
 	add := func(clause string) {
 		where += " AND t.type IN ('movie','show') AND t.adult=0 AND " + clause
 	}
+	// A root filmography carries the same person filter in each library.
+	// Put it outside the OR too, so the credit index can drive title lookups
+	// even when the sources have distinct visibility and availability rules.
+	if first.Person > 0 && len(first.Credits) == 0 && !slices.ContainsFunc(filters, func(f core.Filter) bool {
+		return f.Person != first.Person || len(f.Credits) != 0
+	}) {
+		where += " AND t.key IN (SELECT key FROM catalog_credits WHERE person_tmdb=?)"
+		args = append(args, first.Person)
+	}
 	if len(first.Years) > 0 && !slices.ContainsFunc(filters, func(f core.Filter) bool {
 		return !slices.Equal(first.Years, f.Years)
 	}) {

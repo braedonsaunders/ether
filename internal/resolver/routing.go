@@ -222,6 +222,13 @@ func (s *Service) startupOf(p string) (time.Duration, bool) {
 	return st.Average, true
 }
 
+func (s *Service) torrentPlaybackAvailable() bool {
+	s.route.mu.Lock()
+	signals, _ := s.route.signals.(interface{ TorrentPlaybackAvailable() bool })
+	s.route.mu.Unlock()
+	return signals != nil && signals.TorrentPlaybackAvailable()
+}
+
 func (s *Service) knownCached(rel core.Release) bool {
 	if rel.Protocol != core.ProtocolTorrent || rel.InfoHash == "" {
 		return false

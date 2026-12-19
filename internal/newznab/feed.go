@@ -69,6 +69,10 @@ func (m *Manager) FeedSources() []core.ReleaseFeed {
 // Recent fetches one page, charging the same account-wide limits as Search.
 // Caps disambiguate category support before a Newznab feed is read.
 func (m *Manager) Recent(ctx context.Context, id string, offset, limit int) ([]core.Release, error) {
+	if core.WarmingUsesKnownSources(ctx) {
+		m.logSearchAdmission(ctx)
+		return nil, core.ErrForegroundOnly
+	}
 	for _, c := range m.Clients() {
 		if c.indexerID() != id {
 			continue

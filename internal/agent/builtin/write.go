@@ -682,6 +682,8 @@ func writeTools(d Deps) []tools.Tool {
 					}), nil
 			},
 		}),
+		pluginRolesTool(d),
+		pluginSourceScopeTool(d),
 		tool(tools.Tool{
 			Name: "server_restart", Title: "Restart the server", Destructive: true,
 			Description: "Propose restarting Ether. Prefer whenIdle so nobody's playback is interrupted. The server comes back on its own; this tool's approval happens first.",

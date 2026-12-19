@@ -50,6 +50,7 @@ const (
 	TypeSignInFailures       = "auth.sign_in_failures"
 	TypeServerCrashed        = "server.crashed"
 	TypeHostRestarted        = "server.host_restarted"
+	TypeForcedStop           = "server.forced_stop"
 	TypeHeartbeat            = "server.heartbeat"
 	TypeHealth               = "system.health"
 	TypeServerError          = "server.error"
@@ -170,6 +171,11 @@ var (
 	signInSummary           = defN("auth.sign_in_failures.summary", "Someone tried to sign in as {name} and failed {count} time in a short time. It may be a forgotten password, or someone guessing.", "Someone tried to sign in as {name} and failed {count} times in a short time. It may be a forgotten password, or someone guessing.")
 	crashedHeadline         = def("server.crashed.headline", "Ether stopped unexpectedly")
 	hostRestartedHeadline   = def("server.host_restarted.headline", "The computer Ether runs on restarted unexpectedly")
+	forcedStopHeadline      = def("server.forced_stop.headline", "Ether was stopped before it finished closing")
+	forcedStopHeadlineUp    = def("server.forced_stop.headline_update", "Ether was stopped before it finished closing for an update")
+	forcedStopHeadlineHost  = def("server.forced_stop.headline_host", "The computer restarted before Ether finished closing")
+	forcedStopSummary       = def("server.forced_stop.summary", "Ether was asked to stop, then ended before it finished closing. It didn't crash. In Docker, a longer stop_grace_period gives it time to finish.")
+	forcedStopSummaryUp     = def("server.forced_stop.summary_update", "Ether was asked to stop and started again on a new version ({from} to {to}), but was ended before it finished closing. It didn't crash. In Docker, a longer stop_grace_period gives it time to finish.")
 	serverStartedAgain      = def("server.crashed.done.restarted", "Started again")
 	serverCheckUpdates      = def("server.crashed.fix.updates", "Check for updates")
 	crashedHeadlineMany     = defN("server.crashed.headline_repeated", "Ether stopped unexpectedly {count} time", "Ether stopped unexpectedly {count} times")
@@ -495,8 +501,12 @@ var catalog = map[string]spec{
 		fixes:       []fixSpec{link(fixPlugins, "/plugins")},
 	},
 	TypeBackupFailed: {severity: Critical, action: ActionBackupNow,
-		headline:    fixed(def("backup.failed.headline", "Backups are failing")),
-		summary:     fixed(def("backup.failed.summary", "Ether couldn't save a backup. If something goes wrong with the server, recent changes could be lost.")),
+		headline: fixed(def("backup.failed.headline", "Backups are failing")),
+		summary: withFact(
+			def("backup.failed.summary_error", "Ether couldn't save the backup. {error}"),
+			def("backup.failed.summary", "Ether couldn't save a backup. If something goes wrong with the server, recent changes could be lost."),
+			"error", factRawError,
+		),
 		alreadyDone: []template{def("backup.failed.done.kept", "Kept your older backups"), doneTryAgain},
 		fixes:       []fixSpec{link(fixBackups, "/maintenance/backups")},
 	},
@@ -601,6 +611,25 @@ var catalog = map[string]spec{
 		summary:     fixed(hostRestartedHeadline),
 		alreadyDone: []template{serverStartedAgain},
 		fixes:       []fixSpec{link(serverCheckUpdates, "/maintenance/updates")},
+	},
+	TypeForcedStop: {severity: Info, quiet: 24 * time.Hour,
+		headline: func(r *record) text {
+			switch r.Facts["cause"] {
+			case forcedStopUpdate:
+				return forcedStopHeadlineUp.with()
+			case forcedStopHost:
+				return forcedStopHeadlineHost.with()
+			}
+			return forcedStopHeadline.with()
+		},
+		summary: func(r *record) text {
+			if r.Facts["cause"] == forcedStopUpdate {
+				return forcedStopSummaryUp.with("from", r.Facts["from"], "to", r.Facts["to"])
+			}
+			return forcedStopSummary.with()
+		},
+		alreadyDone: []template{serverStartedAgain},
+		fixes:       []fixSpec{link(def("server.forced_stop.fix.logs", "Open the server logs"), "/problems/logs")},
 	},
 	TypeHeartbeat: {severity: Warning,
 		headline:    fixed(def("server.heartbeat.headline", "The uptime heartbeat isn't getting through")),
@@ -779,6 +808,9 @@ func plural(n int, one, many string) string {
 
 func throttleSummary(r *record) text {
 	if r.Status == StatusOpen {
+		if until, err := time.Parse(time.RFC3339Nano, r.Facts[throttleRetryAt]); err == nil {
+			return rateLimitSummary.with("name", r.Subject.Name, "time", throttleRetryTime(until))
+		}
 		if at := r.Facts["retryTime"]; at != "" {
 			return rateLimitSummary.with("name", r.Subject.Name, "time", at)
 		}

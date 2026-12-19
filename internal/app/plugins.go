@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/blobcache"
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/contentrating"
@@ -26,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
+	"github.com/braedonsaunders/ether/internal/httpjson"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/llm"
@@ -51,7 +54,7 @@ import (
 type pluginRuntime struct {
 	librarySchedules *librarySchedules
 	mgr              *plugins.Manager
-	cat              *catalogue.Service
+	cat              *catalogue.Marketplaces
 	studio           *studio.Studio
 	tunnel           *remote.TunnelServer
 	pairing          *remote.Pairing
@@ -119,6 +122,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	})
 	var titleDetails *titleDetailCache
 	var mgr *plugins.Manager
+	var pluginBus clusterbus.Bus
+	if a.cluster != nil && a.cluster.Mode() != cluster.ModeSolo {
+		pluginBus = clusterbus.FromCluster(a.cluster)
+	}
 	mgr, err = plugins.New(plugins.Deps{
 		Background: &a.background,
 		OnRecordsChanged: func() {
@@ -194,7 +201,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		Registry:     a.extendRT.registry, Tools: a.extendRT.tools, Notifications: a.notifications,
 		Logger:   a.log.With("component", "plugins"),
 		IsLeader: func() bool { return a.cluster == nil || a.cluster.IsLeader() },
-		Bus:      clusterbus.FromCluster(a.cluster),
+		Bus:      pluginBus,
 		Backends: plugins.Backends{
 			IdentifyListing:   a.identifyPluginListing,
 			CollectionsUpsert: a.pluginCollectionUpsert,
@@ -355,28 +362,27 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 		return nil, err
 	}
 	titleDetails = newTitleDetailCache(mgr, &a.background, now)
-	indexURL, indexKey := cfg.Plugins.Catalogue()
-	cat, err := catalogue.New(catalogue.Options{
+	cat := catalogue.NewMarketplaces(a.cfg, catalogue.Options{
 		OperatorPolicy: a.cfg.OperatorPolicy(),
 		DB:             a.db,
 		Manager:        mgr,
-		IndexURL:       indexURL,
-		PublicKey:      indexKey,
 		Log:            a.log.With("component", "plugins-catalogue"),
+	}, func(ctx context.Context) {
+		if a.streamRT != nil {
+			_ = a.streamRT.Publish(ctx, admin.StreamPluginsChange, map[string]any{"marketplaces": true})
+		}
 	})
-	if err != nil {
-		return nil, err
-	}
 	mgr.SetCatalogue(cat)
 
 	// Hosted plugins run sandboxed in-process (SPEC §5.2).
 	engine := wasm.NewEngine(a.log.With("component", "plugins-wasm"))
 	mgr.RegisterRuntime("hosted", plugins.HostedRuntimeFactory(engine))
 	if err := cat.EnforceCachedRevocations(ctx); err != nil {
+		cat.Close()
 		_ = engine.Close()
 		return nil, err
 	}
-	a.closers = append(a.closers, func() { _ = engine.Close() })
+	a.closers = append(a.closers, func() { _ = engine.Close() }, cat.Close)
 	grants, err := identity.NewGrants(a.db, a.users, 30*24*time.Hour, nil)
 	if err != nil {
 		a.log.Warn("plugin credentials unavailable", "err", err)
@@ -523,9 +529,10 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	blobs := a.mediaFiles
 
 	kindCatalog := adapters.AttachKindCatalog(runCtx, adapters.KindCatalogDeps{
-		Background:       &a.background,
-		ScheduleNow:      schedules.localNow,
-		CachedAudioProbe: a.playback.CachedItemProbe,
+		Background:        &a.background,
+		ScheduleNow:       schedules.localNow,
+		CachedAudioProbe:  a.playback.CachedItemProbe,
+		CachedAudioProbes: a.playback.CachedItemProbes,
 		TitleInLibrary: func(ctx context.Context, lib core.Library, key core.RatingKey) (bool, error) {
 			if lib.IsPluginBacked() {
 				members, err := a.pluginTitlesInLibrary(ctx, lib, []core.RatingKey{key}, true)
@@ -693,7 +700,7 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 				}
 			}
 		}
-		if r.Manifest.IsStremioOnly() || r.Manifest.HasCapability(plugins.CapStreamSource) {
+		if r.Manifest.IsStremioOnly() || slices.Contains(r.Manifest.AddonRoles(), plugins.CapStreamSource) {
 			a.reapplyAddonIndexers()
 		}
 		if r.Manifest.Ether != nil && len(r.Manifest.Ether.Contributes.MediaKinds) > 0 {
@@ -835,18 +842,19 @@ func (a *App) buildPlugins(ctx context.Context, cfg config.Config) (*pluginRunti
 	if !a.opts.fixtureDisablePluginScheduler {
 		pluginWorkers.start(func() { mgr.Run(runCtx) })
 	}
-	if a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
+	if !a.opts.fixtureDisablePluginScheduler && a.cfg.OperatorPolicy().Allows(operatorpolicy.Marketplace) {
 		pluginWorkers.start(func() { cat.RunRevocations(runCtx, catalogue.DefaultRefreshInterval) })
 	}
-	a.closers = append(a.closers, func() {
+	a.closers = append(a.closers, a.shutdownCloser("plugin runtime", "plugins", func() {
 		cancelRun()
-		kindResolver.Close()
+		a.shutdownCloser("plugin catalogue refresh", "plugins", cat.Close)()
+		a.shutdownCloser("plugin media sources", "plugins", kindResolver.Close)()
 		stopPlayback()
 		stopState()
 		stopNotify()
 		unsubscribe()
-		pluginWorkers.Wait()
-	})
+		a.shutdownCloser("plugin scheduler and runtimes", "plugins", pluginWorkers.Wait)()
+	}))
 	mgr.SetSeasonInstallDate(a.serverInstallDate)
 	return &pluginRuntime{
 		librarySchedules: schedules,
@@ -877,6 +885,12 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 			h = a.pluginsRT.studio.WrapPluginHandler(h)
 		}
 		h = a.wrapPluginLiveEventsHandler(h)
+		if a.stats != nil {
+			activity := route.NewSwitch(route.TrimmedSegments, h)
+			activity.HandleFunc(http.MethodGet, "/{id}/indexer-activity", a.servePluginIndexerActivity)
+			activity.HandleFunc(http.MethodHead, "/{id}/indexer-activity", a.servePluginIndexerActivity)
+			h = activity
+		}
 		if a.pluginsRT.pairing != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PluginCode) {
 			h = route.Wrap(a.pluginsRT.pairing.WrapOwner(h), func(wrapped http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -907,6 +921,25 @@ func (a *App) pluginHandlers(m map[string]http.Handler) {
 			})
 		}
 	}
+}
+
+func (a *App) servePluginIndexerActivity(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	name, err := a.pluginsRT.mgr.IndexerActivityName(ctx, r.PathValue("id"))
+	if errors.Is(err, plugins.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err == nil {
+		activity, readErr := a.stats.IndexerActivityThisMonth(ctx, name)
+		if readErr == nil {
+			httpjson.Write(w, http.StatusOK, activity)
+			return
+		}
+		err = readErr
+	}
+	a.log.Warn("read plugin indexer activity", "plugin", r.PathValue("id"), "err", err)
+	http.Error(w, "Could not load search and download activity", http.StatusInternalServerError)
 }
 
 // publicExtensionHandlers are console API subtrees that authorise each

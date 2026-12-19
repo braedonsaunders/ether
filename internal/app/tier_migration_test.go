@@ -74,6 +74,9 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drain catalogue background readers before the database closes; a
+	// late connection keeps the SQLite file locked on Windows.
+	t.Cleanup(cat.Close)
 
 	// The library: 3,000 movies and 400 shows (two seasons of three
 	// episodes each), most of them long tail as an Off mirror stored them.

@@ -119,6 +119,7 @@ func HostedRuntimeFactory(eng *wasm.Engine) RuntimeFactory {
 		host := hostBridge{h: inst.Host}
 		lim := HotLimits(inst.Manifest)
 		lim.Stremio = inst.Manifest.SpeaksStremio()
+		lim.IsolateSourceSearch = inst.Manifest.Ether.Kind == KindContent && inst.Manifest.SourceSearch() != nil
 		if inst.RuntimeLimits != nil {
 			l := inst.RuntimeLimits
 			lim.MemoryBytes = l.MemoryBytes

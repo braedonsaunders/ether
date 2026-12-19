@@ -35,6 +35,9 @@ import (
 
 // BrokerDeps are the explicit dependencies shared by all protocol surfaces.
 type BrokerDeps struct {
+	// PublishDeviceID records the compact device identity used by session lists.
+	PublishDeviceID   func(context.Context, string)
+	VersionIDKey      []byte
 	ResolveTitleAlias func(context.Context, core.RatingKey) (core.RatingKey, error)
 	PreviewAvailable  func() bool
 	ExtraLookup       func(core.RatingKey) (frontend.Extra, bool)
@@ -231,6 +234,7 @@ type brokerSession struct {
 	clientID              string
 	playbackID            string
 	startupSuccessAt      time.Time
+	startupRetryFailure   *startupRetryFailure
 	startOver             bool
 	confirmedPlayback     bool // accepted playing timeline for this binding
 	playbackInfoAt        time.Time
@@ -252,6 +256,9 @@ type brokerSession struct {
 	multiviewGroup        string
 	multiviewTile         int
 	baseMaxHeight         int
+	fixedQualityRung      string
+	retiredVelaMedia      []retiredVelaPresentation // guarded by Broker.mu
+	velaMediaRetries      map[string]uint8          // guarded by Broker.mu
 	clientCap             clientCapPolicy
 	knownVideoHeight      int
 	sequence              uint64
@@ -370,12 +377,13 @@ type Broker struct {
 	lazyWriteMu          sync.Mutex
 	subtitleIntentMu     sync.Mutex
 	lazyWrites           *store.Outbox[string, lazyWrite]
-	versionWrites        *store.Outbox[string, versionWrite]
+
+	versionKey           []byte
 	deliveryWrites       *store.Outbox[string, func(context.Context) error]
 	sourceOfferMu        sync.Mutex
+	sourceOfferWrites    *store.Outbox[string, sourceOfferWrite]
 	detailSourceMu       sync.Mutex
 	detailSourceWrites   *store.Outbox[string, detailSourceWrite]
-	sourceOfferWrites    *store.Outbox[string, sourceOfferWrite]
 	lazyFlightWrites     *store.Outbox[string, lazyFlightWrite]
 	localLazyFlights     map[string]capability.Header
 	localLazyFlightsDone chan struct{}
@@ -391,6 +399,8 @@ type Broker struct {
 	discPrewarms         map[int64]*discPrewarm
 	discPrewarmFailures  *lru.Cache[versionOfferScope, time.Time]
 	deliveryHops         directDeliveryHopStore
+
+	queueVersionMutations bool
 }
 
 func NewBroker(d BrokerDeps) (*Broker, error) {
@@ -452,6 +462,7 @@ func NewBroker(d BrokerDeps) (*Broker, error) {
 			return nil, err
 		}
 		if wal {
+			b.queueVersionMutations = true
 			b.sessionBarriers = store.NewOutbox(store.OutboxOptions[string, sessionBarrierWrite]{
 				SQLiteDB: d.DB,
 				Name:     "session admission", Cap: sessionBarrierLimit, MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond,
@@ -489,12 +500,6 @@ func NewBroker(d BrokerDeps) (*Broker, error) {
 				Name:     "Silo source offers", Cap: maxSourceOffers, Timeout: time.Second,
 				MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond, Apply: b.saveSourceOffer,
 			})
-			b.versionWrites = store.NewOutbox(store.OutboxOptions[string, versionWrite]{
-				SQLiteDB: d.DB,
-				Name:     "playback version IDs", Cap: 4096, Timeout: time.Second,
-				MinBackoff: 100 * time.Millisecond, MaxBackoff: 500 * time.Millisecond, Apply: b.saveVersionID,
-			})
-
 		}
 	}
 	return b, nil
@@ -641,6 +646,7 @@ func copyRequest(r frontend.PlanRequest) frontend.PlanRequest {
 	r.Caps.DVProfileVariants = slices.Clone(r.Caps.DVProfileVariants)
 	r.Caps.VideoLevels = maps.Clone(r.Caps.VideoLevels)
 	r.Caps.VideoMaxHeights = maps.Clone(r.Caps.VideoMaxHeights)
+	r.Caps.VideoMaxBitrates = maps.Clone(r.Caps.VideoMaxBitrates)
 	r.Caps.VideoProfiles = maps.Clone(r.Caps.VideoProfiles)
 	for k, v := range r.Caps.VideoProfiles {
 		r.Caps.VideoProfiles[k] = slices.Clone(v)
@@ -817,7 +823,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	confirm := b.confirm
-	if req.Intent.Estimate {
+	if req.Intent.Estimate || (!play && frontend.QuietIdentity(ctx)) {
 		confirm = func(ctx context.Context, u *core.Viewer, caps core.ClientCaps) (*core.Viewer, error) {
 			return b.confirmPreview(ctx, u, caps, true)
 		}
@@ -835,7 +841,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if req.Item != 0 {
 		if req.Intent.DeclaredCaps {
 			b.rememberPlayCaps(ctx, v, req.Protocol, req.Device, req.Item, req.Caps)
-		} else if !req.Intent.Estimate && !req.Caps.StaticRead && startupRecoverySurface(req.Protocol) && req.Caps.Version != "" {
+		} else if play && !req.Intent.Estimate && !req.Caps.StaticRead && startupRecoverySurface(req.Protocol) && req.Caps.Version != "" {
 			b.refreshStartupClientVersion(ctx, v.ID, req.Protocol, req.Device.ID, req.Caps.Version)
 		}
 	}
@@ -1002,16 +1008,14 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 	}
 	if req.Intent.ExactVersion && req.ResolvedRelease != "" {
-		if req.Version == "" || b.deps.DB == nil || req.ResolvedRelease == "" || len(req.ResolvedRelease) > 512 {
+		if req.Version == "" || b.deps.DB == nil || len(req.ResolvedRelease) > 512 {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
-		item, release, err := h.lookupRow(ctx, frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}, req.Version)
-		if err != nil {
+		h := b.versionHandles(req.Protocol)
+		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
+		release := req.ResolvedRelease
+		if err := h.verifyResolvedVersion(ctx, scope, req.Item, req.Version, release); err != nil {
 			return frontend.PlayPlan{}, err
-		}
-		if item != req.Item || release != req.ResolvedRelease {
-			return frontend.PlayPlan{}, core.ErrNotFound
 		}
 		versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		if !core.IsExplicitVersionSlotSelector(release) {
@@ -1021,16 +1025,12 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		if req.Version == "" || b.deps.DB == nil {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-		lookup := h.resolveRecord
-		if allowListedLookup || discStart && b.deps.DiscVariants != nil {
-			lookup = h.lookupRow
-		}
-		item, release, err := lookup(ctx, scope, req.Version)
+		item, release, err := h.resolveItemVersion(ctx, scope, req.Item, req.Version, allowListedLookup || discStart && b.deps.DiscVariants != nil)
 		if err == nil && item == req.Item && discStart && b.deps.DiscVariants != nil {
 			if core.IsAutoVersionSelector(release) || core.IsExplicitVersionSlotSelector(release) {
-				item, release, err = h.resolveRecord(ctx, scope, req.Version)
+				item, release, err = h.resolveItemVersion(ctx, scope, req.Item, req.Version, false)
 			} else {
 				discAttempt.release = release
 				// Disc discovery is authoritative for concrete disc handles. The
@@ -1424,7 +1424,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 	}()
 	if !selectedDisc && !discStart {
-		b.rememberDiscTitle(v.ID, req.Item, ps.Source, ps.SourceReleaseID())
+		b.rememberDiscTitle(v.ID, req.Item, ps)
 	}
 	if attempt, ok := ctx.Value(discOpenKey{}).(*discOpenAttempt); ok {
 		if err := attempt.capture(ps); err != nil {
@@ -1486,8 +1486,8 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	sourceChosenAt := b.deps.Now()
 	admit := b.admitPlanDecision
 	if play && !selectedDisc {
-		b.noteClientStartupRetry(ctx, req, ps, req.Intent.RetrySessionID)
-		admit = b.startupAdmission(ctx)
+		retry := b.noteClientStartupRetry(req, ps, req.Intent.RetrySessionID)
+		admit = b.startupAdmission(ctx, retry)
 	}
 	decideStarted := time.Now()
 	dec, originalChoice, err := b.admitWithClientCap(ps, &req, planClientCap, admit)
@@ -1835,11 +1835,12 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 	if err := b.enrichCapabilities(ctx, &session); err != nil {
 		return frontend.Session{}, err
 	}
+	b.publishSessionDeviceID(ctx, session.Device.ID)
 	deliverySession := p.request.Intent.ClientSessionID
 	if deliverySession == "" {
 		deliverySession = id
 	}
-	s := &brokerSession{versionAdmission: p.versionAdmission, startOver: p.request.Intent.StartOver, autoSubtitleIdentity: new(int), manualSubtitle: p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle), public: copySession(session), grant: grant, playID: ps.ID, clientID: p.request.Caps.ClientID, playbackID: playbackID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, allowTranscoding: p.request.Intent.AllowTranscoding, versionHandle: p.versionHandle, detailSource: normalizeVersionHandle(p.request.DetailSource), exactRelease: p.exactRelease, autoRelease: p.autoRelease, sourcePinned: p.pinned, sourceETag: p.etag, clientCap: p.clientCap, deliverySession: deliverySession}
+	s := &brokerSession{versionAdmission: p.versionAdmission, startOver: p.request.Intent.StartOver, autoSubtitleIdentity: new(int), manualSubtitle: p.request.Intent.SubtitleSet || (p.request.Intent.Hints != nil && p.request.Intent.Hints.ManualSubtitle), public: copySession(session), grant: grant, playID: ps.ID, clientID: p.request.Caps.ClientID, playbackID: playbackID, caps: p.request.Caps, opts: p.request.Intent.Options, decision: p.decision, allowTranscoding: p.request.Intent.AllowTranscoding, versionHandle: p.versionHandle, detailSource: normalizeDetailSource(p.request.DetailSource), exactRelease: p.exactRelease, autoRelease: p.autoRelease, sourcePinned: p.pinned, sourceETag: p.etag, clientCap: p.clientCap, deliverySession: deliverySession}
 	s.discAuthored = p.discAuthored
 	if p.request.Intent.PlaybackInfoPlay {
 		s.playbackInfoAt = session.StartedAt
@@ -2070,6 +2071,12 @@ func (b *Broker) TranscodeFor(_ context.Context, id string) (core.HLSSession, bo
 	}
 	return nil, false
 }
+func (b *Broker) publishSessionDeviceID(ctx context.Context, deviceID string) {
+	if b.deps.PublishDeviceID != nil && deviceID != "" {
+		b.deps.PublishDeviceID(ctx, deviceID)
+	}
+}
+
 func (b *Broker) Sessions(ctx context.Context, a frontend.SessionAccess) ([]frontend.Session, error) {
 	v, err := b.viewer(ctx, a.Viewer)
 	if err != nil {
@@ -2342,7 +2349,7 @@ func (b *Broker) Report(ctx context.Context, a frontend.SessionAccess, id string
 		}
 	}
 	if t.StartupStalled && s.public.Protocol == "plex" && t.State == "stopped" {
-		b.observeStartupVideoFailure(ctx, s, true)
+		b.noteStartupVideoFailure(ctx, s)
 		if playback, ok := b.deps.Playback.(interface{ NoteStalledStart(string) }); ok {
 			playback.NoteStalledStart(s.playID)
 		}
@@ -2909,6 +2916,7 @@ func (b *Broker) stopSessionLocked(ctx context.Context, s *brokerSession, retire
 	if !ok {
 		return nil
 	}
+	b.saveStartupRetryFailure(ctx, s)
 	if s.sourcePinned {
 		if pins, ok := b.deps.Playback.(core.PlaybackRevisionPin); ok {
 			pins.UnpinSourceRevision(s.playID)
@@ -3183,7 +3191,7 @@ func (b *Broker) Close(ctx context.Context) {
 		b.waitLocalLazyFlights(drainCtx)
 		var drains sync.WaitGroup
 		for _, closeQueue := range []func(context.Context) error{
-			queueClose(b.deliveryWrites), queueClose(b.sessionBarriers), queueClose(b.lazyWrites), queueClose(b.versionWrites), queueClose(b.sourceOfferWrites), queueClose(b.lazyFlightWrites), queueClose(b.xtreamWrites), queueClose(b.detailSourceWrites),
+			queueClose(b.deliveryWrites), queueClose(b.sessionBarriers), queueClose(b.lazyWrites), queueClose(b.sourceOfferWrites), queueClose(b.lazyFlightWrites), queueClose(b.xtreamWrites), queueClose(b.detailSourceWrites),
 		} {
 			if closeQueue != nil {
 				drains.Go(func() {
@@ -3307,7 +3315,7 @@ func (b *Broker) admitWithClientCap(ps *core.PlaySession, req *frontend.PlanRequ
 }
 
 func (b *Broker) preferHLSForSlowSource(ps *core.PlaySession, req frontend.PlanRequest, dec core.Decision, admit func(*core.PlaySession, *frontend.PlanRequest) (core.Decision, error)) core.Decision {
-	if req.Intent.VelaABROpening || (dec.Kind != core.DecisionDirectPlay && !dec.VideoCopy) || req.Protocol != "vela" || req.Channel != "" ||
+	if (dec.Kind != core.DecisionDirectPlay && !dec.VideoCopy) || req.Protocol != "vela" || req.Channel != "" ||
 		!req.Intent.Options.DirectStream || req.Caps.NoVideoTranscode || b.videoOff(req.Caps) ||
 		(req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding) || b.deps.Transcoder == nil {
 		return dec

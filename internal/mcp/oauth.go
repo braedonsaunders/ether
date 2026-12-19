@@ -258,8 +258,9 @@ func (p *Pairing) authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := p.now().UnixMilli()
-	_, _ = p.opts.DB.ExecContext(r.Context(), `DELETE FROM mcp_oauth_requests WHERE expires<=?`, now)
-	result, e := p.opts.DB.ExecContext(r.Context(), `INSERT INTO mcp_oauth_requests(id,client_id,redirect_uri,state,challenge,scope,resource,expires) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM mcp_oauth_requests)<4096`, id, client, redirect, q.Get("state"), challenge, scope, resource, p.now().Add(10*time.Minute).UnixMilli())
+	// The redirect references this row immediately. Expired rows are pruned
+	// by periodic maintenance and do not count against active requests.
+	result, e := p.opts.DB.ExecContext(r.Context(), `INSERT INTO mcp_oauth_requests(id,client_id,redirect_uri,state,challenge,scope,resource,expires) SELECT ?,?,?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM mcp_oauth_requests WHERE expires>?)<4096`, id, client, redirect, q.Get("state"), challenge, scope, resource, now+(10*time.Minute).Milliseconds(), now)
 	if e != nil {
 		http.Error(w, "unavailable", 500)
 		return

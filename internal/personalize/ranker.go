@@ -334,7 +334,11 @@ func (e *Engine) Prune(ctx context.Context) (int64, error) {
 	n, err := e.store.purge(ctx, now, e.opts.Retention)
 	if e.rk != nil && ctx.Err() == nil {
 		m, serveErr := purgeServes(ctx, e.rk.db, now, e.rk.opts.Retention, e.rk.opts.MaxItems)
-		return n + m, errors.Join(err, serveErr)
+		if serveErr != nil {
+			return n + m, errors.Join(err, serveErr)
+		}
+		packed, packedErr := pruneHomeRankFeatures(ctx, e.rk.db, e.rk.opts.MaxItems)
+		return n + m + packed, errors.Join(err, packedErr)
 	}
 	return n, err
 }

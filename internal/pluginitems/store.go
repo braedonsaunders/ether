@@ -2,6 +2,7 @@ package pluginitems
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -13,7 +14,9 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/partids"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -171,19 +174,27 @@ func (s *Service) hydrateArtSlice(ctx context.Context, items []core.KindItem) er
 		return nil
 	}
 	byRef := make(map[core.ItemRef][]int, len(items))
-	placeholders := make([]string, 0, len(items))
-	args := make([]any, 0, len(items))
+	refs := make([]core.ItemRef, 0, len(items))
 	for i := range items {
 		ref := items[i].Ref
 		if _, seen := byRef[ref]; !seen {
-			placeholders = append(placeholders, "?")
-			args = append(args, string(ref))
+			refs = append(refs, ref)
 		}
 		byRef[ref] = append(byRef[ref], i)
 	}
-	rows, err := s.catalogueReader(ctx).QueryContext(ctx,
-		`SELECT item_ref, role, url, width, height FROM plugin_item_art WHERE item_ref IN (`+strings.Join(placeholders, ",")+`) ORDER BY item_ref, role`,
-		args...)
+	isPG := store.DialectOf(s.db) == store.Postgres
+	set, arg := memberRefSource(isPG, refs)
+	const cols = "item_ref, role, url, width, height"
+	query := `SELECT ` + cols + ` FROM plugin_item_art WHERE item_ref IN (` + set + `) ORDER BY item_ref, role`
+	if isPG {
+		// Probe the item's artwork range without restricting the available roles.
+		query = `SELECT art.* FROM (` + set + `) wanted
+CROSS JOIN LATERAL (
+	SELECT ` + cols + ` FROM plugin_item_art WHERE item_ref = wanted.item_ref OFFSET 0
+) art
+ORDER BY art.item_ref, art.role`
+	}
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, query, arg)
 	if err != nil {
 		return err
 	}
@@ -539,7 +550,28 @@ func (s *Service) GetKindByLibrary(ctx context.Context, libraryID core.LibraryID
 }
 
 func (s *Service) getKind(ctx context.Context, libraryID core.LibraryID, pluginID, kindKey string) (KindRecord, error) {
-	rev, err := s.catalogueRevision(ctx)
+	if page, ok := ctx.Value(consoleKindsKey{}).(consoleKinds); ok {
+		if pluginID == "" && kindKey == "" {
+			if rec, ok := page.byLibrary[libraryID]; ok {
+				return rec, nil
+			}
+		} else if rec, ok := page.byKey[[2]string{pluginID, kindKey}]; ok {
+			return rec, nil
+		}
+	}
+
+	// A Home request may resolve the same declaration while building views,
+	// policies, rows and artwork. Share the declaration identity only; data
+	// snapshots and the revision checks bracketing a browse stay independent.
+	var rev catalogueRevision
+	var err error
+	if snap := s.snapshot(ctx); snap != nil {
+		rev = snap.revision
+	} else {
+		rev, err = reqmemo.Do(ctx, fmt.Sprintf("plugin-kind-revision:%p", s), func() (catalogueRevision, error) {
+			return s.catalogueRevision(ctx)
+		})
+	}
 	if err != nil {
 		return KindRecord{}, err
 	}
@@ -3501,6 +3533,12 @@ func (s *Service) LibraryTally(ctx context.Context, libraryID core.LibraryID) (m
 
 // SyncStateOf returns the current SyncState row for (pluginID, kindKey).
 func (s *Service) SyncStateOf(ctx context.Context, pluginID, kindKey string) (SyncState, error) {
+	return s.scanSyncState(s.db.QueryRowContext(ctx, syncStateSelect+` WHERE plugin_id=? AND kind_key=?`, pluginID, kindKey))
+}
+
+const syncStateSelect = `SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items, failure_json FROM plugin_sync_state`
+
+func (s *Service) scanSyncState(row rowScanner) (SyncState, error) {
 	var (
 		st          SyncState
 		gen         int64
@@ -3509,11 +3547,7 @@ func (s *Service) SyncStateOf(ctx context.Context, pluginID, kindKey string) (Sy
 		guardRaw    string
 		failureRaw  string
 	)
-	err := s.db.QueryRowContext(ctx, `
-SELECT plugin_id, kind_key, cursor, generation, last_started, last_ok, last_error, guard_json, items, failure_json
-FROM plugin_sync_state
-WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
-		&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items, &failureRaw)
+	err := row.Scan(&st.PluginID, &st.KindKey, &st.Cursor, &gen, &lastStarted, &lastOK, &st.LastError, &guardRaw, &st.Items, &failureRaw)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return SyncState{}, core.ErrNotFound
@@ -3541,7 +3575,7 @@ WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
 			st.DeleteGuard = parsed
 		}
 	}
-	if prog, ok := s.getSyncProgress(pluginID, kindKey); ok && prog.running {
+	if prog, ok := s.getSyncProgress(st.PluginID, st.KindKey); ok && prog.running {
 		st.Running = true
 		st.Phase = prog.phase
 		st.SyncedItems = prog.syncedItems
@@ -3550,7 +3584,7 @@ WHERE plugin_id = ? AND kind_key = ?`, pluginID, kindKey).Scan(
 			st.Items = int64(prog.itemsTotal)
 		}
 	}
-	if out, ok := s.getSyncOutcome(pluginID, kindKey); ok {
+	if out, ok := s.getSyncOutcome(st.PluginID, st.KindKey); ok {
 		outCopy := out
 		st.LastOutcome = &outCopy
 	}
@@ -3846,14 +3880,15 @@ func (s *Service) SavePartResolution(ctx context.Context, ref core.ItemRef, part
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-INSERT INTO plugin_resolutions(item_ref, pattern, source, negative, expires_at)
-VALUES(?, ?, ?, 0, ?)
+INSERT INTO plugin_resolutions(item_ref, pattern, source, negative, expires_at, winner_generation)
+VALUES(?, ?, ?, 0, ?, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
 	pattern    = excluded.pattern,
 	source     = excluded.source,
 	negative   = 0,
-	expires_at = excluded.expires_at`,
-		resolutionStorageKey(ref, partIdx), src.Pattern, string(raw), exp)
+	expires_at = excluded.expires_at,
+	winner_generation = excluded.winner_generation`,
+		resolutionStorageKey(ref, partIdx), src.Pattern, string(raw), exp, rand.Text())
 	return err
 }
 
@@ -3910,17 +3945,38 @@ WHERE plugin_resolutions.negative != 1 OR plugin_resolutions.expires_at <= ?`,
 // (otherwise a stale pick, e.g. a last-resort copy, is renewed on every
 // resolve). Two sources are the same when their non-empty ids match or when
 // same (optional, supplied by the caller for release-id matching) says so.
-func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool) error {
-	return s.savePartCandidates(ctx, ref, partIdx, sources, same, false)
+func (s *Service) SavePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool, ids ...CandidateParts) error {
+	return s.savePartCandidates(ctx, ref, partIdx, sources, same, false, ids)
 }
 
 // SeedPartCandidates records a full detail answer only if playback has not
 // stored a resolution for the item. A concurrent playback answer takes priority.
-func (s *Service) SeedPartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource) error {
-	return s.savePartCandidates(ctx, ref, partIdx, sources, nil, true)
+func (s *Service) SeedPartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, ids ...CandidateParts) error {
+	return s.savePartCandidates(ctx, ref, partIdx, sources, nil, true, ids)
 }
 
-func (s *Service) savePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool, seed bool) error {
+// CandidateParts binds the persisted source list to its Plex item.
+type CandidateParts struct {
+	Item     core.RatingKey
+	Releases []string
+}
+
+// PublishCandidateParts binds candidates kept only in the resolver's memory cache.
+func (s *Service) PublishCandidateParts(ctx context.Context, parts []CandidateParts) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, p := range parts {
+		if err := partids.Publish(ctx, tx, p.Item, p.Releases); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func (s *Service) savePartCandidates(ctx context.Context, ref core.ItemRef, partIdx *int, sources []core.PlayableSource, same func(saved, cand core.PlayableSource) bool, seed bool, ids []CandidateParts) error {
 	if len(sources) == 0 {
 		return nil
 	}
@@ -3936,39 +3992,60 @@ func (s *Service) savePartCandidates(ctx context.Context, ref core.ItemRef, part
 		return err
 	}
 	key := resolutionStorageKey(ref, partIdx)
+	var dropGeneration sql.NullString
+	if !seed {
+		var pattern, source, generation string
+		var negative int
+		err := s.db.QueryRowContext(ctx, `
+SELECT pattern, source, negative, winner_generation FROM plugin_resolutions WHERE item_ref = ?`, key,
+		).Scan(&pattern, &source, &negative, &generation)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		// Scan has released the read before invoking the caller's matcher.
+		if err == nil && negative == 0 && pattern != "" && source != "" && source != "{}" {
+			var saved core.PlayableSource
+			if json.Unmarshal([]byte(source), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
+				dropGeneration = sql.NullString{String: generation, Valid: true}
+			}
+		}
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
 	if seed {
-		_, err := s.db.ExecContext(ctx, `
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO NOTHING`, key, string(raw), exp)
-		return err
-	}
-	dropSrc := "" // saved source JSON to clear; cleared only if the row still holds it
-	var savedPattern, savedJSON string
-	var savedNeg int
-	qerr := s.db.QueryRowContext(ctx,
-		`SELECT pattern, source, negative FROM plugin_resolutions WHERE item_ref = ?`, key,
-	).Scan(&savedPattern, &savedJSON, &savedNeg)
-	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-		return qerr
-	}
-	if qerr == nil && savedNeg == 0 && savedPattern != "" && savedJSON != "" && savedJSON != "{}" {
-		var saved core.PlayableSource
-		if json.Unmarshal([]byte(savedJSON), &saved) == nil && !candidatesHoldSource(saved, sources, same) {
-			dropSrc = savedJSON
+		if err != nil {
+			return err
 		}
-	}
-	_, err = s.db.ExecContext(ctx, `
+	} else {
+		// If playback saved a newer winner, publish the list and leave that
+		// winner in place. Re-running the matcher could discard it.
+		_, err = tx.ExecContext(ctx, `
 INSERT INTO plugin_resolutions(item_ref, pattern, source, candidates, negative, expires_at)
 VALUES(?, '', '{}', ?, 0, ?)
 ON CONFLICT(item_ref) DO UPDATE SET
-	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '' ELSE plugin_resolutions.pattern END,
-	source     = CASE WHEN plugin_resolutions.negative != 0 OR (? != '' AND plugin_resolutions.source = ?) THEN '{}' ELSE plugin_resolutions.source END,
+	pattern    = CASE WHEN plugin_resolutions.negative != 0 OR plugin_resolutions.winner_generation = ? THEN '' ELSE plugin_resolutions.pattern END,
+	source     = CASE WHEN plugin_resolutions.negative != 0 OR plugin_resolutions.winner_generation = ? THEN '{}' ELSE plugin_resolutions.source END,
 	candidates = excluded.candidates,
 	negative   = 0,
 	expires_at = excluded.expires_at`,
-		key, string(raw), exp, dropSrc, dropSrc, dropSrc, dropSrc)
-	return err
+			key, string(raw), exp, dropGeneration, dropGeneration)
+		if err != nil {
+			return err
+		}
+	}
+	for _, parts := range ids {
+		if err := partids.Publish(ctx, tx, parts.Item, parts.Releases); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // candidatesHoldSource reports whether the saved winner is still offered by

@@ -89,10 +89,16 @@ func unmarshalHistoryTrace(data []byte, tr *Trace) error {
 }
 
 func historyField(value string) string {
-	if len(value) <= historyFieldLimit {
+	return truncateUTF8(value, historyFieldLimit)
+}
+
+// truncateUTF8 cuts value to at most limit bytes without splitting a
+// character.
+func truncateUTF8(value string, limit int) string {
+	if len(value) <= limit {
 		return value
 	}
-	end := historyFieldLimit
+	end := limit
 	for end > 0 && !utf8.RuneStart(value[end]) {
 		end--
 	}
@@ -123,7 +129,7 @@ func packHistoryTrace(raw []byte, tr Trace) string {
 				ReleaseID: summary.Winner, Name: historyField(c.Name), Indexer: historyField(c.Indexer), origin: c.origin,
 				IndexerID: historyField(c.IndexerID), PackID: historyField(c.PackID), Size: c.Size,
 				Height: c.Height, Score: c.Score, Pinned: c.Pinned, Attempted: c.Attempted,
-				HealthChecked: c.HealthChecked, Healthy: c.Healthy,
+				HealthChecked: c.HealthChecked, Healthy: c.Healthy, CachePromoted: c.CachePromoted,
 			}}
 			summary.Omitted--
 			break
@@ -235,19 +241,36 @@ type HistoryRecord struct {
 	// Trace is the full decision (candidates capped at 50); only
 	// HistoryEntry fills it.
 	Trace *Trace `json:"trace,omitempty"`
+	// ShowKey is an episode's show. Background marks the latest unattended
+	// search for the title (warm-ups and checks), replaced by the next one.
+	ShowKey    core.RatingKey `json:"showKey,omitempty,string"`
+	Background bool           `json:"background,omitempty"`
+	// SearchStored says every candidate of the search was stored with what
+	// became of it (false on older rows, and when that write was lost).
+	// StoredCandidates counts them; Search lists them when asked for.
+	SearchStored     bool              `json:"searchStored"`
+	StoredCandidates int               `json:"storedCandidates,omitempty"`
+	Search           []SearchCandidate `json:"search,omitempty"`
+	// UnrecordedBefore counts history writes lost just before this one.
+	UnrecordedBefore int    `json:"unrecordedBefore,omitempty"`
+	full             *Trace // memory-only mode: rows are built on request
 }
 
 // HistoryFilter narrows History. Zero values match everything.
 type HistoryFilter struct {
 	TitleKey core.RatingKey
-	Limit    int // default 50, at most 500
-	Offset   int
+	ShowKey  core.RatingKey
+	// Background includes the latest background search of each title.
+	Background bool
+	Limit      int // default 50, at most 500
+	Offset     int
 }
 
 // compactTrace bounds a trace for storage: the winner, the pinned release
 // and attempted candidates are kept first, followed by local files so a
 // remote search cannot hide why a local file was skipped.
 func compactTrace(tr Trace) Trace {
+	tr.ranked, tr.rankedLead = nil, nil
 	if len(tr.Candidates) <= maxTraceCandidates {
 		tr.Candidates = slices.Clone(tr.Candidates)
 		return tr
@@ -262,10 +285,12 @@ func compactTrace(tr Trace) Trace {
 			return 2
 		case c.localFile:
 			return 3
-		case !c.Rejected:
+		case c.CacheBlock != "":
 			return 4
+		case !c.Rejected:
+			return 5
 		}
-		return 5
+		return 6
 	}
 	cands := append([]CandidateTrace(nil), tr.Candidates...)
 	sort.SliceStable(cands, func(i, j int) bool { return rank(cands[i]) < rank(cands[j]) })
@@ -278,7 +303,8 @@ func historyFromTrace(tr Trace) HistoryRecord {
 	h := HistoryRecord{Outcome: tr.Outcome, At: tr.At, TitleKey: tr.TitleKey, TitleName: tr.TitleName, Profile: tr.Profile,
 		ReleaseID: tr.Winner, Error: tr.Err, Failover: tr.Failover, Pinned: tr.PinStatus == "used",
 		Unverified: tr.Unverified, Chooser: tr.Chooser, ChosenVersion: tr.ChosenVersion,
-		Candidates: len(tr.Candidates) + tr.Omitted, Played: tr.Played, PlaybackDevice: tr.PlaybackDevice, PlaybackReason: tr.PlaybackReason}
+		Candidates: len(tr.Candidates) + tr.Omitted, Played: tr.Played, PlaybackDevice: tr.PlaybackDevice, PlaybackReason: tr.PlaybackReason,
+		ShowKey: tr.ShowKey, Background: tr.Speculative}
 	if tr.Limits != nil {
 		h.Screen = tr.Limits.Screen
 		h.ProfileMaxHeight, h.ClientMaxHeight, h.EffectiveMaxHeight = tr.Limits.ProfileConfiguredMaxHeight, tr.Limits.ClientMaxHeight, tr.Limits.effectiveSourceMaxHeight()
@@ -306,7 +332,7 @@ func (s *Service) RecordKindDecision(ctx context.Context, tr Trace, redact func(
 // RecordDeliveredRelease persists the actual source independently of the
 // resolver's diagnostic traces, including changes that bypass another Resolve.
 func (s *Service) RecordDeliveredRelease(key core.RatingKey, title, profile, device string, rel core.Release, failover bool, reason string) {
-	c := CandidateTrace{origin: rel.Origin, ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, IndexerID: rel.IndexerID, Size: rel.Size}
+	c := CandidateTrace{origin: rel.Origin, src: sourceOf(rel), ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, IndexerID: rel.IndexerID, Size: rel.Size}
 	if rel.Target != nil {
 		c.PackID = rel.Target.PackID
 	}
@@ -317,9 +343,12 @@ func (s *Service) RecordDeliveredRelease(key core.RatingKey, title, profile, dev
 	}, nil)
 }
 
+// historyWork holds the caller's whole trace by reference; the history
+// worker compacts it and builds the stored search, so Play copies nothing.
 type historyWork struct {
-	trace  Trace
-	redact func(context.Context, string) string
+	trace      Trace
+	redact     func(context.Context, string) string
+	skipSearch bool // the queue had no room for the search: history row only
 }
 
 // History is optional diagnostics. The resolver owns its writes independently
@@ -333,7 +362,12 @@ func (s *Service) queueHistory(tr Trace, redact func(context.Context, string) st
 		tr.Outcome = resolveAttemptOutcome(stage, nil, tr, nil)
 		recordCandidateOutcomes(&tr)
 	}
-	work := []historyWork{{trace: compactTrace(tr), redact: redact}}
+	// A background row is replaced only by a later search: a resolve that
+	// searched nothing (a cool-off answer) leaves the stored one alone.
+	if tr.Speculative && (s.db == nil || len(tr.Discovery) == 0 && len(tr.Candidates) == 0) {
+		return
+	}
+	work := []historyWork{{trace: tr, redact: redact}}
 	if s.db == nil {
 		s.writeHistory(s.bgCtx, work)
 		return
@@ -344,12 +378,14 @@ func (s *Service) queueHistory(tr Trace, redact func(context.Context, string) st
 func (s *Service) writeHistory(ctx context.Context, work []historyWork) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	var values []string
-	var args []any
+	var rows []historyRow
 	for _, item := range work {
-		tr := item.trace
+		full := item.trace
+		tr := compactTrace(full)
 		if s.db == nil && item.redact == nil {
-			s.recordMemoryHistory(tr, historyFromTrace(tr))
+			h := historyFromTrace(tr)
+			h.full, h.StoredCandidates, h.SearchStored = &full, len(full.Candidates), true
+			s.recordMemoryHistory(tr, h)
 			continue
 		}
 		raw, err := json.Marshal(projectTraceOrigins(&tr))
@@ -369,12 +405,29 @@ func (s *Service) writeHistory(ctx context.Context, work []historyWork) error {
 			s.recordMemoryHistory(tr, h)
 			continue
 		}
-		values = append(values, "(?,?,?,?,?,?,?,?,?,?,?,?,?)")
-		args = append(args, h.At.Unix(), int64(h.TitleKey), historyField(h.TitleName), historyField(h.Profile),
+		row := historyRow{background: tr.Speculative, key: int64(h.TitleKey), args: []any{h.At.Unix(), int64(h.TitleKey), historyField(h.TitleName), historyField(h.Profile),
 			historyField(h.ReleaseID), historyField(h.ReleaseName), historyField(h.Indexer), h.Size,
-			historyField(h.Error), store.BoolInt(h.Failover), store.BoolInt(h.Pinned), h.Candidates, packHistoryTrace(raw, tr))
+			historyField(h.Error), store.BoolInt(h.Failover), store.BoolInt(h.Pinned), h.Candidates, packHistoryTrace(raw, tr),
+			int64(h.ShowKey), store.BoolInt(h.Background)}}
+		if item.skipSearch {
+			rows = append(rows, row)
+			continue
+		}
+		search, ok := searchCandidates(full), true
+		if item.redact != nil {
+			search, ok = redactSearch(ctx, search, item.redact)
+		}
+		if !ok {
+			// The redacted history row is kept without its search.
+			rows = append(rows, row)
+			continue
+		}
+		if blob, stored, err := encodeSearch(search); err == nil {
+			row.search, row.stored, row.complete = blob, stored, stored == len(full.Candidates)
+		}
+		rows = append(rows, row)
 	}
-	if len(values) == 0 {
+	if len(rows) == 0 {
 		return nil
 	}
 	done, err := store.BackgroundWrite(ctx, s.db)
@@ -382,35 +435,86 @@ func (s *Service) writeHistory(ctx context.Context, work []historyWork) error {
 		return err
 	}
 	defer done()
-	id, err := s.insertHistory(ctx, strings.Join(values, ","), args)
-	if err != nil {
+	// Lost writes are counted on the first foreground row that stores a
+	// search: a row without one cannot show the count, and a background row
+	// is replaced by the title's next one. With no such row it stays pending.
+	target := slices.IndexFunc(rows, func(r historyRow) bool { return !r.background && r.search != nil })
+	var dropped int64
+	if target >= 0 {
+		dropped = s.historyDropped.Swap(0)
+	}
+	if err := s.insertHistory(ctx, rows, target, dropped); err != nil {
+		s.historyDropped.Add(dropped)
 		return err
 	}
-	// Both retention bounds use indexes. Prune once per inserted batch.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_history WHERE id IN (
-		SELECT id FROM resolver_history WHERE id<=? OR resolved_at<? LIMIT 32)`,
-		id-int64(s.con.historyMax), s.now().Add(-s.con.historyAge).Unix()); err != nil {
-		s.log.Debug("resolver history not pruned", "err", err)
+	// Retention bounds use indexes. Prune once per inserted batch: the
+	// foreground by age every time (background activity alone still expires
+	// old rows), and each count bound only when the batch added that kind.
+	var foreground, background bool
+	for _, row := range rows {
+		foreground, background = foreground || !row.background, background || row.background
+	}
+	for _, q := range []struct {
+		where string
+		args  []any
+		run   bool
+	}{
+		{`background=0 AND resolved_at<?`, []any{s.now().Add(-s.con.historyAge).Unix()}, true},
+		{`background=0 AND id<=(SELECT id FROM resolver_history WHERE background=0 ORDER BY id DESC LIMIT 1 OFFSET ?)`, []any{s.con.historyMax}, foreground},
+		{`background=1 AND id<=(SELECT id FROM resolver_history WHERE background=1 ORDER BY id DESC LIMIT 1 OFFSET ?)`, []any{backgroundHistoryMax}, background},
+	} {
+		if !q.run {
+			continue
+		}
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM resolver_history WHERE id IN (
+			SELECT id FROM resolver_history WHERE `+q.where+` LIMIT 32)`, q.args...); err != nil {
+			s.log.Debug("resolver history not pruned", "err", err)
+		}
 	}
 	return nil
 }
 
-func (s *Service) insertHistory(ctx context.Context, values string, args []any) (int64, error) {
-	rows, err := s.db.QueryContext(ctx, `INSERT INTO resolver_history(resolved_at, rating_key, title_name, profile, release_id, release_name, indexer, size, error, failover, pinned, candidates, trace)
-		VALUES `+values+` RETURNING id`, args...)
+type historyRow struct {
+	args       []any
+	background bool
+	key        int64
+	search     []byte
+	stored     int
+	complete   bool // every row, duplicates included, is in search
+}
+
+// insertHistory writes rows with their stored searches in one transaction.
+// A background search replaces the title's previous one. Row target records
+// the dropped count.
+func (s *Service) insertHistory(ctx context.Context, rows []historyRow, target int, dropped int64) error {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return err
 	}
-	defer rows.Close()
-	var newest int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return 0, err
+	defer tx.Rollback() //nolint:errcheck
+	for i, row := range rows {
+		if row.background {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM resolver_history WHERE rating_key=? AND background=1`, row.key); err != nil {
+				return err
+			}
 		}
-		newest = max(newest, id)
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO resolver_history(resolved_at, rating_key, title_name, profile, release_id, release_name, indexer, size, error, failover, pinned, candidates, trace, show_key, background)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`, row.args...).Scan(&id); err != nil {
+			return err
+		}
+		if row.search != nil {
+			lost := int64(0)
+			if i == target {
+				lost = dropped
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO resolver_history_candidates(history_id, stored, complete, dropped, data) VALUES (?,?,?,?,?)`,
+				id, row.stored, store.BoolInt(row.complete), lost, row.search); err != nil {
+				return err
+			}
+		}
 	}
-	return newest, rows.Err()
+	return tx.Commit()
 }
 
 func (s *Service) recordMemoryHistory(tr Trace, h HistoryRecord) {
@@ -433,13 +537,19 @@ func (s *Service) recordMemoryHistory(tr Trace, h HistoryRecord) {
 	s.con.mu.Unlock()
 }
 
-const historyColumns = `id, resolved_at, rating_key, title_name, profile, release_id, release_name, indexer, size, error, failover, pinned, candidates`
+// The stored search's counts come from its own row; its data is read only
+// for one entry, on request.
+const historyColumns = `h.id, h.resolved_at, h.rating_key, h.title_name, h.profile, h.release_id, h.release_name, h.indexer, h.size, h.error, h.failover, h.pinned, h.candidates,
+	h.show_key, h.background, COALESCE(c.stored, 0), COALESCE(c.complete, 0), COALESCE(c.dropped, 0)`
+
+const historyFrom = ` FROM resolver_history h LEFT JOIN resolver_history_candidates c ON c.history_id=h.id`
 
 func scanHistory(r rowScanner, withTrace bool) (HistoryRecord, error) {
 	var h HistoryRecord
-	var at, key int64
-	var failover, pinned int
-	dest := []any{&h.ID, &at, &key, &h.TitleName, &h.Profile, &h.ReleaseID, &h.ReleaseName, &h.Indexer, &h.Size, &h.Error, &failover, &pinned, &h.Candidates}
+	var at, key, show int64
+	var failover, pinned, background, complete int
+	dest := []any{&h.ID, &at, &key, &h.TitleName, &h.Profile, &h.ReleaseID, &h.ReleaseName, &h.Indexer, &h.Size, &h.Error, &failover, &pinned, &h.Candidates,
+		&show, &background, &h.StoredCandidates, &complete, &h.UnrecordedBefore}
 	var raw string
 	if withTrace {
 		dest = append(dest, &raw)
@@ -450,6 +560,8 @@ func scanHistory(r rowScanner, withTrace bool) (HistoryRecord, error) {
 	h.At = time.Unix(at, 0)
 	h.TitleKey = core.RatingKey(key)
 	h.Failover, h.Pinned = failover == 1, pinned == 1
+	h.ShowKey, h.Background = core.RatingKey(show), background == 1
+	h.SearchStored = complete == 1
 	if withTrace && raw != "" {
 		var tr Trace
 		if err := DecodeHistoryTrace(raw, &tr); err == nil {
@@ -490,10 +602,10 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 		var all []HistoryRecord
 		for i := len(s.con.history) - 1; i >= 0; i-- {
 			h := s.con.history[i]
-			if f.TitleKey != 0 && h.TitleKey != f.TitleKey {
+			if f.TitleKey != 0 && h.TitleKey != f.TitleKey || f.ShowKey != 0 && h.ShowKey != f.ShowKey {
 				continue
 			}
-			h.Trace = nil
+			h.Trace, h.full = nil, nil
 			all = append(all, h)
 		}
 		s.con.mu.Unlock()
@@ -509,19 +621,32 @@ func (s *Service) History(ctx context.Context, f HistoryFilter) ([]HistoryRecord
 		s.markKept(ctx, all)
 		return all, total, nil
 	}
-	cond, args := "", []any{}
+	// Background rows are left out unless asked for; asked for, no
+	// predicate on the column at all. Count and page share the filters.
+	var where []string
+	var args []any
+	if !f.Background {
+		where = append(where, "h.background=0")
+	}
 	if f.TitleKey != 0 {
-		cond, args = " WHERE rating_key=?", append(args, int64(f.TitleKey))
+		where, args = append(where, "h.rating_key=?"), append(args, int64(f.TitleKey))
+	}
+	if f.ShowKey != 0 {
+		where, args = append(where, "h.show_key=?"), append(args, int64(f.ShowKey))
+	}
+	cond := ""
+	if len(where) > 0 {
+		cond = " WHERE " + strings.Join(where, " AND ")
 	}
 	var total int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resolver_history`+cond, args...).Scan(&total); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM resolver_history h`+cond, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	// The ceilings live only in the stored trace JSON (no columns of
 	// their own), so scan it in and drop the trace itself: the listing
 	// stays trace-free, as documented.
-	rows, err := s.db.QueryContext(ctx, `SELECT `+historyColumns+`, trace FROM resolver_history`+cond+
-		` ORDER BY resolved_at DESC, id DESC LIMIT ? OFFSET ?`, append(args, f.Limit, f.Offset)...)
+	rows, err := s.db.QueryContext(ctx, `SELECT `+historyColumns+`, h.trace`+historyFrom+cond+
+		` ORDER BY h.resolved_at DESC, h.id DESC LIMIT ? OFFSET ?`, append(args, f.Limit, f.Offset)...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -551,6 +676,7 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 		for _, h := range s.con.history {
 			if h.ID == id {
 				s.con.mu.Unlock()
+				h.full = nil
 				page := []HistoryRecord{h}
 				if h.Trace != nil {
 					trace := *h.Trace
@@ -565,7 +691,7 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 		s.con.mu.Unlock()
 		return HistoryRecord{}, core.ErrNotFound
 	}
-	row := s.db.QueryRowContext(ctx, `SELECT `+historyColumns+`, trace FROM resolver_history WHERE id=?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+historyColumns+`, h.trace`+historyFrom+` WHERE h.id=?`, id)
 	h, err := scanHistory(row, true)
 	if errors.Is(err, sql.ErrNoRows) {
 		return HistoryRecord{}, core.ErrNotFound
@@ -577,6 +703,22 @@ func (s *Service) HistoryEntry(ctx context.Context, id int64) (HistoryRecord, er
 		h = page[0]
 	}
 	return h, err
+}
+
+// HistorySearch returns every stored candidate of one history record, or
+// nil when the record has none (older rows, or a write that was lost).
+func (s *Service) HistorySearch(ctx context.Context, id int64) ([]SearchCandidate, error) {
+	if s.db != nil {
+		return loadSearch(ctx, s.db, id)
+	}
+	s.con.mu.Lock()
+	defer s.con.mu.Unlock()
+	for _, h := range s.con.history {
+		if h.ID == id && h.full != nil {
+			return searchCandidates(*h.full), nil
+		}
+	}
+	return nil, nil
 }
 
 // projectHistoryPayloadSizes refreshes the displayed bytes of existing history
@@ -644,7 +786,8 @@ func recordCandidateOutcomes(trace *Trace) {
 		c := &trace.Candidates[i]
 		if c.err != nil {
 			stage := "check"
-			if c.FetchDuration > 0 && !c.HealthChecked {
+			// A grab can finish within one clock tick.
+			if c.grabAttempted && !c.HealthChecked {
 				stage = "grab"
 			}
 			c.Outcome = events.ClassifyAttempt(stage, c.err, nil, c.Reason)
@@ -657,7 +800,7 @@ func recordCandidateOutcomes(trace *Trace) {
 			c.Outcome = core.AttemptOutcome{State: state, Stage: stage, Detail: logredact.Source(c.Reason)}
 		} else if c.Attempted {
 			c.Outcome = core.AttemptOutcome{State: core.AttemptSucceeded, Stage: "check"}
-			if !c.HealthChecked && c.FetchDuration > 0 {
+			if c.grabAttempted && !c.HealthChecked {
 				c.Outcome.Stage = "grab"
 			}
 		}

@@ -45,7 +45,8 @@ func (s *Server) readTrackScope(ctx context.Context, key, showHint frontend.Rati
 		if show == 0 {
 			show = showHint
 		}
-		if show == 0 {
+		parents, _ := ctx.Value(streamEpisodeParentsKey{}).(map[frontend.RatingKey]frontend.RatingKey)
+		if _, covered := parents[key]; show == 0 && !covered {
 			if local, ok := s.catalog().(frontend.StoredTitleLookup); ok {
 				if title, err := local.StoredTitle(ctx, key); err == nil && title != nil {
 					show = titleShow(title)
@@ -65,12 +66,19 @@ func (s *Server) readTrackScope(ctx context.Context, key, showHint frontend.Rati
 	return scope
 }
 
+type streamEpisodeParentsKey struct{}
+
 func (s *Server) trackPreferences() frontend.TrackPreferenceSelector {
 	return s.exp().NewTrackPreferenceSelector(frontend.TrackPreferenceSelectorOptions{Source: s.svc().trackPrefs, GetTitle: func(ctx context.Context, key frontend.RatingKey) (*frontend.Title, error) {
 		if s.catalog() == nil {
 			return nil, frontend.ErrNotAvailable
 		}
 		if key.Kind() == frontend.KindEpisode {
+			if parents, ok := ctx.Value(streamEpisodeParentsKey{}).(map[frontend.RatingKey]frontend.RatingKey); ok {
+				if show, found := parents[key]; found {
+					return &frontend.Title{Key: key, ShowKey: show}, nil
+				}
+			}
 			if local, ok := s.catalog().(frontend.StoredTitleLookup); ok {
 				return local.StoredTitle(ctx, key)
 			}
@@ -86,17 +94,28 @@ func (s *Server) preferredSelection(ctx context.Context, u *frontend.Viewer, key
 	start := time.Now()
 	pr := FromContext(ctx)
 	selected, err := s.trackPreferences().SelectScoped(ctx, u, key, info, original, s.trackScope(ctx, key), frontend.TrackSelection{Audio: sel.audio, AudioSet: sel.audioSet, Subtitle: sel.subtitle, SubtitleSet: sel.subtitleSet}, func(err error) {
-		s.warnEnrichment(ctx, pr, "scoped stream preferences unavailable", start, err)
+		s.warnStreamPreferences(ctx, pr, "scoped stream preferences unavailable", start, err)
 		pr.requireEnrichment(key)
 	})
 	if err != nil {
-		s.warnEnrichment(ctx, pr, "stream preferences unavailable", start, err)
+		s.warnStreamPreferences(ctx, pr, "stream preferences unavailable", start, err)
 		pr.requireEnrichment(key)
 		return sel
 	}
 	sel.audio, sel.audioSet = selected.Audio, selected.AudioSet
 	sel.subtitle, sel.subtitleSet = selected.Subtitle, selected.SubtitleSet
 	return sel
+}
+
+func (s *Server) warnStreamPreferences(ctx context.Context, pr *Request, msg string, start time.Time, err error) {
+	if !reqmemo.PageSnapshot(ctx) {
+		s.warnEnrichment(ctx, pr, msg, start, err)
+		return
+	}
+	_, _ = reqmemo.Do(ctx, "plex:track-warning:"+msg, func() (bool, error) {
+		s.warnEnrichment(ctx, pr, msg, start, err)
+		return true, nil
+	})
 }
 
 // languageVersionSelection points a per-language version's selected
@@ -424,7 +443,7 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 		} else if pre, ok := s.playback().(resumePagePreloader); ok {
 			ctx, probedKeys = pre.PreloadResumes(ctx, pr.User, playable)
 		}
-		if !o.detail && !o.detailEpisodes {
+		if !reqmemo.PageSnapshot(ctx) && !o.detail && !o.detailEpisodes {
 			seen := make(map[frontend.RatingKey]bool, len(probedKeys))
 			for _, k := range probedKeys {
 				seen[k] = true
@@ -446,6 +465,25 @@ func (s *Server) preloadPageStreams(ctx context.Context, pr *Request, ts []front
 					}
 				}
 			}
+		}
+	}
+	if reqmemo.PageSnapshot(ctx) {
+		// A warm probe can appear after preparation or from a version slot.
+		// Prime every eligible title so that transition stays in memory.
+		o.detail, o.storedOnly = true, true
+		parents := make(map[frontend.RatingKey]frontend.RatingKey)
+		var episodes []frontend.RatingKey
+		for i := range ts {
+			if key := ts[i].Key; key.Kind() == frontend.KindEpisode {
+				episodes = append(episodes, key)
+				if key.Parent().Parent() == 0 {
+					parents[key] = titleShow(&ts[i])
+				}
+			}
+		}
+		ctx = context.WithValue(ctx, streamEpisodeParentsKey{}, parents)
+		if source, ok := s.host.SkipMarkers.(frontend.CachedMarkerPageReader); ok {
+			ctx = source.WithCachedMarkerPage(ctx, episodes)
 		}
 	}
 	s.preloadShowLanguages(ctx, pr, ts, o, probedKeys...)

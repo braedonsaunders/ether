@@ -1,14 +1,38 @@
 // Package perftrace carries optional request details from the dispatcher to the trace writer.
 package perftrace
 
-import "context"
+import (
+	"context"
+	"net/http"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/lifecycle"
+)
 
 type requestKey struct{}
+type intentionalWaitKey struct{}
+type backgroundWorkKey struct{}
+
+func WithBackgroundWork(ctx context.Context, work *lifecycle.Activity) context.Context {
+	return context.WithValue(ctx, backgroundWorkKey{}, work)
+}
+
+// BeginBackgroundWork lets a measurement join work that can outlive the
+// response while still using the request's database accounting.
+func BeginBackgroundWork(ctx context.Context) func() {
+	if work, ok := ctx.Value(backgroundWorkKey{}).(*lifecycle.Activity); ok {
+		work.Add()
+		return work.Done
+	}
+	return func() {}
+}
 
 // Request contains details set by the handler before it returns.
 type Request struct {
-	Route       string
-	RenditionID string
+	Route           string
+	Registration    string
+	RenditionID     string
+	IntentionalWait time.Duration
 }
 
 func WithRequest(ctx context.Context, details *Request) context.Context {
@@ -18,4 +42,29 @@ func WithRequest(ctx context.Context, details *Request) context.Context {
 func FromContext(ctx context.Context) *Request {
 	details, _ := ctx.Value(requestKey{}).(*Request)
 	return details
+}
+
+// WithIntentionalWaits lets a long-poll handler mark just the time spent
+// waiting for a notification, while keeping its ordinary work on the budget.
+func WithIntentionalWaits(ctx context.Context) context.Context {
+	if request := FromContext(ctx); request != nil {
+		return context.WithValue(ctx, intentionalWaitKey{}, request)
+	}
+	return ctx
+}
+
+// StartIntentionalWait measures a blocking wait on the request goroutine.
+func StartIntentionalWait(ctx context.Context) func() {
+	if request, ok := ctx.Value(intentionalWaitKey{}).(*Request); ok {
+		start := time.Now()
+		return func() { request.IntentionalWait += time.Since(start) }
+	}
+	return func() {}
+}
+
+// Route records the registration chosen by the serving router.
+func Route(r *http.Request, method, pattern string) {
+	if request := FromContext(r.Context()); request != nil {
+		request.Registration = method + " " + pattern
+	}
 }

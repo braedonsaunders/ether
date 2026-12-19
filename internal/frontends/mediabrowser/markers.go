@@ -40,7 +40,7 @@ func (i *instance) mediaSegments(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
+	detail, err := i.host.Experience.Item(r.Context(), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key, MarkersOnly: true})
 	if err != nil {
 		http.NotFound(w, r)
 		return

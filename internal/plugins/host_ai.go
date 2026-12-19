@@ -601,7 +601,7 @@ func (m *Manager) AISearchGranted(ctx context.Context, pluginID string) bool {
 	if m == nil || m.store == nil || pluginID == "" {
 		return false
 	}
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil || !r.Enabled {
 		return false
 	}

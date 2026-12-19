@@ -13,7 +13,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/atomicfile"
-	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"modernc.org/sqlite"
 )
@@ -163,21 +162,20 @@ func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, er
 // the copy from before the upgrade is the one worth keeping.
 const preMigrateIncomplete = ".incomplete"
 
-// copyUpgradeSnapshot reads committed pages through SQLite, including the
-// WAL. On small hosts copy in page order instead of rebuilding all indexes
-// with VACUUM INTO. The rollback image may retain free pages, so use the
-// compact path when space is tight.
-func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bool) error {
+// copyUpgradeSnapshot falls back to reading committed pages through SQLite,
+// including the WAL. On small hosts copy in page order instead of rebuilding
+// indexes with VACUUM INTO. Use the compact path when space is tight.
+func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bool) (string, error) {
 	if compact || !hoststat.SmallMemoryHost() {
 		_, err := db.ExecContext(ctx, `VACUUM INTO ?`, tmp)
-		return err
+		return "vacuum into", err
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return "sqlite backup", err
 	}
 	defer conn.Close()
-	return conn.Raw(func(raw any) (err error) {
+	return "sqlite backup", conn.Raw(func(raw any) (err error) {
 		if wrapped, ok := raw.(*stmtConn); ok {
 			raw = wrapped.inner
 		}
@@ -205,10 +203,9 @@ func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bo
 }
 
 // snapshotBeforeMigrate writes a consistent copy of the SQLite database at
-// path (reading through the WAL rather than copying the live
-// file) to path+PreMigrateSuffix when an existing database has migrations
+// path to path+PreMigrateSuffix when an existing database has migrations
 // pending, so an upgrade whose migration goes wrong can be rolled back by
-// hand. files are stored next to it. Everything is written to temporary
+// hand. Companion files are stored next to it. Everything is written to temporary
 // names first and renamed into place; all of it is owner-only like the
 // database. It reports whether a snapshot was written. Callers treat errors as
 // non-fatal and call verifyPreMigrate once Migrate succeeds.
@@ -233,42 +230,76 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	tmp := dst + ".tmp"
 	tmpFiles := dst + PreMigrateFilesSuffix + ".tmp"
 	cleanup := func() { os.Remove(tmp); os.RemoveAll(tmpFiles) }
-	// VACUUM INTO needs an absent or empty target; creating it empty first
-	// fixes its mode (the copy holds the same credentials as ether.db).
+	// Drop temporary files left by an interrupted snapshot.
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
 	if err := os.RemoveAll(tmpFiles); err != nil {
 		return false, err
 	}
-	// A copy needs the database's size free. When the volume is short, drop
-	// the completed snapshot from the previous upgrade first so this upgrade's
-	// rollback fits.
-	compact := false
-	if st, err := os.Stat(path); err == nil {
-		if _, free, err := datafs.Usage(filepath.Dir(path)); err == nil && free < st.Size()+256<<20 {
+	report(progress, Progress{Stage: StageSnapshot, Total: pending})
+	start := time.Now()
+	method, fastErr := copyCheckpointedSnapshot(ctx, db, path, tmp)
+	if fastErr != nil {
+		if err := ctx.Err(); err != nil {
+			cleanup()
+			return false, err
+		}
+		if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			cleanup()
+			return false, err
+		}
+		// Keep the previous low-space behavior for the SQLite fallback.
+		// A reflink can succeed without needing to reclaim the old copy.
+		compact := false
+		if st, err := os.Stat(path); err == nil && snapshotVolumeShort(path, st.Size()) {
 			compact = true
 			_ = os.Remove(dst)
 			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
 		}
+		// SQLite needs an absent or empty target. Create it with private
+		// permissions since it holds the same credentials as the database.
+		f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			cleanup()
+			return false, err
+		}
+		if err := f.Close(); err != nil {
+			cleanup()
+			return false, err
+		}
+		method, err = copyUpgradeSnapshot(ctx, db, tmp, compact)
+		if err != nil {
+			cleanup()
+			return false, fmt.Errorf("snapshot into %s: %w", tmp, errors.Join(fastErr, err))
+		}
+		storeLog().Debug("store: using SQLite for pre-migrate snapshot", "err", fastErr)
 	}
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
+	// Cloning can preserve the source mtime. Both retention and the tier
+	// migration use this timestamp to tell when the snapshot was taken.
+	now := time.Now()
+	if err := os.Chtimes(tmp, now, now); err != nil {
+		cleanup()
 		return false, err
 	}
-	f.Close()
-	report(progress, Progress{Stage: StageSnapshot, Total: pending})
-	if err := copyUpgradeSnapshot(ctx, db, tmp, compact); err != nil {
+	f, err := os.OpenFile(tmp, os.O_WRONLY, 0)
+	if err != nil {
 		cleanup()
-		return false, fmt.Errorf("snapshot into %s: %w", tmp, err)
+		return false, err
 	}
+	if err := errors.Join(f.Sync(), f.Close()); err != nil {
+		cleanup()
+		return false, err
+	}
+	// A full quick_check reads the whole copy and would add another pass
+	// over the database before startup. Keep the existing post-migration checks.
 	if len(files) > 0 {
 		if err := os.Mkdir(tmpFiles, 0o700); err != nil {
 			cleanup()
 			return false, err
 		}
 		for _, sf := range files {
-			if err := os.WriteFile(filepath.Join(tmpFiles, sf.Name), sf.Data, 0o600); err != nil {
+			if err := atomicfile.Write(filepath.Join(tmpFiles, sf.Name), sf.Data, 0o600); err != nil {
 				cleanup()
 				return false, err
 			}
@@ -276,9 +307,11 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	}
 	// Rotate: drop the oldest generation, shift the rest down by one.
 	oldest := preMigrateGen(dst, PreMigrateKeep-1)
-	if err := os.Remove(oldest); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		cleanup()
-		return false, err
+	if oldest != dst {
+		if err := os.Remove(oldest); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			cleanup()
+			return false, err
+		}
 	}
 	if err := os.RemoveAll(oldest + PreMigrateFilesSuffix); err != nil {
 		cleanup()
@@ -307,9 +340,13 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	}
 	// Nothing has migrated yet, so a crash before this marker exists only
 	// means the next start snapshots the same, still unmigrated database.
-	if err := os.WriteFile(dst+preMigrateIncomplete, nil, 0o600); err != nil {
+	// Publishing the marker also syncs the parent directory containing
+	// both snapshot renames.
+	if err := atomicfile.Write(dst+preMigrateIncomplete, nil, 0o600); err != nil {
 		return true, err
 	}
+	storeLog().Info("store: wrote pre-migrate snapshot",
+		"path", dst, "method", method, "duration", time.Since(start))
 	return true, nil
 }
 

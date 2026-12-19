@@ -3,8 +3,8 @@ package playback
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
-	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -58,7 +58,7 @@ func (m *Manager) resumedVersion(ctx context.Context, user *core.User, key core.
 	if err != nil || point == nil {
 		return core.MediaInfo{}, core.Release{}, "", false
 	}
-	profile := m.selectProfile(caps, user, key)
+	profile := m.selectReadProfile(ctx, caps, user, key)
 	rp, err := m.resumeForProfile(ctx, user, key, known, caps, point, profile)
 	if rp == nil && err == nil && !caps.Remote && m.deps.SelectProfile != nil {
 		// A client behind a Docker bridge or LAN subnet may send location=wan
@@ -69,7 +69,7 @@ func (m *Manager) resumedVersion(ctx context.Context, user *core.User, key core.
 		if limit > 0 && (rcaps.MaxBitrateKbps == 0 || limit < rcaps.MaxBitrateKbps) {
 			rcaps.MaxBitrateKbps = limit
 		}
-		if remote := m.selectProfile(rcaps, user, key); profileKey(remote) != profileKey(profile) {
+		if remote := m.selectReadProfile(ctx, rcaps, user, key); profileKey(remote) != profileKey(profile) {
 			rp, err = m.resumeForProfile(ctx, user, key, known, rcaps, point, remote)
 		}
 	}
@@ -165,18 +165,19 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 	records := make(map[core.RatingKey]resumeRecord)
 	if m.resume.db != nil {
 		queryOK := true
-		const batch = 500
-		for chunk := range store.Chunks(uniqueKeys, batch) {
-			args := make([]any, 0, 1+len(chunk))
-			args = append(args, user.ID)
-			for _, k := range chunk {
-				args = append(args, int64(k))
-			}
-			rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `SELECT `+resumeColumns+` FROM playback_resume WHERE user_id=? AND rating_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
-			if err != nil {
-				queryOK = false
-				break
-			}
+		ids := make([]int64, len(uniqueKeys))
+		for i, key := range uniqueKeys {
+			ids[i] = int64(key)
+		}
+		encoded, _ := json.Marshal(ids)
+		keyRows := "SELECT value FROM json_each(?)"
+		if store.DialectOf(m.resume.db) == store.Postgres {
+			keyRows = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+		}
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `SELECT `+resumeColumns+` FROM playback_resume WHERE user_id=? AND rating_key IN (`+keyRows+`)`, user.ID, string(encoded))
+		if err != nil {
+			queryOK = false
+		} else {
 			for rows.Next() {
 				rec, err := scanResume(rows)
 				if err != nil {
@@ -185,15 +186,15 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 				}
 				records[rec.key] = rec
 			}
-			if rows.Err() != nil {
-				queryOK = false
-			}
+			queryOK = queryOK && rows.Err() == nil
 			rows.Close()
-			if !queryOK {
-				break
-			}
 		}
-		if queryOK {
+		if !queryOK && reqmemo.PageSnapshot(ctx) {
+			// The page still has live resume state. Avoid a point read for
+			// every card after the bounded storage read failed.
+			clear(records)
+		}
+		if queryOK || reqmemo.PageSnapshot(ctx) {
 			for _, k := range uniqueKeys {
 				if rec, ok := records[k]; ok {
 					cp := rec
@@ -252,8 +253,17 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 	}
 
 	if batcher, ok := m.deps.Resolver.(core.ReleaseBatchBlockChecker); ok && len(releaseIDs) > 0 {
-		if blocked, err := batcher.ReleasesBlocked(ctx, releaseIDs); err == nil {
+		blocked, err := batcher.ReleasesBlocked(ctx, releaseIDs)
+		if err == nil {
 			ctx = withPreloadedBlocks(ctx, blocked)
+		} else if reqmemo.PageSnapshot(ctx) {
+			// Point checks already treat an unreadable blocklist as blocked.
+			blocked = make(map[string]bool, len(releaseIDs))
+			for _, id := range releaseIDs {
+				blocked[id] = true
+			}
+			ctx = withPreloadedBlocks(ctx, blocked)
+			return ctx, nil
 		}
 	}
 
@@ -270,33 +280,30 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 		if len(wanted) > 0 {
 			probes := map[string]*probeCache{}
 			probeOK := true
-			const batch = 500
-			tuple := "(?,?,?)"
-			if store.DialectOf(m.resume.db) == store.Postgres {
-				tuple = "(CAST(? AS BIGINT),CAST(? AS TEXT),CAST(? AS TEXT))"
+			type probeKey struct {
+				Key  int64  `json:"k"`
+				Rel  string `json:"r"`
+				Hash string `json:"h"`
 			}
-			for chunk := range store.Chunks(wanted, batch) {
-				args := make([]any, 0, 3*len(chunk)+1)
-				for _, c := range chunk {
-					args = append(args, int64(c.key), c.releaseID, c.hash)
-				}
-				args = append(args, user.ID)
-				values := strings.Repeat(tuple+",", len(chunk)-1) + tuple
-				rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `WITH wanted(k,rel,h) AS (VALUES `+values+`)
-					SELECT p.rating_key, p.release_id, p.nzb_hash, p.size, p.info_json
-					FROM wanted w CROSS JOIN playback_probe p
-					WHERE p.user_id=? AND p.rating_key=w.k AND p.release_id=w.rel AND p.nzb_hash=w.h`, args...)
-				if err != nil {
-					probeOK = false
-					break
-				}
+			keys := make([]probeKey, len(wanted))
+			for i, c := range wanted {
+				keys[i] = probeKey{int64(c.key), c.releaseID, c.hash}
+			}
+			encoded, _ := json.Marshal(keys)
+			keyRows := `SELECT json_extract(value,'$.k'), json_extract(value,'$.r'), json_extract(value,'$.h') FROM json_each(?)`
+			if store.DialectOf(m.resume.db) == store.Postgres {
+				keyRows = `SELECT k,r,h FROM json_to_recordset(CAST(? AS JSON)) AS item(k BIGINT,r TEXT,h TEXT)`
+			}
+			rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, m.resume.db), `WITH wanted(k,rel,h) AS (`+keyRows+`)
+				SELECT p.rating_key, p.release_id, p.nzb_hash, p.size, p.info_json
+				FROM wanted w CROSS JOIN playback_probe p
+				WHERE p.user_id=? AND p.rating_key=w.k AND p.release_id=w.rel AND p.nzb_hash=w.h`, string(encoded), user.ID)
+			if err != nil {
+				probeOK = false
+			} else {
 				for rows.Next() {
-					var (
-						rk          int64
-						relID, hash string
-						size        int64
-						raw         string
-					)
+					var rk, size int64
+					var relID, hash, raw string
 					if err := rows.Scan(&rk, &relID, &hash, &size, &raw); err != nil {
 						probeOK = false
 						break
@@ -305,15 +312,13 @@ func (m *Manager) PreloadResumes(ctx context.Context, user *core.User, keys []co
 						probes[probeInfoMemoKey(user.ID, core.RatingKey(rk), relID, hash)] = pc
 					}
 				}
-				if rows.Err() != nil {
-					probeOK = false
-				}
+				probeOK = probeOK && rows.Err() == nil
 				rows.Close()
-				if !probeOK {
-					break
-				}
 			}
-			if probeOK {
+			if !probeOK && reqmemo.PageSnapshot(ctx) {
+				clear(probes)
+			}
+			if probeOK || reqmemo.PageSnapshot(ctx) {
 				for _, c := range candidates {
 					if c.releaseID == "" || c.hash == "" || m.resume.liveProbeHash(user.ID, c.key, c.releaseID, c.hash) != nil {
 						continue
@@ -379,7 +384,7 @@ func (m *Manager) ObservedMediaInfo(ctx context.Context, userID int64, key core.
 
 // ObservedMediaInfoMany batches ObservedMediaInfo across a page of titles so
 // quality overlay badges scan active sessions once and query playback_probe +
-// playback_resume in bounded chunks instead of once per tile.
+// playback_resume once per page.
 func (m *Manager) ObservedMediaInfoMany(ctx context.Context, userID int64, keys []core.RatingKey) (map[core.RatingKey]*ObservedMedia, error) {
 	out := make(map[core.RatingKey]*ObservedMedia, len(keys))
 	if userID <= 0 || len(keys) == 0 {
@@ -492,39 +497,27 @@ func (s *resumeStore) observedMediaMany(ctx context.Context, userID int64, keys 
 	}
 	lo := now.Add(-30 * 24 * time.Hour).UnixMilli()
 	hi := now.UnixMilli()
-	const batch = 500
-	for chunk := range store.Chunks(keys, batch) {
-		args := make([]any, 0, 3+len(chunk))
-		args = append(args, userID, lo, hi)
-		for _, k := range chunk {
-			args = append(args, int64(k))
-		}
-		rows, err := s.db.QueryContext(ctx, `SELECT p.rating_key,p.info_json,p.size,p.updated_at FROM playback_probe p
+	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), keys)
+	rows, err := s.db.QueryContext(ctx, `SELECT p.rating_key,p.info_json,p.size,p.updated_at FROM playback_probe p
  JOIN playback_resume r ON r.user_id=p.user_id AND r.rating_key=p.rating_key
  AND r.release_id=p.release_id AND r.nzb_hash=p.nzb_hash AND r.size=p.size
- WHERE p.user_id=? AND p.nzb_hash<>'' AND p.updated_at BETWEEN ? AND ? AND p.rating_key IN (`+store.Placeholders(len(chunk))+`)`, args...)
-		if err != nil {
+ WHERE p.user_id=? AND p.nzb_hash<>'' AND p.updated_at BETWEEN ? AND ? AND p.rating_key IN (`+source+`)`, userID, lo, hi, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rk, size, updated int64
+		var raw string
+		if err := rows.Scan(&rk, &raw, &size, &updated); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var rk, size, updated int64
-			var raw string
-			if err := rows.Scan(&rk, &raw, &size, &updated); err != nil {
-				rows.Close()
-				return nil, err
+		if obs := decodeObservedMediaRow(raw, size, updated); obs != nil {
+			k := core.RatingKey(rk)
+			if prev := out[k]; prev == nil || obs.At.After(prev.At) {
+				out[k] = obs
 			}
-			if obs := decodeObservedMediaRow(raw, size, updated); obs != nil {
-				k := core.RatingKey(rk)
-				if prev := out[k]; prev == nil || obs.At.After(prev.At) {
-					out[k] = obs
-				}
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
 		}
 	}
-	return out, nil
+	return out, rows.Err()
 }

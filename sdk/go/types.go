@@ -51,6 +51,7 @@ const (
 
 // Manifest is the EPP/1 manifest document served at GET /manifest.json.
 type Manifest struct {
+	Adult         bool                 `json:"adult,omitempty"`
 	ID            string               `json:"id"`
 	Version       string               `json:"version"`
 	Name          string               `json:"name"`
@@ -453,18 +454,20 @@ type Presentations struct {
 
 // MediaKindMeta declares one content kind; each kind becomes its own library.
 type MediaKindMeta struct {
-	Key     string          `json:"key"`
-	Label   string          `json:"label"`
-	Media   string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
-	Library KindLibraryDecl `json:"library"`
-	Levels  []KindLevel     `json:"levels"`
-	Fields  []KindField     `json:"fields,omitempty"`
-	Art     []KindArt       `json:"art,omitempty"`
-	Present Presentations   `json:"present,omitempty"`
-	Browse  KindBrowseDecl  `json:"browse"`
-	Sync    KindSyncDecl    `json:"sync"`
-	Cache   *KindCacheDecl  `json:"cache,omitempty"`
-	Match   *KindMatchDecl  `json:"match,omitempty"`
+	// SearchCategories are the default indexer categories for this library.
+	SearchCategories []int           `json:"searchCategories,omitempty"`
+	Key              string          `json:"key"`
+	Label            string          `json:"label"`
+	Media            string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	Library          KindLibraryDecl `json:"library"`
+	Levels           []KindLevel     `json:"levels"`
+	Fields           []KindField     `json:"fields,omitempty"`
+	Art              []KindArt       `json:"art,omitempty"`
+	Present          Presentations   `json:"present,omitempty"`
+	Browse           KindBrowseDecl  `json:"browse"`
+	Sync             KindSyncDecl    `json:"sync"`
+	Cache            *KindCacheDecl  `json:"cache,omitempty"`
+	Match            *KindMatchDecl  `json:"match,omitempty"`
 	// Lyrics: the provider implements LyricsProvider (POST /ether/v1/kinds/{kind}/lyrics).
 	Lyrics bool `json:"lyrics,omitempty"`
 	// Related: the provider implements RelatedProvider (POST /ether/v1/kinds/{kind}/related).
@@ -761,14 +764,17 @@ type SetupStep struct {
 	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
-// SetupPairing declares two distinct plugin routes under /ether/v1/setup/<step>/.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"`
-	Poll  string `json:"poll"`
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 
 // SourceMeta describes a stream source contribution.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string         `json:"scope,omitempty"`
 	Class     string         `json:"class"`
 	Abilities []string       `json:"abilities,omitempty"`
 	Limits    map[string]any `json:"limits,omitempty"`
@@ -804,6 +810,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background lets Ether send scheduled and warm-up category searches.
+	Background bool `json:"background,omitempty"`
 }
 
 // ChannelsMeta describes a Live TV channel contribution.

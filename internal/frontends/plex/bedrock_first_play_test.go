@@ -433,16 +433,36 @@ func TestBedrockPlayQueueProbesVersionsConcurrentlyWithAuto(t *testing.T) {
 	if err := xml.Unmarshal(pq.Body.Bytes(), &mc); err != nil {
 		t.Fatalf("unmarshal playQueue: %v\n%s", err, pq.Body.String())
 	}
-	var media4K *xmlMedia
-	for i := range mc.Video[0].Media {
-		m := &mc.Video[0].Media[i]
-		if m.ID != int64(fightClub.Key) && strings.HasPrefix(m.Title, "4K ") && strings.HasSuffix(m.Title, " · 10.0 GB") {
-			media4K = m
+	// The native picker can project a compact display label or the probed
+	// sample's dimensions. Identify the issued row by the release behind
+	// its selector so a different alternate cannot satisfy this assertion.
+	ik := playIdentityKey{userID: ownerUser.ID, clientID: "iphone-715", key: fightClub.Key}
+	pin := f.srv.playIDs.pinned(ik, false, f.srv.now())
+	var selector string
+	for _, v := range pin.variants {
+		if !v.Auto && v.Release.ID == rel4K.ID {
+			selector = versionIdentity(v)
+			if v.Release.Size != rel4K.Size {
+				t.Fatalf("4K offer lost its advertised source size: %+v", v.Release)
+			}
 			break
 		}
 	}
-	if media4K == nil {
-		t.Fatalf("POST /playQueues missing 4K Media entry:\n%s", pq.Body.String())
+	if selector == "" || len(mc.Video) != 1 {
+		t.Fatalf("POST /playQueues missing issued 4K choice:\n%s", pq.Body.String())
+	}
+	var media4K *xmlMedia
+	for i := range mc.Video[0].Media {
+		m := &mc.Video[0].Media[i]
+		if ref, ok := f.srv.variantIDs.lookup(m.ID); ok && ref.key == fightClub.Key && ref.releaseID == selector {
+			if media4K != nil {
+				t.Fatalf("POST /playQueues duplicated the 4K choice:\n%s", pq.Body.String())
+			}
+			media4K = m
+		}
+	}
+	if media4K == nil || media4K.ID == int64(fightClub.Key) || media4K.Title == "" || len(media4K.Part) != 1 {
+		t.Fatalf("POST /playQueues missing a usable 4K Media entry:\n%s", pq.Body.String())
 	}
 	hasSelectedSub := false
 	for _, st := range media4K.Part[0].Stream {

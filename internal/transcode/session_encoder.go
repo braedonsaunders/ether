@@ -141,6 +141,9 @@ func (s *Session) encoderSegLocked(r *run) (int, bool) {
 // suspended (Windows) it stops ffmpeg instead and restarts it at the next
 // missing segment in time.
 func (s *Session) throttleLocked() {
+	if s.releasePausedDASHOpeningLocked() {
+		return
+	}
 	if s.archiveInput || s.measuredMatroskaAwaitOpeningLocked() || (s.m.opts.maxAhead <= 0 && !s.speculative) || s.info.Duration <= 0 {
 		return
 	}
@@ -486,7 +489,7 @@ func (s *Session) primeOpening(selected chan struct{}) {
 }
 
 func (s *Session) selectOpeningPrimeLocked() bool {
-	if s.closed || s.liveInput || s.cur != nil || s.runSeq != 0 || (!s.adaptiveHLS && s.sdrFallback != "") {
+	if s.closed || s.fixedVelaQuality() || s.liveInput || s.cur != nil || s.runSeq != 0 || (!s.adaptiveHLS && s.sdrFallback != "") {
 		return false
 	}
 	if !s.adaptiveHLS && len(s.rungs) > 1 && !s.decision.EncodesVideo(s.info) {
@@ -549,7 +552,7 @@ func (s *Session) warmAdaptiveOpeningLocked(track, delivered int) {
 	go func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if s.closed || s.adaptiveOpeningWarm || s.runSeq != seq || s.pendingStart || s.wantTrack != track ||
+		if s.closed || s.fixedVelaQuality() || s.adaptiveOpeningWarm || s.runSeq != seq || s.pendingStart || s.wantTrack != track ||
 			s.lastReq >= start || s.pausedAt.Load() != 0 {
 			return
 		}
@@ -642,6 +645,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	runRequested := time.Now()
 	cause := "rendition warm"
 	if warm == nil {
+		if fixed := s.fixedVelaTrack.Load(); fixed > 0 {
+			s.wantTrack = int(fixed) - 1
+		}
 		s.cancelAdjacentWarmLocked()
 		s.liveRecovering = false
 		cause = s.traceCause
@@ -910,6 +916,7 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 		Rate:                 rp.rate,
 		toneMapQualityLift:   toneMapQualityLift,
 	}
+	spec.tryUnmeasuredSoftware = s.tryUnmeasuredSoftware
 	if s.adaptiveHLS {
 		spec.AdaptiveHLS = true
 		spec.VelaRungSwitch = s.velaRungSwitch
@@ -1550,6 +1557,9 @@ func (s *Session) startRunAttemptLocked(ctx context.Context, seg int, bigProbe, 
 	// Run age excludes source preparation, admission and the process start call.
 	r.started = time.Now()
 	launchTime := r.started.Sub(launchStarted)
+	if spec.Protocol == core.ProtocolDASH && len(spec.InputScopeHeaders) != 0 {
+		r.startupInput, _ = inputLease.(interface{ EncoderInputWaitingForData() bool })
+	}
 	r.hardwareInit = hardwareInitCheckFor(args)
 	r.hardwareInit.device = r.hardwareInit.device || spec.usesHardwarePipeline() && !r.rtx
 	if hasHardwareDecode(args) {

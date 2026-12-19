@@ -133,6 +133,24 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 			add(s)
 		}
 	}
+	if p.app != nil && p.app.stats != nil {
+		for _, resumed := range p.app.stats.RestartedSessions() {
+			matched := false
+			for _, row := range rows {
+				if row.UserID == resumed.UserID && row.Key == resumed.Key &&
+					row.Client.Protocol == resumed.Client.Protocol &&
+					(row.ClientID == resumed.ClientID || row.Client.ClientID == resumed.ClientID) &&
+					core.SessionVisible(row) {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				add(resumed)
+			}
+		}
+	}
+
 	if p.app != nil && p.app.transcoder != nil {
 		for _, enc := range p.app.transcoder.ActiveMediaSessions() {
 			id := enc.ID

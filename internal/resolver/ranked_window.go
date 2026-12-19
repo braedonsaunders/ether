@@ -93,6 +93,9 @@ type RankedWindowConfig[R any] struct {
 	// ImmediateOvertake, when non-nil and returning true, allows a ready
 	// candidate other to overtake an in-flight lead without waiting for Grace.
 	ImmediateOvertake func(lead, other int) bool
+	// HoldOvertake keeps a ready backup behind an unresolved lead. The
+	// coordinator reconsiders the backup when another result arrives.
+	HoldOvertake func(lead, other int) bool
 	// FirstReady ends the window as soon as a designated candidate succeeds.
 	FirstReady func(i int) bool
 	// PreferHigherReady keeps the highest-ranked healthy backup ahead of
@@ -442,6 +445,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 				continue
 			}
 			switch {
+			case cfg.HoldOvertake != nil && cfg.HoldOvertake(lead, k):
 			case cfg.ImmediateOvertake != nil && cfg.ImmediateOvertake(lead, k):
 				winner = k
 				return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r, LeadAge: graceAge, Waited: time.Since(readyAt[k]), Immediate: true}
@@ -608,6 +612,9 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 			return s.immediateCachedHedge(cands[lead], cands[other], margin)
 		},
+		HoldOvertake: func(lead, other int) bool {
+			return holdForObfuscatedLead(ctx, cands[lead], cands[other])
+		},
 		SpendsGrab: func(i int) bool {
 			return (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
 		},
@@ -698,6 +705,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 			ct := &tr.Candidates[cands[i].trace]
 			ct.Attempted = true
+			ct.grabAttempted = v.grabAttempted
 			ct.FetchDuration = v.fetchDuration
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth

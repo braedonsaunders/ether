@@ -17,6 +17,10 @@ import (
 
 func setPlaybackDecisionReason(path object, decision frontend.Decision, language string) {
 	reason, code := decision.Reason, decision.ReasonCode
+	if decision.RemuxesForMP4Interleave() {
+		const message = frontend.MP4InterleaveRemuxReason
+		reason = rowtext.Template(message).Render(rowtext.Locale(language), message)
+	}
 	const hlsReason = "Ether chose HLS delivery"
 	if strings.Contains(reason, hlsReason) {
 		const message = "Ether chose how to stream this video"
@@ -217,7 +221,7 @@ func (i *instance) refreshOutput(ctx context.Context, id string, s *playSession)
 					continue
 				}
 				playlist := "index.m3u8"
-				if r.ID != "base" && !r.VideoCopy {
+				if r.ID != "base" && !r.VideoCopy && (r.ID != initial || path["id"] != s.plan["selectedPathId"]) {
 					playlist = encodedPlaylist
 				}
 				q := qualityTarget(r)

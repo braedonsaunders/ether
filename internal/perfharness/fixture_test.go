@@ -183,7 +183,7 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { db.Close() })
-		if err := generate(ctx, db, s, now, live); err != nil {
+		if err := generate(ctx, db, s, now, live, false); err != nil {
 			t.Fatal(err)
 		}
 		return db
@@ -207,6 +207,9 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	for _, skip := range []string{"viewer_policy_epoch", "catalog_show_added_cursor", "catalog_step_aside_versions"} {
 		delete(tables, skip)
 	}
+	// The SQLite tally revision invalidates cached stats. Its value counts
+	// writes, which differ between the bulk rebuild and live triggers.
+	delete(tables, "catalog_stats_revision")
 	// Live tallies sit in their delta tables until the catalogue folds
 	// them; compare the sums a read takes.
 	for name, dims := range map[string]string{"catalog_browse_tally": "type,genre,rating_rank", "catalog_stats_tally": "kind,browsable,home,year_pending", "catalog_facet_tally": "type,facet,value,rating_rank", "catalog_franchise_counts": "id"} {
@@ -271,7 +274,7 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 			t.Errorf("%s: rebuilt %d rows, live triggers %d rows, or contents differ", name, len(a), len(b))
 		}
 	}
-	for _, name := range []string{"catalog_genre_pairs", "catalog_person_names", "catalog_credits", "catalog_crowd", "catalog_collections", "state_history_events"} {
+	for _, name := range []string{"catalog_genre_pairs", "catalog_person_names", "catalog_credits", "catalog_crowd", "catalog_collections", "catalog_plex_part_anchors", "state_history_events"} {
 		if len(dump(rebuilt, tables[name])) == 0 {
 			t.Errorf("%s is empty", name)
 		}

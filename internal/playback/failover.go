@@ -228,6 +228,7 @@ func (m *Manager) openInitial(ctx context.Context, s *session, profile core.Qual
 
 func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile core.QualityProfile, admit func(*generation) error) (selected *generation, err error) {
 	ctx = core.WithOnDemandPlay(releasehealth.WithPlayback(ctx), s.addonPlay)
+	ctx = withEpisodeRuntimeReprobe(ctx, m.titleWithEffectiveRuntime(s.title))
 	var reportedMissing sync.Map
 	ctx = core.WithMissingUsenetCheck(ctx, func(id string, elapsed time.Duration) {
 		if _, reported := reportedMissing.LoadOrStore(id, struct{}{}); !reported {
@@ -683,7 +684,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		if !ok {
 			return nil, nil
 		}
-		m.recordConsensusRuntime(m.ctx, s.title, med)
+		m.recordConsensusRuntime(m.ctx, s.title, med, true)
 		for _, r := range disagree {
 			if err := m.rejectRuntimeRelease(m.ctx, s, r); err != nil {
 				m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
@@ -796,7 +797,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				maxBudget = m.opts.MaxAttempts - attempt
 			}
 			finishRace := m.velaSelectionStage(ctx, s, "alternate_open")
-			out := m.raceInitialAlternates(alternateCtx, s, profile, tried, audioRejected, alternates, fallback, failoverRaceWidth, maxBudget)
+			out := m.raceInitialAlternates(renewPlayHealthDeadline(alternateCtx), s, profile, tried, audioRejected, alternates, fallback, failoverRaceWidth, maxBudget)
 			finishRace()
 			tried = append(tried, out.failed...)
 			if out.cooldown != nil {
@@ -1114,7 +1115,13 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			rt.tryingPreferred(res.PreferenceUsed)
 		}
 		finishOpen := m.velaSelectionStage(ctx, s, "open_and_probe")
-		g, err := m.openInitialGeneration(openCtx, s, res, fallback, cached)
+		attemptOpenCtx := openCtx
+		if attempt > 0 {
+			// Cold alternates can still be verified during recovery under
+			// the enclosing startup timeout.
+			attemptOpenCtx = renewPlayHealthDeadline(openCtx)
+		}
+		g, err := m.openInitialGeneration(attemptOpenCtx, s, res, fallback, cached)
 		finishOpen()
 		if transientDatabaseOpen(err) {
 			if fallbackGen != nil {
@@ -2011,7 +2018,13 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		noteStartupPhase(ctx, "release_validation")
 		started := time.Now()
 		finishVerification := m.velaSelectionStage(ctx, s, "release_validation")
-		err := verifier.VerifyPlaybackResolution(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback), res)
+		healthCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
+		cancelHealth := func() {}
+		if deadline := playHealthDeadline(ctx); !deadline.IsZero() && !debrid.IsPayload(res.NZB) {
+			healthCtx, cancelHealth = context.WithDeadline(healthCtx, deadline)
+		}
+		err := verifier.VerifyPlaybackResolution(healthCtx, res)
+		cancelHealth()
 		finishVerification()
 		m.log.DebugContext(ctx, "playback pre-open verification", "session", s.id,
 			"release_ref", logredact.Fingerprint(res.Release.ID), "verify_ms", time.Since(started).Milliseconds(),
@@ -2033,12 +2046,15 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	openCtx := ctx
 	if !pinned && !s.exact && res.Release.GrantedLocalFile() && bytes.HasPrefix(res.NZB, []byte("ETHER-LOCAL/1\n")) {
 		var cancel context.CancelFunc
-		openCtx, cancel = context.WithTimeout(ctx, core.LocalFileProbeTimeout(ctx))
+		openCtx, cancel = core.WithLocalStartupTimeout(ctx, core.LocalFileProbeTimeout(ctx), nil)
 		defer cancel()
 	}
 	src, finish, err := m.openSource(openCtx, s.sources, res)
 	if err == nil {
 		noteStartupAdvance(ctx)
+		if err = readLocalStartup(openCtx, src); err != nil {
+			finish(src.Close())
+		}
 	}
 	confirmWarm := len(cached) > 0 && cached[0] != nil && cached[0].confirmOpening &&
 		cached[0].releaseID == res.Release.ID && cached[0].nzbHash == nzbHash(res.NZB)
@@ -2324,6 +2340,16 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			}
 		}
 	}
+	if info == nil && s.isKind() && plexMusicKind(s) &&
+		s.offlineOriginal == nil && !s.caps.Download && !s.caps.StaticRead && !knownDisc {
+		if audio, ok := src.(interface {
+			ProbePluginFLAC(context.Context) *core.MediaInfo
+		}); ok {
+			if candidate := audio.ProbePluginFLAC(core.WithReadOrigin(pctx, "playback.probe", "FLAC header")); candidate != nil {
+				info, prober = candidate, "plugin-flac-header"
+			}
+		}
+	}
 	fullKindProbe, _ := ctx.Value(fullKindProbeKey{}).(bool)
 	if info == nil && !fullKindProbe && s.isKind() && s.caps.Protocol == "vela" &&
 		s.offlineOriginal == nil && !s.caps.Download && !knownDisc {
@@ -2473,16 +2499,22 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 		}
 		tentative, _ := ctx.Value(tentativeStartupProbeKey{}).(bool)
 		singleEpisode := effTitle.Type == core.TypeEpisode && effTitle.KindLevel == "" &&
-			!res.Release.GrantedLocalFile() && !namesakeTitleConflict(effTitle, res.Release) &&
-			len(fileEpisodes(src.Name(), res.Release.Name)) <= 1 && !res.Release.Info.FullSeason
+			!namesakeTitleConflict(effTitle, res.Release) && episodeRuntimeCandidate(res.Release, src.Name())
 		if singleEpisode && !slotMismatch && !runtimeAllowed {
+			if mismatch && facts != nil && facts.consensusExpected == effTitle.Runtime &&
+				durationsAgree(facts.consensusRuntime, mi.Duration) {
+				mismatch = false
+				if !tentative {
+					m.recordConsensusRuntime(ctx, s.title, facts.consensusRuntime, true)
+				}
+			}
 			// The show's observed episode lengths can corroborate a longer
 			// cut, but cannot excuse a sample or other severe shortfall.
-			if !durationsAgree(effTitle.Runtime, mi.Duration) && mi.Duration >= effTitle.Runtime/2 &&
+			if !durationsAgree(effTitle.Runtime, mi.Duration) && !shortEpisodeRuntime(effTitle, mi.Duration) &&
 				mi.Duration >= 5*time.Minute && m.siblingEpisodeRuntime(effTitle, mi.Duration) {
 				mismatch = false
 				if !tentative && !implicitPair && effTitle.Runtime != mi.Duration.Round(time.Second) {
-					m.recordConsensusRuntime(ctx, s.title, mi.Duration)
+					m.recordConsensusRuntime(ctx, s.title, mi.Duration, false)
 				}
 			}
 			if !mismatch && !tentative {
@@ -2536,14 +2568,19 @@ func (m *Manager) probeGenerationFile(ctx context.Context, s *session, res *core
 			return nil, &runtimeMismatchError{reason: runtimeReason, cause: core.ErrReleaseRejected}
 		}
 		if !mismatch {
-			if rt != nil && !tentative && !runtimeAllowed {
-				rt.observeMatch(res.Release, mi.Duration)
+			if rt != nil && !tentative && !runtimeAllowed && (effTitle.Type != core.TypeEpisode || singleEpisode ||
+				(!implicitPair && durationsAgree(effTitle.Runtime, mi.Duration) && episodeRuntimeMatchInPack(effTitle, res.Release, src.Name()))) {
+				rt.observeMatch()
 			}
 		} else if rt != nil {
-			decision, consensusDur, disagree := rt.observeMismatch(runtimeRelease, mi.Duration, runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration))
+			eligible := runtimeConsensusEligible(effTitle, res.Release, src.Name(), mi.Duration)
+			if eligible {
+				runtimeRelease.RuntimeRejectionDuration = mi.Duration
+			}
+			decision, consensusDur, disagree := rt.observeMismatch(runtimeRelease, mi.Duration, eligible, shortEpisodeRuntime(effTitle, mi.Duration))
 			switch decision {
 			case runtimeAcceptLive:
-				m.recordConsensusRuntime(ctx, s.title, consensusDur)
+				m.recordConsensusRuntime(ctx, s.title, consensusDur, true)
 				for _, r := range disagree {
 					if err := m.rejectRuntimeRelease(ctx, s, r); err != nil {
 						m.log.Debug("persist runtime rejection failed", "key", s.title.Key, "release", r.ID, "err", err)
@@ -3734,6 +3771,7 @@ func (m *Manager) failoverWith(ctx context.Context, s *session, observed *genera
 		info.Size = size
 		info.Estimated = true
 		info.FormatStartTime = nil
+		info.StartupMedia = core.MediaByteSpan{}
 		info.Keyframes = nil
 		info.KeyframesSource = ""
 		return info

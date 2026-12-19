@@ -576,7 +576,7 @@ func (s *Server) handleSecurityToken(w http.ResponseWriter, r *http.Request) {
 		writeHTTPError(w, http.StatusForbidden)
 		return
 	}
-	token, err := id.IssueDelegation(r.Context(), pr.User.ID)
+	token, err := id.IssueDelegation(frontend.WithDelegationDevice(r.Context(), pr.ClientID), pr.User.ID)
 	if errors.Is(err, frontend.ErrUnauthorized) {
 		writeHTTPError(w, http.StatusForbidden)
 		return

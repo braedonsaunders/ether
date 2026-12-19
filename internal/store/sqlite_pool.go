@@ -11,8 +11,9 @@ import (
 // sqlitePoolConnector configures trusted store PRAGMAs on each connection
 // before handing it to SQL, with the checkout's context.
 type sqlitePoolConnector struct {
-	dsn     string
-	pragmas []string
+	dsn      string
+	pragmas  []string
+	readOnly bool
 }
 
 func (c *sqlitePoolConnector) Driver() driver.Driver {
@@ -26,6 +27,7 @@ func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) 
 	}
 	sc := conn.(*stmtConn)
 	sc.backgroundRetire = true
+	sc.readOnlyPool = c.readOnly
 	exec := sc.inner.(driver.ExecerContext)
 	for _, pragma := range c.pragmas {
 		if _, err := exec.ExecContext(ctx, "PRAGMA "+pragma, nil); err != nil {
@@ -40,8 +42,8 @@ func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) 
 	return conn, nil
 }
 
-func openSQLitePool(dsn string, connections int, pragmas ...string) *sql.DB {
-	db := sql.OpenDB(&sqlitePoolConnector{dsn: dsn, pragmas: pragmas})
+func openSQLitePool(dsn string, connections int, readOnly bool, pragmas ...string) *sql.DB {
+	db := sql.OpenDB(&sqlitePoolConnector{dsn: dsn, pragmas: pragmas, readOnly: readOnly})
 	db.SetMaxOpenConns(connections)
 	db.SetMaxIdleConns(connections)
 	db.SetConnMaxIdleTime(sqliteConnIdleTime)

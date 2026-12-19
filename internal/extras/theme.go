@@ -267,6 +267,7 @@ func (s *Service) ServeTheme(w http.ResponseWriter, r *http.Request, t core.Titl
 	// distinguish sources published within the same second.
 	etag := sha256.Sum256(fmt.Appendf(nil, "%s:%d:%d", filepath.Base(path), info.Size(), info.ModTime().UnixNano()))
 	w.Header().Set("ETag", `"`+hex.EncodeToString(etag[:])+`"`)
+	core.SetMediaPaced(w, false)
 	http.ServeContent(w, r, "theme."+container, time.Time{}, f)
 }
 

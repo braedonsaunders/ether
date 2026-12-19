@@ -42,65 +42,33 @@ func (s *Service) ParentCountsMany(ctx context.Context, libraryID core.LibraryID
 	if s == nil || s.db == nil || libraryID <= 0 || len(refs) == 0 {
 		return nil, nil
 	}
-	unique := make([]core.ItemRef, 0, len(refs))
-	seen := make(map[core.ItemRef]struct{}, len(refs))
-	for _, r := range refs {
-		if r == "" {
-			continue
-		}
-		if _, dup := seen[r]; dup {
-			continue
-		}
-		seen[r] = struct{}{}
-		unique = append(unique, r)
+	set, arg := memberRefSource(store.DialectOf(s.db) == store.Postgres, refs)
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx,
+		`SELECT parent_ref, child_level, child_count, leaf_count FROM plugin_item_parent_tally WHERE library_id=? AND parent_ref IN (`+set+`)`, libraryID, arg)
+	if err != nil {
+		return nil, err
 	}
-	if len(unique) == 0 {
-		return nil, nil
-	}
-	out := make(map[core.ItemRef]ParentCounts, len(unique))
-	const chunkSize = 250
-	for start := 0; start < len(unique); start += chunkSize {
-		end := min(start+chunkSize, len(unique))
-		chunk := unique[start:end]
-		placeholders := make([]string, len(chunk))
-		args := make([]any, 0, 1+len(chunk))
-		args = append(args, int64(libraryID))
-		for i, r := range chunk {
-			placeholders[i] = "?"
-			args = append(args, string(r))
-		}
-		rows, err := s.db.QueryContext(ctx,
-			`SELECT parent_ref, child_level, child_count, leaf_count FROM plugin_item_parent_tally WHERE library_id = ? AND parent_ref IN (`+strings.Join(placeholders, ",")+`)`,
-			args...)
-		if err != nil {
+	defer rows.Close()
+	out := make(map[core.ItemRef]ParentCounts, len(refs))
+	for rows.Next() {
+		var ref core.ItemRef
+		var childLevel string
+		var childCount, leafCount int
+		if err := rows.Scan(&ref, &childLevel, &childCount, &leafCount); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var refStr, childLevel string
-			var childCount, leafCount int
-			if err := rows.Scan(&refStr, &childLevel, &childCount, &leafCount); err != nil {
-				rows.Close()
-				return nil, err
+		pc := out[ref]
+		pc.ChildCount += childCount
+		pc.LeafCount += leafCount
+		if childLevel != "" && childCount > 0 {
+			if pc.ByLevel == nil {
+				pc.ByLevel = make(map[string]int, 2)
 			}
-			ref := core.ItemRef(refStr)
-			pc := out[ref]
-			pc.ChildCount += childCount
-			pc.LeafCount += leafCount
-			if childLevel != "" && childCount > 0 {
-				if pc.ByLevel == nil {
-					pc.ByLevel = make(map[string]int, 2)
-				}
-				pc.ByLevel[childLevel] += childCount
-			}
-			out[ref] = pc
+			pc.ByLevel[childLevel] += childCount
 		}
-		if err := rows.Err(); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		rows.Close()
+		out[ref] = pc
 	}
-	return out, nil
+	return out, rows.Err()
 }
 
 // parentTallyTracker computes exact per-(parent_ref, child_level)

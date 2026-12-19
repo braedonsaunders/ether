@@ -17,7 +17,12 @@ func (c *Catalog) currentEpisodeScope(ctx context.Context, shows []core.RatingKe
 	if err != nil {
 		return "", nil, err
 	}
-	if len(shows) <= airedManyBatch {
+	return selectedEpisodeScope(store.DialectOf(c.metadataReader(ctx)), shows, chosen)
+}
+
+func selectedEpisodeScope(dialect store.Dialect, shows []core.RatingKey, chosen map[core.RatingKey]showOrder) (string, []any, error) {
+	const inlineEpisodeScope = 50
+	if len(shows) <= inlineEpisodeScope {
 		sql, args := episodeScope(shows, chosen)
 		return sql, args, nil
 	}
@@ -32,7 +37,7 @@ func (c *Catalog) currentEpisodeScope(ctx context.Context, shows []core.RatingKe
 	}
 	selected := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),
 		json_extract(value,'$[2]'),json_extract(value,'$[3]') FROM json_each(?)`
-	if store.DialectOf(c.metadataReader(ctx)) == store.Postgres {
+	if dialect == store.Postgres {
 		selected = `SELECT CAST(value->>0 AS BIGINT),value->>1,value->>2,
 			CAST(value->>3 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
 	}

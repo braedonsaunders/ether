@@ -154,35 +154,41 @@ func optionalQueryBool(r *http.Request, name string) (bool, bool) {
 	}
 }
 
-func (i *instance) filteredManagedUsers(r *http.Request, callerToken string) ([]any, error) {
-	if i.host.ViewerAdmin == nil {
-		return nil, errors.New("viewer admin unavailable")
-	}
+func (i *instance) managedUsersPage(r *http.Request, callerToken string, offset, limit int, hasLimit bool) ([]any, int, error) {
 	viewers, err := i.host.ViewerAdmin.ListViewers(r.Context())
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	wantHidden, filterHidden := optionalQueryBool(r, "isHidden")
 	wantDisabled, filterDisabled := optionalQueryBool(r, "isDisabled")
 	out := make([]any, 0, len(viewers))
+	total := 0
 	for idx := range viewers {
-		dto := i.managedUserDTO(r, &viewers[idx], callerToken)
-		policy, _ := dto["Policy"].(map[string]any)
+		mv := &viewers[idx]
+		if filterDisabled && (!mv.Active || !mv.OwnerEnabled) != wantDisabled {
+			continue
+		}
+		inPage := total >= offset && (!hasLimit || len(out) < limit)
+		// Hidden status depends on the viewer picker and capability policy.
+		// Other list requests can count and page the managed records before
+		// reading configuration, artwork and timestamps for the response.
+		var dto map[string]any
+		if filterHidden || inPage {
+			dto = i.managedUserDTO(r, mv, callerToken)
+		}
 		if filterHidden {
+			policy, _ := dto["Policy"].(map[string]any)
 			isHidden, _ := policy["IsHidden"].(bool)
 			if isHidden != wantHidden {
 				continue
 			}
 		}
-		if filterDisabled {
-			isDisabled, _ := policy["IsDisabled"].(bool)
-			if isDisabled != wantDisabled {
-				continue
-			}
+		total++
+		if inPage {
+			out = append(out, dto)
 		}
-		out = append(out, dto)
 	}
-	return out, nil
+	return out, total, nil
 }
 
 func (i *instance) listUsers(w http.ResponseWriter, r *http.Request) {
@@ -194,7 +200,7 @@ func (i *instance) listUsers(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserProblem(w, r, http.StatusServiceUnavailable, "User administration is unavailable.")
 		return
 	}
-	users, err := i.filteredManagedUsers(r, token)
+	users, _, err := i.managedUsersPage(r, token, 0, 0, false)
 	if err != nil {
 		mediaBrowserProblem(w, r, http.StatusInternalServerError, "Could not list users.")
 		return
@@ -211,23 +217,13 @@ func (i *instance) queryUsers(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserProblem(w, r, http.StatusServiceUnavailable, "User administration is unavailable.")
 		return
 	}
-	users, err := i.filteredManagedUsers(r, token)
+	startIndex := max(queryInt(r, "StartIndex", 0), 0)
+	hasLimit := len(route.Query(r.URL.Query(), "Limit")) > 0
+	limit := max(queryInt(r, "Limit", 0), 0)
+	users, total, err := i.managedUsersPage(r, token, startIndex, limit, hasLimit)
 	if err != nil {
 		mediaBrowserProblem(w, r, http.StatusInternalServerError, "Could not list users.")
 		return
-	}
-	total := len(users)
-	startIndex := max(queryInt(r, "StartIndex", 0), 0)
-	limitValues := route.Query(r.URL.Query(), "Limit")
-	hasLimit := len(limitValues) > 0
-	limit := max(queryInt(r, "Limit", 0), 0)
-	if startIndex >= len(users) {
-		users = []any{}
-	} else {
-		users = users[startIndex:]
-		if hasLimit && limit < len(users) {
-			users = users[:limit]
-		}
 	}
 	jsonReply(w, i.queryResult(users, total, startIndex))
 }
@@ -578,9 +574,8 @@ func (i *instance) mediaFolders(w http.ResponseWriter, r *http.Request) {
 		mediaBrowserProblem(w, r, http.StatusServiceUnavailable, "Libraries are unavailable.")
 		return
 	}
-	// Jellyfin returns BaseItemDto entries here and exposes library roots and
-	// options through /Library/VirtualFolders. Sonarr resolves series paths
-	// through /Items with Fields=Path,ProviderIds (see writeMediaPathItems).
+	// Jellyfin exposes library roots through VirtualFolders. MediaFolders
+	// returns BaseItemDto; Emby also exposes the roots on this response.
 	var locations map[frontend.LibraryID][]string
 	if i.protocol == "emby" {
 		locations = i.libraryLocations(r)

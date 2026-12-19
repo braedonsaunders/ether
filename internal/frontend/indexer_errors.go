@@ -136,6 +136,9 @@ func PlaybackSourceProblem(err error, languages ...string) (code string, status 
 	case errors.Is(err, core.ErrTrackNotInRelease):
 		message := core.TrackNotInReleaseMessage
 		return "track_not_in_release", http.StatusUnprocessableEntity, rowtext.Template(message).Render(rowtext.Locale(languages...), message)
+	case errors.Is(err, core.ErrNoCopyFound):
+		message := core.ErrNoCopyFound.Error()
+		return "not_available", http.StatusNotFound, rowtext.Label(message).Render(rowtext.Locale(languages...), message)
 	case errors.Is(err, core.ErrWrongContent):
 		message := core.CopyTitleMismatchMessage
 		return "version_unavailable", http.StatusUnprocessableEntity, rowtext.Label(message).Render(rowtext.Locale(languages...), message)

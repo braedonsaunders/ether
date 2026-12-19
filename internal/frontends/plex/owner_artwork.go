@@ -262,7 +262,21 @@ func (s *Server) serveArtworkChoice(w http.ResponseWriter, r *http.Request, key 
 }
 
 func (s *Server) ownerArtworkVersion(t *frontend.Title, kind string) string {
+	return s.ownerArtworkVersionContext(context.Background(), t, kind)
+}
+
+func (s *Server) withOwnerArtworkPage(ctx context.Context, titles []frontend.Title) context.Context {
+	if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkPageVersioner); ok {
+		return versions.WithOwnerArtworkPage(ctx, titles)
+	}
+	return ctx
+}
+
+func (s *Server) ownerArtworkVersionContext(ctx context.Context, t *frontend.Title, kind string) string {
 	if s != nil {
+		if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkPageVersioner); ok {
+			return versions.OwnerArtworkVersionContext(ctx, t, kind)
+		}
 		if versions, ok := s.getHost().Artwork.(frontend.OwnerArtworkVersioner); ok {
 			return versions.OwnerArtworkVersion(t, kind)
 		}

@@ -27,14 +27,12 @@ func (s *Service) discoveryGateKeys(ctx context.Context, input discoverySnapshot
 		}
 	}
 	rejected := map[core.RatingKey]bool{}
-	for batch := range store.Chunks(carried, 500) {
-		_, closed, err := s.evaluateCarriedGates(ctx, input, batch, titles)
-		if err != nil {
-			continue
-		}
-		for _, key := range closed {
-			delete(open, key)
-			rejected[key] = true
+	if len(carried) > 0 {
+		if _, closed, err := s.evaluateCarriedGates(ctx, input, carried, titles); err == nil {
+			for _, key := range closed {
+				delete(open, key)
+				rejected[key] = true
+			}
 		}
 	}
 	return open, rejected
@@ -141,13 +139,9 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 
 func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnapshot, keys []core.RatingKey, titles map[core.RatingKey]*core.Title) ([]gateOpening, []core.RatingKey, error) {
 	feeds := input.sources.byID
-	args := make([]any, 0, len(keys)+1)
-	args = append(args, input.retentionCutoff().Unix())
-	for _, key := range keys {
-		args = append(args, int64(key))
-	}
+	source, encoded := s.discoveryKeys(keys)
 	rows, err := s.db.QueryContext(ctx, `SELECT rating_key,source_id,generation,payload,state,reason FROM availability_releases
- WHERE last_seen>=? AND rating_key IN (`+store.Placeholders(len(keys))+`)`, args...)
+ WHERE last_seen>=? AND rating_key IN (`+source+`)`, input.retentionCutoff().Unix(), encoded)
 	if err != nil {
 		return nil, nil, err
 	}

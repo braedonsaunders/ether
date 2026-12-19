@@ -212,3 +212,43 @@ func (c *Catalog) OwnedShowEpisodeKeys(ctx context.Context, source string, shows
 	}
 	return out, rows.Err()
 }
+
+// OwnedEpisodesPage loads full episode rows after resolving each owned source
+// for the requested shows. A show may be supplied by more than one source.
+func (c *Catalog) OwnedEpisodesPage(ctx context.Context, bySource map[string][]core.RatingKey) (map[core.RatingKey][]core.Title, error) {
+	out := make(map[core.RatingKey][]core.Title)
+	seen := make(map[core.RatingKey]bool)
+	var keys []core.RatingKey
+	for source, shows := range bySource {
+		for _, show := range shows {
+			out[show] = nil
+		}
+		got, err := c.OwnedShowEpisodeKeys(ctx, source, shows)
+		if err != nil {
+			return nil, err
+		}
+		for _, seasons := range got {
+			for _, episodes := range seasons {
+				for _, key := range episodes {
+					if !seen[key] {
+						seen[key] = true
+						keys = append(keys, key)
+					}
+				}
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return out, nil
+	}
+	member, args := c.keyMembership("t.key", false, keys)
+	rows, err := c.queryPagedTitles(ctx, "SELECT "+prefixedCols("t")+" FROM catalog_titles t WHERE "+member+
+		" AND t.type='episode' AND t.adult=0 ORDER BY t.show_key,t.season,t.episode,t.key", args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, ep := range rows {
+		out[ep.ShowKey] = append(out[ep.ShowKey], ep)
+	}
+	return out, nil
+}

@@ -49,3 +49,11 @@ func (s *State) PendingWatchRevision(uid int64) uint64 {
 	}
 	return seq
 }
+
+// WatchWritesIdle signals when the pending SQLite watch queue drains.
+func (s *State) WatchWritesIdle() <-chan struct{} {
+	if s.pending == nil {
+		return nil
+	}
+	return s.pending.work.Idle()
+}

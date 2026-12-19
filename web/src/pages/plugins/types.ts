@@ -31,8 +31,10 @@ export interface PluginSummary {
   sourceKind?: string;
   stremioOnly?: boolean;
   installedAt: number;
-  /** A Stremio add-on's roles and which are on; never its link. */
   roles?: { role: string; on: boolean }[] | null;
+  rolesManaged?: boolean;
+  sourceScope?: "own" | "shared";
+  scopeManaged?: boolean;
   host?: string;
 }
 
@@ -227,6 +229,7 @@ export interface PluginManifest {
     };
     permissions?: DeclaredPermissions;
     contributes?: {
+      source?: { class?: string };
       frontendAdapters?: { uploadPaths?: { path: string; maxBytes: number }[] }[];
       mediaKinds?: { key: string; label: string; library: { name: string } }[];
       liveFeeds?: LiveFeedContribution[];
@@ -352,6 +355,9 @@ export interface CatalogueVersion {
 }
 
 export interface CatalogueEntry {
+  adult?: boolean;
+  marketplaceId?: string;
+  marketplaceName?: string;
   id: string;
   name: string;
   summary: string;

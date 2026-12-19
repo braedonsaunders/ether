@@ -1,6 +1,7 @@
 package mediabrowser
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"slices"
@@ -29,6 +30,7 @@ type searchSequencePage struct {
 }
 
 func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) {
+	r = r.WithContext(frontend.WithSearchMemo(frontend.WithPublishedAvailability(r.Context())))
 	page, err := i.searchSequence(r, v, token, term, q, hints, personsEndpoint)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -69,7 +71,17 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	implicitPeople := hints && len(q.Types) == 0 && len(q.UnservedTypes) == 0
 	wantPeople := (explicitPeople || implicitPeople) && !personExcluded(q) &&
 		(q.Favorite == nil || !*q.Favorite) && (!hints || queryBool(r, "IncludePeople", true))
-	var people []frontend.PersonDetail
+	ctx, cancel := frontend.SearchBudget(r.Context())
+	defer cancel()
+	includeMedia := !hints || queryBool(r, "IncludeMedia", true)
+	var liveRead <-chan []any
+	if includeMedia && !personsEndpoint && !onlyPeople {
+		sources := planLiveSearch(r, q)
+		liveRead = frontend.StartSearchRead(ctx, func(ctx context.Context) []any {
+			return i.liveSearchItems(r.WithContext(ctx), v, token, term, sources)
+		})
+	}
+	var peopleRead <-chan []frontend.PersonDetail
 	if reader, ok := i.host.Experience.(frontend.PeopleReader); ok && wantPeople && utf8.RuneCountInString(term) <= 200 {
 		pool := searchPeopleSuggestions
 		if explicitPeople {
@@ -77,10 +89,13 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		}
 		peopleQuery := i.peopleQuery(r, v, term, pool)
 		peopleQuery.IndexedOnly = true
-		found, err := reader.People(r.Context(), v, device(r), peopleQuery)
-		if err != nil {
-			i.logFacetFailure("person", err)
-		} else {
+		peopleRead = frontend.StartSearchRead(ctx, func(ctx context.Context) []frontend.PersonDetail {
+			found, err := reader.People(ctx, v, device(r), peopleQuery)
+			if err != nil {
+				i.logFacetFailure("person", err)
+				return nil
+			}
+			people := make([]frontend.PersonDetail, 0, min(pool, len(found)))
 			for _, person := range found {
 				// Jellyfin clients decode both IDs in hints as UUIDs.
 				if hints && i.protocol == "jellyfin" && !guidLike(person.ID) {
@@ -91,26 +106,9 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 					break
 				}
 			}
-		}
+			return people
+		})
 	}
-	if personsEndpoint || onlyPeople {
-		page.people = peopleInSearchRange(people, 0, start, end)
-		page.total = len(people)
-		return page, nil
-	}
-
-	var live []any
-	includeMedia := !hints || queryBool(r, "IncludeMedia", true)
-	if includeMedia {
-		live = i.liveSearchItems(r, v, token, term, planLiveSearch(r, q))
-	}
-	if !includeMedia || liveSearchTypesOnly(r) {
-		page.live = paging.Slice(live, start, end-start)
-		page.people = peopleInSearchRange(people, len(live), start, end)
-		page.total = len(live) + len(people)
-		return page, nil
-	}
-
 	q.Filter.Query = ""
 	box := searchesBoxSets(r, q)
 	titlesWithBoxSets := box && searchesTitlesWithBoxSets(r, q)
@@ -122,50 +120,83 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		return result, err
 	}
 
-	exact := 0
-	if len(people) > 0 && q.Limit > 0 {
-		// Find the insertion point in the same authorized rank order on every
-		// page, using summary facts for the single-row read.
-		probe := q
-		probe.Offset, probe.Limit = 0, 1
-		request := r.WithContext(frontend.WithSearchSummaryFacts(r.Context()))
-		head, err := read(probe, request)
-		if err != nil {
-			return page, err
-		}
-		for _, match := range head.Rank {
-			if !match.ExactTitle {
-				break
-			}
-			exact++
-		}
+	type titleRead struct {
+		page frontend.SearchPage
+		err  error
+	}
+	startTitles := func(query frontend.ItemQuery) <-chan titleRead {
+		return frontend.StartSearchRead(ctx, func(ctx context.Context) titleRead {
+			page, err := read(query, r.WithContext(ctx))
+			return titleRead{page, err}
+		})
+	}
+	var resultRead <-chan titleRead
+	if start == 0 && end > 0 && includeMedia && !personsEndpoint && !onlyPeople && !liveSearchTypesOnly(r) {
+		first := q
+		first.Offset, first.Limit = 0, end
+		resultRead = startTitles(first)
+	}
+	var people []frontend.PersonDetail
+	var live []any
+	if peopleRead != nil {
+		people = frontend.ReadSearchResult(ctx, peopleRead)
+	}
+	if personsEndpoint || onlyPeople {
+		page.people = peopleInSearchRange(people, 0, start, end)
+		page.total = len(people)
+		return page, nil
+	}
+	if liveRead != nil {
+		live = frontend.ReadSearchResult(ctx, liveRead)
+	}
+	if !includeMedia || liveSearchTypesOnly(r) {
+		page.live = paging.Slice(live, start, end-start)
+		page.people = peopleInSearchRange(people, len(live), start, end)
+		page.total = len(live) + len(people)
+		return page, nil
 	}
 
-	// Translate the requested sequence range into its source ranges. Title
-	// positions after the people section shift back by its full reserved size.
-	personStart := len(live) + exact
-	titlePosition := func(position int) int {
+	// Read the union of the title ranges for people before or after the
+	// exact matches. The returned rank supplies the actual insertion point.
+	titlePosition := func(position, exact int) int {
+		personStart := len(live) + exact
 		return max(0, position-len(live)-min(len(people), max(0, position-personStart)))
 	}
-	titleStart, titleEnd := titlePosition(start), titlePosition(end)
 	titleQuery := q
-	titleQuery.Offset, titleQuery.Limit = titleStart, titleEnd-titleStart
+	from, to := titlePosition(start, 0), titlePosition(end, end)
+	titleQuery.Offset, titleQuery.Limit = from, to-from
 	titleWindow := searchTitleWindow
 	if box && !titlesWithBoxSets {
 		titleWindow = maxPageOffset + maxPageSize
 	}
 	if titleQuery.Limit == 0 || titleQuery.Offset >= titleWindow {
-		// The service needs a positive limit to tell us the source count.
 		titleQuery.Offset, titleQuery.Limit = 0, 1
 	}
-	result, err := read(titleQuery, r)
-	if err != nil {
-		return page, err
+	if resultRead == nil {
+		resultRead = startTitles(titleQuery)
+	} else {
+		titleQuery.Offset = 0
 	}
+	answer := frontend.ReadSearchResult(ctx, resultRead)
+	if answer.err != nil && ctx.Err() == nil {
+		return page, answer.err
+	}
+	result := answer.page
+	exact := 0
+	if len(people) > 0 && q.Limit > 0 {
+		for _, hit := range result.Rank {
+			if !hit.ExactTitle {
+				break
+			}
+			exact++
+		}
+	}
+	personStart := len(live) + exact
+	titleStart, titleEnd := titlePosition(start, exact), titlePosition(end, exact)
 	page.live = paging.Slice(live, start, end-start)
 	page.people = peopleInSearchRange(people, personStart, start, end)
-	if titleStart < titleWindow {
-		page.titles = result.Page.Items[:min(len(result.Page.Items), titleEnd-titleStart)]
+	if titleStart < titleWindow && titleEnd > titleStart {
+		page.titles = paging.Slice(result.Page.Items, max(0, titleStart-titleQuery.Offset), titleEnd-titleStart)
 	}
 	page.exact = min(len(page.titles), max(0, exact-titleStart))
 	page.total = len(live) + len(people) + result.Page.Total

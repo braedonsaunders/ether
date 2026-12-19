@@ -564,7 +564,7 @@ func indexerSubject(p payload) Subject {
 }
 
 func rateLimitOccurrence(kind string, subject Subject, until time.Time) Occurrence {
-	at := until.Local().Format("15:04")
+	at := throttleRetryTime(until)
 	return Occurrence{
 		Type: kind, Subject: subject, Text: subject.Name + " asked Ether to slow down until " + at,
 		Facts: map[string]string{"retryTime": at, throttleRetryAt: until.UTC().Format(time.RFC3339Nano)},

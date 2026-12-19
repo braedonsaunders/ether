@@ -115,7 +115,9 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	// These apps handle original-file playback themselves. Once the
 	// source passed negotiation, an optional remux only changes its delivery.
 	if healthSafety && !r.PreferRemux && dec.Kind == core.DecisionDirectPlay &&
-		(clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
+		(plexAppleTVClient(string(r.Caps.Protocol), r.Caps) ||
+			(r.Caps.Protocol == "plex" && strings.EqualFold(r.Caps.Product, "Plex for iOS")) ||
+			clientreg.InfuseJellyfin(r.Caps.Product) || (strings.EqualFold(r.Caps.Product, "VidHub") || strings.HasPrefix(strings.ToLower(r.Caps.Product), "vidhub/")) ||
 			strings.Contains(strings.ToLower(r.Caps.Product), "swiftfin")) {
 		preferRemux = false
 	}
@@ -129,13 +131,19 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		(r.Caps.OwnerPlayback.SupportsAudio(dec.AudioCodec) || dec.AudioCodec == "truehd" || dec.AudioCodec == "mlp") {
 		preferRemux = false
 	}
-	if !preferRemux || !r.Options.DirectStream || dec.Kind != core.DecisionDirectPlay || transcoder == nil {
+	preferHLSCopy := r.Options.Protocol == core.ProtocolHLS && r.Options.PreferHLSCopyContainer != ""
+	if (!preferRemux && !preferHLSCopy) || !r.Options.DirectStream || dec.Kind != core.DecisionDirectPlay || transcoder == nil {
 		return dec, nil
 	}
 	opts := r.Options
 	opts.DirectPlay = false
 	output := transcoder.Decide(ps.Info, r.Caps, opts)
-	if output.Kind != core.DecisionRemux && output.Kind != core.DecisionTranscode {
+	if preferHLSCopy && output.Kind == core.DecisionRemux && output.Container == opts.PreferHLSCopyContainer &&
+		output.VideoCopy && output.AudioCopy && !output.EncodesVideo(ps.Info) &&
+		!output.StripDolbyVision && !output.ConvertDolbyVision {
+		return output, nil
+	}
+	if !preferRemux || (output.Kind != core.DecisionRemux && output.Kind != core.DecisionTranscode) {
 		return dec, nil
 	}
 	if r.Caps.NoVideoTranscode && output.EncodesVideo(ps.Info) {
@@ -155,6 +163,22 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 		output.Reason = "remux for failover safety: health unverified"
 	}
 	return output, nil
+}
+
+func prefersMP4InterleaveRemux(ps *core.PlaySession, opts core.DecideOptions) bool {
+	if ps == nil || !ps.Info.PoorlyInterleaved || !opts.DirectPlay || !opts.DirectStream || ps.Resolution == nil {
+		return false
+	}
+	if _, local := ps.Source.(core.LocalFileSource); local {
+		return false
+	}
+	release := ps.Resolution.Release
+	// A local .strm entry points to a streamed file. A native file or a
+	// plugin folder grant can serve its bytes from disk.
+	if strings.HasSuffix(strings.ToLower(release.Name), ".strm") {
+		return true
+	}
+	return !release.GrantedLocalFile() && !strings.HasPrefix(release.ID, "local:")
 }
 
 func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {

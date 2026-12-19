@@ -398,11 +398,9 @@ func (c *Client) dailyLimitOrAssumed(kind string) int {
 	return n
 }
 
-// Unattended warm-ups may spend 10% of each indexer's daily limit.
-// Viewer-triggered detail-page discovery has a separate 15% allowance:
-// neither class can exhaust the other's share. Availability searches have
-// their own allowance (internal/availability); their grabs stay in the
-// warm-up share. Playback is never refused by either share.
+// Viewer-triggered detail discovery has a 15% allowance. Availability searches
+// have their own allowance (internal/availability); their grabs keep the
+// shared 10% background limit, including any warm-up usage already recorded.
 const (
 	warmupShare        = 10
 	detailShare        = 15
@@ -421,7 +419,7 @@ func usagePurpose(ctx context.Context) string {
 	if p == core.IndexerPurposeDetail && core.IsUnattendedSearch(ctx) {
 		return core.IndexerPurposeWarmup
 	}
-	if p == core.IndexerPurposeWarmup && !core.IsUnattendedSearch(ctx) {
+	if p == core.IndexerPurposeWarmup && !core.WarmingUsesKnownSources(ctx) {
 		return core.IndexerPurposePlayback
 	}
 	if p == core.IndexerPurposePlayback && core.IsSpeculative(ctx) {
@@ -448,20 +446,16 @@ func (c *Client) speculativeRoom(ctx context.Context, kind string) error {
 	if kind == "grab" {
 		purposes, col = warmupGrabPurposes, "grabs"
 	}
-	purpose := usagePurpose(ctx)
 	shareAction := lane.Share
 	if kind == "grab" {
 		shareAction = lane.GrabShare
 	}
-	lane.Shadow(lane.SiteShare, indexerLane(ctx), shareAction, lane.Indexer, shareCell(purpose, kind))
-	switch purpose {
-	case core.IndexerPurposeDetail:
+	cell := shareCell(ctx, kind)
+	lane.Shadow(lane.SiteShare, indexerLane(ctx), shareAction, lane.Indexer, cell)
+	switch cell {
+	case lane.ShareDetail:
 		purposes, share, label = detailPurposes, detailShare, "detail"
-	case core.IndexerPurposeWarmup:
-	case core.IndexerPurposeAvailability:
-		if kind != "grab" {
-			return nil
-		}
+	case lane.ShareWarm:
 	default:
 		return nil
 	}

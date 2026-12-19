@@ -19,11 +19,16 @@ func wirePalette(p frontend.ArtworkPalette) model.UltraBlurColors {
 	return model.UltraBlurColors{TopLeft: p.TopLeft, TopRight: p.TopRight, BottomLeft: p.BottomLeft, BottomRight: p.BottomRight}
 }
 
-func (s *Server) ultraBlurFor(key frontend.RatingKey, backdrop string) *model.UltraBlurColors {
+func (s *Server) ultraBlurFor(key frontend.RatingKey, backdrop string, pluginID string) *model.UltraBlurColors {
 	if s.svc().ultra == nil || backdrop == "" {
 		return nil
 	}
-	p := s.svc().ultra.Lookup(key, backdrop)
+	var p *frontend.ArtworkPalette
+	if scoped, ok := s.svc().ultra.(frontend.PluginArtworkPaletteReader); ok && pluginID != "" {
+		p = scoped.LookupPluginArtwork(key, backdrop, pluginID)
+	} else {
+		p = s.svc().ultra.Lookup(key, backdrop)
+	}
 	if p == nil {
 		return nil
 	}
@@ -69,7 +74,7 @@ func (s *Server) handleUltraBlurColors(w http.ResponseWriter, r *http.Request) {
 	}
 	mc := &model.MediaContainer{Size: 1}
 	if path := ultraBlurImagePath(t, element); path != "" {
-		mc.UltraBlurColors = s.ultraBlurFor(key, path)
+		mc.UltraBlurColors = s.ultraBlurFor(key, path, t.ItemRef.Plugin())
 	}
 	s.write(w, r, mc)
 }

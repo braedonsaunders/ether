@@ -294,6 +294,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		_ = b.deps.Live.Stop(ctx, viewer, liveID)
 		return frontend.Session{}, err
 	}
+	b.publishSessionDeviceID(ctx, session.Device.ID)
 	mvGroup := ""
 	mvTile := 0
 	if mvSession != nil {

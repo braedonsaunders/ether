@@ -2,6 +2,7 @@ package plex
 
 import (
 	"cmp"
+	"context"
 	"math"
 	"net/http"
 	"net/url"
@@ -96,12 +97,28 @@ func catchUpMetadata(sec Section, item frontend.CatchUpItem) model.Metadata {
 		LibrarySectionID: sec.ID, LibrarySectionTitle: sec.Title, LibrarySectionUUID: sec.UUID,
 		LibrarySectionKey: "/library/sections/" + strconv.Itoa(sec.ID),
 	}
+	hasPoster := false
 	for _, img := range item.Artwork {
 		switch img.Kind {
+		case frontend.ImagePoster:
+			hasPoster = true
+			md.Thumb = "/library/catchup/art/" + item.ID + "/" + img.Kind
 		case frontend.ImageStill:
+			if md.Thumb != "" {
+				continue
+			}
 			md.Thumb = "/library/catchup/art/" + item.ID + "/" + img.Kind
 		case frontend.ImageBackdrop:
 			md.Art = "/library/catchup/art/" + item.ID + "/" + img.Kind
+		}
+	}
+	if hasPoster {
+		if item.Type != frontend.TypeShow {
+			md.ParentThumb = "/library/catchup/art/" + item.ShowID + "/" + frontend.ImagePoster
+		}
+		if item.Type == frontend.TypeEpisode {
+			md.ParentThumb = "/library/catchup/art/" + item.SeasonID + "/" + frontend.ImagePoster
+			md.GrandparentThumb = "/library/catchup/art/" + item.ShowID + "/" + frontend.ImagePoster
 		}
 	}
 	if item.Type != frontend.TypeEpisode && item.Watch.Episodes > 0 {
@@ -222,6 +239,10 @@ func (s *Server) catchUpScrobble(w http.ResponseWriter, r *http.Request, watched
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
+	if r.Method == http.MethodHead {
+		writeStateMutationOK(w)
+		return true
+	}
 	if err := watch.CatchUpSetWatched(r.Context(), pr.User, id, watched); err != nil {
 		s.writeErr(w, r, err)
 		return true
@@ -258,9 +279,19 @@ func (s *Server) catchUpSectionHubs(r *http.Request, sec Section, promotedOnly b
 			continue
 		}
 		row.query.Limit = countParam(r, 12)
-		page, err := lib.CatchUpItems(r.Context(), viewer, row.query)
+		frontend.SetHomeBuildStage(r.Context(), row.id)
+		type rowResult struct {
+			page frontend.CatchUpPage
+			err  error
+		}
+		result := readHomeRow(r.Context(), func(ctx context.Context) rowResult {
+			page, err := lib.CatchUpItems(ctx, viewer, row.query)
+			return rowResult{page, err}
+		})
+		page, err := result.page, result.err
 		if err != nil {
 			s.log.Warn("catch-up section hub", "hub", row.id, "err", err)
+			frontend.ReportHomeWorkPending(r.Context())
 			continue
 		}
 		if len(page.Items) == 0 {
@@ -278,6 +309,11 @@ func (s *Server) catchUpSectionHubs(r *http.Request, sec Section, promotedOnly b
 			mh.Metadata = append(mh.Metadata, catchUpMetadata(sec, item))
 		}
 		mc.Hub = append(mc.Hub, mh)
+		if frontend.FullHomeBuild(r.Context()) {
+			partial := *mc
+			partial.Hub = slices.Clone(mc.Hub)
+			publishHomeRows(r.Context(), homeBuild{mc: &partial, section: sec.ID})
+		}
 	}
 	mc.Size = len(mc.Hub)
 	return mc

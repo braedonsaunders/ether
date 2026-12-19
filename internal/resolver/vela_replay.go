@@ -34,7 +34,7 @@ func (s *Service) RankVelaReplay(ctx context.Context, req core.ResolveRequest, p
 	cands = s.demoteBackingOffUsenet(cands, trace)
 	prioritizeOwnerTracksAt(cands, declaredHeight(req.Client))
 	s.preferReadyVelaVideoCopy(ctx, req, cands, trace)
-	s.preferCachedUsenetPeers(ctx, req, cands)
+	s.preferCachedUsenetPeers(ctx, req, cands, trace)
 	out := make([]core.Release, 0, len(cands))
 	for _, c := range cands {
 		out = append(out, c.rel)

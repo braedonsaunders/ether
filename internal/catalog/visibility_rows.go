@@ -55,8 +55,8 @@ func (c *Catalog) readVisibilityRowFacts(ctx context.Context, args []any, facts 
 			"COALESCE(show.enforcement_rating,'')", "COALESCE(show.certifications,'')",
 			textFactList(c.db, "catalog_keywords", "keyword", "show.key"))
 	}
-	rows, err := c.db.QueryContext(ctx, "SELECT "+strings.Join(columns, ",")+" FROM catalog_titles t"+joins+
-		" WHERE t.key IN ("+placeholders(len(args))+")", args...)
+	_, args = c.jsonHydrationKeys(args)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), keyedTitleRows(c.db, strings.Join(columns, ","), joins, ""), args...)
 	if err != nil {
 		return nil, err
 	}

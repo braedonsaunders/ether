@@ -99,7 +99,7 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		redirectGen := m.confirmRedirect(s, newPos, state, now)
 		if !s.caps.NoPlaybackTelemetry || s.adapterReported {
 			if s.caps.Protocol == "jellyfin" {
-				s.exp.observeJellyfinStart(now, newPos, state, started, s.mediaDeliveredLocked(), prevState == "playing")
+				s.exp.observeJellyfinStart(now, newPos, state, started, s.startupMediaDeliveredLocked(), prevState == "playing")
 			}
 			s.observeRedirectPictureLocked(now)
 			s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", newPos, state)

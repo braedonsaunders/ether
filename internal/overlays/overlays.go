@@ -14,18 +14,17 @@ import (
 	"fmt"
 	"github.com/braedonsaunders/ether/internal/artwork"
 	"github.com/braedonsaunders/ether/internal/artwork/selection"
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/ratings"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
-	xdraw "golang.org/x/image/draw"
 	"golang.org/x/image/font/gofont/gobold"
 	"golang.org/x/image/font/opentype"
 	"image"
+	"image/color"
 	"image/draw"
-	"image/jpeg"
 	_ "image/png"
 	"net/url"
 	"strings"
@@ -33,12 +32,21 @@ import (
 	"time"
 )
 
+const (
+	legacyPosterRendererVersion = "compositor-v7"
+	studioPosterRendererVersion = "compositor-studio-v9"
+	statusFrameRendererVersion  = "status-frame-v2"
+)
+
 func init() {
+	store.Register("overlays", 3, "")
+	store.RegisterDialect("overlays", 3, store.Postgres, store.PostgresCacheInvalidationSQL("overlays_settings", "invalidate:overlays-settings"))
 	store.Register("overlays", 2, `CREATE TABLE IF NOT EXISTS plugin_poster_badges(plugin_id TEXT NOT NULL,set_key TEXT NOT NULL,title_key TEXT NOT NULL,labels_json TEXT NOT NULL,updated_at INTEGER NOT NULL,PRIMARY KEY(plugin_id,set_key,title_key));CREATE INDEX IF NOT EXISTS plugin_poster_badges_title_key ON plugin_poster_badges(title_key);`)
 	store.Register("overlays", 1, `CREATE TABLE overlays_settings(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);CREATE TABLE overlays_artwork(item_key INTEGER PRIMARY KEY,value TEXT NOT NULL);`)
 }
 
 type Settings struct {
+	StatusFrame       *StatusFrame  `json:"statusFrame,omitempty"`
 	Enabled           bool          `json:"enabled"`
 	EpisodeBadges     *bool         `json:"episodeBadges"`
 	Status            bool          `json:"status"`
@@ -64,9 +72,11 @@ type Settings struct {
 	RibbonShape       string        `json:"ribbonShape,omitempty"`
 	RibbonFinish      string        `json:"ribbonFinish,omitempty"`
 	RibbonTrigger     string        `json:"ribbonTrigger,omitempty"`
+	RibbonContent     string        `json:"ribbonContent,omitempty"`
 	RibbonText        string        `json:"ribbonText,omitempty"`
 	RibbonColor       string        `json:"ribbonColor,omitempty"`
 	QualityStyle      string        `json:"qualityStyle,omitempty"`
+	AgeRatingFormat   string        `json:"ageRatingFormat,omitempty"`
 	AgeStyle          string        `json:"ageStyle,omitempty"`
 	Landscape         bool          `json:"landscape,omitempty"`
 	AgeRating         *bool         `json:"ageRating,omitempty"`
@@ -126,34 +136,41 @@ func (s *Service) PosterGeneration() uint64 {
 type Options struct {
 	// CacheDir contains disposable generated variants only. Empty disables disk caching.
 	CacheDir string
-	// Zero selects defaults (16 MiB memory, 256 MiB disk); negative disables a tier.
+	// Zero selects automatic sizing; negative disables a tier.
 	MemoryCacheBytes int64
 	DiskCacheBytes   int64
-	// RenderConcurrency bounds CPU-heavy cold work (default 2, maximum 16).
-	RenderConcurrency  int
-	Images             ImageSource
-	Allowed            func(*core.User, *core.Title) bool
-	Facts              func(context.Context, *core.User, *core.Title) Facts
-	FactsFor           func(context.Context, *core.User, *core.Title, bool, bool) Facts
-	PreparePage        func(context.Context, *core.User, []core.Title, bool, bool) context.Context
-	PosterSources      func(context.Context) PosterSources
-	OwnerPosterVersion func(*core.Title) string
-	CatalogueRatings   func() bool
-	Ratings            *ratings.Service
-	Taste              func(context.Context, *core.User) []string
-	Now                func() time.Time
-	Variants           func(context.Context, *core.Title, string) (Artwork, error)
-	PluginBadges       func(context.Context) []PluginBadgeSet
+	// BackgroundDisk indexes and writes on a worker owned by Service.Close.
+	BackgroundDisk bool
+	// RenderConcurrency bounds cold work (default half the usable CPUs, 2–16).
+	RenderConcurrency         int
+	PlaybackBusy              func() bool
+	Images                    ImageSource
+	Allowed                   func(*core.User, *core.Title) bool
+	Facts                     func(context.Context, *core.User, *core.Title) Facts
+	FactsFor                  func(context.Context, *core.User, *core.Title, bool, bool) Facts
+	ReleaseEvidence           func(context.Context, []core.Title) (map[core.RatingKey]bool, map[core.RatingKey]bool)
+	PreparePage               func(context.Context, *core.User, []core.Title, bool, bool) context.Context
+	PosterSources             func(context.Context) PosterSources
+	OwnerPosterVersion        func(*core.Title) string
+	OwnerPosterVersionContext func(context.Context, *core.Title) string
+	CatalogueRatings          func() bool
+	CatalogRegion             func() string
+	Ratings                   *ratings.Service
+	Taste                     func(context.Context, *core.User) []string
+	Now                       func() time.Time
+	Variants                  func(context.Context, *core.Title, string) (Artwork, error)
+	PluginBadges              func(context.Context) []PluginBadgeSet
 }
 type Service struct {
-	db         *sql.DB
-	o          Options
-	generated  *posterCache
-	parsedFont *opentype.Font
-	fontErr    error
-	sampleOnce sync.Once
-	sampleData []byte
-	sampleErr  error
+	settingsCache *clusterbus.Snapshot[*string]
+	db            *sql.DB
+	o             Options
+	generated     *posterCache
+	parsedFont    *opentype.Font
+	fontErr       error
+	sampleOnce    sync.Once
+	sampleData    []byte
+	sampleErr     error
 }
 
 func New(db *sql.DB, o Options) *Service {
@@ -166,6 +183,16 @@ func New(db *sql.DB, o Options) *Service {
 
 type previewSettingsKey struct{}
 
+// CacheSettings enables process-wide settings reads for the running service.
+func (s *Service) CacheSettings(bus clusterbus.Bus) func() {
+	var ttl time.Duration
+	if store.DialectOf(s.db) == store.Postgres {
+		ttl = 5 * time.Second
+	}
+	s.settingsCache = clusterbus.NewSnapshot[*string](bus, "overlays-settings", ttl)
+	return s.settingsCache.Close
+}
+
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	if v, ok := ctx.Value(previewSettingsKey{}).(Settings); ok {
 		return normalizeSettings(v), nil
@@ -175,7 +202,7 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 	}
 	var v Settings
 	// Artwork for each listed item asks: read the row once per request.
-	row, e := reqmemo.Do(ctx, "overlays:settings", func() (*string, error) {
+	row, e := s.settingsCache.Read(ctx, func() (*string, error) {
 		var raw string
 		err := s.db.QueryRowContext(ctx, `SELECT value FROM overlays_settings WHERE id=1`).Scan(&raw)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -187,11 +214,16 @@ func (s *Service) Settings(ctx context.Context) (Settings, error) {
 		return v, e
 	}
 	if row == nil {
+		s.generated.observeStyle("")
 		v.RatingSourceFormat = RatingSourceIcon
+		v.AgeRatingFormat = AgeRatingBadge
 		return normalizeSettings(v), nil
 	}
 	raw := *row
 	e = json.Unmarshal([]byte(raw), &v)
+	if e == nil {
+		s.generated.observeStyle(raw)
+	}
 	return normalizeSettings(v), e
 }
 
@@ -208,7 +240,6 @@ func (s *Service) resolvedSettings(ctx context.Context) (Settings, error) {
 }
 
 func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
-	reqmemo.Forget(ctx, "overlays:settings")
 	v = normalizeSettings(v)
 	if err := validateSettings(v); err != nil {
 		return err
@@ -218,6 +249,12 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 		return e
 	}
 	_, e = s.db.ExecContext(ctx, `INSERT INTO overlays_settings(id,value) VALUES(1,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value`, string(raw))
+	if e == nil {
+		s.generated.observeStyle(string(raw))
+		if s.settingsCache != nil {
+			s.settingsCache.Changed()
+		}
+	}
 	return e
 }
 
@@ -263,17 +300,9 @@ func (s *Service) withArtworkOnly(ctx context.Context, keys []core.RatingKey) (c
 }
 
 func (s *Service) readArtworkPage(ctx context.Context, keys []core.RatingKey) (context.Context, map[core.RatingKey]Artwork, error) {
-	_, snapshot := ctx.Value(settingsSnapshotKey{s}).(settingsSnapshot)
-	_, preview := ctx.Value(previewSettingsKey{}).(Settings)
-	if snapshot || preview || len(keys) == 0 {
-		batch, err := s.ArtworkMany(ctx, keys)
-		return s.WithSettingsSnapshot(ctx), batch, err
-	}
-	// Page signing needs settings and saved variants together. Use the same
-	// read snapshot and a single trip to the database.
-	settings := settingsSnapshot{value: normalizeSettings(Settings{RatingSourceFormat: RatingSourceIcon})}
-	batch, err := s.artworkMany(ctx, keys, &settings)
-	return context.WithValue(ctx, settingsSnapshotKey{s}, settings), batch, err
+	ctx = s.WithSettingsSnapshot(ctx)
+	batch, err := s.ArtworkMany(ctx, keys)
+	return ctx, batch, err
 }
 
 // WithArtworkPage reads saved variants and active plugin badges for a grid once
@@ -311,6 +340,7 @@ func (s *Service) WithTitlePage(ctx context.Context, viewer *core.User, titles [
 	if err != nil || !cfg.Enabled || len(titles) == 0 {
 		return ctx, nil
 	}
+	ctx = s.withFrameEvidence(ctx, titles)
 	ctx = s.withPluginBadgesForTitles(ctx, cfg, titles)
 	needRatings := cfg.Ratings || (cfg.Status && cfg.RibbonTrigger == RibbonTriggerTopRated)
 	if needRatings && s.o.Ratings != nil {
@@ -324,10 +354,7 @@ func (s *Service) WithTitlePage(ctx context.Context, viewer *core.User, titles [
 }
 
 func (s *Service) ArtworkMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]Artwork, error) {
-	return s.artworkMany(ctx, keys, nil)
-}
 
-func (s *Service) artworkMany(ctx context.Context, keys []core.RatingKey, settings *settingsSnapshot) (map[core.RatingKey]Artwork, error) {
 	out := make(map[core.RatingKey]Artwork, len(keys))
 	for _, key := range keys {
 		out[key] = Artwork{}
@@ -349,32 +376,23 @@ func (s *Service) artworkMany(ctx context.Context, keys []core.RatingKey, settin
 			source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
 		}
 		query := `SELECT item_key, value FROM overlays_artwork WHERE item_key IN (` + source + `)`
-		if settings != nil {
-			query += ` UNION ALL SELECT CAST(NULL AS BIGINT), value FROM overlays_settings WHERE id=1`
-		}
 		rows, err := s.db.QueryContext(ctx, query, string(data))
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var key sql.NullInt64
+			var key int64
 			var raw string
 			if err = rows.Scan(&key, &raw); err != nil {
 				rows.Close()
 				return nil, err
-			}
-			if !key.Valid && settings != nil {
-				var value Settings
-				settings.err = json.Unmarshal([]byte(raw), &value)
-				settings.value = normalizeSettings(value)
-				continue
 			}
 			var art Artwork
 			if err = json.Unmarshal([]byte(raw), &art); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			out[core.RatingKey(key.Int64)] = art
+			out[core.RatingKey(key)] = art
 		}
 		if err = rows.Err(); err != nil {
 			rows.Close()
@@ -656,6 +674,16 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	return res
 }
 
+func (s *Service) ownerPosterVersion(ctx context.Context, title *core.Title) string {
+	if s.o.OwnerPosterVersionContext != nil {
+		return s.o.OwnerPosterVersionContext(ctx, title)
+	}
+	if s.o.OwnerPosterVersion != nil {
+		return s.o.OwnerPosterVersion(title)
+	}
+	return ""
+}
+
 // usesExternalPosterOverride reports whether poster fetching will prefer an
 // owner-uploaded poster or configured third-party poster source over TMDB, in
 // which case the returned artwork is not guaranteed to be textless.
@@ -663,7 +691,7 @@ func (s *Service) usesExternalPosterOverride(ctx context.Context, t *core.Title)
 	if t == nil || (t.Type != core.TypeMovie && t.Type != core.TypeShow) {
 		return false
 	}
-	if s.o.OwnerPosterVersion != nil && s.o.OwnerPosterVersion(t) != "" {
+	if s.ownerPosterVersion(ctx, t) != "" {
 		return true
 	}
 	if !s.CustomPostersEnabled() {
@@ -705,7 +733,7 @@ func (s *Service) loadClearlogo(ctx context.Context, t *core.Title) []byte {
 	if t == nil || t.LogoPath == "" || t.Type == core.TypeEpisode {
 		return nil
 	}
-	raw, _, err := s.metadataImage(ctx, t.LogoPath, 500)
+	raw, _, err := s.metadataImage(ctx, t, t.LogoPath, 500)
 	if err != nil || !validClearlogo(raw) {
 		return nil
 	}
@@ -736,44 +764,73 @@ func (s *Service) Labels(ctx context.Context, u *core.User, t *core.Title) []str
 	return report.Labels
 }
 func (s *Service) Version(ctx context.Context, u *core.User, t *core.Title, lang string) string {
+	version, _ := s.VersionWithReleaseLabel(ctx, u, t, lang)
+	return version
+}
+
+// VersionWithReleaseLabel shares the evaluated frame with row metadata.
+func (s *Service) VersionWithReleaseLabel(ctx context.Context, u *core.User, t *core.Title, lang string) (string, string) {
 	cfg, _ := s.resolvedSettings(ctx)
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
 	p, b := s.Paths(ctx, u, t, lang)
 	if t.Type == core.TypeEpisode && !cfg.BadgesOnEpisodes() {
 		raw, _ := json.Marshal([]string{t.StillPath, b, t.LogoPath})
 		hash := sha256.Sum256(raw)
-		return hex.EncodeToString(hash[:8])
+		return hex.EncodeToString(hash[:8]), ""
 	}
 	if t.Type == core.TypeEpisode {
 		p = t.StillPath
 	}
-	plan := s.presentation(ctx, u, t, cfg, lang)
+	// Artwork grants identify the title before the image request negotiates
+	// its viewer region. Keep the descriptor stable across those requests.
+	versionCtx := ctx
+	if cfg.usesRegionalAgeRating() {
+		versionCtx = contentrating.WithViewerRegions(ctx, nil)
+	}
+	plan := s.presentation(versionCtx, u, t, cfg, lang)
 	labels := plan.Labels
 	// Viewer identity and unrelated catalogue updates do not change pixels.
-	parts := []any{s.posterVersion(), p, b, t.LogoPath, labels, pixelStyle(cfg, len(labels) > 0), "compositor-v5"}
+	parts := []any{s.posterVersion(), p, b, t.LogoPath, labels, pixelStyle(cfg, len(labels) > 0), legacyPosterRendererVersion, studioPosterRendererVersion}
 	if cfg.UsesStudioCompositor() {
-		parts = append(parts, studioPixelStyle(cfg), plan.Elements, "studio-v5")
+		parts = append(parts, studioPixelStyle(cfg), plan.Elements)
+		if cfg.StatusFrame.active() {
+			parts = append(parts, cfg.StatusFrame, statusFrameRendererVersion)
+		}
+		if cfg.wantsNetworkArtwork(t, false) {
+			parts = append(parts, t.PosterBrand)
+		}
 		if len(plan.Elements.ratingIcons) > 0 {
 			parts = append(parts, plan.Elements.ratingIcons)
 		}
 	} else if len(plan.Elements.ratingIcons) > 0 {
-		parts = append(parts, legacyRatingMarks{plan.ratingStart, plan.Elements.ratingIcons})
+		parts = append(parts, plan.legacyMarks())
+	}
+	if cfg.AgeRatingFormat == AgeRatingBadge && cfg.ShowAgeRating() {
+		parts = append(parts, cfg.AgeRatingFormat, plan.Elements.certificationBadge, certificationArtworkVersion)
+	}
+	if cfg.usesRegionalAgeRating() && cfg.ShowAgeRating() {
+		parts = append(parts, t.ContentRatings)
 	}
 	if gen := s.PosterGeneration(); gen > 0 {
 		parts = append(parts, gen)
 	}
-	if s.o.OwnerPosterVersion != nil {
-		if stamp := s.o.OwnerPosterVersion(t); stamp != "" {
-			parts = append(parts, stamp)
-		}
+	if stamp := s.ownerPosterVersion(ctx, t); stamp != "" {
+		parts = append(parts, stamp)
 	}
 	raw, _ := json.Marshal(parts)
 	hash := sha256.Sum256(raw)
-	return hex.EncodeToString(hash[:8])
+	return hex.EncodeToString(hash[:8]), plan.releaseLabel
 }
 
-func (s *Service) metadataImage(ctx context.Context, path string, width int) ([]byte, string, error) {
+func (s *Service) metadataImage(ctx context.Context, t *core.Title, path string, width int) ([]byte, string, error) {
 	if strings.HasPrefix(path, "https://") || strings.HasPrefix(path, "http://") {
+		if t.Key.IsPluginKey() {
+			if images, ok := s.o.Images.(interface {
+				ReadPluginItemArtwork(context.Context, string, string) ([]byte, string, error)
+			}); ok && t.ItemRef.Plugin() != "" {
+				return images.ReadPluginItemArtwork(ctx, t.ItemRef.Plugin(), path)
+			}
+		}
 		if images, ok := s.o.Images.(interface {
 			GetUntrustedURL(context.Context, string) ([]byte, string, error)
 		}); ok {
@@ -782,6 +839,17 @@ func (s *Service) metadataImage(ctx context.Context, path string, width int) ([]
 		return nil, "", core.ErrNotAvailable
 	}
 	return s.o.Images.Get(ctx, path, width)
+}
+
+func (s *Service) posterInput(ctx context.Context, t *core.Title, path string, width int) ([]byte, string, error) {
+	// The catalog reader recognizes absolute TMDB URLs as well as bare
+	// image paths while keeping projected plugin artwork on its own reader.
+	if images, ok := s.o.Images.(interface {
+		GetCatalogPoster(context.Context, *core.Title, string, string, int) ([]byte, string, error)
+	}); ok && kitimages.HasPosterRenderSource(ctx) && !t.Key.IsPluginKey() {
+		return images.GetCatalogPoster(ctx, t, path, "", width)
+	}
+	return s.metadataImage(ctx, t, path, width)
 }
 
 // Poster decodes bounded images and uses a bounded generated-image cache.
@@ -800,7 +868,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 	}
 	preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview)
 	if preview == nil && episodeBadgesOff(t, cfg) {
-		return s.metadataImage(ctx, t.StillPath, width)
+		return s.metadataImage(ctx, t, t.StillPath, width)
 	}
 	ctx = context.WithValue(ctx, previewSettingsKey{}, cfg)
 	evalCfg := cfg
@@ -836,32 +904,42 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 		}
 	}
 
+	sourceCtx, sourceWidth := ctx, width
+	if t.Type != core.TypeEpisode && evalCfg.Enabled {
+		sourceCtx = kitimages.WithPosterRenderSource(ctx)
+		sourceWidth = kitimages.PortraitCanvasWidth(ctx, width)
+	}
+
 	var data []byte
 	var ct string
 	if posterIsTextless && len(logoBytes) > 0 {
-		data, ct, err = s.metadataImage(ctx, path, width)
+		data, ct, err = s.posterInput(sourceCtx, t, path, sourceWidth)
 		if err != nil && art.FallbackPoster != "" && art.FallbackPoster != path {
 			logoBytes = nil
 			path = art.FallbackPoster
 			if p, ok := s.o.Images.(posterSource); ok {
-				data, ct, err = p.GetPoster(ctx, t, path, width)
+				data, ct, err = p.GetPoster(sourceCtx, t, path, sourceWidth)
 			} else {
-				data, ct, err = s.metadataImage(ctx, path, width)
+				data, ct, err = s.posterInput(sourceCtx, t, path, sourceWidth)
 			}
 		}
 	} else {
 		logoBytes = nil
 		if p, ok := s.o.Images.(posterSource); ok {
-			data, ct, err = p.GetPoster(ctx, t, path, width)
+			data, ct, err = p.GetPoster(sourceCtx, t, path, sourceWidth)
 		} else {
-			data, ct, err = s.metadataImage(ctx, path, width)
+			data, ct, err = s.posterInput(sourceCtx, t, path, sourceWidth)
 		}
 	}
 	if err != nil {
-		return nil, "", err
+		if preview == nil || ctx.Err() != nil {
+			return nil, "", err
+		}
+		data, logoBytes = nil, nil
 	}
 	plan := s.presentation(ctx, u, t, cfg, lang)
 	if wantStudio {
+		plan.Elements.loadNetwork(ctx, s, t, cfg, preview != nil)
 		if preview == nil && !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
 			return data, ct, nil
 		}
@@ -870,7 +948,7 @@ func (s *Service) PosterSized(ctx context.Context, u *core.User, t *core.Title, 
 	if len(plan.Labels) == 0 {
 		return data, ct, nil
 	}
-	return s.compositeSized(ctx, data, plan.Labels, cfg, width, legacyRatingMarks{plan.ratingStart, plan.Elements.ratingIcons})
+	return s.compositeSized(ctx, data, plan.Labels, cfg, width, plan.legacyMarks())
 }
 
 func (s *Service) compositeContext(ctx context.Context, data []byte, labels []string, settings Settings) ([]byte, string, error) {
@@ -878,6 +956,7 @@ func (s *Service) compositeContext(ctx context.Context, data []byte, labels []st
 }
 
 func (s *Service) compositeSized(ctx context.Context, data []byte, labels []string, settings Settings, width int, marks legacyRatingMarks) ([]byte, string, error) {
+	width = kitimages.PortraitCanvasWidth(ctx, width)
 	settings = normalizeSettings(settings)
 	if err := validateSettings(settings); err != nil {
 		return nil, "", err
@@ -886,25 +965,31 @@ func (s *Service) compositeSized(ctx context.Context, data []byte, labels []stri
 		return nil, "", err
 	}
 	if kitimages.NoStore(ctx) {
-		result, err := s.renderPoster(ctx, data, labels, settings, width, marks)
+		result, err := s.generated.render(ctx, func(ctx context.Context) ([]byte, error) {
+			return s.renderPoster(ctx, data, labels, settings, width, marks)
+		})
 		return result, "image/jpeg", err
 	}
 	// Hash incrementally; never duplicate the source image on a warm request.
 	hash := sha256.New()
 	_, _ = hash.Write(data)
-	parts := []any{labels, pixelStyle(settings, len(labels) > 0), "compositor-v6", width}
-	if len(marks.Icons) > 0 {
+	parts := []any{labels, pixelStyle(settings, len(labels) > 0), legacyPosterRendererVersion, width}
+	if len(marks.Icons) > 0 || marks.Certification != nil {
 		parts = append(parts, marks)
+	}
+	if marks.Certification != nil {
+		parts = append(parts, certificationArtworkVersion)
 	}
 	_ = json.NewEncoder(hash).Encode(parts)
 	key := hex.EncodeToString(hash.Sum(nil))
-	result, err := s.generated.get(ctx, key, func(workCtx context.Context) ([]byte, error) {
+	result, err := s.generated.getVariant(ctx, s.generated.styledPosterKey(key), key, func(workCtx context.Context) ([]byte, error) {
 		return s.renderPoster(workCtx, data, labels, settings, width, marks)
 	})
 	return result, "image/jpeg", err
 }
 
 func (s *Service) compositeStudioSized(ctx context.Context, data []byte, elements PosterElements, labels []string, logoBytes []byte, settings Settings, width int) ([]byte, string, error) {
+	width = kitimages.PortraitCanvasWidth(ctx, width)
 	settings = normalizeSettings(settings)
 	if err := validateSettings(settings); err != nil {
 		return nil, "", err
@@ -913,7 +998,9 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 		return nil, "", err
 	}
 	if preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview); preview != nil || kitimages.NoStore(ctx) {
-		result, err := s.renderStudioPoster(ctx, data, elements, labels, logoBytes, settings, width)
+		result, err := s.generated.render(ctx, func(ctx context.Context) ([]byte, error) {
+			return s.renderStudioPoster(ctx, data, elements, labels, logoBytes, settings, width)
+		})
 		return result, "image/jpeg", err
 	}
 	hash := sha256.New()
@@ -922,13 +1009,22 @@ func (s *Service) compositeStudioSized(ctx context.Context, data []byte, element
 		logoSum := sha256.Sum256(logoBytes)
 		_, _ = hash.Write(logoSum[:])
 	}
-	parts := []any{elements, labels, len(logoBytes) > 0, pixelStyle(settings, len(labels) > 0), studioPixelStyle(settings), "compositor-studio-v5", width}
+	parts := []any{elements, labels, len(logoBytes) > 0, pixelStyle(settings, len(labels) > 0), studioPixelStyle(settings), studioPosterRendererVersion, width}
+	if elements.networkImage != nil {
+		parts = append(parts, elements.networkDigest)
+	}
+	if elements.certificationBadge != "" {
+		parts = append(parts, elements.certificationBadge, certificationArtworkVersion)
+	}
 	if len(elements.ratingIcons) > 0 {
 		parts = append(parts, elements.ratingIcons)
 	}
+	if settings.StatusFrame.active() {
+		parts = append(parts, settings.StatusFrame, statusFrameRendererVersion)
+	}
 	_ = json.NewEncoder(hash).Encode(parts)
 	key := hex.EncodeToString(hash.Sum(nil))
-	result, err := s.generated.get(ctx, key, func(workCtx context.Context) ([]byte, error) {
+	result, err := s.generated.getVariant(ctx, s.generated.styledPosterKey(key), key, func(workCtx context.Context) ([]byte, error) {
 		return s.renderStudioPoster(workCtx, data, elements, labels, logoBytes, settings, width)
 	})
 	return result, "image/jpeg", err
@@ -953,9 +1049,11 @@ func studioPixelStyle(v Settings) []any {
 		v.RibbonShape,
 		v.RibbonFinish,
 		v.RibbonTrigger,
+		v.RibbonContent,
 		v.RibbonText,
 		v.RibbonColor,
 		v.QualityStyle,
+		v.AgeRatingFormat,
 		v.AgeStyle,
 		v.Style,
 		v.Position,
@@ -975,7 +1073,7 @@ func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
-	src, _, e := image.Decode(bytes.NewReader(data))
+	src, e := s.generated.decodeSource(ctx, data)
 	if e != nil {
 		return nil, e
 	}
@@ -988,7 +1086,7 @@ func (s *Service) decodeAndScale(ctx context.Context, data []byte, width int) (*
 	if src.Bounds().Dx() == w && src.Bounds().Dy() == h {
 		draw.Draw(dst, dst.Bounds(), src, src.Bounds().Min, draw.Src)
 	} else {
-		xdraw.CatmullRom.Scale(dst, dst.Bounds(), src, src.Bounds(), draw.Src, nil)
+		scalePoster(dst, dst.Bounds(), src, src.Bounds(), draw.Src)
 	}
 	return dst, ctx.Err()
 }
@@ -1004,17 +1102,24 @@ func (s *Service) renderPoster(ctx context.Context, data []byte, labels []string
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
-	var out bytes.Buffer
-	if e = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 88}); e != nil {
-		return nil, e
-	}
-	return out.Bytes(), nil
+	return encodePosterJPEG(dst)
 }
 
 func (s *Service) renderStudioPoster(ctx context.Context, data []byte, elements PosterElements, labels []string, logoBytes []byte, settings Settings, width int) ([]byte, error) {
 	dst, e := s.decodeAndScale(ctx, data, width)
 	if e != nil {
-		return nil, e
+		preview, _ := ctx.Value(canvasPreviewKey{}).(*canvasPreview)
+		if preview == nil || ctx.Err() != nil {
+			return nil, e
+		}
+		// Keep the editor usable when the title artwork is missing or unreadable.
+		height := width * 3 / 2
+		if preview.landscape {
+			height = width * 9 / 16
+		}
+		dst = image.NewRGBA(image.Rect(0, 0, width, height))
+		draw.Draw(dst, dst.Bounds(), image.NewUniform(color.RGBA{R: 24, G: 28, B: 36, A: 255}), image.Point{}, draw.Src)
+		logoBytes = nil
 	}
 	if e = s.paintStudio(ctx, dst, elements, labels, logoBytes, settings); e != nil {
 		return nil, e
@@ -1022,11 +1127,7 @@ func (s *Service) renderStudioPoster(ctx context.Context, data []byte, elements 
 	if e = ctx.Err(); e != nil {
 		return nil, e
 	}
-	var out bytes.Buffer
-	if e = jpeg.Encode(&out, dst, &jpeg.Options{Quality: 88}); e != nil {
-		return nil, e
-	}
-	return out.Bytes(), nil
+	return encodePosterJPEG(dst)
 }
 
 // LandscapeCard renders a 16:9 backdrop card (falling back to the title poster
@@ -1072,7 +1173,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 			path = art.FallbackPoster
 		}
 	}
-	if path == "" {
+	if path == "" && preview == nil {
 		return nil, "", core.ErrNotAvailable
 	}
 
@@ -1086,20 +1187,24 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 		}
 	}
 
-	data, ct, err := s.metadataImage(ctx, path, width)
+	data, ct, err := s.metadataImage(ctx, t, path, width)
 	if err != nil && artworkIsTextless && fallbackPath != "" && fallbackPath != path {
 		logoBytes = nil
 		path = fallbackPath
-		data, ct, err = s.metadataImage(ctx, path, width)
+		data, ct, err = s.metadataImage(ctx, t, path, width)
 	}
 	if err != nil {
-		return nil, "", err
+		if preview == nil || ctx.Err() != nil {
+			return nil, "", err
+		}
+		data, logoBytes = nil, nil
 	}
 	if preview == nil && !cfg.Enabled {
 		return data, ct, nil
 	}
 	plan := s.presentation(ctx, u, t, cfg, lang)
 	if wantStudio {
+		plan.Elements.loadNetwork(ctx, s, t, cfg, preview != nil)
 		if preview == nil && !plan.Elements.hasVisualContent(cfg, len(logoBytes) > 0) && len(plan.Labels) == 0 {
 			return data, ct, nil
 		}
@@ -1108,7 +1213,7 @@ func (s *Service) LandscapeCard(ctx context.Context, u *core.User, t *core.Title
 	if len(plan.Labels) == 0 {
 		return data, ct, nil
 	}
-	return s.compositeSized(ctx, data, plan.Labels, cfg, width, legacyRatingMarks{plan.ratingStart, plan.Elements.ratingIcons})
+	return s.compositeSized(ctx, data, plan.Labels, cfg, width, plan.legacyMarks())
 }
 
 func (s *Service) Backdrop(ctx context.Context, u *core.User, t *core.Title, lang string) ([]byte, string, error) {
@@ -1116,14 +1221,14 @@ func (s *Service) Backdrop(ctx context.Context, u *core.User, t *core.Title, lan
 		return nil, "", errors.New("artwork unavailable")
 	}
 	_, path := s.Paths(ctx, u, t, lang)
-	return s.metadataImage(ctx, path, 1280)
+	return s.metadataImage(ctx, t, path, 1280)
 }
 
 func (s *Service) Logo(ctx context.Context, t *core.Title) ([]byte, string, error) {
 	if s.o.Images == nil {
 		return nil, "", errors.New("artwork unavailable")
 	}
-	return s.metadataImage(ctx, t.LogoPath, 500)
+	return s.metadataImage(ctx, t, t.LogoPath, 500)
 }
 
 func (s *Service) visible(u *core.User, t *core.Title) bool {

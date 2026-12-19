@@ -246,7 +246,8 @@ func (m *Manager) recordIndexerTimingLocked(id string, ms int64, errCode string)
 	h.lastError = errCode
 }
 
-var errBackgroundSourcePluginSearch = fmt.Errorf("%s: %w", core.IndexerSkipReasonBackgroundPlugin, core.ErrForegroundOnly)
+// ErrBackgroundSourcePluginSearch reports a source plugin skipped by the background search policy.
+var ErrBackgroundSourcePluginSearch = fmt.Errorf("%s: %w", core.IndexerSkipReasonBackgroundPlugin, core.ErrForegroundOnly)
 
 func buildIndexerStatus(ctx context.Context, id, name, configuredName string, res []core.Release, err error, dur time.Duration) core.IndexerSearchStatus {
 	st := core.IndexerSearchStatus{
@@ -260,7 +261,7 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 		case errors.Is(err, core.ErrForegroundOnly):
 			st.Status = core.IndexerStatusSkipped
 			st.Reason = core.IndexerSkipReasonCacheOnly
-			if errors.Is(err, errBackgroundSourcePluginSearch) {
+			if errors.Is(err, ErrBackgroundSourcePluginSearch) {
 				st.Reason = core.IndexerSkipReasonBackgroundPlugin
 			}
 			st.MS = 0
@@ -284,6 +285,9 @@ func buildIndexerStatus(ctx context.Context, id, name, configuredName string, re
 	}
 	st.Status = core.IndexerStatusAnswered
 	st.Results = len(res)
+	st.NonTorrentOnly = len(res) > 0 && !slices.ContainsFunc(res, func(rel core.Release) bool {
+		return rel.Protocol != core.ProtocolHTTP && rel.Protocol != core.ProtocolUsenet
+	})
 	return st
 }
 

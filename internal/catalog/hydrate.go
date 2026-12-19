@@ -121,9 +121,9 @@ func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block b
 	if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); deferred {
 		bg = ctx
 	}
-	if !block {
-		// Nobody waits for a refresh behind the read: it is not the
-		// read's work (statements, writes, lock waits).
+	if !block || noReadWait(ctx) {
+		// Publish through the background hydration worker even when an
+		// explicit cold page waits briefly for its first stored snapshot.
 		bg = store.WithoutCatalogueRead(store.DetachQueryStats(bg))
 	}
 	bg, cancel := context.WithTimeout(bg, hydrateBudget)

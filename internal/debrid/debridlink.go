@@ -241,7 +241,14 @@ func (p *debridLink) loadList(ctx context.Context) (map[string]string, error) {
 }
 
 func dlComplete(t *dlTorrent) bool {
-	return t.DownloadPercent >= 100 || t.Status == dlStatusFinished
+	return dlFinished(t.Status, t.DownloadPercent)
+}
+
+// dlFinished is Debrid-Link's completion rule, Play's and Keep's: a status
+// of 100 or more (its documented values combine like flags), or a progress
+// of 100 or more.
+func dlFinished(status, percent int) bool {
+	return status >= dlStatusFinished || percent >= 100
 }
 
 // torrent lists one torrent with all its files (?ids= never zips them).
@@ -347,7 +354,10 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
 	var chosen File
-	ready := false
+	ready, complete := false, false
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready && !complete, cleanup)
+	}()
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t == nil || polls > 0 {
 			var err error
@@ -361,12 +371,15 @@ func (p *debridLink) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 				}
 			}
 		}
+		complete = complete || (t != nil && dlComplete(t))
 		// A torrent just added may not be listed yet, and its metadata may
 		// be incomplete at first.
 		if t != nil && len(t.Files) > 0 && !t.IsZip {
 			var err error
 			if chosen, err = req.Choose(dlFiles(t)); err != nil {
-				cleanup(reasonFailedTrial)
+				if !acquireCancelled(ctx, err) {
+					cleanup(reasonFailedTrial)
+				}
 				return nil, err
 			}
 			if f := dlFileByID(t, chosen.ID); f != nil && f.DownloadPercent >= 100 && f.DownloadURL != "" {

@@ -2548,13 +2548,22 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 // OnNow is the bounded guide used to build a live row: one policy read, then
 // at most the current and next programme for each enabled channel.
 func (s *Service) OnNow(ctx context.Context, u *core.User, now, until time.Time) ([]Channel, []Programme, error) {
-	return s.onNow(ctx, u, now, until, 0, nil)
+	return s.onNow(ctx, u, now, until, 0, 0, nil)
 }
 
 // OnNowN stops after limit allowed channels. Home uses it so a large guide
 // does not query a programme window for every channel on the request.
 func (s *Service) OnNowN(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
-	return s.onNow(ctx, u, now, until, limit, nil)
+	return s.onNow(ctx, u, now, until, limit, 0, nil)
+}
+
+// OnNowSample bounds current-guide work even when viewer policy or a sparse
+// guide leaves the shelf short. The full discovery index can fill it later.
+func (s *Service) OnNowSample(ctx context.Context, u *core.User, now time.Time, limit int) ([]Channel, []Programme, error) {
+	if limit <= 0 {
+		return nil, nil, nil
+	}
+	return s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
 }
 
 // OnNowForIDs rehydrates only the channels in a persisted live shelf.
@@ -2562,10 +2571,10 @@ func (s *Service) OnNowForIDs(ctx context.Context, u *core.User, now, until time
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	return s.onNow(ctx, u, now, until, 0, ids)
+	return s.onNow(ctx, u, now, until, 0, 0, ids)
 }
 
-func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time, limit int, ids []string) ([]Channel, []Programme, error) {
+func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time, limit, maxCandidates int, ids []string) ([]Channel, []Programme, error) {
 	if u == nil || !until.After(now) {
 		return nil, nil, fmt.Errorf("invalid on-now window")
 	}
@@ -2596,9 +2605,11 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 	}
 	channels := make([]Channel, 0, min(len(cs), max(limit, 1)))
 	programmes := make([]Programme, 0, 2*min(len(cs), max(limit, 1)))
+	var withoutProgramme []Channel
 	// Channels are read a batch at a time (one guide query per batch, never
 	// one per channel) and the walk stops once the row is full.
 	const guideChunk = 128
+	candidates := 0
 	size := guideChunk
 	if limit > 0 {
 		size = min(guideChunk, max(limit, 16))
@@ -2609,7 +2620,11 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		size = min(guideChunk, 2*size)
 		chunk := make([]Channel, 0, end-start)
 		for _, c := range cs[start:end] {
+			if maxCandidates > 0 && candidates == maxCandidates {
+				break
+			}
 			if s.audienceAllowed(ctx, u, c) {
+				candidates++
 				chunk = append(chunk, c)
 			}
 		}
@@ -2647,7 +2662,14 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 			c.StreamURL = ""
 			c.redactArchiveSource()
 			c.StreamSources = nil
-			channels = append(channels, s.personalChannel(ctx, c, u))
+			cardChannel := s.personalChannel(ctx, c, u)
+			if maxCandidates > 0 && current == nil {
+				if len(withoutProgramme) < limit {
+					withoutProgramme = append(withoutProgramme, cardChannel)
+				}
+				continue
+			}
+			channels = append(channels, cardChannel)
 			for n := range ps {
 				p := &ps[n]
 				if p != current && !s.allowedOnNow(ctx, u, c, p) {
@@ -2665,6 +2687,12 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				return channels, programmes, nil
 			}
 		}
+		if maxCandidates > 0 && candidates == maxCandidates {
+			break
+		}
+	}
+	if maxCandidates > 0 {
+		channels = append(channels, withoutProgramme[:min(len(withoutProgramme), limit-len(channels))]...)
 	}
 	return channels, programmes, nil
 }

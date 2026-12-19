@@ -836,6 +836,7 @@ func (i *instance) routes() error {
 			jsonReply(w, response)
 		}},
 		{"GET", "/QuickConnect/Connect", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Cache-Control", "no-store")
 			secret := route.Query(r.URL.Query(), "secret")
 			if len(secret) != 1 || secret[0] == "" {
 				http.Error(w, "Bad Request", 400)

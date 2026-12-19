@@ -407,6 +407,7 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 			return nil, err
 		}
 	}
+	presentedMovies := core.CollectionRowPresentedMovies(ctx)
 	for i, t := range titles {
 		entry := entryFromTitle(t, in, now)
 		if snap != nil && snap.entries[t.Key] != nil {
@@ -422,7 +423,8 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 			plugin, _, _ := core.ParsePluginMediaType(string(kind))
 			ownPluginItem := sourcePlugin != "" && t.Key.IsPluginKey() && plugin == sourcePlugin
 			if !ownPluginItem && !slices.ContainsFunc(scopes, func(scope string) bool {
-				return core.MatchesCollectionContentKind(scope, t.Key, typ, kind)
+				return (scope == MediaMovie && presentedMovies[t.Key]) ||
+					core.MatchesCollectionContentKind(scope, t.Key, typ, kind)
 			}) {
 				continue
 			}
@@ -444,11 +446,24 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 		air[field] = dates
 		return dates, err
 	}
+	var searchKeys []core.RatingKey
 	for _, r := range all {
-		if err := s.loadTitleRule(ctx, ec, r); err != nil {
-			return nil, err
-		}
 		switch {
+		case r.class == classTitleText:
+			if ec.titleMatches == nil {
+				ec.titleMatches = map[string]map[core.RatingKey]bool{}
+				searchKeys = make([]core.RatingKey, 0, len(cands))
+				for _, c := range cands {
+					searchKeys = append(searchKeys, c.e.key)
+				}
+			}
+			if _, loaded := ec.titleMatches[r.text]; !loaded {
+				matches, err := catalog.NewMirror(s.db, nil).MatchTitleSearchKeys(ctx, r.text, searchKeys)
+				if err != nil {
+					return nil, err
+				}
+				ec.titleMatches[r.text] = matches
+			}
 		case r.field == "watchProvider":
 			set, _, complete := s.providerSet(ctx, &sp, r, slices.Contains(rules, r), rules, func(string, ...any) {})
 			if !complete {

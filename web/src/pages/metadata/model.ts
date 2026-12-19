@@ -4,18 +4,49 @@ export type ArtworkMode = "" | "original" | "textless";
 export type LogoSize = "" | "small" | "medium" | "large";
 export type VignetteMode = "" | "none" | "dark" | "tinted";
 export type RatingLayout =
-  "" | "pills" | "frosted_bar" | "score_bar" | "minimalist" | "clean" | "off";
+  "" | "pills" | "frosted_bar" | "score_bar" | "minimalist" | "clean" | "info_strip" | "off";
 export type RatingPalette = "" | "tiered" | "poster" | "accent";
 export type RibbonShape =
   "" | "pill" | "notch" | "sash" | "banner" | "top_strip" | "bottom_strip" | "off";
 export type RibbonFinish = "" | "frosted" | "filled";
 export type RibbonTrigger =
-  "" | "automatic" | "new" | "leaving" | "top_rated" | "quality" | "collection" | "custom";
+  | ""
+  | "automatic"
+  | "new"
+  | "leaving"
+  | "top_rated"
+  | "quality"
+  | "collection"
+  | "custom"
+  | "status";
+export type RibbonContent = "" | "text" | "network" | "network_and_label";
+export type NetworkLogoColor = "original" | "white" | "black" | "auto";
 export type QualityStyle =
   "" | "pills" | "bookmark" | "edge_pill" | "quality_age" | "icon_row" | "age_only" | "off";
 export type AgeStyle = "" | "shield" | "pill" | "minimal";
 
-export type BuiltinLayerId = "vignette" | "logo" | "ribbon" | "marks" | "age" | "ratings";
+export type StatusFrame = {
+  enabled: boolean;
+  thickness: number;
+  radius: number;
+  shadow: boolean;
+  banner: "top" | "bottom";
+  coming?: string;
+  expected?: string;
+  waiting?: string;
+  new?: string;
+};
+
+export const DEFAULT_STATUS_FRAME: StatusFrame = {
+  enabled: true,
+  thickness: 8,
+  radius: 22,
+  shadow: true,
+  banner: "top",
+};
+
+export type BuiltinLayerId =
+  "vignette" | "logo" | "network" | "ribbon" | "marks" | "age" | "ratings";
 export type CanvasElementKind = "text" | "shape";
 export type CanvasShapeKind = "rectangle" | "rounded" | "ellipse" | "frame" | "line";
 export type CanvasTextBackdrop = "" | "none" | "frosted" | "filled";
@@ -52,6 +83,8 @@ export type CanvasElement = {
 };
 
 export type CanvasDesign = {
+  networkColor?: NetworkLogoColor;
+  networkBackdrop?: CanvasTextBackdrop;
   objects?: Record<string, ObjectPlacement>;
   elements?: CanvasElement[];
   order?: string[];
@@ -73,9 +106,14 @@ export type CanvasLayer = {
   naturalWidth: number;
   naturalHeight: number;
   sample?: boolean;
+  ageShieldFallback?: boolean;
 };
 
+export type AgeStyleCard = "official" | Exclude<AgeStyle, ""> | "number" | "check";
+export type AgeStylePreviews = Partial<Record<AgeStyleCard, string>>;
+
 export type CanvasPreviewResponse = {
+  ageStylePreviews?: AgeStylePreviews;
   base: string;
   width: number;
   height: number;
@@ -85,6 +123,7 @@ export type CanvasPreviewResponse = {
 };
 
 export type StyleOverride = {
+  statusFrame?: StatusFrame;
   enabled?: boolean;
   status?: boolean;
   quality?: boolean;
@@ -93,6 +132,7 @@ export type StyleOverride = {
   episodeBadges?: boolean;
   landscape?: boolean;
   ageRating?: boolean;
+  ageRatingFormat?: Overlays["ageRatingFormat"];
   style?: Overlays["style"];
   position?: Overlays["position"];
   size?: Overlays["size"];
@@ -108,6 +148,7 @@ export type StyleOverride = {
   ribbonShape?: RibbonShape;
   ribbonFinish?: RibbonFinish;
   ribbonTrigger?: RibbonTrigger;
+  ribbonContent?: RibbonContent;
   ribbonText?: string;
   ribbonColor?: string;
   qualityStyle?: QualityStyle;
@@ -151,6 +192,7 @@ export type OverlayCacheStats = {
 };
 
 export type Overlays = {
+  statusFrame?: StatusFrame;
   enabled: boolean;
   episodeBadges: boolean;
   status: boolean;
@@ -177,12 +219,14 @@ export type Overlays = {
   ribbonShape: RibbonShape;
   ribbonFinish: RibbonFinish;
   ribbonTrigger: RibbonTrigger;
+  ribbonContent?: RibbonContent;
   ribbonText: string;
   ribbonColor: string;
   qualityStyle: QualityStyle;
   ageStyle: AgeStyle;
   landscape: boolean;
   ageRating: boolean;
+  ageRatingFormat?: "badge" | "text" | "number" | "check";
   canvas?: CanvasDesign;
   rules: StyleRule[];
   customPresets?: StudioPreset[];
@@ -204,12 +248,27 @@ function normalizeCanvas(canvas: CanvasDesign | undefined): CanvasDesign | undef
   if (Object.keys(objects).length > 0 || canvas.objects) out.objects = objects;
   if (elements) out.elements = elements;
   if (order) out.order = order;
+  if (canvas.networkColor !== undefined) out.networkColor = canvas.networkColor;
+  if (canvas.networkBackdrop !== undefined) out.networkBackdrop = canvas.networkBackdrop;
   if (canvas.text !== undefined) out.text = canvas.text;
   if (canvas.shape !== undefined) out.shape = canvas.shape;
   return out;
 }
 
+function normalizeAgeAppearance<T extends Pick<StyleOverride, "ageRatingFormat" | "ageStyle">>(
+  settings: T,
+): T {
+  const { ageRatingFormat, ageStyle } = settings;
+  if (ageRatingFormat === "badge" || ageRatingFormat === "number" || ageRatingFormat === "check") {
+    return { ...settings, ageStyle: undefined };
+  }
+  if (ageRatingFormat === "text" && !ageStyle) return { ...settings, ageStyle: "shield" };
+  if (!ageRatingFormat && ageStyle) return { ...settings, ageRatingFormat: "text" };
+  return settings;
+}
+
 export const normalizeOverlays = (s: Partial<Overlays>): Overlays => {
+  const age = normalizeAgeAppearance(s);
   const normalized: Overlays = {
     enabled: false,
     status: false,
@@ -239,10 +298,12 @@ export const normalizeOverlays = (s: Partial<Overlays>): Overlays => {
     ribbonShape: s.ribbonShape ?? "",
     ribbonFinish: s.ribbonFinish ?? "",
     ribbonTrigger: s.ribbonTrigger ?? "",
+    ribbonContent: s.ribbonContent ?? "",
     ribbonText: s.ribbonText ?? "",
     ribbonColor: s.ribbonColor ?? "",
     qualityStyle: s.qualityStyle ?? "",
-    ageStyle: s.ageStyle ?? "",
+    ageRatingFormat: age.ageRatingFormat,
+    ageStyle: age.ageStyle ?? "",
     canvas: normalizeCanvas(s.canvas),
     rules: Array.isArray(s.rules)
       ? s.rules.map((r) => ({
@@ -253,7 +314,7 @@ export const normalizeOverlays = (s: Partial<Overlays>): Overlays => {
           preset: r.preset || "",
           override: r.override
             ? {
-                ...r.override,
+                ...normalizeAgeAppearance(r.override),
                 ...(Array.isArray(r.override.ratingSources)
                   ? { ratingSources: [...r.override.ratingSources] }
                   : {}),
@@ -269,7 +330,7 @@ export const normalizeOverlays = (s: Partial<Overlays>): Overlays => {
           description: p.description || "",
           override: p.override
             ? {
-                ...p.override,
+                ...normalizeAgeAppearance(p.override),
                 ...(p.override.canvas ? { canvas: normalizeCanvas(p.override.canvas) } : {}),
               }
             : {},
@@ -305,13 +366,20 @@ export function formatCacheBytes(bytes: number): string {
 
 export function inferOverlaysEnabled(s: Overlays): boolean {
   const objects = s.canvas?.objects;
+  if (s.statusFrame?.enabled) return true;
   const isHidden = (id: BuiltinLayerId) => Boolean(objects?.[id]?.hidden);
 
   if ((s.vignette === "dark" || s.vignette === "tinted") && !isHidden("vignette")) return true;
+  if (objects?.network && !isHidden("network")) return true;
   if (s.artworkMode === "textless" && !isHidden("logo")) return true;
   if (s.status && s.ribbonShape !== "off" && !isHidden("ribbon")) return true;
   if (s.quality && s.qualityStyle !== "off" && !isHidden("marks")) return true;
-  if ((s.ratings || s.details) && s.ratingLayout !== "off" && !isHidden("ratings")) return true;
+  if (
+    (s.ratings || s.details || (s.ratingLayout === "info_strip" && s.ageRating)) &&
+    s.ratingLayout !== "off" &&
+    !isHidden("ratings")
+  )
+    return true;
   if (Boolean(objects?.age) && s.ageRating && !isHidden("age")) return true;
   if ((s.canvas?.elements ?? []).some((el) => !el.hidden)) return true;
   if (s.localize || s.personalize || s.landscape) return true;
@@ -319,6 +387,29 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
 }
 
 export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
+  {
+    id: "release_frame",
+    name: t("Release frame"),
+    description: t("A frame for release updates and a soft strip for scores and age"),
+    override: {
+      statusFrame: DEFAULT_STATUS_FRAME,
+      enabled: true,
+      status: false,
+      quality: true,
+      ratings: true,
+      details: false,
+      ageRating: true,
+      artworkMode: "original",
+      vignette: "none",
+      ribbonShape: "off",
+      qualityStyle: "edge_pill",
+      ratingStyle: "sources",
+      ratingSourceFormat: "icon",
+      ageRatingFormat: "check",
+      ratingLayout: "info_strip",
+      canvas: {},
+    },
+  },
   {
     id: "clean_posters",
     name: t("Clean"),
@@ -332,9 +423,32 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       artworkMode: "original",
       vignette: "none",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "off",
       ribbonShape: "off",
       qualityStyle: "off",
+    },
+  },
+  {
+    id: "network_sash",
+    name: t("Network and show status"),
+    description: t("Network logo and show status in the top-left corner"),
+    override: {
+      enabled: true,
+      status: true,
+      quality: true,
+      ratings: false,
+      details: false,
+      ageRating: false,
+      artworkMode: "original",
+      vignette: "none",
+      ribbonShape: "sash",
+      ribbonFinish: "filled",
+      ribbonTrigger: "status",
+      ribbonContent: "network_and_label",
+      ribbonColor: "auto",
+      qualityStyle: "edge_pill",
+      canvas: {},
     },
   },
   {
@@ -353,6 +467,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       vignette: "tinted",
       ratingStyle: "combined",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "frosted_bar",
       ratingPalette: "tiered",
       ribbonShape: "notch",
@@ -377,6 +492,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       artworkMode: "original",
       vignette: "dark",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "pills",
       ratingPalette: "accent",
       ribbonShape: "pill",
@@ -400,6 +516,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       vignette: "dark",
       ratingStyle: "combined",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "score_bar",
       ratingPalette: "tiered",
       ribbonShape: "notch",
@@ -423,6 +540,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       vignette: "tinted",
       ratingStyle: "combined",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "minimalist",
       ratingPalette: "tiered",
       ribbonShape: "sash",
@@ -445,6 +563,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       vignette: "none",
       ratingStyle: "combined",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "minimalist",
       ratingPalette: "tiered",
       ribbonShape: "notch",
@@ -468,6 +587,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       vignette: "dark",
       ratingStyle: "combined",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "clean",
       ratingPalette: "tiered",
       ribbonShape: "sash",
@@ -493,6 +613,7 @@ export const STUDIO_PRESETS: StudioPreset[] = localized(() => [
       artworkMode: "original",
       vignette: "dark",
       ratingSourceFormat: "icon",
+      ageRatingFormat: "badge",
       ratingLayout: "pills",
       ratingPalette: "accent",
       ribbonShape: "pill",
@@ -526,6 +647,10 @@ export function applyStyleOverride(base: Overlays, ov: StyleOverride | undefined
       (next as Record<string, unknown>)[k] = v;
     }
   }
+  if (ov.ageRatingFormat || ov.ageStyle) {
+    next.ageRatingFormat = ov.ageRatingFormat;
+    next.ageStyle = ov.ageStyle ?? "";
+  }
   return normalizeOverlays(next);
 }
 
@@ -541,6 +666,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
   const canvas = normalizeCanvas(settings.canvas);
   return {
     enabled: inferOverlaysEnabled(settings),
+    statusFrame: settings.statusFrame ?? { ...DEFAULT_STATUS_FRAME, enabled: false },
     status: settings.status,
     quality: settings.quality,
     ratings: settings.ratings,
@@ -548,6 +674,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
     episodeBadges: settings.episodeBadges,
     landscape: settings.landscape,
     ageRating: settings.ageRating,
+    ageRatingFormat: settings.ageRatingFormat ?? "text",
     style: settings.style,
     position: settings.position,
     size: settings.size,
@@ -562,6 +689,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
     ribbonShape: settings.ribbonShape,
     ribbonFinish: settings.ribbonFinish,
     ribbonTrigger: settings.ribbonTrigger,
+    ribbonContent: settings.ribbonContent || "text",
     ribbonText: settings.ribbonText,
     ribbonColor: settings.ribbonColor,
     qualityStyle: settings.qualityStyle,
@@ -581,6 +709,7 @@ export function applyPresetById(
   if (!found) return base;
   const cleared: Overlays = {
     ...base,
+    statusFrame: undefined,
     artworkMode: "",
     logoSize: "",
     vignette: "",
@@ -590,6 +719,7 @@ export function applyPresetById(
     ribbonShape: "",
     ribbonFinish: "",
     ribbonTrigger: "",
+    ribbonContent: "",
     ribbonText: "",
     ribbonColor: "",
     qualityStyle: "",
@@ -608,13 +738,19 @@ export function detectPresetId(
   const customCanvas = hasCustomCanvas(settings.canvas);
   for (const p of presets) {
     const presetHasCanvas = hasCustomCanvas(p.override.canvas);
+    if (Boolean(settings.statusFrame?.enabled) !== Boolean(p.override.statusFrame?.enabled))
+      continue;
     if (customCanvas !== presetHasCanvas) continue;
     const matches = Object.entries(p.override).every(([k, v]) => {
       if (
         v === undefined ||
-        (k === "ratingSourceFormat" && STUDIO_PRESETS.some((preset) => preset.id === p.id))
+        ((k === "ratingSourceFormat" || k === "ageRatingFormat") &&
+          STUDIO_PRESETS.some((preset) => preset.id === p.id))
       )
         return true;
+      if (k === "statusFrame") {
+        return JSON.stringify(settings.statusFrame) === JSON.stringify(v);
+      }
       if (k === "canvas") {
         return JSON.stringify(settings.canvas ?? null) === JSON.stringify(v ?? null);
       }
@@ -660,8 +796,18 @@ export function resolveRuleSettings(
   if (best.preset) {
     const preset = presets.find((p) => p.id === best.preset);
     resolved = applyPresetById(resolved, best.preset, presets);
-    if (!preset?.override.ratingSourceFormat || STUDIO_PRESETS.some((p) => p.id === preset.id)) {
+    if (
+      !preset?.override.ratingSourceFormat ||
+      (preset.id !== "release_frame" && STUDIO_PRESETS.some((p) => p.id === preset.id))
+    ) {
       resolved.ratingSourceFormat = base.ratingSourceFormat;
+    }
+    if (
+      (!preset?.override.ageRatingFormat && !preset?.override.ageStyle) ||
+      (preset.id !== "release_frame" && STUDIO_PRESETS.some((p) => p.id === preset.id))
+    ) {
+      resolved.ageRatingFormat = base.ageRatingFormat;
+      resolved.ageStyle = base.ageStyle;
     }
   }
   return applyStyleOverride(resolved, best.override);

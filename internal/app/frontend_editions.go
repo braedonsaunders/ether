@@ -5,7 +5,9 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -245,6 +247,39 @@ func (s surfaceEditions) StoredKindMedia(ctx context.Context, viewer *core.Viewe
 	return s.app.pluginsRT.kindResolver.StoredFileMedia(core.WithLiveApp(ctx, s.surface), viewer, key)
 }
 
+func (s surfaceEditions) StoredKindMediaPage(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey) map[core.RatingKey]core.MediaInfo {
+	a := s.app
+	if a == nil || a.pluginsRT == nil || a.pluginsRT.kindResolver == nil || viewer == nil {
+		return nil
+	}
+	catalog := a.pluginsRT.kindCatalog
+	if catalog == nil {
+		return nil
+	}
+	ctx = core.WithLiveApp(ctx, s.surface)
+	return a.pluginsRT.kindResolver.StoredFileMediaPage(ctx, viewer, keys, func(ctx context.Context, parents []core.RatingKey) map[core.RatingKey]bool {
+		if len(parents) == 0 {
+			return nil
+		}
+		user, err := a.users.PolicyUser(ctx, viewer.ID)
+		if err != nil || user == nil {
+			return nil
+		}
+		items, err := catalog.ItemsMany(core.WithNoContainerExpand(ctx), parents)
+		if err != nil {
+			return nil
+		}
+		for key, item := range items {
+			rating := item.Title.ContentRating
+			if (user.MaxContentRating != "" && rating != "" && contentrating.Exceeds(rating, user.MaxContentRating)) ||
+				!experience.TitleAllowed(a.safety, user, &item.Title) {
+				delete(items, key)
+			}
+		}
+		return a.pluginLibraryGrants(ctx, catalog, user, items)
+	})
+}
+
 func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {
 	if s.app == nil {
 		return nil, nil
@@ -306,6 +341,13 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 	return versions, err
 }
 
+func (s surfaceEditions) CachedDiscVariants(ctx context.Context, observed map[core.RatingKey]core.ReleaseVariant) map[core.RatingKey][]core.ReleaseVariant {
+	if s.app == nil || s.app.resolver == nil {
+		return nil
+	}
+	return s.app.resolver.CachedDiscVariants(ctx, observed)
+}
+
 func (s surfaceEditions) ViewerChoiceFor(ctx context.Context, viewer *core.Viewer, title *core.Title) (*core.ViewerChoiceSummary, error) {
 	if s.app == nil || s.app.resolver == nil {
 		return nil, nil
@@ -353,7 +395,17 @@ func (s surfaceEditions) CheckReleaseChoice(ctx context.Context, req core.Resolv
 	return s.app.resolver.CheckReleaseChoice(ctx, req, release, actual)
 }
 
-func (s surfaceEditions) LookupReleaseChoice(key core.RatingKey, id string) (core.Release, bool) {
+func (s surfaceEditions) LookupReleaseChoice(ctx context.Context, key core.RatingKey, id string) (core.Release, bool) {
+	if rel, ok := s.lookupRecentRelease(key, id); ok {
+		return rel, true
+	}
+	if s.app != nil && s.app.availability != nil {
+		return s.app.availability.Candidate(ctx, key, id)
+	}
+	return core.Release{}, false
+}
+
+func (s surfaceEditions) lookupRecentRelease(key core.RatingKey, id string) (core.Release, bool) {
 	if s.app == nil || s.app.resolver == nil {
 		return core.Release{}, false
 	}

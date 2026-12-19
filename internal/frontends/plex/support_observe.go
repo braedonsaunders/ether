@@ -133,13 +133,23 @@ func (s *Server) playbackVariants(pr *Request, key frontend.RatingKey, tr fronte
 			byID[c.ReleaseID] = c
 		}
 	}
+	var parts map[frontend.VariantRef]int64
+	if s.variantIDs != nil && len(ids) > 1 {
+		refs := make([]frontend.VariantRef, 0, len(ids)-1)
+		for _, id := range ids[1:] {
+			refs = append(refs, frontend.VariantRef{Key: key, ReleaseID: id})
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), optionalPlexReadBudget)
+		defer cancel()
+		parts, _ = s.variantIDs.shared.ReadIDs(ctx, refs)
+	}
 	out := make([]frontend.DiagnosticPlaybackVariant, 0, len(ids))
 	for i, id := range ids {
 		c := byID[id]
 		auto := i == 0
 		part := int64(key)
 		if !auto && s.variantIDs != nil {
-			part = s.variantIDs.idFor(key, id)
+			part = parts[frontend.VariantRef{Key: key, ReleaseID: id}]
 		}
 		out = append(out, frontend.DiagnosticPlaybackVariant{
 			PartID: part, Auto: auto, Height: c.Height, Release: c.Name,

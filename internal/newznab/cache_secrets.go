@@ -61,10 +61,36 @@ type cacheSecret struct{ token, text string }
 // cacheSecrets lists the forms of this indexer's secrets a link may carry,
 // longest first.
 func (c *Client) cacheSecrets() []cacheSecret {
-	return cacheSecretsFor(c.Config())
+	return cacheSecretsFor(c.Config(), c.identityKeys()...)
 }
 
-func cacheSecretsFor(cfg config.Indexer) []cacheSecret {
+// namedSecret is a secret the client sends that its indexer configuration
+// does not hold.
+type namedSecret struct{ name, value string }
+
+// identityKeys are the API keys request identity rules may send to this
+// indexer in place of its own (config.Identity.ApplyParams): every apikey
+// override of a rule for this indexer or for no indexer in particular.
+func (c *Client) identityKeys() []namedSecret {
+	id := c.Config().ID
+	c.idMu.RLock()
+	rules := c.policy.Rules
+	c.idMu.RUnlock()
+	var out []namedSecret
+	for i, rule := range rules {
+		if rule.IndexerID != "" && rule.IndexerID != id {
+			continue
+		}
+		for _, p := range rule.Params {
+			if !p.Remove && strings.EqualFold(strings.TrimSpace(p.Name), "apikey") {
+				out = append(out, namedSecret{fmt.Sprintf("apikey-rule:%d:%s", i, rule.ID), p.Value})
+			}
+		}
+	}
+	return out
+}
+
+func cacheSecretsFor(cfg config.Indexer, extra ...namedSecret) []cacheSecret {
 	var out []cacheSecret
 	seen := map[string]bool{}
 	add := func(name, v string) {
@@ -80,6 +106,9 @@ func cacheSecretsFor(cfg config.Indexer) []cacheSecret {
 		}
 	}
 	add("apikey", cfg.APIKey)
+	for _, s := range extra {
+		add(s.name, s.value)
+	}
 	// A Stremio addon's settings, often including its debrid key, live in
 	// its install path, and its stream and NZB links repeat them.
 	if cfg.IsStremio() || cfg.IsAddon() {
@@ -166,7 +195,7 @@ func hydrateLink(v string, secrets []cacheSecret) (string, bool) {
 }
 
 func releaseLinks(r *core.Release) []*string {
-	return []*string{&r.NZBURL, &r.GUID, &r.MagnetURL, &r.StreamURL}
+	return []*string{&r.NZBURL, &r.GUID, &r.GUIDAttr, &r.MagnetURL, &r.StreamURL}
 }
 
 // mapHeaders applies fn to a copy of r's stream header values; ok is false
@@ -189,8 +218,8 @@ func mapHeaders(r *core.Release, fn func(string) (string, bool)) bool {
 
 // encodeCached is the stored form of results; ok is false when they
 // cannot be stored without a secret.
-func encodeCached(cfg config.Indexer, results []core.Release, private []string) ([]byte, bool) {
-	secrets := cacheSecretsFor(cfg)
+func encodeCached(cfg config.Indexer, results []core.Release, private []string, extra ...namedSecret) ([]byte, bool) {
+	secrets := cacheSecretsFor(cfg, extra...)
 	out := make([]core.Release, 0, len(results))
 	for _, r := range results {
 		// Private magnet credentials may come from an indexer we cannot
@@ -228,7 +257,7 @@ func (c *Client) decodeCachedPrivate(raw string) ([]core.Release, []string, bool
 	if err != nil || json.Unmarshal(data, &doc) != nil || doc.Format != cacheFormat || doc.Identity != searchIdentity(cfg) {
 		return nil, nil, false
 	}
-	secrets := cacheSecretsFor(cfg)
+	secrets := cacheSecretsFor(cfg, c.identityKeys()...)
 	for i := range doc.Releases {
 		if id := doc.Releases[i].IndexerID; id != "" && id != indexerIDFor(cfg) {
 			return nil, nil, false

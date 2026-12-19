@@ -76,6 +76,11 @@ type DatabaseMove struct {
 	Rows   int64  `json:"rows,omitempty"`
 }
 
+// StopWork is the credential-free component currently being stopped.
+type StopWork struct {
+	Kind string `json:"kind"`
+}
+
 // Status is the startup status endpoint's document. It carries no
 // settings and no credentials; the endpoint serves its Public view.
 type Status struct {
@@ -92,9 +97,11 @@ type Status struct {
 	Step      int    `json:"step,omitempty"`
 	Steps     int    `json:"steps,omitempty"`
 	// Started is when this start began; Since when the phase did.
-	Started time.Time `json:"started"`
-	Since   time.Time `json:"since"`
-	Elapsed float64   `json:"elapsedSeconds"`
+	Started         time.Time  `json:"started"`
+	Since           time.Time  `json:"since"`
+	Elapsed         float64    `json:"elapsedSeconds"`
+	StoppingStarted *time.Time `json:"stoppingStarted,omitempty"`
+	StopWork        *StopWork  `json:"stopWork,omitempty"`
 	// Attempt and RetryAt while waiting for the database or after a
 	// failure (the server retries by itself).
 	Attempt  int        `json:"attempt,omitempty"`
@@ -178,6 +185,9 @@ func (t *Tracker) Set(phase Phase) {
 		if s.Phase != phase {
 			s.Since = t.now().UTC()
 		}
+		if phase != PhaseStopping {
+			s.StopWork = nil
+		}
 		s.Phase, s.Message, s.Ready = phase, messages[phase], phase == PhaseReady
 		s.Task, s.Completed, s.Total = "", 0, 0
 		s.Step, s.Steps, s.Attempt, s.RetryAt, s.Failure = 0, 0, 0, nil, nil
@@ -185,6 +195,11 @@ func (t *Tracker) Set(phase Phase) {
 			s.Restoring = ""
 		}
 	})
+}
+
+// SetStopWork records the component currently being stopped.
+func (t *Tracker) SetStopWork(work StopWork) {
+	t.update(func(s *Status) { s.StopWork = &work })
 }
 
 // SetDatabaseMove records progress across the stop and subsequent start.
@@ -226,6 +241,9 @@ func (t *Tracker) Waiting(phase Phase, attempt int, retry time.Duration, err err
 	t.update(func(s *Status) {
 		if s.Phase != phase {
 			s.Since = t.now().UTC()
+		}
+		if phase != PhaseStopping {
+			s.StopWork = nil
 		}
 		s.Phase, s.Message, s.Ready = phase, messages[phase], false
 		s.Task, s.Completed, s.Total = "", 0, 0
@@ -270,7 +288,16 @@ func (t *Tracker) Snapshot() Status {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.st
-	s.Elapsed = t.now().Sub(s.Started).Seconds()
+	start := s.Started
+	if s.Phase == PhaseStopping {
+		start = s.Since
+		s.StoppingStarted = &start
+		if s.StopWork != nil {
+			work := *s.StopWork
+			s.StopWork = &work
+		}
+	}
+	s.Elapsed = t.now().Sub(start).Seconds()
 	if s.Database != nil {
 		db := *s.Database
 		s.Database = &db

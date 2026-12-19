@@ -38,6 +38,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/flight"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/lifecycle"
 )
@@ -115,13 +116,14 @@ type Service struct {
 	buildBudget            time.Duration
 	maxPluginBuildsPerTick int
 
-	mu         sync.Mutex
-	airGate    chan struct{} // context-aware admission to serialized air-date refreshes
-	remoteGate chan struct{} // bounds concurrent background remote-list builds
-	members    map[int64]*memberSet
-	failed     map[buildKey]time.Time
-	flights    flight.Group[buildKey, *buildFlightResult]
-	personal   map[string]personalEntry
+	mu            sync.Mutex
+	airGate       chan struct{} // context-aware admission to serialized air-date refreshes
+	remoteGate    chan struct{} // bounds concurrent background remote-list builds
+	members       map[int64]*memberSet
+	failed        map[buildKey]time.Time
+	pluginRetries map[int64]pluginRefreshRetry
+	flights       flight.Group[buildKey, *buildFlightResult]
+	personal      map[string]personalEntry
 
 	invalMu       sync.Mutex
 	inval         *clusterbus.Invalidator // nil on a standalone server
@@ -454,6 +456,7 @@ func (s *Service) invalidateMany(ids map[int64]struct{}) {
 	defer s.mu.Unlock()
 	for id := range ids {
 		delete(s.members, id)
+		delete(s.pluginRetries, id)
 	}
 	for k := range s.failed {
 		if _, ok := ids[k.id]; ok {
@@ -511,6 +514,10 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		return s.newMemberSet(row.spec, keys, nil, snap.builtAt, row.changedAt, "local-facet"), nil
 	}
 	ms := s.cached(row.id)
+	published := core.PublishedCollectionReads(ctx)
+	if published && ms != nil && (!ms.builtAt.Equal(row.lastBuilt) || row.buildHash != "" && ms.hash != row.buildHash) {
+		ms = nil
+	}
 	fresh := ms != nil && ms.builtAt.Equal(row.lastBuilt) && row.buildHash != "" && ms.hash == row.buildHash
 	if row.spec.Refresh == RefreshLive {
 		fresh = ms != nil && row.buildHash != "" && ms.hash == row.buildHash && s.now().Sub(ms.loadedAt) < s.liveTTL
@@ -521,7 +528,7 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 	if fresh {
 		return ms, nil
 	}
-	if ms == nil && !row.lastBuilt.IsZero() && row.buildHash != "" {
+	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published) {
 		keys, itemRefs, unshared, err := s.loadMembersWithRefs(ctx, row.id)
 		if err != nil {
 			return nil, err
@@ -541,12 +548,23 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 			return ms, nil
 		}
 	}
+	if published {
+		if ms != nil {
+			return ms, nil
+		}
+		return nil, errNotBuilt
+	}
 	bk := buildKey{row.id, row.rawSpec}
 	if s.recentlyFailed(bk) {
 		if ms != nil {
 			return ms, nil
 		}
 		return nil, errNotBuilt
+	}
+	// A browse can serve the last saved membership while a refresh runs on
+	// the collection worker. A first build uses the same background path.
+	if frontend.QuietIdentity(ctx) {
+		wait = false
 	}
 	viewerAirBuild := needsAirDateHydration(row.spec)
 	if viewerAirBuild && ms != nil {
@@ -683,12 +701,14 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 	if err != nil {
 		return nil, err
 	}
-	if res.rulesIncomplete {
-		s.log.Warn("collections: rule lookup failed", "id", row.publicID(), "warnings", res.warnings)
-		return nil, errIncompleteBuild
+	if res.partialList != "" {
+		return nil, &partialListError{msg: res.partialList}
 	}
-	if res.partialList != "" && !row.lastBuilt.IsZero() {
-		return nil, errors.New(res.partialList)
+	if res.rulesIncomplete {
+		if pluginAddonID(row.spec) == "" {
+			s.log.Warn("collections: rule lookup failed", "id", row.publicID(), "warnings", res.warnings)
+		}
+		return nil, errIncompleteBuild
 	}
 	for _, w := range row.warnings {
 		if strings.Contains(w, "has a damaged value and was skipped") && !slices.Contains(res.warnings, w) {
@@ -721,7 +741,7 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 	at := s.now().UTC().Truncate(time.Second)
 	changedAt, itemRefs, err := s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete)
 	if err != nil {
-		if errors.Is(err, errIncompleteBuild) {
+		if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 			s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)
 		}
 		return nil, err
@@ -1519,6 +1539,20 @@ func (s *Service) CheckMembers(ctx context.Context, user *core.User, key core.Ra
 			wantList = append(wantList, k)
 		}
 	}
+	if key.Kind() == core.KindCollection && core.DetailCollectionPolicy(ctx) {
+		if stored, ok := s.cat.(interface {
+			DetailCollection(context.Context, *core.User, int64) (string, []core.Title, error)
+		}); ok {
+			name, items, err := stored.DetailCollection(ctx, user, key.TMDB())
+			if err != nil {
+				return nil, false, err
+			}
+			for _, title := range filterTitlesByRating(items, user) {
+				delete(wantSet, title.Key)
+			}
+			return &core.Collection{Key: key, Title: name, Kind: "franchise", Type: core.TypeMovie}, len(wantSet) == 0, nil
+		}
+	}
 	if key.IsHomeNetwork() {
 		card, titles, err := s.networkWindow(ctx, user, key)
 		if err != nil {
@@ -1698,10 +1732,57 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		}
 		return cols, matched, nil
 	}
+	// Load native collection membership and its title facts in sets before
+	// walking individual proofs. Plugin and live specifications retain their
+	// existing per-source serving path.
+	var persisted []*specRow
+	persistedIndex := make(map[int64]int)
+	for _, key := range uniqueKeys {
+		base, section := s.collectionSection(ctx, key)
+		if key.IsEphemeral() || base.Kind() != core.KindSmart {
+			continue
+		}
+		row := rowsByID[base.TMDB()]
+		if row == nil || !visible(row, user) || !s.plainPersistedMembers(row) ||
+			section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
+			continue
+		}
+		if _, dynamic := etherSource(row.spec); dynamic {
+			continue
+		}
+		if _, exists := persistedIndex[row.id]; !exists {
+			persistedIndex[row.id] = len(persisted)
+			persisted = append(persisted, row)
+		}
+	}
+	var batchedKeys [][]core.RatingKey
+	var batchedMembers []*memberSet
+	var art map[core.RatingKey]core.Title
+	if len(persisted) > 0 {
+		batchedKeys, batchedMembers, err = s.servedMembersBatch(ctx, persisted, user)
+		if err != nil {
+			// Keep per-collection recovery when the shared read fails.
+			batchedKeys, batchedMembers = nil, nil
+		} else {
+			var keys []core.RatingKey
+			for _, served := range batchedKeys {
+				keys = append(keys, served[:min(len(served), 4)]...)
+			}
+			titles, err := s.artSummaryTitles(ctx, keys)
+			if err == nil {
+				art = make(map[core.RatingKey]core.Title, len(titles))
+				for _, title := range titles {
+					art[title.Key] = title
+				}
+			}
+		}
+	}
 	type pendingSmart struct {
-		key      core.RatingKey
-		wantList []core.RatingKey
-		upcoming bool
+		key         core.RatingKey
+		wantList    []core.RatingKey
+		prefix      []core.RatingKey
+		deduplicate bool
+		upcoming    bool
 	}
 	var pending []pendingSmart
 	var regularWant, upcomingWant []core.RatingKey
@@ -1726,11 +1807,22 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		if row == nil || !visible(row, user) || section != "" && (row.spec.MediaType != MediaMixed || !typeMatches(row.spec, section)) {
 			continue
 		}
-		served, ms, err := s.serveWithMembers(ctx, row, user, true)
-		if err != nil {
-			continue
+		var served []core.RatingKey
+		var ms *memberSet
+		var cardArt map[core.RatingKey]core.Title
+		if index, ok := persistedIndex[row.id]; ok && batchedMembers != nil {
+			served, ms, cardArt = batchedKeys[index], batchedMembers[index], art
+			if ms == nil {
+				continue
+			}
+		} else {
+			var err error
+			served, ms, err = s.serveWithMembers(ctx, row, user, true)
+			if err != nil {
+				continue
+			}
 		}
-		c := s.collectionFor(ctx, row.withMembership(ms), user, section, served)
+		c := s.collectionWithArt(ctx, row.withMembership(ms), section, served, cardArt)
 		cols[key] = &c
 		if len(w) == 0 || scanLimit <= 0 {
 			continue
@@ -1757,19 +1849,17 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 			continue
 		}
 		upcoming := row.spec.ReleaseMode == "upcoming" || row.spec.ReleaseMode == "mixed"
+		proof := pendingSmart{key: key, wantList: wantList, upcoming: upcoming}
+		check := wantList
 		if len(served) > scanLimit {
-			valid, err := s.validMemberKeys(ctx, served, upcoming)
-			if err != nil {
-				return nil, nil, err
-			}
-			for _, k := range valid[:min(len(valid), scanLimit)] {
-				delete(wantSet, k)
-			}
-			matched[key] = len(wantSet) == 0
-			continue
+			// Membership in the served prefix depends on all valid predecessors.
+			// Share their validity read with the other rows in the same release mode.
+			proof.prefix = served
+			check = served
+			proof.deduplicate = slices.ContainsFunc(served, core.RatingKey.IsPluginKey)
 		}
-		pending = append(pending, pendingSmart{key: key, wantList: wantList, upcoming: upcoming})
-		for _, k := range wantList {
+		pending = append(pending, proof)
+		for _, k := range check {
 			if upcoming {
 				if !seenUpcoming[k] {
 					seenUpcoming[k] = true
@@ -1805,6 +1895,21 @@ func (s *Service) CheckMembersBatch(ctx context.Context, user *core.User, keys [
 		set := validRegular
 		if p.upcoming {
 			set = validUpcoming
+		}
+		if p.prefix != nil {
+			prefix := make(map[core.RatingKey]bool)
+			count := 0
+			for _, k := range p.prefix {
+				if !set[k] || p.deduplicate && prefix[k] {
+					continue
+				}
+				prefix[k] = true
+				count++
+				if count == scanLimit {
+					break
+				}
+			}
+			set = prefix
 		}
 		ok := true
 		for _, k := range p.wantList {
@@ -1987,7 +2092,23 @@ func (s *Service) listFranchises(ctx context.Context, user *core.User) ([]core.C
 }
 
 func (s *Service) getFranchise(ctx context.Context, user *core.User, key core.RatingKey) (*core.Collection, error) {
-	name, items, err := s.cat.Collection(ctx, key.TMDB())
+	var name string
+	var items []core.Title
+	var err error
+	stored, ok := s.cat.(interface {
+		DetailCollection(context.Context, *core.User, int64) (string, []core.Title, error)
+	})
+	if ok && core.DetailCollectionPolicy(ctx) {
+		name, items, err = stored.DetailCollection(ctx, user, key.TMDB())
+		if err == nil && len(items) == 0 {
+			err = core.ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		name, items, err = s.cat.Collection(ctx, key.TMDB())
+	}
 	if err != nil {
 		fr, ferr := s.listFranchises(ctx, nil)
 		if ferr == nil {

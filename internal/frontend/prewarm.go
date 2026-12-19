@@ -27,6 +27,12 @@ type WarmProber interface {
 	WarmProbeInfo(user *User, caps ClientCaps, key RatingKey) (MediaInfo, bool)
 }
 
+// PageWarmProber can reuse title policy already loaded for a page when
+// returning a completed warm probe.
+type PageWarmProber interface {
+	WarmProbeInfoForPage(context.Context, *User, ClientCaps, RatingKey) (MediaInfo, bool)
+}
+
 // WarmReleaseProber can pair a warmed probe with the release it describes.
 type WarmReleaseProber interface {
 	WarmProbeRelease(*User, ClientCaps, RatingKey) (MediaInfo, string, bool)

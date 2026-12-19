@@ -59,7 +59,7 @@ func MonitorSQLite(path string) (*SQLiteMonitor, context.CancelFunc) {
 // OpenSQLiteReader opens a separate read-only pool for interactive reads.
 func OpenSQLiteReader(path string, connections int) (*sql.DB, error) {
 	dsn := sqliteFileURI(path) + "?mode=ro&cache=private"
-	return openSQLitePool(dsn, connections, "busy_timeout(250)", "query_only(1)"), nil
+	return openSQLitePool(dsn, connections, true, "busy_timeout(250)", "query_only(1)"), nil
 }
 
 // PrimeSQLiteReaders loads the schema and planner statistics before the

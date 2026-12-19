@@ -151,6 +151,14 @@ func (c *Catalog) CollectionCardCount(ctx context.Context, f core.Filter, id int
 // keys and hydrates only the requested page. The authored cap selects members
 // in the original order before the client changes their display order.
 func (c *Catalog) SortedCollectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int) (core.Page, error) {
+	return c.collectionCardPage(ctx, filters, query, id, facet, value, anyPersonal, releaseMode, lookahead, cap, false)
+}
+
+func (c *Catalog) AuthoredCollectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int) (core.Page, error) {
+	return c.collectionCardPage(ctx, filters, query, id, facet, value, anyPersonal, releaseMode, lookahead, cap, true)
+}
+
+func (c *Catalog) collectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int, authored bool) (core.Page, error) {
 	if len(filters) == 0 {
 		return core.Page{TotalExact: true}, nil
 	}
@@ -166,7 +174,7 @@ func (c *Catalog) SortedCollectionCardPage(ctx context.Context, filters []core.F
 	}
 	members := "SELECT * FROM (" + strings.Join(parts, " UNION ALL ") + ") candidates ORDER BY member_position LIMIT ?"
 	args = append(args, cap)
-	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, args)
+	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, args, authored)
 }
 
 // SortedCollectionCardWindow reorders a collection whose authored membership
@@ -183,10 +191,10 @@ func (c *Catalog) SortedCollectionCardWindow(ctx context.Context, query core.Bro
 		values = append(values, "("+strconv.FormatInt(int64(member.Key), 10)+","+strconv.FormatInt(member.Position, 10)+")")
 	}
 	members := "WITH selected(key, member_position) AS (VALUES " + strings.Join(values, ",") + ") SELECT selected.*, t.type FROM selected" + c.orderedJoin() + "catalog_titles t ON t.key=selected.key"
-	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, nil)
+	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, nil, false)
 }
 
-func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.BrowseQuery, id int64, releaseMode, members string, args []any) (core.Page, error) {
+func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.BrowseQuery, id int64, releaseMode, members string, args []any, authored bool) (core.Page, error) {
 	view := query.Filter
 	view.CatalogViewerID = 0
 	viewType := view.Type
@@ -213,7 +221,12 @@ func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.Browse
 		return page, nil
 	}
 	from := "(" + members + ") admitted" + c.orderedJoin() + "catalog_titles t ON t.key=admitted.key"
-	order := "admitted.member_position DESC"
+	// Authored pages always keep membership order; other member pages
+	// read it ascending unless the client asked for the reverse.
+	order := "admitted.member_position ASC"
+	if query.Desc && !authored {
+		order = "admitted.member_position DESC"
+	}
 	if len(query.SortTerms) > 0 {
 		query.Filter.CollectionMembers = id
 		sort := c.compileBrowseSort(ctx, query, "t", from)

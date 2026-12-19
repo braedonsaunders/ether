@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
@@ -483,6 +484,28 @@ func (c *reviewCollections) AnswersVisible(key core.RatingKey) bool {
 	_, _, ok := reviewCollectionParts(key)
 	return ok
 }
+
+// Keep the stored membership pagers available through the review wrapper.
+func (c *reviewCollections) AuthoredCollectionPage(ctx context.Context, u *core.User, key core.RatingKey, offset, limit int) (core.Collection, core.Page, bool, error) {
+	if _, _, review := reviewCollectionParts(key); !review {
+		if source, ok := c.base.(frontend.AuthoredCollectionPager); ok {
+			return source.AuthoredCollectionPage(ctx, u, key, offset, limit)
+		}
+	}
+	return core.Collection{}, core.Page{}, false, nil
+}
+
+func (c *reviewCollections) SortedCollectionPage(ctx context.Context, u *core.User, key core.RatingKey, query core.BrowseQuery) (core.Collection, core.Page, bool, error) {
+	if _, _, review := reviewCollectionParts(key); !review {
+		if source, ok := c.base.(interface {
+			SortedCollectionPage(context.Context, *core.User, core.RatingKey, core.BrowseQuery) (core.Collection, core.Page, bool, error)
+		}); ok {
+			return source.SortedCollectionPage(ctx, u, key, query)
+		}
+	}
+	return core.Collection{}, core.Page{}, false, nil
+}
+
 func (c *reviewCollections) CollectionSelectionRows(ctx context.Context, u *core.User, key core.RatingKey) ([]core.Title, bool, error) {
 	if _, _, review := reviewCollectionParts(key); review {
 		return nil, false, nil

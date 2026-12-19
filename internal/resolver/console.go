@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
@@ -76,7 +77,7 @@ const (
 	maxSeasonPinReleases  = 32768
 	maxHealthResults      = 1024
 	defaultHistoryMax     = 5000
-	defaultHistoryMaxAge  = 60 * 24 * time.Hour
+	defaultHistoryMaxAge  = 90 * 24 * time.Hour
 	maxTraceCandidates    = 50
 )
 
@@ -328,21 +329,28 @@ type ConsoleRelease struct {
 	Route string `json:"route,omitempty"`
 }
 
+// ConsoleRuntimeConsensus reports the two lengths shown in Availability.
+type ConsoleRuntimeConsensus struct {
+	ReleaseMinutes   int `json:"releaseMinutes"`
+	CatalogueMinutes int `json:"catalogueMinutes"`
+}
+
 // ConsoleSearch is an interactive search answer.
 type ConsoleSearch struct {
-	Outcome       core.AttemptOutcome `json:"outcome,omitzero"`
-	TitleKey      core.RatingKey      `json:"titleKey,string"`
-	TitleName     string              `json:"titleName"`
-	Profile       string              `json:"profile"`
-	Cached        bool                `json:"cached"`
-	IndexerStatus string              `json:"indexerStatus,omitempty"` // failed or partial when some answers are missing
-	SearchedAt    time.Time           `json:"searchedAt"`
-	Duration      time.Duration       `json:"duration"`
-	Winner        string              `json:"winner,omitempty"`  // release Resolve would try first
-	Routing       string              `json:"routing,omitempty"` // source-routing decision, if any
-	Pin           *Pin                `json:"pin,omitempty"`
-	PinNote       string              `json:"pinNote,omitempty"`
-	Releases      []ConsoleRelease    `json:"releases"`
+	RuntimeConsensus *ConsoleRuntimeConsensus `json:"runtimeConsensus,omitempty"`
+	Outcome          core.AttemptOutcome      `json:"outcome,omitzero"`
+	TitleKey         core.RatingKey           `json:"titleKey,string"`
+	TitleName        string                   `json:"titleName"`
+	Profile          string                   `json:"profile"`
+	Cached           bool                     `json:"cached"`
+	IndexerStatus    string                   `json:"indexerStatus,omitempty"` // failed or partial when some answers are missing
+	SearchedAt       time.Time                `json:"searchedAt"`
+	Duration         time.Duration            `json:"duration"`
+	Winner           string                   `json:"winner,omitempty"`  // release Resolve would try first
+	Routing          string                   `json:"routing,omitempty"` // source-routing decision, if any
+	Pin              *Pin                     `json:"pin,omitempty"`
+	PinNote          string                   `json:"pinNote,omitempty"`
+	Releases         []ConsoleRelease         `json:"releases"`
 }
 
 // SearchReleases runs the indexer search for a title (reusing candidates
@@ -355,7 +363,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	}
 	started := time.Now()
 	ctx, queries := core.WithSearchLog(ctx)
-	trace := Trace{At: s.now(), TitleKey: t.Key, TitleName: consoleTitleName(t), Profile: opts.Profile}
+	trace := Trace{At: s.now(), TitleKey: t.Key, ShowKey: t.EpisodeShowKey(), TitleName: consoleTitleName(t), Profile: opts.Profile}
 	defer func() {
 		trace.TotalDuration = time.Since(started)
 		trace.Queries, trace.QueriesDropped = queries.Queries()
@@ -424,6 +432,7 @@ func (s *Service) SearchReleases(ctx context.Context, t *core.Title, opts Search
 	for i, c := range cands {
 		rank[c.trace] = i + 1
 	}
+	trace.ranked = cands
 	if len(cands) > 0 {
 		out.Winner = cands[0].rel.ID
 		// New candidates revoke an old negative verdict; they are not yet
@@ -1027,6 +1036,10 @@ func (s *Service) consoleHealth(ctx context.Context, rel core.Release, blockReas
 // is blocklisted automatically like a failed optimistic check. Transient
 // failures are reported but change nothing. titleKey, when known, names
 // the title for the blocklist.
+// consoleUnscopedReason is the answer to a check that met a provider
+// lockout or a provider change.
+const consoleUnscopedReason = "not checked: a provider is locked out or the providers changed; nothing recorded"
+
 func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey core.RatingKey) (HealthResult, error) {
 	// A release ID can be shared by pins targeting different files.
 	// Without a title, only a single matching pin is unambiguous.
@@ -1084,15 +1097,61 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		ctx = core.WithReleaseHealthCheck(ctx)
 	}
 	vkey := vault.KeyOf(rel)
+	deadHere := false
+	if vkey == "" && s.deadHereKey != nil && s.vault != nil && s.indexer != nil {
+		// Play refuses a release whose stored copy a check proved dead on
+		// these providers; the owner's check tests that stored copy again,
+		// without a new download, and records the result on it.
+		k, err := s.deadHereKey(ctx, rel)
+		if err != nil {
+			return HealthResult{}, err
+		}
+		vkey, deadHere = k, k != ""
+	}
 	if s.indexer == nil && (vkey == "" || s.vault == nil || rel.Protocol == core.ProtocolTorrent) {
 		return HealthResult{}, fmt.Errorf("resolver: no indexer configured")
 	}
 	res := HealthResult{ReleaseID: releaseID, Source: "check"}
+	// unscoped answers an article check that met a provider lockout or a
+	// provider change: it proves nothing about the providers, so nothing
+	// is recorded, remembered, blocked or cleared.
+	unscoped := func() HealthResult {
+		return HealthResult{ReleaseID: releaseID, Source: "check", Reason: consoleUnscopedReason, CheckedAt: s.now(), Duration: time.Since(start)}
+	}
 	definitive := false
+	var checked bool // the verdict came from an article check
+	var scope string
 	var nzb []byte
 	var vaultRec *vault.Record
 	var err error
-	if vkey != "" && s.vault != nil && rel.Protocol != core.ProtocolTorrent {
+	if deadHere {
+		// The stored copy, read through Play's own entry for this release:
+		// the same content policy, pack narrowing and descriptor checks,
+		// from the vault only, and not counted as a use of the copy.
+		stored := rel
+		stored.IndexerID, stored.GUID = vault.IndexerID, "vault:"+string(vkey)
+		nzb, err = s.FetchPlaybackNZB(vault.WithUncountedRead(ctx), stored, s.indexer.FetchNZB)
+		if err != nil && !errors.Is(err, core.ErrNotMediaFile) {
+			if ctx.Err() != nil {
+				return HealthResult{}, ctx.Err()
+			}
+			// Neither a storage problem nor a policy refusal is a verdict on
+			// the articles: nothing is downloaded, recorded or blocked, and
+			// the Dead stays.
+			return HealthResult{}, fmt.Errorf("resolver: stored copy of %q: %w", rel.Name, err)
+		}
+		if err == nil && s.health == nil {
+			// Without a health checker the verifier samples the document
+			// just read, as for any stored record; with neither, nothing
+			// can check it.
+			if s.verifier == nil {
+				return HealthResult{}, fmt.Errorf("resolver: stored copy of %q: no article check configured", rel.Name)
+			}
+			if vaultRec, err = storedCopyRecord(vkey, nzb); err != nil {
+				return HealthResult{}, fmt.Errorf("resolver: stored copy of %q: %w", rel.Name, err)
+			}
+		}
+	} else if vkey != "" && s.vault != nil && rel.Protocol != core.ProtocolTorrent {
 		vaultRec, err = s.vault.Get(ctx, vkey)
 		if err == nil && vaultRec != nil && vaultRec.Kind == vault.KindUsenet && len(vaultRec.XML) > 0 {
 			nzb = vaultRec.XML
@@ -1116,7 +1175,17 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		res.Reason = "nzb fetch: " + err.Error()
 		definitive = permanentGrabFailure(err)
 	case s.health == nil && vkey != "" && vaultRec != nil && s.verifier != nil:
+		before, locked := s.checkScope()
+		if locked {
+			return unscoped(), nil
+		}
 		healthy, verr := vault.VerifyRecord(ctx, vaultRec, s.verifier)
+		if _, current := s.landedScope(before, false); !current {
+			return unscoped(), nil
+		}
+		if verr == nil {
+			checked, scope = true, before
+		}
 		switch {
 		case errors.Is(verr, core.ErrNotMediaFile):
 			return rejectExecutable()
@@ -1132,7 +1201,19 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		res.Healthy = true
 		res.Reason = "no health checker configured"
 	default:
+		articles := rel.Protocol != core.ProtocolTorrent
+		before, locked := s.checkScope()
+		if articles && locked {
+			return unscoped(), nil
+		}
 		healthy, herr := core.CheckReleaseHealth(ctx, s.health, releaseID, nzb)
+		if _, current := s.landedScope(before, false); articles && !current {
+			return unscoped(), nil
+		}
+		// Sampled articles the providers lack are an article verdict too.
+		if (herr == nil || errors.Is(herr, core.ErrArticleMissing)) && articles {
+			checked, scope = true, before
+		}
 		switch {
 		case errors.Is(herr, core.ErrNotMediaFile):
 			return rejectExecutable()
@@ -1165,7 +1246,15 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		if definitive {
 			health = vault.HealthDead
 		}
-		if err := s.vault.MarkHealth(ctx, vkey, health); err != nil {
+		var err error
+		if checked { // an article check: tied to the providers it ran on
+			if scope, current := s.landedScope(scope, false); current {
+				err = vault.MarkChecked(ctx, s.vault, vkey, health, scope)
+			}
+		} else {
+			err = s.vault.MarkHealth(ctx, vkey, health)
+		}
+		if err != nil {
 			return HealthResult{}, err
 		}
 	}
@@ -1188,6 +1277,16 @@ func (s *Service) CheckRelease(ctx context.Context, releaseID string, titleKey c
 		s.notePin(ctx, titleKey, releaseID, status, reason)
 	}
 	return res, nil
+}
+
+// storedCopyRecord is the document read for a stored copy, in the form the
+// article verifier samples.
+func storedCopyRecord(k vault.Key, data []byte) (*vault.Record, error) {
+	doc, err := nzb.Parse(data)
+	if err != nil {
+		return nil, err
+	}
+	return &vault.Record{Key: k, Kind: vault.KindUsenet, NZB: doc}, nil
 }
 
 func (s *Service) rememberHealthResult(res HealthResult) {
@@ -1307,7 +1406,7 @@ func (s *Service) ForgetPlayback(ctx context.Context, t *core.Title) error {
 		rows, err := s.db.QueryContext(ctx, `
 SELECT DISTINCT h.release_id, COALESCE(l.content_id, ''), COALESCE(l.prefetch_id, '')
 FROM resolver_history h LEFT JOIN resolver_content_links l ON l.release_id=h.release_id
-WHERE h.rating_key=? AND h.release_id<>'' AND h.resolved_at>=?`, int64(t.Key), cutoff)
+WHERE h.rating_key=? AND h.release_id<>'' AND h.resolved_at>=? AND h.background=0`, int64(t.Key), cutoff)
 		if err != nil {
 			return err
 		}

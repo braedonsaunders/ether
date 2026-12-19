@@ -108,12 +108,13 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		return fmt.Errorf("catalog: %w", err)
 	}
 
+	a.closers = append(a.closers, a.catalog.FollowTallyChanges(a.clusterNode()))
 	var stopJobs context.CancelFunc
 	a.catalogJobs, stopJobs = context.WithCancel(context.WithoutCancel(ctx))
-	a.closers = append(a.closers, func() {
+	a.closers = append(a.closers, a.shutdownCloser("media catalogue", "catalogue", func() {
 		stopJobs()
 		a.catalog.Close()
-	})
+	}))
 	a.metadataSources = a.catalog.MetadataSources() // Catalog registers the TMDB adapter.
 	a.metadataSources.Register(tvdb.NewSwitchableSource(filepath.Join(a.opts.DataDir, "cache", "tvdb"), func() (string, string, bool) {
 		cfg := a.cfg.Read().Catalog

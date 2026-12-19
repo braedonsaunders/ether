@@ -1,5 +1,5 @@
 import { cn, useElementSize } from "@braedonsaunders/appkit-ui";
-import { useId, useMemo, useState } from "react";
+import { useId, useMemo, useState, type ReactNode } from "react";
 import { getLocale, t } from "../i18n";
 import { fixed, formatHour, formatPercent } from "../lib/format";
 
@@ -36,6 +36,22 @@ function axisPad(labels: string[], minPad = 32): number {
     if (px > maxPx) maxPx = px;
   }
   return Math.max(minPad, Math.ceil(maxPx) + 10);
+}
+
+function ChartTooltip({ x, children }: { x: number; children: ReactNode }) {
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 z-10 [container-type:inline-size]">
+      <div
+        className="absolute top-0 left-0 w-max max-w-full rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md [overflow-wrap:anywhere]"
+        // cqw measures the chart overlay. Translation percentages measure the tooltip itself.
+        style={{
+          transform: `translateX(clamp(0px, calc(${x * 100}cqw - 50%), calc(100cqw - 100%)))`,
+        }}
+      >
+        {children}
+      </div>
+    </div>
+  );
 }
 
 interface BarDatum {
@@ -86,7 +102,7 @@ export function TimeBars({
         viewBox={`0 0 ${width} ${height}`}
         width="100%"
         height={height}
-        className={cn("block overflow-visible", fill && "absolute inset-0")}
+        className={cn("block overflow-hidden", fill && "absolute inset-0")}
         role="img"
         aria-label={ariaLabel}
         onMouseLeave={() => setHover(null)}
@@ -170,16 +186,13 @@ export function TimeBars({
         })}
       </svg>
       {h && hover !== null ? (
-        <div
-          className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md"
-          style={{ left: `${((padL + hover * slot + slot / 2) / width) * 100}%` }}
-        >
+        <ChartTooltip x={(padL + hover * slot + slot / 2) / width}>
           <div className="font-medium text-fg">{h.label}</div>
           <div className="tabular-nums text-fg-muted">
             {valueFormat(h.value)}
             {h.detail ? ` · ${h.detail}` : ""}
           </div>
-        </div>
+        </ChartTooltip>
       ) : null}
     </div>
   );
@@ -722,7 +735,7 @@ export function StackedColumns({
           viewBox={`0 0 ${width} ${height}`}
           width="100%"
           height={height}
-          className="block overflow-visible"
+          className="block overflow-hidden"
           role="img"
           aria-label={ariaLabel}
           onMouseLeave={() => setHover(null)}
@@ -817,15 +830,12 @@ export function StackedColumns({
           })}
         </svg>
         {h && hover !== null ? (
-          <div
-            className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md"
-            style={{ left: `${((padL + hover * slot + slot / 2) / width) * 100}%` }}
-          >
+          <ChartTooltip x={(padL + hover * slot + slot / 2) / width}>
             <div className="font-medium text-fg">{h.label}</div>
             <div className="tabular-nums text-fg-muted">
               {aLabel} {valueFormat(h.a)} · {bLabel} {valueFormat(h.b)}
             </div>
-          </div>
+          </ChartTooltip>
         ) : null}
       </div>
       <ul className="mt-2 flex gap-4 text-xs">
@@ -907,7 +917,7 @@ export function StackedSeriesColumns({
           viewBox={`0 0 ${width} ${height}`}
           width="100%"
           height={height}
-          className={cn("block overflow-visible", fill && "absolute inset-0")}
+          className={cn("block overflow-hidden", fill && "absolute inset-0")}
           role="img"
           aria-label={ariaLabel}
           onMouseLeave={() => setHover(null)}
@@ -1008,12 +1018,7 @@ export function StackedSeriesColumns({
           })}
         </svg>
         {h && hover !== null ? (
-          <div
-            className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md"
-            style={{
-              left: `${Math.min(88, Math.max(12, ((padL + hover * slot + slot / 2) / width) * 100))}%`,
-            }}
-          >
+          <ChartTooltip x={(padL + hover * slot + slot / 2) / width}>
             <div className="font-medium text-fg">{h.label}</div>
             {series.map((s, k) => (
               <div key={s.key} className="flex items-center gap-1.5 tabular-nums text-fg-muted">
@@ -1022,7 +1027,7 @@ export function StackedSeriesColumns({
                 <span className="font-medium text-fg">{valueFormat(h.values[k] ?? 0)}</span>
               </div>
             ))}
-          </div>
+          </ChartTooltip>
         ) : null}
       </div>
       <ul className="mt-2 flex shrink-0 flex-wrap gap-x-4 gap-y-1 text-xs">
@@ -1095,7 +1100,7 @@ export function SeriesLines({
           viewBox={`0 0 ${width} ${height}`}
           width="100%"
           height={height}
-          className="block overflow-visible"
+          className="block overflow-hidden"
           role="img"
           aria-label={ariaLabel}
           onMouseMove={(e) => pick(e.clientX, e.currentTarget)}
@@ -1201,10 +1206,7 @@ export function SeriesLines({
           )}
         </svg>
         {hover !== null ? (
-          <div
-            className="pointer-events-none absolute top-0 z-10 -translate-x-1/2 whitespace-nowrap rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md"
-            style={{ left: `${(x(hover) / width) * 100}%` }}
-          >
+          <ChartTooltip x={x(hover) / width}>
             <div className="font-medium text-fg">{labels[hover]}</div>
             {series.map((s) => (
               <div key={s.key} className="flex items-center gap-1.5 tabular-nums text-fg-muted">
@@ -1212,7 +1214,7 @@ export function SeriesLines({
                 {s.label} <span className="text-fg">{valueFormat(s.values[hover] ?? 0)}</span>
               </div>
             ))}
-          </div>
+          </ChartTooltip>
         ) : null}
       </div>
       <ul className="mt-2 flex flex-wrap gap-4 text-xs">
@@ -1388,7 +1390,7 @@ export function ComboChart({
         viewBox={`0 0 ${width} ${total}`}
         width="100%"
         height={total}
-        className="block overflow-visible"
+        className="block overflow-hidden"
         role="img"
         aria-label={ariaLabel}
         onMouseMove={(e) => pick(e.clientX, e.currentTarget)}
@@ -1606,17 +1608,7 @@ export function ComboChart({
         ))}
       </svg>
       {hover !== null ? (
-        <div
-          className={cn(
-            "pointer-events-none absolute top-0 z-10 min-w-36 whitespace-nowrap rounded-md border border-border bg-elevated px-2.5 py-1.5 text-xs shadow-md",
-            tipX < 0.2
-              ? "translate-x-3"
-              : tipX > 0.8
-                ? "-translate-x-[calc(100%+0.75rem)]"
-                : "-translate-x-1/2",
-          )}
-          style={{ left: `${tipX * 100}%` }}
-        >
+        <ChartTooltip x={tipX}>
           <div className="mb-0.5 font-medium text-fg">{labels[hover]}</div>
           {series.map((s) => (
             <div key={s.key} className="flex items-center gap-1.5 tabular-nums text-fg-muted">
@@ -1628,7 +1620,7 @@ export function ComboChart({
             </div>
           ))}
           {extra ? <div className="mt-1 text-fg-subtle">{extra}</div> : null}
-        </div>
+        </ChartTooltip>
       ) : null}
     </div>
   );

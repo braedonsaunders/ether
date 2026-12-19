@@ -219,6 +219,8 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 	var rows []model.Metadata
 	durationSort := slices.ContainsFunc(query.sorts, func(sort playlistSort) bool { return sort.key == "duration" })
 	staticPlaylists := map[string]*frontend.Playlist{}
+	deferredSmart := map[string]*frontend.Playlist{}
+	summarySort := durationSort || slices.ContainsFunc(query.sorts, func(sort playlistSort) bool { return sort.key == "mediaCount" })
 	var pluginTitles map[frontend.RatingKey]frontend.Title
 	allowedType := func(typ string) bool {
 		return q.Get("playlistType") == "" || slices.Contains(strings.Split(q.Get("playlistType"), ","), typ)
@@ -227,8 +229,18 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 	titleContains := func(title string) bool {
 		return strings.Contains(strings.ToLower(title), strings.ToLower(q.Get("title")))
 	}
+	var pageMembers frontend.PlaylistMemberLoader
 	if s.playlists() != nil && pr.User != nil {
-		pls, err := s.playlists().List(ctx, pr.User.ID)
+		var pls []frontend.Playlist
+		var err error
+		headers, indexed := s.playlists().(frontend.PlaylistHeaderLister)
+		loader, batch := s.playlists().(frontend.PlaylistMemberLoader)
+		if indexed && batch && !summarySort && q.Get("playlistType") == "" && q.Get("sectionID") == "" {
+			pls, err = headers.ListHeaders(ctx, pr.User.ID)
+			pageMembers = loader
+		} else {
+			pls, err = s.playlists().List(ctx, pr.User.ID)
+		}
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -285,7 +297,16 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 			if !durationSort && pl.SmartURI == "" {
 				staticPlaylists[pl.Key.String()] = pl
 			}
-			rows = append(rows, s.playlistListingMetadataWithState(ctx, pl, typ, st, hasState, known))
+			header := pl
+			if !summarySort && pl.SmartURI != "" {
+				// Header ordering and filters use the saved fields. Resolve
+				// the smart membership only for headers on the response page.
+				copy := *pl
+				copy.SmartURI = ""
+				header = &copy
+				deferredSmart[pl.Key.String()] = pl
+			}
+			rows = append(rows, s.playlistListingMetadataWithState(ctx, header, typ, st, hasState, known))
 		}
 	}
 	if allowedKind && allowedType("audio") && q.Get("smart") != "1" {
@@ -333,13 +354,46 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 	total := query.total(len(rows))
 	lo, hi := pr.window(total)
 	mc.Metadata = rows[lo:hi]
+	for i := range mc.Metadata {
+		row := &mc.Metadata[i]
+		if pl := deferredSmart[row.RatingKey]; pl != nil {
+			if total, seconds, err := s.smartPlaylistSummary(ctx, pr, pl.SmartURI); err == nil {
+				row.LeafCount = model.Ptr(total)
+				row.Duration = seconds * 1000
+				if total > 0 {
+					row.Composite = playlistComposite(pl)
+				}
+			}
+		}
+	}
 	if len(staticPlaylists) > 0 {
+		if pageMembers != nil {
+			var headers []frontend.Playlist
+			for _, row := range mc.Metadata {
+				if pl := staticPlaylists[row.RatingKey]; pl != nil {
+					headers = append(headers, *pl)
+				}
+			}
+			loaded, err := pageMembers.LoadPlaylistMembers(ctx, pr.User.ID, headers)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			for i := range loaded {
+				pl := &loaded[i]
+				staticPlaylists[pl.Key.String()] = pl
+			}
+		}
 		var pageKeys []frontend.RatingKey
 		for _, row := range mc.Metadata {
 			if pl := staticPlaylists[row.RatingKey]; pl != nil {
 				pageKeys = append(pageKeys, pl.Items...)
 			}
 		}
+		if pageMembers != nil {
+			pluginTitles = s.playlistPluginTitles(ctx, pageKeys)
+		}
+		tracks := s.playlistTrackTypes(ctx, pluginTitles)
 		known := s.playlistRuntimeRows(ctx, pageKeys)
 		if known == nil {
 			known = make(map[frontend.RatingKey]frontend.Title)
@@ -352,6 +406,13 @@ func (s *Server) writePlaylistListing(w http.ResponseWriter, r *http.Request) {
 		for n := range mc.Metadata {
 			if pl := staticPlaylists[mc.Metadata[n].RatingKey]; pl != nil {
 				mc.Metadata[n].Duration = s.playlistDurationFromRows(pl.Items, known)
+				if pageMembers != nil {
+					mc.Metadata[n].PlaylistType = playlistMembershipType(pl.Items, tracks)
+					mc.Metadata[n].LeafCount = model.Ptr(len(pl.Items))
+					if len(pl.Items) > 0 {
+						mc.Metadata[n].Composite = playlistComposite(pl)
+					}
+				}
 			}
 		}
 	}
@@ -428,6 +489,66 @@ func (s *Server) storedPlaylistTitles(ctx context.Context, pr *Request, keys []f
 		}
 	}
 	return s.visibleTitlesWithCtx(ctx, vis, pr.User, titles), nil
+}
+
+// writeStaticMoviePlaylistPage avoids loading membership on the ordinary
+// ordered movie grid. A playlist with a plugin, unmatched, or unprobed entry
+// still needs the full membership rules used by playlistItemRows.
+func (s *Server) writeStaticMoviePlaylistPage(w http.ResponseWriter, r *http.Request, pr *Request, query playlistQuery) bool {
+	reader, ok := s.catalog().(frontend.StaticMoviePlaylistPageCatalog)
+	headers, hasHeaders := s.playlists().(frontend.PlaylistHeaderReader)
+	q := r.URL.Query()
+	if !ok || !hasHeaders || pr.User == nil || !pr.User.IsOwner || s.viewerRestricted(pr.User) || s.plexMetaOn() ||
+		!pr.HasPage || pr.Size < 0 || len(query.sorts) != 0 || query.limit != 0 || playlistHasItemFilters(q) ||
+		(q.Get("type") != "" && q.Get("type") != "-1" && typeFromParam(q.Get("type")) != frontend.TypeMovie) {
+		return false
+	}
+	key, err := keyParam(r)
+	if err != nil || key.Kind() != frontend.KindPlaylist {
+		return false
+	}
+	ctx := frontend.WithCatalogViewer(r.Context(), pr.User)
+	header, err := headers.GetHeader(ctx, pr.User.ID, key)
+	if err != nil {
+		s.writeErr(w, r, err)
+		return true
+	}
+	if header.SmartURI != "" {
+		return false
+	}
+	offset, limit := pr.pageOf(0)
+	filter := frontend.Filter{Type: frontend.TypeMovie, MaxContentRating: pr.User.MaxContentRating}
+	page, handled, err := reader.StaticMoviePlaylistPage(ctx, pr.User.ID, key, filter, offset, limit)
+	if !handled {
+		return false
+	}
+	if err != nil {
+		s.writeErr(w, r, err)
+		return true
+	}
+	rows := s.renderTitles(ctx, pr, page.Items, renderOpts{media: true})
+	if len(rows) != len(page.Items) {
+		return false
+	}
+	if page.Total > 0 && rows == nil {
+		rows = []model.Metadata{}
+	}
+	duration := page.PlaylistDurationSec
+	for i := range rows {
+		rows[i].PlaylistItemID = page.PlaylistItemIDs[i]
+		if rows[i].Duration > 0 {
+			duration += rows[i].Duration/1000 - page.Items[i].Runtime.Milliseconds()/1000
+		}
+	}
+	types := map[frontend.MediaType]bool{}
+	if page.Total > 0 {
+		types[frontend.TypeMovie] = true
+	}
+	s.writePlaylistItemRows(w, r, pr, header, playlistRows{
+		rows: rows, total: page.Total, lo: min(offset, page.Total),
+		durationSec: duration, types: types, playlistType: "video",
+	})
+	return true
 }
 
 // playlistItemRows lists a playlist's items and renders only the page the
@@ -650,6 +771,12 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 	// batch of rows.
 	ctx = s.withSeriesRows(ctx, pr.User, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
+	ctx = s.host.WithReleaseSummaryPage(ctx, page, s.now())
+	ctx = s.withHubVersionPage(ctx, pr, page)
+	ctx = s.withOwnerArtworkPage(ctx, page)
+	s.sectionsForTitles(ctx, page)
+	s.preloadUltraBlur(ctx, page)
+	ctx = s.preloadPageStreams(ctx, pr, page, renderOpts{media: true})
 	var slotPage *slotMediaPage
 	if len(page) > 1 {
 		slotPage = &slotMediaPage{}

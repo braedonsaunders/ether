@@ -13,6 +13,9 @@ var ErrPrepareSlow = errors.New("playback preparation is still running")
 // ErrPlaybackSourceTimeout means a startup deadline expired and preparation ended.
 var ErrPlaybackSourceTimeout = errors.New(CopyCheckTimeoutMessage)
 
+// PlayStartBudget bounds foreground source discovery and pre-open health work.
+const PlayStartBudget = 5 * time.Second
+
 // PlaybackPrepareWithin joins a shared source preparation. A positive wait
 // permits ErrPrepareSlow while preparation continues; a non-positive wait
 // waits for completion or context cancellation under the service deadline.

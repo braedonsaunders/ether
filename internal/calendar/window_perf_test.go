@@ -95,10 +95,11 @@ func TestViewerCalendarWindowQueryShape(t *testing.T) {
 		switch {
 		case strings.Contains(stmt.SQL, ",p.air_date FROM ("):
 			orderPlans++
-			checkCalendarDatePlan(t, db, stmt.SQL, until.Format(time.DateOnly), from.Format(time.DateOnly), 0, 500)
-		case strings.HasSuffix(stmt.SQL, "LIMIT ?"):
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Format(time.DateOnly), from.Format(time.DateOnly), 0)
+		case strings.Contains(stmt.SQL, "ORDER BY") && (strings.Contains(stmt.SQL, ",t.released_ts FROM") ||
+			strings.Contains(stmt.SQL, ",p.air_ts FROM") || strings.Contains(stmt.SQL, ",h.earliest_ts FROM")):
 			titlePlans++
-			checkCalendarDatePlan(t, db, stmt.SQL, until.Unix(), from.Unix(), 0, 500)
+			checkCalendarDatePlan(t, db, stmt.SQL, until.Unix(), from.Unix(), 0)
 		}
 	}
 	if titlePlans != 5 || orderPlans != 2 {

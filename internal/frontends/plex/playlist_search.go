@@ -3,6 +3,7 @@ package plex
 import (
 	"context"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -19,29 +20,29 @@ func (s *Server) searchPlaylists(ctx context.Context, pr *Request, query, direct
 		return nil
 	}
 	var lists []frontend.Playlist
-	if headers, ok := s.playlists().(frontend.PlaylistHeaderLister); ok {
-		// Read only the playlists whose titles match, not every item of
-		// every playlist the viewer has.
-		hs, err := headers.ListHeaders(ctx, pr.User.ID)
+	headers, indexed := s.playlists().(frontend.PlaylistHeaderLister)
+	loader, batch := s.playlists().(frontend.PlaylistMemberLoader)
+	var err error
+	if indexed && batch {
+		lists, err = headers.ListHeaders(ctx, pr.User.ID)
+	} else {
+		lists, err = s.playlists().List(ctx, pr.User.ID)
+	}
+	if err != nil {
+		return nil
+	}
+	lists = slices.DeleteFunc(lists, func(pl frontend.Playlist) bool {
+		return pl.UserID != pr.User.ID || playlistSearchScore(pl.Title, query) == 0
+	})
+	membersLoaded := !indexed || !batch
+	if directories != "" && !membersLoaded {
+		lists, err = loader.LoadPlaylistMembers(ctx, pr.User.ID, lists)
 		if err != nil {
 			return nil
 		}
-		for _, h := range hs {
-			if h.UserID != pr.User.ID || playlistSearchScore(h.Title, query) == 0 {
-				continue
-			}
-			pl, err := s.playlists().Get(ctx, pr.User.ID, h.Key)
-			if err != nil {
-				continue
-			}
-			lists = append(lists, *pl)
-		}
-	} else {
-		var err error
-		if lists, err = s.playlists().List(ctx, pr.User.ID); err != nil {
-			return nil
-		}
+		membersLoaded = true
 	}
+
 	var entrySecs map[frontend.RatingKey]Section
 	if directories != "" {
 		// Entries' sections for every candidate playlist in one pass.
@@ -53,28 +54,53 @@ func (s *Server) searchPlaylists(ctx context.Context, pr *Request, query, direct
 		}
 		entrySecs = s.keySections(withPreferredSections(ctx, sectionIDList(directories)...), keys)
 	}
+	if directories != "" {
+		lists = slices.DeleteFunc(lists, func(pl frontend.Playlist) bool {
+			return !s.playlistInDirectories(&pl, directories, entrySecs)
+		})
+	}
+	score := func(title string) string {
+		return strconv.FormatFloat(playlistSearchScore(title, query), 'f', 5, 64)
+	}
+	sort.SliceStable(lists, func(i, j int) bool {
+		left, right := score(lists[i].Title), score(lists[j].Title)
+		if left != right {
+			return left > right
+		}
+		return strings.ToLower(lists[i].Title) < strings.ToLower(lists[j].Title)
+	})
+	lists = lists[:min(len(lists), limit)]
+	if !membersLoaded {
+		lists, err = loader.LoadPlaylistMembers(ctx, pr.User.ID, lists)
+		if err != nil {
+			return nil
+		}
+	}
+	var keys, playlistKeys []frontend.RatingKey
+	for _, pl := range lists {
+		keys = append(keys, pl.Items...)
+		playlistKeys = append(playlistKeys, pl.Key)
+	}
+	pluginTitles := s.playlistPluginTitles(ctx, keys)
+	tracks := s.playlistTrackTypes(ctx, pluginTitles)
+	known := s.playlistRuntimeRows(ctx, keys)
+	var states map[frontend.RatingKey]frontend.WatchStatus
+	if len(playlistKeys) != 0 && s.state() != nil {
+		states, _ = s.state().GetMany(ctx, pr.User.ID, playlistKeys)
+	}
 	var out []model.Metadata
 	for i := range lists {
 		pl := &lists[i]
-		if pl.UserID != pr.User.ID || playlistSearchScore(pl.Title, query) == 0 {
-			continue
+		typ := playlistMembershipType(pl.Items, tracks)
+		if smartAudioSection(pl.SmartURI) != 0 {
+			typ = "audio"
 		}
-		if directories != "" && !s.playlistInDirectories(pl, directories, entrySecs) {
-			continue
-		}
-		m := s.playlistListingMetadata(ctx, pl)
-		m.Score = strconv.FormatFloat(playlistSearchScore(pl.Title, query), 'f', 5, 64)
+		st, hasState := states[pl.Key]
+		m := s.playlistListingMetadataWithState(ctx, pl, typ, st, hasState, known)
+		m.Score = score(pl.Title)
 		out = append(out, m)
 	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		return strings.ToLower(out[i].Title) < strings.ToLower(out[j].Title)
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
+
 	return out
 }
 

@@ -102,6 +102,13 @@ func (s *Service) skipReleased(ctx context.Context, plan browseQueryPlan, cursor
 }
 
 func init() {
+	// Root and child shelves can seek within their own parent scope even
+	// when another level accounts for most of the library's dated items.
+	store.RegisterAfter("pluginitems_release_browse", "pluginitems")
+	store.Register("pluginitems_release_browse", 1, "SELECT 1;")
+	store.RegisterDialect("pluginitems_release_browse", 1, store.Postgres, `
+CREATE INDEX plugin_items_parent_released_asc ON plugin_items(library_id,parent_ref,released,item_ref);
+CREATE INDEX plugin_items_parent_released_desc ON plugin_items(library_id,parent_ref,released DESC,item_ref);`)
 	store.Register("pluginitems", 52, `
 CREATE INDEX IF NOT EXISTS plugin_items_released_ascending ON plugin_items(library_id,released ASC,item_ref ASC);
 CREATE INDEX IF NOT EXISTS plugin_collection_rating_released_desc ON plugin_collection_items(collection_id,library_id,rating_level,released DESC,item_ref ASC) WHERE live=1;

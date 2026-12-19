@@ -28,6 +28,7 @@ type encoderInputRequestScope struct {
 type encoderInputScope struct {
 	lastWrite                atomic.Int64
 	pendingWrites            atomic.Int32
+	waitingForData           atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -129,6 +130,12 @@ func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
 // reading, so it proves the encoder is still consuming its input.
 func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
 	return s.lastWrite.Load() > since.UnixNano()
+}
+
+// EncoderInputWaitingForData reports a scoped response waiting for its
+// producer. A concurrent response blocked on writing still has bytes ready.
+func (s *encoderInputScope) EncoderInputWaitingForData() bool {
+	return s.waitingForData.Load() > 0 && s.pendingWrites.Load() == 0
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }

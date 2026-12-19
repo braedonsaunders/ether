@@ -135,16 +135,28 @@ func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 }
 
 type homeWorkPendingKey struct{}
+type fullHomeRowsKey struct{}
 
 // WithHomeWorkPending observes deferred work that can change a home page.
 func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return context.WithValue(ctx, homeWorkPendingKey{}, pending)
 }
 
-// HomePrefersReadyRows reports whether the caller can return a partial page.
+// WithFullHomeWorkPending tracks incomplete rows while allowing callers to
+// wait for candidate data that a short foreground read would skip.
+func WithFullHomeWorkPending(ctx context.Context, pending func()) context.Context {
+	return WithHomeWorkPending(context.WithValue(ctx, fullHomeRowsKey{}, true), pending)
+}
+
+func HomeNeedsFullRows(ctx context.Context) bool {
+	full, _ := ctx.Value(fullHomeRowsKey{}).(bool)
+	return full
+}
+
+// HomePrefersReadyRows reports whether the caller should skip slow inputs.
 func HomePrefersReadyRows(ctx context.Context) bool {
 	_, ok := ctx.Value(homeWorkPendingKey{}).(func())
-	return ok
+	return ok && !HomeNeedsFullRows(ctx)
 }
 
 func ReportHomeWorkPending(ctx context.Context) {

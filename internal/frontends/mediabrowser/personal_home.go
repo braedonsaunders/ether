@@ -122,14 +122,15 @@ type personalCredit struct {
 }
 
 type personalIdentityCache struct {
-	mu         sync.Mutex
-	items      map[string]personalIdentitySlot
-	saved      map[string][]personalShelf
-	loaded     map[string]personalIdentitySlot
-	loading    map[string]*personalLoad
-	inflight   map[string]chan struct{}
-	pending    []personalCredit
-	issueTimer *time.Timer
+	mu           sync.Mutex
+	items        map[string]personalIdentitySlot
+	saved        map[string][]personalShelf
+	loaded       map[string]personalIdentitySlot
+	loading      map[string]*personalLoad
+	inflight     map[string]chan struct{}
+	pending      []personalCredit
+	issueTimer   *time.Timer
+	creditsReady chan struct{}
 	// saveSeq numbers each viewer's saved list, so a save deferred behind a
 	// play start never overwrites a newer one.
 	saveSeq map[string]uint64
@@ -1015,18 +1016,62 @@ func parseLibraryParentView(r *http.Request) (viewID string, scoped bool, valid 
 }
 
 func (i *instance) notePersonalDelivery(r *http.Request, v *frontend.Viewer, shelf personalShelf, titles []frontend.Title) {
+	if deliver, ok := r.Context().Value(mediaHomeDeliveryKey{}).(*func(*http.Request)); ok {
+		titles := slices.Clone(titles)
+		*deliver = func(served *http.Request) {
+			i.notePersonalDelivery(served, v, shelf, titles)
+		}
+		return
+	}
 	if len(titles) == 0 {
 		return
+	}
+	if shelf.placement == "" || shelf.placement == frontend.PlacementHome {
+		if recorder, ok := i.host.Experience.(frontend.DeliveredRowRecorder); ok {
+			row := shelf.row
+			imp := frontend.NeutralImpression{
+				RowID: row.ID, Kind: row.Kind, Title: row.Title, Rank: row.Rank,
+				Purpose: row.Purpose, Placement: string(frontend.PlacementHome), Situation: row.Situation,
+				Items: make([]frontend.RatingKey, 0, len(titles)),
+			}
+			for _, title := range titles {
+				imp.Items = append(imp.Items, title.Key)
+			}
+			recorder.RecordDeliveredRows(v, []frontend.NeutralImpression{imp})
+			return
+		}
 	}
 	dev := device(r)
 	if shelf.row.Handle == "" {
 		i.queuePersonalCredit(v, dev, shelf.placement, shelf.viewID, shelf.row, titles)
 		return
 	}
-	i.reportPersonalImpression(r.Context(), v, dev, shelf.row.Handle)
+	i.queuePersonalImpressions(v, dev, []string{shelf.row.Handle})
 	for _, title := range titles {
 		i.credits.remember(v.ID, dev.ID, ids.RatingKeyGUID(title.Key), shelf.row.Handle)
 	}
+}
+
+// MediaBrowser clients do not report delivery themselves. Claim impressions
+// off the browse request so the shared receipt write never blocks the read.
+func (i *instance) queuePersonalImpressions(v *frontend.Viewer, dev frontend.Device, handles []string) {
+	if v == nil || len(handles) == 0 {
+		return
+	}
+	if _, ok := i.host.Experience.(frontend.RowInteractionReporter); !ok {
+		return
+	}
+	viewer := *v
+	i.startBackground(func(ctx context.Context) {
+		ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+		for _, handle := range handles {
+			if ctx.Err() != nil {
+				return
+			}
+			i.reportPersonalImpression(ctx, &viewer, dev, handle)
+		}
+	})
 }
 
 func (i *instance) reportPersonalImpression(ctx context.Context, v *frontend.Viewer, dev frontend.Device, handle string) {
@@ -1071,6 +1116,9 @@ func (i *instance) queuePersonalCredit(v *frontend.Viewer, dev frontend.Device, 
 	if len(i.personal.pending) >= 128 {
 		i.personal.pending = i.personal.pending[1:]
 	}
+	if len(i.personal.pending) == 0 {
+		i.personal.creditsReady = make(chan struct{})
+	}
 	i.personal.pending = append(i.personal.pending, credit)
 	if i.personal.issueTimer != nil {
 		i.personal.issueTimer.Stop()
@@ -1085,6 +1133,10 @@ func (i *instance) flushPersonalCredits() {
 	i.personal.mu.Lock()
 	pending := i.personal.pending
 	i.personal.pending = nil
+	if i.personal.creditsReady != nil {
+		close(i.personal.creditsReady)
+		i.personal.creditsReady = nil
+	}
 	i.personal.mu.Unlock()
 	if len(pending) == 0 || i.life.Err() != nil {
 		return
@@ -1571,7 +1623,7 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		titles []frontend.Title
 	}
 	selected := make([]category, 0, min(max(categoryLimit, 0), len(shelves)))
-	var allTitles, unranked []frontend.Title
+	var allTitles, plain, wide []frontend.Title
 	var keys, genreKeys []frontend.RatingKey
 	seen := map[frontend.RatingKey]bool{}
 	for _, shelf := range shelves {
@@ -1592,8 +1644,11 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		}
 		selected = append(selected, category{shelf, titles})
 		isWide := shelf.row.Layout.Present.Layout == frontend.RowStyleWide && !shelf.row.Layout.Present.CleanBackdrop && !shelf.row.RankedTop10 && supportsCardArtwork(r)
-		if !shelf.row.RankedTop10 && !isWide {
-			unranked = append(unranked, titles...)
+		switch {
+		case isWide:
+			wide = append(wide, titles...)
+		case !shelf.row.RankedTop10 || isInfuseRequest(r):
+			plain = append(plain, titles...)
 		}
 		for _, title := range titles {
 			if seen[title.Key] {
@@ -1611,7 +1666,7 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		jsonReply(w, []any{})
 		return
 	}
-	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), allTitles, time.Now()))
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), allTitles, i.host.BrowseClock()))
 	states, err := i.host.Experience.UserData(r.Context(), v, keys)
 	if err != nil {
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -1629,7 +1684,13 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 	i.prefetchParentArtwork(r, allTitles)
 	ratingFacts := i.pageRatingFacts(r, v, allTitles)
 	r = i.primeTitleLibraries(r, v, allTitles)
-	unrankedImages := i.gridImagesFor(r, unranked)
+	plainImages := i.gridImagesFor(r, plain)
+	var wideImages map[frontend.RatingKey]map[string]any
+	if len(wide) > 0 {
+		wideImages = i.gridImagesFor(withRowCardArtwork(r, frontend.Row{
+			Layout: frontend.RowLayout{Present: frontend.RowPresentation{Layout: frontend.RowStyleWide}},
+		}), wide)
+	}
 	r = i.withLibraryCardArtwork(r, v, viewID)
 	categories := make([]any, 0, len(selected))
 	for _, category := range selected {
@@ -1637,11 +1698,11 @@ func (i *instance) recommendations(w http.ResponseWriter, r *http.Request, want 
 		i.notePersonalDelivery(r, v, shelf, titles)
 		items := make([]any, 0, len(titles))
 		cardRequest := withRowCardArtwork(r, shelf.row)
-		images := unrankedImages
-		if shelf.row.RankedTop10 {
+		images := plainImages
+		if shelf.row.RankedTop10 && !isInfuseRequest(r) {
 			images = i.gridImagesFor(withRankedRow(r, true, titles, 0), titles)
 		} else if wideCardRow(cardRequest) {
-			images = i.gridImagesFor(cardRequest, titles)
+			images = wideImages
 		}
 		rowRequest := withRowCounts(r, shelf.row)
 		for _, title := range titles {

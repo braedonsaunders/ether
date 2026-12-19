@@ -479,11 +479,14 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 			}
 			plan := explainPlanLines(t, ctx, c, query, append(args, q.Limit)...)
 			t.Logf("%s inclusion: %s", tt.kind, plan)
-			childSeek := strings.HasPrefix(plan, "SEARCH "+alias+" USING INTEGER PRIMARY KEY (rowid=?)") ||
-				(alias == "s" && strings.HasPrefix(plan, "SEARCH s USING INDEX catalog_titles_season_key (key=? AND rowid=?)"))
-			if !childSeek ||
+			// SQLite can seek the requested keys by rowid or through a
+			// child index. A range scan across all child keys still fails.
+			child, _, _ := strings.Cut(plan, " | ")
+			_, constraints, _ := strings.Cut(child, " (")
+			if !strings.HasPrefix(child, "SEARCH "+alias+" USING ") ||
+				!(strings.Contains(constraints, "rowid=?") || strings.HasPrefix(constraints, "key=?") || strings.Contains(constraints, " AND key=?")) ||
 				!strings.Contains(plan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)") {
-				t.Fatalf("expected child-key and parent primary-key lookups: %s", plan)
+				t.Fatalf("expected child-key equality and parent primary-key lookups: %s", plan)
 			}
 		}
 		q.Filter.IncludeKeys = []core.RatingKey{}

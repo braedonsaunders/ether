@@ -39,6 +39,9 @@ func (s *Service) AuthenticatePlexAccount(ctx context.Context, token string) (*c
 		return nil, 0, core.ErrUnauthorized
 	}
 	h := HashToken(token)
+	if err := s.syncPlexCredential(ctx, h); err != nil {
+		return nil, 0, err
+	}
 	now := s.o.Now()
 
 	s.mu.RLock()

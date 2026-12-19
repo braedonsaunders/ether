@@ -218,6 +218,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			r = r.Clone(r.Context())
 			q := r.URL.Query()
 			q.Set("collection", original.Query().Get("collection"))
+			q.Set("studio", original.Query().Get("studio"))
 			r.URL.RawQuery = q.Encode()
 		}
 	}
@@ -332,6 +333,16 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 			}
 			writeHTTPError(w, http.StatusNotFound)
 			return
+		}
+		if raw != "" && r.URL.Query().Get("studio") != "" && (element == "thumb" || element == "poster") {
+			if data, ct, err := s.renderPlaceholderStudio(r, t, width); err == nil {
+				data, ct, err = s.transformPhoto(r, data, ct)
+				if err == nil {
+					w.Header().Set("Vary", "X-Plex-Token, X-Plex-Language, X-Plex-Product")
+					writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
+					return
+				}
+			}
 		}
 		path := t.PosterPath
 		if t.Type == frontend.TypeEpisode {
@@ -652,7 +663,11 @@ func (s *Server) servePersonImage(w http.ResponseWriter, r *http.Request, key fr
 		return
 	}
 	if key.IsPluginKey() && (strings.HasPrefix(imagePath, "https://") || strings.HasPrefix(imagePath, "http://")) {
-		s.servePluginPersonImage(w, r, key, matchedPerson.TMDB, imagePath, width)
+		pluginID := ""
+		if matchedPerson.ThumbPath != "" {
+			pluginID = t.ItemRef.Plugin()
+		}
+		s.servePluginPersonImage(w, r, key, matchedPerson.TMDB, pluginID, imagePath, width)
 		return
 	}
 	if plexImageURL(imagePath) {
@@ -807,10 +822,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 			// The inner URL carries the variant (collection scope, Top 10 rank
 			// and shape). Clients such as Plex for Apple TV fetch every poster
 			// through this transcoder, so the variant must survive the hop.
-			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") || inner.Has(wideCardImageParam) {
+			if inner.Has("collection") || inner.Has("ranked") || inner.Has("collectionCard") || inner.Has("studio") || inner.Has(wideCardImageParam) {
 				r = r.Clone(r.Context())
 				q := r.URL.Query()
-				for _, name := range []string{"collection", "ranked", "rankshape", "rv", "collectionCard", wideCardImageParam} {
+				for _, name := range []string{"collection", "ranked", "rankshape", rankedStyleParam, "rv", "collectionCard", "studio", wideCardImageParam} {
 					if v := inner.Get(name); v != "" {
 						q.Set(name, v)
 					}

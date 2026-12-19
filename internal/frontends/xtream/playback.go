@@ -85,8 +85,11 @@ func (i *instance) play(w http.ResponseWriter, r *http.Request, l login) {
 	} else {
 		req.Intent.Options.HTTPContainer = map[string]string{"mp4": "fmp4", "ts": "mpegts"}[ext]
 	}
-	if !i.admit(w, r.WithContext(ctx), l, req) {
-		return
+	deferred, canDefer := i.host.LazyStreams.(interface{ DefersAppConnectionAdmission() bool })
+	if r.Method != http.MethodHead && !(canDefer && deferred.DefersAppConnectionAdmission()) {
+		if !i.admit(w, r.WithContext(ctx), l, req) {
+			return
+		}
 	}
 	if redirect {
 		base := i.base(r)

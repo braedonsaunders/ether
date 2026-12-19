@@ -42,6 +42,7 @@ type unverifiedPool struct {
 	mu           sync.Mutex
 	nzbs         map[string][]byte // release id -> fetched NZB
 	verified     map[string][]byte // checked payloads available for immediate opening
+	obfuscated   map[string]bool   // Play checks that needed multi-file identification
 	unsafeLayout map[string]bool   // layout rejected or still unidentified
 	previous     map[string][]byte // prior capped passes, read-only
 	final        bool
@@ -236,10 +237,10 @@ func supersedesTimeout(c CandidateTrace) bool {
 // candidate still gets a fair chance to verify after slow discovery).
 // Never extends an earlier parent deadline.
 func withForegroundHealthDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
-	return withHealthDeadline(ctx, minForegroundHealthCheck)
+	return withHealthDeadline(ctx, minForegroundHealthCheck, false)
 }
 
-func withHealthDeadline(ctx context.Context, minimum time.Duration) (context.Context, context.CancelFunc) {
+func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) (context.Context, context.CancelFunc) {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
 	if p == nil || p.playDeadline.IsZero() {
 		return ctx, func() {}
@@ -258,10 +259,58 @@ func withHealthDeadline(ctx context.Context, minimum time.Duration) (context.Con
 	if floor := time.Now().Add(minimum); cutoff.Before(floor) {
 		cutoff = floor
 	}
+	if ordinary, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok && ordinary.Before(cutoff) {
+		cutoff = ordinary
+	}
 	if parent, ok := ctx.Deadline(); ok && !parent.After(cutoff) {
 		return ctx, func() {}
 	}
+	if local {
+		return core.WithLocalStartupTimeout(ctx, time.Until(cutoff), nil)
+	}
 	return context.WithDeadline(ctx, cutoff)
+}
+
+// Opaque archives can spend the entire ordinary check identifying volumes.
+// Allow one absolute window for the Play, including discovery and checks of
+// backup copies, within the normal validation budget.
+const obfuscatedPlayBudget = 14 * time.Second
+
+func obfuscatedPlayDeadline(ctx context.Context, rel core.Release) time.Time {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil || p.playDeadline.IsZero() || ctx.Value(autoPlayChecksKey{}) == nil ||
+		core.PlexTapPreparation(ctx) || core.SpeculativeIndexerWork(ctx) || channelAvailabilityCheck(ctx) ||
+		core.PlaybackAudioSearch(ctx) != nil || core.IsOwnerPinnedRelease(ctx, rel.ID) ||
+		protocolOf(rel) != core.ProtocolUsenet || vault.KeyOf(rel) != "" ||
+		rel.OpensOnDemand() || rel.GrantedLocalFile() {
+		return time.Time{}
+	}
+	return p.playDeadline.Add(obfuscatedPlayBudget - playStartDeadline)
+}
+
+func noteObfuscatedPlayCheck(ctx context.Context, id string) {
+	p := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.obfuscated == nil {
+		p.obfuscated = make(map[string]bool)
+	}
+	p.obfuscated[id] = true
+}
+
+// Called only while the lead is still checking. Equivalent Usenet copies
+// keep their existing hedge, while a worse route waits for the lead's verdict.
+func holdForObfuscatedLead(ctx context.Context, lead, backup candidate) bool {
+	if protocolOf(lead.rel) == protocolOf(backup.rel) && earlyEquivalent(lead, backup) {
+		return false
+	}
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.obfuscated[lead.rel.ID]
 }
 
 func pastPlayDeadline(ctx context.Context) bool {

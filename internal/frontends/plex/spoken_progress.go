@@ -57,6 +57,12 @@ func (s *Server) spokenBookTrackSpans(ctx context.Context, pr *Request, key fron
 }
 
 func (s *Server) spokenBookTracks(ctx context.Context, pr *Request, key frontend.RatingKey, book *frontend.Title) (spokenBookTracks, error) {
+	if page, ok := ctx.Value(spokenBookPageKey{}).(map[frontend.RatingKey]spokenBookTracks); ok {
+		if book, found := page[key]; found {
+			return book, nil
+		}
+		return spokenBookTracks{}, frontend.ErrNotFound
+	}
 	return reqmemo.Do(ctx, fmt.Sprintf("plex:spoken-book:%d:%d", pr.User.ID, key), func() (spokenBookTracks, error) {
 		ctx := frontend.WithNoContainerExpand(ctx)
 		if book == nil {
@@ -70,28 +76,86 @@ func (s *Server) spokenBookTracks(ctx context.Context, pr *Request, key frontend
 		if err != nil {
 			return spokenBookTracks{}, err
 		}
-		result := spokenBookTracks{book: book, tracks: tracks, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(tracks))}
-		var cursor time.Duration
-		for i, track := range tracks {
-			if track.Runtime <= 0 || cursor > time.Duration(1<<63-1)-track.Runtime {
-				// With a missing duration there is no reliable offset for the
-				// following files. Their own state remains available.
-				result.spans = nil
-				return result, nil
-			}
-			start, end := cursor, cursor+track.Runtime
-			if audio := track.Audio; audio != nil && audio.Chapter != nil {
-				start, end = audio.Chapter.Start, audio.Chapter.End
-			}
-			result.spans[track.Key] = spokenTrackSpan{start: start, end: end, last: i == len(tracks)-1}
-			cursor = end
-		}
-		for k, span := range result.spans {
-			span.total = cursor
-			result.spans[k] = span
-		}
-		return result, nil
+		return buildSpokenBookTracks(book, tracks), nil
 	})
+}
+
+func buildSpokenBookTracks(book *frontend.Title, tracks []frontend.Title) spokenBookTracks {
+	result := spokenBookTracks{book: book, tracks: tracks, spans: make(map[frontend.RatingKey]spokenTrackSpan, len(tracks))}
+	var cursor time.Duration
+	for i, track := range tracks {
+		if track.Runtime <= 0 || cursor > time.Duration(1<<63-1)-track.Runtime {
+			// With a missing duration there is no reliable offset for the
+			// following files. Their own state remains available.
+			result.spans = nil
+			return result
+		}
+		start, end := cursor, cursor+track.Runtime
+		if audio := track.Audio; audio != nil && audio.Chapter != nil {
+			start, end = audio.Chapter.Start, audio.Chapter.End
+		}
+		result.spans[track.Key] = spokenTrackSpan{start: start, end: end, last: i == len(tracks)-1}
+		cursor = end
+	}
+	for k, span := range result.spans {
+		span.total = cursor
+		result.spans[k] = span
+	}
+	return result
+}
+
+type spokenBookPageKey struct{}
+
+// withSpokenBookPage prepares both album counts and inherited track progress
+// from the same committed child listing.
+func (s *Server) withSpokenBookPage(ctx context.Context, pr *Request, titles []frontend.Title) context.Context {
+	if ctx.Value(spokenBookPageKey{}) != nil || pr == nil || pr.User == nil {
+		return ctx
+	}
+	reader, ok := s.exp().(frontend.StoredSpokenChildrenReader)
+	if !ok {
+		return ctx
+	}
+	books := make(map[frontend.RatingKey]*frontend.Title)
+	var keys []frontend.RatingKey
+	for i := range titles {
+		t := &titles[i]
+		switch {
+		case s.isSpokenAlbum(ctx, t):
+			if _, found := books[t.Key]; !found {
+				keys = append(keys, t.Key)
+			}
+			books[t.Key] = t
+		case spokenPart(t):
+			if _, found := books[t.ParentKey]; !found {
+				keys = append(keys, t.ParentKey)
+				books[t.ParentKey] = nil
+			}
+		}
+	}
+	if len(keys) == 0 {
+		return ctx
+	}
+	markHomePluginRead(ctx)
+	children, err := reader.StoredSpokenChildren(ctx, pr.User, keys)
+	page := make(map[frontend.RatingKey]spokenBookTracks, len(children))
+	if err == nil {
+		for key, child := range children {
+			book, tracks := books[key], child.Tracks
+			if book == nil {
+				book = &child.Title
+				if !s.isSpokenAlbum(ctx, book) {
+					continue
+				}
+			}
+			if book.Type == frontend.TypeShow {
+				base, _ := s.kindSectionBaseForTitle(ctx, book)
+				tracks = filterKindChildren(book, base, tracks)
+			}
+			page[key] = buildSpokenBookTracks(book, tracks)
+		}
+	}
+	return context.WithValue(ctx, spokenBookPageKey{}, page)
 }
 
 func spokenPart(t *frontend.Title) bool {

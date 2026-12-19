@@ -35,6 +35,7 @@ func (a *App) localMediaService() *localmedia.Service {
 		Logger:  a.log,
 		DataDir: a.opts.DataDir,
 		NodeID:  a.clusterNodeID(),
+		Bus:     a.clusterNode(),
 		OnAvailabilityChanged: func(core.LibraryID) {
 			if a.resolver != nil {
 				a.resolver.InvalidateDetailVariants()
@@ -222,6 +223,34 @@ func (a *App) localReleaseSidecars(ctx context.Context, guid string) []core.Stre
 		return nil
 	}
 	return streams
+}
+
+func (a *App) localVariantSidecars(ctx context.Context, variants []core.ReleaseVariant) map[string][]core.StreamInfo {
+	byGUID := make(map[string]int64)
+	var ids []int64
+	for _, version := range variants {
+		guid := version.Release.GUID
+		if id, ok := localmedia.ParseGUID(guid); ok {
+			byGUID[guid] = id
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	svc := a.localMediaService()
+	if svc == nil {
+		return nil
+	}
+	tracks, err := svc.SidecarStreamsMany(ctx, ids)
+	if err != nil {
+		return nil
+	}
+	out := make(map[string][]core.StreamInfo, len(byGUID))
+	for guid, id := range byGUID {
+		out[guid] = tracks[id]
+	}
+	return out
 }
 
 func filterCoveredLocalSidecars(streams, existing []core.StreamInfo) []core.StreamInfo {

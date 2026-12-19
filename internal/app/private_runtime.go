@@ -28,6 +28,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/placement"
+	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
@@ -1122,9 +1123,9 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	defer a.cluster.Close()
+	defer a.stopCluster()
 	var background backgroundGroup
-	defer background.Wait()
+	defer a.stopStep("background jobs", startup.StopWork{Kind: "jobs"}, background.Wait)
 	defer cancel()
 	if a.load != nil {
 		background.start(func() { a.load.Run(ctx) })
@@ -1132,7 +1133,8 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	if err := a.startCluster(ctx); err != nil {
 		return err
 	}
-	defer a.startLiveTVPlacement(ctx)()
+	stopPlacement := a.startLiveTVPlacement(ctx)
+	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	if !a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
@@ -1146,16 +1148,12 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer stop()
+	defer a.stopStep("private services", startup.StopWork{Kind: "services"}, stop)
 	if front := a.opts.front; front != nil && front.bound() {
 		a.front.Store(front)
 		h := a.specialistProbeHandler()
 		front.open(h, h)
-		defer func() {
-			shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
-			defer done()
-			front.closeGates(shutdown)
-		}()
+		defer a.drainHTTP(front, 5*time.Second)
 	}
 	if a.cache != nil {
 		background.start(func() { a.cache.RunAccounting(ctx) })

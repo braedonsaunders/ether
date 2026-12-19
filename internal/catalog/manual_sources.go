@@ -8,6 +8,7 @@ import (
 	"slices"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/partids"
 )
 
 func (c *Catalog) ManualSource(ctx context.Context, key core.RatingKey) (core.ManualTitleSource, error) {
@@ -61,6 +62,9 @@ func attachManualSource(ctx context.Context, tx *sql.Tx, key core.RatingKey, sou
 	}
 	if n != 1 {
 		return core.ErrUnsupported
+	}
+	if err := partids.Publish(ctx, tx, key, []string{partids.AttachedReleaseID(source)}); err != nil {
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET attached_source=1 WHERE key=?`, key)
 	return err

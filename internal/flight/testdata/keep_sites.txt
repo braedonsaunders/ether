@@ -25,11 +25,12 @@ catalog.posterResolver.workers outside Keep does not fetch artwork.
 catalog.searchIndexState.building outside Local namesake SQL does not rebuild the search index.
 catalog.tailState.loaded outside Indexed year checks bypass long-tail search loading.
 catalog.tierMigrationState.wake outside Keep must not start catalogue background work.
-catalogue.Service.updateRefresh outside Plugin updates are separate from searches.
+catalogue.refreshResult.done outside Marketplace index fetches and plugin update refreshes do not run in Keep search or release scoring.
 debrid.Engine.backgroundRange outside No media streaming, acquisition or add claims during matching.
 debrid.Engine.clearingDisk outside No media streaming, acquisition or add claims during matching.
 debrid.Engine.leaseDone outside No media streaming, acquisition or add claims during matching.
 debrid.Engine.leaseKick outside No media streaming, acquisition or add claims during matching.
+debrid.Engine.memoryDone outside Engine shutdown waits for the playback cache trim loop to exit.
 debrid.PlayTrials.idle outside Matching never acquires candidates or settles playback trials.
 debrid.analysisLease.done outside No media streaming, acquisition or add claims during matching.
 debrid.blockFlight.done outside No media streaming, acquisition or add claims during matching.
@@ -48,6 +49,7 @@ debrid.remoteFile.raSlots outside No media streaming, acquisition or add claims 
 debrid.remoteFile.rerouteSem outside No media streaming, acquisition or add claims during matching.
 debrid.remoteFile.sustainSlot outside No media streaming, acquisition or add claims during matching.
 debrid.remoteFile.yieldSig outside No media streaming, acquisition or add claims during matching.
+debrid.torBoxMediaHost.changed outside Inventory reads do not open media streams or wait for media connections.
 debrid.verdictWriter.done outside No media streaming, acquisition or add claims during matching.
 livetv.Service.activityWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.appAvailabilityDone outside No live stream, guide or VOD work in torrent matching.
@@ -105,11 +107,14 @@ livetv.virtualGuideCache.prepSem outside No live stream, guide or VOD work in to
 livetv.virtualGuideCache.wake outside No live stream, guide or VOD work in torrent matching.
 livetv.virtualGuideFlight.done outside No live stream, guide or VOD work in torrent matching.
 newznab.Client.identityDone quota Account identity usage writer lifecycle.
+newznab.fetchLog.idle outside The NZB download record is written after the grab, outside Keep search.
 newznab.nzbFlight.done outside NZB grabs are outside Keep search.
 newznab.paceWaiter.ready quota Required site spacing and rate limits.
+newznab.rejectedKeeper.idle outside Unplayable NZB retention is written after the grab, outside Keep search.
 newznab.searchCacheWriter.idle shared Only equivalent complete answers may be published.
 newznab.searchFlight.done lane Independent Keep search and recent-answer keys.
 newznab.sqliteBudgetWrites.idle quota Shared daily request accounting.
+overlays.posterCache.decoding outside Poster decoding runs only during artwork rendering.
 resolver.QualitySyncer.sem outside No acquisition, health race, refill or background discovery.
 resolver.Service.bookkeepingIdle outside No acquisition, health race, refill or background discovery.
 resolver.Service.refills outside No acquisition, health race, refill or background discovery.

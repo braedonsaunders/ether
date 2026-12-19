@@ -468,7 +468,17 @@ func (h liveTVHost) searchLiveTV(ctx context.Context, viewer *core.Viewer, query
 		JOIN livetv_channels c ON coalesce(nullif(json_extract(c.data,'$.guideSourceId'),''),json_extract(c.data,'$.sourceId'))=+COALESCE(g.source_id,p.source_id) AND json_extract(c.data,'$.guideId')=+p.channel_id WHERE livetv_search_programmes MATCH ? AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	if pg {
 		cq = `SELECT id FROM livetv_channels WHERE to_tsvector('simple', livetv_channel_search_text(data::jsonb->>'name', data::jsonb->>'number', data::jsonb->>'guideId')) @@ to_tsquery('simple',?) ORDER BY id LIMIT 400`
-		pq = `SELECT c.id,p.data FROM livetv_programmes p LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id) AND c.data::jsonb->>'guideId'=p.channel_id WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?) AND p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` AND p.end_ms>? AND p.start_ms<? ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
+		// Match through the programme GIN index before joining guide
+		// generations and channel JSON. A miss never touches those tables.
+		pq = `WITH matches AS MATERIALIZED (
+			SELECT p.source_id,p.channel_id,p.start_ms,p.data FROM livetv_programmes p
+			WHERE to_tsvector('simple', ` + pgProgrammeSearchText + `) @@ to_tsquery('simple',?)
+			AND p.end_ms>? AND p.start_ms<?
+		)
+		SELECT c.id,p.data FROM matches p
+		LEFT JOIN livetv_guide_generations g ON g.storage_id=p.source_id
+		JOIN livetv_channels c ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id) AND c.data::jsonb->>'guideId'=p.channel_id
+		WHERE p.source_id=` + guideStorageFor("COALESCE(g.source_id,p.source_id)") + ` ORDER BY p.start_ms,c.id,p.source_id,p.channel_id LIMIT 400`
 	}
 	channelCandIDs := []string{}
 	seenCand := map[string]bool{}

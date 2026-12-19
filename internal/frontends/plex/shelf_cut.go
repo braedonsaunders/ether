@@ -34,6 +34,30 @@ CREATE TABLE plex_shelf_generations (
  expires_at BIGINT NOT NULL
 );
 CREATE INDEX plex_shelf_generations_expiry ON plex_shelf_generations(expires_at);`)
+	const ordinalSchema = `
+ALTER TABLE plex_shelf_generations ADD COLUMN member_count BIGINT NOT NULL DEFAULT -1;
+CREATE TABLE plex_shelf_members (
+ generation TEXT NOT NULL REFERENCES plex_shelf_generations(generation) ON DELETE CASCADE,
+ ordinal BIGINT NOT NULL,
+ rating_key BIGINT NOT NULL,
+ PRIMARY KEY(generation,ordinal)
+);
+CREATE INDEX plex_shelf_members_key ON plex_shelf_members(generation,rating_key,ordinal);
+`
+	const backfillCount = `
+UPDATE plex_shelf_generations SET member_count=COALESCE((
+ SELECT MAX(ordinal)+1 FROM plex_shelf_members m WHERE m.generation=plex_shelf_generations.generation
+),0);`
+	frontend.RegisterMigration("plex_shelf_generations", 2, ordinalSchema+`
+INSERT INTO plex_shelf_members
+ SELECT g.generation,j.key,j.value FROM plex_shelf_generations g CROSS JOIN json_each(g.keys_json) j;
+`+backfillCount)
+	frontend.RegisterPostgresMigration("plex_shelf_generations", 2, ordinalSchema+`
+INSERT INTO plex_shelf_members
+ SELECT g.generation,j.ordinal-1,CAST(j.value AS BIGINT) FROM plex_shelf_generations g
+ CROSS JOIN LATERAL json_array_elements_text(CAST(COALESCE(NULLIF(g.keys_json,'null'),'[]') AS JSON)) WITH ORDINALITY j(value,ordinal);
+`+backfillCount)
+
 }
 
 type shelfCut struct {
@@ -44,15 +68,14 @@ type shelfCut struct {
 	revision   string
 }
 type shelfGeneration struct {
-	scope       string
-	path        string
-	keys        []frontend.RatingKey
-	expires     int64
-	items       []frontend.Title
-	bytes       int
-	serial      uint64
-	persisted   bool
-	lastPersist time.Time
+	scope     string
+	path      string
+	keys      []frontend.RatingKey
+	expires   int64
+	items     []frontend.Title
+	bytes     int
+	serial    uint64
+	persisted bool
 }
 
 func (s *Server) shelfScope(ctx context.Context, pr *Request) (string, string, bool) {
@@ -109,6 +132,11 @@ func (s *Server) shelfSnapshotResult(ctx context.Context, pr *Request, h fronten
 	return s.shelfSnapshotRevision(ctx, pr, h, hc, "", build)
 }
 
+func shelfRevisionAddress(scope string, h frontend.Hub, hc hubCtx, revision, viewerRevision string) string {
+	identity := fmt.Sprintf("%s|%d|%d|%s|%s|%s", scope, hc.section, hc.related, h.ID, revision, viewerRevision)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+}
+
 // A source revision pins collection membership independently of screen-cache
 // timers. The deterministic address also recovers the cut after restart/eviction.
 func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h frontend.Hub, hc hubCtx, revision string, build func(context.Context) ([]frontend.Title, []model.Metadata, error)) ([]frontend.Title, string, error) {
@@ -120,7 +148,7 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 	identity := fmt.Sprintf("%s|%d|%d|%s", scope, hc.section, hc.related, h.ID)
 	if revision != "" {
 		identity += "|" + revision + "|" + viewerRevision
-		address := fmt.Sprintf("%x", sha256.Sum256([]byte(identity)))
+		address := shelfRevisionAddress(scope, h, hc, revision, viewerRevision)
 		if gen, ok := s.recoverShelf(ctx, address); ok && gen.expires >= s.now().Unix() {
 			if titles, ok := s.shelfTitles(ctx, pr, gen, gen.keys); ok {
 				return titles, address, nil
@@ -223,14 +251,10 @@ func (s *Server) shelfSnapshotRevision(ctx context.Context, pr *Request, h front
 		}
 	}
 	g := s.shelfGenerations[generation]
-	persist := s.runtimeDB() != nil && (!g.persisted || (g.expires-now.Unix() < int64((24*time.Hour)/time.Second) && now.Sub(g.lastPersist) >= time.Hour))
-	if persist && g.persisted {
-		g.lastPersist = now
-		s.shelfGenerations[generation] = g
-	}
+	persist := s.runtimeDB() != nil && !g.persisted
 	s.shelfMu.Unlock()
 	if persist && ctx.Err() == nil {
-		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys, expires: now.Add(shelfRetention).Unix(), at: now})
+		s.stageShelf(ctx, shelfWrite{generation: generation, scope: g.scope, path: g.path, keys: g.keys, expires: now.Add(shelfRetention).Unix()})
 	}
 
 	return g.items, generation, nil
@@ -292,6 +316,97 @@ func (s *Server) recoverShelf(ctx context.Context, generation string) (shelfGene
 	return g, true
 }
 
+// shelfPageSource reads only the header for an ordinal-backed generation.
+func (s *Server) shelfPageSource(ctx context.Context, generation string) (shelfGeneration, int, bool) {
+	s.shelfMu.Lock()
+	g, ok := s.shelfGenerations[generation]
+	s.shelfMu.Unlock()
+	if ok {
+		return g, len(g.keys), true
+	}
+	db := s.runtimeDB()
+	if db == nil {
+		return shelfGeneration{}, 0, false
+	}
+	var total int
+	err := db.QueryRowContext(ctx, `SELECT scope,path,expires_at,member_count FROM plex_shelf_generations
+ WHERE generation=? AND expires_at>=?`, generation, s.now().Unix()).Scan(&g.scope, &g.path, &g.expires, &total)
+	if err != nil {
+		return shelfGeneration{}, 0, false
+	}
+	if total < 0 { // A node on the previous release wrote this generation.
+		g, ok = s.recoverShelf(ctx, generation)
+		total = len(g.keys)
+	} else {
+		ok = true
+	}
+	return g, total, ok
+}
+
+func (s *Server) shelfPageKeys(ctx context.Context, generation string, g shelfGeneration, start, end int) ([]frontend.RatingKey, error) {
+	if start == end {
+		return nil, nil
+	}
+	if g.keys != nil {
+		return g.keys[start:end], nil
+	}
+	rows, err := s.runtimeDB().QueryContext(ctx, `SELECT rating_key FROM plex_shelf_members
+ WHERE generation=? AND ordinal>=? AND ordinal<? ORDER BY ordinal`, generation, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]frontend.RatingKey, 0, end-start)
+	for rows.Next() {
+		var key frontend.RatingKey
+		if err := rows.Scan(&key); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(keys) != end-start {
+		return nil, frontend.ErrNotAvailable
+	}
+	return keys, nil
+}
+
+// Match the requested links in ordinal order, including when two keys arrive
+// in a different order from the authorized generation.
+func (s *Server) shelfContainsOrdered(ctx context.Context, generation string, g shelfGeneration, requested []frontend.RatingKey) bool {
+	if g.keys != nil {
+		remaining := g.keys
+		for _, key := range requested {
+			i := slices.Index(remaining, key)
+			if i < 0 {
+				return false
+			}
+			remaining = remaining[i+1:]
+		}
+		return true
+	}
+	data, err := json.Marshal(requested)
+	if err != nil {
+		return false
+	}
+	input := "SELECT key AS ordinal,value AS rating_key FROM json_each(?)"
+	if frontend.PostgresDatabase(s.runtimeDB()) {
+		input = "SELECT ordinal-1,CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)) WITH ORDINALITY j(value,ordinal)"
+	}
+	var matched int
+	err = s.runtimeDB().QueryRowContext(ctx, `WITH RECURSIVE requested(ordinal,rating_key) AS (`+input+`), matched(step,pos) AS (
+ SELECT CAST(0 AS BIGINT),CAST(-1 AS BIGINT)
+ UNION ALL
+ SELECT m.step+1,(SELECT MIN(s.ordinal) FROM plex_shelf_members s
+ WHERE s.generation=? AND s.rating_key=r.rating_key AND s.ordinal>m.pos)
+ FROM matched m JOIN requested r ON r.ordinal=m.step WHERE m.pos IS NOT NULL
+)
+SELECT COALESCE(MAX(step),0) FROM matched WHERE pos IS NOT NULL`, string(data), generation).Scan(&matched)
+	return err == nil && matched == len(requested)
+}
+
 func (s *Server) shelfTitles(ctx context.Context, pr *Request, g shelfGeneration, keys []frontend.RatingKey) ([]frontend.Title, bool) {
 	titles := g.items
 	if len(keys) == len(g.keys) && len(titles) == len(keys) {
@@ -327,6 +442,17 @@ func (s *Server) shelfTitles(ctx context.Context, pr *Request, g shelfGeneration
 		ordered = append(ordered, t)
 	}
 	return ordered, true
+}
+
+func (s *Server) shelfPageTitles(ctx context.Context, pr *Request, generation string, g shelfGeneration, start, end int) ([]frontend.Title, bool) {
+	if len(g.items) == len(g.keys) && end <= len(g.items) {
+		return g.items[start:end], true
+	}
+	keys, err := s.shelfPageKeys(ctx, generation, g, start, end)
+	if err != nil {
+		return nil, false
+	}
+	return s.shelfTitles(ctx, pr, g, keys)
 }
 
 type shelfMembershipKey struct{}
@@ -365,7 +491,7 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 	if generation == "" {
 		return false
 	}
-	g, ok := s.recoverShelf(r.Context(), generation)
+	g, total, ok := s.shelfPageSource(r.Context(), generation)
 	if !ok {
 		return false
 	}
@@ -380,39 +506,30 @@ func (s *Server) serveShelfGeneration(w http.ResponseWriter, r *http.Request) bo
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	keys := g.keys
 	metadata := strings.HasPrefix(r.URL.Path, "/library/metadata/")
+	var requested []frontend.RatingKey
 	if metadata {
-		requested, err := parseKeys(strings.TrimPrefix(r.URL.Path, "/library/metadata/"))
-		if err != nil || len(requested) > len(keys) {
+		var err error
+		requested, err = parseKeys(strings.TrimPrefix(r.URL.Path, "/library/metadata/"))
+		if err != nil || len(requested) > total || !s.shelfContainsOrdered(r.Context(), generation, g, requested) {
 			writeHTTPError(w, http.StatusNotFound)
 			return true
-		}
-		// Presentation may omit cards from the generation's visible page.
-		// Accept an ordered subset of the same authorized membership.
-		remaining := keys
-		for _, key := range requested {
-			i := slices.Index(remaining, key)
-			if i < 0 {
-				writeHTTPError(w, http.StatusNotFound)
-				return true
-			}
-			remaining = remaining[i+1:]
-		}
-		if !pr.HasPage {
-			keys = requested
 		}
 	} else if r.URL.Path != g.path {
 		writeHTTPError(w, http.StatusNotFound)
 		return true
 	}
-	total := len(keys)
 	start, end := pr.window(total)
 	detailSubset := metadata && !pr.HasPage
+	var titles []frontend.Title
 	if detailSubset {
-		start, end = 0, total
+		titles, ok = s.shelfTitles(r.Context(), pr, g, requested)
+	} else if strings.HasPrefix(g.path, "/library/collections/") {
+		titles, total, ok = s.collectionGenerationPage(r.Context(), pr, generation, g, total, start, end-start)
+		start = min(start, total)
+	} else {
+		titles, ok = s.shelfPageTitles(r.Context(), pr, generation, g, start, end)
 	}
-	titles, ok := s.shelfTitles(r.Context(), pr, g, keys[start:end])
 	if !ok {
 		return false
 	}

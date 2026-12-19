@@ -123,8 +123,17 @@ func validateImageClaims(c imageClaims) bool {
 	if c.Kind == "" || len(c.Kind) > 128 || c.Path == "" || len(c.Path) > 1024 {
 		return false
 	}
-	if len(c.Tag) > 256 || len(c.Subject) > 256 || len(c.Language) > 128 {
+	if len(c.Subject) > 256 || len(c.Language) > 128 {
 		return false
+	}
+	if len(c.Tag) > 256 {
+		// Allow the ranked version prefix without shrinking the previous
+		// budget for the rank, shape and underlying artwork tag.
+		path := strings.TrimPrefix(c.Path, calendarImageGrantPrefix)
+		base, rank, _, err := frontend.UnrankArtwork(frontend.Image{Kind: c.Kind, Path: path, Tag: c.Tag})
+		if err != nil || rank == 0 || len(base.Tag)+len(path)-len(base.Path) > 256 {
+			return false
+		}
 	}
 	if c.ProfileSource != "" || c.ProfileDevice != "" {
 		if !strings.HasPrefix(c.Path, frontend.ViewerAvatarPrefix) ||
@@ -254,7 +263,16 @@ func (s *ImageGrantService) openClaims(secret string) (imageClaims, error) {
 // stateless image grant scheme, writing zero rows. Serve rechecks viewer
 // activation and current artwork policy before returning bytes.
 func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
-	if len(req.Titles) > frontend.MaxImagePageTitles || len(req.Kinds) > 6 {
+	if len(req.Titles) > frontend.MaxImagePageTitles {
+		return nil, frontend.ErrImageBatchLimit
+	}
+	return s.SignArtworkSet(ctx, req)
+}
+
+// SignArtworkSet reads the distinct keys from server-assembled shelves in
+// one policy pass, even when the response contains several client pages.
+func (s *ImageGrantService) SignArtworkSet(ctx context.Context, req frontend.ImagePageRequest) ([]frontend.ImageBatchItem, error) {
+	if len(req.Kinds) > 6 {
 		return nil, frontend.ErrImageBatchLimit
 	}
 	kinds := req.Kinds
@@ -270,7 +288,13 @@ func (s *ImageGrantService) SignPage(ctx context.Context, req frontend.ImagePage
 			return nil, frontend.ErrImageBatchLimit
 		}
 	}
-	viewer, _, err := s.resolveCredential(ctx, req.Credential)
+	var viewer *core.Viewer
+	var err error
+	if frontend.CalendarArtwork(ctx) && string(s.surface) == "vela" {
+		viewer, _, err = s.grants.ResolveDevice(ctx, string(s.surface), req.Credential, req.Device)
+	} else {
+		viewer, _, err = s.resolveCredential(ctx, req.Credential)
+	}
 	if err != nil {
 		return nil, err
 	}

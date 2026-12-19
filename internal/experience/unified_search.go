@@ -168,6 +168,8 @@ func (u *unifiedSettleState) settled(viewer *core.User, client, query string, no
 // inside the request: a described query asked again after unifiedSettle
 // starts it, and the response stays Pending until it answers.
 func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device core.Device, query string, q frontend.ItemQuery) (frontend.UnifiedSearchPage, error) {
+	ctx, cancel := frontend.SearchBudget(ctx)
+	defer cancel()
 	ctx = core.WithCatalogViewer(core.WithExplicitSearch(ctx), viewer)
 	if core.SearchClientFrom(ctx) == "" && device.ID != "" {
 		ctx = core.WithSearchClient(ctx, device.ID)
@@ -221,9 +223,16 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		out.Descriptive = &frontend.DescriptiveSearchStatus{State: frontend.DescriptivePending, RetryAfterSeconds: unifiedRetrySeconds}
 		return out, nil
 	}
-	described, err := s.DescriptiveSearch(ctx, viewer, device, query, q)
-	if err != nil {
-		// No description match: the title results stand.
+	read := frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.SearchPage {
+		page, _ := s.readDescriptiveSearch(ctx, viewer, device, query, q)
+		return page
+	})
+	described := frontend.ReadSearchResult(ctx, read)
+	if described.Descriptive == nil {
+		if ctx.Err() != nil {
+			out.Pending = true
+			out.RetryAfterSeconds = unifiedRetrySeconds
+		}
 		return out, nil
 	}
 	out.Descriptive = described.Descriptive

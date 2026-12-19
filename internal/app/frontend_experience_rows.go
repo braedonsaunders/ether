@@ -341,14 +341,20 @@ func (a *App) continueSelector(ctx context.Context, viewer *core.User, libraries
 		}
 		return a.catalog.NextUnwatchedStoredEpisodes(ctx, viewer.ID, keys)
 	}
+	var source core.AvailabilitySource
+	if a.resolver != nil {
+		source = a.resolver
+	}
+	unavailable := func(ctx context.Context, title *core.Title) bool {
+		return experience.SameDayUnavailable(ctx, title, now(), filter, source)
+	}
 	c := experience.Continue{State: a.state, Now: now, FavoriteShows: a.favoriteShows, GetTitles: getTitles, PrefetchTitles: prefetch, Grandchildren: grandchildren, NextEpisode: a.catalog.NextStoredEpisode, NextEpisodes: nextEpisodes, Visible: visibility.Visible, Listed: visibility.Listed,
-		SameDayUnavailable: func(ctx context.Context, title *core.Title) bool {
-			var source core.AvailabilitySource
-			if a.resolver != nil {
-				source = a.resolver
-			}
-			return experience.SameDayUnavailable(ctx, title, now(), filter, source)
-		}, PrepareVisibility: visibility.PrepareTitleScope,
+		SameDayUnavailable: unavailable, PrepareVisibility: visibility.PrepareTitleScope,
+		PrepareAvailability: func(ctx context.Context, titles []core.Title) func(*core.Title) bool {
+			return experience.BatchSameDayUnavailable(ctx, titles, filter, func(title *core.Title) bool {
+				return unavailable(ctx, title)
+			})
+		},
 		OnError: onError,
 	}
 	if visibility.TitleScope == nil {

@@ -559,22 +559,25 @@ type Hub struct {
 	Library int64 `plex:"-"`
 	// ExplicitLibrary marks a per-library row whose page rule explicitly
 	// named its libraries rather than fanning out across all libraries.
-	ExplicitLibrary bool   `plex:"-"`
-	HubKey          string `plex:"hubKey,omitempty"`
-	UpNext          *bool  `plex:"upNext"`
-	Key             string `plex:"key,omitempty"`
-	Title           string `plex:"title"`
-	Type            string `plex:"type"`
-	HubIdentifier   string `plex:"hubIdentifier"`
-	Context         string `plex:"context"`
-	Size            int    `plex:"size"`
-	TotalSize       *int   `plex:"totalSize"`
-	More            bool   `plex:"more"`
-	Style           string `plex:"style,omitempty"`
-	Promoted        *bool  `plex:"promoted"`
-	Random          *bool  `plex:"random"`
-	Source          string `plex:"source,omitempty"`
-	Identifier      string `plex:"identifier,omitempty"`
+	ExplicitLibrary       bool   `plex:"-"`
+	HubKey                string `plex:"hubKey,omitempty"`
+	UpNext                *bool  `plex:"upNext"`
+	Key                   string `plex:"key,omitempty"`
+	Title                 string `plex:"title"`
+	Type                  string `plex:"type"`
+	HubIdentifier         string `plex:"hubIdentifier"`
+	Context               string `plex:"context"`
+	Size                  int    `plex:"size"`
+	TotalSize             *int   `plex:"totalSize"`
+	More                  bool   `plex:"more"`
+	Style                 string `plex:"style,omitempty"`
+	Promoted              *bool  `plex:"promoted"`
+	PromotedToRecommended *bool  `plex:"promotedToRecommended"`
+	PromotedToOwnHome     *bool  `plex:"promotedToOwnHome"`
+	PromotedToSharedHome  *bool  `plex:"promotedToSharedHome"`
+	Random                *bool  `plex:"random"`
+	Source                string `plex:"source,omitempty"`
+	Identifier            string `plex:"identifier,omitempty"`
 
 	Metadata  []Metadata  `plex:"Metadata"`
 	Directory []Directory `plex:"Directory"`

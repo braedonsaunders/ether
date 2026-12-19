@@ -569,6 +569,17 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 		return variants
 	}
 	out := append([]core.ReleaseVariant(nil), variants...)
+	releases := make([]core.Release, len(out))
+	for i, v := range out {
+		rel := probeReleaseForTitle(v.Release, title)
+		if rel.ID == "" {
+			rel.ID = v.ID
+		}
+		if !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) {
+			releases[i] = rel
+		}
+	}
+	ctx = m.WithReleaseProbePage(ctx, releases)
 	var viewerProbes map[string]viewerProbe
 	viewerProbesLoaded := false
 	viewerInfoForRelease := func(rel core.Release) (core.MediaInfo, bool) {
@@ -586,14 +597,8 @@ func (m *Manager) WithCachedVariantInfo(ctx context.Context, user *core.User, ti
 	}
 	for i := range out {
 		// Menu identity may be a logical slot; probes belong to its concrete source.
-		release := out[i].Release.ID
-		if release == "" {
-			release = out[i].ID
-		}
-		placeholder := release == "" || strings.HasPrefix(release, core.VersionSelectorPrefix)
-		if !placeholder {
-			probeRel := probeReleaseForTitle(out[i].Release, title)
-			probeRel.ID = release
+		probeRel := releases[i]
+		if probeRel.ID != "" {
 			// Prefer the viewer's selected-file probe for Auto. Other
 			// offers continue to prefer shared content and vault facts.
 			info, found := core.MediaInfo{}, false

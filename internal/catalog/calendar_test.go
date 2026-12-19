@@ -275,29 +275,58 @@ func TestCalendarQueryPlansUseRangeIndexes(t *testing.T) {
 	epPlan := check("episodes",
 		`SELECT key FROM catalog_titles WHERE type='episode' AND release_known=1 AND season>0 AND adult=0 AND show_key IN (?) AND released_ts>=? AND released_ts<? ORDER BY released_ts, key LIMIT ?`,
 		int64(core.ShowKey(900)), day(1).Unix(), day(30).Unix(), 500)
-	episodeSeek := strings.Contains(epPlan, "catalog_titles_episode_aired")
+	// Several merged indexes can serve each query. Inspect the actual
+	// seek bounds so a scan or a seek on the show alone still fails.
+	episodeSeek := sqliteCalendarReleaseRange(epPlan, "show_key=? AND released_ts>? AND released_ts<?")
 	if isPostgres {
-		episodeSeek = (episodeSeek || strings.Contains(epPlan, "catalog_titles_season_episode_aired")) &&
-			strings.Contains(epPlan, "Index Cond: ((show_key =") && strings.Contains(epPlan, "released_ts >=") && strings.Contains(epPlan, "released_ts <")
+		episodeSeek = postgresCalendarReleaseRange(epPlan, "show_key =")
 	}
 	if !episodeSeek {
 		t.Fatalf("ScheduledShows did not seek episodes by show and date: %s", epPlan)
 	}
 	popPlan := check("popular_movies",
-		`SELECT key FROM catalog_titles WHERE type='movie' AND adult=0 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`,
+		`SELECT key FROM catalog_titles WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`,
 		day(1).Unix(), day(30).Unix(), 168)
-	movieSeek := strings.Contains(popPlan, "catalog_plex_shelf_order")
+	movieSeek := sqliteCalendarReleaseRange(popPlan, "released_ts>? AND released_ts<?")
 	if isPostgres {
-		movieSeek = postgresCalendarReleaseRange(popPlan)
+		movieSeek = postgresCalendarReleaseRange(popPlan, "released_ts >=")
 	}
 	if !movieSeek {
 		t.Fatalf("PopularScheduledMovies did not use released_ts range index: %s", popPlan)
 	}
+
+	request, stats := store.WithQueryStats(ctx)
+	keys := []core.RatingKey{core.MovieKey(1), core.EpisodeKey(900, 1, 1)}
+	if _, err := c.ArrLibraryDownloadedMany(request, keys); err != nil {
+		t.Fatal(err)
+	}
+	statements := stats.Statements()
+	if len(statements) != 1 {
+		t.Fatalf("visibility used %d statements, want 1", len(statements))
+	}
+	_, keyArg := store.IntegerKeyRows(store.DialectOf(db), keys)
+	visibilityPlan := check("calendar source visibility", statements[0].SQL, keyArg)
+	if isPostgres {
+		if strings.Contains(visibilityPlan, "Seq Scan on catalog_titles t") || !strings.Contains(visibilityPlan, "Index Cond: (key =") {
+			t.Fatalf("Calendar visibility did not seek title keys:\n%s", visibilityPlan)
+		}
+	} else if !strings.Contains(visibilityPlan, "SEARCH t USING INTEGER PRIMARY KEY (rowid=?)") {
+		t.Fatalf("Calendar visibility did not seek title keys:\n%s", visibilityPlan)
+	}
+}
+
+func sqliteCalendarReleaseRange(plan, bounds string) bool {
+	for step := range strings.SplitSeq(plan, "\n") {
+		if strings.HasPrefix(step, "SEARCH catalog_titles USING ") && strings.Contains(step, bounds) {
+			return true
+		}
+	}
+	return false
 }
 
 // PostgreSQL can use any index that applies the release bounds. A bitmap
 // heap scan may recheck them, so inspect the index node's own condition.
-func postgresCalendarReleaseRange(plan string) bool {
+func postgresCalendarReleaseRange(plan, prefixBound string) bool {
 	if strings.Contains(plan, "Seq Scan on catalog_titles") {
 		return false
 	}
@@ -309,7 +338,7 @@ func postgresCalendarReleaseRange(plan string) bool {
 			continue
 		}
 		cond := strings.TrimSpace(lines[i+1])
-		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
+		if strings.HasPrefix(cond, "Index Cond: ") && strings.Contains(cond, prefixBound) && strings.Contains(cond, "released_ts >=") && strings.Contains(cond, "released_ts <") {
 			return true
 		}
 	}

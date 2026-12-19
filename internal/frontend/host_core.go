@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/partids"
 )
 
 // Core host ports and values stay owned by core. Protocol adapters reach
@@ -30,6 +31,11 @@ type HomeLayoutSource = core.HomeLayoutSource
 type HomeCollectionSource = core.HomeCollectionSource
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
+
+// HomeImpressionSink records delivered home rows through a dedicated recorder.
+type HomeImpressionSink interface {
+	RecordHomeImpressions(*Viewer, HubContext, []Hub)
+}
 type NeutralHomeLayoutSource = core.NeutralHomeLayoutSource
 
 // PlaybackFailureReporter records a terminal refusal before there is a session.
@@ -67,6 +73,11 @@ type HLSLadderSession = core.HLSLadderSession
 type HLSPlaylistToucher = core.HLSPlaylistToucher
 type HLSRequest = core.HLSRequest
 type HLSSession = core.HLSSession
+
+// HLSMediaGenerationSource identifies the presentation already sent to a client.
+type HLSMediaGenerationSource interface {
+	HLSMediaGeneration() string
+}
 
 // TranscodeActivityToucher renews a transcode session's idle deadline.
 type TranscodeActivityToucher interface {
@@ -311,6 +322,24 @@ func ConfirmMediaRedirect(playback Playback, id string, position time.Duration, 
 // cancellation and other request values.
 func WithoutLocalResponse(ctx context.Context) context.Context {
 	return core.WithoutLocalResponse(ctx)
+}
+
+// IsStoredVersionPartID checks Plex's catalogue slot and stored release ranges.
+func IsStoredVersionPartID(id int64) bool {
+	return core.IsConfiguredVersionPartID(id) || partids.IsReleasePart(id)
+}
+
+// ReleaseChoicePrefix identifies a selector bound to a specific release.
+const ReleaseChoicePrefix = partids.ReleaseChoicePrefix
+
+// VaultPack returns the release binding for an episode's choice of a Vault pack.
+func VaultPack(release Release) string {
+	return partids.VaultPack(release)
+}
+
+// IsVaultPack reports whether id identifies a Vault pack binding.
+func IsVaultPack(id string) bool {
+	return partids.IsVaultPack(id)
 }
 
 // IsAutoVersionSelector reports whether selector denotes the Auto slot (empty

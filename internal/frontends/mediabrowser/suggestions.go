@@ -59,6 +59,7 @@ func (i *instance) suggestions(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unavailable", 503)
 		return
 	}
+	r = r.WithContext(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
 	var rows []frontend.Row
 	if scoped {
 		if viewID == "" {

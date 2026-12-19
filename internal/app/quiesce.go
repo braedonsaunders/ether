@@ -5,66 +5,81 @@ import (
 	"time"
 )
 
-// quiesce waits, up to max, until the work the App does behind its
-// responses is idle: catalogue refreshes and recounts behind reads, Plex
-// Home screens rebuilt behind a response, viewer models rebuilt after a
-// watch-state change (a debounced rebuild is started at once) and Xtream
-// whole-library listings built behind a sign-in. The performance gate
-// calls it before each measured request, so a request's work never depends
-// on whether an earlier request's background work has finished. It reports
-// whether everything went idle. Production never calls it.
+// quiesce bounds the wait for callers that need to report a stalled worker.
 func (a *App) quiesce(ctx context.Context, max time.Duration) bool {
 	ctx, cancel := context.WithTimeout(ctx, max)
 	defer cancel()
-	// Some frontend workers expose only a busy count. Resample those
-	// counters until they drain. The catalogue and app groups can signal
-	// their completions directly.
-	tick := time.NewTicker(10 * time.Millisecond)
-	defer tick.Stop()
-	var generation uint64
-	var idle bool
+	return a.waitForIdle(ctx) == nil
+}
+
+// waitForIdle drains finite startup and request work. Recheck all workers
+// after each completion because a writer can wake a downstream worker.
+func (a *App) waitForIdle(ctx context.Context) error {
 	for ctx.Err() == nil {
 		if a.personalize != nil {
 			a.personalize.FlushDebounced()
 		}
-		busy := 0
-		var current uint64
-		var catalogIdle <-chan struct{}
-		if a.catalog != nil {
-			current = a.catalog.WriteGeneration()
-			catalogIdle = a.catalog.BackgroundIdle()
-			busy += a.catalog.BackgroundBusy()
-		}
-		appIdle := a.background.Idle()
-		if a.state != nil {
-			busy += a.state.PendingWatchWrites()
-		}
-		if a.personalize != nil {
-			busy += a.personalize.BackgroundBusy()
-		}
-		if a.availability != nil {
-			busy += a.availability.GateSeedsRunning()
-		}
-		busy += a.frontends.backgroundBusy()
-		if busy == 0 && catalogIdle == nil && appIdle == nil {
-			// A completed writer may invalidate a page or wake another
-			// worker. Require two idle observations in the same generation.
-			if idle && current == generation &&
-				(a.catalog == nil || a.catalog.WriteGeneration() == current && a.catalog.BackgroundIdle() == nil) &&
-				a.background.Idle() == nil {
-				return true
+		generation := a.catalogGeneration()
+		if signal := a.nextBackgroundCompletion(); signal != nil {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-signal:
 			}
-			idle, generation = true, current
-		} else {
-			idle = false
+			continue
 		}
-		select {
-		case <-ctx.Done():
-			return false
-		case <-catalogIdle:
-		case <-appIdle:
-		case <-tick.C:
+		if a.catalogGeneration() == generation && a.nextBackgroundCompletion() == nil {
+			return ctx.Err()
 		}
 	}
-	return false
+	return ctx.Err()
+}
+
+func (a *App) catalogGeneration() uint64 {
+	if a.catalog == nil {
+		return 0
+	}
+	return a.catalog.WriteGeneration()
+}
+
+func (a *App) nextBackgroundCompletion() <-chan struct{} {
+	if signal := a.startupWork.Idle(); signal != nil {
+		return signal
+	}
+	if signal := a.background.Idle(); signal != nil {
+		return signal
+	}
+	if a.catalog != nil {
+		if signal := a.catalog.BackgroundIdle(); signal != nil {
+			return signal
+		}
+	}
+	if a.state != nil {
+		if signal := a.state.WatchWritesIdle(); signal != nil {
+			return signal
+		}
+	}
+	if a.personalize != nil {
+		if signal := a.personalize.BackgroundIdle(); signal != nil {
+			return signal
+		}
+	}
+	if a.availability != nil {
+		if signal := a.availability.GateSeedsIdle(); signal != nil {
+			return signal
+		}
+	}
+	if a.frontends != nil && a.frontends.registry != nil {
+		for _, d := range a.frontends.registry.Descriptors() {
+			inst, _ := a.frontends.registry.Instance(d.ID)
+			if worker, ok := inst.(interface{ BackgroundSignals() []<-chan struct{} }); ok {
+				for _, signal := range worker.BackgroundSignals() {
+					if signal != nil {
+						return signal
+					}
+				}
+			}
+		}
+	}
+	return nil
 }

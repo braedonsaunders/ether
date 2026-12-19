@@ -6,6 +6,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/favorites"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 )
 
 // favoriteAllowed binds current catalogue, collection, and channel dependencies.
@@ -172,6 +173,26 @@ func (a *App) localPersonalTitleSubject(subject favorites.Subject) (core.RatingK
 func (a *App) pluginFavoriteAllowed(ctx context.Context, u *core.User, key core.RatingKey) bool {
 	_, _, err := a.sharedPluginArtworkItem(ctx, u, core.Device{}, key)
 	return err == nil
+}
+
+// Read the receipt candidates together under the current policy fence. The
+// receipt issuer has already loaded the active viewer for this pass.
+func (a *App) pluginReceiptTitlesAllowed(ctx context.Context, viewer *core.User, keys []core.RatingKey) map[core.RatingKey]bool {
+	if a.pluginsRT == nil || a.pluginsRT.kindCatalog == nil {
+		return nil
+	}
+	catalog := a.pluginsRT.kindCatalog
+	ctx = reqmemo.With(core.WithCatalogViewer(ctx, viewer))
+	items, err := catalog.ItemsMany(ctx, keys)
+	if err != nil {
+		return nil
+	}
+	grants := a.pluginLibraryGrants(ctx, catalog, viewer, items)
+	allowed := make(map[core.RatingKey]bool, len(items))
+	for key, item := range items {
+		allowed[key] = item.Title.Key == key && grants[key] && experience.TitleAllowed(a.safety, viewer, &item.Title)
+	}
+	return allowed
 }
 
 func (a *App) localPersonalFavoriteAllowed(ctx context.Context, u *core.User, key core.RatingKey) bool {

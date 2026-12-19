@@ -153,6 +153,7 @@ func (a *App) applySourceConfig(c config.Config) {
 	a.tmdb.UpdateConfig(c.Catalog)
 	a.catalog.UpdateConfig(c.Catalog)
 	a.fetcher.UpdateConfig(c.Usenet)
+	a.syncProviderScope()
 	a.sites.ApplyConfig(c)
 	// Plugin sources join the search manager and the resolver in the one
 	// search order, so fan-out and ranking ties follow the same priorities.

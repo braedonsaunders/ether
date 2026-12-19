@@ -38,7 +38,7 @@ func (s *Service) ObservePlaybackFailure(ctx context.Context, ev events.Envelope
 		UserID: failure.Viewer.ID, Username: cmp.Or(failure.Viewer.DisplayName, failure.Viewer.Username),
 		Key: key, TitleName: failure.TitleName, ClientID: failure.Client.ID,
 		Client: core.ClientCaps{
-			ClientID: failure.Client.ID, Device: failure.Client.Name, Product: failure.Client.Product,
+			ClientAttemptID: failure.Client.AttemptID, ClientID: failure.Client.ID, Device: failure.Client.Name, Product: failure.Client.Product,
 			Platform: failure.Client.Platform, Protocol: core.Protocol(failure.Client.Protocol),
 		},
 		AttemptOutcome: outcome,

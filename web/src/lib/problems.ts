@@ -10,6 +10,7 @@ import { API_BASE, apiBlob, apiFetch } from "./api";
 import type { HealthLevel } from "./health";
 import { translateConfigMessage } from "./config-fields";
 import { PROBLEM_TEXT } from "./problemText";
+import { differentTitleReason } from "./quality-fallback";
 import { useStreamEvent } from "./stream";
 
 export type ProblemSeverity = "critical" | "warning" | "info";
@@ -169,7 +170,7 @@ export function normalizeProblem(p: Problem): Problem {
 const NO_COPY_FOUND = "No copy was found";
 
 export function problemReason(reason: string): string {
-  return reason === NO_COPY_FOUND ? t("No copy was found") : reason;
+  return reason === NO_COPY_FOUND ? t("No copy was found") : differentTitleReason(reason) || reason;
 }
 
 /** Problem copy in the active language; the server's English when the key is unknown. */

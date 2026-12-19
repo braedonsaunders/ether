@@ -325,15 +325,16 @@ const (
 // Handle is an opaque, server-issued interaction capability scoped to the
 // viewer and device; it is not an account credential.
 type RowEntry struct {
-	Watchlist   bool
-	Badge       string
-	Kind        RowEntryKind
-	Handle      string
-	Title       *core.Title
-	Collection  *core.Collection
-	Playlist    *core.Playlist
-	LiveChannel *RowLiveChannel
-	Directory   *RowDirectory
+	DetailCollectionMember bool `json:"-"`
+	Watchlist              bool
+	Badge                  string
+	Kind                   RowEntryKind
+	Handle                 string
+	Title                  *core.Title
+	Collection             *core.Collection
+	Playlist               *core.Playlist
+	LiveChannel            *RowLiveChannel
+	Directory              *RowDirectory
 }
 
 // RowLiveChannel contains viewer-visible channel metadata, never source URLs.
@@ -482,6 +483,10 @@ type ItemRequest struct {
 	IncludeClientYouTube bool
 	// IntroOnly requests the authorized feature without detail enrichment.
 	IntroOnly bool
+	// ExtrasOnly requests the authorized title and its extras without playback or artwork enrichment.
+	ExtrasOnly bool
+	// MarkersOnly requests the authorized title and its playback markers.
+	MarkersOnly bool
 }
 
 // DateFilter is the date predicate accepted by the shared catalogue boundary.
@@ -768,13 +773,15 @@ type Version struct {
 
 // VersionDisplay describes a named source before or after it is probed.
 type VersionDisplay struct {
-	FileLabel   string
-	Label       string
-	ReleaseName string
-	Height      int
-	AudioCodec  string
-	HDR         bool
-	Size        int64
+	ReleaseInfo  core.ReleaseInfo
+	Availability core.VersionAvailability
+	FileLabel    string
+	Label        string
+	ReleaseName  string
+	Height       int
+	AudioCodec   string
+	HDR          bool
+	Size         int64
 }
 
 type Marker struct {
@@ -1384,7 +1391,6 @@ type TitleBatchReader interface {
 }
 
 type PlayIntent struct {
-	VelaABROpening bool `json:",omitempty"`
 	// StartOver is an explicit request to replace the prior resume position.
 	StartOver bool `json:",omitempty"`
 	// OriginalPlayback declares an installed demux/decoder runtime independently
@@ -1561,6 +1567,8 @@ type StreamRequest struct {
 	// RestoreVideoCopy selects the copied HLS output kept beside a temporary
 	// Vela opening. The broker rechecks normal codec and policy constraints.
 	RestoreVideoCopy bool
+	// FixedQualityRung selects a published Vela rendition for this HLS presentation.
+	FixedQualityRung string `json:",omitempty"`
 	// MaxHeight is a viewer's quality pick for a segmented stream: the video
 	// is encoded no taller than it. A pick of 0 lifts an earlier cap. Nil
 	// leaves the session's quality as it is.
@@ -2194,4 +2202,15 @@ type MusicParentGroup struct {
 // children or policies the indexed reader cannot apply.
 type MusicParentReader interface {
 	MusicParentItems(context.Context, *Viewer, Device, string, []MusicParentGroup, ItemQuery) (Page, bool, error)
+}
+
+// StoredSpokenChildrenReader loads viewer-visible tracks for a batch of audiobooks.
+type StoredSpokenChildrenReader interface {
+	StoredSpokenChildren(context.Context, *Viewer, []RatingKey) (map[RatingKey]StoredSpokenBook, error)
+}
+
+// StoredSpokenBook contains the stored album identity and its viewer-visible tracks.
+type StoredSpokenBook struct {
+	Title  Title
+	Tracks []Title
 }

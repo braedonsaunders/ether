@@ -239,6 +239,7 @@ func catalogueDeadlineRoute(surface string, r *http.Request) bool {
 		path = mediaBrowserCataloguePath(surface, path)
 		return path == "userviews" || path == "items" || path == "items/latest" ||
 			path == "items/resume" || path == "useritems/resume" || path == "shows/nextup" ||
+			(strings.HasPrefix(path, "items/") && strings.HasSuffix(path, "/similar")) ||
 			(strings.HasPrefix(path, "shows/") && (strings.HasSuffix(path, "/seasons") || strings.HasSuffix(path, "/episodes"))) ||
 			(strings.HasPrefix(path, "users/") && (strings.HasSuffix(path, "/items") || strings.HasSuffix(path, "/views") ||
 				strings.HasSuffix(path, "/items/latest") || strings.HasSuffix(path, "/items/resume")))

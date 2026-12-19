@@ -55,7 +55,7 @@ func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, 
 	var exceptionIDs []int64
 	deadline := time.Now().Add(2 * time.Second)
 	evalRows := func(rows []*specRow) ([]core.Collection, error) {
-		if evaluate != nil {
+		if evaluate != nil || core.PublishedCollectionReads(ctx) {
 			cols, err := s.collectionHeaders(ctx, rows, user, typ)
 			if err != nil {
 				return nil, err
@@ -66,7 +66,10 @@ func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, 
 					nonempty = append(nonempty, c)
 				}
 			}
-			return evaluate(nonempty)
+			if evaluate != nil {
+				return evaluate(nonempty)
+			}
+			return nonempty, nil
 		}
 		cols := make([]core.Collection, 0, len(rows))
 		for _, row := range rows {
@@ -76,9 +79,8 @@ func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, 
 		}
 		return cols, nil
 	}
-	const batchSize = 100
-	for start := 0; start < len(exceptions); start += batchSize {
-		cols, err := evalRows(exceptions[start:min(start+batchSize, len(exceptions))])
+	if len(exceptions) > 0 {
+		cols, err := evalRows(exceptions)
 		if err != nil {
 			return nil, 0, true, err
 		}

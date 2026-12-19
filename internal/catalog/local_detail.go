@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type minimumPageKey struct{}
@@ -65,7 +66,7 @@ func (c *Catalog) localDetail(ctx context.Context, key core.RatingKey) (*core.Ti
 				return nil, e
 			}
 			if key.Kind() == core.KindEpisode {
-				return nil, c.writeSeasonPage(bg, key)
+				return nil, c.writeSeasonPage(bg, waitctx, key)
 			}
 			d, e := c.tmdb().TVDetails(bg, key.TMDB())
 			if e != nil {
@@ -209,9 +210,20 @@ func (c *Catalog) coldShowSeasons(ctx context.Context, show *core.Title) ([]core
 			}
 		}
 	}
+	if showFill != nil || seasonFill != nil {
+		items, err = c.readSeasonsOfShow(ctx, show.Key.TMDB())
+		if err != nil || len(items) > 0 {
+			return items, err
+		}
+	}
 	c.log.WarnContext(ctx, "show has no season children after cold read", "show", show.Key, "err", waitErr)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if waitErr != nil || show.ChildCount > 0 {
-		return nil, core.ErrNotAvailable
+		// The parent was already admitted. A missing child snapshot during
+		// publication is a partial page, so clients can retry the listing.
+		core.ReportDetailPending(ctx, show.Key, "seasons", "episodes")
 	}
 	return items, nil
 }
@@ -310,7 +322,7 @@ func (c *Catalog) fillSeasonPage(ctx context.Context, key core.RatingKey) error 
 		if ready || err != nil {
 			return nil, err
 		}
-		return nil, c.writeSeasonPage(bg, key)
+		return nil, c.writeSeasonPage(bg, ctx, key)
 	})
 	if h == nil {
 		err = errHydrating
@@ -363,12 +375,16 @@ func (c *Catalog) refreshOpenSeason(ctx context.Context, key core.RatingKey) {
 	}
 }
 
-func (c *Catalog) writeSeasonPage(ctx context.Context, key core.RatingKey) error {
+func (c *Catalog) writeSeasonPage(worker, request context.Context, key core.RatingKey) error {
+	// The open waits for this provider call. Attribute that work to the
+	// request while keeping the shared fill's lifetime and database pools.
+	// Only the worker reads and publishes the mirror.
+	ctx := store.WithoutCatalogueRead(store.DetachQueryStats(worker))
 	show := core.Title{Key: core.ShowKey(key.TMDB()), Type: core.TypeShow, IDs: core.IDs{TMDB: key.TMDB()}}
 	if parent, e := c.StoredTitle(ctx, show.Key); e == nil {
 		show = *parent
 	}
-	fetch, cancel := context.WithTimeout(ctx, coldDetailWait)
+	fetch, cancel := context.WithTimeout(store.CarryQueryStats(ctx, request), coldDetailWait)
 	d, e := c.tmdb().SeasonDetails(fetch, key.TMDB(), key.Season())
 	cancel()
 	if e != nil {

@@ -169,9 +169,7 @@ func measurePGExec(ctx context.Context, query string, exec func() (driver.Result
 			d := time.Since(start)
 			if rec != nil {
 				finishStatement(rec, open, query, 0, d)
-				if classifySQL(query, true)&mutates != 0 {
-					rec.wrote()
-				}
+				rec.addSQLCounts(statementCounts(query, true))
 			}
 			if signal {
 				logSlowQuery(ctx, "exec", query, d)
@@ -203,9 +201,7 @@ func measurePGQuery(ctx context.Context, query string, run func() (driver.Rows, 
 	if rec == nil {
 		return rows, err
 	}
-	if classifySQL(query, true)&mutates != 0 {
-		rec.wrote()
-	}
+	rec.addSQLCounts(statementCounts(query, true))
 	if err != nil {
 		finishStatement(rec, open, query, 0, d)
 		return nil, err

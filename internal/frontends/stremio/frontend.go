@@ -92,7 +92,7 @@ func (i *instance) registerRoutes() error {
 		return err
 	}
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
-		if err := i.router.Handle(method, "/sessions/lazy/{rest...}", http.HandlerFunc(i.serveLazy)); err != nil {
+		if err := i.router.Handle(method, frontend.LazyStreamPathPrefix+"{rest...}", http.HandlerFunc(i.serveLazy)); err != nil {
 			return err
 		}
 	}

@@ -31,6 +31,9 @@ func (s *Session) WaitHLSHeaderRecovery(ctx context.Context) (bool, error) {
 // with the session lock held, so publication cannot race another failed swap.
 func (s *Session) waitHLSHeaderRecoveryLocked(ctx context.Context) error {
 	for s.inputRecoveryPending {
+		if s.closed && !s.startupFailed && s.fixedVelaQuality() {
+			return errStartInterrupted
+		}
 		if s.closed || s.startupFailed {
 			return errInputExhausted
 		}
@@ -73,6 +76,10 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		s.ServeManifest(w, r)
 		return nil
 	}
+	if !s.allowsFixedVelaTrack(0) {
+		s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+		return errStartInterrupted
+	}
 	started := time.Now()
 	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
@@ -96,6 +103,12 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 	}
 	if s.closed {
 		s.mu.Unlock()
+		if s.fixedVelaQuality() {
+			// The broker can resolve the same playlist URL against the
+			// replacement on the next request.
+			s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+			return errStartInterrupted
+		}
 		http.Error(w, "session closed", http.StatusGone)
 		return nil
 	}

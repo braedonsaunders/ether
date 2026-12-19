@@ -38,7 +38,7 @@ func (s *Service) FetchPlaybackNZB(ctx context.Context, rel core.Release, fetch 
 	}
 	started := time.Now()
 	data, err := fetch(ctx, rel)
-	if errors.Is(err, core.ErrNotMediaFile) {
+	if errors.Is(err, core.ErrNotMediaFile) && ctx.Value(cachedFitReadKey{}) == nil {
 		s.rememberExecutableRelease(ctx, rel)
 	}
 	if debuggate.Enabled(ctx, s.logger()) {

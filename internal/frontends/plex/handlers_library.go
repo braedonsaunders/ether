@@ -554,7 +554,8 @@ type browseRequest struct {
 	invalidFilter    bool
 	lastViewedAfter  int64
 	lastViewedBefore int64
-	limit            int // "limit" param; 0 = none
+	limit            int  // "limit" param; 0 = none
+	windowOnly       bool // caller uses a lookahead item instead of an exact total
 	// none: the viewer's plex.tv share and the request's own filter admit
 	// no rating in common, so the listing is empty.
 	none bool
@@ -1456,7 +1457,9 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 	if !needsPostPolicy {
 		q := br.q
 		q.Offset, q.Limit = offset, size
-		if frontend.ClientCatalogueCount(ctx) {
+		if br.windowOnly {
+			q.NoTotal = true
+		} else if frontend.ClientCatalogueCount(ctx) {
 			q.NoTotal, q.CheapTotal = true, true
 			q.Limit++ // Keep advertising another page while a lookahead row exists.
 		} else if size == 0 {
@@ -1473,7 +1476,7 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 			items = items[:min(len(items), size)]
 		}
 		total := page.Total
-		if frontend.ClientCatalogueCount(ctx) && !page.TotalExact && len(items) > 0 && len(page.Items) <= size && offset+len(items) >= total {
+		if !br.windowOnly && frontend.ClientCatalogueCount(ctx) && !page.TotalExact && len(items) > 0 && len(page.Items) <= size && offset+len(items) >= total {
 			// The catalogue can clamp a large requested window, including
 			// its lookahead. Check the following row before ending the list.
 			next := q
@@ -1496,7 +1499,9 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 	for scanned < maxScan {
 		q := br.q
 		q.Offset, q.Limit = scanned, chunk
-		if frontend.ClientCatalogueCount(ctx) {
+		if br.windowOnly {
+			q.NoTotal = true
+		} else if frontend.ClientCatalogueCount(ctx) {
 			q.NoTotal, q.CheapTotal = true, true
 		}
 		page, err := s.catalog().Browse(ctx, q)
@@ -1518,11 +1523,17 @@ func (s *Server) browse(ctx context.Context, pr *Request, br browseRequest) ([]f
 				out = append(out, t)
 			}
 			matched++
+			if br.windowOnly && len(out) == size {
+				return out, matched, offset, nil
+			}
 		}
 		scanned += len(page.Items)
 		if page.TotalExact && scanned >= page.Total || len(page.Items) < chunk {
 			break
 		}
+	}
+	if br.windowOnly {
+		return out, matched, offset, nil
 	}
 	// Hidden titles from every scanned chunk, not just the last, leave the total.
 	total -= hidden
@@ -1724,6 +1735,7 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 		s.libraryByGUID(w, r, &sec)
 		return
 	}
+	r = r.WithContext(frontend.WithPublishedAvailability(r.Context()))
 	ctx := r.Context()
 	pr := FromContext(ctx)
 	// Plugin and filter libraries are served from the Experience's plugin
@@ -1797,6 +1809,11 @@ func (s *Server) sectionList(w http.ResponseWriter, r *http.Request, sec Section
 	br.q.Filter, scoped = s.sectionBrowseScope(ctx, sec, pr.User, br.q.Filter)
 	if scoped {
 		ctx = frontend.WithLibraryVisibilityScope(ctx, br.q.Filter)
+	}
+	if pr.HasPage && pr.ClientID != "" && (sub == "all" || sub == "allLeaves") {
+		// Use the previous page's stored boundary for sequential container
+		// starts. The catalogue also keys it by viewer and browse predicates.
+		ctx = frontend.WithBrowseScope(ctx, "plex:"+sec.IDString()+":"+sub+":"+pr.ClientID)
 	}
 	if sub == "all" && (t == frontend.TypeSeason || t == frontend.TypeEpisode) {
 		// Stored child listings can return an exact total below the count
@@ -2060,7 +2077,7 @@ func (s *Server) filterAllowed(ctx context.Context, u *frontend.User, ts []front
 }
 
 func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Section, sub string) {
-	ctx := r.Context()
+	ctx := frontend.WithPublishedAvailability(r.Context())
 	perftrace.CataloguePhase(ctx, "facets")
 	t := typeFromParam(r.URL.Query().Get("type"))
 	if t == "" || t == "collection" {
@@ -2105,12 +2122,14 @@ func (s *Server) sectionFacet(w http.ResponseWriter, r *http.Request, sec Sectio
 		}
 	} else {
 		pr := FromContext(ctx)
-		if sf, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: t}); scoped {
-			if fc, ok := s.catalog().(frontend.FacetFilterCatalog); ok {
-				vals, err = fc.FacetFilter(ctx, sf, facet)
-			} else {
-				vals, err = s.facet(ctx, t, facet)
+		sf, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: t})
+		if years, ok := s.catalog().(frontend.YearFacetCatalog); ok && (facet == "year" || facet == "decade") && (t == frontend.TypeMovie || t == frontend.TypeShow) {
+			if !scoped {
+				sf = frontend.Filter{Type: t}
 			}
+			vals, err = years.YearFacets(ctx, sf, facet)
+		} else if fc, ok := s.catalog().(frontend.FacetFilterCatalog); scoped && ok {
+			vals, err = fc.FacetFilter(ctx, sf, facet)
 		} else {
 			vals, err = s.facet(ctx, t, facet)
 		}
@@ -2262,7 +2281,7 @@ func (s *Server) kindItemsBatch(ctx context.Context, pr *Request, keys []fronten
 		for _, t := range titles {
 			if t.LibraryID != 0 {
 				sec, ok := s.sectionForLibraryCtx(ctx, t.LibraryID)
-				if !ok || !s.canSeeSection(viewer, sec.ID) {
+				if !ok || !s.canSeeSectionCtx(ctx, viewer, sec.ID) {
 					continue
 				}
 			}
@@ -2402,8 +2421,8 @@ func (s *Server) cachedListingTitles(ctx context.Context, cached frontend.Cached
 			}
 		}
 		out := make(map[frontend.RatingKey]frontend.Title, len(keys))
-		for start := 0; start < len(roots); start += 200 {
-			rows, err := reader.LocalLibraryTitles(ctx, frontend.Filter{CatalogueSources: scope.CatalogueSources}, roots[start:min(start+200, len(roots))])
+		if len(roots) > 0 {
+			rows, err := reader.LocalLibraryTitles(ctx, frontend.Filter{CatalogueSources: scope.CatalogueSources}, roots)
 			if err != nil {
 				return nil
 			}

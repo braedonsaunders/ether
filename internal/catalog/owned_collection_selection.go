@@ -17,6 +17,7 @@ type OwnedCollectionSelection struct {
 	db            *sql.DB
 	base, witness string
 	args          []any
+	scoped        bool
 }
 
 func (s *OwnedCollectionSelection) order(ctx context.Context) string {
@@ -54,10 +55,16 @@ func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ cor
 		)`
 		args = append(args, scopeArgs...)
 	}
-	return &OwnedCollectionSelection{db: db, base: base, witness: witness + ")", args: args}
+	return &OwnedCollectionSelection{db: db, base: base, witness: witness + ")", args: args, scoped: scope != ""}
 }
 
 func (s *OwnedCollectionSelection) ExceptionIDs(ctx context.Context) ([]int64, error) {
+	if !s.scoped && core.PublishedCollectionReads(ctx) {
+		// A plain published collection without a released member cannot
+		// contribute a header. An edited collection can still have its prior
+		// membership while its replacement is queued.
+		return s.ids(ctx, s.base+` AND (browse_mode<>1 OR (last_built_at<>0 AND build_hash=''))`+s.order(ctx), s.args[:3])
+	}
 	return s.ids(ctx, s.base+` AND NOT `+s.witness+`
 		AND (browse_mode<>1 OR last_built_at=0 OR build_hash='' OR
 		     EXISTS(SELECT 1 FROM collections_members cm WHERE cm.spec_id=s.id LIMIT 1 OFFSET 0))`+s.order(ctx), s.args)

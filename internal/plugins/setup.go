@@ -134,11 +134,22 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 			add(base+".appToken", "must name a frontend adapter that uses an app sign-in")
 		}
 		if s.Pairing != nil {
-			if !validSetupPairingRoute(s.Key, s.Pairing.Start) {
-				add(base+".pairing.start", "must be a route under /ether/v1/setup/<step>/")
-			}
-			if !validSetupPairingRoute(s.Key, s.Pairing.Poll) || s.Pairing.Poll == s.Pairing.Start {
-				add(base+".pairing.poll", "must be a different route under /ether/v1/setup/<step>/")
+			if s.Pairing.Adapter != "" {
+				if s.Pairing.Start != "" || s.Pairing.Poll != "" {
+					add(base+".pairing", "choose an adapter or plugin pairing routes")
+				}
+				if !slices.ContainsFunc(e.Contributes.FrontendAdapters, func(adapter FrontendAdapterMeta) bool {
+					return adapter.Key == s.Pairing.Adapter && adapter.SupportsPairing()
+				}) {
+					add(base+".pairing.adapter", "must name this plugin's frontend adapter with pairingPaths")
+				}
+			} else {
+				if !validSetupPairingRoute(s.Key, s.Pairing.Start) {
+					add(base+".pairing.start", "must be a route under /ether/v1/setup/<step>/")
+				}
+				if !validSetupPairingRoute(s.Key, s.Pairing.Poll) || s.Pairing.Poll == s.Pairing.Start {
+					add(base+".pairing.poll", "must be a different route under /ether/v1/setup/<step>/")
+				}
 			}
 			if s.Test != "" || s.WaitFor || s.Action != "" || s.Grant != "" || s.AppToken != "" || s.Link != "" {
 				add(base+".pairing", "cannot be combined with a test, waitFor, action, grant, appToken, or link")

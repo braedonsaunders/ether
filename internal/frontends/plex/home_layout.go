@@ -243,8 +243,8 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 	if selected != nil && !selected["home.ondeck"] {
 		return []hubSpec{cw}
 	}
-	spec := s.continueHub(ctx, pr, cwGlobal, Section{}, count)
-	episodes := spec.Items[:0]
+	spec := cw
+	episodes := make([]frontend.Title, 0, len(spec.Items))
 	for _, item := range spec.Items {
 		if item.Type == frontend.TypeEpisode {
 			episodes = append(episodes, item)

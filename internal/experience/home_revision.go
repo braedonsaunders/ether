@@ -41,6 +41,20 @@ func ReadWatchRevision(ctx context.Context, db *sql.DB, id int64, pending uint64
 	return rev, err
 }
 
+// ReadCachedRowRevision reads all of the row cache's database inputs from
+// one statement snapshot. Publication still checks policy again after build.
+func ReadCachedRowRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (int64, WatchRevision, WatchlistRevision, error) {
+	watch := WatchRevision{Pending: pending}
+	var policy int64
+	var list WatchlistRevision
+	err := db.QueryRowContext(ctx, `SELECT generation,`+watchRevisionSQL+`,`+watchlistRevisionSQL+`,
+COALESCE((SELECT revision FROM watchlist_revisions WHERE user_id=?),0),
+COALESCE((SELECT item_count FROM watchlist_revisions WHERE user_id=?),0)
+FROM viewer_policy_epoch WHERE id=1`, id, id, id, id).Scan(
+		&policy, &watch.Persisted, &list.Generation, &list.Revision, &list.Count)
+	return policy, watch, list, err
+}
+
 // ViewerRevision holds all the viewer-level inputs to Home and row visits.
 // Membership is shared by both keys. Committed playheads only refresh cards.
 type ViewerRevision struct {
@@ -55,14 +69,14 @@ type ViewerMembershipRevision struct {
 }
 
 func ReadViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64) (ViewerRevision, error) {
-	return readViewerRevision(ctx, db, id, pending, nil)
+	return readViewerRevision(ctx, db, id, pending, nil, nil)
 }
 
 // ReadPlexHomeRevision folds the two catalogue counters into the existing
 // viewer read, so a warm section response still needs one database query.
 func ReadPlexHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, gatePolicy string, sources []string, collectionID int64) (HomeRevision, error) {
 	section := sectionHubRead{gatePolicy: gatePolicy, sources: sources, collectionID: collectionID}
-	viewer, err := readViewerRevision(ctx, db, id, pending, &section)
+	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil)
 	rev := viewer.Home()
 	rev.SectionViewer, rev.SectionGatePolicy = rev.Viewer, gatePolicy
 	rev.MovieHubs, rev.ShowHubs, rev.ScopedSectionHubs = section.media[0], section.media[1], true
@@ -80,7 +94,7 @@ type sectionHubRead struct {
 	collectionHash   string
 }
 
-func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead) (ViewerRevision, error) {
+func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint64, section *sectionHubRead, layout *string) (ViewerRevision, error) {
 	rev := ViewerRevision{Watch: WatchRevision{Pending: pending}}
 	m := &rev.Membership
 	m.PendingWatch = pending
@@ -119,6 +133,17 @@ COALESCE((SELECT generation FROM viewer_policy_epoch WHERE id=1),0)`
 			dest = append(dest, &section.collectionHash)
 		}
 	}
+	if layout != nil {
+		// Fold the ordered layout signature into the membership read so a
+		// reader observes both revisions from the same statement snapshot.
+		pairs := "page || ':' || CAST(revision AS TEXT) || ','"
+		aggregate := "group_concat(" + pairs + ", '' ORDER BY page)"
+		if store.DialectOf(db) == store.Postgres {
+			aggregate = "string_agg(" + pairs + ", '' ORDER BY page)"
+		}
+		query += ",COALESCE((SELECT " + aggregate + " FROM personalize_pages),'')"
+		dest = append(dest, layout)
+	}
 	err := store.ScanRead(ctx, store.CatalogueReader(ctx, db), query, args, dest...)
 	return rev, err
 }
@@ -142,5 +167,9 @@ func (r ViewerRevision) Home() HomeRevision {
 		b = append(b, '.')
 	}
 	listing := string(strconv.AppendUint(b, m.PendingWatch, 36))
-	return HomeRevision{Viewer: listing + "." + strconv.FormatInt(r.Watch.Persisted, 36), Listing: listing, Policy: r.Policy}
+	return HomeRevision{
+		Viewer:           listing + "." + strconv.FormatInt(r.Watch.Persisted, 36),
+		ViewerVisibility: strconv.FormatInt(m.Rules, 36),
+		Listing:          listing, Policy: r.Policy,
+	}
 }

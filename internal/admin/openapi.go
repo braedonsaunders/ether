@@ -178,6 +178,39 @@ func openAPIOperation(rt route.Route, path, scope string) map[string]any {
 			operation["summary"] = "Update one settings section"
 			operation["description"] = "Omitted top-level settings keep their values. Arrays are replaced as a whole. Pass the saved mask to retain credentials with the same destination."
 		}
+	case "/api/users/local", "/api/users/invite":
+		properties := map[string]any{
+			"streamLimit":       map[string]any{"type": "integer", "minimum": 0, "description": "Zero uses the server limit."},
+			"allowedLibraries":  map[string]any{"type": "array", "items": map[string]string{"type": "integer"}, "description": "An empty list allows all libraries."},
+			"streamPreferences": map[string]any{"type": "object", "description": "The same settings as PUT /ether/api/stream-preferences/{user}, including subtitle mode and style and playback quality."},
+		}
+		required := []string{"display"}
+		if rt.Pattern == "/api/users/local" {
+			operation["summary"] = "Add a viewer with a username and password"
+			required = []string{"username", "password"}
+			properties["name"] = map[string]string{"type": "string", "description": "The viewer's name. Defaults to the username."}
+			properties["username"] = map[string]string{"type": "string"}
+			properties["password"] = map[string]any{"type": "string", "format": "password", "writeOnly": true}
+		} else {
+			operation["summary"] = "Add a viewer with an invite link"
+			operation["description"] = "The creation response includes the private invite link. Keep it out of logs."
+			properties["display"] = map[string]string{"type": "string", "description": "The viewer's name."}
+			parameters = append(parameters, map[string]any{
+				"in": "header", "name": "Idempotency-Key",
+				"description": "Optional. Send 32 random bytes as 64 hex digits. Reuse the key and body when retrying.",
+				"schema":      map[string]string{"type": "string", "pattern": "^[a-fA-F0-9]{64}$"},
+			})
+		}
+		operation["requestBody"] = map[string]any{
+			"required": true,
+			"content": map[string]any{"application/json": map[string]any{"schema": map[string]any{
+				"type": "object", "required": required, "properties": properties, "additionalProperties": false,
+			}}},
+		}
+	case "/api/users/{id}/pause":
+		operation["summary"] = "Pause viewer access and sign them out"
+	case "/api/users/{id}/resume":
+		operation["summary"] = "Resume viewer access"
 	case ownerAPISpecPath:
 		operation["summary"] = "Download the OpenAPI document"
 	}

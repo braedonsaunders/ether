@@ -36,12 +36,16 @@ func (s *Session) FailPlaybackStart() {
 
 func (s *Session) writeMediaStartError(w http.ResponseWriter, resource string, track, segment int, err error) {
 	status, message, retry := mediaStartErrorResponse(err)
+	superseded := errors.Is(err, errStartInterrupted) || errors.Is(err, errStartSuperseded)
+	if superseded {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if s.log != nil {
 		var capacity *EncoderCapacityError
 		if errors.As(err, &capacity) {
 			s.log.Warn("media encoder start refused", "resource", resource, "track", track, "segment", segment,
 				"status", status, "retryAfter", retry, "running", capacity.Running, "err", err)
-		} else if errors.Is(err, errStartInterrupted) || errors.Is(err, errStartSuperseded) {
+		} else if superseded {
 			s.log.Debug("media encoder request superseded", "resource", resource, "track", track, "segment", segment,
 				"status", status, "retryAfter", retry, "err", err)
 		} else {

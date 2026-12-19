@@ -53,6 +53,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 	if bytes.Contains(dump.Bytes(), []byte(`{"table":"plugin_catalogue_revision"`)) {
 		t.Fatal("logical backup exported a local plugin catalogue revision")
 	}
+	if bytes.Contains(dump.Bytes(), []byte(`{"table":"catalog_stats_revision"`)) {
+		t.Fatal("logical backup exported a local catalogue stats revision")
+	}
 	want := tableContents(t, src)
 	if !strings.Contains(want["catalog_show_episodes"], "10|2") || !strings.Contains(want["catalog_person_names"], "7|Ada Actor|2") {
 		t.Fatalf("fixture did not exercise the derived tables: %q %q", want["catalog_show_episodes"], want["catalog_person_names"])
@@ -67,6 +70,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			if _, err := dst.ExecContext(ctx, `UPDATE plugin_catalogue_revision SET revision=42 WHERE id=1`); err != nil {
 				t.Fatal(err)
 			}
+			sqlite := store.DialectOf(dst) == store.SQLite
+			if sqlite {
+				if _, err := dst.ExecContext(ctx, `UPDATE catalog_stats_revision SET revision=42 WHERE id=1`); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump)); err != nil {
 				t.Fatal(err)
 			}
@@ -78,6 +87,9 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 					continue
 				}
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
+					continue
+				}
+				if table == "catalog_stats_revision" {
 					continue
 				}
 				if table != "viewer_policy_epoch" && table != "livetv_channel_epoch" && table != "vault_search_gen" && got[table] != rows {
@@ -99,7 +111,10 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			if revision := got["plugin_catalogue_revision"]; revision == "" || revision == "1|42" || revision == want["plugin_catalogue_revision"] {
 				t.Errorf("restore did not publish a fresh plugin catalogue revision: %q", revision)
 			}
-			if store.DialectOf(dst) != store.Postgres {
+			if sqlite {
+				if revision := got["catalog_stats_revision"]; revision != "1|43" {
+					t.Errorf("catalogue stats revision after restore = %q, want 1|43", revision)
+				}
 				// Full-text indexes are not in dumps; the restore rebuilds them.
 				var title, alt, person, studio, franchise, virt int
 				if err := dst.QueryRowContext(ctx, `SELECT

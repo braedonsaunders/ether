@@ -1,6 +1,11 @@
 package frontend
 
-import "github.com/braedonsaunders/ether/internal/core"
+import (
+	"context"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+)
 
 // Protocol adapters use these aliases to exchange host values without importing
 // domain packages directly. Their implementations remain owned by core.
@@ -93,6 +98,19 @@ type PlaySession = core.PlaySession
 // SessionLivenessStopped identifies a playback session that is no longer reusable.
 const SessionLivenessStopped = core.SessionLivenessStopped
 
+// EffectivePauseRetention returns the paused-stream limit under the shared core
+// liveness rule (configured duration, defaulting to 30m, floored at the
+// abandoned-session window).
+func EffectivePauseRetention(configured time.Duration) time.Duration {
+	return core.EffectivePauseRetention(configured, core.AbandonedSessionTimeout)
+}
+
+// PausedPastRetention reports whether an unbroken pause starting at pausedAt
+// has passed retention at now under the shared core liveness rule.
+func PausedPastRetention(pausedAt, now time.Time, retention time.Duration) bool {
+	return core.PausedPastRetention(pausedAt, now, retention)
+}
+
 // PlaybackSourceRevision identifies the active source file for reuse of
 // derived media after the host admits another play.
 func PlaybackSourceRevision(s *PlaySession) string {
@@ -125,6 +143,8 @@ const (
 	DecisionDirectPlay = core.DecisionDirectPlay
 	DecisionRemux      = core.DecisionRemux
 	DecisionTranscode  = core.DecisionTranscode
+
+	MP4InterleaveRemuxReason = core.MP4InterleaveRemuxReason
 )
 
 func IsLastViewedSort(raw string) bool { return core.IsLastViewedSort(raw) }
@@ -273,4 +293,15 @@ type VersionIneligibleError = core.VersionIneligibleError
 // OutputGeometry returns the encoded square-pixel size at the height cap.
 func OutputGeometry(video *StreamInfo, maxHeight int) (int, int) {
 	return core.VideoOutputGeometry(video, maxHeight)
+}
+
+// WithMovieResumeCutoff applies the client's movie recency window to watch reads.
+func WithMovieResumeCutoff(ctx context.Context, since time.Time) context.Context {
+	return core.WithMovieResumeCutoff(ctx, since)
+}
+
+// WithCollectionRowPresentedMovies applies the frontend's movie presentation
+// when filtering an edited row.
+func WithCollectionRowPresentedMovies(ctx context.Context, keys map[RatingKey]bool) context.Context {
+	return core.WithCollectionRowPresentedMovies(ctx, keys)
 }

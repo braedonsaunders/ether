@@ -3,6 +3,8 @@ package catalog
 import (
 	"context"
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -50,19 +52,75 @@ func (c *Catalog) LocalLibraryTitles(ctx context.Context, f core.Filter, keys []
 // window. The caller must apply each library's viewer policy before exposing
 // the titles. Membership probes use the key-first partial index from localmedia.
 func (c *Catalog) LocalSearchMemberships(ctx context.Context, query string, sources []string, limit int) (map[string]map[core.RatingKey]float64, error) {
-	if len(sources) == 0 || limit <= 0 {
+	return c.localSearchMemberships(ctx, query, sources, limit, false)
+}
+
+// LocalMovieSearchMemberships adds stored ID matches and the trailing-year
+// retry for Vela's movie search. Neither path needs a provider lookup.
+func (c *Catalog) LocalMovieSearchMemberships(ctx context.Context, query string, sources []string, limit int) (map[string]map[core.RatingKey]float64, error) {
+	return c.localSearchMemberships(ctx, query, sources, limit, true)
+}
+
+func (c *Catalog) localSearchMemberships(ctx context.Context, query string, sources []string, limit int, movieOnly bool) (map[string]map[core.RatingKey]float64, error) {
+	if len(sources) == 0 || limit <= 0 || strings.TrimSpace(query) == "" {
 		return nil, nil
 	}
+	if movieOnly {
+		id := parseSearchTitleID(query)
+		if id.valid() || id.rejectedLink {
+			source, value := "", ""
+			switch {
+			case id.imdb != "":
+				source, value = "imdb", id.imdb
+			case id.tmdb != 0 && id.typ != core.TypeShow:
+				source, value = "tmdb", strconv.FormatInt(id.tmdb, 10)
+			default:
+				return nil, nil
+			}
+			keys, err := c.KeysByProviderID(ctx, source, value, []core.MediaType{core.TypeMovie})
+			if err != nil {
+				return nil, err
+			}
+			scores := make(map[core.RatingKey]float64, len(keys))
+			for _, key := range keys {
+				scores[key] = 1
+			}
+			return c.localSearchKeyMemberships(ctx, sources, keys, scores)
+		}
+	}
+	keys, scores, err := c.localSearchNameKeys(ctx, query, limit, movieOnly)
+	if err != nil {
+		return nil, err
+	}
+	hits, err := c.localSearchKeyMemberships(ctx, sources, keys, scores)
+	if err != nil || len(hits) > 0 || !movieOnly {
+		return hits, err
+	}
+	if title, year := searchTitleYear(query); year != 0 {
+		keys, scores, err = c.localSearchNameKeys(ctx, title, limit, true)
+		if err != nil {
+			return nil, err
+		}
+		return c.localSearchKeyMemberships(ctx, sources, keys, scores)
+	}
+	return hits, nil
+}
+
+func (c *Catalog) localSearchNameKeys(ctx context.Context, query string, limit int, movieOnly bool) ([]core.RatingKey, map[core.RatingKey]float64, error) {
 	sq := parseSearchQuery(query)
 	var keys []core.RatingKey
 	var scores map[core.RatingKey]float64
 	if c.searchIndex(ctx, !noReadWait(ctx)) != nil {
-		keys, scores, _ = c.searchKeys(sq, true, true, max(limit*3, 30), true)
+		keys, scores, _ = c.searchKeys(sq, true, !movieOnly, max(limit*3, 30), true)
 	} else {
 		// The normal cold-search fallback is shared across all libraries.
-		items, err := c.searchLiteral(ctx, query, "'movie','show'", 0, limit*2, true, true, true, false, nil, false)
+		types := "'movie','show'"
+		if movieOnly {
+			types = "'movie'"
+		}
+		items, err := c.searchLiteral(ctx, query, types, 0, limit*2, true, true, true, false, nil, false)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		scores = make(map[core.RatingKey]float64, len(items))
 		for i := range items {
@@ -70,6 +128,10 @@ func (c *Catalog) LocalSearchMemberships(ctx context.Context, query string, sour
 			scores[items[i].Key] = scoreSearchText(sq, &items[i])
 		}
 	}
+	return keys, scores, nil
+}
+
+func (c *Catalog) localSearchKeyMemberships(ctx context.Context, sources []string, keys []core.RatingKey, scores map[core.RatingKey]float64) (map[string]map[core.RatingKey]float64, error) {
 	out := make(map[string]map[core.RatingKey]float64)
 	for batch := range store.Chunks(keys, 200) {
 		args := make([]any, 0, len(batch)+len(sources))

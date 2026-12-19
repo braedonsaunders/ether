@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,6 +24,7 @@ import (
 	experiencepkg "github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
@@ -63,6 +64,7 @@ type frontendRuntime struct {
 	pollLimiter    *identity.LoginLimiter
 	stateUnsub     func()
 	artworkWait    func()
+	authReader     *sql.DB
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
@@ -132,6 +134,14 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.broker, err = a.newSessionBroker(r.events)
 	if err != nil {
 		return nil, err
+	}
+	if a.sqliteMonitor != nil {
+		reader, err := store.OpenSQLiteReader(filepath.Join(a.opts.DataDir, "ether.db"), 4)
+		if err != nil {
+			return nil, fmt.Errorf("open credential reader: %w", err)
+		}
+		r.authReader = reader
+		grants.SetAuthenticationReader(reader)
 	}
 	r.stateUnsub = subscribeSessionState(a.state, r.events, func(err error) { a.log.Warn("user data event publication failed", "err", err) })
 	compact, err := compactids.New(a.db)
@@ -325,8 +335,8 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			}
 		}
 		lazy, lazyErr := sessions.NewLazyStreams(a.db, r.broker, id, grants, time.Hour, func(req *http.Request) bool { ip, ok := a.frontendClientIP(req); return !ok || !a.playbackLAN(ip) })
-		if id == "stremio" && lazyErr == nil {
-			lazyErr = sessions.EnableLazyDirectTickets(lazy, a.cfg.DerivedKey("ether-lazy-direct-ticket-v1"))
+		if (id == "stremio" || id == "m3u" || id == "xtream") && lazyErr == nil {
+			lazyErr = sessions.EnableStatelessLazyLinks(lazy, a.cfg.DerivedKey("ether-lazy-direct-ticket-v1"))
 			if lazyErr != nil {
 				lazy = nil
 			}
@@ -518,6 +528,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		}, TitleEditor: a, AudioOrder: trackprefs.AudioOrder, PickAudio: experiencepkg.PickAudio, PersonalHomes: a.personalHomeDisk(), CacheDir: a.frontendCacheDir(id), ClientsDir: a.frontendClientsDir(), ClientsDirReadOnly: a.clientsDirReadOnly()}
 	})
 	r.control = newFrontendControl(r.registry, a.cfg)
+	r.control.listeners.ephemeralPorts = a.opts.fixtureEphemeralFrontendPorts
 	r.control.db = a.db
 	r.control.plexViewer = a.users.PolicyUser
 	r.control.portChanged = func() {
@@ -871,24 +882,43 @@ func (r *frontendRuntime) close() {
 	}
 	r.closed = true
 	r.mu.Unlock()
+	if r.app != nil && r.app.stats != nil {
+		r.app.stats.BeginShutdown()
+	}
+	r.plex.PreservePlaybackForShutdown()
 	r.stop()
 	if r.cancel != nil {
 		r.cancel()
 	}
+	// Keep the joins ahead of database close even if a frontend ignores
+	// cancellation. The executable shutdown watchdog bounds each stage.
+	stop := func(_ string, _ string, fn func()) func() { return fn }
+	if r.app != nil {
+		stop = r.app.shutdownCloser
+	}
 	if r.control != nil && r.control.listeners != nil {
-		_ = r.control.listeners.close(context.Background())
+		stop("frontend listeners and mount workers", "clients", func() {
+			_ = r.control.listeners.close(context.Background())
+		})()
 	}
 	if r.stateUnsub != nil {
 		r.stateUnsub()
 	}
 	if r.broker != nil {
-		r.broker.Close(context.Background())
+		stop("playback broker and sessions", "plays", func() {
+			r.broker.Close(context.Background())
+		})()
 	}
 	if r.artworkWait != nil {
-		r.artworkWait()
+		stop("frontend artwork workers", "clients", r.artworkWait)()
 	}
 	if r.registry != nil {
-		_ = r.registry.Shutdown(context.Background())
+		stop("frontend protocol workers", "clients", func() {
+			_ = r.registry.Shutdown(context.Background())
+		})()
+	}
+	if r.authReader != nil {
+		_ = r.authReader.Close()
 	}
 	if r.app != nil {
 		r.app.closePlexAccountServices()
@@ -1036,6 +1066,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 	}
 	if a.personalize != nil {
 		f.Layout = a.personalize.LayoutVersion()
+		f.LayoutSettings = a.personalize.HomeLayoutSettingsVersion()
 	}
 	if a.libraries != nil {
 		f.Libraries = a.libraries.Generation()

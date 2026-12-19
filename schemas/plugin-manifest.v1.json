@@ -3,6 +3,9 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A Stremio add-on manifest plus the ether block. This schema mirrors the rules enforced by internal/plugins Manifest.Validate; the Go validator is authoritative.",
   "properties": {
+    "adult": {
+      "type": "boolean"
+    },
     "background": {
       "type": "string"
     },
@@ -2179,8 +2182,16 @@
                     "properties": {
                       "pairing": {
                         "additionalProperties": false,
-                        "description": "Shows a code and QR code and polls until the device pairs. Both routes belong to this setup step.",
+                        "description": "Use Ether pairing for a frontend adapter with pairingPaths, or declare both plugin-issued routes.",
+                        "oneOf": [
+                          { "required": ["adapter"], "not": { "anyOf": [{ "required": ["start"] }, { "required": ["poll"] }] } },
+                          { "required": ["start", "poll"], "not": { "required": ["adapter"] } }
+                        ],
                         "properties": {
+                          "adapter": {
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                            "type": "string"
+                          },
                           "poll": {
                             "pattern": "^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
                             "type": "string"
@@ -2190,10 +2201,6 @@
                             "type": "string"
                           }
                         },
-                        "required": [
-                          "start",
-                          "poll"
-                        ],
                         "type": "object"
                       }
                     },
@@ -2294,10 +2301,20 @@
                   "type": "boolean"
                 },
                 "limits": true,
+                "scope": {
+                  "description": "Offer the source to its own library or to shared searches. Own scope requires a content plugin with a source search.",
+                  "enum": ["own", "shared"],
+                  "default": "shared"
+                },
                 "search": {
                   "additionalProperties": false,
                   "description": "Opt a stream_source plugin in to category searches (GET /ether/search). Ether routes an indexer_search with a category only to source plugins that declared one of the requested Newznab categories; a top category (3000) covers its subcategories (3010, 3040). Answers use the stream route's shape: lazy releases are listed on GET /ether/files/{id} and opened on GET /ether/open/{id}?file=\u0026fileIndex=; the bytes stream as a Range source on the plugin's permissions.network hosts.",
                   "properties": {
+                    "background": {
+                      "default": false,
+                      "description": "Let Ether send scheduled and warm-up category searches. The plugin's search limits and Ether's request spacing still apply.",
+                      "type": "boolean"
+                    },
                     "categories": {
                       "items": {
                         "maximum": 8999,
@@ -2478,7 +2495,7 @@
               "type": "array"
             },
             "sources": {
-              "description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver capability.",
+              "description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver or stream_source capability.",
               "enum": [
                 "none",
                 "search",

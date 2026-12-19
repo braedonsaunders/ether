@@ -152,6 +152,29 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 		locks[path] = lock
 		return nil
 	}
+	if raw, set := os.LookupEnv("ETHER_PLUGIN_MARKETPLACES"); set {
+		var list []Marketplace
+		if err := json.Unmarshal([]byte(raw), &list); err != nil || list == nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_MARKETPLACES: expected a JSON list of marketplaces")
+		}
+		list, err := NormalizeMarketplaces(list)
+		if err != nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_MARKETPLACES: %w", err)
+		}
+		if err := add("plugins.marketplaces", "ETHER_PLUGIN_MARKETPLACES", list); err != nil {
+			return nil, err
+		}
+	}
+	if raw, set := os.LookupEnv("ETHER_PLUGIN_SHOW_ADULT_CONTENT"); set {
+		value, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_SHOW_ADULT_CONTENT: expected true or false")
+		}
+		if err := add("plugins.showAdultContent", "ETHER_PLUGIN_SHOW_ADULT_CONTENT", value); err != nil {
+			return nil, err
+		}
+	}
+
 	if files, set, _ := EnvSpikeLocalFiles(); set {
 		// An invalid optional override locks an empty list. Startup reports
 		// the parse error and keeps the normal library active.

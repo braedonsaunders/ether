@@ -109,6 +109,15 @@ func TestCollectionGridPagingInvariant(t *testing.T) {
 		t.Fatalf("alias shifted: %+v", alias)
 	}
 	f.srv.setTestPolicy(collectionGridPolicy{key: core.MovieKey(40020)})
+	firstRestricted := get(path, 0, 2)
+	if firstRestricted.TotalSize == nil || *firstRestricted.TotalSize != len(expected)-1 || firstRestricted.Size != 2 {
+		t.Fatalf("restriction outside the window did not reduce the total: %+v", firstRestricted)
+	}
+	removed := slices.Index(expected, core.MovieKey(40020).String())
+	continued := get(path, removed, 2)
+	if continued.Size != 2 || continued.Metadata[0].RatingKey != expected[removed+1] {
+		t.Fatalf("restriction did not shift the page boundary: %+v", continued)
+	}
 	restricted := get(path, 0, 100)
 	if restricted.TotalSize == nil || *restricted.TotalSize != len(expected)-1 {
 		t.Fatalf("authorization not applied before count: %+v", restricted)

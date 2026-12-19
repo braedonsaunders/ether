@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/semaphore"
 )
 
 // TestPostgresEnv names the environment variable that points package tests
@@ -76,7 +78,11 @@ func OpenTest(t TB) *sql.DB {
 	if err != nil {
 		t.Fatalf("store: open test database: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			slog.Default().Warn("close test database", "err", err)
+		}
+	})
 	return db
 }
 
@@ -113,55 +119,41 @@ END $$;`
 	}
 	conf.RuntimeParams["search_path"] = schema
 	conf.RuntimeParams["application_name"] = "ether-test"
-	drop := func() error {
-		dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		release, err := acquireSchemaWork(dctx, schemaDrops)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return adminExec(dctx, cfg, `SET lock_timeout = '5s'; DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-	}
+	drop := func() error { return dropTestSchema(context.Background(), cfg, schema) }
 	db := sql.OpenDB(newPGConnector(conf, drop))
 	// Keep the footprint small: tests that never Close their DB must not
 	// exhaust the server's connections, so idle ones are reaped quickly.
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxIdleTime(2 * time.Second)
-	release, err := acquireSchemaWork(ctx, schemaMigrations)
-	if err != nil {
-		db.Close()
-		return nil, err
+	if err := schemaWork.Acquire(ctx, 1); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	err = preparePostgres(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
-	release()
+	schemaWork.Release(1)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
 	return db, nil
 }
 
-// A test schema holds about two thousand relations, indexes and types, and
-// DROP SCHEMA ... CASCADE locks all of them in one transaction. The server's
-// shared lock table (max_locks_per_transaction × max_connections, 6400 slots
-// by default) runs out when parallel tests drop and migrate schemas together:
-// "out of shared memory" (SQLSTATE 53200). Drops take about 0.1 s, so they
-// run one at a time; migrations hold far fewer locks and only lose parallelism
-// beyond four.
-var (
-	schemaDrops      = make(chan struct{}, 1)
-	schemaMigrations = make(chan struct{}, 4)
-)
+// Fresh migrations hold their DDL locks until commit, and DROP SCHEMA CASCADE
+// locks the entire fixture. Budget both against the same shared lock table:
+// allow two migrations or one exclusive drop in this test process.
+const schemaMigrationSlots = 2
 
-func acquireSchemaWork(ctx context.Context, slots chan struct{}) (func(), error) {
-	select {
-	case slots <- struct{}{}:
-		return func() { <-slots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+var schemaWork = semaphore.NewWeighted(schemaMigrationSlots)
+
+func dropTestSchema(ctx context.Context, cfg *pgx.ConnConfig, schema string) error {
+	// Queue outside the DDL timeout so a burst of test cleanups still drops
+	// every schema. A queued drop also stops new migrations from barging in.
+	if err := schemaWork.Acquire(ctx, schemaMigrationSlots); err != nil {
+		return err
 	}
+	defer schemaWork.Release(schemaMigrationSlots)
+	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return adminExec(dctx, cfg, `SET lock_timeout = '5s'; DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
 }
 
 func adminExec(ctx context.Context, cfg *pgx.ConnConfig, sql string) error {
@@ -202,6 +194,8 @@ func sweepTestSchemas(ctx context.Context, cfg *pgx.ConnConfig) {
 	}
 	rows.Close()
 	for _, name := range stale {
-		_, _ = conn.Exec(ctx, `SET lock_timeout = '2s'; DROP SCHEMA IF EXISTS `+pgx.Identifier{name}.Sanitize()+` CASCADE`)
+		if err := dropTestSchema(ctx, cfg, name); err != nil {
+			slog.Default().Warn("drop stale test schema", "schema", name, "err", err)
+		}
 	}
 }

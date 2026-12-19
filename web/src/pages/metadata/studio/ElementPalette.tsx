@@ -104,6 +104,13 @@ function BuiltinGlyph({ id }: { id: BuiltinLayerId }) {
           />
         </MiniPosterFrame>
       );
+    case "network":
+      return (
+        <MiniPosterFrame>
+          <rect x="7" y="7" width="14" height="9" rx="2" fill="currentColor" fillOpacity="0.25" />
+          <path d="M10 13 V10 L14 13 V10 M16 10 H18 V13 H16 Z" fill="none" stroke="currentColor" />
+        </MiniPosterFrame>
+      );
     case "logo":
       return (
         <MiniPosterFrame>
@@ -274,6 +281,7 @@ export function ElementPalette({
     { id: "marks", label: t("Quality mark") },
     { id: "age", label: t("Age rating") },
     { id: "logo", label: t("Clearlogo") },
+    { id: "network", label: t("Network") },
     { id: "vignette", label: t("Vignette") },
   ];
 

@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
@@ -255,7 +256,9 @@ func (p *pool) dialOptions(attempt *dialAttempt) DialOptions {
 	if dial != nil {
 		dial = p.boundedDial(dial)
 	} else {
-		dial = p.addrs.dialContext
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return egress.DialUsenet(ctx, network, addr, p.addrs.dialContext, p.boundedDial)
+		}
 	}
 	opts := DialOptions{
 		Host:            p.cfg.Host,

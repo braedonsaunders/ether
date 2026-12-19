@@ -34,7 +34,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend/kit/contentcoding"
@@ -42,6 +41,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/snapshotfile"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 )
 
 const (
@@ -163,7 +163,7 @@ type Store struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
-	busy   atomic.Int64
+	busy   lifecycle.Activity
 	// spec runs one speculative build or compression at a time.
 	spec chan struct{}
 	// builds bounds every encoding build, foreground included.
@@ -217,7 +217,7 @@ func (s *Store) Busy() int {
 	if s == nil {
 		return 0
 	}
-	return int(s.busy.Load())
+	return s.busy.Busy()
 }
 
 // Go runs fn behind a response, counted in Busy and stopped by Close.
@@ -227,12 +227,12 @@ func (s *Store) Go(fn func(context.Context)) {
 		s.mu.Unlock()
 		return
 	}
-	s.busy.Add(1)
+	s.busy.Add()
 	s.wg.Add(1)
 	s.mu.Unlock()
 	go func() {
 		defer s.wg.Done()
-		defer s.busy.Add(-1)
+		defer s.busy.Done()
 		ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
 		defer cancel()
 		fn(reqmemo.With(ctx))
@@ -426,7 +426,7 @@ func (s *Store) registerLocked(req Request, speculative bool) *Entry {
 		refs: 2, renewed: map[string]time.Time{},
 	}
 	s.building[req.Slot] = e
-	s.busy.Add(1)
+	s.busy.Add()
 	s.wg.Add(1)
 	s.reserved++
 	ctx, cancel := context.WithTimeout(s.ctx, buildLimit)
@@ -502,7 +502,7 @@ func (s *Store) encode(ctx context.Context, e *Entry, speculative bool) (err err
 
 func (s *Store) run(ctx context.Context, cancel context.CancelFunc, e *Entry, speculative bool) {
 	defer s.wg.Done()
-	defer s.busy.Add(-1)
+	defer s.busy.Done()
 	defer func() {
 		s.mu.Lock()
 		s.reserved--
@@ -992,4 +992,12 @@ func (s *Store) retireBroken(e *Entry) {
 
 func acceptsGzip(fields ...string) bool {
 	return contentcoding.Quality(fields, "gzip", "x-gzip") > 0
+}
+
+// Idle signals when the export store's currently admitted work drains.
+func (s *Store) Idle() <-chan struct{} {
+	if s == nil {
+		return nil
+	}
+	return s.busy.Idle()
 }

@@ -29,17 +29,21 @@ import { t } from "../../../i18n";
 import { useLocale } from "../../../i18n/react";
 import { searchSelectLabels } from "../../../i18n/appkit-labels";
 import {
+  DEFAULT_STATUS_FRAME,
   inferOverlaysEnabled,
   normalizeOverlays,
-  type AgeStyle,
+  type AgeStyleCard,
   type ArtworkExplanation,
   type ArtworkMode,
   type CanvasShapeKind,
   type CanvasTextBackdrop,
   type LogoSize,
+  type NetworkLogoColor,
+  type RibbonContent,
   type Overlays,
   type QualityStyle,
   type RatingLayout,
+  type StatusFrame,
   type RatingPalette,
   type RibbonFinish,
   type RibbonShape,
@@ -147,6 +151,7 @@ function SegmentedToggle<T extends string>({
 
 function VisualCardGrid<T extends string>({
   label,
+  groupLabel,
   value,
   columns = 2,
   options,
@@ -154,9 +159,10 @@ function VisualCardGrid<T extends string>({
   onChange,
 }: {
   label: string;
-  value: T;
+  value: T | undefined;
+  groupLabel?: string;
   columns?: 2 | 3;
-  options: ReadonlyArray<{ value: T; label: string; preview: ReactNode }>;
+  options: ReadonlyArray<{ value: T; label: string; title?: string; preview: ReactNode }>;
   disabled?: boolean;
   onChange: (value: T) => void;
 }) {
@@ -165,7 +171,7 @@ function VisualCardGrid<T extends string>({
       <span className="block text-[11px] font-medium text-fg-muted">{label}</span>
       <div
         role="radiogroup"
-        aria-label={label}
+        aria-label={groupLabel ?? label}
         className={cn("grid gap-1.5", columns === 3 ? "grid-cols-3" : "grid-cols-2")}
       >
         {options.map((opt) => {
@@ -176,6 +182,7 @@ function VisualCardGrid<T extends string>({
               type="button"
               role="radio"
               aria-checked={active}
+              title={opt.title}
               disabled={disabled}
               onClick={() => {
                 if (opt.value !== value) onChange(opt.value);
@@ -217,6 +224,36 @@ function MiniCardCanvas({ children }: { children: ReactNode }) {
       />
       {children}
     </svg>
+  );
+}
+
+function NetworkLogoPreview({ style }: { style: NetworkLogoColor | "frosted" | "filled" }) {
+  return (
+    <div
+      aria-hidden="true"
+      className={cn(
+        "flex h-7 w-12 items-center justify-center rounded",
+        style === "black" ? "bg-[#e8e4dc]" : "bg-[#27374c]",
+        style === "auto" && "bg-gradient-to-r from-[#27374c] from-50% to-[#e8e4dc] to-50%",
+      )}
+    >
+      <span
+        className={cn(
+          "flex h-4 w-8 items-center justify-center rounded",
+          style === "frosted" && "bg-white/25 ring-1 ring-white/40",
+          style === "filled" && "bg-[#d4a574]",
+        )}
+      >
+        <span
+          className={cn(
+            "h-2 w-5 rounded-full bg-white",
+            style === "original" && "bg-[#56c9af]",
+            (style === "black" || style === "filled") && "bg-[#0d141c]",
+            style === "auto" && "bg-gradient-to-r from-white from-50% to-[#0d141c] to-50%",
+          )}
+        />
+      </span>
+    </div>
   );
 }
 
@@ -275,52 +312,11 @@ function QualityStylePreview({ style }: { style: Exclude<QualityStyle, "" | "off
   );
 }
 
-function AgeStylePreview({ style }: { style: Exclude<AgeStyle, ""> }) {
+function AgeStylePreview({ src }: { src?: string }) {
   return (
-    <MiniCardCanvas>
-      {style === "shield" ? (
-        <path
-          d="M22 6 L29 8.5 V15 C29 19 25.8 22 22 23.5 C18.2 22 15 19 15 15 V8.5 Z"
-          fill="#d4a574"
-          fillOpacity="0.25"
-          stroke="#d4a574"
-          strokeWidth="1.5"
-        />
-      ) : style === "pill" ? (
-        <rect
-          x="11"
-          y="10"
-          width="22"
-          height="10"
-          rx="5"
-          fill="#d4a574"
-          fillOpacity="0.25"
-          stroke="#d4a574"
-          strokeWidth="1.4"
-        />
-      ) : (
-        <>
-          <rect
-            x="12"
-            y="13"
-            width="20"
-            height="3.5"
-            rx="1.75"
-            fill="currentColor"
-            fillOpacity="0.85"
-          />
-          <line
-            x1="15"
-            y1="20"
-            x2="29"
-            y2="20"
-            stroke="#d4a574"
-            strokeWidth="1.4"
-            strokeLinecap="round"
-          />
-        </>
-      )}
-    </MiniCardCanvas>
+    <span className="flex h-9 w-full items-center justify-center">
+      {src ? <img src={src} alt="" className="max-h-full max-w-full object-contain" /> : null}
+    </span>
   );
 }
 
@@ -357,6 +353,16 @@ function RatingLayoutPreview({ layout }: { layout: Exclude<RatingLayout, "" | "o
             fill="currentColor"
             fillOpacity="0.45"
           />
+        </>
+      ) : layout === "info_strip" ? (
+        <>
+          <rect x="1" y="18" width="42" height="11" rx="3" fill="#080a10" fillOpacity="0.8" />
+          {[7, 21, 35].map((x, index) => (
+            <g key={x}>
+              <circle cx={x} cy="24" r="1.7" fill={["#6de8ad", "#e76153", "#ffd76c"][index]} />
+              <rect x={x + 2.6} y="23.2" width="5" height="1.6" rx="0.8" fill="#fff" />
+            </g>
+          ))}
         </>
       ) : layout === "score_bar" ? (
         <>
@@ -617,6 +623,7 @@ export function PosterInspector({
   settings,
   selectedId,
   measuredLayers,
+  ageStylePreviews,
   liveTransform,
   explanation,
   explanationLoading,
@@ -648,6 +655,81 @@ export function PosterInspector({
     next.enabled = inferOverlaysEnabled(next);
     onChange(next);
   };
+
+  const statusFrame = settings.statusFrame ?? { ...DEFAULT_STATUS_FRAME, enabled: false };
+  const editFrame = (patch: Partial<StatusFrame>) =>
+    commitPatch({ statusFrame: { ...statusFrame, ...patch } });
+  const hasAgeMarks =
+    settings.quality &&
+    (settings.qualityStyle === "age_only" || settings.qualityStyle === "quality_age");
+  const standaloneAge = settings.canvas?.objects?.age;
+  const hasVisibleStandaloneAge = Boolean(standaloneAge && !standaloneAge.hidden);
+  const ageStyleControl = (
+    <VisualCardGrid<AgeStyleCard>
+      label={t("Style")}
+      groupLabel={t("Show the age rating as")}
+      columns={3}
+      disabled={disabled}
+      value={
+        settings.ageRatingFormat === "badge"
+          ? "official"
+          : settings.ageRatingFormat === "number" || settings.ageRatingFormat === "check"
+            ? settings.ageRatingFormat
+            : settings.ageStyle || undefined
+      }
+      options={[
+        {
+          value: "official",
+          label: t("Official mark"),
+          title: t("Badge"),
+          preview: <AgeStylePreview src={ageStylePreviews?.official} />,
+        },
+        {
+          value: "shield",
+          label: t("Shield"),
+          preview: <AgeStylePreview src={ageStylePreviews?.shield} />,
+        },
+        {
+          value: "pill",
+          label: t("Pill"),
+          preview: <AgeStylePreview src={ageStylePreviews?.pill} />,
+        },
+        {
+          value: "minimal",
+          label: t("Minimal"),
+          preview: <AgeStylePreview src={ageStylePreviews?.minimal} />,
+        },
+        {
+          value: "number",
+          label: t("Number"),
+          title: t("Age number"),
+          preview: <AgeStylePreview src={ageStylePreviews?.number} />,
+        },
+        {
+          value: "check",
+          label: t("Number ✓"),
+          title: t("Age with check mark"),
+          preview: <AgeStylePreview src={ageStylePreviews?.check} />,
+        },
+      ]}
+      onChange={(style) => {
+        if (style === "official" || style === "number" || style === "check") {
+          commitPatch({ ageRatingFormat: style === "official" ? "badge" : style, ageStyle: "" });
+        } else {
+          commitPatch({ ageRatingFormat: "text", ageStyle: style });
+        }
+      }}
+    />
+  );
+  const ageShieldFallback =
+    settings.ageRating &&
+    settings.ageRatingFormat === "badge" &&
+    !selectedLayer?.hidden &&
+    measuredSelected?.ageShieldFallback ? (
+      <p className="rounded-md border border-border/70 bg-bg-subtle/70 px-2.5 py-1.5 text-[11px] text-fg">
+        {t("The official mark is unavailable, so the poster uses a shield.")}
+      </p>
+    ) : null;
 
   if (selectedId && selectedLayer) {
     const isCustom = !isBuiltinLayerId(selectedId);
@@ -851,6 +933,18 @@ export function PosterInspector({
                 onChange={(ribbonFinish) => commitPatch({ ribbonFinish })}
               />
 
+              <SegmentedToggle<Exclude<RibbonContent, "">>
+                label={t("Ribbon content")}
+                disabled={disabled}
+                value={settings.ribbonContent || "text"}
+                options={[
+                  { value: "text", label: t("Text") },
+                  { value: "network", label: t("Network logo") },
+                  { value: "network_and_label", label: t("Logo and text") },
+                ]}
+                onChange={(ribbonContent) => commitPatch({ ribbonContent })}
+              />
+
               <div className="space-y-1.5">
                 <label
                   htmlFor="inspector-ribbon-trigger"
@@ -872,11 +966,18 @@ export function PosterInspector({
                     { value: "quality", label: t("4K / HDR") },
                     { value: "collection", label: t("Collection") },
                     { value: "custom", label: t("Custom text") },
+                    { value: "status", label: t("Show status") },
                   ]}
                   onChange={(v) => commitPatch({ ribbonTrigger: v as RibbonTrigger })}
                   {...searchSelectLabels()}
                 />
               </div>
+
+              {settings.ribbonTrigger === "status" && settings.ribbonContent !== "network" ? (
+                <p className="text-[11px] text-fg-muted">
+                  {[t("Returning"), t("Ended"), t("Canceled"), t("In production")].join(" · ")}
+                </p>
+              ) : null}
 
               {settings.ribbonTrigger === "custom" ? (
                 <div className="space-y-1.5">
@@ -899,7 +1000,7 @@ export function PosterInspector({
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-fg-muted">{t("Ribbon color")}</span>
-                  {settings.ribbonColor ? (
+                  {settings.ribbonColor && settings.ribbonColor !== "auto" ? (
                     <Button
                       type="button"
                       variant="ghost"
@@ -908,7 +1009,9 @@ export function PosterInspector({
                       className="h-6 px-1.5 text-[11px]"
                       onClick={() => {
                         setRibbonColorResetTick((n) => n + 1);
-                        commitPatch({ ribbonColor: "" });
+                        commitPatch({
+                          ribbonColor: settings.ribbonTrigger === "status" ? "auto" : "",
+                        });
                       }}
                     >
                       {t("Auto")}
@@ -918,8 +1021,16 @@ export function PosterInspector({
                 <div className={cn("flex", disabled && "pointer-events-none opacity-55")}>
                   <ColorPicker
                     key={`ribbon-color-${ribbonColorResetTick}`}
-                    label={settings.ribbonColor || t("Auto")}
-                    value={settings.ribbonColor || settings.accent || "#d4a574"}
+                    label={
+                      settings.ribbonColor === "auto"
+                        ? t("Auto")
+                        : settings.ribbonColor || t("Auto")
+                    }
+                    value={
+                      settings.ribbonColor === "auto"
+                        ? settings.accent
+                        : settings.ribbonColor || settings.accent
+                    }
                     swatches={RIBBON_SWATCHES}
                     onChange={(ribbonColor) => commitPatch({ ribbonColor })}
                   />
@@ -930,6 +1041,63 @@ export function PosterInspector({
                 explanation={explanation}
                 loading={explanationLoading}
                 layerKey="status"
+              />
+            </>
+          ) : null}
+
+          {selectedLayer.kind === "network" ? (
+            <>
+              <VisualCardGrid<NetworkLogoColor>
+                label={t("Logo color")}
+                value={settings.canvas?.networkColor || "original"}
+                disabled={disabled}
+                options={[
+                  {
+                    value: "original",
+                    label: t("Original"),
+                    preview: <NetworkLogoPreview style="original" />,
+                  },
+                  {
+                    value: "white",
+                    label: t("White"),
+                    preview: <NetworkLogoPreview style="white" />,
+                  },
+                  {
+                    value: "black",
+                    label: t("Black"),
+                    preview: <NetworkLogoPreview style="black" />,
+                  },
+                  { value: "auto", label: t("Auto"), preview: <NetworkLogoPreview style="auto" /> },
+                ]}
+                onChange={(networkColor) =>
+                  commitPatch({ canvas: { ...settings.canvas, networkColor } })
+                }
+              />
+              <VisualCardGrid<Exclude<CanvasTextBackdrop, "">>
+                label={t("Backing")}
+                columns={3}
+                value={settings.canvas?.networkBackdrop || "none"}
+                disabled={disabled}
+                options={[
+                  {
+                    value: "none",
+                    label: t("None"),
+                    preview: <NetworkLogoPreview style="white" />,
+                  },
+                  {
+                    value: "frosted",
+                    label: t("Frosted"),
+                    preview: <NetworkLogoPreview style="frosted" />,
+                  },
+                  {
+                    value: "filled",
+                    label: t("Filled plate"),
+                    preview: <NetworkLogoPreview style="filled" />,
+                  },
+                ]}
+                onChange={(networkBackdrop) =>
+                  commitPatch({ canvas: { ...settings.canvas, networkBackdrop } })
+                }
               />
             </>
           ) : null}
@@ -977,6 +1145,8 @@ export function PosterInspector({
                 onChange={(qualityStyle) => commitPatch({ quality: true, qualityStyle })}
               />
 
+              {hasAgeMarks && !hasVisibleStandaloneAge ? ageStyleControl : null}
+              {ageShieldFallback}
               <LayerEvidence
                 explanation={explanation}
                 loading={explanationLoading}
@@ -987,26 +1157,7 @@ export function PosterInspector({
 
           {selectedLayer.kind === "age" ? (
             <>
-              <VisualCardGrid<Exclude<AgeStyle, "">>
-                label={t("Style")}
-                columns={3}
-                disabled={disabled}
-                value={settings.ageStyle || "shield"}
-                options={[
-                  {
-                    value: "shield",
-                    label: t("Shield"),
-                    preview: <AgeStylePreview style="shield" />,
-                  },
-                  { value: "pill", label: t("Pill"), preview: <AgeStylePreview style="pill" /> },
-                  {
-                    value: "minimal",
-                    label: t("Minimal"),
-                    preview: <AgeStylePreview style="minimal" />,
-                  },
-                ]}
-                onChange={(ageStyle) => commitPatch({ ageStyle })}
-              />
+              {ageStyleControl}
               <SwitchRow
                 id="inspector-age-rating"
                 label={t("Show content rating")}
@@ -1014,6 +1165,7 @@ export function PosterInspector({
                 disabled={disabled}
                 onChange={(ageRating) => commitPatch({ ageRating })}
               />
+              {ageShieldFallback}
             </>
           ) : null}
 
@@ -1048,6 +1200,11 @@ export function PosterInspector({
                     value: "minimalist",
                     label: t("Minimalist"),
                     preview: <RatingLayoutPreview layout="minimalist" />,
+                  },
+                  {
+                    value: "info_strip",
+                    label: t("Soft info strip"),
+                    preview: <RatingLayoutPreview layout="info_strip" />,
                   },
                   {
                     value: "clean",
@@ -1502,7 +1659,7 @@ export function PosterInspector({
             </div>
             <div className="grid grid-cols-2 gap-2">
               <ScrubNumber
-                label={t("Scale")}
+                label={selectedLayer.kind === "network" ? t("Size") : t("Scale")}
                 value={Math.round(currentScale * 100)}
                 min={30}
                 max={300}
@@ -1620,6 +1777,7 @@ export function PosterInspector({
             disabled={disabled}
             onChange={(ageRating) => commitPatch({ ageRating })}
           />
+          {!hasVisibleStandaloneAge && !hasAgeMarks ? ageStyleControl : null}
           <SwitchRow
             id="overview-episode-badges"
             label={t("Badges on episodes")}
@@ -1642,6 +1800,73 @@ export function PosterInspector({
             onChange={(localize) => commitPatch({ localize })}
           />
         </div>
+      </InspectorSection>
+
+      <InspectorSection title={t("Release frame")} open={statusFrame.enabled}>
+        <SwitchRow
+          id="release-frame"
+          label={t("Show release frame")}
+          checked={statusFrame.enabled}
+          disabled={disabled}
+          onChange={(enabled) => editFrame({ enabled })}
+        />
+        {statusFrame.enabled ? (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 gap-2">
+              <ScrubNumber
+                label={t("Border thickness")}
+                min={2}
+                max={24}
+                value={statusFrame.thickness}
+                disabled={disabled}
+                onChange={(thickness) => editFrame({ thickness: Math.round(thickness) })}
+              />
+              <ScrubNumber
+                label={t("Corner roundness")}
+                min={0}
+                max={48}
+                value={statusFrame.radius}
+                disabled={disabled}
+                onChange={(radius) => editFrame({ radius: Math.round(radius) })}
+              />
+            </div>
+            <SwitchRow
+              id="release-frame-shadow"
+              label={t("Inner shadow")}
+              checked={statusFrame.shadow}
+              disabled={disabled}
+              onChange={(shadow) => editFrame({ shadow })}
+            />
+            <SegmentedToggle<StatusFrame["banner"]>
+              label={t("Banner edge")}
+              disabled={disabled}
+              value={statusFrame.banner}
+              onChange={(banner) => editFrame({ banner })}
+              options={[
+                { value: "top", label: t("Top") },
+                { value: "bottom", label: t("Bottom") },
+              ]}
+            />
+            <fieldset disabled={disabled} className="grid grid-cols-2 gap-2">
+              {(
+                [
+                  ["coming", t("Coming soon"), "#C62542"],
+                  ["expected", t("Expected release"), "#C62542"],
+                  ["waiting", t("Not available yet"), "#7738A3"],
+                  ["new", t("Newly added"), "#116C57"],
+                ] as const
+              ).map(([key, label, fallback]) => (
+                <ColorPicker
+                  key={key}
+                  label={label}
+                  value={statusFrame[key] || fallback}
+                  swatches={[fallback, "#C62542", "#7738A3", "#116C57", "#235C97", "#A44816"]}
+                  onChange={(color) => editFrame({ [key]: color })}
+                />
+              ))}
+            </fieldset>
+          </div>
+        ) : null}
       </InspectorSection>
 
       <InspectorSection title={t("Rating sources")} open={false}>

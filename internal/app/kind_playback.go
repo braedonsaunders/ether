@@ -354,6 +354,13 @@ func (k *kindMediaSource) VerifiedPluginAudio() *core.MediaInfo {
 	return nil
 }
 
+func (k *kindMediaSource) ProbePluginFLAC(ctx context.Context) *core.MediaInfo {
+	if src, ok := k.media.ReaderAt.(kindstream.ByteSource); ok {
+		return kindstream.ProbePluginFLAC(ctx, src, k.media.Duration)
+	}
+	return nil
+}
+
 func (k *kindMediaSource) ReadAt(p []byte, off int64) (int, error) { return k.media.ReadAt(p, off) }
 func (k *kindMediaSource) ReadAtContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if cr, ok := k.inner.(core.ContextReaderAt); ok {

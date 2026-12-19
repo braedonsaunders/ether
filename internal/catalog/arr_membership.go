@@ -156,9 +156,8 @@ func (c *Catalog) ArrLibraryDownloadedMany(ctx context.Context, keys []core.Rati
 	if len(keys) == 0 {
 		return out, nil
 	}
-	filter, args := c.keyMembership("t.key", false, keys)
-	rows, err := c.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+filter+" AND t.adult=0 AND (EXISTS "+
-		c.arrDownloadMatchSQL("")+" OR EXISTS "+localLibraryMatchSQL("")+")", args...)
+	predicate := "t.adult=0 AND (EXISTS " + c.arrDownloadMatchSQL("") + " OR EXISTS " + localLibraryMatchSQL("") + ")"
+	rows, err := c.db.QueryContext(ctx, keyedTitleRows(c.db, "t.key", "", predicate), ratingKeyJSON(keys))
 	if err != nil {
 		return nil, err
 	}

@@ -115,6 +115,9 @@ func (m *Manager) startTrackProbe(parent context.Context, g *generation) {
 			info.Duration, info.DurationEstimated = g.info.Duration, false
 		}
 		info.Keyframes, info.KeyframesSource = g.info.Keyframes, g.info.KeyframesSource
+		if info.StartupMedia.End <= info.StartupMedia.Start {
+			info.StartupMedia = g.info.StartupMedia
+		}
 		g.info = core.CloneMediaInfo(*info)
 		g.mu.Unlock()
 		m.persistReleaseProbe(ctx, g.res.Release, g.res.NZB, *info)

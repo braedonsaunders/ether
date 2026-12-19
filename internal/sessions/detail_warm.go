@@ -257,10 +257,22 @@ func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool 
 // for a slot shown before any release filled it, the slot's current local
 // pick, recovered exactly as Plan recovers it.
 func (b *Broker) precheckVersion(ctx context.Context, pre core.VersionPrechecker, v *core.Viewer, title *core.Title, req frontend.PlanRequest, caps core.ClientCaps) bool {
-	h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+	h := b.versionHandles(req.Protocol)
 	scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-	item, release, err := h.lookupRow(frontend.WithQuietIdentity(ctx), scope, req.Version)
-	if err != nil || item != req.Item || release == "" || (req.ResolvedRelease != "" && release != req.ResolvedRelease) || core.IsAutoVersionSelector(release) {
+	ctx = frontend.WithQuietIdentity(ctx)
+	release := req.ResolvedRelease
+	if release != "" {
+		if len(release) > 512 || h.verifyResolvedVersion(ctx, scope, req.Item, req.Version, release) != nil {
+			return false
+		}
+	} else {
+		item, selector, err := h.resolveItemVersion(ctx, scope, req.Item, req.Version, true)
+		if err != nil || item != req.Item {
+			return false
+		}
+		release = selector
+	}
+	if release == "" || core.IsAutoVersionSelector(release) {
 		return false
 	}
 	shown := b.shownVersionOffer(req.Protocol, v.ID, req.Device.ID, normalizeVersionHandle(req.Version))

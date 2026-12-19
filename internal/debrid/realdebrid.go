@@ -74,11 +74,8 @@ type rdInfo struct {
 	Links  []string `json:"links"`
 }
 
-func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr error) {
-	defer scrubProviderError(ctx, &retErr, p.key)
-	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
-		return struct{}{}, p.request(ctx, r, out)
-	})
+func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) error {
+	err := p.send(ctx, r, out)
 	if rest, ok := strings.CutPrefix(r.path, "/torrents/"); ok && errors.Is(err, ErrGone) {
 		// A torrent reported gone is dropped from the lists held: they
 		// may still name it, and it may hide another copy.
@@ -88,6 +85,15 @@ func (p *realDebrid) do(ctx context.Context, r apiRequest, out any) (retErr erro
 			}
 		}
 	}
+	return err
+}
+
+// send is do without its forget of a torrent reported gone.
+func (p *realDebrid) send(ctx context.Context, r apiRequest, out any) (retErr error) {
+	defer scrubProviderError(ctx, &retErr, p.key)
+	_, err := pacedCall(ctx, p.pace, r, endpointClass(r) == "add", func(ctx context.Context, r apiRequest) (struct{}, error) {
+		return struct{}{}, p.request(ctx, r, out)
+	})
 	return err
 }
 
@@ -108,7 +114,7 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 		return err
 	}
 	if status >= 200 && status < 300 {
-		if endpointClass(r) == "add" {
+		if endpointClass(r) == "add" && !keepSent(ctx) {
 			if err := p.pace.noteRDAddSuccess(ctx, r.slot.waitUntil); err != nil {
 				if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok {
 					d.log.Warn("reset Real-Debrid add decline history", "provider", cleanDiagnostic(d.provider, p.key), "err", err)
@@ -125,6 +131,10 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 	var e rdError
 	_ = decodeJSON("real-debrid", body, &e)
 	if endpointClass(r) == "add" && (status == http.StatusUnavailableForLegalReasons || e.ErrorCode == 35) {
+		if keepSent(ctx) {
+			// Keep's own wait and mark; Play's add pacing row is untouched.
+			return errKeepRDDeclined
+		}
 		marked, started, until, err := p.pace.noteRDAddDecline(ctx, p.pace.rdClock(), r.hash, r.slot)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransient, err)
@@ -188,9 +198,22 @@ func (p *realDebrid) classify(status int, e rdError) error {
 	return statusError("real-debrid", status, msg)
 }
 
+// info is Play's detail read: readInfo, then the forget of a torrent
+// reported gone that do applies to every torrent path.
 func (p *realDebrid) info(ctx context.Context, id string) (*rdInfo, error) {
+	info, err := p.readInfo(ctx, id, nil)
+	if errors.Is(err, ErrGone) && id != "" {
+		p.list.forget(id)
+	}
+	return info, err
+}
+
+// readInfo is the detail request and decode Play's info and Keep share. It
+// forgets nothing, so Keep's reads leave Play's list cache as it was.
+// reply, when set, receives the answer.
+func (p *realDebrid) readInfo(ctx context.Context, id string, reply *apiReply) (*rdInfo, error) {
 	var info rdInfo
-	if err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id)}, &info); err != nil {
+	if err := p.send(ctx, apiRequest{method: http.MethodGet, path: "/torrents/info/" + url.PathEscape(id), reply: reply}, &info); err != nil {
 		return nil, err
 	}
 	return &info, nil
@@ -777,7 +800,12 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
+	ready := false
 	defer func() {
+		if added && !ready && acquireCancelled(ctx, err) {
+			err = req.finishCancelledTrial(ctx, err, id, true, cleanup)
+			return
+		}
 		if err != nil && added && !removed && pendingTorrent(err) == "" && !errors.Is(err, ErrBlockedHash) {
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
@@ -789,7 +817,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		}
 	}
 	if err != nil {
-		if added && !errors.Is(err, context.Canceled) {
+		if added && !errors.Is(err, context.Canceled) && !acquireCancelled(ctx, err) {
 			cleanup(reasonFailedTrial)
 		}
 		return nil, err
@@ -804,7 +832,9 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	switch info.Status {
 	case "waiting_files_selection":
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			cleanup(reasonFailedTrial)
+			if !acquireCancelled(ctx, err) {
+				cleanup(reasonFailedTrial)
+			}
 			return nil, err
 		}
 		selection := rdSelection(rdFiles(info), chosen)
@@ -818,14 +848,16 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrBlockedFile) {
+			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err
 		}
 		for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 			if info, err = p.info(ctx, id); err != nil {
-				cleanup(reasonFailedTrial)
+				if !acquireCancelled(ctx, err) {
+					cleanup(reasonFailedTrial)
+				}
 				return nil, err
 			}
 			if info.Status != "magnet_conversion" && info.Status != "waiting_files_selection" && info.Status != "queued" {
@@ -838,6 +870,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	switch info.Status {
 	case "downloaded":
+		ready = true
 	case "magnet_error", "error", "virus", "dead":
 		logProviderResponse(ctx, p.key, http.StatusOK, info.Status, "torrent ended in "+info.Status)
 		cleanup(reasonFailedTrial)

@@ -159,7 +159,11 @@ jobs:
           - os: ubuntu-latest
             shard: app-1
           - os: ubuntu-latest
-            shard: app-2
+            shard: app-2-gi
+          - os: ubuntu-latest
+            shard: app-2-jl
+          - os: ubuntu-latest
+            shard: app-2-mo
           - os: ubuntu-latest
             shard: app-p
           - os: ubuntu-latest
@@ -175,7 +179,11 @@ jobs:
           - os: ubuntu-latest
             shard: app-migrations-personalize-viewer
           - os: ubuntu-latest
-            shard: app-3-qr-sh
+            shard: app-3-qr
+          - os: ubuntu-latest
+            shard: app-3-restore
+          - os: ubuntu-latest
+            shard: app-3-sa-sh
           - os: ubuntu-latest
             shard: app-3-si-sz
           - os: ubuntu-latest
@@ -191,7 +199,13 @@ jobs:
           - os: ubuntu-latest
             shard: plex
           - os: ubuntu-latest
-            shard: catalog
+            shard: catalog-a-h
+          - os: ubuntu-latest
+            shard: catalog-i-r
+          - os: ubuntu-latest
+            shard: catalog-s-z
+          - os: ubuntu-latest
+            shard: catalog-plex-history
           - os: ubuntu-latest
             shard: catalog-large
           - os: ubuntu-latest
@@ -407,8 +421,15 @@ jobs:
             app-1)
               run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[A-F]'
               ;;
-            app-2)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[G-O]'
+            # The combined G–O shard timed out during the database health test.
+            app-2-gi)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[G-I]'
+              ;;
+            app-2-jl)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[J-L]'
+              ;;
+            app-2-mo)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[M-O]'
               ;;
             app-p)
               run_ci_check go test -race -timeout 20m ./internal/app -run '^TestP' -skip '^TestPrism|^TestPlexSectionAllQueryBudget$'
@@ -438,10 +459,17 @@ jobs:
             app-migrations-personalize-viewer)
               run_ci_check go test -race -timeout 20m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$/^(sqlite|postgres)$/^(personalize|viewer_policy)$'
               ;;
-            # The old app-3 shard reached the 20-minute cap. Split the S
-            # tests across runners as well to leave room for slow race runs.
-            app-3-qr-sh)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test([QR]|S[A-Ha-h])'
+            # Q/R and S(a-h) together hit the 20-minute cap in run
+            # 50170515472. Restore tests boot the app repeatedly, so give
+            # them a separate runner from the rest of Q/R.
+            app-3-qr)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[QR]' -skip '^TestRestore'
+              ;;
+            app-3-restore)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestRestore'
+              ;;
+            app-3-sa-sh)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestS[A-Ha-h]'
               ;;
             app-3-si-sz)
               run_ci_check go test -race -timeout 20m ./internal/app -run '^TestS([^A-Ha-h]|$)'
@@ -473,8 +501,18 @@ jobs:
             plex)
               run_ci_check go test -race -timeout 20m ./internal/frontends/plex/...
               ;;
-            catalog)
-              run_ci_check go test -race -timeout 20m ./internal/catalog -skip 'Large|^TestSearchQualityGate$'
+            catalog-a-h)
+              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^Test[A-H]' -skip 'Large'
+              ;;
+            catalog-i-r)
+              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^Test[I-R]' -skip 'Large|^TestPlexOnDeckWindowMatchesWholeHistory$'
+              ;;
+            catalog-s-z)
+              # The complement also picks up any examples and fuzz seeds.
+              run_ci_check go test -race -timeout 20m ./internal/catalog -skip '^Test[A-R]|Large|^TestSearch(QualityGate|GateWriteSnapshot)$'
+              ;;
+            catalog-plex-history)
+              run_ci_check go test -race -timeout 20m ./internal/catalog -run '^TestPlexOnDeckWindowMatchesWholeHistory$'
               ;;
             catalog-large)
               # Prepare a fresh SQLite image from this checkout's migrations
@@ -636,7 +674,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, debrid, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, pluginitems, sessions, trackprefs, viewerpolicy, watchlist]
+        package: [store, cluster, clusterconfig, clusterbus, clusterplayback, state, stats, admin, artwork/service, auth, backup, collections, debrid, experience, favorites, handles/capability, identity, libraries, localmedia, migrate, notinterested, notify, playbackcontinuity, placement, plexwatch, pluginitems, sessions, trackprefs, vault, viewerpolicy, watchlist]
         include:
           # Each app shard has its own PostgreSQL service and keeps the
           # 20-minute package cap. These filters also partition app subpackages.
@@ -757,11 +795,224 @@ jobs:
       - name: Scan reachable Go vulnerabilities
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
 
+  route-sweep-plan:
+    name: Plan route sweep shards
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      shard-count: ${{ steps.plan.outputs.shard-count }}
+    steps:
+      - id: plan
+        shell: bash
+        run: |
+          shard_count=12
+          matrix=$(jq -cn --argjson count "$shard_count" '{shard: [range($count)], total: [$count]}')
+          printf 'matrix=%s\nshard-count=%s\n' "$matrix" "$shard_count" >> "$GITHUB_OUTPUT"
+
+  route-sweep-sqlite-fixtures:
+    name: Build SQLite route sweep fixtures
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.fingerprint.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate both self-contained SQLite databases
+        env:
+          CGO_ENABLED: "0"
+          ETHER_ROUTE_SWEEP_BUILD_SQLITE_FIXTURES: ${{ runner.temp }}/route-sweep-fixtures
+        shell: bash
+        run: bash scripts/ci/checks.sh run go test -short ./internal/app -run '^TestBuildRouteSweepSQLiteFixtures$' -count=1 -timeout 35m -v
+      - name: Fingerprint both scales
+        id: fingerprint
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          sha256sum small.db large.db > SHA256SUMS
+          digest=$(sha256sum SHA256SUMS)
+          printf 'digest=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: route-sweep-sqlite-fixtures
+          path: |
+            ${{ runner.temp }}/route-sweep-fixtures/small.db
+            ${{ runner.temp }}/route-sweep-fixtures/large.db
+            ${{ runner.temp }}/route-sweep-fixtures/SHA256SUMS
+          compression-level: 1
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: error
+
+  route-sweep-pg-fixtures:
+    name: Build PostgreSQL route sweep fixtures
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    outputs:
+      digest: ${{ steps.dump.outputs.digest }}
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: ether
+          POSTGRES_PASSWORD: ether
+          POSTGRES_DB: ether
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U ether"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Generate both disposable databases
+        env:
+          CGO_ENABLED: "0"
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+          ETHER_PERF_GATE_PG: postgres://ether:ether@127.0.0.1:5432/ether?sslmode=disable
+          ETHER_ROUTE_SWEEP_BUILD_PG_FIXTURES: "1"
+        shell: bash
+        run: |
+          for scale in small large; do
+            docker exec "$PG_CONTAINER" createdb -U ether "ether_gate_route_${scale}_fixture"
+          done
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestBuildRouteSweepPostgresFixtures$' -count=1 -timeout 30m -v
+      - name: Dump and fingerprint both scales
+        id: dump
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/route-sweep-fixtures"
+          cd "$RUNNER_TEMP/route-sweep-fixtures"
+          for scale in small large; do
+            docker exec "$PG_CONTAINER" pg_dump -U ether -Fc --compress=1 "ether_gate_route_${scale}_fixture" > "$scale.dump"
+          done
+          sha256sum small.dump large.dump > SHA256SUMS
+          digest=$(sha256sum SHA256SUMS)
+          printf 'digest=%s\n' "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: route-sweep-pg-fixtures
+          path: ${{ runner.temp }}/route-sweep-fixtures/
+          compression-level: 0
+          overwrite: true
+          retention-days: 14
+          if-no-files-found: error
+
+  route-sweep:
+    needs: [changes, route-sweep-plan, route-sweep-sqlite-fixtures]
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/route-sweep-shards.yml # zizmor: ignore[self-repository]
+    with:
+      backend: sqlite
+      fixture-digest: ${{ needs.route-sweep-sqlite-fixtures.outputs.digest }}
+      shard-matrix: ${{ needs.route-sweep-plan.outputs.matrix }}
+
+  route-sweep-pg:
+    needs: [changes, route-sweep-plan, route-sweep-pg-fixtures]
+    if: needs.changes.outputs.code == 'true'
+    uses: ./.github/workflows/route-sweep-shards.yml # zizmor: ignore[self-repository]
+    with:
+      backend: postgres
+      fixture-digest: ${{ needs.route-sweep-pg-fixtures.outputs.digest }}
+      shard-matrix: ${{ needs.route-sweep-plan.outputs.matrix }}
+
+  route-sweep-report:
+    name: Client route scaling report (${{ matrix.backend }})
+    needs: [changes, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' }}
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [postgres, sqlite]
+    env:
+      CGO_ENABLED: "0"
+      BACKEND: ${{ matrix.backend }}
+      ETHER_ROUTE_SWEEP_PG_FIXTURE_DIGEST: ${{ matrix.backend == 'postgres' && needs.route-sweep-pg-fixtures.outputs.digest || '' }}
+      ETHER_ROUTE_SWEEP_SQLITE_FIXTURE_DIGEST: ${{ matrix.backend == 'sqlite' && needs.route-sweep-sqlite-fixtures.outputs.digest || '' }}
+      SHARD_COUNT: ${{ needs.route-sweep-plan.outputs.shard-count }}
+      ETHER_ROUTE_SWEEP_SHARD: 0/${{ needs.route-sweep-plan.outputs.shard-count }}
+      REPORT_NAME: route-sweep-042-${{ matrix.backend }}.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: route-sweep-parts-${{ matrix.backend }}-shard-*
+          path: ${{ runner.temp }}/route-sweep-downloads
+      - name: Compare the full sweep
+        shell: bash
+        run: |
+          if [ -z "$ETHER_ROUTE_SWEEP_PG_FIXTURE_DIGEST$ETHER_ROUTE_SWEEP_SQLITE_FIXTURE_DIGEST" ]; then
+            echo "::error::Fixture setup produced no digest for $BACKEND"
+            exit 1
+          fi
+          if [ -z "$SHARD_COUNT" ]; then
+            echo "::error::Route sweep plan produced no shard count"
+            exit 1
+          fi
+          export ETHER_ROUTE_SWEEP_MERGE="$RUNNER_TEMP/route-sweep-merge"
+          export ETHER_ROUTE_SWEEP_REPORT="$RUNNER_TEMP/$REPORT_NAME"
+          mkdir -p "$ETHER_ROUTE_SWEEP_MERGE"
+          for ((index=0; index<SHARD_COUNT; index++)); do
+            part="$RUNNER_TEMP/route-sweep-downloads/route-sweep-parts-$BACKEND-shard-$index"
+            if [ -d "$part" ]; then
+              mv "$part" "$ETHER_ROUTE_SWEEP_MERGE/shard-$index"
+            fi
+          done
+          bash scripts/ci/checks.sh run go test ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout 2m -v
+      - name: Publish the sweep report excerpt
+        if: always()
+        shell: bash
+        run: |
+          report="$RUNNER_TEMP/$REPORT_NAME"
+          if [ -f "$report" ]; then
+            awk '/^  / { next } { print } ++lines == 120 { exit }' "$report" >> "$GITHUB_STEP_SUMMARY"
+            echo 'Download the artifact for the full sweep report.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain the sweep report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: route-sweep-042-${{ matrix.backend }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/${{ env.REPORT_NAME }}
+            ${{ runner.temp }}/${{ env.REPORT_NAME }}.failures.json
+          retention-days: 14
+          if-no-files-found: error
+
   performance:
     name: Library-scale performance gate
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    timeout-minutes: 75
+    timeout-minutes: 105
     runs-on: ubuntu-latest
     steps:
       - id: checkout
@@ -957,7 +1208,7 @@ jobs:
   ci-result:
     name: CI result
     if: always()
-    needs: [changes, lint, sdk, go, cross-compile, postgres, vulnerabilities, performance, web, packaging]
+    needs: [changes, lint, sdk, go, cross-compile, postgres, vulnerabilities, performance, route-sweep-plan, route-sweep, route-sweep-pg, route-sweep-sqlite-fixtures, route-sweep-pg-fixtures, route-sweep-report, web, packaging]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

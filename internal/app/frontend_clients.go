@@ -16,6 +16,7 @@ import (
 
 func init() {
 	store.Register("frontend_clients", 1, `CREATE TABLE frontend_clients_seen (surface TEXT NOT NULL, device_hash TEXT NOT NULL, last_seen INTEGER NOT NULL, PRIMARY KEY(surface,device_hash)); CREATE INDEX frontend_clients_seen_time ON frontend_clients_seen(surface,last_seen);`)
+	store.Register("frontend_clients", 2, `CREATE INDEX frontend_clients_seen_retention ON frontend_clients_seen(last_seen);`)
 }
 
 type clientDevice struct {
@@ -54,6 +55,9 @@ func newFrontendClients(db *sql.DB, log *slog.Logger, now func() time.Time) *fro
 		db: db, log: log, now: now,
 		incomplete: make(map[frontend.Protocol]int64),
 		lastQueued: make(map[clientDevice]int64),
+	}
+	if store.HasBookkeeping(db) {
+		return c
 	}
 	c.writes = store.NewOutbox(store.OutboxOptions[clientDevice, clientObservation]{
 		SQLiteDB: db,
@@ -113,6 +117,18 @@ func (c *frontendClients) observe(surface frontend.Protocol, deviceID string) {
 
 	// Enqueue can synchronously report a discard, which takes c.mu.
 	// Persist timestamps from admission without calling the clock on replay.
+	if c.writes == nil {
+		if enqueue && !store.QueueBookkeeping(c.db, store.BookkeepingKey{Kind: clientObservationKind(surface), ID: key.hash}, store.BookkeepingWrite{
+			Value: clientObservation{key, now}, ObservedAt: now,
+			Apply: func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, clientObservationSQL, string(surface), key.hash, now)
+				return err
+			},
+		}) {
+			c.markIncomplete(surface, now)
+		}
+		return
+	}
 	if enqueue {
 		c.writes.Enqueue(key, clientObservation{key, now})
 	}
@@ -121,18 +137,31 @@ func (c *frontendClients) observe(surface frontend.Protocol, deviceID string) {
 	}
 }
 
+func clientObservationKind(surface frontend.Protocol) string {
+	return "frontend device observation " + string(surface)
+}
+
+const clientObservationSQL = `INSERT INTO frontend_clients_seen(surface,device_hash,last_seen) VALUES(?,?,?) ON CONFLICT(surface,device_hash) DO UPDATE SET last_seen=CASE WHEN excluded.last_seen > frontend_clients_seen.last_seen THEN excluded.last_seen ELSE frontend_clients_seen.last_seen END`
+
 func (c *frontendClients) record(ctx context.Context, _ clientDevice, o clientObservation) error {
 	if o.hash == "" {
 		_, err := c.db.ExecContext(ctx, `DELETE FROM frontend_clients_seen WHERE last_seen < ?`, o.seen-int64(30*24*time.Hour/time.Second))
 		return err
 	}
-	_, err := c.db.ExecContext(ctx, `INSERT INTO frontend_clients_seen(surface,device_hash,last_seen) VALUES(?,?,?) ON CONFLICT(surface,device_hash) DO UPDATE SET last_seen=CASE WHEN excluded.last_seen > frontend_clients_seen.last_seen THEN excluded.last_seen ELSE frontend_clients_seen.last_seen END`, string(o.surface), o.hash, o.seen)
+	_, err := c.db.ExecContext(ctx, clientObservationSQL, string(o.surface), o.hash, o.seen)
 	return err
 }
 
 func (c *frontendClients) count(ctx context.Context, surface frontend.Protocol) (int, bool) {
 	cutoff := c.now().Add(-24 * time.Hour).Unix()
-	pending := c.writes.PendingValues()
+	var pending []clientObservation
+	if c.writes == nil {
+		for _, value := range store.PendingBookkeepingValues(c.db, clientObservationKind(surface)) {
+			pending = append(pending, value.(clientObservation))
+		}
+	} else {
+		pending = c.writes.PendingValues()
+	}
 	c.mu.Lock()
 	lastIncomplete, failed := c.incomplete[surface]
 	c.mu.Unlock()
@@ -158,6 +187,9 @@ FROM frontend_clients_seen WHERE surface=? AND last_seen>=?`
 }
 
 func (c *frontendClients) Close() {
+	if c.writes == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := c.writes.Close(ctx); err != nil {

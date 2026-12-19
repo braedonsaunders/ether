@@ -48,12 +48,7 @@ func (a *App) pruneArtworkCache(ctx context.Context) (int64, error) {
 			return count, errors.Join(failures...)
 		}
 	}
-	// Legacy images are cleared by vault migration. Library collages have
-	// hash-only URLs whose reads cannot recreate a missing JPEG.
-	if a.overlays != nil {
-		n, err := a.overlays.PruneCache(ctx, cutoff)
-		count += n
-		failures = append(failures, err)
-	}
+	// Poster Studio's generated variants have their own volume-pressure
+	// worker and remain reusable until the cache volume needs space.
 	return count, errors.Join(failures...)
 }

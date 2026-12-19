@@ -78,7 +78,7 @@ func (i *instance) writeMediaPathItems(w http.ResponseWriter, r *http.Request, v
 	ctx := frontend.WithStoredArtwork(frontend.WithPublishedAvailability(i.host.Experience.NoProviderWait(r.Context())))
 	page, err := i.host.Experience.LibraryItems(ctx, v, device(r), viewID, q)
 	if errors.Is(err, frontend.ErrLibraryPageUnavailable) {
-		http.Error(w, err.Error(), http.StatusRequestedRangeNotSatisfiable)
+		jsonReply(w, i.queryResult([]any{}, 0, offset))
 		return true
 	}
 	if err != nil {

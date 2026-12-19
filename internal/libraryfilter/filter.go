@@ -1327,11 +1327,22 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 		if c.predicateSQL == "" {
 			return "0=1", nil
 		}
-		q := "(" + c.predicateSQL + ")"
+		predicate, args := c.predicateSQL, c.predicateArgs
+		if d == store.Postgres {
+			if facet, ok := c.pluginTextFacet(); ok {
+				var where strings.Builder
+				where.WriteString(pluginTextFacetExists)
+				args = []any{facet.Field}
+				AppendPluginTextMatch(&where, &args, facet.Values, true)
+				where.WriteByte(')')
+				predicate = where.String()
+			}
+		}
+		q := "(" + predicate + ")"
 		if c.op == "isNot" {
 			q = "NOT " + q
 		}
-		return q, c.predicateArgs
+		return q, args
 	}
 
 	if c.op == "unknown" || c.op == "known" {

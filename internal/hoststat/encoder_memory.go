@@ -39,6 +39,7 @@ var encoderMemory struct {
 	sync.Mutex
 	active        bool
 	previousLimit int64
+	adjusted      bool
 }
 
 // ReserveSoftwareEncoderMemory reserves memory for one software encoder on a
@@ -53,6 +54,10 @@ func ReserveSoftwareEncoderMemory() (release func(), admitted bool) {
 		return nil, false
 	}
 	encoderMemory.active = true
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return releaseSoftwareEncoderMemory, true
+	}
+	encoderMemory.adjusted = true
 	encoderMemory.previousLimit = debug.SetMemoryLimit(-1)
 	base := min(encoderMemory.previousLimit, effectiveEncoderMemory().heapLimit)
 	// Keep a usable target on hosts or explicit limits smaller than two reserves.
@@ -63,6 +68,9 @@ func ReserveSoftwareEncoderMemory() (release func(), admitted bool) {
 func releaseSoftwareEncoderMemory() {
 	encoderMemory.Lock()
 	defer encoderMemory.Unlock()
-	debug.SetMemoryLimit(encoderMemory.previousLimit)
+	if encoderMemory.adjusted {
+		debug.SetMemoryLimit(encoderMemory.previousLimit)
+		encoderMemory.adjusted = false
+	}
 	encoderMemory.active = false
 }

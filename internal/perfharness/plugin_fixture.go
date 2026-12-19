@@ -51,7 +51,7 @@ func pluginFixtureDecl() plugins.MediaKindMeta {
 // its maintained tally. It mirrors the rows pluginitems.UpsertKind and the
 // pull sync would write. Use the same bounded batches as catalogue fixtures
 // so a million items never have to commit one multi-gigabyte WAL transaction.
-func seedPluginLibrary(ctx context.Context, db *sql.DB, n int, live bool) (err error) {
+func seedPluginLibrary(ctx context.Context, db *sql.DB, n int, live, postgresStaging bool) (err error) {
 	if n <= 0 {
 		return nil
 	}
@@ -105,11 +105,13 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 			return err
 		}
 		defer func() { err = errors.Join(err, resume()) }()
-		reindex, err := setAsideIndexes(ctx, db, "plugin_facet_number_member", "plugin_facet_number_count")
-		if err != nil {
-			return err
+		if !postgresStaging {
+			reindex, err := setAsideIndexes(ctx, db, "plugin_facet_number_member", "plugin_facet_number_count")
+			if err != nil {
+				return err
+			}
+			defer func() { err = errors.Join(err, reindex()) }()
 		}
-		defer func() { err = errors.Join(err, reindex()) }()
 	}
 
 	g := &generator{ctx: ctx, db: db}
@@ -152,7 +154,7 @@ ON CONFLICT(library_id, level) DO UPDATE SET n = excluded.n`,
 		pluginFixtureLibraryID, n); err != nil {
 		return err
 	}
-	if !live {
+	if !live && !postgresStaging {
 		if err := pluginitems.BackfillFixtureNumericFacets(ctx, tx, pluginFixtureLibraryID); err != nil {
 			return fmt.Errorf("build plugin numeric facets: %w", err)
 		}

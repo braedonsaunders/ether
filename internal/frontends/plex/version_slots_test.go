@@ -103,6 +103,86 @@ func TestAndroidMobileMappedSlotFactsAndStoppedExactChoice(t *testing.T) {
 	}
 }
 
+func TestCompactPlexPickerSourceFactsAndMobileManualOffers(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	auto := mkVariant("auto-source", "Auto", "", true, 1080, "h264", "ac3", false, 12000)
+	auto.ID = core.KindAutoVersionID
+	auto.Availability = core.VersionCached
+	offer := mkVariant("manual-source", "Alternate", "", false, 1080, "hevc", "ac3", true, 8000)
+	offer.Release.Name = "Fight Club 2160p DV WEB-DL.mkv"
+	offer.Release.Size = 6_255_000_000 // 6000 kbps across the 139-minute runtime.
+	offer.Availability = core.VersionFetch
+	offer.Info.SyntheticBitrate = true
+	unknown := offer
+	unknown.ID, unknown.Release.ID = "unknown-source", "unknown-source"
+	unknown.Release.Size = 0
+	reportedRate := unknown
+	reportedRate.ID, reportedRate.Release.ID = "reported-rate", "reported-rate"
+	reportedRate.Release.Name = "Fight.Club.2160p.DV.WEB-DL.42.5Mbps.mkv"
+	cold := unknown
+	cold.ID = core.VersionSelectorPrefix + "eyJrIjoiYWx0ZXJuYXRpdmUifQ"
+	cold.Release = core.Release{ID: cold.ID, Info: core.ReleaseInfo{Height: 1080}}
+	cold.Label = "Same-quality version 1"
+	f.srv.setVariants(&listSlotVariants{byKey: map[core.RatingKey][]core.ReleaseVariant{
+		fightClub.Key: {auto, offer, unknown, reportedRate, cold},
+	}})
+	for _, client := range []struct {
+		product, platform string
+	}{
+		{"Plex for Android (Mobile)", "Android"},
+		{"Plex for Android (TV)", "Android"},
+		{"Plex for Apple TV", "tvOS"},
+		{"Plex Web", ""},
+	} {
+		t.Run(client.product, func(t *testing.T) {
+			path := "/library/metadata/" + fightClub.Key.String()
+			rec := f.get(t, path, "X-Plex-Product", client.product, "X-Plex-Platform", client.platform, "X-Plex-Client-Identifier", client.product)
+			type row struct {
+				ID         int64  `xml:"id,attr"`
+				Title      string `xml:"title,attr"`
+				Resolution string `xml:"videoResolution,attr"`
+				Container  string `xml:"container,attr"`
+				Bitrate    string `xml:"bitrate,attr"`
+				Selected   int    `xml:"selected,attr"`
+				Part       struct {
+					Key       string     `xml:"key,attr"`
+					Container string     `xml:"container,attr"`
+					Bitrate   string     `xml:"bitrate,attr"`
+					Streams   []struct{} `xml:"Stream"`
+				} `xml:"Part"`
+			}
+			var body struct {
+				Media []row `xml:"Video>Media"`
+			}
+			if err := xml.Unmarshal(rec.Body.Bytes(), &body); err != nil || rec.Code != http.StatusOK || len(body.Media) != 5 {
+				t.Fatalf("picker: HTTP %d, %v, %s", rec.Code, err, rec.Body.String())
+			}
+			first, pick, noRate := body.Media[0], body.Media[1], body.Media[2]
+			if first.Selected != 1 || !strings.Contains(first.Title, "Auto") || !strings.Contains(first.Title, "Ready") ||
+				!strings.Contains(pick.Title, "Needs download") || pick.Bitrate != "6000" || pick.Part.Bitrate != "6000" ||
+				noRate.Bitrate != "" || noRate.Part.Bitrate != "" {
+				t.Fatalf("unexpected picker facts: %+v", body.Media)
+			}
+			rate, empty := body.Media[3], body.Media[4]
+			if rate.Bitrate != "42500" || rate.Part.Bitrate != "42500" ||
+				empty.Title != "Alt · Needs download" || empty.Resolution != "1080" || empty.Bitrate != "" || empty.Part.Bitrate != "" {
+				t.Fatalf("unexpected reported-rate or cold-slot facts: %+v", body.Media)
+			}
+			if pick.Resolution != "4k" || !strings.Contains(pick.Title, "2160p") ||
+				strings.Contains(pick.Title, "1080p") || strings.Contains(first.Title, "1080p") {
+				t.Fatalf("picker should keep PMS resolution fields and show only 2160p in the title: %+v", body.Media)
+			}
+			if client.product == "Plex for Android (Mobile)" {
+				if pick.ID == first.ID || pick.Part.Key == "" || pick.Container != "" || pick.Part.Container != "" || len(pick.Part.Streams) != 0 ||
+					first.Container == "" || len(first.Part.Streams) != 2 {
+					t.Fatalf("Mobile must keep the explicit Part and Auto's first-play facts: %+v", body.Media)
+				}
+			}
+		})
+	}
+}
+
 // This provider describes settings independently of its discovery cache.
 // The Plex layer must project the supplied identities, not infer a count.
 type configuredFakeVariants struct {

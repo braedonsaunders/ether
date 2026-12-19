@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 // Catalogue helpers for the Collection Studio's pickers.
@@ -64,17 +65,21 @@ func (s *Service) SearchTitles(ctx context.Context, q string, t core.MediaType, 
 	if t == core.TypeMovie || t == core.TypeShow {
 		types = []core.MediaType{t}
 	}
-	catItems, err := s.cat.Search(ctx, q, types, limit)
-	if err != nil {
-		return nil, err
+	var plugins <-chan []core.Title
+	if pc := s.pluginCatalog(); t == "" && pc != nil {
+		plugins = frontend.StartSearchRead(ctx, func(ctx context.Context) []core.Title {
+			items, _ := pc.SearchTitles(ctx, q, "", limit)
+			return items
+		})
 	}
-	if t == "" {
-		if pc := s.pluginCatalog(); pc != nil {
-			plugItems, _ := pc.SearchTitles(ctx, q, "", limit)
+	catItems, err := s.cat.Search(ctx, q, types, limit)
+	if plugins != nil {
+		plugItems := frontend.ReadSearchResult(ctx, plugins)
+		if len(plugItems) > 0 {
 			return mergeSearchResults(catItems, plugItems, limit), nil
 		}
 	}
-	return catItems, nil
+	return catItems, err
 }
 
 // SearchEpisodeTitles provides whole episode names to the console's title

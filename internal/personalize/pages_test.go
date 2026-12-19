@@ -587,6 +587,43 @@ func TestPinCollisionAndNeighbourWhy(t *testing.T) {
 	}
 }
 
+func TestPageSourcesActivityCards(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.PageLibraries = func(context.Context) []core.PageLibrary {
+			return []core.PageLibrary{
+				{ID: 1, MediaType: core.TypeMovie, Caps: []string{core.CapProgress}},
+				{ID: 2, MediaType: core.TypeShow, Caps: []string{core.CapProgress, core.CapEpisodes}},
+				{ID: 3, Caps: []string{core.CapProgress, core.CapEpisodes}},
+			}
+		}
+	})
+	for _, tc := range []struct {
+		page core.PageKey
+		kind string
+		card string
+	}{
+		{core.PageHome, KindContinue, core.CardLandscape},
+		{core.PageHome, KindUpNext, core.CardLandscape},
+		{libPage(1), KindContinue, ""},
+		{libPage(2), KindContinue, core.CardLandscape},
+		{libPage(3), KindContinue, core.CardLandscape},
+	} {
+		t.Run(string(tc.page)+"/"+tc.kind, func(t *testing.T) {
+			sources, err := h.e.PageSources(context.Background(), tc.page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(sources.Sources, func(s core.PageSource) bool { return s.Kind == tc.kind })
+			if i < 0 {
+				t.Fatalf("source %q is missing", tc.kind)
+			}
+			if got := sources.Sources[i].Look.Card; got != tc.card {
+				t.Errorf("usual card = %q, want %q", got, tc.card)
+			}
+		})
+	}
+}
+
 func TestPageSourcesListsPluginSurfaceOnce(t *testing.T) {
 	h := newHarness(t, func(o *Options) {
 		o.Surfaces = func(context.Context) []core.SurfaceInfo {

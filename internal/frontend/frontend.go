@@ -699,6 +699,7 @@ type PersonalHomeStore interface {
 // the cached body.
 type PageFreshness struct {
 	Catalog, Config, Layout, Watch, Favorite, Hidden, Listed, Images, Grants, Accounts, Safety, Libraries, KindSync, Screens uint64
+	LayoutSettings                                                                                                           uint64 // Saved layout changes, separate from generated row content.
 	Availability, EpisodeOrder, PlaybackPins                                                                                 uint64
 }
 

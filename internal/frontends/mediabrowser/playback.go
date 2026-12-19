@@ -289,7 +289,7 @@ func queryBool(r *http.Request, key string, def bool) bool {
 func playbackInfoIntent(r *http.Request, body playbackRequest) (bool, bool, bool) {
 	// Native clients commonly omit IsPlayback on POST when starting a stream.
 	// GET is informational by default and must not open a release.
-	playback := boolValue(body.IsPlayback, r.Method != http.MethodGet)
+	playback := boolValue(body.IsPlayback, r.Method != http.MethodGet && r.Method != http.MethodHead)
 	explicitPlayback := boolValue(body.IsPlayback, false)
 	if values := route.Query(r.URL.Query(), "IsPlayback"); len(values) > 1 {
 		return false, false, false
@@ -816,7 +816,8 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	// decision instead of being told to direct-play an incompatible source.
 	staticClient := !infuseCapped && jellyfinStaticPlayable(i.protocol, channel, opts) && !intent.DeclaredCaps
 	// A static file cannot satisfy a request that the planner needs to scale.
-	staticPlayable := staticClient && !caps.AndroidMobile(capability.Client) &&
+	interleaveRemux := plan.Decision.RemuxesForMP4Interleave()
+	staticPlayable := staticClient && !interleaveRemux && !caps.AndroidMobile(capability.Client) &&
 		((opts.MaxWidth == 0 && opts.MaxHeight == 0) || plan.Decision.VideoCopy)
 	media := plan.Media
 	media.Estimated = media.Estimated || plan.Estimated
@@ -843,7 +844,9 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 		source["ETag"] = plan.ETag
 	}
 	source["SupportsDirectPlay"], source["SupportsDirectStream"], source["SupportsTranscoding"] = plan.DirectPlay, plan.DirectStream, plan.Transcoding
-	if staticPlayable {
+	if interleaveRemux {
+		source["SupportsDirectPlay"], source["SupportsDirectStream"] = false, false
+	} else if staticPlayable {
 		offerJellyfinStatic(source, opts)
 	}
 	source["IsInfiniteStream"] = channel != ""
@@ -864,7 +867,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	if queued {
 		i.rememberQueuedPlayback(r, v, key, dev, version, detailSource, sourceID, planBase)
 	}
-	if !playback && channel == "" && (opts.DirectPlay || opts.DirectStream) {
+	if !playback && channel == "" && !interleaveRemux && (opts.DirectPlay || opts.DirectStream) {
 		if path := i.lazySourceURL(r, credential, planBase); path != "" {
 			source["Path"] = path
 		}
@@ -909,7 +912,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 			format := frontend.StreamDirect
 			audioOnly := channel == "" && plan.Media.Video() == nil && plan.Media.HasPlayableMedia()
 			findroidVideo := i.protocol == "jellyfin" && strings.EqualFold(product, "Findroid") && channel == "" && plan.Media.Video() != nil
-			if channel != "" || (plan.Decision.Kind != "directplay" && ((i.protocol == "jellyfin" && intent.DeclaredCaps) || plan.Decision.Kind != "copy" || !plan.Decision.AudioCopy)) {
+			if channel != "" || interleaveRemux || (plan.Decision.Kind != "directplay" && ((i.protocol == "jellyfin" && intent.DeclaredCaps) || plan.Decision.Kind != "copy" || !plan.Decision.AudioCopy)) {
 				if plan.HTTP && (!plan.HLS || audioOnly && !mbIsHLSContainer(plan.Decision.Container)) {
 					format = frontend.StreamHTTP
 				} else {
@@ -1116,6 +1119,11 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 						if !findroidVideo || format != frontend.StreamHTTP {
 							source["Protocol"] = "Http"
 						}
+						delete(source, "Path")
+					}
+					if interleaveRemux {
+						source["SupportsTranscoding"] = true
+						source["Protocol"] = "Http"
 						delete(source, "Path")
 					}
 					if infuseCapped {

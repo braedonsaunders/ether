@@ -15,7 +15,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -80,11 +79,12 @@ type sharedCache struct {
 	c        *Cache
 	// WAL pools update transient pins locally and serialize their database
 	// changes in the outbox. Cluster pools serialize them through commit.
-	pinMu   sync.Mutex
-	active  map[string]map[string]bool
-	touches map[sharedTouch]time.Time // pending recency updates, guarded by c.mu
-	writes  *store.Outbox[sharedWriteKey, func(context.Context) error]
-	writeID atomic.Uint64
+	pinMu        sync.Mutex
+	active       map[string]map[string]bool
+	touches      map[sharedTouch]time.Time // pending recency updates, guarded by c.mu
+	liveSegments map[string]bool           // live pins with a successful segment read or write, guarded by c.mu
+	writes       *store.Outbox[sharedWriteKey, func(context.Context) error]
+	writeID      atomic.Uint64
 }
 
 type sharedWriteKey struct {
@@ -443,6 +443,9 @@ func (s *sharedCache) get(ctx context.Context, id string, seg int) ([]byte, bool
 			s.touches[key] = now
 		}
 	}
+	if _, live := s.liveSegments[id]; live {
+		s.liveSegments[id] = true
+	}
 	s.c.metrics.Hits++
 	s.c.metrics.ServedBytes += int64(len(b))
 	s.c.mu.Unlock()
@@ -652,6 +655,11 @@ func (s *sharedCache) put(id string, seg int, head, b []byte, lease string) erro
 		return err
 	} // Never unlink on an ambiguous commit; GC resolves it.
 	lease = "" // transferred to segcache_pool in the transaction above
+	s.c.mu.Lock()
+	if _, live := s.liveSegments[id]; live {
+		s.liveSegments[id] = true
+	}
+	s.c.mu.Unlock()
 	if old != "" {
 		s.log(s.unlink(old))
 	}
@@ -712,6 +720,20 @@ func (s *sharedCache) queuePin(id, reason string, add bool) {
 }
 
 func (s *sharedCache) setActivePin(id, reason string, add bool) {
+	if reason == livePlaybackPin {
+		s.c.mu.Lock()
+		if add {
+			if s.liveSegments == nil {
+				s.liveSegments = make(map[string]bool)
+			}
+			if _, exists := s.liveSegments[id]; !exists {
+				s.liveSegments[id] = false
+			}
+		} else {
+			delete(s.liveSegments, id)
+		}
+		s.c.mu.Unlock()
+	}
 	if add {
 		if s.active[id] == nil {
 			s.active[id] = map[string]bool{}
@@ -792,11 +814,16 @@ func (s *sharedCache) releaseCacheStates(ctx context.Context, ids []string) map[
 }
 
 func (s *sharedCache) readReleaseCacheStates(ctx context.Context, ids []string, out map[string]core.ReleaseCacheState) error {
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
+	encoded, err := json.Marshal(ids)
+	if err != nil {
+		return err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases WHERE release_id IN (`+strings.Repeat("?,", len(ids)-1)+"?)", args...)
+	idsSQL := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		idsSQL = `SELECT jsonb_array_elements_text(CAST(? AS jsonb))`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT release_id,bytes,size,played FROM segcache_releases
+		WHERE release_id IN (`+idsSQL+`)`, string(encoded))
 	if err != nil {
 		return err
 	}

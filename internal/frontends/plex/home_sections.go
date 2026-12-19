@@ -2,11 +2,13 @@ package plex
 
 import (
 	"context"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/homefilter"
@@ -142,14 +144,20 @@ func matchHubID(hID string, candidates []string) bool {
 }
 
 func (s *Server) handleSectionHubs(w http.ResponseWriter, r *http.Request) {
-	s.sectionHubs(w, r, false)
+	s.sectionHubs(w, r, false, false)
 }
 
 func (s *Server) handlePromotedSectionHubs(w http.ResponseWriter, r *http.Request) {
-	s.sectionHubs(w, r, true)
+	s.sectionHubs(w, r, true, false)
 }
 
-func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnly bool) {
+type manageSectionHubsKey struct{}
+
+func (s *Server) handleManageSectionHubs(w http.ResponseWriter, r *http.Request) {
+	s.sectionHubs(w, r.WithContext(context.WithValue(r.Context(), manageSectionHubsKey{}, true)), false, true)
+}
+
+func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnly, manage bool) {
 	sec, ok := s.sectionParam(w, r)
 	if !ok {
 		return
@@ -160,13 +168,20 @@ func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnl
 		finalizeHomeHubs(FromContext(r.Context()), mc, countParam(r, 12), func(row model.Hub) bool {
 			return selection.keep(row.HubIdentifier)
 		})
+		if manage {
+			mc.Hub = slices.Clone(mc.Hub)
+			for n := range mc.Hub {
+				row := &mc.Hub[n]
+				row.Identifier = row.HubIdentifier
+				row.PromotedToRecommended = model.Ptr(true)
+				row.PromotedToOwnHome = model.Ptr(row.Promoted != nil && *row.Promoted)
+				row.PromotedToSharedHome = row.PromotedToOwnHome
+				row.Size, row.More, row.TotalSize = 0, false, nil
+				row.Metadata, row.Directory = nil, nil
+			}
+		}
 	}
-	if sec.ID == catchUpSectionID {
-		mc := s.catchUpSectionHubs(r, sec, promotedOnly)
-		finalize(r, mc)
-		s.write(w, r, mc)
-		return
-	}
+
 	scope := frontend.SectionHubScope{Library: sec.LibraryID, Media: sec.Type}
 	if scope.Library == 0 {
 		scope.Library = frontend.LibraryID(sec.ID)
@@ -174,24 +189,44 @@ func (s *Server) sectionHubs(w http.ResponseWriter, r *http.Request, promotedOnl
 	if sec.Mixed {
 		scope.Media = ""
 	}
-	r = r.WithContext(frontend.WithSectionHubScope(s.exp().NoProviderWait(r.Context()), scope))
+	r = r.WithContext(frontend.WithSectionHubScope(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())), scope))
 	route := "hubs/sections/" + strconv.Itoa(sec.ID)
 	if promotedOnly {
 		route += "/promoted"
 	}
-	s.serveHome(w, r, route, func(_ context.Context, r *http.Request) homeBuild {
-		b := s.buildSectionHubs(r, sec, promotedOnly)
-		finalize(r, b.mc)
-		return b
+	if manage {
+		route += "/manage"
+	}
+	s.serveHome(w, r, route, func(ctx context.Context, r *http.Request) homeBuild {
+		if manage {
+			r = r.WithContext(context.WithValue(ctx, manageSectionHubsKey{}, true))
+		}
+		finish := func(b homeBuild) homeBuild {
+			finalize(r, b.mc)
+			if manage {
+				b.served = nil
+			}
+			return b
+		}
+		if publish, ok := r.Context().Value(homeProgressKey{}).(func(homeBuild)); ok {
+			r = r.WithContext(context.WithValue(r.Context(), homeProgressKey{}, func(b homeBuild) {
+				publish(finish(b))
+			}))
+		}
+		if sec.ID == catchUpSectionID {
+			mc := s.catchUpSectionHubs(r, sec, promotedOnly)
+			return finish(homeBuild{mc: mc, section: sec.ID})
+		}
+		return finish(s.buildSectionHubs(r, sec, promotedOnly))
 	})
 }
 
 type pluginSectionPaint struct {
-	scanTruncated bool
-	err           error
-	pages         []hubRender
-	layout        []frontend.NeutralHomeRow
-	served        map[string]frontend.Hub
+	uncacheable bool
+	err         error
+	pages       []hubRender
+	layout      []frontend.NeutralHomeRow
+	served      map[string]frontend.Hub
 }
 
 func (p pluginSectionPaint) rows(painted []model.Hub) []model.Hub {
@@ -209,6 +244,10 @@ func (p pluginSectionPaint) rows(painted []model.Hub) []model.Hub {
 // ids, drawn the way each row's Present asks.
 func (s *Server) preparePluginSectionHubs(ctx context.Context, pr *Request, sec Section, visibleCount int) pluginSectionPaint {
 	return readHomeRow(ctx, func(ctx context.Context) pluginSectionPaint {
+		if loading, ok := ctx.Value(homePluginLoadingKey{}).(func(bool)); ok {
+			loading(true)
+			defer loading(false)
+		}
 		return s.readPluginSectionHubs(ctx, pr, sec, visibleCount)
 	})
 }
@@ -220,14 +259,15 @@ func (s *Server) readPluginSectionHubs(ctx context.Context, pr *Request, sec Sec
 	if !ok || visibleCount <= 0 {
 		return pluginSectionPaint{}
 	}
-	result, _, err := s.readPluginShelfRows(ctx, pr, sec, reader, nil)
+	result, stale, err := s.readPluginShelfRows(ctx, pr, sec, reader, nil)
 	if err != nil {
 		s.log.Warn("plugin section rows", "section", sec.ID, "err", err)
 		return pluginSectionPaint{err: err}
 	}
 	secCopy := sec
 	vis := s.sectionVisibility(ctx, sec)
-	plan := pluginSectionPaint{scanTruncated: result.ScanTruncated, served: map[string]frontend.Hub{}}
+	uncacheable := stale || result.ScanTruncated
+	plan := pluginSectionPaint{uncacheable: uncacheable, served: map[string]frontend.Hub{}}
 	for _, row := range result.Rows {
 		rawItems := pluginShelfTitles(row)
 		if len(rawItems) == 0 {
@@ -239,7 +279,7 @@ func (s *Server) readPluginSectionHubs(ctx context.Context, pr *Request, sec Sec
 			items = items[:visibleCount]
 		}
 		plan.layout = append(plan.layout, frontend.NeutralHomeRow{Present: row.Layout.Present})
-		plan.pages = append(plan.pages, hubRender{titles: items, paint: func(ctx context.Context) model.Hub {
+		plan.pages = append(plan.pages, hubRender{homeID: row.ID, titles: items, paint: func(ctx context.Context) model.Hub {
 			byKey := make(map[string]*frontend.Title, len(items))
 			for i := range items {
 				byKey[items[i].Key.String()] = &items[i]
@@ -260,7 +300,7 @@ func (s *Server) readPluginSectionHubs(ctx context.Context, pr *Request, sec Sec
 				hubType = plexTypeClip
 			}
 			fh := frontend.Hub{ID: row.ID, Title: row.Title, TitleMessage: row.TitleMessage, Type: hubType, Items: rawItems, Promoted: true}
-			if !row.ScanTruncated {
+			if !uncacheable {
 				s.rememberHub(ctx, pr, hubSpec{Hub: fh}, hubCtx{section: sec.ID})
 			}
 			total := len(rawItems)
@@ -324,8 +364,13 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		if !promotedOnly {
 			hubCtx = frontend.WithPluginLibraryOpen(ctx)
 		}
+		frontend.SetHomeBuildStage(ctx, sec.Title)
 		plan := s.preparePluginSectionHubs(hubCtx, pr, sec, visibleCount)
-		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages))
+		hubs := plan.rows(s.paintHomePages(ctx, pr, plan.pages, func(rows []model.Hub) {
+			partial := *mc
+			partial.Hub = stableHomeHubs(pr, plan.rows(rows))
+			publishHomeRows(ctx, homeBuild{mc: &partial, served: plan.served, section: sec.ID, skipCache: plan.uncacheable, pluginPartial: plan.uncacheable})
+		}))
 		if hub := readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
 			return s.sectionMusicVideoHub(ctx, pr, sec, visibleCount)
 		}); hub.Size > 0 {
@@ -336,7 +381,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			err = ctx.Err()
 		}
 		mc.Hub = stableHomeHubs(pr, hubs)
-		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.scanTruncated}
+		return homeBuild{mc: mc, served: plan.served, section: sec.ID, err: err, skipCache: plan.uncacheable, pluginPartial: plan.uncacheable}
 	}
 	if !isVideoSection(sec) {
 		return homeBuild{mc: mc, section: sec.ID}
@@ -370,6 +415,7 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		specs = append(specs, cw)
 	}
 	incomplete := false
+	frontend.SetHomeBuildStage(ctx, "Recently Added")
 	if ra, err := s.recentlyAddedHub(ctx, pr, sec, visibleCount); err == nil {
 		if ra.ID != "" {
 			specs = append(specs, ra)
@@ -401,18 +447,29 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 			}
 		}
 	}
-	// Mixed discovery rows (watchlist, Rediscover) keep only this section's titles.
+	// Mixed discovery rows (watchlist, Rediscover) share one membership
+	// lookup before they keep only this section's titles.
+	var discoverySpecs []hubSpec
+	var discoveryTitles []frontend.Title
 	for _, hs := range s.discoveryHubsFor(ctx, pr, visibleCount, true, vis) {
 		if h, ok := frontend.SectionView(hs.Hub, sec.Type); ok {
-			h.Items = s.filterSectionMembers(ctx, sec, h.Items)
-			if len(h.Items) == 0 {
-				continue
-			}
 			if promotedOnly {
 				h.Promoted = true
 			}
 			hs.Hub = h
-			specs = append(specs, hs)
+			discoverySpecs = append(discoverySpecs, hs)
+			discoveryTitles = append(discoveryTitles, h.Items...)
+		}
+	}
+	keep := s.sectionMemberFilter(ctx, sec, discoveryTitles)
+	for _, spec := range discoverySpecs {
+		if keep != nil {
+			spec.Items = slices.DeleteFunc(slices.Clone(spec.Items), func(title frontend.Title) bool {
+				return !keep(title)
+			})
+		}
+		if len(spec.Items) > 0 {
+			specs = append(specs, spec)
 		}
 	}
 	perftrace.CataloguePhase(ctx, "render")
@@ -430,76 +487,85 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 	for _, spec := range specs {
 		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hc, vis))
 	}
-	painted := s.paintHomePages(ctx, pr, pages)
-	rows := painted[:0]
-	for i, row := range painted {
-		// Only rows with cards or directories can claim a library layout slot.
-		// Keep the first eligible projection for each hub identifier.
-		if len(row.Metadata) == 0 && len(row.Directory) == 0 {
-			continue
-		}
-		if _, duplicate := served[row.HubIdentifier]; duplicate {
-			continue
-		}
-		hub, neutral := homeLayoutFacts(row)
-		if suggestionSlots || strings.Contains(row.HubIdentifier, ".inprogress.") || strings.Contains(row.HubIdentifier, ".recentlyadded.") {
-			hub, neutral = paintedLayoutFacts(row, pages[i].titles)
-		}
-		rows = append(rows, row)
-		layoutHubs = append(layoutHubs, hub)
-		layoutNeutral = append(layoutNeutral, neutral)
-		served[row.HubIdentifier] = specs[i].Hub
-	}
-	if sectionPlaylist != nil {
-		at := 0
-		for i, h := range rows {
-			if strings.Contains(h.HubIdentifier, ".recentlyadded.") {
-				at = i + 1
-				break
-			}
-			if isCustomTVSection(sec) && h.HubIdentifier == "tv.inprogress."+sec.IDString() {
-				at = i + 1
-			}
-		}
-		hub, neutral := homeLayoutFacts(*sectionPlaylist)
-		rows = slices.Insert(rows, at, *sectionPlaylist)
-		layoutHubs = slices.Insert(layoutHubs, at, hub)
-		layoutNeutral = slices.Insert(layoutNeutral, at, neutral)
-	}
-	mc.Hub = stableHomeHubs(pr, s.arrangeHomeRows(ctx, pr, pc, sectionName, rows, layoutHubs, layoutNeutral))
-	if promotedOnly {
-		for i := range mc.Hub {
-			oldID := mc.Hub[i].HubIdentifier
-			newID := libraryHubID(oldID, sec)
-			if newID == oldID {
+	assemble := func(painted []model.Hub) homeBuild {
+		mc := *mc
+		served := maps.Clone(served)
+		layoutHubs := slices.Clone(layoutHubs)
+		layoutNeutral := slices.Clone(layoutNeutral)
+		rows := make([]model.Hub, 0, len(painted))
+		for i, row := range painted {
+			// Only rows with cards or directories can claim a library layout slot.
+			// Keep the first eligible projection for each hub identifier.
+			if len(row.Metadata) == 0 && len(row.Directory) == 0 {
 				continue
 			}
-			mc.Hub[i].HubIdentifier = newID
-			if h, ok := served[oldID]; ok {
-				served[newID] = h
-				rem := h
-				rem.ID = newID
-				s.rememberHub(ctx, pr, hubSpec{Hub: rem}, hc)
-				s.recordPresentedHub(ctx, pr, sec.ID, mc.Hub[i])
-				if strings.HasPrefix(mc.Hub[i].Key, "/hubs/items/") {
-					_, query, _ := strings.Cut(mc.Hub[i].Key, "?")
-					if shelfToken(query) == "" {
-						mc.Hub[i].Key = hubItemsKey(rem, hubCtx{section: sec.ID})
-					}
-					values, _ := url.ParseQuery(query)
-					for _, param := range []string{rankedShelfParam, wideShelfParam, cleanBackdropShelfParam, episodeCountShelfParam} {
-						if value := values.Get(param); value != "" {
-							mc.Hub[i].Key = shelfPresentationValue(mc.Hub[i].Key, param, value)
+			if _, duplicate := served[row.HubIdentifier]; duplicate {
+				continue
+			}
+			hub, neutral := homeLayoutFacts(row)
+			if suggestionSlots || strings.Contains(row.HubIdentifier, ".inprogress.") || strings.Contains(row.HubIdentifier, ".recentlyadded.") {
+				hub, neutral = paintedLayoutFacts(row, pages[i].titles)
+			}
+			rows = append(rows, row)
+			layoutHubs = append(layoutHubs, hub)
+			layoutNeutral = append(layoutNeutral, neutral)
+			served[row.HubIdentifier] = specs[i].Hub
+		}
+		if sectionPlaylist != nil {
+			at := 0
+			for i, h := range rows {
+				if strings.Contains(h.HubIdentifier, ".recentlyadded.") {
+					at = i + 1
+					break
+				}
+				if isCustomTVSection(sec) && h.HubIdentifier == "tv.inprogress."+sec.IDString() {
+					at = i + 1
+				}
+			}
+			hub, neutral := homeLayoutFacts(*sectionPlaylist)
+			rows = slices.Insert(rows, at, *sectionPlaylist)
+			layoutHubs = slices.Insert(layoutHubs, at, hub)
+			layoutNeutral = slices.Insert(layoutNeutral, at, neutral)
+		}
+		mc.Hub = stableHomeHubs(pr, s.arrangeHomeRows(ctx, pr, pc, sectionName, rows, layoutHubs, layoutNeutral))
+		if promotedOnly {
+			for i := range mc.Hub {
+				oldID := mc.Hub[i].HubIdentifier
+				newID := libraryHubID(oldID, sec)
+				if newID == oldID {
+					continue
+				}
+				mc.Hub[i].HubIdentifier = newID
+				if h, ok := served[oldID]; ok {
+					served[newID] = h
+					rem := h
+					rem.ID = newID
+					s.rememberHub(ctx, pr, hubSpec{Hub: rem}, hc)
+					s.recordPresentedHub(ctx, pr, sec.ID, mc.Hub[i])
+					if strings.HasPrefix(mc.Hub[i].Key, "/hubs/items/") {
+						_, query, _ := strings.Cut(mc.Hub[i].Key, "?")
+						if shelfToken(query) == "" {
+							mc.Hub[i].Key = hubItemsKey(rem, hubCtx{section: sec.ID})
+						}
+						values, _ := url.ParseQuery(query)
+						for _, param := range []string{rankedShelfParam, wideShelfParam, cleanBackdropShelfParam, episodeCountShelfParam} {
+							if value := values.Get(param); value != "" {
+								mc.Hub[i].Key = shelfPresentationValue(mc.Hub[i].Key, param, value)
+							}
 						}
 					}
 				}
 			}
 		}
-	}
 
-	s.log.Debug("section hubs rendered", "section", sec.ID, "user", pr.User.ID, "count", visibleCount,
-		"candidateRows", len(specs), "eligibleRows", len(rows), "rows", len(mc.Hub))
-	return homeBuild{mc: mc, served: served, section: sec.ID, outcome: outcome, skipCache: incomplete}
+		s.log.Debug("section hubs rendered", "section", sec.ID, "user", pr.User.ID, "count", visibleCount,
+			"candidateRows", len(specs), "eligibleRows", len(rows), "rows", len(mc.Hub))
+		return homeBuild{mc: &mc, served: served, section: sec.ID, outcome: outcome, skipCache: incomplete}
+	}
+	painted := s.paintHomePages(ctx, pr, pages, func(rows []model.Hub) {
+		publishHomeRows(ctx, assemble(rows))
+	})
+	return assemble(painted)
 }
 
 const defaultHomeRowBudget = 20
@@ -827,6 +893,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	var sharedDisc []frontend.Hub
 	if needDiscovery {
+		frontend.SetHomeBuildStage(ctx, "discovery")
 		disc, filter, err := s.sharedDiscovery(ctx, pr, s.hubContext(pr, 0), rawDir, pinned, count)
 		if filter != nil {
 			ctx = homefilter.With(ctx, filter)
@@ -865,7 +932,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	outcome := homeComplete
 	var pluginErr error
-	var pluginScanTruncated bool
+	var pluginUncacheable bool
 	// Layout rules bind to producer IDs. Plex continuations keep the scoped
 	// wire IDs, which may add an @library suffix to those producer IDs.
 	layoutIDs := map[string]string{}
@@ -882,17 +949,26 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		return nil
 	}
 	prepareSection := func(sec Section, withContinue bool, sel map[string]bool) finishSection {
-		secServed := map[string]frontend.Hub{}
+		frontend.SetHomeBuildStage(ctx, sec.Title)
 		pc := s.hubContext(pr, sec.ID)
 		pc.HomeScoped = true
 		progress := s.homeProgressSpecs(ctx, pr, sel, withContinue && sec.ID == firstSec, count)
+		collectionHubs := sync.OnceValue(func() []model.Hub {
+			var rows []model.Hub
+			for _, h := range collectionCards(sec, pc) {
+				rows = append(rows, readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
+					return s.renderCollectionCardHub(ctx, pr, h)
+				}))
+			}
+			return rows
+		})
 		if isPluginKindSection(sec) {
 			progressStart := len(pages)
 			for _, spec := range progress {
 				pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, s.visibilityCtx(ctx)))
 			}
 			plan := s.preparePluginSectionHubs(ctx, pr, sec, count)
-			pluginScanTruncated = pluginScanTruncated || plan.scanTruncated
+			pluginUncacheable = pluginUncacheable || plan.uncacheable
 			if plan.err != nil {
 				pluginErr = plan.err
 			}
@@ -927,6 +1003,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			start := len(pages)
 			pages = append(pages, plan.pages...)
 			return func(painted []model.Hub) ([]model.Hub, map[string]frontend.Hub) {
+				secServed := map[string]frontend.Hub{}
 				kindHubs := plan.rows(painted[start : start+len(plan.pages)])
 				if musicVideos.Size > 0 {
 					kindHubs = append(kindHubs, musicVideos)
@@ -941,11 +1018,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 						secServed["home.ondeck"] = progress[1].Hub
 					}
 				}
-				for _, h := range collectionCards(sec, pc) {
-					homeRows = append(homeRows, readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
-						return s.renderCollectionCardHub(ctx, pr, h)
-					}))
-				}
+				homeRows = append(homeRows, collectionHubs()...)
 				if sec.ID == firstSec {
 					homeRows = append(homeRows, live...)
 				}
@@ -1056,6 +1129,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		}
 		pageEnd := len(pages)
 		return func(rows []model.Hub) ([]model.Hub, map[string]frontend.Hub) {
+			secServed := map[string]frontend.Hub{}
 			var secRows []model.Hub
 			var layoutHubs []frontend.Hub
 			var layoutNeutral []frontend.NeutralHomeRow
@@ -1092,8 +1166,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 					layoutTitles[libraryHubID(row.HubIdentifier, sec)] = pages[pageStart+len(progress)+i].titles
 				}
 			}
-			for _, h := range collectionCards(sec, pc) {
-				appendRow(s.renderCollectionCardHub(ctx, pr, h), h, false)
+			for _, row := range collectionHubs() {
+				appendRow(row, frontend.Hub{}, false)
 			}
 			if sec.ID == firstSec {
 				for _, row := range live {
@@ -1173,77 +1247,185 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		prepare()
 	}
 	perftrace.CataloguePhase(ctx, "home_render")
-	painted := s.paintHomePages(ctx, pr, pages)
+	var playlistRows []model.Hub
+	assemble := func(painted []model.Hub) homeBuild {
+		clear(layoutIDs)
+		clear(layoutTitles)
 
-	served := map[string]frontend.Hub{}
-	secBuilt := make(map[int][]model.Hub, len(allowedSecs))
-	parentIdx := map[int]parentHubIndex{}
+		served := map[string]frontend.Hub{}
+		secBuilt := make(map[int][]model.Hub, len(allowedSecs))
+		parentIdx := map[int]parentHubIndex{}
 
-	// Build non-subset sections first so subset sections can compare against their
-	// parent library's rows regardless of ordering in contentDirectoryID.
-	for _, sec := range allowedSecs {
-		if selected == nil && parentOf[sec.ID] != 0 {
-			continue
-		}
-		rows, secServed := finish[sec.ID](painted)
-		secBuilt[sec.ID] = rows
-		for id, h := range secServed {
-			served[id] = h
-		}
-		if neededParents[sec.ID] {
-			parentIdx[sec.ID] = indexParentHubRows(rows, sec.ID, parentRefCap)
-		}
-	}
-
-	// For per-directory requests naming a subset library whose parent is pinned,
-	// build the parent's reference rows from the memoised recommender.
-	if selected == nil {
-		for pID := range neededParents {
-			if _, ok := parentIdx[pID]; ok {
+		// Build non-subset sections first so subset sections can compare against their
+		// parent library's rows regardless of ordering in contentDirectoryID.
+		for _, sec := range allowedSecs {
+			if selected == nil && parentOf[sec.ID] != 0 {
 				continue
 			}
-			for _, pSec := range explicitPinnedSecs {
-				if pSec.ID == pID {
-					pRows, _ := parentFinish[pID](painted)
-					parentIdx[pID] = indexParentHubRows(pRows, pID, parentRefCap)
-					break
-				}
+			rows, secServed := finish[sec.ID](painted)
+			secBuilt[sec.ID] = rows
+			for id, h := range secServed {
+				served[id] = h
+			}
+			if neededParents[sec.ID] {
+				parentIdx[sec.ID] = indexParentHubRows(rows, sec.ID, parentRefCap)
 			}
 		}
-	}
 
-	// Build subset sections and suppress rows that do not differ meaningfully from
-	// their parent library's Home rows.
-	for _, sec := range allowedSecs {
-		if selected != nil || parentOf[sec.ID] == 0 {
-			continue
-		}
-		rows, secServed := finish[sec.ID](painted)
-		if idx, ok := parentIdx[parentOf[sec.ID]]; ok {
-			filtered := make([]model.Hub, 0, len(rows))
-			for _, mh := range rows {
-				if isCrossLibraryHub(mh.HubIdentifier) {
-					filtered = append(filtered, mh)
+		// For per-directory requests naming a subset library whose parent is pinned,
+		// build the parent's reference rows from the memoised recommender.
+		if selected == nil {
+			for pID := range neededParents {
+				if _, ok := parentIdx[pID]; ok {
 					continue
 				}
-				stem := rowHubID(mh.HubIdentifier)
-				if frontend.SubsetRowDistinct(hubItemKeys(mh), idx.byRow[stem], idx.all) {
-					filtered = append(filtered, mh)
+				for _, pSec := range explicitPinnedSecs {
+					if pSec.ID == pID {
+						pRows, _ := parentFinish[pID](painted)
+						parentIdx[pID] = indexParentHubRows(pRows, pID, parentRefCap)
+						break
+					}
 				}
 			}
-			rows = filtered
 		}
-		secBuilt[sec.ID] = rows
-		for _, mh := range rows {
-			if src, ok := secServed[mh.HubIdentifier]; ok {
-				served[mh.HubIdentifier] = src
+
+		// Build subset sections and suppress rows that do not differ meaningfully from
+		// their parent library's Home rows.
+		for _, sec := range allowedSecs {
+			if selected != nil || parentOf[sec.ID] == 0 {
+				continue
+			}
+			rows, secServed := finish[sec.ID](painted)
+			if idx, ok := parentIdx[parentOf[sec.ID]]; ok {
+				filtered := make([]model.Hub, 0, len(rows))
+				for _, mh := range rows {
+					if isCrossLibraryHub(mh.HubIdentifier) {
+						filtered = append(filtered, mh)
+						continue
+					}
+					stem := rowHubID(mh.HubIdentifier)
+					if frontend.SubsetRowDistinct(hubItemKeys(mh), idx.byRow[stem], idx.all) {
+						filtered = append(filtered, mh)
+					}
+				}
+				rows = filtered
+			}
+			secBuilt[sec.ID] = rows
+			for _, mh := range rows {
+				if src, ok := secServed[mh.HubIdentifier]; ok {
+					served[mh.HubIdentifier] = src
+				}
 			}
 		}
-	}
 
-	var playlistRows []model.Hub
+		// Bound automatic shelves on older clients without a composed list
+		// and allocate those shelves across their pinned libraries.
+		if selected == nil && !composed {
+			if len(allowedSecs) > 1 {
+				crossCount := len(playlistRows)
+				libLengths := make([]int, len(allowedSecs))
+				for i, sec := range allowedSecs {
+					for _, mh := range secBuilt[sec.ID] {
+						if isCrossLibraryHub(mh.HubIdentifier) {
+							crossCount++
+						} else {
+							libLengths[i]++
+						}
+					}
+				}
+				caps := frontend.AllocateRowBudget(libLengths, max(homeBudget-crossCount, 0))
+				for i, sec := range allowedSecs {
+					secBuilt[sec.ID] = trimSectionLibraryRows(secBuilt[sec.ID], caps[i])
+				}
+			} else if len(allowedSecs) == 1 && len(explicitPinnedSecs) > 1 {
+				perDirCap := max(homeBudget/len(explicitPinnedSecs), 1)
+				sec := allowedSecs[0]
+				secBuilt[sec.ID] = trimSectionLibraryRows(secBuilt[sec.ID], perDirCap)
+			}
+		}
+
+		var allRows []model.Hub
+		rowSections := map[string]Section{}
+		for i, sec := range allowedSecs {
+			qualify := (len(allowedSecs) > 1 && i > 0) ||
+				(len(allowedSecs) == 1 && len(explicitPinnedSecs) > 1 && sec.ID != explicitPinnedSecs[0].ID)
+			for _, mh := range secBuilt[sec.ID] {
+				if composed {
+					rowSections[mh.HubIdentifier] = sec
+				} else if qualify && !isCrossLibraryHub(mh.HubIdentifier) {
+					mh.Title = frontend.QualifyLibraryRowTitle(mh.Title, sec.Title)
+				}
+				allRows = append(allRows, mh)
+			}
+		}
+		allRows = append(allRows, playlistRows...)
+		if composed {
+			allRows = s.arrangeScopedHomeRows(ctx, pr, allRows, layoutIDs, layoutTitles, rowSections, onlySection, excludeContinue, promoteContinue)
+			if pinnedLibraries != nil {
+				allRows = slices.DeleteFunc(allRows, func(row model.Hub) bool {
+					return row.Library != 0 && !row.ExplicitLibrary && !pinnedLibraries[row.Library]
+				})
+			}
+			if onlySection == 0 && !shelves {
+				allRows = mergeLibraryPieces(allRows, layoutIDs)
+			}
+			if excludeContinue {
+				if !promoteContinue {
+					delete(served, "home.continue")
+				}
+				delete(served, "home.ondeck")
+			}
+		}
+
+		mc := hubContainer()
+		mc.Hub = stableHomeHubs(pr, allRows)
+		var renamed map[string]shelfRef
+		if shelves {
+			secID := allowedSecs[0].ID
+			if onlySection != 0 {
+				secID = onlySection
+			}
+			mc.Hub, renamed = collectionShelves(mc.Hub, secID)
+			s.rememberShelves(renamed)
+			for id, ref := range renamed {
+				if h, ok := served[ref.hub]; ok {
+					served[id] = h
+				}
+			}
+		}
+		if promoteContinue {
+			projectMovedHomeRows(mc.Hub, served)
+		}
+		finalizeHomeHubs(pr, mc, count, func(row model.Hub) bool {
+			id := row.HubIdentifier
+			producerID := id
+			if ref, ok := renamed[id]; ok {
+				producerID = ref.hub
+			}
+			return selection.keep(id, producerID, layoutIDs[producerID])
+		})
+		buildSec := onlySection
+		if len(allowedSecs) == 1 && !wantPlaylists {
+			buildSec = allowedSecs[0].ID
+		}
+		pluginErr := pluginErr
+		skipCache := pluginErr != nil || pluginUncacheable
+		if multiSection {
+			// The plugin read already logged its failure. Serve the other libraries
+			// and let the next request rebuild the missing rows.
+			pluginErr = nil
+		} else if pluginErr == nil && len(allowedSecs) == 1 && isPluginKindSection(allowedSecs[0]) {
+			pluginErr = ctx.Err()
+		}
+		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache, pluginPartial: pluginUncacheable}
+	}
+	painted := s.paintHomePages(ctx, pr, pages, func(rows []model.Hub) {
+		publishHomeRows(ctx, assemble(rows))
+	})
 	if wantPlaylists {
-		if plHub, _, ok := s.playlistsHubProjection(ctx, pr, count); ok && (candidateSelection == nil || candidateSelection[plHub.HubIdentifier]) {
+		frontend.SetHomeBuildStage(ctx, "playlists")
+		plHub, _, ok := s.playlistsHubProjection(ctx, pr, count)
+		if ok && (candidateSelection == nil || candidateSelection[plHub.HubIdentifier]) {
 			arranged := []model.Hub{plHub}
 			if !composed {
 				hFact, nFact := homeLayoutFacts(plHub)
@@ -1259,105 +1441,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		}
 	}
 
-	// Bound automatic shelves on older clients without a composed list
-	// and allocate those shelves across their pinned libraries.
-	if selected == nil && !composed {
-		if len(allowedSecs) > 1 {
-			crossCount := len(playlistRows)
-			libLengths := make([]int, len(allowedSecs))
-			for i, sec := range allowedSecs {
-				for _, mh := range secBuilt[sec.ID] {
-					if isCrossLibraryHub(mh.HubIdentifier) {
-						crossCount++
-					} else {
-						libLengths[i]++
-					}
-				}
-			}
-			caps := frontend.AllocateRowBudget(libLengths, max(homeBudget-crossCount, 0))
-			for i, sec := range allowedSecs {
-				secBuilt[sec.ID] = trimSectionLibraryRows(secBuilt[sec.ID], caps[i])
-			}
-		} else if len(allowedSecs) == 1 && len(explicitPinnedSecs) > 1 {
-			perDirCap := max(homeBudget/len(explicitPinnedSecs), 1)
-			sec := allowedSecs[0]
-			secBuilt[sec.ID] = trimSectionLibraryRows(secBuilt[sec.ID], perDirCap)
-		}
-	}
-
-	var allRows []model.Hub
-	rowSections := map[string]Section{}
-	for i, sec := range allowedSecs {
-		qualify := (len(allowedSecs) > 1 && i > 0) ||
-			(len(allowedSecs) == 1 && len(explicitPinnedSecs) > 1 && sec.ID != explicitPinnedSecs[0].ID)
-		for _, mh := range secBuilt[sec.ID] {
-			if composed {
-				rowSections[mh.HubIdentifier] = sec
-			} else if qualify && !isCrossLibraryHub(mh.HubIdentifier) {
-				mh.Title = frontend.QualifyLibraryRowTitle(mh.Title, sec.Title)
-			}
-			allRows = append(allRows, mh)
-		}
-	}
-	allRows = append(allRows, playlistRows...)
-	if composed {
-		allRows = s.arrangeScopedHomeRows(ctx, pr, allRows, layoutIDs, layoutTitles, rowSections, onlySection, excludeContinue, promoteContinue)
-		if pinnedLibraries != nil {
-			allRows = slices.DeleteFunc(allRows, func(row model.Hub) bool {
-				return row.Library != 0 && !row.ExplicitLibrary && !pinnedLibraries[row.Library]
-			})
-		}
-		if onlySection == 0 && !shelves {
-			allRows = mergeLibraryPieces(allRows, layoutIDs)
-		}
-		if excludeContinue {
-			if !promoteContinue {
-				delete(served, "home.continue")
-			}
-			delete(served, "home.ondeck")
-		}
-	}
-
-	mc := hubContainer()
-	mc.Hub = stableHomeHubs(pr, allRows)
-	var renamed map[string]shelfRef
-	if shelves {
-		secID := allowedSecs[0].ID
-		if onlySection != 0 {
-			secID = onlySection
-		}
-		mc.Hub, renamed = collectionShelves(mc.Hub, secID)
-		s.rememberShelves(renamed)
-		for id, ref := range renamed {
-			if h, ok := served[ref.hub]; ok {
-				served[id] = h
-			}
-		}
-	}
-	if promoteContinue {
-		projectMovedHomeRows(mc.Hub, served)
-	}
-	finalizeHomeHubs(pr, mc, count, func(row model.Hub) bool {
-		id := row.HubIdentifier
-		producerID := id
-		if ref, ok := renamed[id]; ok {
-			producerID = ref.hub
-		}
-		return selection.keep(id, producerID, layoutIDs[producerID])
-	})
-	buildSec := onlySection
-	if len(allowedSecs) == 1 && !wantPlaylists {
-		buildSec = allowedSecs[0].ID
-	}
-	skipCache := pluginErr != nil || pluginScanTruncated
-	if multiSection {
-		// The plugin read already logged its failure. Serve the other libraries
-		// and let the next request rebuild the missing rows.
-		pluginErr = nil
-	} else if pluginErr == nil && len(allowedSecs) == 1 && isPluginKindSection(allowedSecs[0]) {
-		pluginErr = ctx.Err()
-	}
-	return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
+	return assemble(painted)
 }
 
 // arrangeScopedHomeRows places the available library projections together

@@ -135,9 +135,9 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 	var coldIDs []int64
 	var remaining []*specRow
 	var remainingIndexes []int
-	cold := s.idx.current() == nil && s.plainMemberViewer(user)
+	useHeads := (core.PublishedCollectionReads(ctx) || s.idx.current() == nil) && s.plainMemberViewer(user)
 	for i, row := range rows {
-		if cold && s.plainPersistedMembers(row) {
+		if useHeads && s.plainPersistedMembers(row) {
 			coldIDs = append(coldIDs, row.id)
 		} else {
 			remaining = append(remaining, row)
@@ -261,6 +261,10 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 			continue
 		}
 		ms, err := s.membersFor(ctx, row, true)
+		if errors.Is(err, errNotBuilt) && core.PublishedCollectionReads(ctx) {
+			dynamic[i] = true // There is no published membership to include yet.
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
 		}
@@ -294,6 +298,9 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 	if user != nil && state != nil {
 		seen := make(map[core.RatingKey]bool)
 		for _, ms := range members {
+			if ms == nil {
+				continue
+			}
 			pr := ms.personalRules()
 			if len(pr.include)+len(pr.exclude) == 0 {
 				continue

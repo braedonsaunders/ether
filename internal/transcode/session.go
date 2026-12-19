@@ -239,8 +239,11 @@ type sessionInput struct {
 	liveDurations        map[int]map[int]time.Duration // live: each published segment's real length (session_playlist.go)
 
 	qualityPinned              bool
+	fixedVelaTrack             atomic.Int32 // track plus one, zero means unpinned
+	fixedVelaMediaStartAt      time.Time    // last encoder start requested by an init or segment GET
 	autoEncodeQuality          bool
 	allowUnmeasuredH264Opening bool
+	tryUnmeasuredSoftware      bool
 	preferredOpeningRendition  string
 	encoderQualityReason       string
 	staticTSQuality            bool
@@ -477,6 +480,7 @@ type run struct {
 	decodeInput         decodeInput
 	hardwareInit        hardwareInitCheck
 	hardwareFailure     string
+	startupInput        interface{ EncoderInputWaitingForData() bool }
 	textBurn            bool
 	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu
@@ -671,7 +675,11 @@ func (s *Session) PlaybackState(state string) {
 			s.log.Info("player paused; retaining output", "retention", retention)
 		}
 		s.lastAccess.Store(now.UnixNano())
+		s.releasePausedDASHOpeningLocked()
 	case "playing":
+		if s.dash != nil {
+			s.dash.played = true
+		}
 		s.stoppedAt.Store(0)
 		s.lastAccess.Store(now.UnixNano())
 		if s.pausedAt.Swap(0) != 0 {
@@ -691,6 +699,9 @@ func (s *Session) PlaybackState(state string) {
 func (s *Session) Decision() core.Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if track := s.fixedVelaTrack.Load(); track > 0 && int(track) <= len(s.rungs) {
+		return s.rungs[track-1].decision
+	}
 	return s.decision
 }
 

@@ -126,6 +126,7 @@ var tierTouchSources = []touchSource{
 	{table: "prerolls_seen_titles", column: "rating_key"},
 	{table: "preroll_attempts", column: "feature_key"},
 	{table: "resolver_history", column: "rating_key"},
+	{table: "resolver_history", column: "show_key"},
 	{table: "state_sync_journal", column: "rating_key"},
 	{table: "state_sync_lock", column: "rating_key"},
 	{table: "plexwatch_remote", column: "rating_key"},
@@ -141,6 +142,7 @@ var tierTouchSources = []touchSource{
 	{table: "plex_downloads", column: "snapshot", form: touchScan},
 	{table: "plex_playqueues", column: "data", form: touchScan},
 	{table: "plex_sessions", column: "data", form: touchScan},
+	{table: "plex_restart_hls", column: "item"}, // Restart bindings need the title to reopen the same HLS stream.
 	{table: "plex_decision_arms", column: "title_key"},
 	{table: "plex_version_flows", column: "title_key"},
 	{table: "playback_live_sessions", column: "data", form: touchScan},
@@ -194,6 +196,7 @@ var tierTouchSources = []touchSource{
 var tierUntouchedTables = []string{
 	"catalog_title_short_", "catalog_alt_short_", "catalog_short_bootstrap", // Derived short-search index and repair state.
 	"catalog_person_search_fold", // Unicode mapping, independent of titles.
+	"catalog_person_title_rank",  // Derived from titles and credits by triggers.
 	"arr_downloaded_",            // Rebuilt from arr_titles, which already pins the parent keys.
 	// Pending favourite-episode alert totals carry their own show and episode
 	// text, so delivering them never reads the catalogue row.
@@ -201,6 +204,9 @@ var tierUntouchedTables = []string{
 	"maintenance_task", // Maintenance task scheduling and status.
 	// Sealed playback reservations name a session and generation, never a title.
 	"clusterplayback_unpublished",
+	// Receipt claims are durable until expiry to enforce at-most-once
+	// interactions. The digest and action carry no title key.
+	"experience_receipt_token_claims",
 	"plexwatch_pms_export_clock",
 	"transcode_decode_caps", // Device capabilities hold no title references.
 	// Jobs reference a permanent keep_bindings row, already a touch
@@ -209,6 +215,12 @@ var tierUntouchedTables = []string{
 	"keep_reasons", "keep_holds", "keep_routes", "keep_account_reads", "keep_jobs", "keep_dispatches",
 	// Per-viewer Home generations hold no title references.
 	"state_watch_listing", "state_continue_hidden_revision", "state_playlists_revision", "watchlist_items_revision",
+	// Continue Watching projects episode keys from history and watch state,
+	// which already keep the underlying titles.
+	"state_continue_history_candidates", "state_continue_history_leaders",
+	"state_continue_watch_candidates", "state_continue_watch_leaders",
+	// Shelf members are cached ordinals of a generated Plex response.
+	"plex_shelf_members",
 	// Per-viewer counters track changes to watchlist_items, which holds the title keys.
 	"watchlist_revisions",
 	"loudness_",        // Measured loudness, rebuilt on the next play-through.
@@ -219,6 +231,8 @@ var tierUntouchedTables = []string{
 	// Release identity memory (blocklist links, failed grabs) names releases, not titles.
 	"resolver_content_links",
 	"resolver_failed_grabs",
+	// A stored search's candidates; its history row holds the title keys.
+	"resolver_history_candidates",
 	// The NZB vault keeps release payloads and aliases; a removed title's
 	// releases are re-found by search, so the vault never pins a title.
 	"vault_",
@@ -283,6 +297,9 @@ var tierUntouchedTables = []string{
 	"libraries", "libraries_", "plugin_", "plugins_setup", "plugins_schedule_runs",
 	// Id mappings (see above).
 	"frontend_compact_ids", "frontend_compact_id_counters", "silo_source_offer_ids", "frontend_client_families", "frontend_clients_seen",
+	// Release publication supplies the title and release pair. The assigned
+	// Part ID survives cache refresh and eviction without pinning the title.
+	"plex_release_parts",
 	// Vela replay data, installed skins and the download admission lock hold no title references.
 	"vela_replays", "vela_skins", "vela_download_admission",
 	// Profile preferences, credentials and group membership name viewers only.
@@ -308,18 +325,21 @@ var tierUntouchedTables = []string{
 	// Local candidates are rebuildable suggestions. The other local tables
 	// here record paths, file details, personal labels or scan bookkeeping.
 	"local_candidates", "local_dirs", "local_file_episodes", "local_file_parts", "local_import_state",
-	"local_node_roots", // Physical mount observations and scan epochs are node-local.
+	"local_file_plex_releases", // Release bindings belong to files. Matched titles are kept by local_files.
+	"local_node_roots",         // Physical mount observations and scan epochs are node-local.
 	"local_personal", "local_personal_counts", "local_personal_entries", "local_personal_folders",
 	"local_personal_rank_counts", "local_personal_rank_favorite", "local_personal_rank_rows", "local_personal_rank_watch", "local_personal_scan_rank_guard", "local_personal_search", "local_personal_search_fts", "local_personal_search_fts_", "local_roots", "local_seq", "local_sidecars", "local_sidecar_ids",
 	// Expiring audio fallback verdicts are rebuilt on playback.
 	"playback_audio_fallback",
 	// Derived indexes of title references in collections_specs, already a touch source.
 	"collections_title_refs", "collections_watch_order",
+	// Derived FTS index of collection names from collections_specs.
+	"collections_search_ascii", "collections_search_ascii_",
 	"provider_speed_results",
 	"state_play_contexts",
 	// Live sports events are keyed by plugin event ids, never catalogue titles.
 	"live_event_reveals", "viewer_push_liveevent_claims",
-	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens",
+	"sessions_devices", "sessions_play_caps", "sessions_lazy_", "sessions_sample_receipts", "sessions_delivery_tokens", "sessions_version_revocations",
 	"sessions_xtream_connections", "viewer_alert_preferences", "viewer_episode_scan", "viewer_policy_",
 	"viewer_contact_info", "viewer_push_subscriptions", "favorites_mirror", "notinterested_revisions", "state_playlist_markers",
 	"favorites_plex_channels", // Last imported Plex guide snapshot, keyed by channel ID.
@@ -328,6 +348,9 @@ var tierUntouchedTables = []string{
 	"mdblist_accounts", "mdblist_post_pacing",
 	"plexwatch_account", "plexwatch_fence", "plexwatch_pin", "plexwatch_pms", "plexwatch_pms_held", "plexwatch_pms_unmatched",
 	"plexwatch_pms_viewer", "plex_counters", "personalize_overrides", "personalize_ranker",
+	// Per-viewer ranking observations and labels describe past recommendations.
+	// An impression does not keep the titles it displayed in the catalogue.
+	"personalize_home_impressions", "personalize_home_rank_labels",
 	"personalize_recommendation_days", "personalize_recommendation_deliveries", "personalize_recommendation_starts", "personalize_recommendation_upgrades", "personalize_row_impressions", "personalize_serves", "personalize_pages", "trackprefs_rules",
 	"episodeorder_groups", "watchlist_meta", "watchlist_settings", "watchlist_community_jobs", "watchlist_community_locks", "watchlist_availability_jobs", "migrate_plans",
 	// Cluster, placement, playback plumbing (titles only through the
@@ -338,6 +361,7 @@ var tierUntouchedTables = []string{
 	"livetv_readiness", "livetv_refresh_leases", "livetv_source_refresh", "livetv_showcase",
 	"livetv_catchup_watch", // Catch-up watch state names airings (channel and start), never a title.
 	// Settings, logs and plugins' own plumbing.
+	"plugins_marketplace_indexes", // Signed indexes are cached by marketplace ID and hold no title references.
 	"backup_", "notify_channels", "notify_once", "notify_push_keys", "notify_settings", "overlays_settings",
 	"prerolls", "prerolls_settings", "stats_costs", "stats_device_registry", "stats_device_registry_counter", "stats_indexer_days",
 	"stats_debrid_days", "stats_stream_days",

@@ -181,6 +181,9 @@ func (b *addonBackend) Search(ctx context.Context, req core.SearchRequest, reser
 	if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) || (core.KeepWork(ctx) && skipKeep(ctx, mgr, rec)) {
 		return nil, nil
 	}
+	if rec.Manifest.SourceScope() == "own" && (req.Category == "" || req.SourceLibrary != rec.ID) {
+		return nil, nil
+	}
 	if req.Category != "" {
 		return b.categorySearch(ctx, mgr, rec, req, reserve)
 	}
@@ -782,10 +785,10 @@ func (s *StreamSources) directRelease(ctx context.Context, rec plugins.Record, r
 // directStream reads a direct release's GUID back: the plugin, and the
 // lazy stream id or the file path.
 func directStream(guid string) (plugin, kind, ref string, ok bool) {
-	rest, ok := strings.CutPrefix(guid, "plugin:")
-	if !ok {
+	if !core.IsPluginStreamGUID(guid) {
 		return "", "", "", false
 	}
+	rest, _ := strings.CutPrefix(guid, "plugin:")
 	for _, k := range []string{":lazy:", ":file:"} {
 		if i := strings.Index(rest, k); i > 0 {
 			return rest[:i], strings.Trim(k, ":"), rest[i+len(k):], true
@@ -830,7 +833,7 @@ func PluginSourceRows(recs []plugins.Record, placed []config.PluginIndexer, with
 		}
 		out = append(out, config.Indexer{
 			ID: config.PluginIndexerID(r.ID), Name: r.Name, Kind: config.IndexerKindAddon, Plugin: r.ID,
-			URL: r.SourceURL, Protocol: "torrent", Enabled: on, Priority: p,
+			URL: r.SourceURL, Protocol: "torrent", Enabled: on, Priority: p, OwnLibrary: r.Manifest.SourceScope() == "own",
 		})
 	}
 	return out

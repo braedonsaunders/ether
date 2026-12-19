@@ -78,6 +78,7 @@ admin/admin.go routes GET /api/users/{id}/devices | read
 admin/admin.go routes GET /api/users/{id}/identities | read
 admin/admin.go routes GET /api/viewers/{id}/apps | read
 admin/admin.go routes GET /api/viewers/{id}/contact-info | read
+admin/admin.go routes GET /api/viewers/{id}/default-vela-skin | read
 admin/admin.go routes GET /api/viewers/{id}/favorite-episode-alert | read
 admin/admin.go routes GET /api/viewers/{id}/favorites-mirror | read
 admin/admin.go routes GET /api/viewers/{id}/not-interested | read
@@ -96,6 +97,7 @@ admin/collections_api.go collectionRoutes GET /api/catalog/lookup | read
 admin/collections_api.go collectionRoutes GET /api/catalog/poster/{key} | derived
 admin/collections_api.go collectionRoutes GET /api/catalog/tags | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/library | read
+admin/collections_api.go collectionRoutes HEAD /api/catalog/title/{key}/library | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/matches | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/releases | read
 admin/collections_api.go collectionRoutes GET /api/catalog/title/{key}/tags | read
@@ -300,6 +302,7 @@ app/specialist_server.go buildServerRole * /ether/ | mount
 app/updates.go updatesHandler GET /notes | read
 app/updates.go updatesHandler GET /{$} | read
 app/vault_admin.go registerVaultAdmin GET /vault | read
+app/vault_admin.go registerVaultAdmin GET /vault/fetches | read
 app/vault_admin.go registerVaultAdmin GET /vault/import/{id} | read
 app/vault_admin.go registerVaultAdmin GET /vault/releases | read
 app/vault_admin.go registerVaultAdmin pattern pattern | mount
@@ -392,6 +395,8 @@ overlays/http.go Router GET /settings | read
 overlays/http.go Router GET /variants/{key} | read
 plugins/http.go Handler GET / | read
 plugins/http.go Handler GET /catalogue | derived
+plugins/http.go Handler GET /catalogue/entries/{entry} | derived
+plugins/http.go Handler GET /marketplaces | derived
 plugins/http.go Handler GET /runtime-limits | read
 plugins/http.go Handler GET /{id} | read
 plugins/http.go Handler GET /{id}/addon-config | read

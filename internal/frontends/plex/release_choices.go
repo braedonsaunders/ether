@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,7 @@ import (
 )
 
 const (
-	releaseChoicePrefix   = "choose-release:"
+	releaseChoicePrefix   = frontend.ReleaseChoicePrefix
 	releaseHandlePrefix   = "release-handle:"
 	releaseSearchInterval = 30 * time.Second
 	releaseHandleTTL      = 5 * time.Minute
@@ -270,6 +271,11 @@ func isReleaseChoice(selector string) bool {
 	return strings.HasPrefix(selector, releaseChoicePrefix) || strings.HasPrefix(selector, releaseHandlePrefix)
 }
 
+func isVaultPackChoice(selector string) bool {
+	id, stock := strings.CutPrefix(selector, releaseChoicePrefix)
+	return stock && frontend.IsVaultPack(id)
+}
+
 func (s *Server) appendReleaseChoices(ctx context.Context, pr *Request, t *frontend.Title, req frontend.ResolveRequest, versions []frontend.ReleaseVariant) []frontend.ReleaseVariant {
 	if len(versions) > 0 && versions[0].FixedLabel {
 		return versions
@@ -286,22 +292,102 @@ func (s *Server) appendReleaseChoices(ctx context.Context, pr *Request, t *front
 	if err != nil {
 		return versions
 	}
-	out := versions
-	for _, v := range choices {
-		if v.Availability == frontend.VersionUnavailable {
-			continue
-		}
-		if len(out) == len(versions) {
-			out = append([]frontend.ReleaseVariant(nil), versions...)
-		}
-		v.ID = releaseChoicePrefix + v.Release.ID
-		v.Label += " · " + releaseChoiceStatus(pr, releaseChoiceCached(v))
-		out = append(out, v)
-	}
-	if len(out) == len(versions) && pr.detailRefillRequested {
+	out := mergePlexReleaseChoices(versions, choices, pr, t.Type == frontend.TypeEpisode)
+	if pr.detailRefillRequested && !slices.ContainsFunc(choices, playableReleaseChoice) {
 		s.watchVariants(pr, t)
 	}
 	return out
+}
+
+// Auto and the configured choices keep their selectors. An exact listing
+// for a file already offered by an explicit slot adds no new source.
+func mergePlexReleaseChoices(versions, choices []frontend.ReleaseVariant, pr *Request, episode bool) []frontend.ReleaseVariant {
+	out := append([]frontend.ReleaseVariant(nil), versions...)
+	var packChoices map[string]bool
+	files := map[string]int{}
+	for i, v := range out {
+		if !v.Auto && v.Release.ID != "" && !placeholderSlot(v) &&
+			v.ID != frontend.MoreVersionsSelector &&
+			frontend.VersionSlotLanguage(v.ID) == "" {
+			for _, key := range plexReleaseFileKeys(v.Release) {
+				files[key] = i
+			}
+		}
+	}
+	for _, v := range choices {
+		if !playableReleaseChoice(v) {
+			continue
+		}
+		// The first choice from an episode's vault pack carries the pack's ID.
+		id := v.Release.ID
+		if pack := frontend.VaultPack(v.Release); episode && pack != "" && !packChoices[pack] {
+			if packChoices == nil {
+				packChoices = make(map[string]bool)
+			}
+			packChoices[pack] = true
+			id = pack
+		}
+		v.ID = releaseChoicePrefix + id
+		v.Label += " · " + releaseChoiceStatus(pr, releaseChoiceCached(v))
+		keys := plexReleaseFileKeys(v.Release)
+		i := len(out)
+		for _, key := range keys {
+			if at, ok := files[key]; ok {
+				i = min(i, at)
+			}
+		}
+		if i == len(out) {
+			out = append(out, v)
+		} else if plexVersionReadiness(v.Availability) > plexVersionReadiness(out[i].Availability) {
+			if isReleaseChoice(out[i].ID) {
+				out[i] = v
+			} else {
+				// Keep a configured selector and any probe for this file.
+				if out[i].ID == out[i].Release.ID {
+					out[i].ID = v.Release.ID
+				}
+				if out[i].Info.Estimated {
+					out[i].Info = v.Info
+				}
+				out[i].Release = v.Release
+				out[i].Availability, out[i].AvailabilityNote = v.Availability, v.AvailabilityNote
+			}
+		}
+		for _, key := range keys {
+			files[key] = i
+		}
+	}
+	return out
+}
+
+func playableReleaseChoice(v frontend.ReleaseVariant) bool {
+	return v.Release.ID != "" && v.Availability != frontend.VersionUnavailable
+}
+
+func plexReleaseFileKeys(r frontend.Release) []string {
+	var keys []string
+	for _, key := range [...]struct{ kind, value string }{
+		{"release", r.ID}, {"torrent", r.TorrentInfoHash()}, {"content", r.ContentID},
+		{"descriptor", r.SourceHash}, {"local", r.LocalFileIdentity}, {"stream", r.StreamURL},
+	} {
+		if key.value != "" {
+			keys = append(keys, r.ScopedContentID(key.kind+":"+key.value))
+		}
+	}
+	return keys
+}
+
+func plexVersionReadiness(availability frontend.VersionAvailability) int {
+	switch availability {
+	case frontend.VersionInstant:
+		return 3
+	case frontend.VersionCached:
+		return 2
+	case frontend.VersionFetch:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func (s *Server) prepareReleaseChoice(ctx context.Context, pr *Request, key frontend.RatingKey, caps frontend.ClientCaps, selector string, allowFallback bool) (*frontend.PlaySession, error) {
@@ -334,9 +420,29 @@ func (s *Server) openReleaseChoice(ctx context.Context, pr *Request, t *frontend
 	var release frontend.Release
 	var playID string
 	if id, stock := strings.CutPrefix(selector, releaseChoicePrefix); stock {
-		release, ok = source.LookupReleaseChoice(key, id)
-		if !ok {
-			return nil, frontend.ErrVersionUnavailable
+		if offer, found := s.issuedVersion(s.playIdentityFor(pr, key), selector); frontend.IsVaultPack(id) && found && frontend.VaultPack(offer.Release) == id {
+			release = offer.Release
+		} else if frontend.IsVaultPack(id) {
+			// Reapply the current episode numbering to the stored descriptor.
+			// A Part binding identifies the pack, while the release still
+			// carries the file target and the evidence needed to open it.
+			req := frontend.ResolveRequest{Title: t, Client: caps, User: pr.User}
+			choices, err := source.ReleaseChoices(frontend.WithLocalResponse(ctx), req, false)
+			if err != nil {
+				return nil, err
+			}
+			i := slices.IndexFunc(choices, func(v frontend.ReleaseVariant) bool {
+				return v.Availability != frontend.VersionUnavailable && frontend.VaultPack(v.Release) == id
+			})
+			if i < 0 {
+				return nil, frontend.ErrVersionUnavailable
+			}
+			release = choices[i].Release
+		} else {
+			release, ok = source.LookupReleaseChoice(ctx, key, id)
+			if !ok {
+				return nil, frontend.ErrVersionUnavailable
+			}
 		}
 	} else {
 		admit := !frontend.PrerollPreparation(ctx)

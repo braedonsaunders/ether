@@ -155,6 +155,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	if ps.RestartBitrateKbps > 0 && req.Intent.AllowTranscoding != nil && !*req.Intent.AllowTranscoding {
 		opts.DisableVideoTranscode = true
 	}
+	opts.PreferMP4InterleaveRemux = b.deps.Transcoder != nil && prefersMP4InterleaveRemux(ps, opts)
 	dec, err := Decide(b.deps.Playback, b.deps.Transcoder, DecisionRequest{
 		Session: ps, Caps: caps, Options: opts, PreferRemux: preferRemux,
 		Protocol: protocol, RemoteMaxBitrateKbps: admitted.RemoteMaxBitrateKbps,
@@ -163,15 +164,20 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	if err != nil {
 		return frontend.PlayPlan{}, err
 	}
+	admission := versionAdmission{caps: caps, opts: opts}
 	recovery := req
 	recovery.Caps, recovery.Intent.Options = caps, opts
 	// A retry that converts audio and still copies the picture supplies no
 	// evidence that the video decoder failed.
-	if !opts.ForceAudioEncode || !dec.VideoCopy {
-		b.noteClientStartupRetry(ctx, recovery, ps, req.Intent.ClientSessionID)
+	// Apple TV can also decline the original container or Dolby Vision
+	// signaling and accept the same video in a different container.
+	copyFallback := dec.VideoCopy && (opts.ForceAudioEncode || plexAppleTVClient(string(req.Protocol), caps))
+	var retry *startupRetryFailure
+	if !copyFallback {
+		retry = b.noteClientStartupRetry(recovery, ps, req.Intent.ClientSessionID)
 	}
-	if b.applyStartupRecovery(ctx, &recovery, ps, media, directFileDecision(media, opts)) ||
-		b.applyStartupRecovery(ctx, &recovery, ps, media, dec) {
+	if b.applyStartupRecovery(ctx, &recovery, ps, media, directFileDecision(media, opts), retry) ||
+		b.applyStartupRecovery(ctx, &recovery, ps, media, dec, retry) {
 		dec, err = b.decideProfile(ps, recovery)
 		if err != nil {
 			return frontend.PlayPlan{}, err
@@ -199,7 +205,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 		return frontend.PlayPlan{}, core.ErrNotAvailable
 	}
 	uploadReservation.Update(plannedUploadDemand(media, dec), "", planLifetime)
-	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: versionAdmission{caps: caps, opts: opts}, request: req, source: ps, decision: dec, created: b.deps.Now(), etag: etag, external: true}
+	b.plans[id] = brokerPlan{uploadReservation: uploadReservation, versionAdmission: admission, request: req, source: ps, decision: dec, created: b.deps.Now(), etag: etag, external: true}
 	stored = true
 	b.mu.Unlock()
 	return frontend.PlayPlan{ID: id, Media: publicMedia(media), Decision: dec, VideoTranscodingOff: videoOff, ETag: etag}, nil
@@ -262,6 +268,9 @@ func (b *Broker) reusePlexSession(ctx context.Context, v *core.Viewer, req front
 	restarted := stopID != ps.ID || playerChanged || current.decision.Kind != p.decision.Kind
 	if playerChanged {
 		b.releaseIndependentPlayer(current)
+	}
+	if stopID != ps.ID || playerChanged || current.sourceETag != p.etag {
+		current.startupRetryFailure = nil
 	}
 	if restarted {
 		current.confirmedPlayback = false
