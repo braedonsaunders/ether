@@ -426,6 +426,24 @@ func (p *Postgres) Publish(ctx context.Context, topic string, payload []byte) er
 	return nil
 }
 
+// PublishTx queues an event for the other nodes on tx, which must be a
+// transaction on this cluster's database: PostgreSQL sends it at commit.
+// Before Start it does nothing.
+func (p *Postgres) PublishTx(ctx context.Context, tx *sql.Tx, topic string, payload []byte) error {
+	msg, err := encodeEnvelope(topic, p.local.Identity.NodeID, p.inc, payload)
+	if err != nil {
+		return err
+	}
+	ch := p.Channel()
+	if ch == "" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_notify(?, ?)`, ch, msg); err != nil {
+		return fmt.Errorf("cluster: publish %s: %w", topic, err)
+	}
+	return nil
+}
+
 // Start joins the cluster: first heartbeat, then the heartbeat, address,
 // election and bus goroutines. It waits briefly for the bus to listen so
 // events published right after Start are received.

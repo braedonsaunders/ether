@@ -29,6 +29,29 @@ const (
 	Unverified
 )
 
+// Permanent marks a step error that only a change or an owner action can
+// clear: a pick whose identity is unusable, a title missing from the
+// catalogue, a keep that is gone. The job then waits passively, with no
+// deadline (keep.ParkPermanent), until a settings or binding change on its
+// title, a rekey of its hold, a successor job, or the runner's next start.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanentError{err}
+}
+
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+// IsPermanent reports whether err was marked Permanent.
+func IsPermanent(err error) bool {
+	var p permanentError
+	return errors.As(err, &p)
+}
+
 // Result carries only new verdicts. ResumeRelease is opaque to the runner.
 // Publish receives the latest leased revision after any renewals.
 type Result struct {
@@ -43,6 +66,10 @@ type Result struct {
 	Coverage string
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
+	// Settle settles the step's open dispatch, in place of Publish: the
+	// runner applies it and the job's continuation (Continuation) in one
+	// transaction, keep.SettleDispatch, under the job's latest lease.
+	Settle *keep.Settlement
 }
 
 type action uint8
@@ -54,6 +81,7 @@ const (
 	cancel
 	recoverExpired
 	restart
+	settle // a dispatch of the job settled: inline (running) or by reconciliation
 )
 
 type event struct {
@@ -77,6 +105,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 	}
 	local := e.node != "" && j.OwnerNode == e.node
 	live := j.LeaseUntil.After(e.now)
+	j.Park = "" // only resolve parks a job
 	if e.action == restart || e.action == recoverExpired {
 		if !running || live && !(local && e.action == restart) {
 			return j, false
@@ -98,7 +127,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 		case renew:
 			j.LeaseUntil = e.now.Add(lease)
 			return j, true
-		case finish:
+		case finish, settle:
 			j = resolve(j, e)
 		default:
 			return j, false
@@ -106,6 +135,45 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 	}
 	j.OwnerNode, j.LeaseUntil = "", time.Time{}
 	return j, true
+}
+
+// Continuation is a job's continuation once its open dispatch settled: r
+// (the step's result; empty for reconciliation) with the verdict the
+// settlement implies. A bind ends the job; a row still open keeps it
+// waiting until exactly the row's next reading; a closed row lets it go on
+// at once (the charge is its progress); a release keeps r's verdict. The
+// owner's inline settlement and reconciliation both use it.
+func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, error) {
+	return func(j keep.Job, s keep.Settled, now time.Time) (keep.Job, error) {
+		r.Publish = nil
+		if r.Settle == nil {
+			// Reconciliation: no search ran, so the job's coverage stays.
+			r.Coverage = j.Coverage
+		}
+		until := s.ReadAt
+		switch a := s.Decision.Action; a {
+		case keep.DispatchBind:
+			r.Verdict = Matched
+		case keep.DispatchFollow, keep.DispatchResume:
+			r.Verdict = Downloading
+		case keep.DispatchWait, keep.DispatchClose:
+			r.Verdict, r.Err = Retry, nil
+			if a == keep.DispatchWait && s.Unreadable {
+				r.Verdict = AccountUnreadable
+			}
+			if until.IsZero() {
+				until = now
+			}
+		}
+		next, ok := transition(j, event{action: settle, node: j.OwnerNode, now: now, current: s.Current, result: r})
+		if !ok {
+			return keep.Job{}, keep.ErrStale
+		}
+		if next.Status == keep.JobParked && next.Park == "" && !until.IsZero() {
+			next.RetryAt, next.WaitUntil = time.Time{}, until
+		}
+		return next, nil
+	}
 }
 
 // A retry may move an exact pick's probe cursor, never its identity.
@@ -180,7 +248,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	case Unverified:
 		// Passive wait. A successor or fresh evidence must wake this job.
 		j.Reason = keep.ReasonUnverified
-		j.WaitUntil = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		j.WaitUntil, j.Park = keep.Passive, keep.ParkEvidence
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {
@@ -189,7 +257,7 @@ func resolve(j keep.Job, e event) keep.Job {
 		j.WaitUntil = e.now.Add(6 * time.Hour)
 	case Downloading:
 		j.Outcome = keep.JobDownloading
-		j.WaitUntil = e.now.Add(5 * time.Minute)
+		j.WaitUntil = e.now.Add(keep.DownloadRecheck)
 	default:
 		if r.Verdict == AccountUnreadable {
 			j.Reason = keep.ReasonAccountUnreadable
@@ -201,28 +269,20 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.WaitingSince = since
 		j.RetryAt = core.SourceRetryAt(r.Err)
-		if j.RetryAt.After(e.now) {
+		if IsPermanent(r.Err) {
+			// No timer can fix this: wait for a change instead of retrying.
+			j.RetryAt, j.WaitUntil, j.Park = time.Time{}, keep.Passive, keep.ParkPermanent
+		} else if j.RetryAt.UnixMilli() > e.now.UnixMilli() {
+			// Compared in the stored unit, so the stored deadline is later
+			// than the write.
 			j.WaitUntil = j.RetryAt
 		} else {
 			j.RetryAt = time.Time{}
-			j.WaitUntil = e.now.Add(backoff(e.now.Sub(since), e.jitter))
+			j.WaitUntil = e.now.Add(keep.Backoff(e.now.Sub(since), e.jitter))
 		}
 	}
 	if picked && j.Status == keep.JobParked {
 		j.Reason = keep.ReasonPicked
 	}
 	return j
-}
-
-// Use elapsed time in this wait streak so restart and lease renewals do
-// not reset the exponential schedule. Jitter stays inside both bounds.
-func backoff(elapsed time.Duration, jitter float64) time.Duration {
-	base := 30 * time.Second
-	for elapsed >= base && base < 30*time.Minute {
-		elapsed -= base
-		base *= 2
-	}
-	low := max(30*time.Second, base*3/4)
-	high := min(30*time.Minute, base*5/4)
-	return low + time.Duration(float64(high-low)*jitter)
 }
