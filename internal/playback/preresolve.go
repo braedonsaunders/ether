@@ -1551,9 +1551,26 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					if err != nil && resolveCtx.Err() == nil && !id.exact && isAutoVersionSelector(id.variant) &&
 						(len(transientStaleIDs) > 0 || len(staleReleases) > 0) &&
 						(errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
+						// No other candidate exists, so the transient
+						// memory must not block the only copy. Lift only
+						// the transient exclusions: req.Exclude holds
+						// base+all stale IDs and staleReleases the
+						// content identities, so rebuild both without
+						// the transient entries.
 						retryReq := req
 						retryReq.Exclude = slices.Clone(baseExclude)
+						for _, staleID := range req.Exclude {
+							if slices.Contains(baseExclude, staleID) || slices.Contains(transientStaleIDs, staleID) {
+								continue
+							}
+							retryReq.Exclude = append(retryReq.Exclude, staleID)
+						}
 						retryReq.ExcludeReleases = nil
+						for _, rel := range staleReleases {
+							if !slices.Contains(transientStaleIDs, rel.ID) {
+								retryReq.ExcludeReleases = append(retryReq.ExcludeReleases, rel)
+							}
+						}
 						res, err = m.deps.Resolver.Resolve(resolveCtx, retryReq)
 					}
 					if (err != nil || res == nil) && !id.exact && reason == core.PrewarmDetail && caps.BroadcastBitrateKbps == 0 {

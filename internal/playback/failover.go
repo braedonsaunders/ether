@@ -1619,16 +1619,28 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	baseExclude := slices.Clone(exclude)
 	var transientStaleIDs []string
 	var staleReleases []core.Release
+	// Non-transient stale exclusions stay in force even when the
+	// transient ones are lifted for a sole-copy retry (below).
+	var nonTransientStaleIDs []string
+	var nonTransientStaleReleases []core.Release
 	if !exact {
 		ids, transIDs, rels := m.staleExclusionsLocked(s.ident.key, pref, m.now())
 		for _, id := range ids {
 			if !slices.Contains(exclude, id) {
 				exclude = append(exclude, id)
 			}
+			if !slices.Contains(transIDs, id) && !slices.Contains(baseExclude, id) {
+				nonTransientStaleIDs = append(nonTransientStaleIDs, id)
+			}
 		}
 		for _, id := range transIDs {
 			if !slices.Contains(baseExclude, id) {
 				transientStaleIDs = append(transientStaleIDs, id)
+			}
+		}
+		for _, rel := range rels {
+			if !slices.Contains(transIDs, rel.ID) {
+				nonTransientStaleReleases = append(nonTransientStaleReleases, rel)
 			}
 		}
 		staleReleases = rels
@@ -1841,7 +1853,7 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 	if slowSearch {
 		req.ExcludeReleases = append(req.ExcludeReleases, s.slowSourceExclusions(slowCurrent)...)
 	}
-	hadTransientExclusions := len(transientStaleIDs) > 0 || len(staleReleases) > 0
+	hadTransientExclusions := len(transientStaleIDs) > 0 || len(staleReleases) != len(nonTransientStaleReleases)
 	finishResolve := m.velaSelectionStage(ctx, s, "resolver")
 	res, err := resolveWithSearchEvidence(ctx, func(ctx context.Context) (*core.Resolution, error) {
 		if core.IsAutoVersionSelector(req.Prefer) && !req.PreferredOnly && core.ExplicitPlay(ctx) {
@@ -1854,9 +1866,13 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 		!exact && isAutoVersionSelector(prefer) && !req.PreferredOnly &&
 		len(*tried) == 0 && len(audioRejected) == 0 && !slowSearch && mode == searchAllAlternates &&
 		(errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
+		// The excluded pass found no other candidate, so the transient
+		// memory must not block what may be the only copy: retry with
+		// only the transient exclusions lifted. Non-transient stale
+		// exclusions and every base exclusion stay in force.
 		retryReq := req
-		retryReq.Exclude = slices.Clone(baseExclude)
-		retryReq.ExcludeReleases = nil
+		retryReq.Exclude = append(slices.Clone(baseExclude), nonTransientStaleIDs...)
+		retryReq.ExcludeReleases = slices.Clone(nonTransientStaleReleases)
 		hadTransientExclusions = false
 		finishRetry := m.velaSelectionStage(ctx, s, "resolver")
 		res, err = resolveWithSearchEvidence(ctx, func(ctx context.Context) (*core.Resolution, error) {
@@ -1866,6 +1882,13 @@ func (m *Manager) nextResolutionWithBudget(ctx context.Context, s *session, trie
 			return m.deps.Resolver.Resolve(ctx, retryReq)
 		})
 		finishRetry()
+		if err == nil && res != nil {
+			// The result came from the retry request, so the
+			// excluded-release fence below must judge it against the
+			// retry exclusions, not the first-pass list that still
+			// contains the lifted transient IDs.
+			exclude = slices.Clone(retryReq.Exclude)
+		}
 	}
 	if hadTransientExclusions {
 		noteTransientSearch(ctx)

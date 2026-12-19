@@ -647,6 +647,17 @@ func (p *pool) canDeferAbandonedBodyCancelLocked(cause error, leavingSpeculative
 	if errors.Is(cause, errPrimaryHedged) || errors.Is(cause, errPrefetchYield) || errors.Is(cause, errBodyCapacitySpill) {
 		return false
 	}
+	// A caller whose deadline expired waited its full budget without the
+	// server producing the 222 reply. Deferring the flight cancel would
+	// hold this connection's semaphore slot (and count it active) after
+	// the caller was released, hiding a slow socket instead of closing
+	// it. Only a caller that changed its mind early (plain cancellation,
+	// e.g. a superseded attempt) may let the in-transit reply land; a
+	// deadline expiry cancels the flight now so the interrupted socket
+	// is discarded and its slot and live count are released.
+	if errors.Is(cause, context.DeadlineExceeded) {
+		return false
+	}
 	if leavingSpeculative && p.sem.available(core.PriorityLive, time.Time{}) == 0 {
 		return false
 	}

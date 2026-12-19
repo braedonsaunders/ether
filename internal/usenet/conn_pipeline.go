@@ -101,7 +101,7 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 				(canDrain == nil || canDrain())
 		}
 		end, err = c.beginInterrupt(ctx, c.commandTimeout, true, func() bool {
-			return c.bodyStarted && drainAllowed()
+			return c.bodyInput.bodyActive() && drainAllowed()
 		})
 		if err != nil {
 			c.broken = true
@@ -282,6 +282,18 @@ func (r *bodyDrainReader) start(buffered int, abandoned, canDrain func() bool) {
 	r.header = yenc.Header{}
 	r.mu.Unlock()
 	r.needHeader.Store(abandoned != nil)
+}
+
+// bodyActive reports whether a drainable BODY has started on this
+// connection: the owner goroutine called start() after accepting the 222
+// reply. start() writes active under mu and bodyActive reads it under mu,
+// so the interrupt goroutine in beginInterrupt can decide drain
+// eligibility with a happens-before edge from the BODY start, without
+// touching the owner-only Conn.bodyStarted.
+func (r *bodyDrainReader) bodyActive() bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.active
 }
 
 func (r *bodyDrainReader) clear() {

@@ -87,11 +87,19 @@ type Conn struct {
 
 	recoveryProbe uint64 // pool-owned half-open breaker lease: the probe ID, 0 when none
 	prefetchYield *context.CancelCauseFunc
-	bodyStarted   bool // current command or pipeline reply accepted BODY (222)
-	broken        bool
-	inBody        bool
-	group         string
-	remoteIP      netip.Addr
+	// bodyStarted records that the current command or pipeline reply
+	// accepted BODY (222). It is owned solely by the goroutine driving
+	// this connection and is read only by that goroutine (after the BODY
+	// call returns) to classify failures. The interrupt goroutine in
+	// beginInterrupt must never read it: drain eligibility comes from
+	// bodyInput.bodyActive, which the owner sets under bodyInput.mu in
+	// start() after the 222 reply, giving the interrupting side a
+	// happens-before edge from the BODY start.
+	bodyStarted bool
+	broken      bool
+	inBody      bool
+	group       string
+	remoteIP    netip.Addr
 
 	used time.Time // last time a command completed
 	// idleSince is when the pool last got the connection back from a
@@ -756,7 +764,7 @@ func (c *Conn) body(ctx context.Context, messageID string, abandoned, canDrain f
 	c.bodyStarted = false
 	var drain func() bool
 	if abandoned != nil {
-		drain = func() bool { return c.bodyStarted && (canDrain == nil || canDrain()) }
+		drain = func() bool { return c.bodyInput.bodyActive() && (canDrain == nil || canDrain()) }
 	}
 	end, err := c.beginInterrupt(ctx, c.commandTimeout, false, drain)
 	if err != nil {
