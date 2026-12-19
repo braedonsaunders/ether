@@ -143,7 +143,7 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 		mapper, ok := c.episodeCatalogue().(interface {
 			ProviderSeasonNumber(context.Context, core.RatingKey, core.MetadataSourceID) (int, error)
 		})
-		if !ok || c.catalog == nil {
+		if c.catalog == nil {
 			return nil, core.ErrNotFound
 		}
 		ctx = core.WithPublishedMetadata(ctx)
@@ -154,13 +154,15 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 		if t == nil {
 			return nil, core.ErrNotFound
 		}
-		season, err := mapper.ProviderSeasonNumber(ctx, key, core.MetadataTVDB)
-		if err != nil {
-			return nil, err
+		if ok && t.ShowIDs.TVDB > 0 {
+			season, err := mapper.ProviderSeasonNumber(ctx, key, core.MetadataTVDB)
+			if err == nil {
+				out := *t
+				out.Season = season
+				return &out, nil
+			}
 		}
-		out := *t
-		out.Season = season
-		return &out, nil
+		return c.traktSeason(ctx, t)
 	}
 	if key.Kind() == core.KindEpisode {
 		cat := c.episodeCatalogue()
@@ -451,7 +453,7 @@ func (c *Client) sync(ctx context.Context, userID int64, path string, key core.R
 	}
 	t, err := c.titleFor(ctx, key)
 	if err != nil {
-		return nil
+		return err
 	}
 	kind, item := payloadFor(t)
 	body := syncBody(kind, item, extra)
@@ -842,6 +844,14 @@ func (c *Client) SubscribeTo(src interface {
 		if ev.Account || !isSyncableTraktEvent(ev) {
 			return
 		}
+		if ev.Kind == state.EventRated && ev.Key.Kind() == core.KindSeason {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if err := c.recordSeasonRating(ctx, ev.UserID, ev.Key, ev.Rating, ev.At); err != nil {
+				c.log.Warn("persist Trakt season rating", "err", err)
+			}
+			return
+		}
 		if ev.Imported || (ev.Offline && ev.Kind == state.EventCompleted) {
 			// Historical writes carry their original observation time and
 			// use the durable history queue.
@@ -912,6 +922,9 @@ func (c *Client) Start(ctx context.Context) {
 		}
 		if err := c.drainImports(ctx); err != nil && ctx.Err() == nil {
 			c.log.Warn("trakt imported history sync deferred", "err", err)
+		}
+		if err := c.drainSeasonRatings(ctx); err != nil && ctx.Err() == nil {
+			c.log.Warn("trakt season ratings deferred", "err", err)
 		}
 	}
 }
