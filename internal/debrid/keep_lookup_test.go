@@ -256,6 +256,41 @@ func TestKeepLookupTorBoxQueue(t *testing.T) {
 			}
 		})
 	}
+	// The lookup reads the queue as the account reading does, with its
+	// limit: a full page that holds the id is still present, and a full
+	// page without it is an incomplete read, never the queue's last word.
+	full := func(extra string) lookupAnswer {
+		rows := make([]string, 0, keepQueueLimit+1)
+		for i := range keepQueueLimit {
+			rows = append(rows, fmt.Sprintf(`{"id":%d,"hash":"%040x","type":"torrent"}`, 1000+i, i+1))
+		}
+		if extra != "" {
+			rows = append(rows[:keepQueueLimit-1], extra)
+		}
+		return lookupAnswer{200, `{"success":true,"data":[` + strings.Join(rows, ",") + `]}`}
+	}
+	for _, tc := range []struct {
+		name  string
+		queue lookupAnswer
+		want  KeepAnswer
+	}{
+		{"full page holding the id", full(`{"id":9,"hash":"` + testHash + `","type":"torrent"}`), KeepPresent},
+		{"full page without the id", full(""), KeepUnknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var limits []string
+			s, e, _ := lookupService(t, config.DebridTorBox, nil)
+			e.p.(*torBox).opts.HTTPClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				limits = append(limits, r.URL.Query().Get("limit"))
+				return &http.Response{StatusCode: tc.queue.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.queue.body)), Request: r}, nil
+			})}
+			got := s.LookupKeepItem(t.Context(), "id-torbox", e.accountFP(), ObservedQueue, "9")
+			if got.Answer != tc.want || fmt.Sprint(limits) != fmt.Sprintf("[%d]", keepQueueLimit) ||
+				tc.want == KeepUnknown && !errors.Is(got.Err, ErrListIncomplete) {
+				t.Fatalf("got %+v after requests with limits %q, want %v", got, limits, tc.want)
+			}
+		})
+	}
 	// Every other kind has no queue namespace.
 	s, e, requests := lookupService(t, config.DebridRealDebrid, nil)
 	if got := s.LookupKeepItem(t.Context(), "id-realdebrid", e.accountFP(), ObservedQueue, "9"); got.Answer != KeepUnsupported || requests.Load() != 0 {

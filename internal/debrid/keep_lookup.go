@@ -98,10 +98,10 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 		}
 	case *torBox:
 		if kind == ObservedQueue {
-			get.path, get.query = "/queued/getqueued", url.Values{"type": {"torrent"}, "bypass_cache": {"true"}}
-			data, derr := p.do(ctx, get)
-			rows, qerr := keepTorBoxQueue(data)
-			err = cmp.Or(derr, qerr, errKeepLookupAnswer)
+			// The account reading's queue read; a full page that lacks the
+			// id stays incomplete (an error), never an answer.
+			rows, qerr := p.keepQueue(ctx, get)
+			err = cmp.Or(qerr, errKeepLookupAnswer)
 			for _, q := range rows {
 				if (q.Type == "" || q.Type == "torrent") && keepTBID(q.ID) == id {
 					hash, state, err = q.Hash, ObservedTransfer, nil
