@@ -378,7 +378,14 @@ func (p *pool) getFor(ctx context.Context, prio core.Priority, body *bodyFlight,
 			return nil, err
 		}
 		waitStart := debuggate.Start(ctx, p.log)
+		var finishColdWait func()
+		if p.establishedCount() == 0 {
+			finishColdWait = core.BeginUsenetConnect(ctx)
+		}
 		err := p.sem.Acquire(ctx, prio)
+		if finishColdWait != nil {
+			finishColdWait()
+		}
 		if err == nil && body != nil {
 			body.hasSlot.Store(true)
 		}
@@ -564,6 +571,8 @@ func (p *pool) dialHedge(ctx context.Context) (*Conn, error) {
 }
 
 func (p *pool) dialConn(ctx context.Context, probe uint64, prio core.Priority, hedge, wakeIdle bool) (*Conn, error) {
+	finishConnect := core.BeginUsenetConnect(ctx)
+	defer finishConnect()
 	widenGeneration, err := p.reserveDial(ctx, probe, prio, hedge, wakeIdle)
 	if err != nil {
 		return nil, err

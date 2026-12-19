@@ -28,11 +28,6 @@ const unverifiedReason = "played unverified after health checks timed out"
 // consumed playStartDeadline.
 const minForegroundHealthCheck = 3 * time.Second
 
-// A foreground NZB can already warm its provider and STAT opening articles
-// during the grab. After a slow grab, reserve time for the confirmed layout
-// and remaining sample without starting a fresh three-second floor.
-const minUsenetHealthAfterGrab = time.Second
-
 // unverifiedPool collects, for one Resolve call, the candidates whose NZB
 // was fetched but whose health check timed out. A congested provider can
 // time out every check while it is still serving articles; when nothing
@@ -157,6 +152,7 @@ func (s *Service) explicitPickHealthMode(ctx context.Context, rcfg config.Resolv
 }
 
 func withUnverifiedPool(ctx context.Context) (context.Context, *unverifiedPool) {
+	ctx = core.WithUsenetConnectWait(ctx)
 	previous, final := core.ValidationPass(ctx)
 	p := &unverifiedPool{nzbs: map[string][]byte{}, final: final}
 	if previous != nil {
@@ -236,6 +232,7 @@ func supersedesTimeout(c CandidateTrace) bool {
 // withForegroundHealthDeadline caps an interactive source health check to
 // the play-start target (with a minForegroundHealthCheck floor so a healthy
 // candidate still gets a fair chance to verify after slow discovery).
+// NNTP connection-setup handshakes are excluded from the check budget.
 // Never extends an earlier parent deadline.
 func withForegroundHealthDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
 	return withHealthDeadline(ctx, minForegroundHealthCheck, false)
@@ -246,22 +243,19 @@ func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) 
 	if p == nil || p.playDeadline.IsZero() {
 		return ctx, func() {}
 	}
-	if core.PlexTapPreparation(ctx) {
-		// A tap-time health check is an early signal. An inconclusive result
-		// follows the normal opening/failover path without the foreground floor.
-		const tapHealthBudget = 1250 * time.Millisecond
-		cutoff := time.Now().Add(tapHealthBudget)
-		if time.Now().Before(p.playDeadline) && p.playDeadline.Before(cutoff) {
-			cutoff = p.playDeadline
-		}
-		return context.WithDeadline(ctx, cutoff)
-	}
-	cutoff := p.playDeadline
+	waited, _ := core.UsenetConnectWaitTime(ctx)
+	cutoff := p.playDeadline.Add(waited)
 	if floor := time.Now().Add(minimum); cutoff.Before(floor) {
 		cutoff = floor
 	}
-	if ordinary, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok && ordinary.Before(cutoff) {
-		cutoff = ordinary
+	if ordinary, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok {
+		ordinaryEnd := ordinary
+		if base, ok := ctx.Value(rankedCandidateConnectWaitKey{}).(time.Duration); ok && waited > base {
+			ordinaryEnd = ordinaryEnd.Add(waited - base)
+		}
+		if ordinaryEnd.Before(cutoff) {
+			cutoff = ordinaryEnd
+		}
 	}
 	if parent, ok := ctx.Deadline(); ok && !parent.After(cutoff) {
 		return ctx, func() {}
@@ -269,7 +263,7 @@ func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) 
 	if local {
 		return core.WithLocalStartupTimeout(ctx, time.Until(cutoff), nil)
 	}
-	return context.WithDeadline(ctx, cutoff)
+	return core.WithUsenetHealthDeadline(ctx, cutoff)
 }
 
 // Opaque archives can spend the entire ordinary check identifying volumes.
@@ -280,13 +274,14 @@ const obfuscatedPlayBudget = 14 * time.Second
 func obfuscatedPlayDeadline(ctx context.Context, rel core.Release) time.Time {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
 	if p == nil || p.playDeadline.IsZero() || ctx.Value(autoPlayChecksKey{}) == nil ||
-		core.PlexTapPreparation(ctx) || core.SpeculativeIndexerWork(ctx) || channelAvailabilityCheck(ctx) ||
+		core.SpeculativeIndexerWork(ctx) || channelAvailabilityCheck(ctx) ||
 		core.PlaybackAudioSearch(ctx) != nil || core.IsOwnerPinnedRelease(ctx, rel.ID) ||
 		protocolOf(rel) != core.ProtocolUsenet || vault.KeyOf(rel) != "" ||
 		rel.OpensOnDemand() || rel.GrantedLocalFile() {
 		return time.Time{}
 	}
-	return p.playDeadline.Add(obfuscatedPlayBudget - playStartDeadline)
+	waited, _ := core.UsenetConnectWaitTime(ctx)
+	return p.playDeadline.Add(waited + obfuscatedPlayBudget - playStartDeadline)
 }
 
 func noteObfuscatedPlayCheck(ctx context.Context, id string) {
@@ -316,7 +311,14 @@ func holdForObfuscatedLead(ctx context.Context, lead, backup candidate) bool {
 
 func pastPlayDeadline(ctx context.Context) bool {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	return p != nil && !p.playDeadline.IsZero() && !time.Now().Before(p.playDeadline)
+	if p == nil || p.playDeadline.IsZero() {
+		return false
+	}
+	waited, active := core.UsenetConnectWaitTime(ctx)
+	if active {
+		return false
+	}
+	return !time.Now().Before(p.playDeadline.Add(waited))
 }
 
 func hasUnverified(ctx context.Context) bool {
@@ -335,7 +337,7 @@ func hasUnverified(ctx context.Context) bool {
 // so launching further validation waves would push cold start toward the
 // 25 s validationBudget instead of handing off to lastResort.
 func pastPlayDeadlineWithUnverified(ctx context.Context) bool {
-	return (core.PlexTapPreparation(ctx) || pastPlayDeadline(ctx)) && hasUnverified(ctx)
+	return pastPlayDeadline(ctx) && hasUnverified(ctx)
 }
 
 // noteValidation keeps a timed-out candidate's NZB for the last resort.

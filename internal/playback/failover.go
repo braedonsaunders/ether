@@ -781,7 +781,7 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 				maxBudget = m.opts.MaxAttempts - attempt
 			}
 			finishRace := m.velaSelectionStage(ctx, s, "alternate_open")
-			out := m.raceInitialAlternates(renewPlayHealthDeadline(alternateCtx), s, profile, tried, audioRejected, alternates, fallback, failoverRaceWidth, maxBudget)
+			out := m.raceInitialAlternates(alternateCtx, s, profile, tried, audioRejected, alternates, fallback, failoverRaceWidth, maxBudget)
 			finishRace()
 			tried = append(tried, out.failed...)
 			if out.cooldown != nil {
@@ -1093,11 +1093,6 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		}
 		finishOpen := m.velaSelectionStage(ctx, s, "open_and_probe")
 		attemptOpenCtx := openCtx
-		if attempt > 0 {
-			// Cold alternates can still be verified during recovery under
-			// the enclosing startup timeout.
-			attemptOpenCtx = renewPlayHealthDeadline(openCtx)
-		}
 		cancelOpen := func() {}
 		if auto && !pinned && !fromResume && s.offlineOriginal == nil && boundedStartup(ctx, s.caps) && res.UnverifiedPlaybackFallback && !res.HealthVerified {
 			sequentialStartup = true
@@ -2012,8 +2007,8 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 		finishVerification := m.velaSelectionStage(ctx, s, "release_validation")
 		healthCtx := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
 		cancelHealth := func() {}
-		if deadline := playHealthDeadline(ctx); !deadline.IsZero() && !debrid.IsPayload(res.NZB) {
-			healthCtx, cancelHealth = context.WithDeadline(healthCtx, deadline)
+		if hasPlayHealthBudget(ctx) && !debrid.IsPayload(res.NZB) {
+			healthCtx, cancelHealth = core.WithUsenetHealthTimeout(healthCtx, core.PlayStartBudget, nil)
 		}
 		err := verifier.VerifyPlaybackResolution(healthCtx, res)
 		cancelHealth()
