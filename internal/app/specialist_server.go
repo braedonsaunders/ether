@@ -67,6 +67,7 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
 	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
+	a.catalog.SetSavedOrderGroupRefresh(a.episodeorder.RefreshSavedGroups)
 	a.buildExtras()
 	a.frontendClients = newFrontendClients(a.db, a.log.With("component", "frontend-clients"), nil)
 	a.closers = append(a.closers, a.frontendClients.Close)

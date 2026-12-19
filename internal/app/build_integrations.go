@@ -65,6 +65,7 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	a.episodeorder = episodeorder.New(a.db, a.tmdb, a.catalog)
 	a.closers = append(a.closers, a.episodeorder.StartGroupWrites(a.log))
 	a.catalog.SetMetadataEpisodeGroupMapping(a.episodeorder.MetadataGroupMapping)
+	a.catalog.SetSavedOrderGroupRefresh(a.episodeorder.RefreshSavedGroups)
 	a.buildUploadBudget()
 	step()
 	step = a.startupStep("live TV and calendar")

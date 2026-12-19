@@ -381,7 +381,9 @@ func (s *Service) Reset(ctx context.Context, user int64, show core.RatingKey) er
 	return e
 }
 
-// RefreshSavedGroups is called by the explicit title refresh, never by browse.
+// RefreshSavedGroups reads again the groups viewers saved for a show. It is
+// called where the show's order is published: the explicit title refresh and
+// the order job that follows a provider change. Browse never calls it.
 func (s *Service) RefreshSavedGroups(ctx context.Context, show core.RatingKey) error {
 	if show.Kind() != core.KindShow || !s.groupsConfigured() {
 		return nil
@@ -407,7 +409,8 @@ func (s *Service) RefreshSavedGroups(ctx context.Context, show core.RatingKey) e
 	}
 	ctx = core.WithMetadataRefresh(core.WithoutLocalResponse(ctx))
 	for _, id := range groups {
-		if _, refreshErr := s.group(ctx, id, false); refreshErr != nil {
+		// A group its provider has removed keeps the copy that was saved.
+		if _, refreshErr := s.group(ctx, id, false); refreshErr != nil && !errors.Is(refreshErr, core.ErrNotFound) {
 			err = errors.Join(err, refreshErr)
 		}
 	}
@@ -558,7 +561,9 @@ func (s *Service) group(ctx context.Context, id string, cachedOnly bool) (groupS
 	}
 	raw, err := s.source.EpisodeGroup(ctx, id)
 	if err != nil {
-		if cached.mapping != nil {
+		// A refresh that was asked for reports that it did not happen, so
+		// its caller can try again. Anyone else keeps the saved copy.
+		if cached.mapping != nil && !force {
 			return cached, nil
 		}
 		return groupSnapshot{}, err

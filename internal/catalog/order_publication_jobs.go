@@ -43,6 +43,7 @@ INSERT INTO catalog_order_policy_version VALUES(1,0);
 	// A job is never terminal: the ready index no longer hides failed rows.
 	// refresh=0 marks a job queued by a policy or membership write, which
 	// re-reads a provider only when the show's selection has to change.
+	// plex_identity=1 asks for Plex's own layout as well (phases 6 and 7).
 	store.Register("catalog", 118, `
 ALTER TABLE catalog_order_publication_jobs ADD COLUMN refresh INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE catalog_order_publication_jobs ADD COLUMN plex_identity INTEGER NOT NULL DEFAULT 0;
@@ -80,14 +81,17 @@ type orderJob struct {
 }
 
 // Phases of one show's publication. A finished job keeps its row at -1.
+// Phases up to orderPhaseGroups read what a provider refresh owes; the SQL
+// in orderJobRestartSQL names that bound.
 const (
 	orderPhaseSelect       = 0 // choose the order and publish its season headers
 	orderPhaseSeasons      = 1 // its seasons, one per step
 	orderPhaseNamed        = 2 // TVDB's own layout, for release translation
 	orderPhaseNamedSeasons = 3
 	orderPhaseCrosswalk    = 4
-	orderPhasePlex         = 5 // Plex's own layout, for episode GUIDs
-	orderPhasePlexSeasons  = 6
+	orderPhaseGroups       = 5 // the episode groups viewers saved for the show
+	orderPhasePlex         = 6 // Plex's own layout, for episode GUIDs
+	orderPhasePlexSeasons  = 7
 	orderPhaseDone         = -1
 )
 
@@ -159,7 +163,7 @@ type orderJobWriter interface {
 // stays owed, whatever queued the restart.
 const orderJobRestartSQL = ` ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
  position=excluded.position,phase=0,before_season=2147483647,priority_season=-1,failures=0,eligible_at=0,
- refresh=CASE WHEN catalog_order_publication_jobs.refresh=1 AND catalog_order_publication_jobs.phase BETWEEN 0 AND 4
+ refresh=CASE WHEN catalog_order_publication_jobs.refresh=1 AND catalog_order_publication_jobs.phase BETWEEN 0 AND 5
  THEN 1 ELSE excluded.refresh END`
 
 func (c *Catalog) recordOrderPublication(ctx context.Context, db orderJobWriter, keys []core.RatingKey, refresh bool) error {
@@ -411,15 +415,25 @@ func (c *Catalog) publishOrderJobStep(ctx context.Context, job *orderJob) error 
 		}
 		return c.followOrderStep(ctx, show, job, orderPhaseCrosswalk)
 	case orderPhaseCrosswalk:
-		next := orderPhaseDone
-		if c.wantsPlexIdentity(job) {
-			next = orderPhasePlex
+		next := c.plexOrderPhase(job)
+		if job.refresh && c.savedOrderGroups.Load() != nil {
+			next = orderPhaseGroups
 		}
 		if !crosswalkOrder(job.policy.Order) {
 			return c.followOrderStep(ctx, show, job, next)
 		}
 		job.follow(next)
 		return c.publishCommittedCrosswalk(c.bindOrderAccount(ctx, c.metadataSources.Get(job.policy.Order.Source)), show, job.policy.Order)
+	case orderPhaseGroups:
+		// The provider's data changed. A group a viewer saved for this show
+		// is read again here, on the write side, so new episodes of an
+		// airing show reach it without any reader fetching.
+		if refresh := c.savedOrderGroups.Load(); refresh != nil && job.refresh {
+			if err := (*refresh)(ctx, show.Key); err != nil {
+				return err
+			}
+		}
+		return c.followOrderStep(ctx, show, job, c.plexOrderPhase(job))
 	case orderPhasePlex:
 		if !c.wantsPlexIdentity(job) {
 			return c.followOrderStep(ctx, show, job, orderPhaseDone)
@@ -455,6 +469,24 @@ func (c *Catalog) publishNamedOrderManifest(ctx context.Context, show *core.Titl
 		return c.followOrderStep(ctx, show, job, skip)
 	}
 	return err
+}
+
+// SetSavedOrderGroupRefresh installs the reader of viewers' saved episode
+// groups. A job that read a show's provider calls it once, as its own step.
+func (c *Catalog) SetSavedOrderGroupRefresh(refresh func(context.Context, core.RatingKey) error) {
+	if refresh == nil {
+		c.savedOrderGroups.Store(nil)
+		return
+	}
+	c.savedOrderGroups.Store(&refresh)
+}
+
+// plexOrderPhase is where a job goes once the selected order is published.
+func (c *Catalog) plexOrderPhase(job *orderJob) int {
+	if c.wantsPlexIdentity(job) {
+		return orderPhasePlex
+	}
+	return orderPhaseDone
 }
 
 // The Plex layout is published only for shows whose play state was sent to

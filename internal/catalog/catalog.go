@@ -275,6 +275,8 @@ type Catalog struct {
 	posters        posterResolver    // posters.go
 
 	episodeGroupMappingLoader atomic.Pointer[metadataGroupMappingLoader]
+	// savedOrderGroups refreshes the episode groups viewers saved for a show.
+	savedOrderGroups atomic.Pointer[func(context.Context, core.RatingKey) error]
 
 	startupContext           context.Context
 	metadataSources          *core.MetadataSources
