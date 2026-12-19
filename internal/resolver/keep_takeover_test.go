@@ -164,7 +164,8 @@ func TestKeepSentHash(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := svc.AcquireForKeep(leader, "rd", debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: top})
+				_, err := svc.AcquireForKeep(leader, "rd", debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: top,
+					Authorize: func(context.Context, debrid.KeepDispatch) error { return nil }, AuthorizeSelect: func(context.Context, debrid.KeepSelection) error { return nil }})
 				done <- err
 			}()
 			select {
