@@ -104,7 +104,8 @@ func Lookup[T any](ctx context.Context, key string) (T, bool) {
 
 // Do returns the memoized value for key, or loads, remembers and returns it.
 // Concurrent callers of one request share a load already running for key:
-// they wait for it and get its result. A failed load is not remembered.
+// they wait for it and get its result, so load must not call Do for key
+// itself (it would wait for its own load). A failed load is not remembered.
 // Callers must not change a returned value that other callers share (copy
 // slices and maps before changing them).
 func Do[T any](ctx context.Context, key string, load func() (T, error)) (T, error) {

@@ -34,7 +34,7 @@ func (s *Service) NamedFacetIDs(ctx context.Context, viewer *core.Viewer, _ core
 	// Scalar detail reads usually request both sets of names. Keep separate
 	// page-prefetch entries, but share one current membership proof and fact
 	// read for the scalar requests.
-	loaded, err := reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, kind), func() (namedFacetTitle, error) {
+	shared := func() (namedFacetTitle, error) {
 		return reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, ""), func() (namedFacetTitle, error) {
 			var title *core.Title
 			rows, err := s.visibilityRows(ctx, active, []core.RatingKey{key}, core.FactGenres|core.FactStudios)
@@ -61,7 +61,16 @@ func (s *Service) NamedFacetIDs(ctx context.Context, viewer *core.Viewer, _ core
 			}
 			return namedFacetTitle{title}, nil
 		})
-	})
+	}
+	// The kind's entry wraps the shared one. With no kind they are the same
+	// key, and reqmemo.Do must not be nested on its own key (the inner call
+	// would wait for the outer load).
+	var loaded namedFacetTitle
+	if kind == "" {
+		loaded, err = shared()
+	} else {
+		loaded, err = reqmemo.Do(ctx, namedFacetMemoKey(s, active.ID, key, kind), shared)
+	}
 	if err != nil {
 		return nil, err
 	}
