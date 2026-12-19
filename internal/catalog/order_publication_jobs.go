@@ -314,10 +314,12 @@ func (c *Catalog) runOrderJob(ctx context.Context, job orderJob) error {
 	cancel()
 	if err == nil && ctx.Err() == nil {
 		// A step succeeds only by committing its cursor, which also returns
-		// the lease. One that still holds it published nothing.
+		// the lease. One that still holds it published nothing; that
+		// includes a step a newer write overtook, whose lease is returned
+		// below without counting a failure.
 		var held int
 		switch readErr := c.db.QueryRowContext(ctx, `SELECT 1 FROM catalog_order_publication_jobs
- WHERE show_key=? AND generation=? AND leased_until=?`, job.show, job.generation, job.lease).Scan(&held); {
+ WHERE show_key=? AND leased_until=?`, job.show, job.lease).Scan(&held); {
 		case errors.Is(readErr, sql.ErrNoRows):
 			return nil
 		case readErr != nil:
