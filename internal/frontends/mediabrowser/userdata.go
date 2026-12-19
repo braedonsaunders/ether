@@ -66,11 +66,7 @@ func (i *instance) mutate(w http.ResponseWriter, r *http.Request, kind string) {
 			writeShowLookupError(w, r, err)
 			return
 		}
-		if errors.Is(err, frontend.ErrNotFound) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "Unavailable", 503)
+		writeUserDataError(w, r, err)
 		return
 	}
 	data, err := i.host.Experience.UserData(r.Context(), v, []frontend.RatingKey{key})
@@ -216,6 +212,8 @@ func writeUserDataError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, frontend.ErrNotFound):
 		http.NotFound(w, r)
+	case errors.Is(err, frontend.ErrForbidden):
+		http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 	case errors.Is(err, frontend.ErrUnauthorized):
 		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
 	default:

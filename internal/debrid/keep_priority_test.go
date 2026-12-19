@@ -190,7 +190,8 @@ func TestKeepSentClaim(t *testing.T) {
 	old := claimWait
 	claimWait = 0
 	defer func() { claimWait = old }()
-	keep := context.WithValue(keepAdmitted(t.Context()), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash})
+	kg := &keepGuard{db: db, provider: "rd", hash: testHash}
+	keep := context.WithValue(keepAdmittedOn(t.Context(), nil, "rd", testHash), keepGuardKey{}, kg)
 	_, drop, err := a.claimAdd(keep, a.active()[0], testHash)
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +217,8 @@ func TestKeepSentClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := guardDispatch(keep); !errors.Is(err, core.ErrBudgetExhausted) {
+	// A later Keep add (a new admission) on the same claim.
+	if err := guardDispatch(context.WithValue(keepAdmittedOn(t.Context(), nil, "rd", testHash), keepGuardKey{}, kg)); !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatal("second dispatch", err)
 	}
 }

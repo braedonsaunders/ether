@@ -52,16 +52,18 @@ type flightKey struct {
 
 // flight is one in-progress segment fetch that same-priority requests join.
 type flight struct {
-	transfer  core.SourceTransfer
-	decoded   chan struct{}    // validated bytes ready; independent of cache persistence
-	stored    chan struct{}    // completed any cache persistence, for durable prefetch waiters
-	cacheID   string           // cache namespace owned by this flight
-	allowance *repairAllowance // download budget owned by this flight
-	done      chan struct{}
-	seg       *segData
-	err       error
-	waiters   int
-	cancel    context.CancelCauseFunc
+	encoderWarm bool
+	warmDemand  atomic.Pointer[warmArticleDemand]
+	transfer    core.SourceTransfer
+	decoded     chan struct{}    // validated bytes ready; independent of cache persistence
+	stored      chan struct{}    // completed any cache persistence, for durable prefetch waiters
+	cacheID     string           // cache namespace owned by this flight
+	allowance   *repairAllowance // download budget owned by this flight
+	done        chan struct{}
+	seg         *segData
+	err         error
+	waiters     int
+	cancel      context.CancelCauseFunc
 
 	// noHot is fetchOpts.noHot; raised: its read-ahead was granted a slot
 	// past the source's connection share (grantRaised); decodedClosed and
@@ -149,8 +151,12 @@ func (e *Engine) segmentRaw(ctx context.Context, rel *release, pf *postedFile, i
 		fo.burstUntil = time.Time{}
 	}
 	if prio == core.PriorityLive {
-		if seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, i, fo); handled {
+		independent := false
+		if seg, handled, err := e.hedgeSpeculative(ctx, rel, pf, i, fo, &independent); handled {
 			return seg, err
+		}
+		if independent {
+			ctx = core.WithIndependentUsenetLive(ctx)
 		}
 		if e.testHook != nil {
 			e.testHook(hookAfterHedge, prio)
@@ -279,6 +285,9 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			parent = core.WithInterruptiblePrefetch(parent)
 		}
 		if prio == core.PriorityLive {
+			if core.IndependentUsenetLive(ctx) {
+				parent = core.WithIndependentUsenetLive(parent)
+			}
 			if admit := core.UsenetRead(ctx); admit != nil {
 				parent = core.WithUsenetRead(parent, admit)
 			}
@@ -306,19 +315,20 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 			fo.windowRead = windowRead{}
 		}
 		fl = &flight{
-			decoded:    make(chan struct{}),
-			stored:     make(chan struct{}),
-			done:       make(chan struct{}),
-			cacheID:    fo.cacheID,
-			allowance:  fo.allowance,
-			noHot:      fo.noHot,
-			prefix:     fo.prefix,
-			windowHead: fo.windowHead,
-			waiters:    1,
-			cancel:     cancel,
-			liveCtx:    liveCtx,
-			liveCancel: liveCancel,
-			stateCh:    make(chan struct{}),
+			encoderWarm: prio == core.PriorityReadahead && core.IsEncoderWarm(ctx),
+			decoded:     make(chan struct{}),
+			stored:      make(chan struct{}),
+			done:        make(chan struct{}),
+			cacheID:     fo.cacheID,
+			allowance:   fo.allowance,
+			noHot:       fo.noHot,
+			prefix:      fo.prefix,
+			windowHead:  fo.windowHead,
+			waiters:     1,
+			cancel:      cancel,
+			liveCtx:     liveCtx,
+			liveCancel:  liveCancel,
+			stateCh:     make(chan struct{}),
 		}
 		if prio == core.PriorityLive {
 			fl.liveWaiters = 1
@@ -455,7 +465,7 @@ func (e *Engine) setFlightBackoff(fl *flight, err error) {
 // window, saving a duplicate article without sacrificing a reserved live lane.
 const liveHedgeDelay = 250 * time.Millisecond
 
-func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts) (*segData, bool, error) {
+func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedFile, i int, fo fetchOpts, independent *bool) (*segData, bool, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, true, err
 	}
@@ -482,7 +492,7 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 			break
 		}
 	}
-	if lower == nil || (fo.afterJump && lower.raised && !lower.decodedClosed) {
+	if lower == nil || (fo.afterJump && lower.raised && !lower.encoderWarm && !lower.decodedClosed) {
 		// Let the provider race a pipeline tail against the next live
 		// socket immediately. The stream's ordinary hedge delay would
 		// otherwise hide a free socket for up to 250 ms.
@@ -490,9 +500,11 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 		return nil, false, nil
 	}
 	lower.waiters++
+	releaseDemand := lower.promoteWarm(ctx)
 	e.mu.Unlock()
 	defer func() {
 		e.mu.Lock()
+		releaseDemand()
 		lower.waiters--
 		if lower.waiters == 0 {
 			lower.cancel(nil)
@@ -508,6 +520,7 @@ func (e *Engine) hedgeSpeculative(ctx context.Context, rel *release, pf *postedF
 		select {
 		case <-lower.decoded:
 		default:
+			*independent = lower.encoderWarm
 			return nil, false, nil
 		}
 	case <-ctx.Done():
@@ -553,7 +566,7 @@ func (e *Engine) settlePeersLocked(fl *flight, key flightKey, seg *segData) bool
 			live = peer
 		}
 		windowHead := live.windowHead != nil && live.windowHead()
-		if !(fl.raised || peer.raised || windowHead) {
+		if !(fl.raised || peer.raised || windowHead || fl.encoderWarm || peer.encoderWarm) {
 			// A read-ahead flight still waiting for a slot may yet be
 			// granted one past the share; it then takes this article.
 			if p == core.PriorityReadahead {
@@ -969,11 +982,45 @@ func (e *Engine) loadFlight(ctx context.Context, fl *flight, pf *postedFile, i i
 	return nil, false, fmt.Errorf("stream: %s part %d: %w", pf.Name(), i+1, lastErr)
 }
 
+type warmArticleDemand struct {
+	admit func(context.Context) error
+	read  core.PlaybackRead
+}
+
+// promoteWarm runs with the engine lock held. A queued or already
+// transmitted BODY keeps its provider slot; the live hedge can take the
+// reserve after the ordinary share window. A BODY starting after the join
+// uses live admission immediately.
+func (f *flight) promoteWarm(ctx context.Context) func() {
+	if !f.encoderWarm {
+		return func() {}
+	}
+	f.liveWaiters++
+	f.warmDemand.Store(&warmArticleDemand{admit: core.UsenetRead(ctx), read: core.PlaybackReadFrom(ctx)})
+	return func() {
+		f.liveWaiters--
+		if f.liveWaiters == 0 {
+			f.warmDemand.Store(nil)
+		}
+	}
+}
+
 // bodyPart fetches and decodes one article, counting what it transferred.
 func (e *Engine) bodyPart(ctx context.Context, pf *postedFile, i int, id string, prio core.Priority, fo fetchOpts) ([]byte, core.ArticlePart, error) {
 	var data []byte
 	var part core.ArticlePart
 	var err error
+	if grant, _ := ctx.Value(raisedGrantKey{}).(*raisedGrant); grant != nil && grant.fl.encoderWarm {
+		if live := grant.fl.warmDemand.Load(); live != nil {
+			prio = core.PriorityLive
+			ctx = core.WithPlaybackRead(core.WithUsenetRead(ctx, live.admit), live.read)
+			if live.admit != nil {
+				if err := live.admit(ctx); err != nil {
+					return nil, core.ArticlePart{}, err
+				}
+			}
+		}
+	}
 	release, raised, waitErr := fo.meter.acquireRaised(ctx, prio)
 	if waitErr != nil {
 		return nil, core.ArticlePart{}, waitErr

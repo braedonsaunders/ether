@@ -26,7 +26,7 @@ func (s surfacePreferences) WithManagedViewerPolicies(ctx context.Context, ids [
 	rows, err := s.app.users.QueryViewerBatch(ctx, ids, `,
  shared AS (SELECT generation,EXISTS(SELECT 1 FROM livetv_channels LIMIT 1) AS has_tv,
  (SELECT rules FROM trackprefs_rules WHERE user_id=0) AS shared_rules
- FROM viewer_policy_epoch WHERE id=1)
+ FROM viewer_policy_generation WHERE id=1)
 SELECT u.id,p.policy,l.data,r.rules,shared.shared_rules,
  EXISTS(SELECT 1 FROM identity_links i WHERE i.viewer_id=u.id AND i.provider='local' AND i.password_hash<>'' AND u.active=1 AND u.origin<>'dlna_guest'),
  shared.generation,shared.has_tv

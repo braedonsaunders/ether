@@ -353,7 +353,7 @@ func (c *Catalog) DetailPersonWorks(ctx context.Context, people []int64, maxRati
 	gen, minute := c.writeGen.Load(), c.minuteBucket()
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx),
 		"WITH works AS MATERIALIZED ("+strings.Join(queries, " UNION ALL ")+") SELECT "+prefixedCols("t")+
-			",w.person FROM works w CROSS JOIN catalog_titles t ON t.key=w.key ORDER BY w.person,w.popularity DESC,w.key", args...)
+			",w.person FROM works w JOIN catalog_titles t ON t.key=w.key ORDER BY w.person,w.popularity DESC,w.key", args...)
 	if err != nil {
 		return nil, err
 	}

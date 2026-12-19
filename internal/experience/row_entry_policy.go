@@ -50,7 +50,7 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 	if u == nil || len(rows) == 0 {
 		return ctx
 	}
-	var colKeys, plKeys, cardKeys []core.RatingKey
+	var colKeys, detailColKeys, plKeys, cardKeys []core.RatingKey
 	var channelIDs []string
 	// Rows often hold separate copies of the same title. Keep those copies
 	// together and place conflicting facts for a key in separate batch rounds.
@@ -69,8 +69,18 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			colKeys = append(colKeys, k)
 		}
 	}
+	addDetailCol := func(k core.RatingKey) {
+		if k != 0 && !checkedCols[k] {
+			checkedCols[k] = true
+			detailColKeys = append(detailColKeys, k)
+		}
+	}
 	for _, row := range rows {
-		addCol(row.Collection)
+		if core.IsDetailCollectionRow(row.ID) {
+			addDetailCol(row.Collection)
+		} else {
+			addCol(row.Collection)
+		}
 		for _, e := range row.Entries {
 			switch e.Kind {
 			case frontend.RowEntryTitle:
@@ -150,8 +160,26 @@ func (p RowEntryPolicy) PrepareRows(ctx context.Context, u *core.User, rows []fr
 			addCol(key)
 		}
 	}
-	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys) > 0 {
-		if cols, _, err := checker.CheckMembersBatch(ctx, u, colKeys, nil, 0); err == nil {
+	if checker, ok := p.Collections.(RowViewCollectionBatchChecker); ok && len(colKeys)+len(detailColKeys) > 0 {
+		cols := make(map[core.RatingKey]*core.Collection, len(colKeys)+len(detailColKeys))
+		checked := true
+		for _, batch := range []struct {
+			ctx  context.Context
+			keys []core.RatingKey
+		}{{ctx, colKeys}, {core.WithDetailCollectionPolicy(ctx), detailColKeys}} {
+			if len(batch.keys) == 0 {
+				continue
+			}
+			c, _, err := checker.CheckMembersBatch(batch.ctx, u, batch.keys, nil, 0)
+			if err != nil {
+				checked = false
+				break
+			}
+			for k, v := range c {
+				cols[k] = v
+			}
+		}
+		if checked {
 			proof.cols = cols
 			proof.checkedCols = checkedCols
 		}

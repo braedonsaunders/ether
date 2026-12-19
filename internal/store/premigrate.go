@@ -116,7 +116,7 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 }
 
 // pendingMigrations counts the migrations in ms a SQLite database has not
-// recorded yet. A database without schema_migrations is new (or empty) and
+// applied yet. A database without schema_migrations is new (or empty) and
 // reports none: there is nothing in it to protect.
 func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, error) {
 	var tables int
@@ -147,13 +147,53 @@ func pendingMigrations(ctx context.Context, db *sql.DB, ms []migration) (int, er
 	if len(applied) == 0 {
 		return 0, nil
 	}
+	// A migration an online upgrade deferred has a progress row until it is
+	// recorded. It continues an upgrade whose snapshot was already taken.
+	begun, err := begunMigrations(ctx, db)
+	if err != nil {
+		return 0, err
+	}
 	n := 0
 	for _, m := range ms {
-		if !applied[fmt.Sprintf("%s/%d", m.component, m.version)] {
-			n++
+		key := fmt.Sprintf("%s/%d", m.component, m.version)
+		if applied[key] || begun[key] {
+			continue
 		}
+		if len(m.sqliteIndexes) != 0 {
+			ready, err := sqliteIndexesReady(ctx, db, m.sqliteIndexes)
+			if err != nil {
+				return 0, err
+			}
+			if ready {
+				continue
+			}
+		}
+		n++
 	}
 	return n, nil
+}
+
+func begunMigrations(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	var tables int
+	if err := db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='schema_migration_progress'`).Scan(&tables); err != nil || tables == 0 {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT component, version FROM schema_migration_progress`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	begun := map[string]bool{}
+	for rows.Next() {
+		var c string
+		var v int
+		if err := rows.Scan(&c, &v); err != nil {
+			return nil, err
+		}
+		begun[fmt.Sprintf("%s/%d", c, v)] = true
+	}
+	return begun, rows.Err()
 }
 
 // preMigrateIncomplete marks a snapshot whose migration run has not finished
@@ -210,6 +250,17 @@ func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bo
 // database. It reports whether a snapshot was written. Callers treat errors as
 // non-fatal and call verifyPreMigrate once Migrate succeeds.
 func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress)) (bool, error) {
+	return snapshotBeforeUpgrade(ctx, db, path, ms, files, progress, nil)
+}
+
+// snapshotBeforeUpgrade is snapshotBeforeMigrate for a server that can finish
+// the copy after it listens. With background set, a filesystem that cannot
+// clone the file gets a fenced snapshot instead of a copy that takes as long
+// as the database is large (see premigrate_online.go).
+func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress), background *writeGate) (bool, error) {
+	if background.snapshotFenced() {
+		return false, nil // the copy from before this upgrade is still being written
+	}
 	pending, err := pendingMigrations(ctx, db, ms)
 	if err != nil || pending == 0 {
 		return false, err
@@ -239,7 +290,24 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	}
 	report(progress, Progress{Stage: StageSnapshot, Total: pending})
 	start := time.Now()
-	method, fastErr := copyCheckpointedSnapshot(ctx, db, path, tmp)
+	method, image, fastErr := copyCheckpointedSnapshot(ctx, db, path, tmp, background != nil)
+	if fastErr == nil && image != "" {
+		// The main file now is the database from before the upgrade, and
+		// stays so while the fence keeps every checkpoint out. The marker
+		// must be durable before the first migration writes.
+		if err := stagePreMigrateFiles(tmpFiles, files); err != nil {
+			cleanup()
+			return false, err
+		}
+		mark := snapshotCopying + image + "\n"
+		if err := atomicfile.Write(dst+preMigrateIncomplete, []byte(mark), 0o600); err != nil {
+			cleanup()
+			return false, err
+		}
+		background.snapshot.Store(&fencedSnapshot{path: path, mark: mark})
+		storeLog().Info("store: the pre-migrate snapshot will be copied in the background", "path", dst)
+		return false, nil
+	}
 	if fastErr != nil {
 		if err := ctx.Err(); err != nil {
 			cleanup()
@@ -275,6 +343,37 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 		}
 		storeLog().Debug("store: using SQLite for pre-migrate snapshot", "err", fastErr)
 	}
+	if _, err := publishPreMigrate(dst, files, false, nil); err != nil {
+		return true, err
+	}
+	storeLog().Info("store: wrote pre-migrate snapshot",
+		"path", dst, "method", method, "duration", time.Since(start))
+	return true, nil
+}
+
+func stagePreMigrateFiles(tmpFiles string, files []SnapshotFile) error {
+	if len(files) == 0 {
+		return nil
+	}
+	if err := os.Mkdir(tmpFiles, 0o700); err != nil {
+		return err
+	}
+	for _, sf := range files {
+		if err := atomicfile.Write(filepath.Join(tmpFiles, sf.Name), sf.Data, 0o600); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// publishPreMigrate moves a finished copy at dst+".tmp" into place with its
+// companion files and writes the recovery marker. staged means the files
+// were written when the copy began. It reports whether the snapshot itself
+// was published.
+func publishPreMigrate(dst string, files []SnapshotFile, staged bool, marker []byte) (bool, error) {
+	tmp := dst + ".tmp"
+	tmpFiles := dst + PreMigrateFilesSuffix + ".tmp"
+	cleanup := func() { os.Remove(tmp); os.RemoveAll(tmpFiles) }
 	// Cloning can preserve the source mtime. Both retention and the tier
 	// migration use this timestamp to tell when the snapshot was taken.
 	now := time.Now()
@@ -293,17 +392,13 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	}
 	// A full quick_check reads the whole copy and would add another pass
 	// over the database before startup. Keep the existing post-migration checks.
-	if len(files) > 0 {
-		if err := os.Mkdir(tmpFiles, 0o700); err != nil {
-			cleanup()
-			return false, err
-		}
-		for _, sf := range files {
-			if err := atomicfile.Write(filepath.Join(tmpFiles, sf.Name), sf.Data, 0o600); err != nil {
-				cleanup()
-				return false, err
-			}
-		}
+	hasFiles := len(files) > 0
+	if staged {
+		_, err := os.Stat(tmpFiles)
+		hasFiles = err == nil
+	} else if err := stagePreMigrateFiles(tmpFiles, files); err != nil {
+		cleanup()
+		return false, err
 	}
 	// Rotate: drop the oldest generation, shift the rest down by one.
 	oldest := preMigrateGen(dst, PreMigrateKeep-1)
@@ -332,7 +427,7 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 		cleanup()
 		return false, err
 	}
-	if len(files) > 0 {
+	if hasFiles {
 		if err := os.Rename(tmpFiles, dst+PreMigrateFilesSuffix); err != nil {
 			os.RemoveAll(tmpFiles)
 			return true, err
@@ -342,11 +437,9 @@ func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []mi
 	// means the next start snapshots the same, still unmigrated database.
 	// Publishing the marker also syncs the parent directory containing
 	// both snapshot renames.
-	if err := atomicfile.Write(dst+preMigrateIncomplete, nil, 0o600); err != nil {
+	if err := atomicfile.Write(dst+preMigrateIncomplete, marker, 0o600); err != nil {
 		return true, err
 	}
-	storeLog().Info("store: wrote pre-migrate snapshot",
-		"path", dst, "method", method, "duration", time.Since(start))
 	return true, nil
 }
 
@@ -362,6 +455,12 @@ func reopenAfterMigrationCheckpoint(ctx context.Context, db *sql.DB, path string
 	} else if err != nil {
 		db.Close()
 		return nil, fmt.Errorf("read migration recovery marker: %w", err)
+	}
+	// While the snapshot is still being copied the main file must stay as
+	// it was before the upgrade, so nothing is written back yet. The file's
+	// header is checked by the next start, as on every start.
+	if gateOfDB(ctx, db).snapshotFenced() {
+		return db, nil
 	}
 	if err := CheckpointFull(ctx, db); err != nil {
 		db.Close()
@@ -403,7 +502,8 @@ func deferMigrationScan(ctx context.Context, db *sql.DB, path string) error {
 	if result != "ok" {
 		return &CorruptionError{Integrity: Integrity{Checked: time.Now().UTC(), Findings: []string{result}}}
 	}
-	if string(state) == migrationScanPending {
+	// The copier publishes the pending state once the snapshot exists.
+	if string(state) == migrationScanPending || strings.HasPrefix(string(state), snapshotCopying) {
 		return nil
 	}
 	return atomicfile.Write(marker, []byte(migrationScanPending), 0o600)

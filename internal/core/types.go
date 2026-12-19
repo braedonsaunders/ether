@@ -237,8 +237,9 @@ type Title struct {
 	Runtime                     time.Duration `json:"runtime,omitempty"`
 	Status                      string        `json:"status,omitempty"` // TMDB status: Released, In Production, Ended...
 
-	Genres   []string `json:"genres,omitempty"`
-	Keywords []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
+	Genres             []string `json:"genres,omitempty"`
+	PlayedCreditsScene string   `json:"-"`                  // Positive evidence from a played movie.
+	Keywords           []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
 	// AlternativeTitles are other names the title goes by (TMDB alternative
 	// titles: romanized originals, regional and working titles). Release
 	// matching only; never serialized (additive). Episodes and seasons carry
@@ -455,7 +456,9 @@ var (
 	ErrBudgetExhausted     = errors.New("indexer daily budget exhausted")
 	ErrIndexerHostBusy     = errors.New("indexer host busy")
 	ErrStreamLimit         = errors.New("stream limit reached")
+	ErrPlexSignInRejected  = errors.New("This device's Plex sign-in wasn't accepted")
 	ErrUnauthorized        = errors.New("unauthorized")
+	ErrForbidden           = errors.New("frontend: forbidden")
 	// ErrPolicyUnconfirmed means the durable policy store could not be read.
 	// Callers may keep an unrestricted cached decision. Restricted viewers fail closed.
 	ErrPolicyUnconfirmed = errors.New("policy store unavailable")
@@ -796,7 +799,7 @@ type ClientCaps struct {
 	RestartRangeStart int64 `json:"-"`
 	// NoDeviceFit selects a source for storage or availability without a playback device.
 	NoDeviceFit                  bool       `json:"-"`
-	Screen                       ScreenSize `json:"screen,omitzero"`
+	Screen                       ScreenSize `json:"-"`
 	ImageSubtitleWindowsExplicit bool       `json:"imageSubtitleWindowsExplicit,omitempty"`
 	// StaticRead scopes a MediaBrowser file fallback to its own playback slot.
 	StaticRead         bool `json:"-"`

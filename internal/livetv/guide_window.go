@@ -49,7 +49,7 @@ type guideWindowSourceInfo struct {
 	auth                authEntry
 }
 
-// Source policy changes advance viewer_policy_epoch on every node. Cache
+// Source policy changes advance viewer_policy_generation on every node. Cache
 // source metadata at that generation because inline uploads can contain the
 // entire playlist and XMLTV feed in the stored source row.
 type guideWindowSourceCache struct {
@@ -784,7 +784,7 @@ func (s *Service) loadGuideWindowSources(ctx context.Context, cs []Channel, now 
 		rows, err := s.o.DB.QueryContext(ctx, `WITH src(id, cached) AS (VALUES `+strings.Join(values, ",")+`),
 requested AS (
 	SELECT src.id, e.generation, (src.cached=1 AND e.generation=?) AS hit
-	FROM src CROSS JOIN viewer_policy_epoch e WHERE e.id=1
+	FROM src CROSS JOIN viewer_policy_generation e WHERE e.id=1
 )
 SELECT q.id, q.generation, q.hit, s.data, r.updated_ms,
 	EXISTS(SELECT 1 FROM livetv_guide_channels g WHERE g.source_id=`+guideStorageFor("q.id")+`)

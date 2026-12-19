@@ -146,7 +146,11 @@ func (a *App) buildIntegrations(ctx context.Context, cfg config.Config) error {
 	step = a.startupStep("console and media routes")
 	consoleMux := http.NewServeMux()
 	consoleMux.HandleFunc("POST "+arrWebhookRoute+"{connection}", a.receiveArrEvent)
-	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	console := a.buildAdmin()
+	if a.clustered() && a.catalog != nil {
+		console = withCatalogueRevision(console, a.catalog.PrepareCatalogueRequest)
+	}
+	consoleMux.Handle("/ether/", a.perf.wrap("console", console))
 	a.mountExtensibility(consoleMux)
 	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)

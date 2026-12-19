@@ -145,7 +145,9 @@ func (s *Service) libraryPageCheckpoint(v *core.User, q core.BrowseQuery) string
 		generation = s.d.BrowseGeneration()
 	}
 	cf := q.Filter
-	cf.MovieGateCutoff, cf.ShowGateCutoff, cf.EpisodeGateCutoff, cf.GateNow, cf.GateRev = cf.MovieGateCutoff/60, cf.ShowGateCutoff/60, cf.EpisodeGateCutoff/60, cf.GateNow/60, 0
+	cf.MovieGateCutoff, cf.ShowGateCutoff, cf.EpisodeGateCutoff, cf.GateNow = cf.MovieGateCutoff/60, cf.ShowGateCutoff/60, cf.EpisodeGateCutoff/60, cf.GateNow/60
+	cf.GateRev = 0
+	cf.SharedGateRevision = ""
 	cf.GateSeedCutoff /= 60
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%+v|%s|%v", v.ID, generation, cf, q.Sort, q.Desc)))
 	return "page|" + hex.EncodeToString(sum[:16]) + "|"
@@ -349,6 +351,7 @@ func applyViewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExc
 	filter.GateNow = ex.Availability.GateNow
 	filter.GateUpcomingMovies = ex.Availability.GateUpcomingMovies
 	filter.GateRev = ex.Availability.GateRev
+	filter.SharedGateRevision = ex.Availability.SharedGateRevision
 	filter.GateSeedCutoff = ex.Availability.GateSeedCutoff
 	filter.HiddenMovieSeq = ex.Availability.HiddenMovieSeq
 	filter.HiddenShowSeq = ex.Availability.HiddenShowSeq

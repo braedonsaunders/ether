@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
@@ -695,7 +696,7 @@ func (i *instance) browseRoutes() error {
 		}
 	}
 	detail := func(w http.ResponseWriter, r *http.Request) {
-		r = withSeriesStudioCache(r.WithContext(withListVersionScope(r.Context())))
+		r = withBrowseMemo(withSeriesStudioCache(r.WithContext(withListVersionScope(reqmemo.WithPageSnapshot(r.Context())))))
 		v, token, err := i.viewer(r)
 		if err != nil || v == nil {
 			http.Error(w, "Unauthorized", 401)
@@ -747,6 +748,7 @@ func (i *instance) browseRoutes() error {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
+		r = r.WithContext(frontend.WithTitleTrackDetail(r.Context(), key))
 		d, err := i.host.Experience.Item(frontend.WithColdDetail(i.identityContext(r), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
 		if err != nil {
 			if key.Kind() == frontend.KindShow && (errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrDetailPending)) {
@@ -824,6 +826,7 @@ func (i *instance) browseRoutes() error {
 			dto["EnableMediaSourceDisplay"] = false
 		}
 		if !mbIsBookItem(d.Title) && (len(d.Versions) > 0 || d.Title.Type == "movie" || d.Title.Type == "episode") {
+			r = r.WithContext(frontend.WithTitleTrackDetail(r.Context(), d.Title.Key))
 			sources := i.detailSources(r, v, token, &d, key, versionID, releaseID)
 			sourceDetail := d
 			if versionID != "" && i.protocol == "jellyfin" {
@@ -1065,6 +1068,7 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 }
 
 func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
+	search := strings.TrimSpace(firstListValue(route.Query(r.URL.Query(), "SearchTerm"))) != ""
 	q.Sort, q.Desc, q.SeriesTitleSort, q.EpisodeTitleTieBreak = "", false, false, false
 	// SortBy and SortOrder are lists. Clients send them comma-joined
 	// (SortBy=CommunityRating,SortName) or repeated
@@ -1074,13 +1078,11 @@ func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
 		for _, part := range strings.Split(value, ",") {
 			key := strings.TrimSpace(part)
 			order, ok := kitsort.Order(key)
-			if collection {
-				switch strings.ToLower(key) {
-				case "random":
-					order, ok = frontend.SortRandom, true
-				case "playcount":
-					order, ok = frontend.SortPlayCount, true
-				}
+			switch {
+			case (collection || search) && strings.EqualFold(key, "random"):
+				order, ok = frontend.SortRandom, true
+			case collection && strings.EqualFold(key, "playcount"):
+				order, ok = frontend.SortPlayCount, true
 			}
 			if !ok {
 				continue

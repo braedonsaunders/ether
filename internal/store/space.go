@@ -217,7 +217,17 @@ func vacuumIncremental(ctx context.Context, db *sql.DB, until time.Time) error {
 	if _, err := conn.ExecContext(ctx, `PRAGMA temp_store=FILE`); err != nil {
 		return err
 	}
-	defer conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA temp_store=MEMORY`)
+	defer func() {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `PRAGMA temp_store=MEMORY`)
+		// Changing temp_store drops TEMP triggers. Reinstall them before
+		// this connection serves another caller.
+		_ = conn.Raw(func(dc any) error {
+			if sc, ok := dc.(*stmtConn); ok {
+				sc.sessionReady = false
+			}
+			return nil
+		})
+	}()
 	if _, err := conn.ExecContext(ctx, `PRAGMA auto_vacuum=INCREMENTAL`); err != nil {
 		return err
 	}

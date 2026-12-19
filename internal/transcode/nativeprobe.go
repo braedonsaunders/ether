@@ -58,6 +58,7 @@ const (
 	mkvTrackType      = 0x83
 	mkvFlagDefault    = 0x88
 	mkvFlagForced     = 0x55aa
+	mkvFlagSDH        = 0x55ab
 	mkvDefaultDur     = 0x23e383
 	mkvName           = 0x536e
 	mkvLanguage       = 0x22b59c
@@ -379,6 +380,7 @@ type mkvTrack struct {
 	hasLanguage bool
 	flagDefault bool
 	forced      bool
+	flagSDH     *bool
 	defaultDur  uint64
 	width       uint64
 	height      uint64
@@ -1106,6 +1108,8 @@ func mkvTracksOf(b []byte) ([]mkvTrack, error) {
 				t.flagDefault = mkvUint(f.body) != 0
 			case mkvFlagForced:
 				t.forced = mkvUint(f.body) != 0
+			case mkvFlagSDH:
+				t.flagSDH = new(mkvUint(f.body) != 0)
 			case mkvDefaultDur:
 				t.defaultDur = mkvUint(f.body)
 			case mkvName:
@@ -1273,7 +1277,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if t.kind == mkvTrackKindMetadata {
 		return core.StreamInfo{}, true, nil
 	}
-	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced}
+	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced, HearingImpaired: t.flagSDH}
 	if t.number > 0 && t.number <= math.MaxInt32 {
 		si.ContainerTrackID = int(t.number)
 	}
@@ -1309,6 +1313,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if err != nil {
 		return core.StreamInfo{}, false, err
 	}
+	si.InferSubtitleHearingImpaired()
 	return si, true, nil
 }
 

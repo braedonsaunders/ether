@@ -51,6 +51,7 @@ debrid.remoteFile.sustainSlot outside No media streaming, acquisition or add cla
 debrid.remoteFile.yieldSig outside No media streaming, acquisition or add claims during matching.
 debrid.torBoxMediaHost.changed outside Inventory reads do not open media streams or wait for media connections.
 debrid.verdictWriter.done outside No media streaming, acquisition or add claims during matching.
+debrid.warmAdmission.released outside Playback range admission waits for a preempted warm slot with ctx cancellation; matching never streams media.
 livetv.Service.activityWake outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.appAvailabilityDone outside No live stream, guide or VOD work in torrent matching.
 livetv.Service.breakWake outside No live stream, guide or VOD work in torrent matching.
@@ -127,6 +128,8 @@ resolver.inflight.done outside No acquisition, health race, refill or background
 resolver.liveSearch.changed outside No acquisition, health race, refill or background discovery.
 stremio.specialLoad.done cached A missing special mapping cannot start or join a lookup.
 tmdb.diskCache.idle quota Metadata service pacing and disk cache writer lifecycle.
+tmdb.diskCache.legacyDone quota Shutdown-only wait for lazy first-use removal of legacy cache shards; requests never wait on it.
+tmdb.diskCache.stopping quota Metadata disk cache shutdown wakes the batch writer and stops legacy shard removal without blocking requests.
 tmdb.exportCache.gate outside No metadata export downloads.
 tmdb.rateLimiter.stop quota Metadata service pacing and disk cache writer lifecycle.
 tvdb.Client.fetch outside No live TVDB fallback or login in Keep verification.

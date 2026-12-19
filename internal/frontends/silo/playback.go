@@ -1938,7 +1938,8 @@ func (i *instance) siloTracks(in siloTrackInputs) (selected, subtitle map[string
 			continue
 		}
 		trackID := "file:" + in.start.FileID + ":subtitle:" + strconv.Itoa(ordinal)
-		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": false, "delivery": "burn_in_only"}
+		hearingImpaired := track.HearingImpaired != nil && *track.HearingImpaired
+		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": hearingImpaired, "delivery": "burn_in_only"}
 		if track.External {
 			entry["source"] = "external"
 		}

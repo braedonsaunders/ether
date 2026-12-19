@@ -187,6 +187,7 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			home := next
 			cached := i.pages.wrap(original, i.host, i.warmCachedDetail)
 			next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r = r.WithContext(frontend.WithHomeSourceReporter(r.Context(), i.host.ReportHomeSourceFailure))
 				if frontend.HasHomeResponseBudget(r.Context()) {
 					home.ServeHTTP(w, r)
 				} else {

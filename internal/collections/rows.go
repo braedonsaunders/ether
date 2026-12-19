@@ -2,6 +2,8 @@ package collections
 
 import (
 	"context"
+	"crypto/sha256"
+	"fmt"
 	"strings"
 	"time"
 
@@ -79,10 +81,16 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 	// catalogue index's first build (it reads the whole catalogue): past
 	// homeIndexWait it serves the row's last build until the index is ready.
 	live := true
-	if row.spec.Refresh == RefreshLive {
+	if row.spec.Refresh == RefreshLive && !core.PublishedCollectionReads(ctx) {
 		live = s.idx.readyWithin(ctx, homeIndexWait) != nil
 	}
-	keys, err := s.serve(rctx, row, user, live)
+	var keys []core.RatingKey
+	_, hasScopes := core.CollectionRowScopesFrom(ctx)
+	if core.PublishedCollectionReads(ctx) && !hasScopes && s.plainMemberViewer(user) && s.plainPersistedMembers(row) {
+		keys, err = s.mirror.CollectionMemberPrefix(rctx, row.id, rowItems+1)
+	} else {
+		keys, err = s.serve(rctx, row, user, live && !core.PublishedCollectionReads(ctx))
+	}
 	rcancel()
 	if err != nil {
 		return nil, err
@@ -108,6 +116,12 @@ func (s *Service) LayoutRow(ctx context.Context, user *core.User, hc core.HubCon
 		}
 	}
 	return &core.CollectionRow{Hub: hub, CollectionID: row.publicID(), Scoped: scoped}, nil
+}
+
+// LayoutPublishedRow reads an already materialized collection without
+// waiting for the collection index or starting its refresh.
+func (s *Service) LayoutPublishedRow(ctx context.Context, user *core.User, hc core.HubContext, id string) (*core.CollectionRow, error) {
+	return s.LayoutRow(core.WithPublishedCollectionReads(core.WithLocalResponse(ctx)), user, hc, id)
 }
 
 // layoutRowTitles hydrates the union of the windows requested by the page.
@@ -164,4 +178,20 @@ func titlesForRowKeys(keys []core.RatingKey, byKey map[core.RatingKey]core.Title
 		}
 	}
 	return out
+}
+
+// LayoutRowInputRevision identifies the saved definition and its access
+// policy. It does not evaluate rules or open a source.
+func (s *Service) LayoutRowInputRevision(ctx context.Context, user *core.User, id string) (string, error) {
+	if strings.HasPrefix(id, "plugin:") {
+		return id, nil
+	}
+	row, err := s.rowByID(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if !visible(row, user) {
+		return "", core.ErrNotFound
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(row.rawSpec))), nil
 }

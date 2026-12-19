@@ -140,6 +140,9 @@ func (i *instance) applyListedVersionCount(r *http.Request, viewer *frontend.Vie
 // listedVersionSources renders the configured slots after Auto when the
 // client requests the full source list.
 func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer, auto map[string]any, title frontend.Title) []any {
+	if r != nil {
+		r = r.WithContext(frontend.WithCachedTitleTracks(r.Context(), title.Key))
+	}
 	scope, versions := i.listedVersionSlots(r, viewer, title)
 	if auto == nil || len(versions) == 0 {
 		return nil

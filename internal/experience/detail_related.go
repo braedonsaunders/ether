@@ -44,7 +44,12 @@ func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.Rat
 	if deadline, ok := ctx.Deadline(); ok && !core.DetailRowSnapshot(ctx) {
 		sourceCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
 	}
-	hubs, err := s.Source.Related(sourceCtx, viewer, key, count)
+	fetch := count
+	if core.LiveApp(ctx) == "plex" {
+		// Related rows use the same member window for their preview and See All.
+		fetch = max(count, 200)
+	}
+	hubs, err := s.Source.Related(sourceCtx, viewer, key, fetch)
 	cancel()
 	if ctx.Err() != nil {
 		return nil, nil
@@ -67,6 +72,11 @@ func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.Rat
 			hub.Items, regular = regular[0], regular[1:]
 		}
 		if len(hub.Items) > 0 {
+			if fetch > count && count > 0 {
+				hub.PublishedItems = hub.Items
+				hub.Items = hub.Items[:min(count, len(hub.Items))]
+				hub.More = len(hub.PublishedItems) > len(hub.Items)
+			}
 			out = append(out, hub)
 		}
 	}

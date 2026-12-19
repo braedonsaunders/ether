@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
 // A logical restore must leave exactly the state the source reached through
@@ -88,6 +89,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			sqlite := store.DialectOf(dst) == store.SQLite
+			var beforePending int
+			if !sqlite {
+				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&beforePending); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if sqlite {
 				if _, err := dst.ExecContext(ctx, `UPDATE catalog_stats_revision SET revision=42 WHERE id=1`); err != nil {
 					t.Fatal(err)
@@ -95,6 +102,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			}
 			if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump)); err != nil {
 				t.Fatal(err)
+			}
+			if !sqlite {
+				var pending int
+				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&pending); err != nil || pending != beforePending+1 {
+					t.Fatalf("restore changed queued catalogue commits from %d to %d, want one addition: %v", beforePending, pending, err)
+				}
 			}
 			got := tableContents(t, dst)
 			for table, rows := range want {
@@ -106,7 +119,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}
-				if table == "catalog_stats_revision" {
+				if table == "catalog_stats_revision" || table == "catalog_commit_revision" || table == "catalog_commit_pending" || table == "viewer_policy_pending" {
 					continue
 				}
 				if table != "viewer_policy_epoch" && table != "livetv_channel_epoch" && table != "vault_search_gen" && got[table] != rows {
@@ -171,8 +184,8 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 
 func policyEpoch(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
-	var g int64
-	if err := db.QueryRow(`SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&g); err != nil {
+	g, err := viewerpolicy.Read(t.Context(), db)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return g

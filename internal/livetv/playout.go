@@ -3,7 +3,6 @@ package livetv
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -494,9 +493,11 @@ func (s *Service) Tune(ctx context.Context, u *core.User, channelID string, caps
 // TuneWithSession preserves the client's playback-session identity independently
 // of the server's stream, subscription and activity identities.
 func (s *Service) TuneWithSession(ctx context.Context, u *core.User, channelID string, caps core.ClientCaps, clientSessionID string) (SessionInfo, error) {
-	if !s.WorkAllowed() {
-		return SessionInfo{}, core.ErrNotAvailable
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
 	}
+	defer done()
 	return s.tuneWithSession(ctx, u, channelID, caps, clientSessionID)
 }
 
@@ -562,15 +563,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			s.observePreviewCancellation(&snap)
 			return
 		}
-		detail := Diagnose("tune", resultErr)
-		msg := detail.Error()
-		if detail.UpstreamStatus >= 300 {
-			snap.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: detail.Code,
-				Stage: detail.Stage, Detail: fmt.Sprintf("Provider HTTP %d (%s)", detail.UpstreamStatus, detail.Stage)}
-		}
-		snap.ViewerState = ""
-		snap.Experience = &core.PlayExperience{Requested: true, RequestedAt: snap.StartedAt, StartFailure: msg}
-		s.observeSession(&snap, true, msg)
+		s.recordTuneFailure(requestCtx, &snap, resultErr)
 	}()
 
 	if clientSessionID == "" {
@@ -841,9 +834,11 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 // library live tab item) through Ether's HLS passthrough and relay pipeline
 // without requiring Live TV channels to exist or registering one in Live TV.
 func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectStream, caps core.ClientCaps, clientSessionID string) (result SessionInfo, resultErr error) {
-	if !s.WorkAllowed() {
-		return SessionInfo{}, core.ErrNotAvailable
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
 	}
+	defer done()
 	if !validHTTP(ds.URL) && ds.Resolve == nil {
 		return SessionInfo{}, core.ErrNotAvailable
 	}
@@ -897,14 +892,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 							LiveChannel:    &core.LiveChannel{ID: tunedCh.ID, Name: tunedCh.Name},
 						}
 					}
-					msg := detail.Error()
-					snap.ViewerState = ""
-					snap.Experience = &core.PlayExperience{
-						Requested:    true,
-						RequestedAt:  snap.StartedAt,
-						StartFailure: msg,
-					}
-					s.observeSession(&snap, true, msg)
+					s.recordTuneFailure(requestCtx, &snap, resultErr)
 				}
 			}
 		} else {

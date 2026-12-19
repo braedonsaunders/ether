@@ -3,7 +3,6 @@ package auth
 import (
 	"context"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -63,18 +62,30 @@ CREATE TRIGGER auth_plex_token_added_removed AFTER INSERT OR DELETE ON auth_toke
 CREATE TRIGGER auth_plex_token_changed AFTER UPDATE OF user_id,source ON auth_tokens
  FOR EACH ROW WHEN ((OLD.user_id,OLD.source) IS DISTINCT FROM (NEW.user_id,NEW.source))
  EXECUTE FUNCTION auth_bump_plex_epoch();`)
+	store.Register("auth", 18, `
+DROP TRIGGER IF EXISTS auth_plex_token_added;
+DROP TRIGGER IF EXISTS auth_plex_token_removed;
+DELETE FROM auth_removed_plex_tokens;
+CREATE TRIGGER auth_plex_token_added AFTER INSERT ON auth_tokens
+BEGIN UPDATE auth_plex_epoch SET epoch=epoch+1 WHERE id=1; END;
+CREATE TRIGGER auth_plex_token_removed AFTER DELETE ON auth_tokens
+BEGIN UPDATE auth_plex_epoch SET epoch=epoch+1 WHERE id=1; END;`)
+	store.RegisterDialect("auth", 18, store.Postgres, `
+CREATE OR REPLACE FUNCTION auth_change_plex_token() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ UPDATE auth_plex_epoch SET epoch=epoch+1 WHERE id=1;
+ RETURN NULL;
+END;
+$$;
+DELETE FROM auth_removed_plex_tokens;`)
+
 }
 
-// Check durable revocation even if the cluster bus has not delivered its
-// invalidation. The normal request reads one row and reuses the local decision.
-func (s *Service) syncPlexCredential(ctx context.Context, hash string) error {
+// Reload shared credentials when another node changes Plex membership or tokens.
+func (s *Service) syncPlexCredential(ctx context.Context) error {
 	var epoch int64
-	var removed bool
-	if err := s.db.QueryRowContext(ctx, `SELECT epoch, EXISTS(SELECT 1 FROM auth_removed_plex_tokens WHERE token_hash=?) FROM auth_plex_epoch WHERE id=1`, hash).Scan(&epoch, &removed); err != nil {
+	if err := s.db.QueryRowContext(ctx, `SELECT epoch FROM auth_plex_epoch WHERE id=1`).Scan(&epoch); err != nil {
 		return err
-	}
-	if removed {
-		return core.ErrUnauthorized
 	}
 	if s.plexEpoch.Load() < epoch {
 		return s.reload(ctx)
@@ -88,23 +99,4 @@ func (s *Service) rememberPlexCheck(ctx context.Context, hash string) {
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO auth_checked_plex_tokens(token_hash) VALUES(?) ON CONFLICT DO NOTHING`, hash); err != nil {
 		s.log.Debug("remember Plex credential share check", "err", err)
 	}
-}
-
-func (s *Service) rejectRevokedPlexToken(ctx context.Context, hash string) error {
-	s.mu.RLock()
-	_, known := s.pos[hash]
-	s.mu.RUnlock()
-	s.reject(hash)
-	if !known {
-		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM auth_checked_plex_tokens WHERE token_hash=?)`, hash).Scan(&known); err != nil {
-			return err
-		}
-		if !known {
-			return nil
-		}
-	}
-	// Only persist revocation for a credential we previously accepted.
-	// Arbitrary bad input must not grow a durable denial list.
-	_, err := s.db.ExecContext(ctx, `INSERT INTO auth_removed_plex_tokens(token_hash) VALUES(?) ON CONFLICT DO NOTHING`, hash)
-	return err
 }

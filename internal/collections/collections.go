@@ -100,6 +100,7 @@ type Service struct {
 	images              *artwork.Images
 	catCfg              func() config.Catalog
 	scopeMembers        func(context.Context, core.LibraryID, []core.RatingKey) (map[core.RatingKey]bool, error)
+	pluginCardPolicy    func(context.Context, *core.User) (string, []any, error)
 	pluginMemberAccess  func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	librarySections     func(context.Context) map[int]core.MediaType
 	homeNetworkNames    func() []string
@@ -116,14 +117,15 @@ type Service struct {
 	buildBudget            time.Duration
 	maxPluginBuildsPerTick int
 
-	mu            sync.Mutex
-	airGate       chan struct{} // context-aware admission to serialized air-date refreshes
-	remoteGate    chan struct{} // bounds concurrent background remote-list builds
-	members       map[int64]*memberSet
-	failed        map[buildKey]time.Time
-	pluginRetries map[int64]pluginRefreshRetry
-	flights       flight.Group[buildKey, *buildFlightResult]
-	personal      map[string]personalEntry
+	mu              sync.Mutex
+	airGate         chan struct{} // context-aware admission to serialized air-date refreshes
+	remoteGate      chan struct{} // bounds concurrent background remote-list builds
+	members         map[int64]*memberSet
+	failed          map[buildKey]time.Time
+	pluginRetries   map[int64]pluginRefreshRetry
+	providerRefresh map[string]time.Time
+	flights         flight.Group[buildKey, *buildFlightResult]
+	personal        map[string]personalEntry
 
 	invalMu       sync.Mutex
 	inval         *clusterbus.Invalidator // nil on a standalone server
@@ -366,18 +368,19 @@ func (s *Service) personalScorer() core.PersonalScorer {
 
 // memberSet is a collection's built members plus what serving needs.
 type memberSet struct {
-	setOnce   sync.Once
-	set       map[core.RatingKey]struct{}
-	keys      []core.RatingKey
-	itemRefs  []string // aligned with keys when the build includes plugin items
-	personal  []*rule
-	personalX []*rule
-	unshared  map[core.RatingKey]bool // see buildResult.unshared
-	spec      core.CollectionSpec
-	builtAt   time.Time
-	changedAt time.Time
-	hash      string
-	loadedAt  time.Time
+	setOnce      sync.Once
+	set          map[core.RatingKey]struct{}
+	keys         []core.RatingKey
+	itemRefs     []string // aligned with keys when the build includes plugin items
+	personal     []*rule
+	personalX    []*rule
+	unshared     map[core.RatingKey]bool // see buildResult.unshared
+	spec         core.CollectionSpec
+	builtAt      time.Time
+	changedAt    time.Time
+	hash         string
+	loadedAt     time.Time
+	partialBuild bool
 }
 
 // has reports membership; the lookup set is built once per member set.
@@ -525,7 +528,9 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 			fresh = ms != nil && row.buildHash != "" && ms.hash == row.buildHash && s.now().Sub(row.lastBuilt) < min
 		}
 	}
-	if fresh {
+	hasPartialBuild := row.partialBuild && row.buildHash != ""
+	retryPartial := !published && hasPartialBuild && s.partialBuildDue(row) && !s.pluginRefreshWaiting(row)
+	if fresh && !retryPartial {
 		return ms, nil
 	}
 	if ms == nil && !row.lastBuilt.IsZero() && (row.buildHash != "" || published) {
@@ -541,10 +546,10 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		s.mu.Lock()
 		s.members[row.id] = ms
 		s.mu.Unlock()
-		if row.spec.Refresh != RefreshLive {
+		if row.spec.Refresh != RefreshLive && !retryPartial {
 			return ms, nil
 		}
-		if min := s.minimumSourceRefresh(row.spec); min > 0 && s.now().Sub(row.lastBuilt) < min {
+		if min := s.minimumSourceRefresh(row.spec); !retryPartial && min > 0 && s.now().Sub(row.lastBuilt) < min {
 			return ms, nil
 		}
 	}
@@ -555,7 +560,7 @@ func (s *Service) membersForRaw(ctx context.Context, row *specRow, wait bool) (*
 		return nil, errNotBuilt
 	}
 	bk := buildKey{row.id, row.rawSpec}
-	if s.recentlyFailed(bk) {
+	if hasPartialBuild && !retryPartial || !hasPartialBuild && s.recentlyFailed(bk) {
 		if ms != nil {
 			return ms, nil
 		}
@@ -644,9 +649,24 @@ func (s *Service) buildWithViewerAirBudget(ctx context.Context, row *specRow, vi
 	fresh := freshLists(ctx)
 	for {
 		result, err := s.flights.DoDetached(ctx, bk, func(ctx context.Context) (*buildFlightResult, error) {
-			ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+			timeout := 2 * time.Minute
+			addon := pluginAddonID(row.spec) != ""
+			if addon {
+				timeout = AddonListReadTimeout + 30*time.Second
+			}
+			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
 			ms, err := s.buildNow(ctx, row, viewerAirBuild)
+			if addon && !errors.Is(err, context.Canceled) {
+				firstFailure := s.recordPluginRefresh(row, err != nil || ms.partialBuild)
+				if err != nil {
+					if firstFailure {
+						s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
+					} else {
+						s.log.Debug("collections: refresh retry failed", "collection", row.spec.Name, "err", err)
+					}
+				}
+			}
 			s.mu.Lock()
 			if err == nil {
 				s.members[row.id] = ms
@@ -701,9 +721,11 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 	if err != nil {
 		return nil, err
 	}
-	if res.partialList != "" {
+	if res.partialList != "" && (!row.lastBuilt.IsZero() || len(res.keys) == 0) {
 		return nil, &partialListError{msg: res.partialList}
 	}
+	// A useful partial list can seed a collection. saveBuildWithRefs checks
+	// last_built_at in the write transaction before publishing it.
 	if res.rulesIncomplete {
 		if pluginAddonID(row.spec) == "" {
 			s.log.Warn("collections: rule lookup failed", "id", row.publicID(), "warnings", res.warnings)
@@ -739,7 +761,7 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 	}
 
 	at := s.now().UTC().Truncate(time.Second)
-	changedAt, itemRefs, err := s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete)
+	changedAt, itemRefs, err := s.saveBuildWithRefs(ctx, row.id, row.rawSpec, resolved, res.keys, res.unshared, res.itemCount(), res.warnings, res.hash, at, res.incomplete, res.partialList != "")
 	if err != nil {
 		if errors.Is(err, errIncompleteBuild) && pluginAddonID(row.spec) == "" {
 			s.log.Warn("collections: kept the saved build", "id", row.publicID(), "warnings", res.warnings)
@@ -751,7 +773,7 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 	s.log.Debug("collections: built", "id", row.publicID(), "name", row.spec.Name, "items", res.itemCount(),
 		"warnings", len(res.warnings), "took", took.Round(time.Millisecond))
 	ms := &memberSet{keys: res.keys, itemRefs: itemRefs, personal: res.personal, personalX: res.personalX, unshared: res.unshared, spec: row.spec,
-		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now()}
+		builtAt: at, changedAt: changedAt, hash: res.hash, loadedAt: s.now(), partialBuild: res.partialList != ""}
 	changed := row.buildHash != res.hash
 	if changed {
 		s.notifyBuilt()

@@ -281,6 +281,10 @@ func (i *instance) titleArtworkForShows(r *http.Request, v *frontend.Viewer, tok
 	if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
 		images, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{WideCard: wideCard, Credential: token, Device: requestDevice(r), Titles: page, Kinds: kinds})
 		if err != nil {
+			if bootstrapArtworkUnavailable(r, err) {
+				markBootstrapPartial(r.Context())
+				return art, nil
+			}
 			return nil, err
 		}
 		for _, item := range images {
@@ -833,16 +837,17 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 			// The row-view service accepts at most 100 requests per batch.
 			for chunk := range slices.Chunk(reqs, 100) {
 				resolved, err := batch.ResolveRowViews(r.Context(), chunk)
-				if retryBootstrap(err) {
-					return nil, false, err
-				}
-				if err != nil || len(resolved) != len(chunk) {
-					if r.Context().Err() != nil {
-						return nil, false, r.Context().Err()
-					}
-					// Resolve these rows individually to recover the healthy ones.
+				if errors.Is(err, frontend.ErrNotFound) {
+					// Resolve each listed row to locate the missing visit.
+					// A refreshed listing can keep its independently valid rows.
 					pages = nil
 					break
+				}
+				if err != nil {
+					return nil, false, err
+				}
+				if len(resolved) != len(chunk) {
+					return nil, false, frontend.ErrRowViewStale
 				}
 				pages = append(pages, resolved...)
 			}
@@ -862,6 +867,9 @@ func (i *instance) homeVisit(r *http.Request, v *frontend.Viewer, token string, 
 				}
 				if retryBootstrap(e) || (!refresh && errors.Is(e, frontend.ErrNotFound)) {
 					return nil, false, frontend.ErrRowViewStale
+				}
+				if !errors.Is(e, frontend.ErrNotFound) {
+					return nil, false, e
 				}
 				logDroppedHomeRow(r, cmp.Or(view.Layout.Present.RowID, view.Key, view.ID), "resolve", e)
 				continue
@@ -990,7 +998,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		r = r.WithContext(context.WithValue(r.Context(), showNamesKey{}, map[frontend.RatingKey]string{}))
 	}
 	batchRequest, err := i.prepareRowCards(r, v, token, rows)
-	if err != nil && (retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil) {
+	if err != nil {
 		return nil, err
 	}
 	r = batchRequest
@@ -1020,7 +1028,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		}
 		wire, e := i.rowWire(r, v, token, row, offset, excludedHeroes, hasViews)
 		if e != nil {
-			if retryBootstrap(e) || r.PathValue("id") != "" || r.Context().Err() != nil {
+			if !canDropRenderedRow(r, e) {
 				return nil, e
 			}
 			logDroppedHomeRow(r, cmp.Or(row.Key, row.ID), "render", e)
@@ -1041,7 +1049,7 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 	kept := out[:0]
 	for n, wire := range out {
 		if err := errorsByShelf[n]; err != nil {
-			if retryBootstrap(err) || r.PathValue("id") != "" || r.Context().Err() != nil {
+			if !canDropRenderedRow(r, err) {
 				return nil, err
 			}
 			row := wireSources[n]
@@ -1051,6 +1059,18 @@ func (i *instance) rowsToWire(r *http.Request, v *frontend.Viewer, token string,
 		kept = append(kept, wire)
 	}
 	return kept, nil
+}
+
+var errCollectionRowArtworkUnavailable = errors.New("collection row artwork unavailable")
+
+func canDropRenderedRow(r *http.Request, err error) bool {
+	return r.PathValue("id") == "" && r.Context().Err() == nil &&
+		(errors.Is(err, frontend.ErrNotFound) || errors.Is(err, errCollectionRowArtworkUnavailable))
+}
+
+func bootstrapArtworkUnavailable(r *http.Request, err error) bool {
+	_, bootstrap := r.Context().Value(bootstrapDeadlineKey{}).(*bootstrapDeadline)
+	return bootstrap && errors.Is(err, frontend.ErrNotAvailable) && !errors.Is(err, frontend.ErrPreparing)
 }
 
 type rowCardsKey struct{}
@@ -1105,32 +1125,50 @@ func (i *instance) prepareRowCards(r *http.Request, v *frontend.Viewer, token st
 		}
 	}
 	converted, err := i.titles(r, v, token, pageTitles)
-	if err == nil {
-		cards := make(map[frontend.RatingKey]object, len(converted))
-		for n, title := range pageTitles {
-			cards[title.Key] = converted[n]
-		}
-		r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
+	if err != nil {
+		return r, err
 	}
+	cards := make(map[frontend.RatingKey]object, len(converted))
+	for n, title := range pageTitles {
+		cards[title.Key] = converted[n]
+	}
+	r = r.WithContext(context.WithValue(r.Context(), homeTitlesKey{}, cards))
 	var art rowCards
 	if _, canBatch := i.host.ImageGrants.(frontend.ImagePageSigner); canBatch {
-		art.wide, _ = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
-		art.playlists, _ = i.playlistArtwork(r.WithContext(frontend.WithoutArtworkMetadata(r.Context())), v, token, playlists)
-		batchCollections := func(cols []frontend.Collection) map[frontend.RatingKey]object {
+		art.wide, err = i.titleArtworkBatch(withWideCardArtwork(r, true), v, token, wideTitles)
+		if err != nil {
+			return r, err
+		}
+		art.playlists, err = i.playlistArtwork(r.WithContext(frontend.WithoutArtworkMetadata(r.Context())), v, token, playlists)
+		if err != nil {
+			return r, err
+		}
+		batchCollections := func(cols []frontend.Collection) (map[frontend.RatingKey]object, error) {
 			cards, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
+			if bootstrapArtworkUnavailable(r, err) {
+				// Let each row request its own authorized collection cards.
+				// One unavailable collection cannot identify the rest of the batch.
+				return nil, nil
+			}
 			if err != nil {
-				return nil
+				return nil, err
 			}
 			out := make(map[frontend.RatingKey]object, len(cols))
 			for n, col := range cols {
 				out[col.Key] = cards[n]
 			}
-			return out
+			return out, nil
 		}
-		art.collections = batchCollections(collections)
-		art.withLogo = batchCollections(withLogo)
+		art.collections, err = batchCollections(collections)
+		if err != nil {
+			return r, err
+		}
+		art.withLogo, err = batchCollections(withLogo)
+		if err != nil {
+			return r, err
+		}
 	}
-	return r.WithContext(context.WithValue(r.Context(), rowCardsKey{}, art)), err
+	return r.WithContext(context.WithValue(r.Context(), rowCardsKey{}, art)), nil
 }
 
 // rowWire retains source entry receipts while converting one authorized page.
@@ -1193,6 +1231,9 @@ func (i *instance) rowWire(r *http.Request, v *frontend.Viewer, token string, ro
 		}
 		if len(colByID) == 0 {
 			convertedCols, err := i.collectionsWire(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, token, cols)
+			if bootstrapArtworkUnavailable(r, err) {
+				return nil, errCollectionRowArtworkUnavailable
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -1517,9 +1558,15 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(reqmemo.WithPageSnapshot(r.Context()), k), k)
 	r = r.WithContext(ctx)
 	extrasOnly := strings.HasSuffix(r.URL.Path, "/extras")
+	if !extrasOnly {
+		r = r.WithContext(frontend.WithTitleTrackDetail(r.Context(), k))
+	}
 	clientTrailers := i.trailerPlaybackMode() == trailerPlaybackClient
 	d, e := i.host.Experience.Item(i.host.Experience.NoProviderWait(r.Context()), frontend.ItemRequest{Viewer: v, Device: requestDevice(r), Key: k, IncludeClientYouTube: clientTrailers, ExtrasOnly: extrasOnly})
 	if e != nil {
+		if errors.Is(e, frontend.ErrForbidden) {
+			e = frontend.ErrNotFound
+		}
 		if k.Kind() == frontend.KindShow && (errors.Is(e, frontend.ErrNotAvailable) || errors.Is(e, frontend.ErrDetailPending)) {
 			w.Header().Set("Retry-After", "2")
 			send(w, http.StatusServiceUnavailable, object{"error": object{
@@ -1627,7 +1674,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if d.CanPlay == nil || *d.CanPlay {
-		frontend.RefillDetailSearch(i.host.Editions, v.ID, requestDevice(r).ID, d.Title)
+		frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, requestDevice(r).ID, d.Title)
 	}
 	i.warmDetail(r, v, d)
 	varyLanguage(w)

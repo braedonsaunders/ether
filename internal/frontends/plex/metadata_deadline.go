@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
 // Give metadata (including authentication and rendering) a total budget.
@@ -133,9 +134,7 @@ func (s *Server) warnEnrichment(ctx context.Context, pr *Request, stage string, 
 	if pr.enrichment != nil {
 		pr.enrichment.partial.Store(true)
 	}
-	// One partial signal: a home row rendered without viewer state must not
-	// be cached as a complete Home page either.
-	frontend.ReportHomeWorkPending(ctx)
+	responseexpiry.Note(ctx, s.now())
 	if pr.enrichmentOptional && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 		return
 	}

@@ -447,7 +447,7 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 		return dates, err
 	}
 	var searchKeys []core.RatingKey
-	for _, r := range all {
+	for index, r := range all {
 		switch {
 		case r.class == classTitleText:
 			if ec.titleMatches == nil {
@@ -465,7 +465,7 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 				ec.titleMatches[r.text] = matches
 			}
 		case r.field == "watchProvider":
-			set, _, complete := s.providerSet(ctx, &sp, r, slices.Contains(rules, r), rules, func(string, ...any) {})
+			set, complete := s.publishedProviderSet(ctx, sp, index, r, index < len(rules), rules)
 			if !complete {
 				return nil, errIncompleteBuild
 			}

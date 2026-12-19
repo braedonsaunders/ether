@@ -205,7 +205,6 @@ func compactStoredHistory(ctx context.Context, tx *sql.Tx) error {
 // HistoryRecord is one persisted resolution outcome.
 type HistoryRecord struct {
 	Outcome           core.AttemptOutcome `json:"outcome,omitzero"`
-	Screen            core.ScreenSize     `json:"screen,omitzero"`
 	Played            bool                `json:"played,omitempty"`
 	PlaybackDevice    string              `json:"playbackDevice,omitempty"`
 	PlaybackReason    string              `json:"playbackReason,omitempty"`
@@ -306,7 +305,6 @@ func historyFromTrace(tr Trace) HistoryRecord {
 		Candidates: len(tr.Candidates) + tr.Omitted, Played: tr.Played, PlaybackDevice: tr.PlaybackDevice, PlaybackReason: tr.PlaybackReason,
 		ShowKey: tr.ShowKey, Background: tr.Speculative}
 	if tr.Limits != nil {
-		h.Screen = tr.Limits.Screen
 		h.ProfileMaxHeight, h.ClientMaxHeight, h.EffectiveMaxHeight = tr.Limits.ProfileConfiguredMaxHeight, tr.Limits.ClientMaxHeight, tr.Limits.effectiveSourceMaxHeight()
 	}
 	for _, c := range tr.Candidates {
@@ -571,7 +569,6 @@ func scanHistory(r rowScanner, withTrace bool) (HistoryRecord, error) {
 			// The ceilings live only in the trace JSON (no new columns);
 			// surface them on the record HistoryEntry returns.
 			if tr.Limits != nil {
-				h.Screen = tr.Limits.Screen
 				h.ProfileMaxHeight, h.ClientMaxHeight, h.EffectiveMaxHeight = tr.Limits.ProfileConfiguredMaxHeight, tr.Limits.ClientMaxHeight, tr.Limits.effectiveSourceMaxHeight()
 			}
 			h.Outcome = detail.Outcome

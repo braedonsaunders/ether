@@ -237,6 +237,9 @@ func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input disc
 		f.GateNow = input.now.Unix()
 		f.GateUpcomingMovies = input.showUpcomingMovies
 		f.GateRev = s.gateRev.Load()
+		if scope := frontend.SectionHubScopeFrom(ctx); scope.SharedGate {
+			f.SharedGateRevision = scope.GateRevision
+		}
 		if movieGate {
 			f.MovieGateCutoff = catalog.MovieEvidenceCutoff(input.now, input.availability.EffectiveMovieEvidenceDays())
 		}

@@ -65,6 +65,8 @@ func (s *stubServices) LookupRelease(id string) (core.Release, bool) {
 	}
 	return core.Release{}, false
 }
+
+func (s *stubServices) PinnableRelease(id string) (core.Release, bool) { return s.LookupRelease(id) }
 func (s *stubServices) Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error) {
 	s.blocked = append(s.blocked, req.ReleaseID)
 	return resolver.BlockEntry{ReleaseID: req.ReleaseID, Reason: reason}, nil
@@ -351,8 +353,8 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 
 	_, resListBody := postRPC(t, h, "tok-read", "resources/list", nil)
 	resources := resListBody["result"].(map[string]any)["resources"].([]any)
-	if len(resources) != 5 {
-		t.Fatalf("expected 5 static resources, got %d", len(resources))
+	if len(resources) != 6 {
+		t.Fatalf("expected 6 static resources, got %d", len(resources))
 	}
 
 	_, schemaReadBody := postRPC(t, h, "tok-read", "resources/read", map[string]any{"uri": "ether://schemas/plugin-manifest"})

@@ -21,8 +21,12 @@ func claimBodySpill(ctx context.Context, primary *pool, prio core.Priority, pool
 		return -1, nil
 	}
 	until := burstUntil(ctx)
+	hint := core.ProviderMissHintFrom(ctx)
 	for i, p := range pools {
 		if p.cfg.Backfill || p.cfg.Priority <= primary.cfg.Priority || slices.Contains(known, p.key) {
+			continue
+		}
+		if hint != nil && !hint.LacksWholeFile(primary.key) && hint.LacksWholeFile(p.key) {
 			continue
 		}
 		for {
@@ -259,7 +263,8 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 			continue
 		}
 		sameTier := samePoolTier(p, first, balanced) && (!req.health || p.statTrust.isUntrusted() == first.statTrust.isUntrusted())
-		if sameTier && preferred && hint.Demoted(p.key) {
+		if hint != nil && ((!hint.LacksWholeFile(first.key) && hint.LacksWholeFile(p.key)) ||
+			(sameTier && preferred && hint.Demoted(p.key))) {
 			continue
 		}
 		ok := p.spare(prio, until) > 0

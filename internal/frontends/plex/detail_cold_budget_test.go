@@ -33,6 +33,7 @@ type coldDetailProvider struct {
 	mu               sync.Mutex
 	seasons          map[int]int
 	seasonCount      int
+	backgroundSize   int
 	seasonDate       string
 	staleCounts      bool
 	showErr          error
@@ -40,6 +41,13 @@ type coldDetailProvider struct {
 	showRelease      chan struct{}
 	seasonErr        error
 	missingSpecials  bool
+}
+
+func (p *coldDetailProvider) episodeCount(season int) int {
+	if p.backgroundSize > 0 && season != p.trackedSeasons[0] && season != p.trackedSeasons[1] {
+		return p.backgroundSize
+	}
+	return 40
 }
 
 func (p *coldDetailProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVDetails, error) {
@@ -56,7 +64,7 @@ func (p *coldDetailProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVD
 	if p.showErr != nil {
 		return nil, p.showErr
 	}
-	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold Show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: p.seasonCount, NumberOfEpisodes: p.seasonCount * 40, Status: "Ended"}
+	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold Show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: p.seasonCount, Status: "Ended"}
 	if p.missingSpecials {
 		d.Seasons = append(d.Seasons, tmdb.SeasonSummary{SeasonNumber: 0, Name: "Specials", EpisodeCount: 1})
 	}
@@ -65,7 +73,8 @@ func (p *coldDetailProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVD
 		seasonDate = "2000-01-01"
 	}
 	for n := 1; n <= p.seasonCount; n++ {
-		count := 40
+		count := p.episodeCount(n)
+		d.NumberOfEpisodes += count
 		if p.staleCounts && n <= 2 {
 			count += 3 - 2*n
 		}
@@ -100,7 +109,7 @@ func (p *coldDetailProvider) SeasonDetails(ctx context.Context, id int64, n int)
 		return nil, p.seasonErr
 	}
 	d := &tmdb.SeasonDetails{SeasonNumber: n, Name: fmt.Sprint("Season ", n), AirDate: "2000-01-01"}
-	for e := 1; e <= 40; e++ {
+	for e := 1; e <= p.episodeCount(n); e++ {
 		date := "2000-01-01"
 		if p.staleCounts && n == 1 {
 			switch e {
@@ -116,39 +125,50 @@ func (p *coldDetailProvider) SeasonDetails(ctx context.Context, id int64, n int)
 }
 
 func TestColdDetailFamilyBudget(t *testing.T) {
-	for _, suffix := range []string{"", "/children", "/grandchildren", "/allLeaves"} {
-		for _, local := range []bool{false, true} {
-			t.Run(fmt.Sprintf("local=%t%s", local, suffix), func(t *testing.T) {
-				db := store.OpenTest(t)
-				explicitLeaves := suffix == "/grandchildren" || suffix == "/allLeaves"
-				seasonList := suffix == "/children"
-				seasonCount := 30
-				if explicitLeaves {
-					seasonCount = 2
-				}
-				p := &coldDetailProvider{release: make(chan struct{}), seasons: map[int]int{}, seasonCount: seasonCount, staleCounts: seasonList}
-				c, err := catalog.New(db, p, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return fixedNow }))
-				if err != nil {
-					t.Fatal(err)
-				}
-				if local && !explicitLeaves && !seasonList {
-					p.trackedSeasons = [2]int{30, 29}
-				}
-				released := false
-				if explicitLeaves {
-					close(p.release)
-					released = true
-				}
-				defer func() {
-					if !released {
-						close(p.release)
-					}
-					c.WaitRefreshes()
-				}()
-				show := core.Title{Key: core.ShowKey(7331), IDs: core.IDs{TMDB: 7331}, Type: core.TypeShow, Title: "Cold Show", Released: fixedNow.Add(-48 * time.Hour)}
+	for _, tc := range []struct {
+		name, suffix string
+		local        bool
+	}{
+		{name: "local=false"},
+		{name: "local=true", local: true},
+		{name: "children", suffix: "/children"},
+		{name: "local=false/grandchildren", suffix: "/grandchildren"},
+		{name: "local=true/grandchildren", suffix: "/grandchildren", local: true},
+		{name: "local=false/allLeaves", suffix: "/allLeaves"},
+		{name: "local=true/allLeaves", suffix: "/allLeaves", local: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix, local := tc.suffix, tc.local
+			db := store.OpenTest(t)
+			explicitLeaves := suffix == "/grandchildren" || suffix == "/allLeaves"
+			seasonList := suffix == "/children"
+			seasonCount := 30
+			if explicitLeaves {
+				seasonCount = 2
+			}
+			p := &coldDetailProvider{release: make(chan struct{}), seasons: map[int]int{}, seasonCount: seasonCount, staleCounts: seasonList}
+			c, err := catalog.New(db, p, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return fixedNow }))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if local && !explicitLeaves && !seasonList {
+				p.trackedSeasons = [2]int{30, 29}
+				// This case checks admission and deduplication across 30 season
+				// jobs. Only the two explicitly opened seasons need full payloads.
+				// The season-list case exercises all 1,200 episodes for counts.
+				p.backgroundSize = 1
+			}
+			t.Cleanup(c.Close)
+			release := sync.OnceFunc(func() { close(p.release) })
+			if explicitLeaves {
+				release()
+			}
+			show := core.ShowKey(7331)
+			watch := state.New(db, state.Options{})
+			fixtureFor := func(local bool) *fixture {
 				f := newFixture(func(d *testServerDeps) {
 					d.Catalog = c
-					d.State = state.New(db, state.Options{})
+					d.State = watch
 					d.DB = db
 					d.DisableEnrichment = true
 					d.Recommender = nil
@@ -159,160 +179,167 @@ func TestColdDetailFamilyBudget(t *testing.T) {
 						return ctx
 					}}
 				})
-				defer f.srv.Close()
-				expectProvisional := seasonList
-				call := func(route string) *store.QueryStats {
-					ctx, stats := store.WithQueryStats(reqmemo.With(context.Background()))
-					r := httptest.NewRequest("GET", route, nil).WithContext(ctx)
-					r.Header.Set("X-Plex-Token", ownerToken)
-					r.Header.Set("Accept", "application/json")
-					w := httptest.NewRecorder()
-					f.srv.ServeHTTP(w, r)
-					if w.Code != 200 {
-						t.Fatalf("%s: status=%d %s", route, w.Code, w.Body)
-					}
-					if seasonList {
-						if stats.Writes() != 0 {
-							t.Fatalf("season list made %d writes", stats.Writes())
-						}
-						var result struct {
-							MediaContainer struct {
-								pageContainer
-								Nocache bool `json:"nocache"`
-							}
-						}
-						if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-							t.Fatal(err)
-						}
-						if got := len(result.MediaContainer.Metadata); got != seasonCount {
-							t.Fatalf("season list has %d seasons, want %d", got, seasonCount)
-						}
-						if noStore := w.Header().Get("Cache-Control") == "no-store"; noStore != expectProvisional || !result.MediaContainer.Nocache {
-							t.Fatalf("provisional=%t: cache-control=%q nocache=%t", expectProvisional, w.Header().Get("Cache-Control"), result.MediaContainer.Nocache)
-						}
-						for _, season := range result.MediaContainer.Metadata {
-							want := 40
-							switch season.RatingKey {
-							case core.SeasonKey(7331, 1).String():
-								want = 38
-								if expectProvisional {
-									want = 41
-								}
-							case core.SeasonKey(7331, 2).String():
-								if expectProvisional {
-									want = 39
-								}
-							}
-							wantLeaves(t, season.RatingKey, season, want, 0)
-						}
-						if len(result.MediaContainer.Directory) != 1 {
-							t.Fatalf("expected an All episodes entry, got %+v", result.MediaContainer.Directory)
-						}
-						want := seasonCount*40 - 2
-						if expectProvisional {
-							want = seasonCount * 40
-						}
-						wantLeaves(t, "All episodes", result.MediaContainer.Directory[0], want, 0)
-					}
-					if explicitLeaves {
-						var result struct {
-							MediaContainer struct{ Size int }
-						}
-						if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.MediaContainer.Size != seasonCount*40 {
-							t.Fatalf("%s: first response has %d episodes, decode error %v", route, result.MediaContainer.Size, err)
-						}
-					}
-					return stats
+				t.Cleanup(func() { f.srv.Close() })
+				return f
+			}
+			f := fixtureFor(local)
+			expectProvisional := seasonList
+			request := func(f *fixture, route string) *store.QueryStats {
+				ctx, stats := store.WithQueryStats(reqmemo.With(context.Background()))
+				r := httptest.NewRequest("GET", route, nil).WithContext(ctx)
+				r.Header.Set("X-Plex-Token", ownerToken)
+				r.Header.Set("Accept", "application/json")
+				w := httptest.NewRecorder()
+				f.srv.ServeHTTP(w, r)
+				if w.Code != 200 {
+					t.Fatalf("%s: status=%d %s", route, w.Code, w.Body)
 				}
-				path := "/library/metadata/" + show.Key.String() + suffix
-				call(path)
 				if seasonList {
-					close(p.release)
-					released = true
-					c.WaitRefreshes()
-					expectProvisional = false
-					call(path)
-					c.WaitRefreshes()
-					if p.shows.Load() != 1 {
-						t.Fatalf("show fetched %d times", p.shows.Load())
+					if stats.Writes() != 0 {
+						t.Fatalf("season list made %d writes", stats.Writes())
 					}
-					p.mu.Lock()
-					defer p.mu.Unlock()
-					if len(p.seasons) != seasonCount {
-						t.Fatalf("mirrored %d seasons, want %d", len(p.seasons), seasonCount)
-					}
-					for season, calls := range p.seasons {
-						if calls != 1 {
-							t.Errorf("season %d fetched %d times", season, calls)
+					var result struct {
+						MediaContainer struct {
+							pageContainer
+							Nocache bool `json:"nocache"`
 						}
 					}
-					return
-				}
-				if !local || explicitLeaves {
-					return
-				}
-				if p.shows.Load() != 1 || p.lastSeasonCalls.Load() != 0 || p.priorSeasonCalls.Load() != 0 {
-					t.Fatalf("cold show provider calls=%d, last season calls=%d, prior season calls=%d", p.shows.Load(), p.lastSeasonCalls.Load(), p.priorSeasonCalls.Load())
-				}
-				// The first response already published the show. Repeat opens
-				// reuse it while the provider still holds background seasons.
-				var opened sync.WaitGroup
-				for range 4 {
-					opened.Add(1)
-					go func() {
-						defer opened.Done()
-						stats := call(path)
-						if stats.Writes() != 0 {
-							t.Errorf("concurrent repeat: writes=%d", stats.Writes())
+					if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+						t.Fatal(err)
+					}
+					if got := len(result.MediaContainer.Metadata); got != seasonCount {
+						t.Fatalf("season list has %d seasons, want %d", got, seasonCount)
+					}
+					if noStore := w.Header().Get("Cache-Control") == "no-store"; noStore != expectProvisional || !result.MediaContainer.Nocache {
+						t.Fatalf("provisional=%t: cache-control=%q nocache=%t", expectProvisional, w.Header().Get("Cache-Control"), result.MediaContainer.Nocache)
+					}
+					for _, season := range result.MediaContainer.Metadata {
+						want := 40
+						switch season.RatingKey {
+						case core.SeasonKey(7331, 1).String():
+							want = 38
+							if expectProvisional {
+								want = 41
+							}
+						case core.SeasonKey(7331, 2).String():
+							if expectProvisional {
+								want = 39
+							}
 						}
-					}()
+						wantLeaves(t, season.RatingKey, season, want, 0)
+					}
+					if len(result.MediaContainer.Directory) != 1 {
+						t.Fatalf("expected an All episodes entry, got %+v", result.MediaContainer.Directory)
+					}
+					want := seasonCount*40 - 2
+					if expectProvisional {
+						want = seasonCount * 40
+					}
+					wantLeaves(t, "All episodes", result.MediaContainer.Directory[0], want, 0)
 				}
-				opened.Wait()
-				repeat := call(path)
-				if p.shows.Load() != 1 || repeat.Writes() != 0 {
-					t.Fatalf("repeat view: show calls=%d writes=%d", p.shows.Load(), repeat.Writes())
+				if explicitLeaves {
+					var result struct {
+						MediaContainer struct{ Size int }
+					}
+					if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil || result.MediaContainer.Size != seasonCount*40 {
+						t.Fatalf("%s: first response has %d episodes, decode error %v", route, result.MediaContainer.Size, err)
+					}
 				}
-				// Season 30 has priority while background seasons 1–6 are held.
-				seasonPath := "/library/metadata/" + core.SeasonKey(7331, 30).String() + "/children"
-				_ = call(seasonPath)
-				if p.lastSeasonCalls.Load() != 1 {
-					t.Fatalf("cold season calls=%d", p.lastSeasonCalls.Load())
-				}
-				again := call(seasonPath)
-				if p.lastSeasonCalls.Load() != 1 || again.Writes() != 0 {
-					t.Fatalf("stored season calls=%d writes=%d", p.lastSeasonCalls.Load(), again.Writes())
-				}
-				episodePath := "/library/metadata/" + core.EpisodeKey(7331, 29, 1).String()
-				_ = call(episodePath)
-				if p.priorSeasonCalls.Load() != 1 {
-					t.Fatalf("cold episode calls=%d", p.priorSeasonCalls.Load())
-				}
-				episode := call(episodePath)
-				if p.priorSeasonCalls.Load() != 1 || episode.Writes() != 0 {
-					t.Fatalf("repeat episode calls=%d writes=%d", p.priorSeasonCalls.Load(), episode.Writes())
-				}
-				close(p.release)
-				released = true
+				return stats
+			}
+			path := "/library/metadata/" + show.String() + suffix
+			if seasonList {
+				// Both policies render the provisional summaries while the same
+				// provider fill is held, then render its completed mirror.
+				localFixture := fixtureFor(true)
+				request(f, path)
+				request(localFixture, path)
+				release()
 				c.WaitRefreshes()
-				finished := call(seasonPath)
-				if p.lastSeasonCalls.Load() != 1 || finished.Writes() != 0 {
-					t.Fatalf("finished season calls=%d writes=%d", p.lastSeasonCalls.Load(), finished.Writes())
-				}
+				expectProvisional = false
+				request(f, path)
+				request(localFixture, path)
+				c.WaitRefreshes()
 				if p.shows.Load() != 1 {
-					t.Fatalf("show job fetched show %d times", p.shows.Load())
+					t.Fatalf("show fetched %d times", p.shows.Load())
 				}
 				p.mu.Lock()
 				defer p.mu.Unlock()
-				for n, calls := range p.seasons {
+				if len(p.seasons) != seasonCount {
+					t.Fatalf("mirrored %d seasons, want %d", len(p.seasons), seasonCount)
+				}
+				for season, calls := range p.seasons {
 					if calls != 1 {
-						t.Errorf("season %d fetched %d times", n, calls)
+						t.Errorf("season %d fetched %d times", season, calls)
 					}
 				}
-				if len(p.seasons) != 30 {
-					t.Errorf("background filled %d seasons", len(p.seasons))
+				return
+			}
+			call := func(route string) *store.QueryStats { return request(f, route) }
+			call(path)
+			if !local || explicitLeaves {
+				return
+			}
+			if p.shows.Load() != 1 || p.lastSeasonCalls.Load() != 0 || p.priorSeasonCalls.Load() != 0 {
+				t.Fatalf("cold show provider calls=%d, last season calls=%d, prior season calls=%d", p.shows.Load(), p.lastSeasonCalls.Load(), p.priorSeasonCalls.Load())
+			}
+			// The first response already published the show. Repeat opens
+			// reuse it while the provider still holds background seasons.
+			var opened sync.WaitGroup
+			for range 4 {
+				opened.Add(1)
+				go func() {
+					defer opened.Done()
+					stats := call(path)
+					if stats.Writes() != 0 {
+						t.Errorf("concurrent repeat: writes=%d", stats.Writes())
+					}
+				}()
+			}
+			opened.Wait()
+			repeat := call(path)
+			if p.shows.Load() != 1 || repeat.Writes() != 0 {
+				t.Fatalf("repeat view: show calls=%d writes=%d", p.shows.Load(), repeat.Writes())
+			}
+			// Season 30 has priority while background seasons 1–6 are held.
+			seasonPath := "/library/metadata/" + core.SeasonKey(7331, 30).String() + "/children"
+			_ = call(seasonPath)
+			if p.lastSeasonCalls.Load() != 1 {
+				t.Fatalf("cold season calls=%d", p.lastSeasonCalls.Load())
+			}
+			again := call(seasonPath)
+			if p.lastSeasonCalls.Load() != 1 || again.Writes() != 0 {
+				t.Fatalf("stored season calls=%d writes=%d", p.lastSeasonCalls.Load(), again.Writes())
+			}
+			episodePath := "/library/metadata/" + core.EpisodeKey(7331, 29, 1).String()
+			_ = call(episodePath)
+			if p.priorSeasonCalls.Load() != 1 {
+				t.Fatalf("cold episode calls=%d", p.priorSeasonCalls.Load())
+			}
+			episode := call(episodePath)
+			if p.priorSeasonCalls.Load() != 1 || episode.Writes() != 0 {
+				t.Fatalf("repeat episode calls=%d writes=%d", p.priorSeasonCalls.Load(), episode.Writes())
+			}
+			release()
+			c.WaitRefreshes()
+			finished := call(seasonPath)
+			if p.lastSeasonCalls.Load() != 1 || finished.Writes() != 0 {
+				t.Fatalf("finished season calls=%d writes=%d", p.lastSeasonCalls.Load(), finished.Writes())
+			}
+			if p.shows.Load() != 1 {
+				t.Fatalf("show job fetched show %d times", p.shows.Load())
+			}
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			for n, calls := range p.seasons {
+				if calls != 1 {
+					t.Errorf("season %d fetched %d times", n, calls)
 				}
-			})
-		}
+			}
+			if len(p.seasons) != 30 {
+				t.Errorf("background filled %d seasons", len(p.seasons))
+			}
+		})
 	}
 }
 
@@ -331,6 +358,7 @@ func TestColdShowChildrenKeepsStartedFills(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(c.Close)
 	show := core.ShowKey(7331)
 	// Publish the show and summaries before holding the season payloads.
 	if _, err := c.Get(core.WithColdDetail(t.Context(), show), show); err != nil {
@@ -344,11 +372,7 @@ func TestColdShowChildrenKeepsStartedFills(t *testing.T) {
 		d.Recommender = nil
 	})
 	release := sync.OnceFunc(func() { close(p.release) })
-	t.Cleanup(func() {
-		release()
-		c.WaitRefreshes()
-		f.srv.Close()
-	})
+	t.Cleanup(func() { f.srv.Close() })
 	call := func(ctx context.Context) *httptest.ResponseRecorder {
 		r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/library/metadata/"+show.String()+"/children", nil)
 		r.Header.Set("X-Plex-Token", ownerToken)
@@ -359,9 +383,11 @@ func TestColdShowChildrenKeepsStartedFills(t *testing.T) {
 	}
 
 	first := call(t.Context())
+	fillCtx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	select {
 	case <-p.firstFill:
-	case <-t.Context().Done():
+	case <-fillCtx.Done():
 		t.Fatal("background fill did not begin")
 	}
 	if first.Code != http.StatusOK || first.Header().Get("Cache-Control") != "no-store" {
@@ -697,7 +723,7 @@ func assertColdMetadata(t *testing.T, w *httptest.ResponseRecorder, keys []core.
 func coldShowFixture(t *testing.T, p *coldDetailProvider, stored bool) (*fixture, *catalog.Catalog, core.RatingKey) {
 	t.Helper()
 	db := store.OpenTest(t)
-	c, err := catalog.New(db, p, config.Catalog{}, nil)
+	c, err := catalog.New(db, p, config.Catalog{}, nil, catalog.WithNow(func() time.Time { return fixedNow }))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -763,7 +789,8 @@ func TestColdOrderedChildrenReturnsRetryWhenSeasonQueueIsFull(t *testing.T) {
 func TestColdAllLeavesDoesNotCachePartiallyPublishedShow(t *testing.T) {
 	p := &coldDetailProvider{release: make(chan struct{}), seasonCount: 2, seasons: map[int]int{}}
 	f, c, show := coldShowFixture(t, p, false)
-	defer close(p.release)
+	// Keep the provider held through shutdown. This case checks the partial
+	// mirror, so releasing it in cleanup would enqueue an unused full fill.
 
 	ctx := t.Context()
 	firstSeason := core.SeasonKey(show.TMDB(), 1)
@@ -810,7 +837,6 @@ func TestWarmAllLeavesCachesShowWithMissingUndatedSpecials(t *testing.T) {
 	close(release)
 	p := &coldDetailProvider{release: release, seasonCount: 1, missingSpecials: true, seasons: map[int]int{}}
 	f, c, show := coldShowFixture(t, p, false)
-	c.SetNow(func() time.Time { return fixedNow })
 	first := coldShowRequest(t.Context(), f.srv, show, "/children")
 	if first.Code != http.StatusOK {
 		t.Fatalf("initial children status=%d: %s", first.Code, first.Body)

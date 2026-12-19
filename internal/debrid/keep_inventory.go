@@ -17,10 +17,13 @@ import (
 // supply a match. An error prevents treating a miss as permission to add.
 type KeepInventory struct {
 	ProviderID, Fingerprint string
-	Items                   map[string][]KeepItem
-	Err                     error
-	Current                 func() bool
-	Files                   func(context.Context, string, string) ([]KeepFile, error)
+	// CredentialFP is the account's credential fingerprint, as a Keep
+	// add's receipt names it (not Keep's user fingerprint).
+	CredentialFP string
+	Items        map[string][]KeepItem
+	Err          error
+	Current      func() bool
+	Files        func(context.Context, string, string) ([]KeepFile, error)
 }
 
 type KeepItem struct {
@@ -51,7 +54,7 @@ func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 			return append(out, KeepInventory{Err: ErrListIncomplete})
 		}
 		cfg := e.config()
-		inv := KeepInventory{ProviderID: cfg.ID, Items: make(map[string][]KeepItem)}
+		inv := KeepInventory{ProviderID: cfg.ID, CredentialFP: e.accountFP(), Items: make(map[string][]KeepItem)}
 		current := func() bool { return s.entryByID(cfg.ID) == e }
 		inv.Current = current
 		read := func(ctx context.Context, fn func(context.Context) error) error {
@@ -400,13 +403,18 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 	}
 	out := make([]KeepFile, 0, len(files))
 	for _, f := range files {
-		path := strings.TrimLeft(strings.ReplaceAll(f.Path, "\\", "/"), "/")
+		path := keepPath(f.Path)
 		if path == "" || len(path) > 1024 || strings.Contains(path, "://") {
 			return nil, ErrListIncomplete
 		}
 		out = append(out, KeepFile{path, f.Size, !selected || f.selected})
 	}
 	return out, nil
+}
+
+// keepPath is a file path as Keep's inventory normalizes it.
+func keepPath(p string) string {
+	return strings.TrimLeft(strings.ReplaceAll(p, "\\", "/"), "/")
 }
 
 // ChooseKeepFile follows ChooseFile's numbering rules. Without a playback

@@ -43,12 +43,6 @@ func waitShelfWrites(t *testing.T, s *Server) {
 	}
 }
 
-// Persistence tests require a complete screen. Home's production read budget
-// intentionally permits partial responses under load.
-func completeShelfScreen(ctx context.Context) context.Context {
-	return context.WithValue(ctx, homeRowBudgetKey{}, nil)
-}
-
 func persistenceFixture(t *testing.T, opts ...func(*testServerDeps)) (*fixture, *sql.DB, *atomic.Int64) {
 	t.Helper()
 	ctx := context.Background()
@@ -117,7 +111,7 @@ func measuredShelfRequest(t *testing.T, f *fixture, client string) (time.Duratio
 // batching, coalescing and overload must never stall a request.
 func TestShelfPersistenceBatching(t *testing.T) {
 	f, db, clock := persistenceFixture(t, func(d *testServerDeps) {
-		d.HomeCache = &testHomeCache{NoProviderWait: completeShelfScreen}
+		d.HomeCache = &testHomeCache{}
 	})
 	w := f.srv.shelfWriter
 	_, stats := measuredShelfRequest(t, f, "one")
@@ -244,8 +238,7 @@ func TestHomeShelfRetention(t *testing.T) {
 		row.Promoted = true
 		rec.home = []core.Hub{row}
 		d.HomeCache = &testHomeCache{
-			Config:         configRevision.Load,
-			NoProviderWait: completeShelfScreen,
+			Config: configRevision.Load,
 		}
 	})
 	getHomeGeneration := func(version string) string {

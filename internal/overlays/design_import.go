@@ -19,14 +19,29 @@ import (
 const (
 	designSchemaVersion = 1
 	maxDesignBytes      = 256 << 10
+	maxKometaOverlays   = 1000
 )
 
 type designImport struct {
-	Design        StyleOverride `json:"design"`
-	RatingSources []string      `json:"ratingSources"`
-	Imported      []string      `json:"imported,omitempty"`
-	Skipped       []string      `json:"skipped,omitempty"`
-	Adjusted      []string      `json:"adjusted,omitempty"`
+	Design        StyleOverride   `json:"design"`
+	RatingSources []string        `json:"ratingSources"`
+	Report        []overlayImport `json:"report,omitempty"`
+}
+
+type overlayImport struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type kometaImport struct {
+	designImport
+	Libraries []kometaLibraryImport `json:"libraries,omitempty"`
+}
+
+type kometaLibraryImport struct {
+	Name string `json:"name"`
+	designImport
 }
 
 func designImportError(message extend.Text) error { return errors.New(message.Source) }
@@ -46,7 +61,8 @@ func readEtherDesign(r io.Reader) (designImport, error) {
 	}
 	if dec.Decode(new(json.RawMessage)) != io.EOF || file.SchemaVersion != designSchemaVersion ||
 		strings.TrimSpace(file.Name) == "" || utf8.RuneCountInString(file.Name) > 80 || file.Design == nil ||
-		file.Elements == nil || len(file.Elements) > maxCanvasElements || len(file.RatingSources) > 32 {
+		file.Elements == nil || len(file.Elements) > maxCanvasElements || len(file.RatingSources) > 32 ||
+		(file.Design.RatingSources != nil && len(*file.Design.RatingSources) > 32) {
 		return designImport{}, designImportError(extend.T("This file is not a supported Ether preset."))
 	}
 	ov := *file.Design
@@ -84,7 +100,7 @@ func readEtherDesign(r io.Reader) (designImport, error) {
 	if err := validateSettings(cfg); err != nil {
 		return designImport{}, designImportError(extend.T("The preset contains settings Ether cannot use."))
 	}
-	return designImport{Design: normalizeStyleOverride(ov), RatingSources: file.RatingSources}, nil
+	return designImport{Design: normalizeStyleOverride(ov), RatingSources: cfg.RatingSources}, nil
 }
 
 func clampValue(value, lower, upper float64) float64 { return max(lower, min(upper, value)) }
@@ -105,36 +121,82 @@ func clampPlacement(p ObjectPlacement) ObjectPlacement {
 
 // Parse the YAML document as data. Kometa may reference external assets and
 // files. Their names can be mapped, but this importer never opens them.
-func readKometaDesign(r io.Reader) (designImport, error) {
+func readKometaDesign(r io.Reader) (kometaImport, error) {
 	var doc yaml.Node
 	dec := yaml.NewDecoder(r)
 	if err := dec.Decode(&doc); err != nil {
-		return designImport{}, designImportError(extend.T("Ether could not read the YAML."))
+		return kometaImport{}, designImportError(extend.T("Ether could not read the YAML."))
 	}
 	if dec.Decode(new(yaml.Node)) != io.EOF || len(doc.Content) != 1 {
-		return designImport{}, designImportError(extend.T("Use one YAML document at a time."))
+		return kometaImport{}, designImportError(extend.T("Use one YAML document at a time."))
 	}
 	root := yamlFields(doc.Content[0])
-	if len(root) == 0 {
-		return designImport{}, designImportError(extend.T("The Kometa file must contain named settings."))
+	if doc.Content[0].Kind == yaml.SequenceNode {
+		root["overlay_files"] = doc.Content[0]
 	}
+	if len(root) == 0 {
+		return kometaImport{}, designImportError(extend.T("The Kometa file must contain named settings."))
+	}
+	templates := yamlFields(root["templates"])
+	out := kometaImport{designImport: readKometaOverlays(root, templates)}
+	rows := len(out.Report)
+	if libraries := root["libraries"]; libraries != nil && libraries.Kind == yaml.MappingNode {
+		for i := 0; i+1 < len(libraries.Content); i += 2 {
+			local := readKometaOverlays(yamlFields(libraries.Content[i+1]), templates)
+			if len(local.Report) == 0 {
+				continue
+			}
+			rows += len(local.Report)
+			if rows > maxKometaOverlays {
+				break
+			}
+			out.Libraries = append(out.Libraries, kometaLibraryImport{
+				Name: yamlText(libraries.Content[i]), designImport: local,
+			})
+		}
+	}
+	if rows > maxKometaOverlays {
+		return kometaImport{}, designImportError(extend.T("Choose a file with 1,000 overlays or fewer."))
+	}
+	if len(out.Report) == 0 && len(out.Libraries) == 0 {
+		return kometaImport{}, designImportError(extend.T("The Kometa file has no overlays."))
+	}
+	validate := func(result designImport) error {
+		return validateSettings(normalizeSettings(ApplyOverride(Settings{RatingSources: result.RatingSources}, result.Design)))
+	}
+	if err := validate(out.designImport); err != nil {
+		return kometaImport{}, designImportError(extend.T("The preset contains settings Ether cannot use."))
+	}
+	for _, library := range out.Libraries {
+		if err := validate(library.designImport); err != nil {
+			return kometaImport{}, designImportError(extend.T("The preset contains settings Ether cannot use."))
+		}
+	}
+	return out, nil
+}
+
+func readKometaOverlays(root, templates map[string]*yaml.Node) designImport {
 	var out designImport
 	out.Design.Canvas = &CanvasDesign{Objects: map[string]ObjectPlacement{}}
 	used := map[string]bool{}
-	add := func(name, kind string, vars map[string]*yaml.Node) {
+	record := func(name, status, reason string) {
+		out.Report = append(out.Report, overlayImport{Name: name, Status: status, Reason: reason})
+	}
+	add := func(name, kind string, vars map[string]*yaml.Node, adjusted bool) {
 		if name == "" {
 			name = kind
 		}
-		if len(out.Imported)+len(out.Skipped) >= 100 {
-			return
-		}
 		kind = strings.ReplaceAll(strings.ToLower(kind), "-", "_")
-		var layer string
+		regionalAge := strings.HasPrefix(kind, "content_rating_")
+		if regionalAge {
+			kind = "content_rating"
+		}
+		var layer, reason string
 		switch kind {
 		case "resolution", "audio_codec", "quality", "video_format", "hdr":
 			layer = "marks"
 			out.Design.Quality, out.Design.QualityStyle = boolPtr(true), QualityStyleIconRow
-		case "ratings", "rating", "imdb", "tmdb", "rt_critic", "rt_audience", "tomatoes", "popcorn", "metacritic":
+		case "ratings", "rating", "imdb", "tmdb", "rt_critic", "rt_audience", "tomatoes", "popcorn", "metacritic", "trakt", "letterboxd":
 			layer = "ratings"
 			out.Design.Ratings, out.Design.RatingStyle = boolPtr(true), "sources"
 			out.Design.RatingLayout, out.Design.RatingSourceFormat = RatingLayoutInfoStrip, RatingSourceIcon
@@ -143,14 +205,19 @@ func readKometaDesign(r io.Reader) (designImport, error) {
 					out.RatingSources = append(out.RatingSources, source)
 				}
 			}
+		case "mediastinger":
+			layer = "credits"
 		case "network", "streaming", "network_logo":
 			layer = "network"
 			if kind == "streaming" {
-				out.Adjusted = append(out.Adjusted, name)
+				adjusted = true
 			}
-		case "age", "content_rating", "content_ratings", "certification", "age_rating":
+		case "age", "content_rating", "content_ratings", "certification", "age_rating", "commonsense":
 			layer = "age"
 			out.Design.AgeRating, out.Design.AgeRatingFormat = boolPtr(true), AgeRatingBadge
+			if kind == "commonsense" || regionalAge {
+				reason = "age_rating"
+			}
 		case "release", "coming_soon", "release_status":
 			out.Design.StatusFrame = &StatusFrame{Enabled: true, Thickness: 8, Radius: 22, Banner: "top", Shadow: true}
 			if yamlText(vars["vertical_align"]) == "bottom" {
@@ -171,11 +238,11 @@ func readKometaDesign(r io.Reader) (designImport, error) {
 				out.Design.RibbonColor, out.Design.RibbonFinish = ink, RibbonFinishFilled
 			}
 		default:
-			out.Skipped = append(out.Skipped, name)
+			record(name, "skipped", "no_match")
 			return
 		}
 		if used[layer] {
-			out.Adjusted = append(out.Adjusted, name)
+			adjusted = true
 		} else if layer != "statusFrame" {
 			out.Design.Canvas.Objects[layer] = kometaPlacement(vars)
 		}
@@ -183,55 +250,77 @@ func readKometaDesign(r io.Reader) (designImport, error) {
 		if kind == "audio_codec" || yamlText(vars["font"]) != "" || yamlText(vars["font_color"]) != "" ||
 			yamlText(vars["file"]) != "" || yamlText(vars["url"]) != "" ||
 			vars["filters"] != nil || vars["plex_search"] != nil {
-			out.Adjusted = append(out.Adjusted, name)
+			adjusted = true
 		}
-		out.Imported = append(out.Imported, name)
+		if reason != "" {
+			record(name, "adjusted", reason)
+		} else if adjusted {
+			record(name, "adjusted", "closest")
+		} else {
+			record(name, "ready", "")
+		}
 	}
 
-	templates := yamlFields(root["templates"])
-	fileLists := []*yaml.Node{root["overlay_files"]}
-	libraries := root["libraries"]
-	if libraries != nil && libraries.Kind == yaml.MappingNode {
-		for i := 1; i < len(libraries.Content); i += 2 {
-			fileLists = append(fileLists, yamlFields(libraries.Content[i])["overlay_files"])
+	files := root["overlay_files"]
+	var entries []*yaml.Node
+	if files != nil {
+		entries = []*yaml.Node{files}
+		if files.Kind == yaml.SequenceNode {
+			entries = files.Content
 		}
 	}
-	for _, files := range fileLists {
-		if files == nil || files.Kind != yaml.SequenceNode {
+	for _, entry := range entries {
+		if len(out.Report) > maxKometaOverlays {
+			break
+		}
+		fields := yamlFields(entry)
+		name := yamlText(fields["default"])
+		if name == "" {
+			name = yamlText(fields["pmm"])
+		}
+		if name == "" {
+			for _, key := range []string{"file", "url", "repo", "git"} {
+				if yamlText(fields[key]) != "" {
+					record("", "skipped", "external_file")
+					break
+				}
+			}
+			if yamlText(entry) != "" {
+				record("", "skipped", "external_file")
+			}
 			continue
 		}
-		for _, entry := range files.Content {
-			fields := yamlFields(entry)
-			name := yamlText(fields["default"])
-			if name == "" {
-				for _, key := range []string{"file", "url", "repo", "git"} {
-					if name = yamlText(fields[key]); name != "" {
-						break
-					}
-				}
-				if name != "" {
-					out.Skipped = append(out.Skipped, name)
-				}
-				continue
-			}
-			kind := name
-			if strings.HasPrefix(kind, "content_rating_") {
-				kind = "content_rating"
-			}
-			add(name, kind, yamlFields(fields["template_variables"]))
+		variables := fields["template_variables"]
+		vars := yamlFields(variables)
+		if unsupportedKometaVars(variables) || kometaConditional(vars) || kometaConditional(fields) {
+			record(name, "skipped", "condition")
+			continue
 		}
+		add(name, name, vars, false)
 	}
 	overlays := root["overlays"]
 	if overlays != nil && overlays.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(overlays.Content); i += 2 {
+		for i := 0; i+1 < len(overlays.Content) && len(out.Report) <= maxKometaOverlays; i += 2 {
 			name := yamlText(overlays.Content[i])
 			fields := yamlFields(overlays.Content[i+1])
 			kind := name
 			vars := map[string]*yaml.Node{}
+			adjusted := false
 			template := fields["template"]
 			if template != nil && template.Kind == yaml.SequenceNode && len(template.Content) > 0 {
-				if len(template.Content) > 1 {
-					out.Adjusted = append(out.Adjusted, name)
+				adjusted = len(template.Content) > 1
+				unsafe := false
+				for _, item := range template.Content {
+					params := yamlFields(item)
+					decl := yamlFields(templates[yamlText(params["name"])])
+					if kometaConditional(params) || kometaConditional(decl) || kometaConditional(yamlFields(decl["default"])) {
+						unsafe = true
+						break
+					}
+				}
+				if unsafe {
+					record(name, "skipped", "condition")
+					continue
 				}
 				template = template.Content[0]
 			}
@@ -239,21 +328,29 @@ func readKometaDesign(r io.Reader) (designImport, error) {
 			if ref := yamlText(params["name"]); ref != "" {
 				kind = ref
 				decl := yamlFields(templates[ref])
+				if kometaConditional(decl) {
+					record(name, "skipped", "condition")
+					continue
+				}
 				copyYAMLFields(vars, yamlFields(decl["default"]))
 				copyYAMLFields(vars, yamlFields(decl["overlay"]))
 			}
 			copyYAMLFields(vars, params)
 			copyYAMLFields(vars, yamlFields(fields["template_variables"]))
+			if unsupportedKometaVars(fields["template_variables"]) || kometaConditional(vars) {
+				record(name, "skipped", "condition")
+				continue
+			}
 			copyYAMLFields(vars, yamlFields(fields["overlay"]))
 			copyYAMLFields(vars, fields)
-			add(name, kind, vars)
+			add(name, kind, vars, adjusted)
 		}
 	}
-	if len(out.Imported)+len(out.Skipped) == 0 {
-		return designImport{}, designImportError(extend.T("The Kometa file has no overlays."))
-	}
-	out.Adjusted = slices.Compact(out.Adjusted)
-	return out, nil
+	return out
+}
+
+func unsupportedKometaVars(node *yaml.Node) bool {
+	return node != nil && node.Kind != yaml.MappingNode && node.Tag != "!!null"
 }
 
 func yamlFields(node *yaml.Node) map[string]*yaml.Node {
@@ -282,6 +379,18 @@ func yamlText(node *yaml.Node) string {
 	return string(runes[:min(160, len(runes))])
 }
 
+func kometaConditional(vars map[string]*yaml.Node) bool {
+	for key := range vars {
+		key = strings.ToLower(key)
+		for _, prefix := range []string{"builder_level", "limit", "exclude", "include", "use_", "suppress", "condition", "filter", "schedule"} {
+			if strings.HasPrefix(key, prefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func kometaRatingSources(kind string, vars map[string]*yaml.Node) []string {
 	var sources []string
 	for _, value := range []string{kind, yamlText(vars["rating"]), yamlText(vars["rating1_image"]), yamlText(vars["rating2_image"]), yamlText(vars["rating3_image"])} {
@@ -294,7 +403,7 @@ func kometaRatingSources(kind string, vars map[string]*yaml.Node) []string {
 
 func kometaRatingSource(kind string) string {
 	switch kind {
-	case "imdb", "tmdb", "metacritic":
+	case "imdb", "tmdb", "metacritic", "trakt", "letterboxd":
 		return kind
 	case "rt_critic", "tomatoes", "rt_tomato", "rotten_tomatoes":
 		return "tomatoes"
@@ -368,11 +477,13 @@ func importStudioDesign(w http.ResponseWriter, r *http.Request) {
 		fail(http.StatusBadRequest, extend.T("There is nothing to import.").Source)
 		return
 	}
-	read := readEtherDesign
+	var v any
+	reader := strings.NewReader(*input.Text)
 	if chi.URLParam(r, "format") == "kometa" {
-		read = readKometaDesign
+		v, err = readKometaDesign(reader)
+	} else {
+		v, err = readEtherDesign(reader)
 	}
-	v, err := read(strings.NewReader(*input.Text))
 	if err != nil {
 		fail(http.StatusBadRequest, err.Error())
 		return

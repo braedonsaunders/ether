@@ -137,7 +137,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		rctx = context.WithValue(rctx, tentativeStartupProbeKey{}, true)
 	}
 	results := make(chan raceResult, len(cands))
-	altSel, altFallback, screen := s.alternateMeta()
+	altSel, altFallback, allowScreenEncodeLimit := s.alternateMeta()
 	next, running := 0, 0
 	launch := func() {
 		alt := cands[next]
@@ -157,7 +157,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 				publish(raceResult{alt: alt, err: err, fetch: true})
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, AllowScreenEncodeLimit: allowScreenEncodeLimit, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
 			var persisted *probeCache
 			if !swap {
 				persisted = m.persistedProbe(rctx, s.ident.userID, s.ident.key, alt.ID, nzb)
@@ -366,17 +366,14 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	if m.deps.FetchNZB == nil || len(alternates) == 0 {
 		return initialRaceOutcome{remaining: alternates, allUncached: true}
 	}
-	m.mu.Lock()
-	openFailed := make(map[string]bool, len(m.openFailures[s.ident.key]))
-	for id := range m.openFailures[s.ident.key] {
-		openFailed[id] = true
+	pref, _ := m.preferredRelease(s)
+	if ownerReleaseSwitch(openCtx) {
+		pref = ""
 	}
-	if core.IsExplicitVersionSlotSelector(s.prefer) {
-		for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
-			openFailed[id] = true
-		}
-	}
-	m.mu.Unlock()
+	req, _, _ := m.sourceSelectionExclusions(core.ResolveRequest{
+		Prefer: s.prefer, PreferredOnly: s.exact, Exclude: tried, ExcludeReleases: audioRejected,
+	}, s.ident.key, pref)
+	exclusions := req.ReleaseExclusions()
 
 	audioSearch := core.PlaybackAudioSearch(openCtx)
 	var cands, remaining []core.Release
@@ -390,8 +387,8 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			continue
 		}
 		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) ||
-			slices.Contains(tried, alt.ID) || slices.Contains(s.caps.BroadcastExclude, alt.ID) ||
-			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
+			slices.Contains(s.caps.BroadcastExclude, alt.ID) || exclusions.Match(alt) != core.ReleaseNotExcluded ||
+			m.titleReleaseRejected(openCtx, s.ident.key, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {
@@ -441,8 +438,9 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	}
 	rctx, cancel := context.WithCancel(core.WithIndexerPurpose(openCtx, core.IndexerPurposePlayback))
 	results := make(chan initialRaceResult, len(cands))
-	altSel, altFallback, screen := s.alternateMeta()
+	altSel, altFallback, allowScreenEncodeLimit := s.alternateMeta()
 	hasNext := len(cands)+len(remaining) > 1
+	rememberStartup := !s.exact && isAutoVersionSelector(s.prefer)
 	next, running := 0, 0
 	launch := func() {
 		alt := cands[next]
@@ -460,17 +458,26 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				publish(initialRaceResult{alt: alt, err: err, fetch: true})
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, HealthVerified: len(verifiedAlternate(rctx, alt)) > 0, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, AllowScreenEncodeLimit: allowScreenEncodeLimit, Title: s.ident.key, Release: alt, NZB: nzb, HealthVerified: len(verifiedAlternate(rctx, alt)) > 0, ResolvedAt: m.now()}
 			if len(res.NZB) > 0 {
 				res.Release.SourceHash = fmt.Sprintf("%x", sha256.Sum256(res.NZB))
 			}
-			if m.titleReleaseRejected(rctx, s.ident.key, res.Release) || audioExcluded(audioRejected, res.Release) {
+			if m.titleReleaseRejected(rctx, s.ident.key, res.Release) || excludedResolution(exclusions, res) {
 				publish(initialRaceResult{alt: res.Release, err: core.ErrReleaseRejected})
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
 			g, err := m.openInitialGeneration(rctx, s, res, fallback, cached)
 			if err != nil {
+				if rememberStartup && !m.ownerChoiceCovers(s, res.Release.ID) && m.ctx.Err() == nil {
+					if openCtx.Err() == nil && rctx.Err() == nil && shouldRememberTransientOpenFailure(err, false) {
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
+					} else if playbackAttemptTimedOut(openCtx) {
+						// The attempt deadline firing on this candidate is
+						// the remembering event, however long the open ran.
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, openCtx.Err())
+					}
+				}
 				publish(initialRaceResult{alt: res.Release, err: err})
 				return
 			}

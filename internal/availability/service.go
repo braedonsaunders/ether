@@ -1241,13 +1241,20 @@ func (s *Service) BeginObservation(ctx context.Context, t *core.Title, r core.Re
 // Candidates serves remembered descriptors locally; playback still applies its
 // exact viewer/device policy and validates the selected source.
 func (s *Service) Candidates(ctx context.Context, t *core.Title) []core.Release {
-	return s.candidates(ctx, t.Key, "", 24)
+	return s.candidates(ctx, t.Key, "", 24, false)
+}
+
+// VersionCandidates uses the same saved descriptors as playback warming, but
+// excludes mere observations. A positive cache verdict can also qualify a
+// torrent; actual playback readiness is checked separately by the resolver.
+func (s *Service) VersionCandidates(ctx context.Context, t *core.Title) []core.Release {
+	return s.candidates(ctx, t.Key, "", 24, true)
 }
 
 // Candidate finds a persisted copy for a replayed explicit release selection.
 func (s *Service) Candidate(ctx context.Context, key core.RatingKey, id string) (core.Release, bool) {
 	if id != "" {
-		for _, release := range s.candidates(ctx, key, id, 24) {
+		for _, release := range s.candidates(ctx, key, id, 24, false) {
 			if release.ID == id {
 				return release, true
 			}
@@ -1256,12 +1263,22 @@ func (s *Service) Candidate(ctx context.Context, key core.RatingKey, id string) 
 	return core.Release{}, false
 }
 
-func (s *Service) candidates(ctx context.Context, key core.RatingKey, id string, limit int) []core.Release {
+func (s *Service) candidates(ctx context.Context, key core.RatingKey, id string, limit int, versions bool) []core.Release {
 	args := []any{key}
-	filter := "rating_key=?"
+	filter := "a.rating_key=?"
 	if id != "" {
-		filter += " AND id=?"
+		filter += " AND a.id=?"
 		args = append(args, id)
+	}
+	if versions {
+		policy := s.policy()
+		filter += ` AND ((a.state='verified' AND a.policy=? AND a.verified_at>0) OR
+			(a.protocol='torrent' AND EXISTS (
+				SELECT 1 FROM catalog_release_evidence ev
+				WHERE ev.rating_key=a.rating_key AND ev.release_id=a.id AND ev.source_id=a.source_id
+				AND ev.policy=? AND ev.cached=1 AND ev.cache_until>? AND ev.info_hash<>''
+			)))`
+		args = append(args, policy, policy, s.now().Unix())
 	}
 	allowed := []string{"(source_id='probe' AND generation='probe')"}
 	for _, feed := range s.feedSources() {
@@ -1269,7 +1286,7 @@ func (s *Service) candidates(ctx context.Context, key core.RatingKey, id string,
 		args = append(args, feed.ID, feed.Generation)
 	}
 	args = append(args, limit)
-	rows, err := s.db.QueryContext(ctx, `SELECT payload FROM availability_releases WHERE `+filter+` AND (`+strings.Join(allowed, " OR ")+`) ORDER BY verified_at DESC,last_seen DESC LIMIT ?`, args...)
+	rows, err := s.db.QueryContext(ctx, `SELECT a.payload FROM availability_releases a WHERE `+filter+` AND (`+strings.Join(allowed, " OR ")+`) ORDER BY a.verified_at DESC,a.last_seen DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil
 	}

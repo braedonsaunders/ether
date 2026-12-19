@@ -19,14 +19,18 @@ const snapshotFreeReserve = 256 << 20
 // shared. Drain its idle connections and close the pinned connection before
 // closing the raw source file. On POSIX a close of any descriptor on the
 // source inode can release this process's SQLite locks on that inode.
-func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string) (method string, err error) {
+//
+// With background set, a file that cannot be cloned is not copied here.
+// image then describes the checkpointed main file, which is the whole
+// database while the exclusive lock is held, for a fenced copy later.
+func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string, background bool) (method, image string, err error) {
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	db.SetMaxIdleConns(0)
 	defer db.SetMaxIdleConns(sqliteIdleConns)
@@ -42,51 +46,57 @@ func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string)
 	// Prefer the SQLite copy fallback promptly if readers or writers pin
 	// the WAL. This timeout applies only to the connection we close below.
 	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err != nil {
-		return "", err
+		return "", "", err
 	}
 	busy, _, _, err := walCheckpoint(ctx, conn, "TRUNCATE")
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if busy != 0 {
-		return "", ErrCheckpointBusy
+		return "", "", ErrCheckpointBusy
 	}
 	// SQLite cannot checkpoint inside a write transaction. Acquire the
 	// lock immediately afterwards and check for a writer in the gap.
 	// BEGIN EXCLUSIVE blocks writers in WAL mode and also readers in
 	// rollback-journal mode. Closing the connection releases the lock.
 	if _, err := conn.ExecContext(ctx, `BEGIN EXCLUSIVE`); err != nil {
-		return "", err
+		return "", "", err
 	}
 	wal, err := os.Stat(path + "-wal")
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 	case err != nil:
-		return "", err
+		return "", "", err
 	case wal.Size() != 0:
-		return "", errors.New("WAL is no longer empty after checkpoint")
+		return "", "", errors.New("WAL is no longer empty after checkpoint")
 	}
 
 	src, err = os.Open(path)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := cloneUpgradeSnapshot(src, tmp); err == nil {
-		return "reflink", nil
+		return "reflink", "", nil
 	}
 	if err := os.Remove(tmp); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "", err
+		return "", "", err
 	}
 	st, err := src.Stat()
 	if err != nil {
-		return "", err
+		return "", "", err
+	}
+	if background {
+		// The copy is written after the server listens, and so is the
+		// answer to a volume without room for it (finishFencedSnapshot).
+		image, err = snapshotImage(ctx, conn, st)
+		return "background", image, err
 	}
 	if snapshotVolumeShort(tmp, st.Size()) {
-		return "", errors.New("insufficient space for a full file copy")
+		return "", "", errors.New("insufficient space for a full file copy")
 	}
 	dst, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	// Hide the file's WriterTo/ReaderFrom methods so the sequential path
 	// uses the large buffer even on filesystems without kernel copy support.
@@ -94,7 +104,7 @@ func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string)
 	if err == nil && n != st.Size() {
 		err = fmt.Errorf("copied %d of %d database bytes", n, st.Size())
 	}
-	return "file copy", errors.Join(err, dst.Close())
+	return "file copy", "", errors.Join(err, dst.Close())
 }
 
 func snapshotVolumeShort(path string, size int64) bool {

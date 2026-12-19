@@ -12,6 +12,7 @@ export type StudioHistoryResult<T> = {
   beginGesture(): void;
   endGesture(): void;
   undo(): void;
+  undoIfCurrent(expected: T): void;
   redo(): void;
   canUndo: boolean;
   canRedo: boolean;
@@ -157,6 +158,9 @@ export function useStudioHistory<T>(
     beginGesture,
     endGesture,
     undo,
+    undoIfCurrent(expected) {
+      if (currentRef.current === expected) undo();
+    },
     redo,
     canUndo: flags.canUndo,
     canRedo: flags.canRedo,

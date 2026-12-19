@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // AllowsLocalTitleRanks reports whether catalogue rules can use the complete
@@ -111,7 +110,7 @@ func (c *Catalog) localSearchNameKeys(ctx context.Context, query string, limit i
 	var keys []core.RatingKey
 	var scores map[core.RatingKey]float64
 	if c.searchIndex(ctx, !noReadWait(ctx)) != nil {
-		keys, scores, _ = c.searchKeys(sq, true, !movieOnly, max(limit*3, 30), true)
+		keys, scores, _ = c.searchKeys(sq, true, !movieOnly, limit, true)
 	} else {
 		// The normal cold-search fallback is shared across all libraries.
 		types := "'movie','show'"
@@ -133,37 +132,33 @@ func (c *Catalog) localSearchNameKeys(ctx context.Context, query string, limit i
 
 func (c *Catalog) localSearchKeyMemberships(ctx context.Context, sources []string, keys []core.RatingKey, scores map[core.RatingKey]float64) (map[string]map[core.RatingKey]float64, error) {
 	out := make(map[string]map[core.RatingKey]float64)
-	for batch := range store.Chunks(keys, 200) {
-		args := make([]any, 0, len(batch)+len(sources))
-		for _, key := range batch {
-			args = append(args, key)
-		}
-		for _, source := range sources {
-			args = append(args, source)
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT m.key, m.source_id FROM libraries_catalogue_members m
-			WHERE `+searchWithoutAlias("m.key")+` AND m.key IN (`+placeholders(len(batch))+`) AND source_id LIKE 'local:%'
-			AND source_id IN (`+placeholders(len(sources))+`)`, args...)
-		if err != nil {
+	if len(keys) == 0 {
+		return out, nil
+	}
+	membership, args := c.keyMembership("m.canonical_key", false, keys)
+	for _, source := range sources {
+		args = append(args, source)
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT m.canonical_key, m.source_id FROM libraries_search_local_titles m
+		WHERE `+searchWithoutAlias("m.canonical_key")+` AND `+membership+`
+		AND source_id IN (`+placeholders(len(sources))+`)`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var source string
+		if err := rows.Scan(&key, &source); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var key core.RatingKey
-			var source string
-			if err := rows.Scan(&key, &source); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if out[source] == nil {
-				out[source] = make(map[core.RatingKey]float64)
-			}
-			out[source][key] = scores[key]
+		if out[source] == nil {
+			out[source] = make(map[core.RatingKey]float64)
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		out[source][key] = scores[key]
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -185,15 +180,13 @@ func (c *Catalog) filterLocalSearchTitles(ctx context.Context, f core.Filter, it
 	admitted := make(map[core.RatingKey]bool, len(items))
 	for typ, keys := range byType {
 		f.Type = typ
-		for batch := range store.Chunks(keys, 200) {
-			f.IncludeKeys = batch
-			matched, err := c.matchTitleKeys(ctx, c.metadataReader(ctx), f)
-			if err != nil {
-				return nil, err
-			}
-			for key := range matched {
-				admitted[key] = true
-			}
+		f.IncludeKeys = keys
+		matched, err := c.matchTitleKeys(ctx, c.metadataReader(ctx), f)
+		if err != nil {
+			return nil, err
+		}
+		for key := range matched {
+			admitted[key] = true
 		}
 	}
 	return slices.DeleteFunc(items, func(t core.Title) bool { return !admitted[t.Key] }), nil

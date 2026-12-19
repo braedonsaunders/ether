@@ -1,4 +1,3 @@
-import type { ScreenSize } from "./screen";
 /** Mirrors of the Go config/API types (internal/config, internal/admin). */
 
 import type { ViewerLifecycle } from "./contract";
@@ -629,6 +628,7 @@ export interface EtherConfig {
     refreshInterval: string;
   };
   resolver: {
+    searchAllOnTitleOpen?: boolean;
     healthSamples: number;
     searchCacheTtl: string;
     unavailableCooloff: string;
@@ -1294,7 +1294,6 @@ export interface CandidateTrace {
   route?: string;
 }
 export interface ResolverTrace {
-  screen?: ScreenSize;
   playbackReason?: string;
   pluginKind?: boolean;
   scheduledChannel?: boolean;

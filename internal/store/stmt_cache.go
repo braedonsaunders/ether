@@ -32,6 +32,16 @@ func init() {
 type stmtDriver struct{ inner driver.Driver }
 
 func (d *stmtDriver) Open(name string) (driver.Conn, error) {
+	conn, err := d.open(name)
+	if err != nil {
+		return nil, err
+	}
+	// A new connection may be used before its first ResetSession.
+	conn.sessionReady = runSQLiteSessionSetups(context.Background(), conn.inner)
+	return conn, nil
+}
+
+func (d *stmtDriver) open(name string) (*stmtConn, error) {
 	gate := gateFor(name)
 	inner, err := d.inner.Open(name)
 	if err != nil {
@@ -79,6 +89,9 @@ type stmtConn struct {
 	// holds it. database/sql uses a connection from one goroutine at a time.
 	gate *writeGate
 	inTx bool
+	// sessionReady records that the registered SQLite session setups
+	// have installed their connection-local state on inner.
+	sessionReady bool
 }
 
 func (c *stmtConn) endTx() {
@@ -135,12 +148,26 @@ func (c *stmtConn) prepare(ctx context.Context, query string) (driver.Stmt, erro
 		start := time.Now()
 		defer func() { logSlowQuery(ctx, "prepare", query, time.Since(start)) }()
 	}
-	var prepared driver.Stmt
-	var err error
-	if p, ok := c.inner.(driver.ConnPrepareContext); ok {
-		prepared, err = p.PrepareContext(ctx, query)
-	} else {
-		prepared, err = c.inner.Prepare(query)
+	prepare := func(text string) (driver.Stmt, error) {
+		if p, ok := c.inner.(driver.ConnPrepareContext); ok {
+			return p.PrepareContext(ctx, text)
+		}
+		return c.inner.Prepare(text)
+	}
+	prepared, err := prepare(query)
+	// An online upgrade builds some indexes after the server listens. A
+	// statement pinned to one of them runs without the pin until it exists.
+	// The unpinned statement is not cached, so the pin returns with the index.
+	text := query
+	for attempt := 0; err != nil && attempt < 8; attempt++ {
+		unpinned, ok := c.gate.withoutPendingHint(text, err)
+		if !ok {
+			break
+		}
+		text = unpinned
+		if prepared, err = prepare(text); err == nil {
+			return stmtHold{owner: c, query: query, inner: prepared, transient: true}, nil
+		}
 	}
 	if err != nil {
 		return nil, c.observeIO(err)
@@ -190,6 +217,9 @@ func (c *stmtConn) cacheBudget() (*stmtCacheQuota, int, int) {
 // statement the connection holds, which made each query's release cost
 // grow with the cache.
 func (c *stmtConn) release(query string, stmt driver.Stmt, reused bool) {
+	if sqliteWorkAccounts.Load() != 0 {
+		c.accountWork(query)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	status, ok := c.inner.(sqlite.DBStatus)
@@ -339,7 +369,12 @@ func (c *stmtConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.T
 
 func (c *stmtConn) ResetSession(ctx context.Context) error {
 	if reset, ok := c.inner.(driver.SessionResetter); ok {
-		return c.observeIO(reset.ResetSession(ctx))
+		if err := c.observeIO(reset.ResetSession(ctx)); err != nil {
+			return err
+		}
+	}
+	if !c.readOnlyPool && !c.sessionReady {
+		c.sessionReady = runSQLiteSessionSetups(ctx, c.inner)
 	}
 	return nil
 }
@@ -403,9 +438,18 @@ type stmtHold struct {
 	query  string
 	inner  driver.Stmt
 	reused bool
+	// transient statements were prepared from rewritten text and are closed
+	// instead of being cached under the original.
+	transient bool
 }
 
 func (s stmtHold) Close() error {
+	if s.transient {
+		if sqliteWorkAccounts.Load() != 0 {
+			s.owner.accountWork(s.query)
+		}
+		return s.inner.Close()
+	}
 	s.owner.release(s.query, s.inner, s.reused)
 	return nil
 }

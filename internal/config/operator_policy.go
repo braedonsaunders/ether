@@ -281,6 +281,10 @@ func compileSettingLock(path string, raw json.RawMessage) (settingLock, error) {
 				return lock, fmt.Errorf("invalid trusted proxy entry")
 			}
 		}
+	case "resolver.sourcePreference":
+		if !ValidSourcePreference(lock.value.(string)) {
+			return lock, fmt.Errorf("expected auto, usenet, debrid or iptv")
+		}
 	case "resolver.preferDirectVersions":
 		if !slices.Contains([]string{"off", "prefer", "strong", "only"}, lock.value.(string)) {
 			return lock, fmt.Errorf("expected off, prefer, strong or only")

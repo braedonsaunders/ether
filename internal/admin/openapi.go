@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 )
 
@@ -99,11 +100,14 @@ func buildOpenAPI(version string, routes []route.Route, scope string) []byte {
 		"security": []map[string][]string{
 			{"etherAdminToken": {}}, {"bearerAuth": {}}, {"plexToken": {}},
 		},
-		"components": map[string]any{"securitySchemes": map[string]any{
-			"etherAdminToken": map[string]string{"type": "apiKey", "in": "header", "name": "X-Ether-Admin-Token"},
-			"bearerAuth":      map[string]string{"type": "http", "scheme": "bearer"},
-			"plexToken":       map[string]string{"type": "apiKey", "in": "header", "name": "X-Plex-Token"},
-		}},
+		"components": map[string]any{
+			"securitySchemes": map[string]any{
+				"etherAdminToken": map[string]string{"type": "apiKey", "in": "header", "name": "X-Ether-Admin-Token"},
+				"bearerAuth":      map[string]string{"type": "http", "scheme": "bearer"},
+				"plexToken":       map[string]string{"type": "apiKey", "in": "header", "name": "X-Plex-Token"},
+			},
+			"schemas": map[string]any{"ResolverSourceOrder": config.ResolverSourceOrderSchema()},
+		},
 		"x-ether-owner-api-tokens": map[string]any{
 			"issue":       "https://github.com/braedonsaunders/ether/issues/1034",
 			"description": "Send an owner API token in X-Ether-Admin-Token or Authorization: Bearer to get the operations available to its scope.",
@@ -176,7 +180,11 @@ func openAPIOperation(rt route.Route, path, scope string) map[string]any {
 			operation["summary"] = "Read one settings section"
 		} else {
 			operation["summary"] = "Update one settings section"
-			operation["description"] = "Omitted top-level settings keep their values. Arrays are replaced as a whole. Pass the saved mask to retain credentials with the same destination."
+			description := "Omitted top-level settings keep their values. Arrays are replaced as a whole. Pass the saved mask to retain credentials with the same destination."
+			if scope == "" {
+				description += " For the resolver section, see the ResolverSourceOrder schema for sourcePreference and sourceAlwaysFirst."
+			}
+			operation["description"] = description
 		}
 	case "/api/users/local", "/api/users/invite":
 		properties := map[string]any{

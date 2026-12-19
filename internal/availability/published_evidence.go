@@ -15,8 +15,9 @@ type publishedEvidenceReader interface {
 type publishedEvidenceMemoKey struct{}
 
 type publishedEvidenceScope struct {
-	memo     *core.SearchMemo
-	revision uint64
+	memo                 *core.SearchMemo
+	gateRevision         string
+	visibilityGeneration uint64
 }
 
 type publishedEvidenceMemo struct {
@@ -32,8 +33,8 @@ func (s *Service) readPublishedEvidence(ctx context.Context, reader publishedEvi
 	if scope.memo == nil {
 		return reader.PublishedDiscoveryEvidence(ctx, shows, releases, f)
 	}
-	id := fmt.Sprintf("published-discovery:%p:%d:%s:%d:%d:%d:%d:%d:%t:%t:%t",
-		s, scope.revision, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff, f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired, f.DigitalDiscovery, f.DigitalDateEvidence)
+	id := fmt.Sprintf("published-discovery:%p:%s:%d:%s:%d:%d:%d:%d:%d:%t:%t:%t",
+		s, scope.gateRevision, scope.visibilityGeneration, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff, f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired, f.DigitalDiscovery, f.DigitalDateEvidence)
 	value, ok := scope.memo.Load(id)
 	if !ok {
 		value = scope.memo.LoadOrStore(id, &publishedEvidenceMemo{keys: make(map[core.RatingKey]core.PublishedDiscoveryEvidence)})

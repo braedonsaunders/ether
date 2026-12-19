@@ -24,6 +24,7 @@ type Expiry struct {
 	availabilityScoped   bool
 	availabilityFallback bool
 	trackAvailability    bool
+	partial              bool
 	checks               Checks
 }
 
@@ -171,12 +172,42 @@ func (checks Checks) Valid(ctx context.Context) bool {
 }
 
 func (e *Expiry) Checks() Checks {
+	return e.responseChecks(true)
+}
+
+// DeliveryChecks revalidates the rows that are present in a partial response.
+func (e *Expiry) DeliveryChecks() Checks {
+	return e.responseChecks(false)
+}
+
+func (e *Expiry) responseChecks(forCache bool) Checks {
 	if e == nil {
 		return nil
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return append(Checks(nil), e.checks...)
+	checks := append(Checks(nil), e.checks...)
+	if forCache && e.partial {
+		checks = append(checks, func(context.Context) bool { return false })
+	}
+	return checks
+}
+
+func (e *Expiry) MarkPartial() {
+	if e != nil {
+		e.mu.Lock()
+		e.partial = true
+		e.mu.Unlock()
+	}
+}
+
+func (e *Expiry) Partial() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.partial
 }
 
 func (e *Expiry) Depend(checks Checks) {
@@ -208,6 +239,7 @@ func Fork(ctx context.Context) (context.Context, *Expiry, func()) {
 		parent.mu.Lock()
 		defer parent.mu.Unlock()
 		parent.checks = append(parent.checks, child.checks...)
+		parent.partial = parent.partial || child.partial
 		parent.scoped = parent.scoped || child.scoped
 		parent.needsFallback = parent.needsFallback || child.needsFallback
 	}

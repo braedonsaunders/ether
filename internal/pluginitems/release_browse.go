@@ -13,12 +13,31 @@ type browseRange struct {
 	args  []any
 }
 
+type shelfDigitalRelease struct {
+	cutoff, now int64
+	upcoming    bool
+}
+
 // The existing cursor carries the signed release timestamp. Zero identifies
 // the final segment, so the wire encoding needs no new field.
 func releaseBrowseRanges(plan browseQueryPlan, cursor browseCursor, desc bool) []browseRange {
 	alias := "i"
 	if plan.collectionID > 0 {
 		alias = "r"
+	}
+	if window := plan.shelfDigital; window != nil && cursor.ItemRef == "" {
+		col := alias + ".released"
+		old := browseRange{plan.baseWhere + " AND " + col + ">0 AND " + col + "<?",
+			append(append([]any(nil), plan.baseArgs...), window.cutoff)}
+		if !window.upcoming {
+			return []browseRange{old}
+		}
+		future := browseRange{plan.baseWhere + " AND " + col + ">?",
+			append(append([]any(nil), plan.baseArgs...), max(0, window.now))}
+		if desc {
+			return []browseRange{future, old}
+		}
+		return []browseRange{old, future}
 	}
 	segments := core.ReleaseDateRanges(desc)
 	current := ">0"
@@ -63,6 +82,24 @@ func releaseBrowseRanges(plan browseQueryPlan, cursor browseCursor, desc bool) [
 
 func (s *Service) browseReleased(ctx context.Context, plan browseQueryPlan, cursor browseCursor, desc bool, limit int) ([]core.KindItem, error) {
 	return s.browseRanges(ctx, plan, releaseBrowseRanges(plan, cursor, desc), browseOrderBy("released", desc), limit)
+}
+
+// Numeric pages keep undated items last in both directions, matching the
+// release-range cursor order. Only the database reads past skipped ranks.
+func (s *Service) browseReleasedOffset(ctx context.Context, plan browseQueryPlan, desc bool, limit, offset int) ([]core.KindItem, error) {
+	isPG := store.DialectOf(s.db) == store.Postgres
+	from, alias, cols := "plugin_items i", "i", prefixedItemCols("i.")
+	where, args := plan.fullWhereAndArgs()
+	if plan.collectionID > 0 {
+		alias = "r"
+		cols = collectionProjectedCols(cols)
+		from = collectionIndexSource(isPG, browseOrderBy("released", desc))
+		scope, bind := collectionPredicate(plan.collectionID, plan.libraryID)
+		where, args = scope+" AND "+plan.baseWhere, append(bind, plan.baseArgs...)
+	}
+	query := "SELECT " + cols + " FROM " + from + " WHERE " + where +
+		" ORDER BY " + core.ReleaseDateOrderSQL(alias+".released", desc) + "," + alias + ".item_ref ASC LIMIT ? OFFSET ?"
+	return s.queryItems(ctx, query, append(args, limit, offset), false)
 }
 
 func (s *Service) skipReleased(ctx context.Context, plan browseQueryPlan, cursor browseCursor, desc bool, n int) (string, int, bool, error) {

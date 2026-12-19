@@ -9,6 +9,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/jpeg"
@@ -23,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -367,7 +369,10 @@ func replayScalingRoutes(t *testing.T, ctx context.Context, initial *App, opts O
 			closeWorker()
 		}
 	}()
+	stats := &routeSweepSetupStats{}
 	setup := func() ([]perfharness.SweepWorker, error) {
+		start := time.Now()
+		defer func() { stats.workersReady.Store(int64(time.Since(start))) }()
 		settleCtx, cancel := context.WithTimeout(ctx, routeSweepHangTimeout)
 		defer cancel()
 		if err := initial.waitForIdle(settleCtx); err != nil {
@@ -393,7 +398,10 @@ func replayScalingRoutes(t *testing.T, ctx context.Context, initial *App, opts O
 		if err != nil {
 			return nil, err
 		}
-		if err := withRouteSweepSetup(ctx, sqliteSetup, restorePlan); err != nil {
+		if err := withRouteSweepSetup(ctx, sqliteSetup, func() error {
+			_, err := restorePlan()
+			return err
+		}); err != nil {
 			return nil, err
 		}
 		// Plan inspection and table counts must not warm the serving clones.
@@ -432,13 +440,14 @@ func replayScalingRoutes(t *testing.T, ctx context.Context, initial *App, opts O
 			if err != nil {
 				return nil, err
 			}
-			worker, closeWorker := newRouteSweepWorker(ctx, workerOpts, restore, plans, checkReplicaRoutes, sqliteSetup)
+			worker, closeWorker := newRouteSweepWorker(ctx, workerOpts, restore, plans, checkReplicaRoutes, sqliteSetup, stats)
 			workers = append(workers, worker)
 			closeWorkers = append(closeWorkers, closeWorker)
 		}
 		return workers, nil
 	}
 	results, err := runner.SweepRoutes(ctx, viewers[0], viewers[1], inventory, filepath.Join("..", "conform", "profiles"), routeSweepSkips(), readTools, shard.includes, setup, progress)
+	t.Logf("route sweep setup (%d workers): %s", workerCount, stats)
 	if err != nil {
 		t.Error(err)
 	}
@@ -460,7 +469,7 @@ func withRouteSweepSetup(ctx context.Context, slot chan struct{}, setup func() e
 	return setup()
 }
 
-func newRouteSweepWorker(ctx context.Context, opts Options, restore func() error, plans *routeSweepPlans, checkRoutes func(*App) error, sqliteSetup chan struct{}) (perfharness.SweepWorker, func()) {
+func newRouteSweepWorker(ctx context.Context, opts Options, restore func() (routeSweepRestore, error), plans *routeSweepPlans, checkRoutes func(*App) error, sqliteSetup chan struct{}, stats *routeSweepSetupStats) (perfharness.SweepWorker, func()) {
 	var serving sync.RWMutex
 	var active, current *App
 	var stopApp context.CancelFunc
@@ -494,14 +503,17 @@ func newRouteSweepWorker(ctx context.Context, opts Options, restore func() error
 				return nil
 			}
 			staticClean = false
+			coldStart := time.Now()
 			appCtx, stop := context.WithCancel(ctx)
 			var a *App
 			if err := withRouteSweepSetup(ctx, sqliteSetup, func() error {
 				closeApp()
-				if err := restore(); err != nil {
+				restoreStart := time.Now()
+				how, err := restore()
+				if err != nil {
 					return fmt.Errorf("restoring cold fixture: %w", err)
 				}
-				var err error
+				stats.restored(how, time.Since(restoreStart))
 				a, err = New(appCtx, opts)
 				if err != nil {
 					return fmt.Errorf("starting cold fixture: %w", err)
@@ -538,6 +550,7 @@ func newRouteSweepWorker(ctx context.Context, opts Options, restore func() error
 			active = a
 			serving.Unlock()
 			staticClean = reuseStatic
+			stats.coldNanos.Add(int64(time.Since(coldStart)))
 			return nil
 		},
 		IssueWebCode: func(ctx context.Context, viewerID int64) (string, error) {
@@ -600,23 +613,109 @@ func copyRouteSweepFiles(src, dst string) error {
 	})
 }
 
-type routeSweepClone func(dir string, replica int) (databaseURL string, restore func() error, err error)
+// routeSweepRestore says how a cold start got its sealed fixture.
+type routeSweepRestore int
 
+const (
+	// The previous cold life left the database as restored, so it is reused.
+	routeSweepReused routeSweepRestore = iota
+	// SQLite: a copy-on-write clone of the fixture, the same cost at any size.
+	routeSweepCloned
+	// SQLite: a byte copy, on a file system without clones.
+	routeSweepCopied
+	// PostgreSQL: dropped and created again from the sealed template.
+	routeSweepRecreated
+)
+
+// routeSweepSetupStats is the harness's own per-route setup cost at one scale.
+// None of it is part of a route's measurement.
+type routeSweepSetupStats struct {
+	workersReady                             atomic.Int64
+	colds, reused, cloned, copied, recreated atomic.Int64
+	restoreNanos, coldNanos                  atomic.Int64
+}
+
+func (s *routeSweepSetupStats) restored(how routeSweepRestore, d time.Duration) {
+	s.colds.Add(1)
+	s.restoreNanos.Add(int64(d))
+	switch how {
+	case routeSweepReused:
+		s.reused.Add(1)
+	case routeSweepCloned:
+		s.cloned.Add(1)
+	case routeSweepCopied:
+		s.copied.Add(1)
+	case routeSweepRecreated:
+		s.recreated.Add(1)
+	}
+}
+
+func (s *routeSweepSetupStats) String() string {
+	text := fmt.Sprintf("workers ready in %s; %d cold starts (%d reused an unchanged database, %d cloned, %d copied, %d recreated); restoring took %s and cold starts %s in total",
+		time.Duration(s.workersReady.Load()).Round(time.Millisecond), s.colds.Load(), s.reused.Load(), s.cloned.Load(), s.copied.Load(), s.recreated.Load(),
+		time.Duration(s.restoreNanos.Load()).Round(time.Millisecond), time.Duration(s.coldNanos.Load()).Round(time.Millisecond))
+	if s.copied.Load() != 0 {
+		text += ". This file system has no copy-on-write clones, so each changed database was copied whole: run the sweep on APFS, XFS or btrfs"
+	}
+	return text
+}
+
+type routeSweepClone func(dir string, replica int) (databaseURL string, restore func() (routeSweepRestore, error), err error)
+
+// routeSweepSnapshot seals the fixture once and gives every replica a restore
+// that runs before each cold start. A cold start needs the sealed contents,
+// not a fresh copy: a replica whose previous cold life changed nothing is
+// already the fixture and is reused. Only a changed replica is reset, as a
+// copy-on-write clone (SQLite) or from the template (PostgreSQL).
 func routeSweepSnapshot(t *testing.T, ctx context.Context, dir, database string) (routeSweepClone, error) {
 	if os.Getenv(PerfGatePGEnv) == "" {
 		pristine := filepath.Join(t.TempDir(), "pristine.db")
 		if err := os.Rename(filepath.Join(dir, "ether.db"), pristine); err != nil {
 			return nil, err
 		}
-		return func(workerDir string, _ int) (string, func() error, error) {
+		sealed, err := os.Stat(pristine)
+		if err != nil {
+			return nil, err
+		}
+		return func(workerDir string, replica int) (string, func() (routeSweepRestore, error), error) {
 			live := filepath.Join(workerDir, "ether.db")
-			return "", func() error {
-				for _, path := range []string{live, live + "-wal", live + "-shm"} {
-					if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-						return err
+			// A restore stamps this past time on the replica. Any write(2)
+			// to the file sets its modification time to the present, so a
+			// change that reached the file never keeps the stamp, and one
+			// that did not is still in the WAL.
+			stamp := time.Unix(978307200+int64(replica), 0)
+			restored := false
+			return "", func() (routeSweepRestore, error) {
+				if restored {
+					unchanged, err := routeSweepSQLiteUnchanged(live, sealed.Size(), stamp)
+					if err != nil {
+						return 0, err
+					}
+					if unchanged {
+						// Start from the same files as a restore: the
+						// closed database's empty WAL and index go.
+						if err := removeRouteSweepSQLiteSidecars(live); err != nil {
+							return 0, err
+						}
+						return routeSweepReused, nil
 					}
 				}
-				return cloneFile(pristine, live)
+				restored = false
+				if err := removeRouteSweepSQLiteSidecars(live); err != nil {
+					return 0, err
+				}
+				cloned, err := cloneOrCopyFile(pristine, live)
+				if err != nil {
+					return 0, err
+				}
+				if err := os.Chtimes(live, stamp, stamp); err != nil {
+					return 0, err
+				}
+				restored = true
+				if cloned {
+					return routeSweepCloned, nil
+				}
+				return routeSweepCopied, nil
 			}, nil
 		}, nil
 	}
@@ -640,7 +739,7 @@ func routeSweepSnapshot(t *testing.T, ctx context.Context, dir, database string)
 	}
 	strategy := ""
 	if version >= 150000 {
-		// A cold route needs a full copy of the sealed fixture. WAL_LOG
+		// A changed replica needs a full copy of the sealed fixture. WAL_LOG
 		// logs every copied block and repeatedly forces WAL-driven checkpoints
 		// when two workers clone the large fixture. FILE_COPY logs directory
 		// copies and preserves the same data, indexes and planner statistics.
@@ -661,23 +760,136 @@ func routeSweepSnapshot(t *testing.T, ctx context.Context, dir, database string)
 		}
 	}
 	t.Cleanup(func() { admin.Close() })
-	return func(_ string, replica int) (string, func() error, error) {
+	return func(_ string, replica int) (string, func() (routeSweepRestore, error), error) {
 		clone := fmt.Sprintf("%s_w%d", name, replica)
 		cloneURL := *u
 		cloneURL.Path, cloneURL.RawPath = "/"+clone, ""
+		dsn := cloneURL.String()
 		t.Cleanup(func() { cleanup(clone) })
-		return cloneURL.String(), func() error {
+		created, sealed := false, ""
+		return dsn, func() (routeSweepRestore, error) {
 			reset, cancel := context.WithTimeout(ctx, routeSweepHangTimeout)
 			defer cancel()
+			if created {
+				unchanged, err := routeSweepPGUnchanged(reset, admin, clone, dsn, sealed)
+				if err != nil {
+					return 0, err
+				}
+				if unchanged {
+					return routeSweepReused, nil
+				}
+			}
+			created = false
 			if err := dropRouteSweepDatabase(reset, admin, clone); err != nil {
-				return err
+				return 0, err
 			}
 			if _, err := admin.ExecContext(reset, "CREATE DATABASE "+sweepQuoteIdentifier(clone)+" TEMPLATE "+sweepQuoteIdentifier(name)+strategy); err != nil {
-				return fmt.Errorf("cloning sweep database: %w", err)
+				return 0, fmt.Errorf("cloning sweep database: %w", err)
 			}
-			return nil
+			fingerprint, err := routeSweepPGFingerprint(reset, dsn)
+			if err != nil {
+				return 0, err
+			}
+			created, sealed = true, fingerprint
+			return routeSweepRecreated, nil
 		}, nil
 	}, nil
+}
+
+// routeSweepSQLiteUnchanged reports whether a closed replica is still exactly
+// what its restore left: the fixture's size, the restore's stamp, and no WAL
+// or rollback journal holding a change that has not reached the file.
+func routeSweepSQLiteUnchanged(live string, size int64, stamp time.Time) (bool, error) {
+	info, err := os.Stat(live)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if info.Size() != size || !info.ModTime().Equal(stamp) {
+		return false, nil
+	}
+	for _, suffix := range []string{"-wal", "-journal"} {
+		info, err := os.Stat(live + suffix)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+		case err != nil:
+			return false, err
+		case info.Size() != 0:
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func removeRouteSweepSQLiteSidecars(live string) error {
+	for _, path := range []string{live + "-wal", live + "-shm", live + "-journal"} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// routeSweepPGExitGrace bounds the wait for a closed replica's connections.
+// It decides only between reusing the replica and the full reset, which are
+// both correct, so it is not a pass criterion.
+const routeSweepPGExitGrace = 5 * time.Second
+
+// routeSweepPGUnchanged reports whether the replica's previous cold life
+// changed nothing. The App has closed its pools; a backend reports its
+// statistics as it exits, so the change counters are read once the
+// replica's backends are gone. A backend still there after the grace gets
+// the full reset, which terminates it.
+func routeSweepPGUnchanged(ctx context.Context, admin *sql.DB, name, dsn, sealed string) (bool, error) {
+	grace := time.NewTimer(routeSweepPGExitGrace)
+	defer grace.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		var remaining int
+		if err := admin.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_stat_activity WHERE datname = $1`, name).Scan(&remaining); err != nil {
+			return false, fmt.Errorf("counting sweep database backends: %w", err)
+		}
+		if remaining == 0 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-grace.C:
+			return false, nil
+		case <-ticker.C:
+		}
+	}
+	fingerprint, err := routeSweepPGFingerprint(ctx, dsn)
+	return err == nil && fingerprint == sealed, err
+}
+
+// routeSweepPGFingerprint summarizes every change a session can make to a
+// database: row changes in any of its tables (catalogues and TOAST included,
+// so DDL and large objects count), VACUUM and ANALYZE, which rewrite planner
+// statistics in place, the relation set, and sequence positions, which move
+// without a row change. Shared catalogues are left out: they change when
+// another replica is created or dropped.
+func routeSweepPGFingerprint(ctx context.Context, dsn string) (string, error) {
+	db, err := sql.Open(store.PostgresDriverName, dsn)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var changes, relations int64
+	var sequences string
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT COALESCE(SUM(s.n_tup_ins + s.n_tup_upd + s.n_tup_del + s.vacuum_count + s.autovacuum_count + s.analyze_count + s.autoanalyze_count), 0)::bigint
+		 FROM pg_stat_all_tables s JOIN pg_class c ON c.oid = s.relid WHERE NOT c.relisshared),
+		(SELECT COUNT(*) FROM pg_class),
+		(SELECT COALESCE(string_agg(format('%I.%I=%s', schemaname, sequencename, COALESCE(last_value::text, '-')), ',' ORDER BY schemaname, sequencename), '') FROM pg_sequences)`).Scan(&changes, &relations, &sequences); err != nil {
+		return "", fmt.Errorf("reading sweep database changes: %w", err)
+	}
+	return fmt.Sprintf("%d rows/%d relations/%s", changes, relations, sequences), nil
 }
 
 // The replica's App and its pools have already closed. Block reconnects and

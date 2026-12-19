@@ -221,8 +221,8 @@ func (c *reviewCollections) ListOwnedMatching(ctx context.Context, u *core.User,
 	return out, nil
 }
 
-// ListComplete forwards the engine's complete listing (errors included, never
-// a partial result) and adds the viewer's Year in Review collections, so
+// ListComplete forwards the engine's complete listing and adds the viewer's
+// Year in Review collections, so
 // consumers that advertise exact totals (Jellyfin BoxSets) see every
 // collection. Without it the wrapper hid ListComplete and those consumers
 // answered with an empty list (#454).

@@ -59,6 +59,7 @@ func (s *Service) readPeople(ctx context.Context, viewer *core.User, read func(*
 		return core.ErrNotAvailable
 	}
 	snapshot := *s
+	snapshot.peopleSnapshot = true
 	snapshot.d.Active = func(ctx context.Context, id int64) (*core.User, error) {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -655,9 +656,8 @@ const (
 	peopleProof = 3
 )
 
-// pagedPeople proves a name search's indexed candidates together. The
-// most-credited directory checks one group at a time and can stop once it
-// fills the requested page.
+// pagedPeople checks candidates in result order and stops once the requested
+// page is full. A failed proof leaves its place for the next candidate.
 func (s *Service) pagedPeople(ctx context.Context, viewer *core.Viewer, q frontend.PeopleQuery, terms []string, exact string) ([]frontend.PersonDetail, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	types, err := peopleTypes(q.Scope)
@@ -760,11 +760,10 @@ func (s *Service) pagedPeople(ctx context.Context, viewer *core.Viewer, q fronte
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		// A name search reads its existing candidate window in one pass.
-		// The unfiltered directory can stop after filling the page.
-		n := len(candidates) - start
+		remaining := q.Limit - len(result)
+		n := remaining
 		if len(terms) == 0 {
-			n = min(peoplePage, max(8, 2*(q.Limit-len(result))))
+			n = min(peoplePage, max(8, 2*remaining))
 		}
 		end := min(start+n, len(candidates))
 		page := candidates[start:end]

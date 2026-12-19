@@ -22,6 +22,7 @@ func init() {
 }
 
 type deferAiredCountsKey struct{}
+type searchShowCountsKey struct{}
 
 type airedSeasonID struct {
 	show   core.RatingKey
@@ -117,7 +118,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 	// requests with overlapping subsets of shows. Share tallies per show for
 	// this short-lived request read so subsets never repeat the season/episode scans.
 	if reqmemo.Active(ctx) {
-		memo, err := reqmemo.Do(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
+		memo, err := reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:aired-memo:%p:%v", db, generation), func() (*airedMemo, error) {
 			return &airedMemo{
 				now:     now,
 				loaded:  map[core.RatingKey]bool{},
@@ -130,12 +131,12 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 		}
 		var missing []core.RatingKey
 		memo.mu.Lock()
+		defer memo.mu.Unlock()
 		for _, k := range showKeys {
 			if !memo.loaded[k] {
 				missing = append(missing, k)
 			}
 		}
-		memo.mu.Unlock()
 		var res airedResult
 		if len(missing) > 0 {
 			res, err = load(memo.now, missing)
@@ -143,7 +144,6 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 				return err
 			}
 		}
-		memo.mu.Lock()
 		for _, k := range missing {
 			memo.loaded[k] = true
 		}
@@ -154,7 +154,6 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 			memo.shows[k] = sh
 		}
 		applyAiredResult(items, memo.seasons, memo.shows)
-		memo.mu.Unlock()
 		return nil
 	}
 
@@ -171,7 +170,7 @@ func applyAiredCounts(ctx context.Context, db *sql.DB, now time.Time, items []*c
 // A cache miss gets its own indexed read and never waits for another build.
 func (c *Catalog) loadAiredCounts(ctx context.Context, now time.Time, keys []core.RatingKey, generation uint64) (airedResult, error) {
 	reader := c.metadataReader(ctx)
-	if c.airedCache == nil {
+	if c.airedCache == nil || pageTitleSnapshotsEnabled(ctx) {
 		return queryAiredCounts(ctx, c.db, reader, now, keys, c.indexedBy)
 	}
 	second := now.Unix()
@@ -363,8 +362,13 @@ func applyAiredResult(items []*core.Title, seasons map[airedSeasonID]seasonAired
 
 // airedCounts is applyAiredCounts for a slice of catalogue titles.
 func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
+	searchShows, _ := ctx.Value(searchShowCountsKey{}).(map[core.RatingKey]bool)
 	ptrs := make([]*core.Title, 0, len(items))
 	for i := range items {
+		if searchShows != nil && items[i].Type == core.TypeShow {
+			searchShows[items[i].Key] = true
+			continue
+		}
 		if items[i].Type == core.TypeShow || items[i].Type == core.TypeSeason {
 			ptrs = append(ptrs, &items[i])
 		}
@@ -374,6 +378,22 @@ func (c *Catalog) airedCounts(ctx context.Context, items []core.Title) error {
 	}
 	now, generation := c.snapshotTimeAndGeneration(ctx)
 	return applyAiredCounts(ctx, c.db, now, ptrs, c, generation)
+}
+
+// DeferSearchShowCounts postpones show counts while the search combines its
+// list projections. Seasons still need their own counts for admission.
+func (c *Catalog) DeferSearchShowCounts(ctx context.Context) (context.Context, func([]core.Title) error) {
+	shows := make(map[core.RatingKey]bool)
+	return context.WithValue(ctx, searchShowCountsKey{}, shows), func(items []core.Title) error {
+		var pending []*core.Title
+		for i := range items {
+			if items[i].Type == core.TypeShow && shows[items[i].Key] {
+				pending = append(pending, &items[i])
+			}
+		}
+		now, generation := c.snapshotTimeAndGeneration(ctx)
+		return applyAiredCounts(ctx, c.db, now, pending, c, generation)
+	}
 }
 
 // listableSeason reports whether a season belongs in listings and navigation:

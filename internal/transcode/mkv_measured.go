@@ -262,6 +262,20 @@ func matroskaCutFits(d, target time.Duration) bool {
 	return math.Round(d.Seconds()*1e6) <= float64(target/time.Microsecond)
 }
 
+// measuredMatroskaCutDuration is shared by source warming and the collector.
+func (s *Session) measuredMatroskaCutDuration(n int) time.Duration {
+	segDur := s.segDur
+	// Group fewer opening GOPs for Android. The collector still measures
+	// each cut at the next real keyframe and keeps the normal steady cadence.
+	if s.androidMatroskaHLS && s.base == 0 && s.measuredMKVStartAt == 0 && n < androidMeasuredOpeningSegments {
+		segDur = min(segDur, androidMeasuredOpeningCut)
+	}
+	if n == 0 && s.measuredMKVOpening > 0 {
+		segDur = s.measuredMKVOpening
+	}
+	return segDur
+}
+
 func (s *Session) addMeasuredMatroska(r *run, chunk fmp4Chunk, final bool) (bool, error) {
 	cr := r.chunks
 	s.mu.Lock()
@@ -279,15 +293,7 @@ func (s *Session) addMeasuredMatroska(r *run, chunk fmp4Chunk, final bool) (bool
 		s.mu.Unlock()
 	}()
 	start := s.segStart(n)
-	segDur := s.segDur
-	// Group fewer opening GOPs for Android. The collector still measures
-	// each cut at the next real keyframe and keeps the normal steady cadence.
-	if s.androidMatroskaHLS && s.base == 0 && s.measuredMKVStartAt == 0 && n < androidMeasuredOpeningSegments {
-		segDur = min(segDur, androidMeasuredOpeningCut)
-	}
-	if n == 0 && s.measuredMKVOpening > 0 {
-		segDur = s.measuredMKVOpening
-	}
+	segDur := s.measuredMatroskaCutDuration(n)
 	first := r.produced == 0
 	indexedTail := s.measuredMKVFull && n == s.total-1
 	var boundary time.Duration

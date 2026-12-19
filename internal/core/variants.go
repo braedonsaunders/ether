@@ -77,6 +77,8 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// SourceEstimate preserves the original offer for playback admission.
+	SourceEstimate *MediaInfo `json:"-"`
 	// CachedDisplayBitrateKbps carries the source-backed rate for a lightweight
 	// Plex slot that retains its placeholder release identity.
 	CachedDisplayBitrateKbps int `json:"-"`
@@ -84,6 +86,18 @@ type ReleaseVariant struct {
 	PreferredAudioStream *int `json:"-"`
 	// PreferredSubtitleStream is the viewer's selected stream index, or -1 for Off.
 	PreferredSubtitleStream *int `json:"-"`
+}
+
+// PlaybackFacts returns the original offer facts when an external probe
+// was added for display.
+func (v ReleaseVariant) PlaybackFacts() MediaInfo {
+	if v.Info.ExternalProbe {
+		if v.SourceEstimate != nil {
+			return *v.SourceEstimate
+		}
+		return MediaInfo{Estimated: true}
+	}
+	return v.Info
 }
 
 // DisplayBitrateKbps uses the known rate first, then estimates it from the

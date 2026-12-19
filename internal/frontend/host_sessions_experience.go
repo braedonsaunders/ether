@@ -129,8 +129,10 @@ type Visibility struct {
 	// PrepareTitleChecks batches surface-specific reads without changing
 	// how TitleScope is applied to a child or its parent.
 	PrepareTitleChecks func(context.Context, *core.User, []core.Title) context.Context
-	GetTitle           func(context.Context, core.RatingKey) (*core.Title, error)
-	FilterAvailable    func(context.Context, []core.Title) []core.Title
+	// LocalMovies provides an alternate admission backed by current file membership.
+	LocalMovies     func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	GetTitle        func(context.Context, core.RatingKey) (*core.Title, error)
+	FilterAvailable func(context.Context, []core.Title) []core.Title
 	// JudgedOnFacts returns, for one request, whether FilterAvailable judges
 	// a title on its full facts rather than its row. Nil with FilterAvailable
 	// set means every title may be.
@@ -169,8 +171,11 @@ func (v Visibility) TitleAllowed(viewer *core.User, title *core.Title) bool {
 }
 
 func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, title *core.Title) bool {
-	ctx, ok := v.titleScope(ctx, viewer, title)
-	return ok && TitleAllowedContext(ctx, v.Policy, viewer, title)
+	scoped, ok := v.titleScope(ctx, viewer, title)
+	if ok && TitleAllowedContext(scoped, v.Policy, viewer, title) {
+		return true
+	}
+	return title != nil && v.LocalMovieAllowed(ctx, viewer, title.Key)
 }
 
 func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *core.Title) (context.Context, bool) {
@@ -227,6 +232,9 @@ func (v Visibility) VisibleResult(ctx context.Context, viewer *core.User, title 
 
 func (v Visibility) titleVisible(ctx context.Context, viewer *core.User, title *core.Title, checkAvailability bool) (bool, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
+	if title != nil && v.LocalMovieAllowed(ctx, viewer, title.Key) {
+		return true, nil
+	}
 	ctx, ok := v.titleScope(ctx, viewer, title)
 	if !ok || !TitleAllowedContext(ctx, v.Policy, viewer, title) {
 		return false, nil
@@ -308,6 +316,37 @@ func (v Visibility) Listed(ctx context.Context, titles []core.Title) []core.Titl
 // Available filters discovery evidence, retaining a viewer's open sources.
 // Callers must separately enforce title policy.
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
+	if v.LocalMovies == nil {
+		return v.available(ctx, viewer, titles)
+	}
+	available := v.available(ctx, viewer, slices.Clone(titles))
+	if len(available) == len(titles) {
+		return available
+	}
+	kept := make(map[core.RatingKey]bool, len(available))
+	for _, title := range available {
+		kept[title.Key] = true
+	}
+	var missing []core.RatingKey
+	for _, title := range titles {
+		if !kept[title.Key] && title.Key.Kind() == core.KindMovie {
+			missing = append(missing, title.Key)
+		}
+	}
+	local := v.readLocalMovieAdmission(ctx, viewer, missing)
+	if len(local) == 0 {
+		return available
+	}
+	out := make([]core.Title, 0, len(titles))
+	for _, title := range titles {
+		if _, admitted := local[title.Key]; admitted || kept[title.Key] {
+			out = append(out, title)
+		}
+	}
+	return out
+}
+
+func (v Visibility) available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	titles = v.Listed(ctx, titles)
 	if !core.DiscoveryRulesWaived(ctx) {
@@ -532,6 +571,7 @@ type HomeRevision struct {
 	SectionGateFallback                      uint64
 	MovieHubs, ShowHubs                      SectionHubRevision
 	ScopedSectionHubs, SectionUsesRules      bool
+	SharedSectionGate                        bool
 	Viewer                                   string
 	// ViewerVisibility tracks viewer rules independently of watch state and
 	// personalization. Empty means the source only provides the Viewer stamp.
@@ -540,7 +580,16 @@ type HomeRevision struct {
 	AvailabilityRows string
 	Listing          string
 	Ranking          string
+	Recommendations  uint64
 	Policy           int64
+}
+
+// MembershipStamp is the revision for reusable Home rows and pages.
+func (r HomeRevision) MembershipStamp() string {
+	if r.Listing != "" {
+		return r.Listing
+	}
+	return r.Viewer
 }
 
 // ApplyMetadataDisplay applies a cached Plex metadata overlay's display
@@ -1031,7 +1080,7 @@ type PlaybackActivity struct {
 	Offset, Duration                                       time.Duration
 	PlayQueueItemID                                        int64
 	TranscodeID                                            string
-	StartedAt, UpdatedAt                                   time.Time
+	StartedAt, UpdatedAt, LastActionAt                     time.Time
 }
 
 // StartObservation is the evidence used by stalled-start detection.
@@ -1630,6 +1679,12 @@ func OutputDecision(dec core.Decision, reconsider func() core.Decision) core.Dec
 
 var OutputStopped = core.OutputStopped
 
+// ResumeHLSStart attempts to reuse the output's published seek opening.
+func ResumeHLSStart(output HLSSession) bool {
+	resumable, ok := output.(HLSStartResumer)
+	return ok && resumable.ResumeHLSStart()
+}
+
 type hlsHeaderRecoveryWaiter interface {
 	WaitHLSHeaderRecovery(context.Context) (bool, error)
 }
@@ -2050,6 +2105,7 @@ type Continue interface {
 
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
+	IndexedHome         func(context.Context) bool
 	PreloadRatings      func(context.Context, *core.User, []core.Title) context.Context
 	ShowOnDeck          func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	PrepareShowOnDeck   func(context.Context, []core.RatingKey)
@@ -2061,6 +2117,8 @@ type ContinueOptions struct {
 	Grandchildren       func(context.Context, core.RatingKey) ([]core.Title, error)
 	NextEpisode         func(context.Context, core.RatingKey) (*core.Title, error)
 	NextEpisodes        func(context.Context, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
+	Listed              func(context.Context, []core.Title) []core.Title
+	PrepareVisibility   func(context.Context, *core.User, []core.Title) context.Context
 	Visible             func(context.Context, *core.User, *core.Title) bool
 	SameDayUnavailable  func(context.Context, *core.Title) bool
 	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool

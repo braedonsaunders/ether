@@ -164,6 +164,9 @@ func (s *Server) visibilityCtx(ctx context.Context) frontend.Visibility {
 		return movie.ID, movieOK
 	}
 	vis := s.visibilityWithSectionFor(sectionFor)
+	if reader, ok := s.exp().(frontend.LocalMovieReader); ok {
+		vis.LocalMovies = reader.ReadLocalMovieTitles
+	}
 	if _, ok := s.exp().(frontend.LibraryScopeReader); ok {
 		vis.PrepareTitleChecks = s.preparePlaybackTitleScopes
 		vis.TitleScope = func(ctx context.Context, u *frontend.User, t *frontend.Title) (context.Context, bool) {
@@ -254,7 +257,7 @@ func (s *Server) prepareOpenableTitles(ctx context.Context, vis frontend.Visibil
 		playable := make([]frontend.Title, 0, len(available))
 		for _, t := range available {
 			_, admitted := shelfMember(ctx, t.Key)
-			if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
+			if (local || admitted || s.admittedTitle(&t) || vis.LocalMovieAllowed(ctx, u, t.Key)) && vis.Playable(ctx, u, &t) {
 				playable = append(playable, t)
 			}
 		}
@@ -288,6 +291,9 @@ func (s *Server) visibleTitle(ctx context.Context, u *frontend.User, t *frontend
 func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, u *frontend.User, t *frontend.Title) bool {
 	if t == nil {
 		return false
+	}
+	if vis.LocalMovieAllowed(ctx, u, t.Key) {
+		return s.plexMetaRatingAllowed(ctx, u, t)
 	}
 	if _, local := localLibraryScope(ctx); !local && !s.admittedTitle(t) {
 		return false

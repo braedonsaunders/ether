@@ -11,6 +11,17 @@ import (
 
 // Publication is detached from any one viewer and stops with the catalogue.
 func (c *Catalog) publicationContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	bg, cancel := c.publicationLifecycleContext(ctx)
+	timed, stop := context.WithTimeout(bg, 2*time.Minute)
+	return timed, func() {
+		stop()
+		cancel()
+	}
+}
+
+// shutdownContext detaches ctx from caller cancellation while preserving its
+// values (database pool routing and query stats), cancelling only on Close.
+func (c *Catalog) shutdownContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	c.backgroundMu.Lock()
 	if c.publicationLifecycle == nil {
 		c.publicationLifecycle, c.stopPublications = context.WithCancel(context.Background())
@@ -21,16 +32,20 @@ func (c *Catalog) publicationContext(ctx context.Context) (context.Context, cont
 	lifecycle := c.publicationLifecycle
 	c.backgroundMu.Unlock()
 
-	bg := store.WithoutCatalogueRead(store.DetachQueryStats(reqmemo.With(context.WithoutCancel(ctx))))
-	bg = core.WithoutPublicationWaitScope(bg)
-	bg = context.WithValue(bg, hydrationPublicationKey{}, nil)
-	bg = context.WithValue(bg, detachedOrderPublicationKey{}, false)
-	bg, cancel := context.WithTimeout(bg, 2*time.Minute)
+	bg, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(lifecycle, cancel)
 	return bg, func() {
 		stop()
 		cancel()
 	}
+}
+
+func (c *Catalog) publicationLifecycleContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	bg := store.WithoutCatalogueRead(store.DetachQueryStats(reqmemo.With(context.WithoutCancel(ctx))))
+	bg = core.WithoutPublicationWaitScope(bg)
+	bg = context.WithValue(bg, hydrationPublicationKey{}, nil)
+	bg = context.WithValue(bg, detachedOrderPublicationKey{}, false)
+	return c.shutdownContext(bg)
 }
 
 // beginBackground admits detached work while the catalogue still owns access

@@ -21,11 +21,10 @@ func (c *sqlitePoolConnector) Driver() driver.Driver {
 }
 
 func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) {
-	conn, err := sqliteCachedDriver.Open(c.dsn)
+	sc, err := sqliteCachedDriver.open(c.dsn)
 	if err != nil {
 		return nil, err
 	}
-	sc := conn.(*stmtConn)
 	sc.backgroundRetire = true
 	sc.readOnlyPool = c.readOnly
 	exec := sc.inner.(driver.ExecerContext)
@@ -34,12 +33,18 @@ func (c *sqlitePoolConnector) Connect(ctx context.Context) (driver.Conn, error) 
 			if ctx.Err() != nil {
 				_ = retireSQLiteConnection(sc.closeNative)
 			} else {
-				_ = conn.Close()
+				_ = sc.Close()
 			}
 			return nil, fmt.Errorf("configure SQLite %s: %w", pragma, sc.gate.observeIO(err))
 		}
 	}
-	return conn, nil
+	// Session setup runs after the pragmas: changing temp_store drops
+	// the connection's TEMP schema, which would wipe anything a setup
+	// installed during Open.
+	if !c.readOnly {
+		sc.sessionReady = runSQLiteSessionSetups(ctx, sc.inner)
+	}
+	return sc, nil
 }
 
 func openSQLitePool(dsn string, connections int, readOnly bool, pragmas ...string) *sql.DB {
@@ -53,21 +58,45 @@ func openSQLitePool(dsn string, connections int, readOnly bool, pragmas ...strin
 // Retire handles discarded by database/sql and canceled opens off the
 // request path. Explicit shutdown stays synchronous. Bound the backlog so
 // an unhealthy database cannot leave an unbounded number of handles open.
-var sqliteRetiredConnections = make(chan func() error, sqliteIdleConns)
-var sqliteStartCloser sync.Once
+// The closer goroutine runs only while handles are queued and exits once
+// the backlog is empty, so no goroutine outlives the work it was given.
+var sqliteRetired struct {
+	mu      sync.Mutex
+	queue   []func() error
+	running bool
+}
 
 func retireSQLiteConnection(closeNative func() error) error {
-	sqliteStartCloser.Do(func() {
-		go func() {
-			for closeNative := range sqliteRetiredConnections {
-				_ = closeNative()
-			}
-		}()
-	})
-	select {
-	case sqliteRetiredConnections <- closeNative:
-		return nil
-	default:
+	r := &sqliteRetired
+	r.mu.Lock()
+	if len(r.queue) >= sqliteIdleConns {
+		r.mu.Unlock()
 		return closeNative()
+	}
+	r.queue = append(r.queue, closeNative)
+	start := !r.running
+	r.running = true
+	r.mu.Unlock()
+	if start {
+		go drainRetiredSQLiteConnections()
+	}
+	return nil
+}
+
+func drainRetiredSQLiteConnections() {
+	r := &sqliteRetired
+	for {
+		r.mu.Lock()
+		if len(r.queue) == 0 {
+			r.running = false
+			r.queue = nil
+			r.mu.Unlock()
+			return
+		}
+		closeNative := r.queue[0]
+		r.queue[0] = nil
+		r.queue = r.queue[1:]
+		r.mu.Unlock()
+		_ = closeNative()
 	}
 }

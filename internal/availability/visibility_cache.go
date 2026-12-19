@@ -10,6 +10,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 type visibilityEntry struct {
@@ -54,23 +55,32 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 }
 
 func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
+	scope := frontend.SectionHubScopeFrom(ctx)
+	if scope.SharedGate {
+		return s.filterDiscoverySnapshotAtRevision(ctx, items, input, scope.GateRevision)
+	}
 	return s.filterDiscoverySnapshotAtRevision(ctx, items, input, "")
 }
 
 func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items []core.Title, input discoverySnapshot, gateRevision string) []core.Title {
-	var evidence *core.SearchMemo
+	evidence := publishedEvidenceScope{gateRevision: gateRevision}
 	if s.hasGateTable && core.PublishedAvailability(ctx) {
 		if _, ok := s.d.Catalog.(publishedEvidenceReader); ok {
-			if memo := core.SearchMemoFrom(ctx); memo != nil {
-				// A search pins its evidence across projections even when
-				// the process-level admission cache has a hit.
-				ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, publishedEvidenceScope{memo: memo})
-				return s.filterDiscovery(ctx, items, input)
+			search := core.SearchMemoFrom(ctx)
+			evidence.memo = search
+			page := reqmemo.PageSnapshot(ctx)
+			if page || evidence.memo == nil {
+				if discovery, ok := discoveryMemoFrom(ctx); ok {
+					evidence.memo = &discovery.evidence
+				}
 			}
-			if discovery, ok := discoveryMemoFrom(ctx); ok {
-				// Home can keep cached decisions for identical projections,
-				// and share raw evidence for the projections that miss.
-				evidence = &discovery.evidence
+			if evidence.memo != nil && (search != nil || page) {
+				// Search and bounded row responses share raw evidence across
+				// projections. An observation can invalidate it independently
+				// of a published gate revision.
+				evidence.visibilityGeneration = s.VisibilityGeneration()
+				ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
+				return s.filterDiscovery(ctx, items, input)
 			}
 		}
 	}
@@ -109,9 +119,10 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 	}
 	s.visibilityMu.Unlock()
 	if len(misses) > 0 {
-		if evidence != nil {
-			// The evidence and the cache write must use the same revision.
-			ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, publishedEvidenceScope{memo: evidence, revision: revision})
+		if evidence.memo != nil {
+			// A cached decision and its evidence must use the same generation.
+			evidence.visibilityGeneration = revision
+			ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
 		}
 		pending := make([]core.Title, len(misses))
 		for j, i := range misses {

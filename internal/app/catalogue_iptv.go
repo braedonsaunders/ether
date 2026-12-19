@@ -308,7 +308,7 @@ func (a *App) startIPTVVODRefresh(id, providerID string) {
 	a.background.Start(func(parent context.Context) {
 		bgCtx, cancel := context.WithTimeout(parent, 10*time.Minute)
 		defer cancel()
-		err := a.livetv.RefreshVOD(bgCtx, providerID)
+		err := a.refreshLiveTVVOD(bgCtx, providerID)
 		if errors.Is(err, livetv.ErrProviderBusy) || bgCtx.Err() != nil {
 			return
 		}

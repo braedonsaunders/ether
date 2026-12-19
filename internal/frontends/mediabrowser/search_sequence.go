@@ -16,18 +16,18 @@ import (
 const (
 	searchPeoplePool        = 100
 	searchPeopleSuggestions = 4
-	searchTitleWindow       = 1000
 )
 
 // A mixed result has four consecutive sections: live, exact titles, people,
 // and remaining titles. The two title sections share one contiguous source
 // range, so there is only one title page to render.
 type searchSequencePage struct {
-	live   []any
-	titles []frontend.Title
-	people []frontend.PersonDetail
-	exact  int
-	total  int
+	live    []any
+	titles  []frontend.Title
+	people  []frontend.PersonDetail
+	exact   int
+	total   int
+	pending bool
 }
 
 func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, token, term string, q frontend.ItemQuery, hints, personsEndpoint bool) {
@@ -39,6 +39,11 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 	}
 	if !beginItemPage(w, r) {
 		return
+	}
+	if page.pending {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Ether-Search-Pending", "true")
+		w.Header().Set("X-Ether-Total-Exact", "false")
 	}
 	people := i.renderSearchPeople(r, page.people, hints)
 	if hints {
@@ -72,8 +77,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	implicitPeople := hints && len(q.Types) == 0 && len(q.UnservedTypes) == 0
 	wantPeople := (explicitPeople || implicitPeople) && !personExcluded(q) &&
 		(q.Favorite == nil || !*q.Favorite) && (!hints || queryBool(r, "IncludePeople", true))
-	ctx, cancel := frontend.SearchBudget(r.Context())
-	defer cancel()
+	ctx := r.Context()
 	includeMedia := !hints || queryBool(r, "IncludeMedia", true)
 	var liveRead <-chan []any
 	if includeMedia && !personsEndpoint && !onlyPeople {
@@ -166,11 +170,7 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 	titleQuery := q
 	from, to := titlePosition(start, 0), titlePosition(end, end)
 	titleQuery.Offset, titleQuery.Limit = from, to-from
-	titleWindow := searchTitleWindow
-	if box && !titlesWithBoxSets {
-		titleWindow = maxPageOffset + maxPageSize
-	}
-	if titleQuery.Limit == 0 || titleQuery.Offset >= titleWindow {
+	if titleQuery.Limit == 0 {
 		titleQuery.Offset, titleQuery.Limit = 0, 1
 		titleQuery.CountOnly = true
 	}
@@ -184,20 +184,25 @@ func (i *instance) searchSequence(r *http.Request, v *frontend.Viewer, token, te
 		return page, answer.err
 	}
 	result := answer.page
+	page.pending = result.Pending
 	exact := 0
 	if len(people) > 0 && q.Limit > 0 {
-		for _, hit := range result.Rank {
-			if !hit.ExactTitle {
-				break
+		if result.ExactTitlePrefix != nil {
+			exact = *result.ExactTitlePrefix
+		} else {
+			for _, hit := range result.Rank {
+				if !hit.ExactTitle {
+					break
+				}
+				exact++
 			}
-			exact++
 		}
 	}
 	personStart := len(live) + exact
 	titleStart, titleEnd := titlePosition(start, exact), titlePosition(end, exact)
 	page.live = paging.Slice(live, start, end-start)
 	page.people = peopleInSearchRange(people, personStart, start, end)
-	if titleStart < titleWindow && titleEnd > titleStart {
+	if titleEnd > titleStart {
 		page.titles = paging.Slice(result.Page.Items, max(0, titleStart-titleQuery.Offset), titleEnd-titleStart)
 	}
 	page.exact = min(len(page.titles), max(0, exact-titleStart))

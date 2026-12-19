@@ -277,11 +277,14 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				s.beginFetchLocked(t, n)
 				tracked = true
 			}
-			if !s.segmentPublishedLocked(t, n) {
+			if !s.followsHLSRequestsLocked() && !s.segmentPublishedLocked(t, n) {
 				s.notePlayheadLocked(t, n)
 			}
 		}
 		if n < len(s.replaySegments) && !stale && s.replayOpeningActiveLocked(t) && !s.done[t][n] {
+			if tracked && s.followsHLSRequestsLocked() && !s.encoderHeadLocked(n) {
+				s.confirmPlayheadLocked(n, seq, true)
+			}
 			data := s.replaySegments[n]
 			// Start the same continuous run at zero so the first uncached
 			// segment continues the original mux clock.
@@ -330,6 +333,9 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			if !stale && waitCtx.Err() == nil && r.Method == http.MethodGet && s.adoptAdaptiveRungLocked(t, n) && !tracked {
 				s.beginFetchLocked(t, n)
 				tracked = true
+			}
+			if !stale && tracked && s.followsHLSRequestsLocked() && !s.encoderHeadLocked(n) {
+				s.confirmPlayheadLocked(n, seq, true)
 			}
 			s.log.Debug("segment ready to send", "segment", n, "track", t,
 				"planned_duration", s.liveDurationLocked(t, n), "ready_after", time.Since(waitStart), "restarts", restarts)
@@ -440,9 +446,8 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			http.Error(w, "rendition not active", http.StatusServiceUnavailable)
 			return
 		}
-		// Only the oldest outstanding fetch may move the encoder. A request
-		// for a segment the encoder has already raced to is a buffer fill,
-		// not a seek, and must not abandon the segment the client is on.
+		// A request at the encoder head may be a buffer fill. Keep it
+		// from restarting the producer while earlier media is pending.
 		restart := r.Method == http.MethodGet && !s.measuredArchive && !stale && !handoffFetch && !waitTail && s.needsRestartLocked(seekSegment)
 		if s.velaRungSwitch {
 			restart = restart && canSelect && !adjacentWait
@@ -452,7 +457,8 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 			// For fixed quality, even a distant slot on the same track waits.
 			restart = false
 		}
-		otherFetch := restart && !s.mayMoveEncoderLocked(t, n, tracked)
+		otherFetch := restart && ((s.followsHLSRequestsLocked() && seq < s.playheadSeq) ||
+			!s.mayMoveEncoderLocked(t, n, tracked))
 		if otherFetch {
 			if s.fixedVelaQuality() {
 				s.wantTrack = previousTrack
@@ -498,6 +504,10 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				s.noteFixedVelaMediaStartLocked()
 				s.seekRampSeg = seekSegment
 				s.movedBy = seq
+				if tracked && s.proto == core.ProtocolHLS && !s.liveInput && !s.archiveInput {
+					s.hasFetchHead = false
+					s.confirmPlayheadLocked(n, seq, true)
+				}
 				why := "fetch ahead"
 				if s.cur != nil && (seekSegment < s.cur.startSeg || seekSegment < s.cur.next()) {
 					why = "fetch behind"
@@ -520,6 +530,13 @@ func (s *Session) serveSegment(w http.ResponseWriter, r *http.Request, t, n int)
 				}
 			}
 		} else {
+			if !stale && tracked && s.followsHLSRequestsLocked() &&
+				(!s.encoderHeadLocked(n) || s.blockedSeekLocked(n)) {
+				// A GET waiting for its fragment establishes demand even when
+				// the client cancels before publication. An older open response
+				// cannot take the playhead back.
+				s.confirmPlayheadLocked(n, seq, true)
+			}
 			s.wantTrack = previousTrack
 			s.throttleLocked()
 		}
@@ -812,7 +829,7 @@ func (s *Session) beginFetchLocked(t, n int) {
 		s.inflightTracks[n] = map[int]int{}
 	}
 	s.inflightTracks[n][t]++
-	if !s.segmentPublishedLocked(t, n) {
+	if !s.followsHLSRequestsLocked() && !s.segmentPublishedLocked(t, n) {
 		s.notePlayheadLocked(t, n)
 	}
 	if s.log != nil {
@@ -840,7 +857,7 @@ func (s *Session) endFetchLocked(t, n int) {
 		delete(s.inflight, n)
 	}
 	prev := s.encoderPlayheadLocked()
-	if s.inflight[s.fetchHead] == 0 {
+	if !s.followsHLSRequestsLocked() && s.inflight[s.fetchHead] == 0 {
 		s.hasFetchHead = false
 		if oldest := s.oldestFetchLocked(); oldest >= 0 && (!s.encoderHeadLocked(oldest) || s.blockedSeekLocked(oldest)) {
 			s.fetchHead, s.hasFetchHead = oldest, true
@@ -852,10 +869,16 @@ func (s *Session) endFetchLocked(t, n int) {
 }
 
 func (s *Session) encoderPlayheadLocked() int {
-	if s.hasFetchHead {
+	if !s.followsHLSRequestsLocked() && s.hasFetchHead {
 		return s.fetchHead
 	}
 	return s.lastReq
+}
+
+// Explicitly paused players retain their delivery window while they fill
+// their buffer. Active VOD players establish their position by requesting media.
+func (s *Session) followsHLSRequestsLocked() bool {
+	return s.proto == core.ProtocolHLS && !s.liveInput && !s.archiveInput && s.pausedAt.Load() == 0
 }
 
 // blockedSeekLocked reports that fetch n is where the player now is,
@@ -970,8 +993,9 @@ func (s *Session) segmentPublishedLocked(t, n int) bool {
 	return s.done[t][n]
 }
 
-// confirmPlayhead applies eviction and recovery state after a GET has
-// actually written media. An older response cannot undo a newer seek.
+// confirmPlayhead applies eviction and recovery state when a GET establishes
+// demand or confirms delivery. Request order prevents a late response from
+// undoing a newer position.
 func (s *Session) confirmPlayheadLocked(n int, seq uint64, adopt bool) {
 	if s.closed || seq < s.movedBy || seq <= s.playheadSeq {
 		return
@@ -979,6 +1003,9 @@ func (s *Session) confirmPlayheadLocked(n int, seq uint64, adopt bool) {
 	if adopt {
 		prev := s.lastReq
 		s.lastReq, s.playheadSeq = n, seq
+		if s.followsHLSRequestsLocked() {
+			s.hasFetchHead = false
+		}
 		if n > prev+3 || n < prev-3 {
 			s.recoverySeekAt = time.Now()
 			s.completedDeliveries = nil

@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	discoveryHistoryTTL   = 24 * time.Hour
-	maxDiscoveryHistories = 1024
-	preferredDebridGrace  = 3 * time.Second
+	discoveryHistoryTTL     = 24 * time.Hour
+	maxDiscoveryHistories   = 1024
+	preferredDiscoveryGrace = 3 * time.Second
+	coldSlateGrace          = time.Second
 )
 
 // Comparable searches share evidence across titles without mixing movies,
@@ -170,13 +171,19 @@ func (p *searchPreparation) atDiscoveryQualityCeiling(lead candidate) bool {
 // discovery delay for an eligible lead; validation and fallback gates
 // still apply at their normal handoff sites.
 func (p *searchPreparation) discoveryHandoffReady(round *sourceRound, lead candidate, elapsed, window time.Duration) bool {
+	if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDiscoveryGrace &&
+		!lead.rel.IsIPTVVOD() && !core.IsSpeculative(p.ctx) && !core.SpeculativeIndexerWork(p.ctx) && !core.IsBackgroundCheck(p.ctx) &&
+		preferredSource(p.svc.resolverCfg().SourcePreference) == PreferIPTV &&
+		round.preferredSourceNeedsWindow(PreferIPTV, time.Now(), p.all) {
+		return false
+	}
 	if elapsed >= window {
-		if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDebridGrace &&
+		if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDiscoveryGrace &&
 			lead.rel.Protocol == core.ProtocolUsenet && !core.IsSpeculative(p.ctx) &&
 			!core.SpeculativeIndexerWork(p.ctx) && !core.IsBackgroundCheck(p.ctx) &&
 			p.svc.resolverCfg().SourcePreference == PreferDebrid {
 			now := time.Now()
-			if now.Sub(p.first) < preferredDebridGrace && round.preferredDebridNeedsWindow(now, p.all) {
+			if now.Sub(p.first) < preferredDiscoveryGrace && round.preferredSourceNeedsWindow(PreferDebrid, now, p.all) {
 				p.waitedForPreferredDebrid = true
 				return false
 			}
@@ -195,11 +202,12 @@ func (p *searchPreparation) discoveryHandoffReady(round *sourceRound, lead candi
 	return round != nil && !round.pendingMayImprove(lead, time.Now())
 }
 
-func (r *sourceRound) preferredDebridNeedsWindow(now time.Time, arrived []core.Release) bool {
+func (r *sourceRound) preferredSourceNeedsWindow(preference string, now time.Time, arrived []core.Release) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, src := range r.sources {
-		if !src.torrent || src.nonTorrentOnly && !src.partial {
+		if preference == PreferIPTV && id != core.XtreamVODIndexerID ||
+			preference == PreferDebrid && (!src.torrent || src.nonTorrentOnly && !src.partial) {
 			continue
 		}
 		// A positive status can arrive just before the source publishes its batch.

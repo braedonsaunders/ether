@@ -353,7 +353,7 @@ function nzbVaultKey(segments: string[]): string {
   return `nzb:${h1}${h2}${h1}${h2}${h1}${h2}${h1}${h2}`;
 }
 
-export function createReleaseConsoleMock(catalog: FakeTitle[], screenFitDemo = false) {
+export function createReleaseConsoleMock(catalog: FakeTitle[]) {
   const byKey = new Map(catalog.map((t) => [t.key, t]));
   const pins = new Map<string, Pin>();
   const blocks = new Map<string, BlockEntry>();
@@ -835,24 +835,11 @@ export function createReleaseConsoleMock(catalog: FakeTitle[], screenFitDemo = f
       const winner = i === 0 ? rels[2]! : rels[1]!;
       const qualityFallback = i === 4;
       const reused = i === 2;
-      const screenFit = screenFitDemo && i === 1;
-      const profile = qualityFallback || screenFit ? "4K" : "1080p";
+      const profile = qualityFallback ? "4K" : "1080p";
       const trace: ResolverTrace = {
         titleKey: m.key,
         titleName: p.name,
         profile,
-        ...(screenFit
-          ? {
-              screen: { width: 2560, height: 1440 },
-              limits: {
-                profileMinHeight: 720,
-                profileMaxHeight: 2160,
-                profileConfiguredMaxHeight: 2160,
-                clientMaxHeight: 2160,
-                clientMaxBitrateKbps: 0,
-              },
-            }
-          : {}),
         at: new Date(Date.now() - (i * 47 + 11) * 60000).toISOString(),
         searchDuration: 1.8e9,
         routing: i === 1 ? "Usenet first" : undefined,
@@ -900,7 +887,6 @@ export function createReleaseConsoleMock(catalog: FakeTitle[], screenFitDemo = f
       titleKey: trace.titleKey,
       titleName: trace.titleName,
       profile: trace.profile,
-      screen: trace.screen,
       releaseId: trace.winner,
       releaseName: won?.name,
       indexer: won?.indexer,

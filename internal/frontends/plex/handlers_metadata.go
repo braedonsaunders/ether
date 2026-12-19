@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -229,8 +230,16 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	var localMovies map[frontend.RatingKey]frontend.Title
+	if reader, ok := s.exp().(frontend.LocalMovieReader); ok {
+		localMovies, err = reader.ReadLocalMovieTitles(ctx, pr.User, keys)
+		if err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+	}
 	if len(keys) > 1 {
-		mc, ok := s.handleMetadataBatch(ctx, w, r, pr, q, keys)
+		mc, ok := s.handleMetadataBatch(ctx, w, r, pr, q, keys, localMovies)
 		if !ok {
 			s.writeErr(w, r, ctx.Err())
 			return
@@ -261,9 +270,22 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	var mc *model.MediaContainer
 	var detailProbeTitle *frontend.Title
+	var titlePage *frontend.Title
+	var pageOrder uint64
+	var lookupPage bool
 	var relatedResult <-chan *model.Related
+	_, pageSource := s.svc().variants.(titlePageSource)
+	nativePageRead := pageSource && r.Method == http.MethodGet && !pr.HasPage && !pr.excludeMedia && titlePageClient(pr)
+	if nativePageRead && titlePageOpen(r, pr, q) {
+		pageOrder = s.titlePages.order.Add(1)
+	}
+	pageHandled := false
 	pending := false
 	for _, k := range keys {
+		pageOpen := pageOrder != 0 && (k.Kind() == frontend.KindMovie || k.Kind() == frontend.KindEpisode || k.Kind() == frontend.KindShow)
+		// The live invalidation can send a lean GET for the open page.
+		// Choose its path here, before refill, warm-up or file checks.
+		pageHandled = pageOpen || nativePageRead && s.hasOpenTitlePage(pr, k)
 		var md model.Metadata
 		switch k.Kind() {
 		case frontend.KindCollection, frontend.KindSmart:
@@ -313,12 +335,24 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			}
 		default:
 			ctx = frontend.WithColdDetail(ctx, k)
-			t, err := s.metadataTitle(ctx, pr, k)
+			local, admittedLocally := localMovies[k]
+			var t *frontend.Title
+			var err error
+			if admittedLocally {
+				t = &local
+				if !s.plexMetaRatingAllowed(ctx, pr.User, t) {
+					s.writeErr(w, r, frontend.ErrNotFound)
+					return
+				}
+				ctx = withShelfMembers(ctx, []frontend.Title{local})
+			} else {
+				t, err = s.metadataTitle(ctx, pr, k)
+			}
 			// A plugin item is authorized by the Experience lookup itself; the
 			// built-in visibility policy maps a projected type onto a built-in
 			// section and would wrongly hide a music/photo item.
 			var watchlistFuture *frontend.Title
-			if err == nil && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, t) {
+			if err == nil && !admittedLocally && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, t) {
 				err = frontend.ErrNotFound
 				if s.admittedTitle(t) && s.watchlistAllowedTitle(ctx, pr, t) {
 					ctx = withShelfMembers(ctx, []frontend.Title{*t})
@@ -344,7 +378,7 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 
 			if err != nil && q.Get("collection") == "" {
 				if waiting := s.gatedEpisode(ctx, pr, t); waiting != nil {
-					if variants := s.svc().variants; variants != nil && pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, k) {
+					if variants := s.svc().variants; variants != nil && !pageHandled && pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, k) {
 						variants.RefillSearchCache(waiting)
 					}
 					md = s.scheduledMetadata(ctx, pr, waiting)
@@ -383,6 +417,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pr.episodeBrowse = t.Type == frontend.TypeEpisode
+			if pageOpen {
+				titlePage = t
+			}
 			var warmDetail bool
 			if isPlayable(t.Type) {
 				s.recentClients.recordTitle(r, pr, t.Key, s.now())
@@ -413,15 +450,18 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				if reqCtx.Err() != nil {
 					return
 				}
-				// Version discovery belongs to the open detail page, not to
-				// admission of the independent playback warm-up. Start it first
-				// so a warm-up that needs a search can join the same work.
-				// Plugin items resolve through their plugin rather than the
-				// built-in catalogue search cache or detail prewarmer.
+				// Native page opens use the debounced title-page lookup below.
+				// Lean reads of an open page render local slots without starting
+				// any work. The legacy detail path keeps its cache-only refill
+				// and lets its independent warm-up join it.
 				variants := s.svc().variants
 				policy, _ := variants.(frontend.VersionDiscoveryPolicy)
 				pr.versionDiscoveryOnPlay = policy != nil && policy.VersionDiscoveryOnPlay(ctx, pr.User, t)
-				if !playProbed && !s.isExpKindKey(t.Key) && !pr.versionDiscoveryOnPlay {
+				// A title-page open is the same real detail use as any other
+				// detail read: it may refill the version search. Lean
+				// refreshes of an already-open page (pageHandled without
+				// pageOpen) still start no search or warm-up.
+				if (!pageHandled || pageOpen) && !playProbed && !s.isExpKindKey(t.Key) && !pr.versionDiscoveryOnPlay {
 					if pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, t.Key) && variants != nil {
 						// Repeated metadata fetches while the same page is being
 						// watched must not retry a failed search on every fetch.
@@ -434,7 +474,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 							pr.detailRefill = variants.RefillSearchCache(t)
 						}
 					}
-					warmDetail = true
+					// Title-page opens warm through their own lookup.
+					warmDetail = !pageHandled
 				}
 			}
 			// Live session intent (#32): a single-item detail open.
@@ -461,9 +502,28 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				}()
 			}
 			pr.metadataRenderUntil = time.Now().Add(optionalPlexReadBudget)
-			md = s.detail(ctx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), includeRelated, metadataOptionOn(q.Get("includeExtras")), q.Get("extraTypes"))
+			detailCtx := ctx
+			if r.Method == http.MethodGet && !pr.playbackMetadata && pr.playIntentVersionKey != t.Key {
+				detailCtx = frontend.WithTitleTrackDetail(ctx, t.Key)
+			}
+			md = s.detail(detailCtx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), includeRelated, metadataOptionOn(q.Get("includeExtras")), q.Get("extraTypes"))
+			if pageHandled && !pr.playbackMetadata && !s.isExpKindKey(t.Key) &&
+				(t.Type == frontend.TypeMovie || t.Type == frontend.TypeEpisode) && s.playableTitle(ctx, pr.User, t) {
+				// A live invalidation can cause a lean re-fetch of the open item.
+				// It can read the page's facts without scheduling another search.
+				s.projectTitlePageFacts(pr, t, &md)
+				if titlePage != nil && !pr.versionDiscoveryOnPlay {
+					if s.cfg().Resolver.SearchAllOnTitleOpen {
+						// Known Auto tracks do not mean the version list is
+						// filled. Honor the opt-in on a real page open.
+						lookupPage = s.detailSearchAllowed(pr) && !s.detailBurst(pr, t.Key)
+					} else {
+						lookupPage = !pr.detailTracksKnown
+					}
+				}
+			}
 			s.projectMetadataLocks(ctx, pr, t.Key, &md)
-			if warmDetail && !pr.detailTracksKnown {
+			if warmDetail && (!pr.detailTracksKnown || pr.detailTracksExternal) {
 				s.scheduleSingleDetailWarm(ctx, pr, t)
 				detailProbeTitle = t
 			}
@@ -494,7 +554,11 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	// Handle explicit checkFiles flags after the Media and Part IDs are issued.
 	// The file-check projection decides when only cached verdicts apply.
-	s.projectFileAvailability(r.WithContext(reqCtx), mc)
+	fileCheckCtx := reqCtx
+	if pageHandled && !pr.playbackMetadata {
+		fileCheckCtx = frontend.WithLocalResponse(fileCheckCtx)
+	}
+	s.projectFileAvailability(r.WithContext(fileCheckCtx), mc)
 	if relatedResult != nil {
 		related := <-relatedResult
 		if md := &mc.Metadata[0]; md.RatingKey != "" {
@@ -508,6 +572,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata, wide)
 	}
 	s.write(w, r, mc)
+	if titlePage != nil && reqCtx.Err() == nil {
+		s.scheduleTitlePage(pr, titlePage, lookupPage && pr.versionErr == nil, pageOrder)
+	}
 	if detailProbeTitle != nil && reqCtx.Err() == nil && pr.versionErr == nil {
 		s.watchDetailProbe(pr, detailProbeTitle)
 	}
@@ -552,14 +619,14 @@ func applyRelatedCountCap(md *model.Metadata, q url.Values) {
 // (such as HubKey expansions) with batched catalogue hydration, watch-state,
 // series visibility, GUID, artwork, and episode leaf-count queries instead of
 // N single-item detail round-trips. It returns ok=false only if ctx cancelled.
-func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter, r *http.Request, pr *Request, q url.Values, keys []frontend.RatingKey) (*model.MediaContainer, bool) {
+func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter, r *http.Request, pr *Request, q url.Values, keys []frontend.RatingKey, localMovies map[frontend.RatingKey]frontend.Title) (*model.MediaContainer, bool) {
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
 	var preload []frontend.RatingKey
 	seenPreload := make(map[frontend.RatingKey]bool, len(keys)*2)
 	addPreload := func(k frontend.RatingKey) {
-		if k != 0 && !s.isExpKindKey(k) && !seenPreload[k] {
+		if _, local := localMovies[k]; k != 0 && !local && !s.isExpKindKey(k) && !seenPreload[k] {
 			seenPreload[k] = true
 			preload = append(preload, k)
 		}
@@ -645,7 +712,9 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 		default:
 			var t *frontend.Title
 			var err error
-			if title, ok := shelfMember(ctx, k); ok {
+			if title, ok := localMovies[k]; ok {
+				t = &title
+			} else if title, ok := shelfMember(ctx, k); ok {
 				t = &title
 			} else if title, ok := stored[k]; ok && k.Kind() != frontend.KindSeason {
 				t = &title
@@ -676,18 +745,23 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 	hasShowOrSeason := false
 	var firstTitle *frontend.Title
 	kept := slots[:0]
-	var watchlistAllowed []frontend.Title
+	pinned := false
 	for _, slot := range slots {
 		if !slot.isTitle {
 			kept = append(kept, slot)
 			continue
 		}
-		if !slot.plugin && !s.visibleTitle(ctx, pr.User, slot.title) {
+		if _, local := localMovies[slot.title.Key]; local {
+			if !s.plexMetaRatingAllowed(ctx, pr.User, slot.title) {
+				continue
+			}
+			pinned = true
+		} else if !slot.plugin && !s.visibleTitle(ctx, pr.User, slot.title) {
 			if ctx.Err() != nil {
 				return nil, false
 			}
 			if s.admittedTitle(slot.title) && s.watchlistAllowedTitle(ctx, pr, slot.title) {
-				watchlistAllowed = append(watchlistAllowed, *slot.title)
+				pinned = true
 			} else {
 				continue
 			}
@@ -708,7 +782,7 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 		}
 		kept = append(kept, slot)
 	}
-	if len(watchlistAllowed) > 0 {
+	if pinned {
 		ctx = withShelfMembers(ctx, uniqueTitles)
 	}
 	slots = kept
@@ -1248,6 +1322,18 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	}
 	s.rememberTitle(parent) // seasons render the show's studio/year/logo
 	if s.isExpKindKey(k) {
+		if _, _, spokenAuthor := k.PluginArtist(); pr.HasPage && k.IsPluginKey() && !spokenAuthor {
+			offset, size := pr.pageOf(0)
+			query := s.kindChildrenQuery(ctx, parent)
+			query.Offset, query.Limit = offset, max(size, 1)
+			page, err := s.exp().Children(frontend.WithExactListingTotal(ctx), pr.User, plexDevice(pr), k, query)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			s.writeKindChildPage(w, r, pr, parent, page.Items[:min(len(page.Items), size)], &page.Total)
+			return
+		}
 		kids, err := s.kindChildrenForParent(ctx, pr, parent)
 		if err != nil && !errors.Is(err, frontend.ErrNotFound) {
 			s.writeErr(w, r, err)
@@ -1586,6 +1672,57 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 	}
 	mc.ViewMode = viewModeList
 	mc.Mixed = model.Ptr(true)
+	if pr.HasPage && k.IsPluginKey() && (parent.Type == frontend.TypeShow || parent.Type == frontend.TypeSeason) {
+		q := r.URL.Query()
+		indexed := true
+		for key := range q {
+			if key != "type" && key != "unwatched" && !childQueryParamIgnored(key) {
+				indexed = false
+				break
+			}
+		}
+		if indexed {
+			offset, size := pr.pageOf(0)
+			query := frontend.ItemQuery{Recursive: parent.Type == frontend.TypeShow, Offset: offset, Limit: max(size, 1),
+				Filter: frontend.Filter{SaferPlexRating: s.plexMetaOn()}}
+			if q.Has("unwatched") {
+				raw := q.Get("unwatched")
+				n, err := strconv.ParseInt(raw, 10, 32)
+				if err != nil || n < 0 || n > 1 || strings.HasPrefix(raw, "-") {
+					writeHTTPError(w, http.StatusBadRequest)
+					return
+				}
+				if n == 1 {
+					query.Watched = model.Ptr(false)
+				}
+			}
+			page, err := s.exp().Children(frontend.WithExactListingTotal(ctx), pr.User, plexDevice(pr), k, query)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			items := page.Items[:min(len(page.Items), size)]
+			now := s.now()
+			recorded := 0
+			for _, item := range items {
+				if isPlayable(item.Type) {
+					s.recentClients.recordTitle(r, pr, item.Key, now)
+					recorded++
+					if recorded == 50 {
+						break
+					}
+				}
+			}
+			mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true, storedOnly: true})
+			mc.Size = len(mc.Metadata)
+			mc.SetPage(min(offset, page.Total), page.Total)
+			if pending() {
+				markDetailPending(w, mc)
+			}
+			s.write(w, r, mc)
+			return
+		}
+	}
 	if page, handled, err := s.publishedLeafPage(ctx, r, pr, parent, watchlistParent); handled {
 		if err != nil {
 			s.writeErr(w, r, err)
@@ -1619,7 +1756,7 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		if k.Kind() == frontend.KindShow && pending() && errors.Is(err, frontend.ErrNotAvailable) {
+		if k.Kind() == frontend.KindShow && errors.Is(err, frontend.ErrNotAvailable) {
 			s.writePendingDetail(w, r, err)
 			return
 		}
@@ -1720,16 +1857,12 @@ func (s *Server) publishedLeafPage(ctx context.Context, r *http.Request, pr *Req
 			return frontend.Page{}, false, nil
 		}
 	}
-	filter := frontend.Filter{Type: frontend.TypeEpisode, MaxContentRating: pr.User.MaxContentRating, SaferPlexRating: s.needPlexRatingFilter(pr.User)}
-	if blocks, ok := s.policy().(frontend.BrowseBlocksPolicy); ok {
-		filter.ExcludeGenres, filter.ExcludeKeywords = blocks.BrowseBlocks(pr.User)
+	filter, none, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{Type: frontend.TypeEpisode}, frontend.TypeEpisode, true)
+	if err != nil {
+		return frontend.Page{}, false, err
 	}
-	if share, ok := s.policy().(frontend.BrowseShareFilterPolicy); ok {
-		var none bool
-		filter, none = s.exp().MergeShareFilter(filter, share.BrowseShareFilter(pr.User, frontend.TypeEpisode))
-		if none {
-			return frontend.Page{}, false, nil
-		}
+	if none {
+		return frontend.Page{TotalExact: true}, true, nil
 	}
 	child := filter
 	filter.ChildVisibility = &child
@@ -2419,24 +2552,29 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k front
 			s.write(w, r, mc)
 			return
 		}
-		all, err := s.collectionSelection(ctx).Page(ctx, pr.User, c, k, collectionDevice(ctx), 0, 5000)
+		// The descriptive search source owns its ranked result set. Apply
+		// Plex admission to the full set before counting or taking a page.
+		all, err := s.collectionSelection(ctx).Page(ctx, pr.User, c, k, collectionDevice(ctx), 0, math.MaxInt)
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
 		}
 		members := s.openableTitles(withStoredPolicy(ctx), pr.User, all.Items, false)
 		seen := make(map[frontend.RatingKey]bool, len(members))
-		uniq := members[:0]
+		var selected []frontend.Title
+		total := 0
 		for _, item := range members {
-			if !seen[item.Key] {
-				seen[item.Key] = true
-				uniq = append(uniq, item)
+			if seen[item.Key] {
+				continue
 			}
+			seen[item.Key] = true
+			if total >= offset && len(selected) < size {
+				selected = append(selected, item)
+			}
+			total++
 		}
-		total := len(uniq)
 		offset = min(offset, total)
-		end := offset + min(size, total-offset)
-		mc.Metadata = s.renderTitles(ctx, pr, uniq[offset:end], renderOpts{media: true, availabilityInSQL: true})
+		mc.Metadata = s.renderTitles(ctx, pr, selected, renderOpts{media: true, membershipChecked: true})
 		mc.Size = len(mc.Metadata)
 		mc.SetPage(offset, total)
 		if shelfRanked(r.URL.Query(), c.RankedTop10) {
@@ -2744,9 +2882,12 @@ func (s *Server) detailSearchAllowed(pr *Request) bool {
 
 // detailBurst reports a client reading detail pages faster than a person
 // could (a library sync such as Tracearr). Such a client gets no detail
-// searches or warm-ups; see playback.Manager.DetailBurst.
+// searches or warm-ups. Share the admission history with playback.
 func (s *Server) detailBurst(pr *Request, key frontend.RatingKey) bool {
-	return pr.User != nil && frontend.DetailBurst(pr.User.ID, pr.ClientID, key)
+	if pr.User == nil {
+		return false
+	}
+	return frontend.PlaybackDetailBursts(s.playback(), &s.detailBursts).DetailBurst(pr.User.ID, pr.ClientID, key)
 }
 
 // An ordinary single-item read can schedule background preparation. Play

@@ -178,15 +178,32 @@ func WithDetailPending(ctx context.Context, key RatingKey) (context.Context, *De
 	return context.WithValue(ctx, detailPendingKey{}, p), p
 }
 
-// ReportDetailPending is called only by a producer with queued or running work.
-// Work for nested rows or unrelated titles does not affect the requested page.
-func ReportDetailPending(ctx context.Context, key RatingKey, fields ...string) {
+// RebindDetailPending carries the original response's pending fields through
+// a confirmed title alias. Work for unrelated titles stays out of the response.
+func RebindDetailPending(ctx context.Context, from, to RatingKey) {
 	p, _ := ctx.Value(detailPendingKey{}).(*DetailPending)
-	if p == nil || p.key != key {
+	if p == nil {
 		return
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.key == from {
+		p.key = to
+	}
+}
+
+// ReportDetailPending is called only by a producer with queued or running work.
+// Work for nested rows or unrelated titles does not affect the requested page.
+func ReportDetailPending(ctx context.Context, key RatingKey, fields ...string) {
+	p, _ := ctx.Value(detailPendingKey{}).(*DetailPending)
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.key != key {
+		return
+	}
 	for _, field := range fields {
 		if !slices.Contains(p.fields, field) {
 			p.fields = append(p.fields, field)
@@ -219,61 +236,43 @@ func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 type pendingEpisodeListKey struct{}
 
 type pendingEpisodeList struct {
-	show    RatingKey
-	pending atomic.Bool
+	show         RatingKey
+	servePartial bool
+	pending      atomic.Bool
 }
 
 // WithPendingEpisodeList lets a list response serve committed episodes during
 // publication and tells the caller when to suppress caching.
 func WithPendingEpisodeList(ctx context.Context, show RatingKey) (context.Context, func() bool) {
+	list := &pendingEpisodeList{show: show, servePartial: true}
+	return context.WithValue(ctx, pendingEpisodeListKey{}, list), list.pending.Load
+}
+
+// TrackEpisodeList lets a cache observe partial reads while retaining the
+// caller's policy for serving a partial response.
+func TrackEpisodeList(ctx context.Context, show RatingKey) (context.Context, func() bool) {
+	if list, _ := ctx.Value(pendingEpisodeListKey{}).(*pendingEpisodeList); list != nil && list.show == show {
+		return ctx, list.pending.Load
+	}
 	list := &pendingEpisodeList{show: show}
 	return context.WithValue(ctx, pendingEpisodeListKey{}, list), list.pending.Load
 }
 
 func ReportPendingEpisodeList(ctx context.Context, show RatingKey) bool {
+	ReportDetailPending(ctx, show, "episodes")
 	list, _ := ctx.Value(pendingEpisodeListKey{}).(*pendingEpisodeList)
 	if list == nil || list.show != show {
 		return false
 	}
 	list.pending.Store(true)
-	return true
+	return list.servePartial
 }
 
 type homeWorkPendingKey struct{}
-type fullHomeRowsKey struct{}
 
 // WithHomeWorkPending observes deferred work that can change a home page.
 func WithHomeWorkPending(ctx context.Context, pending func()) context.Context {
 	return context.WithValue(ctx, homeWorkPendingKey{}, pending)
-}
-
-// WithFullHomeWorkPending tracks incomplete rows while allowing callers to
-// wait for candidate data that a short foreground read would skip.
-func WithFullHomeWorkPending(ctx context.Context, pending func()) context.Context {
-	return WithHomeWorkPending(context.WithValue(ctx, fullHomeRowsKey{}, true), pending)
-}
-
-func HomeNeedsFullRows(ctx context.Context) bool {
-	full, _ := ctx.Value(fullHomeRowsKey{}).(bool)
-	return full
-}
-
-type homeModelWaitKey struct{}
-
-// WithHomeModelWait lets a full Home build join a cold recommendation model.
-func WithHomeModelWait(ctx context.Context) context.Context {
-	return context.WithValue(ctx, homeModelWaitKey{}, true)
-}
-
-func HomeWaitsForModel(ctx context.Context) bool {
-	wait, _ := ctx.Value(homeModelWaitKey{}).(bool)
-	return wait
-}
-
-// HomePrefersReadyRows reports whether the caller should skip slow inputs.
-func HomePrefersReadyRows(ctx context.Context) bool {
-	_, ok := ctx.Value(homeWorkPendingKey{}).(func())
-	return ok && !HomeNeedsFullRows(ctx)
 }
 
 func ReportHomeWorkPending(ctx context.Context) {

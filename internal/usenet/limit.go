@@ -106,6 +106,8 @@ type connLimit struct {
 	refusedAt       int       // connections the server carried at the last refusal
 	probed          bool      // cap widened since the last refusal
 	dialing         int       // unfinished dial attempts (counted in pool.live)
+	detachedDialing int       // unfinished normal dials detached after caller cancel
+	detachedWaiters int       // checkouts waiting for an in-flight detached dial
 	dialPeak        int       // peak established sockets across the overlapping attempts
 	widenGeneration uint64    // advances whenever a success widens the cap
 	dialFails       int       // consecutive failed handshakes (not refusals)
@@ -465,8 +467,18 @@ func (p *pool) paceDial(ctx context.Context) error {
 // dialSucceeded records an established socket, clears handshake backoff,
 // and raises an unknown-limit cap if more sockets are now open simultaneously.
 func (p *pool) dialSucceeded() {
-	resized := false
 	p.mu.Lock()
+	resized := p.dialSucceededLocked()
+	p.mu.Unlock()
+	if resized {
+		p.applySize()
+	}
+}
+
+// dialSucceededLocked updates dial accounting with p.mu held and reports
+// whether applySize should run after releasing p.mu.
+func (p *pool) dialSucceededLocked() bool {
+	resized := false
 	p.limit.dialing--
 	p.signalDialLocked()
 	p.limit.dialFails = 0
@@ -487,10 +499,7 @@ func (p *pool) dialSucceeded() {
 			resized = true
 		}
 	}
-	p.mu.Unlock()
-	if resized {
-		p.applySize()
-	}
+	return resized
 }
 
 // dialFailed backs off the next handshake exponentially, with jitter.

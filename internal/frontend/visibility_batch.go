@@ -13,10 +13,75 @@ type VisibilityEvidencePreparer interface {
 	PrepareVisibilityEvidence(context.Context, *core.User, []core.Title) context.Context
 }
 
+// LocalMovieReader resolves titles admitted through current local-library membership.
+type LocalMovieReader interface {
+	ReadLocalMovieTitles(context.Context, *core.Viewer, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+}
+
+type localMovieAdmissionKey struct{}
+
+type localMovieAdmission struct {
+	viewer  *core.User
+	scope   core.Filter
+	scoped  bool
+	checked map[core.RatingKey]bool
+	titles  map[core.RatingKey]core.Title
+}
+
+// LocalMovieAllowed checks the same file-backed admission as local detail.
+func (v Visibility) LocalMovieAllowed(ctx context.Context, viewer *core.User, key core.RatingKey) bool {
+	if v.LocalMovies == nil || key.Kind() != core.KindMovie {
+		return false
+	}
+	_, ok := v.readLocalMovieAdmission(ctx, viewer, []core.RatingKey{key})[key]
+	return ok
+}
+
+func (v Visibility) readLocalMovieAdmission(ctx context.Context, viewer *core.User, keys []core.RatingKey) map[core.RatingKey]core.Title {
+	if v.LocalMovies == nil || viewer == nil || len(keys) == 0 {
+		return nil
+	}
+	if batch, ok := ctx.Value(localMovieAdmissionKey{}).(localMovieAdmission); ok && batch.viewer == viewer {
+		scope, scoped := core.LibraryVisibilityScope(ctx)
+		if scoped == batch.scoped && (!scoped || reflect.DeepEqual(scope, batch.scope)) {
+			covered := true
+			for _, key := range keys {
+				if !batch.checked[key] {
+					covered = false
+					break
+				}
+			}
+			if covered {
+				return batch.titles
+			}
+		}
+	}
+	local, err := v.LocalMovies(ctx, viewer, keys)
+	if err != nil {
+		return nil
+	}
+	return local
+}
+
 // PrepareTitles batches visibility evidence for point checks under one policy.
 func (v Visibility) PrepareTitles(ctx context.Context, viewer *core.User, titles []core.Title) context.Context {
 	if len(titles) == 0 {
 		return ctx
+	}
+	if v.LocalMovies != nil && viewer != nil {
+		var keys []core.RatingKey
+		checked := make(map[core.RatingKey]bool)
+		for _, title := range titles {
+			if title.Key.Kind() == core.KindMovie && !checked[title.Key] {
+				checked[title.Key] = true
+				keys = append(keys, title.Key)
+			}
+		}
+		if len(keys) > 0 {
+			local := v.readLocalMovieAdmission(ctx, viewer, keys)
+			scope, scoped := core.LibraryVisibilityScope(ctx)
+			ctx = context.WithValue(ctx, localMovieAdmissionKey{}, localMovieAdmission{viewer: viewer, scope: scope, scoped: scoped, checked: checked, titles: local})
+		}
 	}
 	if v.PrepareTitleScope != nil {
 		ctx = v.PrepareTitleScope(ctx, viewer, titles)
@@ -60,6 +125,10 @@ func (v Visibility) VisibleTitleMask(ctx context.Context, viewer *core.User, tit
 	rowContexts := make([]context.Context, len(titles))
 	for i := range titles {
 		title := &titles[i]
+		if v.LocalMovieAllowed(ctx, viewer, title.Key) {
+			visible[i] = true
+			continue
+		}
 		rowCtx, ok := v.titleScope(ctx, viewer, title)
 		if !ok || !TitleAllowedContext(rowCtx, v.Policy, viewer, title) {
 			continue

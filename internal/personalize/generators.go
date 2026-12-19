@@ -117,10 +117,13 @@ func (b *builder) genContinue() []*candRow {
 	if b.generic || b.e.state == nil {
 		return nil
 	}
-	items := b.e.continueItems(b.ctx, &b.user, 50)
+	return []*candRow{continueRow(b.e.continueItems(b.ctx, &b.user, 50))}
+}
+
+func continueRow(items []candItem) *candRow {
 	r := newRow(KindContinue, "continue", "Continue Watching", "Titles you're part-way through, most recent first.", items)
 	r.keepOrder, r.minItems = true, 0
-	return []*candRow{r}
+	return r
 }
 
 // continueItems lists in-progress titles, most recent first.
@@ -242,42 +245,49 @@ func (b *builder) genUpNext() []*candRow {
 	}); ok && len(recent) > 0 {
 		// Batch stored successor lookups and watch-state checks instead of
 		// walking each watched show one episode and one state query at a time.
-		nextByFrom, err := batch.NextUnwatchedStoredEpisodes(b.ctx, b.user.ID, recent)
-		if err != nil {
-			return nil
-		}
-		nextKeys := make([]core.RatingKey, 0, len(nextByFrom))
-		for _, from := range recent {
-			if next := nextByFrom[from]; next != nil {
-				nextKeys = append(nextKeys, next.Key)
-			}
-		}
-		var statuses map[core.RatingKey]core.WatchStatus
-		if len(nextKeys) > 0 {
-			statuses, _ = b.e.state.GetMany(b.ctx, b.user.ID, nextKeys)
-		}
-		for _, from := range recent {
-			next := nextByFrom[from]
-			if next == nil {
-				continue
-			}
-			if !next.Released.IsZero() && next.Released.After(b.now) {
-				continue
-			}
-			if ws := statuses[next.Key]; ws.ViewCount > 0 || ws.ViewOffset > 0 {
-				continue
-			}
-			if !titleAllowedByRating(next, b.user.MaxContentRating) {
-				continue
-			}
-			show := next.ShowTitle
-			if show == "" {
-				show = "this show"
-			}
-			items = append(items, candItem{t: *next, base: 1 - float64(len(items))*0.02, qual: 0.6,
-				reason: fmt.Sprintf("Next episode of %s", show)})
-			if len(items) >= 30 {
+		for start := 0; start < len(recent) && len(items) < 30; {
+			// A healthy window needs at most one candidate per remaining slot.
+			// Keep a floor so sparse or fully watched histories still batch.
+			end := min(start+max(30-len(items), 15), len(recent))
+			part := recent[start:end]
+			start = end
+			nextByFrom, err := batch.NextUnwatchedStoredEpisodes(b.ctx, b.user.ID, part)
+			if err != nil {
 				break
+			}
+			nextKeys := make([]core.RatingKey, 0, len(nextByFrom))
+			for _, from := range part {
+				if next := nextByFrom[from]; next != nil {
+					nextKeys = append(nextKeys, next.Key)
+				}
+			}
+			var statuses map[core.RatingKey]core.WatchStatus
+			if len(nextKeys) > 0 {
+				statuses, _ = b.e.state.GetMany(b.ctx, b.user.ID, nextKeys)
+			}
+			for _, from := range part {
+				next := nextByFrom[from]
+				if next == nil {
+					continue
+				}
+				if !next.Released.IsZero() && next.Released.After(b.now) {
+					continue
+				}
+				if ws := statuses[next.Key]; ws.ViewCount > 0 || ws.ViewOffset > 0 {
+					continue
+				}
+				if !titleAllowedByRating(next, b.user.MaxContentRating) {
+					continue
+				}
+				show := next.ShowTitle
+				if show == "" {
+					show = "this show"
+				}
+				items = append(items, candItem{t: *next, base: 1 - float64(len(items))*0.02, qual: 0.6,
+					reason: fmt.Sprintf("Next episode of %s", show)})
+				if len(items) >= 30 {
+					break
+				}
 			}
 		}
 	} else {

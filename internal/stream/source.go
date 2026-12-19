@@ -65,13 +65,14 @@ type source struct {
 	healthyOnce             sync.Once
 	liveStart, missingStart uint64
 
-	recovery  repairObserver
-	bulk      *bulkReader
-	e         *Engine
-	rel       *release
-	plan      *plan
-	releaseID string
-	fo        fetchOpts
+	recovery             repairObserver
+	bulk                 *bulkReader
+	e                    *Engine
+	rel                  *release
+	plan                 *plan
+	releaseID            string
+	fo                   fetchOpts
+	reportResolvedLayout func()
 
 	// prefixFailed is set once early bytes of this source failed their
 	// confirmation: its reads then take the ordinary path only.
@@ -96,10 +97,12 @@ type source struct {
 	// log what this stream's requests saved.
 	retentionBase [][2]int64
 
-	playRate    atomic.Int64  // playback bytes per second; 0 = unknown
-	lastRead    atomic.Int64  // UnixNano of the last demand read
-	playWake    chan struct{} // coalesced wakeups of the playback read-ahead loop
-	playRunning bool          // protected by mu
+	playRate        atomic.Int64       // playback bytes per second; 0 = unknown
+	lastRead        atomic.Int64       // UnixNano of the last demand read
+	playPaused      atomic.Bool        // true while viewer playback is paused
+	playPauseCancel context.CancelFunc // cancels in-flight play-ahead batch/run on pause; protected by mu
+	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
+	playRunning     bool               // protected by mu
 
 	meter      deliveryMeter // network delivery for this source (delivery.go)
 	throughput playbackThroughput
@@ -219,6 +222,18 @@ func (a *archiveVolumesSource) ArchiveVolumes() ([]core.MediaSource, string, str
 	return out, a.format, a.member
 }
 
+func (a *archiveVolumesSource) SetPlaybackPaused(paused bool) {
+	for _, v := range a.vols {
+		v.SetPlaybackPaused(paused)
+	}
+}
+
+func (a *archiveVolumesSource) ReleasePausedBuffers() {
+	for _, v := range a.vols {
+		v.ReleasePausedBuffers()
+	}
+}
+
 func (a *archiveVolumesSource) Close() error {
 	var first error
 	a.closeOnce.Do(func() {
@@ -298,7 +313,7 @@ func (s *source) BufferedAhead() int64 {
 // ReadAtPrefetchContext reads without speculative read-ahead and yields to
 // live playback by assigning missing articles interruptible background priority.
 func (s *source) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
-	if core.IsSubtitleWindowRead(ctx) {
+	if core.IsEncoderWarm(ctx) || core.IsSubtitleWindowRead(ctx) {
 		// These bytes are needed by a waiting viewer. Allow the exact range
 		// to use idle connections while retaining the live lane's reserve.
 		return s.readAtPriority(ctx, p, off, core.PriorityReadahead)
@@ -351,7 +366,7 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 	if rem := size - off; int64(len(want)) > rem {
 		want = want[:rem]
 	}
-	ahead = ahead && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) && !s.isTailProbe(off, int64(len(want)), size)
+	ahead = ahead && !core.EncoderWarmPending(parent) && !core.IsPlaybackProbe(parent) && core.UsenetReadAheadAllowed(parent) && !s.isTailProbe(off, int64(len(want)), size)
 	var cur *cursor
 	var afterJump bool
 	if ahead {
@@ -387,6 +402,9 @@ func (s *source) readAtOpts(parent context.Context, p []byte, off int64, ahead b
 			err = fmt.Errorf("%w: %w", core.ErrReleaseRejected, err)
 		}
 		return n, err
+	}
+	if s.reportResolvedLayout != nil && !s.plan.hasRARGap() {
+		s.reportResolvedLayout()
 	}
 	if cb := s.e.opts.OnHealthy; cb != nil && prio == core.PriorityLive && n > 0 && s.rel.liveArticles.Load() > s.liveStart && !core.IsBackgroundCheck(parent) {
 		s.healthyOnce.Do(func() {
@@ -475,7 +493,10 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 			// headers are checked; they are usually right. The read below
 			// joins the same flights, so these waiters are canceled and
 			// joined before returning, and never enter repair themselves.
-			stop := speculate(ctx, e, rel, p, pcs, prio, fo)
+			stop := func() {}
+			if !p.uniformRAR {
+				stop = speculate(ctx, e, rel, p, pcs, prio, fo)
+			}
 			err := p.ensure(ctx, v, unverified)
 			next := p.layout()
 			if err != nil || next == nil || next.version != lay.version {
@@ -486,6 +507,9 @@ func readPlan(ctx context.Context, e *Engine, rel *release, p *plan, buf []byte,
 				continue
 			}
 			defer stop()
+		}
+		if p.layout() != lay {
+			continue
 		}
 		var n int
 		for _, pc := range pcs {
@@ -830,8 +854,11 @@ func (s *source) growAllPlayingWindows() {
 // kickReadAhead coalesces wakeups into one source-local scheduler. Workers add
 // its reference before dropping their own, so Close/Wait cannot miss a refill.
 func (s *source) kickReadAhead() {
+	if s.playPaused.Load() {
+		return
+	}
 	s.mu.Lock()
-	if s.closed || s.ctx.Err() != nil {
+	if s.closed || s.ctx.Err() != nil || s.playPaused.Load() {
 		s.mu.Unlock()
 		return
 	}
@@ -859,7 +886,8 @@ func (s *source) pumpReadAhead() {
 	defer s.raWG.Done()
 	for {
 		s.mu.Lock()
-		if s.closed || s.ctx.Err() != nil || !s.raPending {
+		if s.closed || s.ctx.Err() != nil || !s.raPending || s.playPaused.Load() {
+			s.raPending = false
 			s.raPumping = false
 			s.mu.Unlock()
 			return
@@ -924,9 +952,12 @@ func (s *source) cursorWindow(c *cursor) (int64, int64, bool) {
 	if c == nil {
 		return 0, s.plan.size, true
 	}
+	if s.playPaused.Load() {
+		return 0, 0, false
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed || c.blocked || c.backoffBlocked {
+	if s.closed || s.playPaused.Load() || c.blocked || c.backoffBlocked {
 		return 0, 0, false
 	}
 	for _, current := range s.cursors {
@@ -963,7 +994,11 @@ func (s *source) scheduleCursor(from, to int64, c *cursor) int64 {
 		if _, limit, valid := s.cursorWindow(c); !valid || from+pc.bufOff >= limit {
 			return from + pc.bufOff
 		}
-		if !s.plan.isVerified(pc.vol) {
+		verified := s.plan.isVerified(pc.vol)
+		if s.plan.layout() != lay || (!verified && s.plan.hasRARGap()) {
+			return from + pc.bufOff
+		}
+		if !verified {
 			// A failed verification must not become a self-sustaining retry
 			// loop. Non-backoff failures wait for a new foreground demand
 			// read; provider backoff pauses read-ahead without poisoning the
@@ -1117,9 +1152,11 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 	if offset >= p.size || length <= 0 {
 		return nil
 	}
-	if length > p.size-offset {
-		length = p.size - offset
+	end := p.beforeRARGap(offset, offset+min(length, p.size-offset))
+	if end <= offset {
+		return nil
 	}
+	length = end - offset
 	fo := fetchOpts{cacheID: releaseID, noHot: e.cache != nil && releaseID != "", meter: o.meter, drain: o.drain}
 	if err := p.ensure(ctx, verifier{e: e, prio: core.PriorityPrefetch, fo: fo}, volsOf(p.fetchPieces(offset, length))); err != nil {
 		return err
