@@ -219,23 +219,21 @@ func matcherWait(err error) (unreadable, slot bool, retry time.Time) {
 }
 
 // A Debrid-Link error on the list request is the earlier reading's own: the
-// same message, classes, verdict, reason and next try. A flood the body
-// names is reported in PausedUntil.
+// same message, classes, verdict, reason and next try.
 func TestKeepObservationDebridLinkErrors(t *testing.T) {
 	type answer func() (int, string, http.Header)
 	errs := []struct {
-		name  string
-		fail  answer // nil: the request is refused by the account's own share
-		flood bool
+		name string
+		fail answer // nil: the request is refused by the account's own share
 	}{
-		{"flood", func() (int, string, http.Header) { return 503, `{"success":false,"error":"floodDetected"}`, nil }, true},
+		{"flood", func() (int, string, http.Header) { return 503, `{"success":false,"error":"floodDetected"}`, nil }},
 		{"flood with Retry-After", func() (int, string, http.Header) {
 			return 503, `{"success":false,"error":"floodDetected"}`, http.Header{"Retry-After": {"60"}}
-		}, false},
-		{"rate limit", func() (int, string, http.Header) { return 429, `{"success":false,"error":"x"}`, nil }, false},
-		{"transport", func() (int, string, http.Header) { return 0, "", nil }, false},
-		{"refused", func() (int, string, http.Header) { return 401, `{"success":false,"error":"badToken"}`, nil }, false},
-		{"share refusal", nil, false},
+		}},
+		{"rate limit", func() (int, string, http.Header) { return 429, `{"success":false,"error":"x"}`, nil }},
+		{"transport", func() (int, string, http.Header) { return 0, "", nil }},
+		{"refused", func() (int, string, http.Header) { return 401, `{"success":false,"error":"badToken"}`, nil }},
+		{"share refusal", nil},
 	}
 	for _, c := range errs {
 		t.Run(c.name, func(t *testing.T) {
@@ -272,13 +270,6 @@ func TestKeepObservationDebridLinkErrors(t *testing.T) {
 				if errors.Is(o.Err, class) != errors.Is(want, class) {
 					t.Errorf("class %v: %t", class, errors.Is(o.Err, class))
 				}
-			}
-			var paused time.Time
-			if c.flood {
-				paused = obsTime.Add(time.Hour)
-			}
-			if !o.PausedUntil.Equal(paused) {
-				t.Errorf("paused %v, want %v", o.PausedUntil, paused)
 			}
 		})
 	}
@@ -448,16 +439,14 @@ func TestKeepObservationReloadDuringReading(t *testing.T) {
 }
 
 // A reading's error is the provider path's own for every pause and limit:
-// the same message, class and retry time (or none), so the matcher's view
-// is the earlier one. What the reading knows besides is reported in
-// PausedUntil only: a breaker or auth pause's end, the documented flood
-// hour when Debrid-Link's answer body said so. Clocks are injected.
-func TestKeepObservationPausesReported(t *testing.T) {
+// the breaker's own check, the same message, class and retry time (or
+// none), so the matcher's view is the earlier one. Clocks are injected.
+func TestKeepObservationPausesAreTheProviderPaths(t *testing.T) {
 	fixed := func() time.Time { return obsTime }
-	check := func(t *testing.T, o Observation, wantErr error, retry, paused time.Time) {
+	check := func(t *testing.T, o Observation, wantErr error, retry time.Time) {
 		t.Helper()
-		if o.Err == nil || o.Err.Error() != wantErr.Error() || !core.SourceRetryAt(o.Err).Equal(retry) || !o.PausedUntil.Equal(paused) {
-			t.Errorf("err %v (retry %v), want %v (retry %v); paused %v, want %v", o.Err, core.SourceRetryAt(o.Err), wantErr, retry, o.PausedUntil, paused)
+		if o.Err == nil || o.Err.Error() != wantErr.Error() || !core.SourceRetryAt(o.Err).Equal(retry) {
+			t.Errorf("err %v (retry %v), want %v (retry %v)", o.Err, core.SourceRetryAt(o.Err), wantErr, retry)
 		}
 		if inv := o.inventory(); inv.Err != o.Err {
 			t.Errorf("view error %v", inv.Err)
@@ -474,7 +463,7 @@ func TestKeepObservationPausesReported(t *testing.T) {
 				e.state, e.until, e.lastError = state, until, "provider outage"
 				e.mu.Unlock()
 				o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-				check(t, o, e.blocked(obsTime), time.Time{}, until)
+				check(t, o, e.blocked(obsTime), time.Time{})
 				if errors.Is(o.Err, ErrAuth) != (state == "auth_failed") || requests[kind].Load() != 0 {
 					t.Errorf("class or requests: %v, %d", o.Err, requests[kind].Load())
 				}
@@ -494,12 +483,12 @@ func TestKeepObservationPausesReported(t *testing.T) {
 		e.state, e.until, e.lastError = "backoff", obsTime.Add(10*time.Minute), "provider outage"
 		e.mu.Unlock()
 		o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-		check(t, o, e.api.cooldown(), e.api.retryAt(), time.Time{})
+		check(t, o, e.api.cooldown(), e.api.retryAt())
 	})
 	for _, c := range []struct {
 		name, code string
 		header     http.Header
-		paused     bool
+		flood      bool // the body reached the provider code
 	}{
 		{"flood", "floodDetected", nil, true},
 		{"flood with Retry-After", "floodDetected", http.Header{"Retry-After": {"60"}}, false}, // the body is not read
@@ -513,13 +502,9 @@ func TestKeepObservationPausesReported(t *testing.T) {
 			dl := s.entries[0].p.(*debridLink)
 			dl.pace.now = fixed
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			var paused time.Time
-			if c.paused {
-				paused = obsTime.Add(time.Hour)
-			}
 			if !errors.Is(o.Err, ErrRateLimited) || core.SourceRetryAt(o.Err).IsZero() || !core.SourceRetryAt(o.Err).Equal(dl.pace.retryAt()) ||
-				!o.PausedUntil.Equal(paused) || (dlCode(o.Err) == "floodDetected") != c.paused {
-				t.Errorf("%v (retry %v, pacer %v), paused %v", o.Err, core.SourceRetryAt(o.Err), dl.pace.retryAt(), o.PausedUntil)
+				(dlCode(o.Err) == "floodDetected") != c.flood {
+				t.Errorf("%v (retry %v, pacer %v)", o.Err, core.SourceRetryAt(o.Err), dl.pace.retryAt())
 			}
 			if inv := o.inventory(); inv.Err != o.Err {
 				t.Errorf("view error %v", inv.Err)
@@ -528,7 +513,7 @@ func TestKeepObservationPausesReported(t *testing.T) {
 	}
 	// A bare rate limit (a 429 without Retry-After) on the providers that
 	// are not paced per call: the time is the account pacer's own default,
-	// none is invented, nothing is reported. (No listing provider's path
+	// none is invented. (No listing provider's path
 	// gives a rate limit without any time: every one passes a pacer.)
 	for _, kind := range []string{config.DebridTorBox, config.DebridOffcloud} {
 		t.Run(kind+"/bare limit", func(t *testing.T) {
@@ -541,8 +526,8 @@ func TestKeepObservationPausesReported(t *testing.T) {
 			e.api.now = fixed
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
 			retry := core.SourceRetryAt(o.Err)
-			if !errors.Is(o.Err, ErrRateLimited) || !retry.After(obsTime) || retry.After(obsTime.Add(2*time.Minute)) || !o.PausedUntil.IsZero() {
-				t.Errorf("%v (retry %v), paused %v", o.Err, retry, o.PausedUntil)
+			if !errors.Is(o.Err, ErrRateLimited) || !retry.After(obsTime) || retry.After(obsTime.Add(2*time.Minute)) {
+				t.Errorf("%v (retry %v)", o.Err, retry)
 			}
 		})
 	}
