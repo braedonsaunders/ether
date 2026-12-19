@@ -478,13 +478,14 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
-			openStarted := time.Now()
 			g, err := m.openInitialGeneration(rctx, s, res, fallback, cached)
 			if err != nil {
 				if !s.exact && !m.ownerChoiceCovers(s, res.Release.ID) && m.ctx.Err() == nil {
 					if openCtx.Err() == nil && rctx.Err() == nil && shouldRememberTransientOpenFailure(err) {
 						m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
-					} else if errors.Is(openCtx.Err(), context.DeadlineExceeded) && time.Since(openStarted) >= time.Second {
+					} else if errors.Is(openCtx.Err(), context.DeadlineExceeded) {
+						// The attempt deadline firing on this candidate is
+						// the remembering event, however long the open ran.
 						m.noteTransientAttemptFailure(s.ident.key, s.title, res, openCtx.Err())
 					}
 				}

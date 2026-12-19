@@ -1549,7 +1549,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 					}
 					res, err = m.deps.Resolver.Resolve(resolveCtx, req)
 					if err != nil && resolveCtx.Err() == nil && !id.exact && isAutoVersionSelector(id.variant) &&
-						(len(transientStaleIDs) > 0 || len(staleReleases) > 0) &&
+						len(transientStaleIDs) > 0 &&
 						(errors.Is(err, core.ErrNotAvailable) || errors.Is(err, core.ErrNoSources)) {
 						// No other candidate exists, so the transient
 						// memory must not block the only copy. Lift only
@@ -1674,10 +1674,10 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			src, finish, err := m.openSource(openCtx, session.sources, res)
 			if err != nil {
 				if ctx.Err() != nil {
-					openElapsed := time.Since(openStarted)
+					// The attempt deadline firing on this candidate is the
+					// remembering event, however long the open ran.
 					if !id.exact && !pinned && !detailOnly && !cachedMetadata &&
-						errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil && !e.openingAborted() &&
-						(openElapsed >= time.Second || openElapsed >= time.Since(wallStarted)/2) {
+						errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil && !e.openingAborted() {
 						m.noteTransientAttemptFailure(key, title, res, err)
 					}
 					return
@@ -1723,10 +1723,10 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 			generation, err := m.probeGeneration(probeCtx, session, res, src, finish, fallbackInfo, cached)
 			if err != nil {
 				if ctx.Err() != nil {
-					openElapsed := time.Since(openStarted)
+					// The attempt deadline firing on this candidate is the
+					// remembering event, however long the probe ran.
 					if !id.exact && !pinned && !detailOnly && !cachedMetadata &&
-						errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil && !e.openingAborted() &&
-						(openElapsed >= time.Second || openElapsed >= time.Since(wallStarted)/2) {
+						errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil && !e.openingAborted() {
 						m.noteTransientAttemptFailure(key, title, res, err)
 					}
 					return
@@ -2753,14 +2753,16 @@ func (m *Manager) takeWarmResolution(ctx context.Context, id identity, profile c
 			default:
 				var stalled *core.Resolution
 				var stalledTitle *core.Title
+				// The joining attempt's deadline expiring while this
+				// candidate is still opening is the remembering event.
+				// Requiring a wall-clock share of the warm entry's life
+				// made the note depend on scheduling, so a press that
+				// timed out on a tap could repeat the same stall.
 				if m.ctx.Err() == nil && (ctx.Err() == nil || errors.Is(ctx.Err(), context.DeadlineExceeded)) &&
-					!warmID.exact && e.opening != nil && !e.openingPinned && !e.openingStarted.IsZero() {
-					openElapsed := time.Since(e.openingStarted)
-					if openElapsed >= time.Second || (!e.wallStarted.IsZero() && openElapsed >= time.Since(e.wallStarted)/2) {
-						cand := *e.opening
-						stalled = &cand
-						stalledTitle = e.openingTitle
-					}
+					!warmID.exact && e.opening != nil && !e.openingPinned {
+					cand := *e.opening
+					stalled = &cand
+					stalledTitle = e.openingTitle
 				}
 				if (ctx.Err() == nil || stalled != nil) && m.warm[warmID] == e {
 					m.removeWarmLocked(warmID)

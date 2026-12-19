@@ -91,10 +91,15 @@ func TestAttemptDeadlineRemembersStalledCandidateForNextPress(t *testing.T) {
 		t.Fatal("second press Resolve excludeReleases was empty, want content identity")
 	}
 
-	// After slowSourceTTL expires, "slow" becomes eligible again.
+	// After slowSourceTTL expires, "slow" becomes eligible again. Press as a
+	// different viewer: the owner's own press would legitimately continue
+	// the copy that just played ("repost") through the last-played and warm
+	// reuse paths, which are not what this cooldown governs. A fresh viewer
+	// has no remembered source, so the press resolves afresh and proves the
+	// expired transient entry no longer excludes "slow".
 	delayed.block.Store(false)
 	h.clock.Advance(slowSourceTTL)
-	ps3, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps)
+	ps3, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), friend, movieKey, caps)
 	if err != nil {
 		t.Fatalf("third press after cooldown failed: %v", err)
 	}
@@ -102,6 +107,13 @@ func TestAttemptDeadlineRemembersStalledCandidateForNextPress(t *testing.T) {
 		t.Fatalf("third press after cooldown selected %q, want slow", ps3.Resolution.Release.ID)
 	}
 	h.m.Stop(ps3.ID)
+
+	h.resolver.mu.Lock()
+	thirdExcludes := slices.Clone(h.resolver.excludes[len(h.resolver.excludes)-1])
+	h.resolver.mu.Unlock()
+	if slices.Contains(thirdExcludes, "slow") {
+		t.Fatalf("third press Resolve excludes = %v, want slow eligible after cooldown", thirdExcludes)
+	}
 }
 
 func TestSoleCopyTransientTimeoutStillPlayableOnNextPress(t *testing.T) {
@@ -135,6 +147,55 @@ func TestSoleCopyTransientTimeoutStillPlayableOnNextPress(t *testing.T) {
 		t.Fatalf("second press selected %q, want only", ps.Resolution.Release.ID)
 	}
 	h.m.Stop(ps.ID)
+}
+
+// An Auto press that times out on a copy must not convert the viewer's
+// later explicit pick of that same copy into Auto: transient attempt memory
+// steers automatic choices only, never a pick the viewer made.
+func TestTransientTimeoutDoesNotLatchExplicitPick(t *testing.T) {
+	var delayed *delayedOpenEngine
+	h := newHarness(t,
+		[]*fakeRelease{
+			mkv("slow", 200_000, time.Minute),
+			mkv("healthy", 200_000, time.Minute),
+		},
+		[]string{"slow", "healthy"},
+		func(h *harness, o *Options) {
+			o.PrepareTimeout = 100 * time.Millisecond
+			delayed = &delayedOpenEngine{Engine: h.engine, blockID: "slow"}
+			delayed.block.Store(true)
+			h.testEngine = delayed
+		},
+	)
+
+	caps := defaultCaps("shield-explicit-pick")
+	caps.Protocol = "plex"
+
+	// Auto press: "slow" stalls in Open until the attempt deadline, which
+	// records the transient memory.
+	if ps, err := h.m.Prepare(core.WithExplicitPlay(t.Context()), owner, movieKey, caps); ps != nil || !errors.Is(err, core.ErrPlaybackSourceTimeout) {
+		t.Fatalf("auto press = (%+v, %v), want ErrPlaybackSourceTimeout", ps, err)
+	}
+
+	// The viewer opens the version menu and picks the stalled copy. The copy
+	// answers now, and the pick must play it instead of silently becoming
+	// Auto (which would exclude "slow" and play "healthy").
+	delayed.block.Store(false)
+	ps, err := h.m.PrepareVariant(core.WithExplicitPlay(t.Context()), owner, movieKey, caps, "slow")
+	if err != nil {
+		t.Fatalf("explicit pick after auto timeout failed: %v", err)
+	}
+	if ps.Resolution.Release.ID != "slow" {
+		t.Fatalf("explicit pick selected %q, want slow (transient memory latched the pick to Auto)", ps.Resolution.Release.ID)
+	}
+	h.m.Stop(ps.ID)
+
+	h.resolver.mu.Lock()
+	prefers := slices.Clone(h.resolver.prefers)
+	h.resolver.mu.Unlock()
+	if !slices.Contains(prefers, "slow") {
+		t.Fatalf("Resolve prefers = %v, want the explicit pick slow to reach the resolver", prefers)
+	}
 }
 
 func TestTimedOutPlexTapRemembersCandidateForPlay(t *testing.T) {

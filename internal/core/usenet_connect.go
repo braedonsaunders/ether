@@ -21,6 +21,14 @@ type usenetConnect struct {
 // deadlines measure release inspection (STAT/BODY) rather than TCP, TLS,
 // greeting, and AUTHINFO handshakes. If ctx already carries a tracker, it is
 // preserved.
+//
+// The tracker is deliberately one union clock per Resolve context, not one
+// per candidate: "connection setup" also covers cold-pool semaphore waits
+// while no connection is established yet, so candidate A's dials pause
+// candidate B's health deadline even while B is slowly STAT-ing on a warm
+// socket, and health-check elapsed logs include those sibling pauses. That
+// stays bounded because every dial keeps its own DialTimeout and the parent
+// attempt context still bounds the whole check.
 func WithUsenetConnectWait(ctx context.Context) context.Context {
 	if ctx.Value(usenetConnectKey{}) != nil {
 		return ctx

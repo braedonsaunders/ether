@@ -1269,13 +1269,13 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 			variantID := id
 			variantID.variant, variantID.exact = picked, exact
 			if prep := m.byIdent[variantID]; prep != nil && matchesOffer(prep) {
-				stale := !exact && m.preferenceStaleLocked(key, picked, m.now())
+				stale := !exact && m.pickedPreferenceStaleLocked(key, picked, m.now())
 				if fits(prep, picked) || (stale && prep.prefer == picked && fits(prep, "")) {
 					promotedReplaced = m.promotePreparedLocked(id, variantID, prep, caps.Protocol != "plex")
 				}
 			}
 		}
-		if prefer != "" && !exact && m.preferenceStaleLocked(key, prefer, m.now()) {
+		if prefer != "" && !exact && m.pickedPreferenceStaleLocked(key, prefer, m.now()) {
 			entry := m.stalePrefers[stalePreferKey{key, prefer}]
 			latchedPick := prefer
 			retry := entry.ttl - m.now().Sub(entry.at)

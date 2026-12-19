@@ -108,6 +108,19 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 	return true
 }
 
+// pickedPreferenceStaleLocked is preferenceStaleLocked for the prepare latch
+// that converts a viewer's non-exact pick into the automatic choice. Entries
+// recorded from transient attempt failures (an Auto press or a tap prewarm
+// the viewer never picked) must never latch a pick the viewer made: transient
+// memory only steers automatic choices through the exclusion lists. The
+// caller holds m.mu.
+func (m *Manager) pickedPreferenceStaleLocked(key core.RatingKey, release string, now time.Time) bool {
+	if entry, ok := m.stalePrefers[stalePreferKey{key, release}]; ok && entry.transientAttempt && now.Sub(entry.at) < entry.ttl {
+		return false
+	}
+	return m.preferenceStaleLocked(key, release, now)
+}
+
 // isReleaseStale reports whether a concrete release for key is inside the
 // stale-pick window.
 func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {

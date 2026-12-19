@@ -1098,7 +1098,6 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 			rt.tryingPreferred(res.PreferenceUsed)
 		}
 		finishOpen := m.velaSelectionStage(ctx, s, "open_and_probe")
-		openAttemptStarted := time.Now()
 		attemptOpenCtx := openCtx
 		cancelOpen := func() {}
 		if auto && !pinned && !fromResume && s.offlineOriginal == nil && boundedStartup(ctx, s.caps) && res.UnverifiedPlaybackFallback && !res.HealthVerified {
@@ -1266,8 +1265,11 @@ func (m *Manager) selectInitialSource(ctx context.Context, s *session, profile c
 		if ctx.Err() != nil {
 			if !s.exact && errors.Is(ctx.Err(), context.DeadlineExceeded) && m.ctx.Err() == nil {
 				m.log.Warn("release failed to open", "session", s.id, "release", res.Release.Name, "err", err)
-				openElapsed := time.Since(openAttemptStarted)
-				if !pinned && (openElapsed >= time.Second || openElapsed >= time.Since(selectionStarted)/2) {
+				// The attempt deadline firing on this candidate is the event
+				// that remembers it; no wall-clock share of the attempt is
+				// required, so scheduling cannot make the next press repeat
+				// the same stall.
+				if !pinned {
 					m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
 				}
 				if fallbackGen != nil {
