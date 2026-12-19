@@ -162,6 +162,12 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 				return &out, nil
 			}
 		}
+		if !ok {
+			return nil, core.ErrNotFound
+		}
+		if _, err := mapper.ProviderSeasonNumber(ctx, key, core.MetadataTMDB); err != nil {
+			return nil, err
+		}
 		return c.traktSeason(ctx, t)
 	}
 	if key.Kind() == core.KindEpisode {
@@ -429,6 +435,9 @@ func (c *Client) RemoveRating(ctx context.Context, userID int64, key core.Rating
 	if !isRatableTraktKey(key) {
 		return nil
 	}
+	if key.Kind() == core.KindSeason {
+		return c.recordSeasonRating(ctx, userID, key, 0, c.now())
+	}
 	return c.sync(ctx, userID, "/sync/ratings/remove", key, nil)
 }
 
@@ -444,6 +453,9 @@ func (c *Client) AddRating(ctx context.Context, userID int64, key core.RatingKey
 	if r > 10 {
 		r = 10
 	}
+	if key.Kind() == core.KindSeason {
+		return c.recordSeasonRating(ctx, userID, key, float64(r), c.now())
+	}
 	return c.sync(ctx, userID, "/sync/ratings", key, map[string]any{"rating": r})
 }
 
@@ -453,7 +465,7 @@ func (c *Client) sync(ctx context.Context, userID int64, path string, key core.R
 	}
 	t, err := c.titleFor(ctx, key)
 	if err != nil {
-		return err
+		return nil
 	}
 	kind, item := payloadFor(t)
 	body := syncBody(kind, item, extra)

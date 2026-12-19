@@ -2489,18 +2489,6 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		}
 		epChild := epFilter
 		epFilter.ChildVisibility = &epChild
-		if ordered, ok := s.catalog().(interface {
-			CanonicalOnDeckPaging(context.Context, int64, frontend.Filter) (bool, error)
-		}); ok && episodeAllowed {
-			canonical, err := ordered.CanonicalOnDeckPaging(ctx, pr.User.ID, epFilter)
-			if err != nil {
-				s.writeErr(w, r, err)
-				return
-			}
-			if !canonical {
-				goto sharedSuccessors
-			}
-		}
 		filter.ChildVisibility = &epChild
 		filter.MovieFilter = &movieFilter
 		filter.EpisodeFilter = &epFilter
@@ -2539,7 +2527,6 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 		s.write(w, r, mc)
 		return
 	}
-sharedSuccessors:
 	items, state := s.continueExperience(pr).Row(ctx, pr.User, "", 200)
 	if r.URL.Path == "/hubs/home/onDeck" {
 		episodes := items[:0]

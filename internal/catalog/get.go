@@ -1023,28 +1023,46 @@ func (c *Catalog) loadEpisodeExternalIDs(ctx context.Context, key core.RatingKey
 	// A season refresh that just failed will fail these too; do not fan that
 	// wait out across every episode in a list.
 	refreshKey := "episode-ids:" + strconv.FormatUint(uint64(key), 10)
-	if c.TMDBConfigured() && st.t.IDs.IMDB == "" && !c.refreshMissed(seasonRefreshKey(key.TMDB(), key.Season())) && !c.refreshing(seasonRefreshKey(key.TMDB(), key.Season())) && !c.refreshMissed(refreshKey) {
-		stored := st.t
+	if c.TMDBConfigured() && st.t.IDs.TMDB > 0 && (st.t.IDs.IMDB == "" || st.t.IDs.TVDB == 0) && !c.refreshMissed(refreshKey) {
+		showID, episodeID := st.t.ShowIDs.TMDB, st.t.IDs.TMDB
+		if showID == 0 && !st.t.ShowKey.Allocated() {
+			showID = st.t.ShowKey.TMDB()
+		}
+		if showID <= 0 {
+			return &st.t
+		}
 		fetch := func(ctx context.Context) error {
-			ext, err := c.tmdb().EpisodeExternalIDs(ctx, key.TMDB(), key.Season(), key.Episode())
+			number, err := c.ProviderEpisodeNumber(ctx, st.t.ShowKey, key, core.MetadataTMDB)
+			if err != nil {
+				c.noteRefreshMiss(refreshKey, err)
+				return err
+			}
+			season := seasonRefreshKey(showID, number.Season)
+			if c.refreshMissed(season) || c.refreshing(season) {
+				return nil
+			}
+			ext, err := c.tmdb().EpisodeExternalIDs(ctx, showID, number.Season, number.Episode)
 			if err != nil {
 				return err
 			}
-			if ext == nil || (ext.IMDBID == "" && ext.TVDBID == 0) {
+			if ext == nil || ext.ID != episodeID || (ext.IMDBID == "" && ext.TVDBID == 0) {
 				c.noteRefreshMiss(refreshKey, core.ErrNotFound)
 				return nil
 			}
-			t := stored
-			t.IDs.IMDB = ext.IMDBID
-			if ext.TVDBID != 0 {
-				t.IDs.TVDB = ext.TVDBID
+			// The provider call can race a publication. Update only identity
+			// fields on the row still bound to the verified TMDB episode.
+			err = c.runWriteChunkWithOptions(ctx, nil, func(ctx context.Context, tx *sql.Tx) error {
+				_, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET
+ imdb=CASE WHEN ?<>'' THEN ? ELSE imdb END,tvdb=CASE WHEN ?<>0 THEN ? ELSE tvdb END
+ WHERE key=? AND type='episode' AND show_key=? AND tmdb_id=?`,
+					ext.IMDBID, ext.IMDBID, ext.TVDBID, ext.TVDBID, key, st.t.ShowKey, episodeID)
+				return err
+			})
+			if err == nil {
+				c.noteRefreshMiss(refreshKey, core.ErrNotFound)
+				c.writeGen.Add(1)
 			}
-			// Nil facets so the upsert keeps the stored rows. Keywords
-			// especially: the loaded episode carries its show's (inherited
-			// on read), which must not be saved as the episode's own.
-			t.Cast, t.Directors, t.Writers, t.Crew = nil, nil, nil, nil
-			t.Genres, t.Studios, t.Countries, t.Keywords, t.AlternativeTitles = nil, nil, nil, nil, nil
-			return c.upsert(ctx, t, upsertOpts{detail: true})
+			return err
 		}
 		if c.hydrate(ctx, refreshKey, hydrateWait, fetch) == nil {
 			if st2, err := c.loadByKey(ctx, key); err == nil {

@@ -929,22 +929,21 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 	}
 	if a.collections != nil {
-		deps.WatchOrderEdge = func(ctx context.Context, from core.RatingKey) (core.RatingKey, bool, error) {
-			next, handled, err := a.collections.WatchOrderSuccessor(ctx, from)
+		deps.WatchOrderChain = func(ctx context.Context, from core.RatingKey, limit int) ([]core.RatingKey, bool, error) {
+			chain, handled, err := a.collections.WatchOrderChain(ctx, from, limit)
 			if err != nil || !handled {
-				return next, handled, err
+				return nil, handled, err
 			}
-			active, err := a.catalog.PublishedEpisodes(ctx, from, next)
+			active, err := a.catalog.PublishedEpisodes(ctx, chain...)
 			if err != nil {
-				return 0, false, err
+				return nil, false, err
 			}
-			if from.Kind() == core.KindEpisode && !from.IsPluginKey() && !active[from] {
-				return 0, false, nil
+			for i, key := range chain {
+				if key.Kind() == core.KindEpisode && !key.IsPluginKey() && !active[key] {
+					return chain[:i], i != 0, nil
+				}
 			}
-			if next.Kind() == core.KindEpisode && !next.IsPluginKey() && !active[next] {
-				return 0, true, nil
-			}
-			return next, true, nil
+			return chain, true, nil
 		}
 		deps.WatchOrderAvailable = (surfaceEditions{app: a}).Available
 	}

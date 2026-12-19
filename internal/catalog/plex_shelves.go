@@ -99,33 +99,18 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 	return c.OnDeckPageSince(ctx, uid, offset, limit, f, episodesOnly, time.Time{})
 }
 
-// CanonicalOnDeckPaging checks only this viewer's eligible watched episodes,
-// never the global manifest inventory.
-func (c *Catalog) CanonicalOnDeckPaging(ctx context.Context, viewer int64, episode core.Filter) (bool, error) {
-	if !c.canProjectAlternateOrders() {
-		return true, nil
+// deckNumber reads the selected published order by stable membership. A
+// missing alternate member has no position in that order.
+func (c *Catalog) deckNumber(alias, field string, projected bool) string {
+	raw := alias + "." + field
+	if !projected {
+		return raw
 	}
-	episode.Type = core.TypeEpisode
-	episode = c.viewerPaging(ctx, episode)
-	// A retired episode can still anchor a visible show. Test the scope
-	// of the parent, not admission of that specific child into today's order.
-	show, _ := splitStoredFilter(episode, core.KindEpisode)
-	where, args, err := c.browseWhere(show)
-	if err != nil {
-		return false, err
-	}
-	visibility, visibilityArgs := c.childVisibilityConds(episode.ChildVisibility)
-	if len(visibility) != 0 {
-		where += " AND " + strings.Join(visibility, " AND ")
-		args = append(args, visibilityArgs...)
-	}
-	var alternate bool
-	err = c.db.QueryRowContext(ctx, `SELECT EXISTS(
- SELECT 1 FROM state_watch w CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
- WHERE w.user_id=? AND (w.view_offset_ns>0 OR w.view_count>0)
- AND e.key=w.rating_key AND e.type='episode' AND e.adult=0 AND t.key=e.show_key AND (`+where+`)
- AND EXISTS (`+c.alternateOrderSQL("e.show_key")+`))`, append([]any{viewer}, args...)...).Scan(&alternate)
-	return !alternate, err
+	selected := c.alternateOrderSQL(alias + ".show_key")
+	return `(CASE WHEN EXISTS(` + selected + `) THEN (SELECT n.` + field + `
+ FROM (` + selected + `) chosen JOIN catalog_order_episodes n
+ ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind
+ WHERE n.episode_key=` + alias + `.key) ELSE ` + raw + ` END)`
 }
 
 // OnDeckPageSince is PlexOnDeckPage within a window (PMS's
@@ -160,6 +145,12 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	if err != nil {
 		return core.WatchPage{}, err
 	}
+	projected := c.canProjectAlternateOrders() && f.Type != core.TypeMovie
+	season, number := c.deckNumber("e", "season", projected), c.deckNumber("e", "episode", projected)
+	if projected && episode.HideSpecialsInIndex {
+		ew = strings.ReplaceAll(ew, `e.season<>0 AND LOWER(TRIM(e.season_title))<>'specials'`,
+			`(CASE WHEN EXISTS(`+c.alternateOrderSQL("e.show_key")+`) THEN `+season+`<>0 ELSE e.season<>0 AND LOWER(TRIM(e.season_title))<>'specials' END)`)
+	}
 	// The viewer's watch rows are partitioned by entity: a movie is its own
 	// key, an episode belongs to its show.
 	entityOf := `COALESCE((SELECT NULLIF(parent.show_key,0) FROM catalog_titles parent WHERE parent.key=w.rating_key),` + store.LegacyWatchEntitySQL("w.rating_key") + `)`
@@ -172,7 +163,10 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	visibleArgs := append(append([]any{}, ma...), ea...)
 	var active string
 	var args []any
-	if since.IsZero() {
+	if since.IsZero() || projected {
+		// In mixed layouts the viewer's dated anchors are qualified against
+		// their chosen episode's published date and position below. The
+		// canonical packed-key premiere index cannot rule them out.
 		active = `WITH active AS (
  SELECT w.*,` + entityOf + ` AS entity FROM state_watch w WHERE w.user_id=? AND ` + watchable + ` AND ` + visible + `
 )`
@@ -207,6 +201,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 		args = append([]any{uid, since.UnixNano(), since.Unix(), since.Unix(), since.UnixNano(), uid, uid, since.UnixNano()}, visibleArgs...)
 	}
 	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
+	air := c.selectedEpisodeAirSQL("e")
 	rest := `, ranked AS (
  SELECT active.*,(` + resumable + `) AS resumable,
  ROW_NUMBER() OVER(PARTITION BY entity ORDER BY CASE WHEN ` + resumable + ` THEN 0 ELSE 1 END,last_viewed_at DESC,
@@ -216,11 +211,11 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 ), chosen AS MATERIALIZED (
  SELECT CASE WHEN entity<2000000000000000 OR resumable THEN rating_key ELSE (
  SELECT e.key FROM catalog_titles anchor CROSS JOIN catalog_titles e CROSS JOIN catalog_titles t
- WHERE anchor.key=ranked.rating_key AND t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND e.season>0 AND e.episode>0
- AND (e.season,e.episode)>(anchor.season,anchor.episode)
- AND (e.release_known=0 OR e.released_ts<=?)
+ WHERE anchor.key=ranked.rating_key AND t.key=e.show_key AND e.show_key=ranked.entity AND e.type='episode' AND ` + season + `>0 AND ` + number + `>0
+ AND (` + season + `,` + number + `)>(` + c.deckNumber("anchor", "season", projected) + `,` + c.deckNumber("anchor", "episode", projected) + `)
+ AND (` + air + ` IS NULL OR ` + air + `<=?)
  AND NOT EXISTS(SELECT 1 FROM state_watch watched WHERE watched.user_id=? AND watched.rating_key=e.key AND ` + continueFinishedSQL("watched") + `)
- AND /*nextVisible*/ ORDER BY e.season,e.episode,e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
+ AND /*nextVisible*/ ORDER BY ` + season + `,` + number + `,e.key LIMIT 1) END AS key,last_viewed_at AS stamp,updated_at AS updated,entity,latest
  FROM ranked WHERE n=1 AND (entity>=2000000000000000 OR resumable)
  AND NOT EXISTS(SELECT 1 FROM state_continue_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)
  AND NOT EXISTS(SELECT 1 FROM personalize_discovery_hidden hidden WHERE hidden.user_id=? AND hidden.item_key=ranked.entity)
@@ -239,7 +234,9 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 		// probed by key only for rows outside the window.
 		head += `, windowed AS MATERIALIZED (
  SELECT chosen.* FROM chosen WHERE chosen.latest>=? OR chosen.latest<=0
- OR EXISTS(SELECT 1 FROM catalog_titles p WHERE p.key=chosen.key AND p.type='episode' AND p.episode=1 AND p.season>1 AND p.released_ts>=? LIMIT 1 OFFSET 0)
+ OR EXISTS(SELECT 1 FROM catalog_titles p WHERE p.key=chosen.key AND p.type='episode'
+ AND ` + c.deckNumber("p", "episode", projected) + `=1 AND ` + c.deckNumber("p", "season", projected) + `>1
+ AND ` + c.selectedEpisodeAirSQL("p") + `>=? LIMIT 1 OFFSET 0)
 )`
 		args = append(args, since.UnixNano(), since.Unix())
 		deck = "windowed"
@@ -312,7 +309,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	var rows []core.Title
 	if len(keys) > 0 {
 		member, args := c.jsonHydrationKeys(keys)
-		rows, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE t.key IN (`+member+`)`, args...)
+		rows, err = c.queryPagedTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE t.key IN (`+member+`)`, args...)
 		slices.SortFunc(rows, func(a, b core.Title) int { return at[a.Key] - at[b.Key] })
 	}
 	return core.WatchPage{Page: core.Page{Items: rows, Total: total}, Anchors: anchors}, err

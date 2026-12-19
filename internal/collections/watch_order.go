@@ -134,6 +134,51 @@ WHERE w.title_key=? ORDER BY w.spec_id LIMIT 1`, key.String()).Scan(&next, &repe
 	return 0, true, nil
 }
 
+// WatchOrderChain follows the existing indexed edges for a single request.
+// The recursive lookup keeps the oldest-list rule at every handoff and
+// stops on a cycle without scanning the collection catalogue.
+func (s *Service) WatchOrderChain(ctx context.Context, key core.RatingKey, limit int) ([]core.RatingKey, bool, error) {
+	// Older specs with a repeated adjacent title still use the first
+	// subsequent distinct item of that spec, just like the single lookup.
+	duplicates := `SELECT n.value FROM json_each(s.spec_json,'$.sources[0].keys') n
+ WHERE n.key>(SELECT MIN(a.key) FROM json_each(s.spec_json,'$.sources[0].keys') a WHERE a.value=w.title_key)
+ AND n.value<>w.title_key ORDER BY n.key LIMIT 1`
+	if store.DialectOf(s.db) == store.Postgres {
+		duplicates = `SELECT n.value FROM jsonb_array_elements_text(s.spec_json::jsonb #> '{sources,0,keys}') WITH ORDINALITY n(value,pos)
+ WHERE n.pos>(SELECT MIN(a.pos) FROM jsonb_array_elements_text(s.spec_json::jsonb #> '{sources,0,keys}') WITH ORDINALITY a(value,pos) WHERE a.value=w.title_key)
+ AND n.value<>w.title_key ORDER BY n.pos LIMIT 1`
+	}
+	next := `CASE WHEN w.next_key=w.title_key THEN (` + duplicates + `) ELSE w.next_key END`
+	rows, err := s.db.QueryContext(ctx, `WITH RECURSIVE chain(title_key,depth,seen) AS (
+ SELECT w.title_key,0,'|'||w.title_key||'|' FROM collections_watch_order w
+ WHERE w.title_key=? AND w.spec_id=(SELECT MIN(owner.spec_id) FROM collections_watch_order owner WHERE owner.title_key=w.title_key)
+ UNION ALL
+ SELECT `+next+`,c.depth+1,c.seen||(`+next+`)||'|'
+ FROM chain c JOIN collections_watch_order w ON w.title_key=c.title_key
+ JOIN collections_specs s ON s.id=w.spec_id
+ WHERE w.spec_id=(SELECT MIN(owner.spec_id) FROM collections_watch_order owner WHERE owner.title_key=c.title_key)
+ AND c.depth<? AND (`+next+`) IS NOT NULL AND c.seen NOT LIKE '%|'||(`+next+`)||'|%'
+ ) SELECT title_key FROM chain ORDER BY depth`, key.String(), limit)
+	if err != nil {
+		s.warnWatchOrderQuery(ctx, err)
+		return nil, false, err
+	}
+	defer rows.Close()
+	var chain []core.RatingKey
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			return nil, false, err
+		}
+		k, err := core.ParseRatingKey(raw)
+		if err != nil {
+			return nil, false, err
+		}
+		chain = append(chain, k)
+	}
+	return chain, len(chain) != 0, rows.Err()
+}
+
 // Driver messages can contain request-specific details. Deduplicate by the
 // driver code (or the underlying error type) instead of by message.
 func (s *Service) warnWatchOrderQuery(ctx context.Context, err error) {

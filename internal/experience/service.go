@@ -56,6 +56,7 @@ type ServiceDeps struct {
 	ResolveTitleAlias    func(context.Context, core.RatingKey) (core.RatingKey, error)
 	CollectionLayout     CollectionLayoutDesigner
 	WatchOrderEdge       func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
+	WatchOrderChain      func(context.Context, core.RatingKey, int) ([]core.RatingKey, bool, error)
 	WatchOrderAvailable  func(context.Context, core.RatingKey) (bool, bool)
 	// ActivityScopeTitles reads bounded history candidates before library admission.
 	ActivityScopeTitles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)

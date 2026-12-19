@@ -60,7 +60,7 @@ func (c *Client) traktSeason(ctx context.Context, title *core.Title) (*core.Titl
 		Number int      `json:"number"`
 		IDs    traktIDs `json:"ids"`
 	}
-	if err := c.seasonLookup(ctx, fmt.Sprintf("/shows/%d/seasons?extended=full", show), &seasons); err != nil {
+	if err := c.seasonLookup(ctx, fmt.Sprintf("/shows/%d/seasons?extended=full&specials=true", show), &seasons); err != nil {
 		return nil, err
 	}
 	var found *core.Title

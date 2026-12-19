@@ -613,16 +613,13 @@ func (s *Server) pqParam(w http.ResponseWriter, r *http.Request) (int64, *fronte
 // Replace the queue tail at the first curated item. The queue remains
 // bounded and a cycle across overlapping collections cannot repeat a title.
 func (s *Server) watchOrderQueue(ctx context.Context, pr *Request, keys []frontend.RatingKey, start int) []frontend.RatingKey {
-	next, handled := frontend.WatchOrderNext(ctx, s.exp(), pr.User, keys[start], pr.MixedNextUp)
+	handoffs, handled := frontend.WatchOrderHandoffs(ctx, s.exp(), pr.User, keys[start], pr.MixedNextUp, maxWatchOrderQueueItems-1)
 	if !handled {
 		return keys
 	}
 	keys = keys[:start+1]
-	seen := map[frontend.RatingKey]bool{keys[start]: true}
-	for next != nil && len(keys)-start < maxWatchOrderQueueItems && !seen[next.Key] {
-		seen[next.Key] = true
+	for _, next := range handoffs {
 		keys = append(keys, next.Key)
-		next, _ = frontend.WatchOrderNext(ctx, s.exp(), pr.User, next.Key, pr.MixedNextUp)
 	}
 	return keys
 }

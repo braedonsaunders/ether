@@ -149,14 +149,18 @@ func loadSeriesNextUp(ctx context.Context, exp Experience, viewer *Viewer, devic
 		return next, nil
 	}
 	last := selection.completed.Key
-	successor, handled := WatchOrderNext(ctx, exp, viewer, last, mixed)
+	handoffs, handled := WatchOrderHandoffs(ctx, exp, viewer, last, mixed, 2)
 	if !handled {
 		return next, nil
 	}
-	if successor != nil && successor.Type == TypeEpisode && successor.Season == 0 {
+	if len(handoffs) == 0 {
+		return nil, nil
+	}
+	successor := &handoffs[0]
+	if successor.Type == TypeEpisode && successor.Season == 0 {
 		return next, nil
 	}
-	if successor == nil || successor.Type != TypeMovie {
+	if successor.Type != TypeMovie {
 		return successor, nil
 	}
 	filmState, err := exp.UserData(ctx, viewer, []RatingKey{successor.Key})
@@ -165,8 +169,11 @@ func loadSeriesNextUp(ctx context.Context, exp Experience, viewer *Viewer, devic
 	}
 	film := filmState[successor.Key]
 	if film.ContinueFinished() && !film.LastViewedAt.Before(selection.completedState.LastViewedAt) {
-		following, _ := WatchOrderNext(ctx, exp, viewer, successor.Key, mixed)
-		if following != nil && following.Type == TypeEpisode && following.Season == 0 {
+		if len(handoffs) < 2 {
+			return nil, nil
+		}
+		following := &handoffs[1]
+		if following.Type == TypeEpisode && following.Season == 0 {
 			return next, nil
 		}
 		return following, nil
