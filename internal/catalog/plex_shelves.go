@@ -99,6 +99,12 @@ func (c *Catalog) PlexOnDeckPage(ctx context.Context, uid int64, offset, limit i
 	return c.OnDeckPageSince(ctx, uid, offset, limit, f, episodesOnly, time.Time{})
 }
 
+// CanonicalOnDeckPaging reports when the packed-key SQL below represents
+// the catalogue's ordering. Otherwise Plex uses the shared successor walk.
+func (c *Catalog) CanonicalOnDeckPaging() bool {
+	return !c.canProjectAlternateOrders()
+}
+
 // OnDeckPageSince is PlexOnDeckPage within a window (PMS's
 // OnDeckWindow): a show or movie last watched before since is left out,
 // except a season premiere (episode 1 of a season after the first) that

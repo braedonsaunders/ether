@@ -30,7 +30,7 @@ func idsOf(ids core.IDs) traktIDs {
 }
 
 func isPlayableTraktKey(key core.RatingKey) bool {
-	if !key.Valid() || key.TMDB() <= 0 {
+	if !key.Valid() || !key.Allocated() && key.TMDB() <= 0 {
 		return false
 	}
 	k := key.Kind()
@@ -38,7 +38,7 @@ func isPlayableTraktKey(key core.RatingKey) bool {
 }
 
 func isRatableTraktKey(key core.RatingKey) bool {
-	if !key.Valid() || key.TMDB() <= 0 {
+	if !key.Valid() || !key.Allocated() && key.TMDB() <= 0 {
 		return false
 	}
 	k := key.Kind()
@@ -86,6 +86,11 @@ func payloadFor(t *core.Title) (kind string, payload map[string]any) {
 	}
 	switch k {
 	case core.KindEpisode:
+		if order := t.EpisodeOrder; order.Source != "" && order != (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) {
+			// Trakt's coordinates are not Ether's display order. Use the
+			// episode's verified provider identifiers instead.
+			return "episode", map[string]any{"episode": map[string]any{"ids": idsOf(t.IDs)}}
+		}
 		season, episode := t.Season, t.Episode
 		if season == 0 && episode == 0 && t.Key.Kind() == core.KindEpisode {
 			season, episode = t.Key.Season(), t.Key.Episode()
@@ -139,10 +144,26 @@ func (c *Client) titleFor(ctx context.Context, key core.RatingKey) (*core.Title,
 	if !isRatableTraktKey(key) {
 		return nil, core.ErrNotFound
 	}
+	if cat := c.episodeCatalogue(); cat != nil && key.Kind() == core.KindEpisode {
+		t, err := cat.WatchEpisodeTitle(ctx, key)
+		if err != nil {
+			return nil, err
+		}
+		if t.EpisodeOrder != (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) && t.IDs == (core.IDs{}) {
+			return nil, core.ErrNotFound
+		}
+		return t, nil
+	}
 	if c.catalog != nil {
 		if t, err := c.catalog.Get(ctx, key); err == nil && t != nil {
+			if key.Allocated() && t.IDs == (core.IDs{}) && t.ShowIDs == (core.IDs{}) {
+				return nil, core.ErrNotFound
+			}
 			return t, nil
 		}
+	}
+	if key.Allocated() {
+		return nil, core.ErrNotFound
 	}
 	// Fall back to a key-derived shell: TMDB ids are encoded in the key.
 	switch key.Kind() {
@@ -232,6 +253,13 @@ func syncBody(kind string, item map[string]any, extra map[string]any) map[string
 		// /sync/history and /sync/ratings accept episodes nested in shows/seasons.
 		show, _ := item["show"].(map[string]any)
 		ep, _ := item["episode"].(map[string]any)
+		if show == nil && ep != nil {
+			epItem := map[string]any{"ids": ep["ids"]}
+			for k, v := range extra {
+				epItem[k] = v
+			}
+			return map[string]any{"episodes": []any{epItem}}
+		}
 		if show == nil || ep == nil {
 			return nil
 		}
@@ -909,8 +937,8 @@ type historyEpisode struct {
 }
 
 // PullHistory fetches the user's Trakt history and maps it to Ether
-// history entries (via TMDB ids in the rating keys), for merging into the
-// recommendation model. Entries Trakt has no TMDB id for are skipped.
+// history entries for the recommendation model. Episode observations join
+// the show's effective layout by identity, not by a fabricated rating key.
 //
 // Results are cached (Options.CacheTTL) and served stale while refreshing.
 func (c *Client) PullHistory(ctx context.Context, userID int64, limit int) ([]core.HistoryEntry, error) {
@@ -955,8 +983,12 @@ func (c *Client) pullHistory(ctx context.Context, userID int64, limit int) ([]co
 		return out, fmt.Errorf("trakt history decode: %w", err)
 	}
 	for _, e := range eps {
-		if e.Show.IDs.TMDB != 0 {
-			out = append(out, core.HistoryEntry{UserID: userID, Key: core.EpisodeKey(e.Show.IDs.TMDB, e.Episode.Season, e.Episode.Number), ViewedAt: e.WatchedAt, Completed: true})
+		key, err := c.matchEpisode(ctx, e.Show.IDs, e.Episode.IDs, e.Episode.Season, e.Episode.Number, false)
+		if err != nil {
+			return out, err
+		}
+		if key != 0 {
+			out = append(out, core.HistoryEntry{UserID: userID, Key: key, ViewedAt: e.WatchedAt, Completed: true})
 		}
 	}
 	return out, nil

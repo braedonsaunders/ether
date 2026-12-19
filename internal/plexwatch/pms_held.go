@@ -534,13 +534,22 @@ func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetad
 	}
 	identity := heldIdentity(md, parent, parentIdentity)
 	item, cached := p.items[pmsKey]
-	if key := pmsEpisodeKey(parent, int(md.ParentIndex), int(md.Index)); key != 0 {
+	key, err := s.matchEpisode(ctx, parent, md, false)
+	if err != nil {
+		return 0, err
+	}
+	if key != 0 {
 		// Recompute coordinates from the current parent mapping before using
 		// cached external-ID matches. The cache still seeds watch sync.
 		if item.identity != identity || item.ratingKey != key {
 			s.cacheHeldItem(p, pmsKey, key, identity)
 		}
 		return key, nil
+	}
+	if _, ordered := s.catalog.(pmsEpisodeCatalogue); ordered && md.Type == "episode" && parent != 0 {
+		// Inventory doesn't hydrate missing layouts or reuse an earlier
+		// coordinate-derived match after the owner's order changes.
+		return 0, nil
 	}
 	current := cached && item.identity == identity
 	if current && item.ratingKey > 0 && s.heldYearAgrees(ctx, md, item.ratingKey) {
@@ -552,7 +561,7 @@ func (s *Servers) matchHeldMetadata(ctx context.Context, p *pmsPair, md pmsMetad
 	}
 	// Catalogue IDs can arrive after a local folder import. Recheck local
 	// identities independently of the backoff for remote lookups.
-	key, err := s.localHeldKey(ctx, md)
+	key, err = s.localHeldKey(ctx, md)
 	if err != nil {
 		return 0, err
 	}

@@ -503,7 +503,9 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 // never prevent the catalogue from publishing the requested episodes.
 func (c *Catalog) cacheReleaseCrosswalk(ctx context.Context, show *core.Title, order core.EpisodeOrder) {
 	scene := c.metadataSources.Get(core.MetadataTVDB)
-	if scheduleRefresh(ctx) || !crosswalkOrder(order) || scene == nil || !scene.Configured() {
+	// Opening one Plex season must not trigger a crosswalk fetch of every
+	// other season. Release discovery can build it on explicit use.
+	if order.Source == core.MetadataPlex || scheduleRefresh(ctx) || !crosswalkOrder(order) || scene == nil || !scene.Configured() {
 		return
 	}
 	if core.MetadataRefreshRequested(ctx) {

@@ -22,6 +22,10 @@ func (c *Client) resolveProgress(ctx context.Context, media string, item progres
 	if label == "" {
 		label = fmt.Sprintf("#%d", ids.Trakt)
 	}
+	if media == "episodes" {
+		t, err := c.progressEpisode(ctx, item, false)
+		return t, label, err
+	}
 	t, err := c.progressTitle(ctx, ids, typ)
 	return t, label, err
 }

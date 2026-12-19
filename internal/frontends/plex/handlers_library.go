@@ -2453,7 +2453,11 @@ func (s *Server) handleOnDeck(w http.ResponseWriter, r *http.Request) {
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
 	hideSpecials, seasonExceptions := vis.IndexedSeasonPolicy(ctx)
-	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
+	canonical := true
+	if ordered, ok := s.catalog().(interface{ CanonicalOnDeckPaging() bool }); ok {
+		canonical = ordered.CanonicalOnDeckPaging()
+	}
+	if paged, ok := s.catalog().(frontend.OnDeckPageCatalog); ok && canonical && pr.User != nil && !pendingVisible && !customOrder && !seasonExceptions {
 		_, size := pr.pageOf(0)
 		filter, _, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{}, "", false)
 		if err != nil {

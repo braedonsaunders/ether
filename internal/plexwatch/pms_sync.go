@@ -158,6 +158,7 @@ type pmsPair struct {
 	heldPending          []pmsHeldItemRow
 	items                map[int64]pmsCachedItem
 	heldShows            map[int64]core.RatingKey
+	matchedEpisodes      map[int64]core.RatingKey // verified during this sync pass
 
 	inCursor          int64
 	inSkip            int
@@ -849,8 +850,18 @@ func (s *Servers) readPMSReconciliation(ctx context.Context, p *pmsPair, key cor
 			if err != nil {
 				return pmsMetadata{}, false, err
 			}
-			rec.observe(md)
-			return md, true, nil
+			matches := true
+			if _, ordered := s.catalog.(pmsEpisodeCatalogue); ordered && key.Kind() == core.KindEpisode {
+				mapped, _, err := s.keyFromMetadataMode(ctx, p, md, false)
+				if err != nil {
+					return pmsMetadata{}, false, err
+				}
+				matches = mapped == key
+			}
+			if matches {
+				rec.observe(md)
+				return md, true, nil
+			}
 		}
 		if err := s.retireMatch(ctx, p, key, rec.pmsKey, true); err != nil {
 			return pmsMetadata{}, false, err
@@ -1015,13 +1026,17 @@ func (s *Servers) localTitle(ctx context.Context, key core.RatingKey) string {
 // then IMDb and TVDB. Matches and misses are cached per server; a miss is
 // stored as unmatched and retried after pmsNoMatchRetry.
 func (s *Servers) matchPMS(ctx context.Context, p *pmsPair, pmsKey int64, h pmsMetadata) (core.RatingKey, error) {
+	if key, ok := p.matchedEpisodes[pmsKey]; ok {
+		return key, nil
+	}
 	ref := strconv.FormatInt(pmsKey, 10)
 	var cached, checked int64
 	err := s.db.QueryRowContext(ctx, `SELECT rating_key,checked_at FROM plexwatch_pms_item WHERE server_id=? AND pms_key=?`, p.serverID, pmsKey).Scan(&cached, &checked)
+	_, ordered := s.catalog.(pmsEpisodeCatalogue)
 	switch {
-	case err == nil && cached > 0:
+	case err == nil && cached > 0 && (!ordered || core.RatingKey(cached).Kind() != core.KindEpisode):
 		return core.RatingKey(cached), nil
-	case err == nil && s.now().Sub(time.Unix(checked, 0)) < pmsNoMatchRetry:
+	case err == nil && cached == 0 && s.now().Sub(time.Unix(checked, 0)) < pmsNoMatchRetry:
 		return 0, nil
 	case err != nil && !errors.Is(err, sql.ErrNoRows):
 		return 0, err
@@ -1045,6 +1060,12 @@ func (s *Servers) matchPMS(ctx context.Context, p *pmsPair, pmsKey int64, h pmsM
 	if key == 0 {
 		return 0, s.noteUnmatched(ctx, p, "in", ref, md.displayTitle(), reason)
 	}
+	if ordered && md.Type == "episode" {
+		if p.matchedEpisodes == nil {
+			p.matchedEpisodes = make(map[int64]core.RatingKey)
+		}
+		p.matchedEpisodes[pmsKey] = key
+	}
 	s.clearUnmatched(ctx, p, "in", ref)
 	return key, nil
 }
@@ -1054,15 +1075,21 @@ func episodeNumbersFit(season, episode int) bool {
 }
 
 func (s *Servers) keyFromMetadata(ctx context.Context, p *pmsPair, md pmsMetadata) (core.RatingKey, string, error) {
+	return s.keyFromMetadataMode(ctx, p, md, true)
+}
+
+func (s *Servers) keyFromMetadataMode(ctx context.Context, p *pmsPair, md pmsMetadata, refresh bool) (core.RatingKey, string, error) {
 	if md.Type == "episode" {
-		season, episode := int(md.ParentIndex), int(md.Index)
-		if show := md.showKey(); show > 0 && episodeNumbersFit(season, episode) {
+		if show := md.showKey(); show > 0 {
 			sk, err := s.showKey(ctx, p, show)
 			if err != nil {
 				return 0, "", err
 			}
-			if key := pmsEpisodeKey(sk, season, episode); key != 0 {
-				return key, "", nil
+			if key, err := s.matchEpisode(ctx, sk, md, refresh); err != nil || key != 0 {
+				return key, "", err
+			}
+			if _, ordered := s.catalog.(pmsEpisodeCatalogue); ordered && sk != 0 {
+				return 0, "no_match", nil
 			}
 		}
 	}
@@ -1110,6 +1137,13 @@ func (s *Servers) keyFromMetadataIDs(ctx context.Context, p *pmsPair, md pmsMeta
 				return 0, "", err
 			}
 			if err == nil && t != nil && t.Key.Kind() == core.KindEpisode {
+				if cat, ordered := s.catalog.(pmsEpisodeCatalogue); ordered {
+					if _, err := cat.WatchEpisodeTitle(ctx, t.Key); errors.Is(err, core.ErrNotFound) {
+						continue
+					} else if err != nil {
+						return 0, "", err
+					}
+				}
 				return t.Key, "", nil
 			}
 		}
@@ -1283,6 +1317,17 @@ func (s *Servers) keyFromIDs(ctx context.Context, ids []pmsID, typ core.MediaTyp
 // first, then the title's verified plex:// GUID through the section guid
 // filter. ok is false when the server has no such item.
 func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey) (int64, bool, error) {
+	episodeCatalogue, ordered := s.catalog.(pmsEpisodeCatalogue)
+	orderedEpisode := ordered && key.Kind() == core.KindEpisode
+	if orderedEpisode {
+		if t, err := episodeCatalogue.WatchEpisodeTitle(ctx, key); errors.Is(err, core.ErrNotFound) {
+			return 0, false, nil
+		} else if err != nil {
+			return 0, false, err
+		} else {
+			key = t.Key
+		}
+	}
 	var pmsKey int64
 	err := s.db.QueryRowContext(ctx, `SELECT pms_key FROM plexwatch_pms_item WHERE server_id=? AND rating_key=? ORDER BY checked_at DESC LIMIT 1`,
 		p.serverID, int64(key)).Scan(&pmsKey)
@@ -1303,7 +1348,13 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 		return 0, false, err
 	}
 	guid := ""
-	if s.guid != nil {
+	if orderedEpisode {
+		guid, err = episodeCatalogue.WatchEpisodePlexGUID(ctx, key)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if guid == "" && s.guid != nil {
 		guid, err = s.guid.Resolve(ctx, key)
 		if ctx.Err() != nil {
 			return 0, false, ctx.Err()

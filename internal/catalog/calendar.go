@@ -403,6 +403,11 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 			return err
 		}
 		if !parent.Adult && providerLayout(parent, effective.Order) {
+			if effective.Order.Source == core.MetadataPlex {
+				// The calendar consumes committed Plex rows. Following a
+				// show doesn't prefetch its Plex order in the background.
+				return nil
+			}
 			return c.refreshProviderSchedule(ctx, parent, effective.Order)
 		}
 	}

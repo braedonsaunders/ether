@@ -157,6 +157,7 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 			return c.refreshOrderManifest(bg, &storedShow, order, source)
 		})
 	} else if !scheduleRefresh(ctx) && (ctx.Value(detachedOrderPublicationKey{}) == true || core.ColdDetail(ctx, show.Key) ||
+		order.Source == core.MetadataPlex && !core.MetadataRefreshRequested(ctx) && ctx.Value(hydrationPublicationKey{}) == nil ||
 		(noReadWait(ctx) && core.PublishedAvailability(ctx))) {
 		// An interactive stored read can serve a stale manifest while the
 		// refresh runs. A list keeps its short cold allowance.
@@ -530,7 +531,8 @@ func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order
 		ctx.Value(hydrationPublicationKey{}) == nil {
 		refresh := fmt.Sprintf("order-season:%d:%s:%s:%d", show.Key, order.Source, order.Kind, season.Season)
 		err = c.waitForPublication(ctx, refresh, load)
-	} else if !scheduleRefresh(ctx) && (ctx.Value(detachedOrderPublicationKey{}) == true || cold) {
+	} else if !scheduleRefresh(ctx) && (ctx.Value(detachedOrderPublicationKey{}) == true || cold ||
+		order.Source == core.MetadataPlex && !core.MetadataRefreshRequested(ctx) && ctx.Value(hydrationPublicationKey{}) == nil) {
 		wait := time.Duration(0)
 		if season.fetched <= 0 {
 			wait = hydrateWait

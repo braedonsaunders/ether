@@ -83,6 +83,9 @@ func (imp *progressImport) matchUnmatched(ctx context.Context, section progressS
 	if err != nil || title != nil || section.media != "episodes" {
 		return title, err
 	}
+	if c.episodeCatalogue() != nil {
+		return c.progressEpisode(ctx, item, true)
+	}
 	ids := item.Episode.IDs
 	if ids.TMDB <= 0 && ids.TVDB <= 0 && ids.IMDB == "" {
 		return nil, nil

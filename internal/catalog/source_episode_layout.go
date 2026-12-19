@@ -13,6 +13,7 @@ import (
 type EpisodeCoordinate struct {
 	Key, ParentKey            core.RatingKey
 	IDs                       core.IDs
+	Title                     string
 	Season, Episode, Absolute int
 	AirDate                   time.Time
 }
@@ -71,7 +72,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		if err != nil {
 			return out, false, err
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.tmdb_id,t.tvdb,t.imdb,t.season,t.episode,
+		rows, err := c.db.QueryContext(ctx, `SELECT t.key,t.tmdb_id,t.tvdb,t.imdb,t.season,t.episode,t.title,
  COALESCE(p.air_ts,CASE WHEN evidence.earliest_ts=t.released_ts THEN 0 ELSE t.released_ts END)
 	 FROM catalog_titles t`+c.indexedBy("catalog_titles_show")+`
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key
@@ -84,7 +85,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		for rows.Next() {
 			var ep EpisodeCoordinate
 			var stamp int64
-			if err := rows.Scan(&ep.Key, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Season, &ep.Episode, &stamp); err != nil {
+			if err := rows.Scan(&ep.Key, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Season, &ep.Episode, &ep.Title, &stamp); err != nil {
 				return out, false, err
 			}
 			// Seasons and episodes must come from one order: when the
@@ -122,7 +123,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		out.Seasons[season.Season] = season.key
 		out.Complete[season.Season] = season.fetched > 0
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,
+	rows, err := c.db.QueryContext(ctx, `SELECT e.episode_key,e.season,e.episode,e.absolute,e.air_date,t.tmdb_id,t.tvdb,t.imdb,COALESCE(NULLIF(e.title,''),t.title),
  CASE WHEN d.key IS NOT NULL THEN t.released_ts ELSE 0 END, COALESCE(d.key,0)
  FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
  LEFT JOIN catalog_title_overrides d ON d.key=t.key AND d.field='releaseDate'
@@ -135,7 +136,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 		var ep EpisodeCoordinate
 		var date string
 		var stamp, dateLock int64
-		if err := rows.Scan(&ep.Key, &ep.Season, &ep.Episode, &ep.Absolute, &date, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &stamp, &dateLock); err != nil {
+		if err := rows.Scan(&ep.Key, &ep.Season, &ep.Episode, &ep.Absolute, &date, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Title, &stamp, &dateLock); err != nil {
 			return out, false, err
 		}
 		if dateLock == 0 {
@@ -159,7 +160,7 @@ func (c *Catalog) readEpisodeLayout(ctx context.Context, show *core.Title, order
 
 func (c *Catalog) addCanonicalSpecials(ctx context.Context, show *core.Title, order core.EpisodeOrder, out *EpisodeLayout) error {
 	rows, err := c.db.QueryContext(ctx, singleShowSpecialsCTE+`
- SELECT e.key,e.episode,e.season_key,t.tmdb_id,t.tvdb,t.imdb,e.released_ts
+ SELECT e.key,e.episode,e.season_key,t.tmdb_id,t.tvdb,t.imdb,t.title,e.released_ts
  FROM effective_specials e CROSS JOIN catalog_titles t WHERE t.key=e.key`, show.Key, order.Source, order.Kind)
 
 	if err != nil {
@@ -169,7 +170,7 @@ func (c *Catalog) addCanonicalSpecials(ctx context.Context, show *core.Title, or
 	for rows.Next() {
 		var ep EpisodeCoordinate
 		var date int64
-		if err := rows.Scan(&ep.Key, &ep.Episode, &ep.ParentKey, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &date); err != nil {
+		if err := rows.Scan(&ep.Key, &ep.Episode, &ep.ParentKey, &ep.IDs.TMDB, &ep.IDs.TVDB, &ep.IDs.IMDB, &ep.Title, &date); err != nil {
 			return err
 		}
 		if date != 0 {

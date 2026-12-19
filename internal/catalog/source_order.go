@@ -280,7 +280,7 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	if source == nil || !source.Configured() || !validSourceOrder(source, order.Kind) {
 		return core.ErrUnsupported
 	}
-	if _, err := c.ensureOrderManifest(ctx, t, order); err != nil {
+	if _, err := c.ensureOrderManifest(core.WithMetadataRefresh(ctx), t, order); err != nil {
 		return err
 	}
 	_, err = c.execTitleUpdate(ctx, nil, []int64{int64(show)}, `INSERT INTO catalog_episode_order(show_key,provider,order_kind) VALUES (?,?,?)
