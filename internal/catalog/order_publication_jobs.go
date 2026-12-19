@@ -389,8 +389,9 @@ func (c *Catalog) QueueOrderPolicyChanges(ctx context.Context, q core.BrowseQuer
 	}
 }
 
-// QueueOrderProviderChanges re-evaluates already published selections and
-// overrides on a provider/fallback edit, without walking source libraries.
+// QueueOrderProviderChanges re-evaluates published selections, overrides and
+// failed policy attempts on a provider/fallback edit. A default-policy edit
+// also affects pre-upgrade shows with only a manifest.
 func (c *Catalog) QueueOrderProviderChanges(ctx context.Context, providers ...core.MetadataSourceID) error {
 	where, args := "", []any{c.now().UnixNano()}
 	if len(providers) > 0 {
@@ -401,9 +402,15 @@ func (c *Catalog) QueueOrderProviderChanges(ctx context.Context, providers ...co
 		}
 	}
 	// Fallback changes can affect a show whose preferred source is unchanged.
+	legacy := ""
+	if len(providers) == 0 {
+		legacy = ` UNION SELECT m.show_key FROM catalog_order_manifest m
+ WHERE NOT EXISTS (SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=m.show_key)`
+	}
 	_, err := c.db.ExecContext(ctx, `INSERT INTO catalog_order_publication_jobs(show_key,position)
  SELECT show_key,? FROM (SELECT show_key FROM catalog_resolved_order`+where+`
- UNION SELECT show_key FROM catalog_episode_order) affected WHERE 1=1
+ UNION SELECT show_key FROM catalog_episode_order
+ UNION SELECT show_key FROM catalog_order_publication_jobs WHERE phase>=0`+legacy+`) affected WHERE 1=1
  ON CONFLICT(show_key) DO UPDATE SET generation=catalog_order_publication_jobs.generation+1,
  position=excluded.position, phase=0,before_season=`+strconv.Itoa(firstOrderJobSeason)+`,failures=0`, args...)
 	if err == nil {

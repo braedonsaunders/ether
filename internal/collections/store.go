@@ -736,6 +736,19 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 		return time.Time{}, nil, err
 	}
 	changed := changedPluginShelfMembers(prior, keys, unshared)
+	orderWriter, _ := s.cat.(interface {
+		RecordOrderPublication(context.Context, *sql.Tx, ...core.RatingKey) error
+		WakeOrderPublication()
+	})
+	if orderWriter != nil {
+		affected, err := collectionShowChanges(ctx, tx, id, keys, unshared)
+		if err != nil {
+			return time.Time{}, nil, err
+		}
+		if err := orderWriter.RecordOrderPublication(ctx, tx, affected...); err != nil {
+			return time.Time{}, nil, err
+		}
+	}
 	if expected != resolved {
 		// Spec edits can change the share label of unchanged picks.
 		for _, key := range keys {
@@ -823,8 +836,46 @@ func (s *Service) saveBuildWithRefs(ctx context.Context, id int64, expected, res
 	if err := tx.Commit(); err != nil {
 		return time.Time{}, nil, err
 	}
+	if orderWriter != nil {
+		orderWriter.WakeOrderPublication()
+	}
 	s.forgetRowMemo(ctx)
 	return unixStamp(changedAt), itemRefs, nil
+}
+
+func collectionShowChanges(ctx context.Context, tx *sql.Tx, id int64, keys []core.RatingKey, unshared map[core.RatingKey]bool) ([]core.RatingKey, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT key,shared FROM collections_members WHERE spec_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	prior := map[core.RatingKey]int{}
+	for rows.Next() {
+		var key core.RatingKey
+		var shared int
+		if err := rows.Scan(&key, &shared); err != nil {
+			return nil, err
+		}
+		if key.Kind() == core.KindShow {
+			prior[key] = max(prior[key], shared)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	var affected []core.RatingKey
+	for _, key := range keys {
+		if key.Kind() == core.KindShow {
+			if shared, found := prior[key]; !found || (shared == 0) != unshared[key] {
+				affected = append(affected, key)
+			}
+			delete(prior, key)
+		}
+	}
+	for removed := range prior {
+		affected = append(affected, removed)
+	}
+	return affected, nil
 }
 
 func (s *Service) loadMembers(ctx context.Context, id int64) ([]core.RatingKey, map[core.RatingKey]bool, error) {

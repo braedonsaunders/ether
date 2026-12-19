@@ -158,7 +158,8 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 		override  core.EpisodeOrder
 		effective string
 	}
-	key := fmt.Sprintf("catalog:order-choice:%p:%d:%d", c, c.writeGen.Load(), show.Key)
+	claim := metadataScope(c.metadataSources.Get(core.MetadataPlex))
+	key := fmt.Sprintf("catalog:order-choice:%p:%d:%d:%s", c, c.writeGen.Load(), show.Key, claim)
 	choice, err := reqmemo.Do(ctx, key, func() (publication, error) {
 		var row publication
 		err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT COALESCE(o.provider,''),COALESCE(o.order_kind,''),`+
@@ -169,6 +170,9 @@ func (c *Catalog) effectiveEpisodeOrder(ctx context.Context, show *core.Title) (
 		}
 		return row, err
 	})
+	if claim != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return EffectiveEpisodeOrder{}, core.ErrNotAvailable
+	}
 	out := EffectiveEpisodeOrder{Override: choice.override, Order: parsePublishedOrder(choice.effective)}
 	return out, err
 }

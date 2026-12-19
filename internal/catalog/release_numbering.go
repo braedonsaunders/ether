@@ -2,7 +2,6 @@ package catalog
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"slices"
 	"time"
@@ -127,11 +126,8 @@ func readCanonicalReleaseEpisodeLayout(ctx context.Context, db identityQueryDB, 
 // CanonicalEpisodeNumber resolves a release preference by stable membership,
 // never by reinterpreting a displayed provider's coordinates.
 func (c *Catalog) CanonicalEpisodeNumber(ctx context.Context, show, item core.RatingKey) (core.EpisodeNumber, error) {
-	var n core.EpisodeNumber
-	err := c.db.QueryRowContext(ctx, `SELECT t.season,t.episode FROM catalog_titles t
-	WHERE t.key=? AND t.show_key=? AND t.type='episode' AND `+canonicalEpisode("t")+` AND `+canonicalSeasonMembership("t"),
-		item, show).Scan(&n.Season, &n.Episode)
-	if errors.Is(err, sql.ErrNoRows) {
+	n, err := c.ProviderEpisodeNumber(ctx, show, item, core.MetadataTMDB)
+	if errors.Is(err, core.ErrNotFound) {
 		err = nil
 	}
 	return n, err

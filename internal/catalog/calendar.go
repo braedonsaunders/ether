@@ -92,7 +92,7 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 	seasons := make([][6]any, 0, len(episodes))
 	for _, t := range episodes {
 		choice := chosen[t.ShowKey]
-		seasons = append(seasons, [6]any{t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, usesEpisodeLayout(choice)})
+		seasons = append(seasons, [6]any{t.ShowKey, t.ParentKey, t.ParentKey.Season(), choice.order.Source, choice.order.Kind, store.BoolInt(usesEpisodeLayout(choice))})
 	}
 	raw, err := json.Marshal(seasons)
 	if err != nil {
@@ -105,7 +105,7 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 			value->>3,value->>4,CAST(value->>5 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
 	}
 	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(core.MetadataPlex))
-	rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(source, orderAccountScope(ctx)), string(raw), orderAccountScope(ctx))
+	rows, err := c.db.QueryContext(ctx, c.seasonSizesQuery(source, true), string(raw), orderAccountScope(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -131,9 +131,9 @@ func (c *Catalog) seasonSizes(ctx context.Context, entries []ScheduleEntry) (map
 	return out, nil
 }
 
-func (c *Catalog) seasonSizesQuery(source string, scope ...string) string {
+func (c *Catalog) seasonSizesQuery(source string, withClaim ...bool) string {
 	claim := `m.account_scope='' AND s.provider<>'plex'`
-	if len(scope) != 0 {
+	if len(withClaim) != 0 && withClaim[0] {
 		claim = `(m.account_scope='' AND s.provider<>'plex' OR m.account_scope=? AND m.account_scope<>'' AND s.provider='plex')`
 	}
 	return `WITH target_seasons(show_key,season_key,season,provider,order_kind,uses_layout) AS (` + source + `)

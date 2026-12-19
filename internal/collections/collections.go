@@ -769,23 +769,6 @@ func (s *Service) buildNow(ctx context.Context, row *specRow, viewerAirBuild boo
 		return nil, err
 	}
 	s.promoteMembers(ctx, res.keys)
-	if publication, ok := s.cat.(interface {
-		QueueOrderPublication(context.Context, ...core.RatingKey) error
-	}); ok {
-		current := make(map[core.RatingKey]bool, len(res.keys))
-		keys := append([]core.RatingKey(nil), res.keys...)
-		for _, key := range res.keys {
-			current[key] = true
-		}
-		for _, key := range prevKeys {
-			if !current[key] {
-				keys = append(keys, key)
-			}
-		}
-		if err := publication.QueueOrderPublication(ctx, keys...); err != nil {
-			return nil, err
-		}
-	}
 	took := time.Since(started)
 	s.log.Debug("collections: built", "id", row.publicID(), "name", row.spec.Name, "items", res.itemCount(),
 		"warnings", len(res.warnings), "took", took.Round(time.Millisecond))

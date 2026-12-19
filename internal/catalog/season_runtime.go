@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // StoredSeasonEpisodeCount reads the requested season's catalogue size without
@@ -29,8 +30,8 @@ SELECT COALESCE(
   (SELECT COUNT(*) FROM catalog_titles
    WHERE show_key=? AND season=? AND type='episode' AND ?<>0)
 )`, show, order.Source, order.Kind, t.Season, orderAccountScope(ctx),
-		show, t.Season, order == tmdbAired,
-		show, t.Season, order == tmdbAired).Scan(&count)
+		show, t.Season, store.BoolInt(order == tmdbAired),
+		show, t.Season, store.BoolInt(order == tmdbAired)).Scan(&count)
 	if c.checkOrderAccount(ctx, order.Source) != nil {
 		return 0, nil
 	}

@@ -442,19 +442,21 @@ func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order
 	load := func(ctx context.Context) error {
 		show := &ownedShow
 		_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, season.Season}, func(ctx context.Context) (struct{}, error) {
-			if err := c.db.QueryRowContext(ctx, `SELECT season_key,provider_id,fetched_at FROM catalog_order_seasons
- WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, season.Season).
+			if err := c.db.QueryRowContext(ctx, `SELECT s.season_key,s.provider_id,s.fetched_at FROM catalog_order_seasons s
+ JOIN catalog_order_manifest m USING(show_key,provider,order_kind)
+ WHERE s.show_key=? AND s.provider=? AND s.order_kind=? AND s.season=? AND m.account_scope=?`,
+				show.Key, order.Source, order.Kind, season.Season, orderAccountScope(ctx)).
 				Scan(&season.key, &season.Ref.ID, &season.fetched); err != nil {
 				return struct{}{}, err
 			}
 			if c.orderFresh(season.fetched) && !core.MetadataRefreshRequested(ctx) {
 				return struct{}{}, nil
 			}
-			ref, err := c.providerShow(ctx, show, source)
+			ref, err := c.resolveProviderShow(ctx, show, source, false)
 			if err != nil {
 				return struct{}{}, err
 			}
-			return struct{}{}, c.refreshOrderSeason(ctx, show, order, season, source, ref)
+			return struct{}{}, c.refreshOrderSeason(context.WithValue(ctx, publishedShowRefKey{}, ref), show, order, season, source, ref)
 		})
 		return err
 	}

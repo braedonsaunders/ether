@@ -8,7 +8,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-func (c *Catalog) providerDrawerEpisodes(show core.RatingKey, order core.EpisodeOrder) drawerEpisodes {
+func (c *Catalog) providerDrawerEpisodes(ctx context.Context, show core.RatingKey, order core.EpisodeOrder) drawerEpisodes {
 	timestamp, _ := c.episodeDateSQL("e.provider", "e.air_date", "")
 	return drawerEpisodes{`WITH drawer_episodes AS (
 		SELECT e.episode_key AS key,e.season,e.episode,
@@ -18,15 +18,20 @@ func (c *Catalog) providerDrawerEpisodes(show core.RatingKey, order core.Episode
 			CASE WHEN r.key IS NOT NULL THEN t.runtime_sec ELSE e.runtime_min*60 END AS runtime_sec,
 			e.still,t.rating,t.manual_artwork,t.manual_type
 		FROM catalog_order_episodes e JOIN catalog_titles t ON t.key=e.episode_key
+		JOIN catalog_order_manifest m ON m.show_key=e.show_key AND m.provider=e.provider AND m.order_kind=e.order_kind
 		LEFT JOIN catalog_title_overrides n ON n.key=t.key AND n.field='title'
 		LEFT JOIN catalog_title_overrides s ON s.key=t.key AND s.field='summary'
 		LEFT JOIN catalog_title_overrides r ON r.key=t.key AND r.field='runtimeMinutes'` + episodeDateLockJoin + `
-		WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND t.adult=0 AND ` + c.effectiveChildSQL("t", true, "") + `
-	) `, []any{show, order.Source, order.Kind}}
+		WHERE e.show_key=? AND e.provider=? AND e.order_kind=? AND m.account_scope=? AND t.adult=0 AND ` + c.effectiveChildSQL("t", true, "") + `
+	) `, []any{show, order.Source, order.Kind, orderAccountScope(ctx)}}
 }
 
 func (c *Catalog) providerTitleSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, since time.Time, limit int) (*ShowSchedule, error) {
-	episodes := c.providerDrawerEpisodes(show.Key, order)
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return nil, err
+	}
+	episodes := c.providerDrawerEpisodes(ctx, show.Key, order)
 	out := &ShowSchedule{}
 	seasons, _, err := c.orderManifest(ctx, show.Key, order)
 	if err != nil {
@@ -67,6 +72,9 @@ func (c *Catalog) providerTitleSchedule(ctx context.Context, show *core.Title, o
 	if err := c.readDrawerWindow(ctx, out, episodes, since, limit); err != nil {
 		return nil, err
 	}
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return nil, err
+	}
 	return out, nil
 }
 
@@ -79,5 +87,16 @@ func orderDateBound(t time.Time) string {
 }
 
 func (c *Catalog) providerSeasonSchedule(ctx context.Context, show *core.Title, order core.EpisodeOrder, season int) ([]DatedEpisode, error) {
-	return c.readDrawerSeason(ctx, c.providerDrawerEpisodes(show.Key, order), season)
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return nil, err
+	}
+	episodes, err := c.readDrawerSeason(ctx, c.providerDrawerEpisodes(ctx, show.Key, order), season)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return nil, err
+	}
+	return episodes, nil
 }

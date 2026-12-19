@@ -137,6 +137,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 	if ctx.Value(resolvingEpisodeDefault{}) != nil {
 		return nil
 	}
+	claim := metadataScope(c.metadataSources.Get(core.MetadataPlex))
 	for i := range titles {
 		t := &titles[i]
 		if t.Type == core.TypeEpisode && t.ShowKey == 0 && t.Key.Kind() == core.KindEpisode && !t.Key.Allocated() {
@@ -204,6 +205,9 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		}
 	}
 	if len(alternates) == 0 {
+		if claim != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+			return core.ErrNotAvailable
+		}
 		return nil
 	}
 	source := ""
@@ -235,8 +239,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 				FROM json_array_elements(CAST(? AS JSON))`
 		}
 	}
-	plexScope := metadataScope(c.metadataSources.Get(core.MetadataPlex))
-	rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(source, plexScope), args...)
+	rows, err := c.db.QueryContext(ctx, episodeProjectionQuery(source, claim), args...)
 	if err != nil {
 		return err
 	}
@@ -252,9 +255,6 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		e.AirDate = metadataDate(date)
 		for _, i := range incoming[e.Key] {
 			t := &titles[i]
-			if t.EpisodeOrder.Source == core.MetadataPlex && plexScope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
-				continue
-			}
 			if isSeason == 1 {
 				t.Season, t.SeasonTitle, t.Title, t.Summary, t.PosterPath = e.Season, name, name, summary, poster
 				t.ChildCount, t.LeafCount, t.Released = max(count, 0), max(count, 0), e.AirDate
@@ -299,6 +299,9 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 	rows.Close()
 	if err != nil {
 		return err
+	}
+	if claim != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return core.ErrNotAvailable
 	}
 	return nil
 }
