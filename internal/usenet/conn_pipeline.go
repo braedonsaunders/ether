@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/yenc"
@@ -145,6 +147,7 @@ func (c *Conn) bodyPipelineStarted(ctx context.Context, ids []string, opt *yenc.
 				return
 			}
 			c.firstBody, c.firstBodyMeasured = time.Since(start), true
+			c.bodyInput.notifyReady()
 		}
 		var part *yenc.Part
 		var derr error
@@ -217,7 +220,9 @@ func decodeProgressiveBody(br *BodyReader, opt *yenc.DecodeOptions, msg, id stri
 
 const (
 	cancelledBodyDrainBytes = 1 << 20
-	bodyDrainProgressWindow = 100 * time.Millisecond
+	bodyDrainProgressWindow = 750 * time.Millisecond
+	bodyDrainMaxDuration    = 2 * time.Second
+	bodyDrainHeaderProbeMax = 4 << 10
 )
 
 var (
@@ -229,15 +234,30 @@ func isBodyDrainError(err error) bool {
 	return errors.Is(err, errBodyDrainLimit) || errors.Is(err, errBodyDrainSkipped)
 }
 
+// expectedDrainWireBytes estimates the NNTP yEnc wire size of an article of
+// decoded length size (~1.6–3% yEnc escape + CRLF overhead plus headers). The
+// actual drain remains strictly bounded by cancelledBodyDrainBytes.
+func expectedDrainWireBytes(size int64) int64 {
+	return size + size/16 + (16 << 10)
+}
+
 // bodyDrainReader permits further wire reads only for a recently progressing
 // yEnc BODY with a bounded remainder. The actual drain has its own hard cap.
+// mu is a strict leaf lock: callbacks (abandoned, canDrain, resume, onReady)
+// are never invoked while holding mu.
 type bodyDrainReader struct {
 	io.Reader
-	conn         *Conn
+	conn       *Conn
+	onReady    func()
+	needHeader atomic.Bool
+
+	mu           sync.Mutex
+	active       bool
 	stopErr      error
 	abandoned    func() bool
 	canDrain     func() bool
-	resume       func() error
+	resume       func(time.Time) error
+	startedAt    time.Time
 	lastProgress time.Time
 	drainUntil   time.Time
 	readBytes    int64
@@ -249,18 +269,50 @@ type bodyDrainReader struct {
 }
 
 func (r *bodyDrainReader) start(buffered int, abandoned, canDrain func() bool) {
+	now := time.Now()
+	r.mu.Lock()
+	r.active = abandoned != nil
+	r.stopErr = nil
 	r.abandoned, r.canDrain = abandoned, canDrain
-	r.lastProgress, r.drainUntil = time.Time{}, time.Time{}
+	r.startedAt = now
+	r.lastProgress = now
+	r.drainUntil = time.Time{}
 	r.readBytes, r.headerBytes, r.wireLimit = int64(buffered), 0, 0
 	r.remaining, r.headerKnown = cancelledBodyDrainBytes, false
 	r.header = yenc.Header{}
-	if buffered > 0 {
-		r.lastProgress = time.Now()
+	r.mu.Unlock()
+	r.needHeader.Store(abandoned != nil)
+}
+
+func (r *bodyDrainReader) clear() {
+	r.needHeader.Store(false)
+	r.mu.Lock()
+	r.active = false
+	r.abandoned, r.canDrain = nil, nil
+	r.mu.Unlock()
+}
+
+func (r *bodyDrainReader) setResume(fn func(time.Time) error) {
+	r.mu.Lock()
+	r.resume = fn
+	r.mu.Unlock()
+}
+
+func (r *bodyDrainReader) notifyReady() {
+	if r.onReady != nil {
+		r.onReady()
 	}
 }
 
 func (r *bodyDrainReader) observeLine(line []byte) {
-	if r.abandoned == nil || r.wireLimit != 0 {
+	if !r.needHeader.Load() {
+		return
+	}
+	ready := false
+	r.mu.Lock()
+	if !r.active || r.wireLimit != 0 {
+		r.needHeader.Store(false)
+		r.mu.Unlock()
 		return
 	}
 	if !r.headerKnown {
@@ -271,55 +323,133 @@ func (r *bodyDrainReader) observeLine(line []byte) {
 				r.header, r.headerKnown = h, true
 			}
 		}
+		r.mu.Unlock()
 		return
 	}
 	if bytes.HasPrefix(line, []byte("=ypart ")) {
 		r.headerBytes += int64(len(line))
 		if yenc.ParsePart(bytes.TrimRight(line, "\r\n"), &r.header) != nil {
 			r.headerKnown = false
+			r.mu.Unlock()
 			return
 		}
 	} else if r.header.Part != 0 {
+		r.mu.Unlock()
 		return
 	}
 	size := r.header.PartSize()
 	if size >= 0 && size <= (1<<62)-(64<<10) {
-		r.wireLimit = maxEncodedBody(size)
+		r.wireLimit = expectedDrainWireBytes(size)
+		r.needHeader.Store(false)
+		ready = true
+	}
+	r.mu.Unlock()
+	if ready {
+		r.notifyReady()
 	}
 }
 
-func (r *bodyDrainReader) Read(p []byte) (int, error) {
-	if r.stopErr != nil {
-		return 0, r.stopErr
+func (r *bodyDrainReader) drainWindowLocked(now time.Time, allowHeaderPending bool) (until time.Time, canDrain func() bool, err error) {
+	if !r.active {
+		return time.Time{}, nil, errBodyDrainSkipped
 	}
-	draining := r.abandoned != nil && r.abandoned()
+	if r.stopErr != nil {
+		return time.Time{}, nil, r.stopErr
+	}
+	headerPending := allowHeaderPending && r.wireLimit == 0 && r.readBytes <= bodyDrainHeaderProbeMax
+	if !headerPending && r.wireLimit == 0 {
+		return time.Time{}, nil, errBodyDrainSkipped
+	}
+	if now.Sub(r.lastProgress) > bodyDrainProgressWindow {
+		return time.Time{}, nil, errBodyDrainSkipped
+	}
+	maxUntil := r.startedAt.Add(bodyDrainMaxDuration)
+	if !now.Before(maxUntil) {
+		return time.Time{}, nil, errBodyDrainSkipped
+	}
+	if r.remaining <= 0 || (!headerPending && r.wireLimit-r.readBytes > int64(r.remaining)) {
+		return time.Time{}, nil, errBodyDrainLimit
+	}
+	until = minDeadline(maxUntil, r.lastProgress.Add(bodyDrainProgressWindow))
+	if !now.Before(until) {
+		return time.Time{}, nil, errBodyDrainSkipped
+	}
+	return until, r.canDrain, nil
+}
+
+// interruptDeadline reports the bounded deadline under which an already-blocked
+// mid-body socket read may continue draining after context cancellation rather
+// than being cut immediately.
+func (r *bodyDrainReader) interruptDeadline(now time.Time) (time.Time, bool) {
+	r.mu.Lock()
+	until, canDrain, err := r.drainWindowLocked(now, false)
+	r.mu.Unlock()
+	if err != nil {
+		return time.Time{}, false
+	}
+	if canDrain != nil && !canDrain() {
+		return time.Time{}, false
+	}
+	r.mu.Lock()
+	if !r.active || r.stopErr != nil {
+		r.mu.Unlock()
+		return time.Time{}, false
+	}
+	r.drainUntil = until
+	r.mu.Unlock()
+	return until, true
+}
+
+func (r *bodyDrainReader) Read(p []byte) (int, error) {
+	r.mu.Lock()
+	if r.stopErr != nil {
+		err := r.stopErr
+		r.mu.Unlock()
+		return 0, err
+	}
+	abandoned := r.abandoned
+	r.mu.Unlock()
+
+	draining := abandoned != nil && abandoned()
 	if draining {
-		if r.canDrain != nil && !r.canDrain() || r.readBytes <= r.headerBytes ||
-			r.wireLimit == 0 || time.Since(r.lastProgress) > bodyDrainProgressWindow {
-			return r.stop(errBodyDrainSkipped)
+		now := time.Now()
+		r.mu.Lock()
+		until, canDrain, derr := r.drainWindowLocked(now, true)
+		resume := r.resume
+		rem := r.remaining
+		r.mu.Unlock()
+		if derr == nil && canDrain != nil && !canDrain() {
+			derr = errBodyDrainSkipped
 		}
-		if r.remaining == 0 || r.wireLimit-r.readBytes > int64(r.remaining) {
-			return r.stop(errBodyDrainLimit)
+		if derr != nil {
+			return r.stop(derr)
 		}
-		if r.resume != nil {
-			if err := r.resume(); err != nil {
+		r.mu.Lock()
+		r.drainUntil = until
+		r.mu.Unlock()
+		if resume != nil {
+			if err := resume(until); err != nil {
 				return 0, err
 			}
 		}
-		p = p[:min(len(p), r.remaining)]
+		p = p[:min(len(p), rem)]
 	}
 	n, err := r.Reader.Read(p)
-	if n == 0 && err != nil && r.abandoned != nil && r.abandoned() {
-		// Cancellation caught an actual blocked read. A decoder that
-		// probes the buffer again must not restart this stalled drain.
+	postAbandoned := draining || (abandoned != nil && abandoned())
+	if n == 0 && err != nil && postAbandoned {
+		// Cancellation or drain expiry caught an actual stalled read. A
+		// decoder that probes the buffer again must not restart it.
 		return r.stop(err)
 	}
-	if r.abandoned != nil && n > 0 {
+	if abandoned != nil && n > 0 {
+		now := time.Now()
+		r.mu.Lock()
 		r.readBytes += int64(n)
-		r.lastProgress = time.Now()
-		if draining {
-			r.remaining -= n
+		r.lastProgress = now
+		if postAbandoned {
+			r.remaining = max(0, r.remaining-n)
 		}
+		r.mu.Unlock()
 	}
 	return n, err
 }
@@ -327,7 +457,9 @@ func (r *bodyDrainReader) Read(p []byte) (int, error) {
 func (r *bodyDrainReader) stop(err error) (int, error) {
 	// A speculative Peek can consume a bufio error. Keep the decision
 	// here so a subsequent read cannot resume an abandoned reply.
+	r.mu.Lock()
 	r.stopErr = err
+	r.mu.Unlock()
 	r.conn.broken = true
 	return 0, err
 }

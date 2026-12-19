@@ -373,9 +373,13 @@ func (c *Conn) beginInterrupt(ctx context.Context, timeout time.Duration, buffer
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dl := time.Now().Add(timeout)
+	cmdDeadline := time.Now().Add(timeout)
+	dl := cmdDeadline
 	fromCtx := false
-	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+	// Drainable BODY commands react to ctx expiry through AfterFunc so an
+	// already-progressing small article can finish draining rather than lose a
+	// netpoll race against ctx.Deadline() on the raw socket.
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) && (drain == nil || ctx.Done() == nil) {
 		dl, fromCtx = d, true
 	}
 	if err := c.nc.SetDeadline(dl); err != nil {
@@ -388,25 +392,28 @@ func (c *Conn) beginInterrupt(ctx context.Context, timeout time.Duration, buffer
 	}
 	finished := make(chan struct{})
 	if drain != nil {
-		c.bodyInput.resume = func() error {
+		c.bodyInput.setResume(func(until time.Time) error {
 			if ctx.Err() != nil {
 				<-finished
 			}
-			now := time.Now()
-			if c.bodyInput.drainUntil.IsZero() {
-				c.bodyInput.drainUntil = minDeadline(dl, now.Add(bodyDrainProgressWindow))
-			}
-			return c.nc.SetDeadline(c.bodyInput.drainUntil)
-		}
+			return c.nc.SetDeadline(minDeadline(cmdDeadline, until))
+		})
 	}
 	stop := context.AfterFunc(ctx, func() {
-		// Cancellation always interrupts a read already blocked on the
-		// wire. Only the reader can rearm it after observing fresh data.
-		_ = c.nc.SetDeadline(aLongTimeAgo)
+		// Interrupt blocked reads immediately unless an active yEnc BODY is
+		// within its bounded drain budget, in which case arm its drain
+		// deadline so high-RTT sockets stay reusable after attempt cancel.
+		interruptAt := aLongTimeAgo
+		if drain != nil && drain() {
+			if until, ok := c.bodyInput.interruptDeadline(time.Now()); ok {
+				interruptAt = minDeadline(cmdDeadline, until)
+			}
+		}
+		_ = c.nc.SetDeadline(interruptAt)
 		close(finished)
 	})
 	return func(err error) error {
-		c.bodyInput.resume = nil
+		c.bodyInput.setResume(nil)
 		if !stop() {
 			<-finished
 			if err != nil || drain == nil || !drain() {
@@ -881,8 +888,9 @@ func (b *BodyReader) finish(err error) {
 	}
 	b.done = true
 	b.c.inBody = false
-	b.c.bodyInput.abandoned, b.c.bodyInput.canDrain = nil, nil
-	if e := b.end(err); e != nil {
+	e := b.end(err)
+	b.c.bodyInput.clear()
+	if e != nil {
 		b.ioErr = fmt.Errorf("nntp: BODY: %w", e)
 	} else if err == nil && !b.c.broken {
 		// A nil finish on a closed socket can also mean a header probe

@@ -605,7 +605,10 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		}
 	})
 	defer stop()
-	stopPool := context.AfterFunc(p.ctx, cancel)
+	stopPool := context.AfterFunc(p.ctx, func() {
+		cancel()
+		_ = c.nc.SetDeadline(aLongTimeAgo)
+	})
 	defer stopPool()
 	if err := p.ctx.Err(); err != nil {
 		return nil, err

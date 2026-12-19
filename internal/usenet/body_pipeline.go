@@ -34,6 +34,7 @@ type bodyFlight struct {
 	startedAt    time.Time     // when the BODY went on the wire; guarded by bodyMu
 	behind       bool          // pipelined behind a reply not yet received; guarded by bodyMu
 	liveWaiters  int           // urgent callers sharing a transmitted speculative flight
+	abandonTimer *time.Timer   // defers cancelling a freshly-sent BODY while 222 is in transit; guarded by bodyMu
 	wire         int64         // bytes the BODY moved (worst case for an abandoned body); worker-owned until done
 	poolWait     time.Duration // time the worker waited for a connection; worker-owned until done
 	part         *yenc.Part
@@ -50,10 +51,18 @@ type bodyFlight struct {
 
 	// Connection assignment ends spillover for this flight. Both fields are
 	// guarded by bodyMu.
-	connected  bool
-	connecting chan struct{}
-	hasSlot    atomic.Bool
-	abandoned  atomic.Bool
+	connected     bool
+	connecting    chan struct{}
+	hasSlot       atomic.Bool
+	abandoned     atomic.Bool
+	firstBodyByte atomic.Bool
+}
+
+func (f *bodyFlight) stopAbandonTimerLocked() {
+	if f.abandonTimer != nil {
+		f.abandonTimer.Stop()
+		f.abandonTimer = nil
+	}
 }
 
 type progressiveBodyContext struct {
@@ -94,7 +103,10 @@ func (p *pool) body(ctx context.Context, id string, groups []string, prio core.P
 // errLeaveSpeculative requests an independent live BODY.
 var errLeaveSpeculative = errors.New("usenet: left a speculative transfer")
 
-const playbackBodyShare = 250 * time.Millisecond
+const (
+	playbackBodyShare       = 250 * time.Millisecond
+	abandonedBodyStatusWait = 500 * time.Millisecond
+)
 
 var (
 	errPrefetchYield    = errors.New("usenet: prefetch yielded to playback")
@@ -243,6 +255,7 @@ func (p *pool) joinableLimited(id string, groups []string, prio core.Priority, l
 func (p *pool) joinBodyLocked(key bodyKey, speculative bool) *bodyFlight {
 	f := p.findBodyLocked(key, speculative)
 	if f != nil {
+		f.stopAbandonTimerLocked()
 		f.waiters++
 		f.abandoned.Store(false)
 		f.shared = true
@@ -310,6 +323,7 @@ func (p *pool) waitBody(ctx context.Context, key bodyKey, f *bodyFlight) (*yenc.
 				if !f.connected && !f.hasSlot.Load() && f.ctx.Err() == nil {
 					f.waiters--
 					if f.waiters == 0 {
+						f.stopAbandonTimerLocked()
 						f.cancel(errBodyCapacitySpill)
 					}
 					p.bodyMu.Unlock()
@@ -324,6 +338,8 @@ func (p *pool) waitBody(ctx context.Context, key bodyKey, f *bodyFlight) (*yenc.
 			connected = nil
 		case <-capacity:
 		case <-wait.Done():
+			cause := context.Cause(ctx)
+			leavingSpeculative := ctx.Err() == nil
 			p.bodyMu.Lock()
 			f.waiters--
 			if key.prio == core.PriorityLive && f.key.prio != core.PriorityLive {
@@ -331,14 +347,35 @@ func (p *pool) waitBody(ctx context.Context, key bodyKey, f *bodyFlight) (*yenc.
 			}
 			// A BODY already sent for an article delivered by another fetch is
 			// read and discarded rather than cut, which would break the socket.
+			// When a transmitted BODY's 222 reply is still in transit across a
+			// high-RTT link, give it a brief window to arrive and enter the
+			// bounded body drain reader so the pooled socket outlives the
+			// cancelled attempt.
 			if f.waiters == 0 {
 				f.abandoned.Store(true)
-				if !(f.started && errors.Is(context.Cause(ctx), core.ErrArticleSuperseded)) {
-					f.cancel(context.Cause(ctx))
+				if !(f.started && errors.Is(cause, core.ErrArticleSuperseded)) {
+					if f.started && !f.firstBodyByte.Load() && p.canDeferAbandonedBodyCancelLocked(cause, leavingSpeculative) {
+						if delay := abandonedBodyStatusWait - time.Since(f.startedAt); delay > 0 {
+							f.stopAbandonTimerLocked()
+							f.abandonTimer = time.AfterFunc(delay, func() {
+								p.bodyMu.Lock()
+								shouldCancel := f.waiters == 0 && f.abandoned.Load()
+								f.abandonTimer = nil
+								p.bodyMu.Unlock()
+								if shouldCancel {
+									f.cancel(cause)
+								}
+							})
+						} else {
+							f.cancel(cause)
+						}
+					} else {
+						f.cancel(cause)
+					}
 				}
 			}
 			p.bodyMu.Unlock()
-			if ctx.Err() == nil {
+			if leavingSpeculative {
 				return nil, maxEncodedBody(p.o.MaxArticleSize), errLeaveSpeculative
 			}
 			return nil, maxEncodedBody(p.o.MaxArticleSize), ctx.Err()
@@ -415,6 +452,7 @@ func (p *pool) leaveTail(ctx context.Context, key bodyKey, f *bodyFlight) bool {
 
 func (p *pool) completeBody(f *bodyFlight, part *yenc.Part, err error) {
 	p.bodyMu.Lock()
+	f.stopAbandonTimerLocked()
 	if p.bodyFlights[f.key] == f {
 		delete(p.bodyFlights, f.key)
 	}
@@ -590,14 +628,29 @@ func (p *pool) bodyWorker(prio core.Priority) {
 // canDrainBody checks work that could use the released socket, including
 // queued work whose worker has yet to reach the connection semaphore.
 func (p *pool) canDrainBody() bool {
-	if p.ctx.Err() != nil {
+	if p.ctx.Err() != nil || p.abortCtx.Err() != nil {
 		return false
 	}
 	p.bodyMu.Lock()
 	defer p.bodyMu.Unlock()
-	return len(p.bodyQueue[core.PriorityLive]) == 0 &&
+	return p.canDrainBodyLocked()
+}
+
+func (p *pool) canDrainBodyLocked() bool {
+	return p.ctx.Err() == nil && p.abortCtx.Err() == nil &&
+		len(p.bodyQueue[core.PriorityLive]) == 0 &&
 		p.sem.stats().Waiting[core.PriorityLive] == 0 &&
 		p.bodyAdmission.stats().Waiting[core.PriorityLive] == 0
+}
+
+func (p *pool) canDeferAbandonedBodyCancelLocked(cause error, leavingSpeculative bool) bool {
+	if errors.Is(cause, errPrimaryHedged) || errors.Is(cause, errPrefetchYield) || errors.Is(cause, errBodyCapacitySpill) {
+		return false
+	}
+	if leavingSpeculative && p.sem.available(core.PriorityLive, time.Time{}) == 0 {
+		return false
+	}
+	return p.canDrainBodyLocked()
 }
 
 // takeBodyTail uses an existing slot and leaves queued work for free sockets
@@ -669,6 +722,11 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 	c.uses += len(batch)
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
+	stopAbort := context.AfterFunc(p.abortCtx, func() {
+		cancel(nil)
+		_ = c.nc.SetDeadline(aLongTimeAgo)
+	})
+	defer stopAbort()
 	var alive atomic.Int32
 	stops := make([]func() bool, 0, len(batch))
 	watch := func(f *bodyFlight) {
@@ -781,7 +839,9 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 	}
 	// Keep the rolling window separate from the caller's initial batch.
 	batch = slices.Clone(batch)
-	c.wireConn.onRead = batch[0].transfer.Receive
+	firstFlight := batch[0]
+	c.wireConn.onRead = firstFlight.transfer.Receive
+	c.bodyInput.onReady = func() { firstFlight.firstBodyByte.Store(true) }
 	c.bodyPipelineStarted(ctx, ids, opt, report, func() {
 		p.bodyMu.Lock()
 		for j, f := range batch {
@@ -814,9 +874,12 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 			}()
 		}
 		if !last {
-			c.wireConn.onRead = batch[1].transfer.Receive
+			nextFlight := batch[1]
+			c.wireConn.onRead = nextFlight.transfer.Receive
+			c.bodyInput.onReady = func() { nextFlight.firstBodyByte.Store(true) }
 		} else {
 			c.wireConn.onRead = nil
+			c.bodyInput.onReady = nil
 		}
 		err = articleDecodeError(err, p.o.MaxArticleSize, limit)
 		if !last {
@@ -849,7 +912,9 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 		}
 		if err != nil {
 			p.bodyMu.Lock()
+			f.stopAbandonTimerLocked()
 			f.started = false
+			f.firstBodyByte.Store(false)
 			p.bodyMu.Unlock()
 		}
 		if errors.Is(err, errPipelineUnanswered) && !f.solo && f.ctx.Err() == nil {
@@ -910,6 +975,7 @@ func (p *pool) runBodyBatchContext(parent context.Context, c *Conn, batch []*bod
 		}
 	})
 	c.wireConn.onRead = nil
+	c.bodyInput.onReady = nil
 	if reused && !networkRecorded && !lastReplayed && lastErr == nil {
 		p.noteBodyTransfer(c, c.wireBytes()-beforeWire, time.Since(batchStart))
 	}
@@ -964,8 +1030,10 @@ func (p *pool) hasBodyWork() bool {
 }
 
 func (p *pool) cancelBodies() {
+	p.abortCancel()
 	p.bodyMu.Lock()
 	for _, f := range p.bodyFlights {
+		f.stopAbandonTimerLocked()
 		f.cancel(nil)
 	}
 	p.bodyMu.Unlock()
@@ -1015,7 +1083,9 @@ func (p *pool) requeueBodies(replay []*bodyFlight, prio core.Priority) {
 	var queues [numPriorities][]*bodyFlight
 	var abandoned []*bodyFlight
 	for _, f := range replay {
+		f.stopAbandonTimerLocked()
 		f.started = false
+		f.firstBodyByte.Store(false)
 		if f.waiters == 0 || f.ctx.Err() != nil {
 			f.cancel(nil)
 			abandoned = append(abandoned, f)
