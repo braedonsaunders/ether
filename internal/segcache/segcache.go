@@ -56,7 +56,7 @@ const (
 
 var (
 	// ErrTooLarge is returned by Put for a segment bigger than the whole budget.
-	ErrTooLarge = errors.New("segcache: segment larger than cache budget")
+	ErrTooLarge error = refusal("segcache: segment larger than cache budget")
 	// ErrClosed is returned by mutating calls after Close.
 	ErrClosed = errors.New("segcache: cache closed")
 )
@@ -146,11 +146,14 @@ type Cache struct {
 	measuredFloor diskLimit // last admission sample, a hint for playback planning
 
 	// AdmissibleRoom (room.go). room is published under mu from the figures
-	// it reads; fileAccounted (the whole-file bytes the last admission saw)
-	// and filesKnown (it is from the current file pool) are guarded by mu.
+	// it reads; fileAccounted (the whole-file bytes the last admission saw,
+	// with what it admitted), filesKnown (it is from the current file pool)
+	// and measureFailed (the last admission measurement failed) are guarded
+	// by mu.
 	room          atomic.Int64
 	fileAccounted int64
 	filesKnown    bool
+	measureFailed bool
 
 	protMu     sync.Mutex
 	protFn     func() map[string]bool

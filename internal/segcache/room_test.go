@@ -2,7 +2,10 @@ package segcache
 
 import (
 	"context"
+	"errors"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // checkRoomPublished fails when the published room differs from the room
@@ -102,6 +105,57 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			c.evict() // measures: cap = 100 + 450 free - 50 = 500
 			return c
 		}, 400},
+		{"a failed admission measurement is unknown until a good one", func(t *testing.T) *Cache {
+			c := indexed(t, 0)
+			vol := &fakeVolume{total: 1000} // floor 50
+			vol.cache = func() int64 { used, _ := c.Usage(); return used }
+			vol.other.Store(450)
+			c.SetFilePool(&fixedFilePool{})
+			c.SetDiskUsage(vol.usage)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100)) // measures 500
+			if got := c.AdmissibleRoom(); got != 400 {
+				t.Fatalf("room after a good measurement %d, want 400", got)
+			}
+			vol.fail.Store(true)
+			if _, err := c.PrepareFileRoom(1); err == nil {
+				t.Fatal("fixture: the measurement did not fail")
+			}
+			return c
+		}, 0},
+		{"a good measurement after a failed one", func(t *testing.T) *Cache {
+			c := indexed(t, 0)
+			vol := &fakeVolume{total: 1000}
+			vol.cache = func() int64 { used, _ := c.Usage(); return used }
+			vol.other.Store(450)
+			c.SetFilePool(&fixedFilePool{})
+			c.SetDiskUsage(vol.usage)
+			vol.fail.Store(true)
+			_, _ = c.PrepareFileRoom(1)
+			vol.fail.Store(false)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			return c
+		}, 400},
+		{"a failed floor measurement hides the last admission sample", func(t *testing.T) *Cache {
+			c := indexed(t, 0)
+			vol := &fakeVolume{total: 1000}
+			vol.cache = func() int64 { used, _ := c.Usage(); return used }
+			vol.other.Store(450)
+			c.SetFilePool(&fixedFilePool{})
+			c.SetDiskUsage(vol.usage)
+			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			vol.fail.Store(true)
+			c.evict() // the floor measurement fails
+			return c
+		}, 0},
+		{"admitted whole-file bytes count at once", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			pool := &fixedFilePool{accounted: 200}
+			c.SetFilePool(pool)
+			if err := c.MakeFileRoom(200, 0, 300, nil); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}, 500},
 		{"cache off", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			c.SetPolicy(Policy{Mode: "off"})
@@ -183,5 +237,28 @@ func TestAdmissibleRoomCountsPendingUnlinks(t *testing.T) {
 	checkRoomPublished(t, c, "put")
 	if got := c.AdmissibleRoom(); got != 650 {
 		t.Fatalf("room %d, want 650", got)
+	}
+}
+
+// Both admission refusals, and only they, carry the one classification
+// callers outside the cache match.
+func TestAdmissionRefusalsShareOneClassification(t *testing.T) {
+	for _, err := range []error{ErrPoolFull, ErrTooLarge} {
+		if !errors.Is(err, core.ErrCacheRefused) {
+			t.Errorf("%v is not a refusal", err)
+		}
+	}
+	if errors.Is(ErrTooLarge, ErrPoolFull) || errors.Is(ErrPoolFull, ErrTooLarge) {
+		t.Error("the two refusals match each other")
+	}
+	if errors.Is(ErrClosed, core.ErrCacheRefused) || errors.Is(errors.New("write: input/output error"), core.ErrCacheRefused) {
+		t.Error("an ordinary error counts as a refusal")
+	}
+	c := openT(t, t.TempDir(), 100)
+	if err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("a", 0, payload("a", 0, 1, 200)); !errors.Is(err, core.ErrCacheRefused) {
+		t.Errorf("a segment larger than the budget: %v, want a refusal", err)
 	}
 }

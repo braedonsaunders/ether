@@ -446,7 +446,7 @@ var (
 	ErrUnreleased            = errors.New("title has not been released")
 	ErrArticleMissing        = errors.New("article missing on all providers")
 	ErrArticleCorrupt        = errors.New("corrupt article or media data")
-	ErrSegmentCacheFull      = errors.New("media cache has insufficient evictable space") // admission cannot make room for a write
+	ErrCacheRefused          = errors.New("media cache refused the write") // admission: no room, or larger than the budget
 	ErrReleaseRejected       = errors.New("release cannot be streamed")
 	// ErrNoUsableFile reports a structural verdict that a release contains no
 	// file usable for the request (for example, no matching audio/book file or

@@ -26,7 +26,14 @@ type FileCandidate struct {
 // when a write or maintenance pass needs to reclaim space.
 type FileCandidates func() ([]FileCandidate, error)
 
-var ErrPoolFull = core.ErrSegmentCacheFull
+var ErrPoolFull error = refusal("media cache has insufficient evictable space")
+
+// refusal is an admission refusal: errors.Is also matches
+// core.ErrCacheRefused, the one classification callers outside the cache use.
+type refusal string
+
+func (r refusal) Error() string { return string(r) }
+func (refusal) Unwrap() error   { return core.ErrCacheRefused }
 
 // ErrFileUnlinkPending asks the file pool to finish queued unlinks and retry
 // with current accounting before admitting a write.
@@ -164,6 +171,15 @@ func (c *Cache) makeRoom(accounted, unwritten, additional int64, candidates File
 	c.fileAccounted, c.filesKnown = accounted, true
 	c.publishRoomLocked()
 	c.mu.Unlock()
+	defer func() {
+		if roomErr == nil && additional > 0 {
+			// The caller reserves what was admitted; count it at once.
+			c.mu.Lock()
+			c.fileAccounted = accounted + additional
+			c.publishRoomLocked()
+			c.mu.Unlock()
+		}
+	}()
 	cap := c.MediaFileCapacity()
 	if additional > cap {
 		return ErrTooLarge
@@ -361,6 +377,7 @@ func (c *Cache) reserveSegment(files FilePool, size int64) (string, error) {
 		if c.shared == nil {
 			c.mu.Lock()
 			c.segmentReserved += size
+			c.fileAccounted -= size // admitted as a segment, not a file
 			c.publishRoomLocked()
 			c.mu.Unlock()
 			return nil

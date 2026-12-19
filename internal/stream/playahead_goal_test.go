@@ -210,7 +210,7 @@ func TestReadAheadGoalRefusedWriteStopsTheFill(t *testing.T) {
 					src.mu.Lock()
 					scheduled := c.playNext
 					src.mu.Unlock()
-					if !withGoal || how == "other write error" || how == "refused, room unknown" {
+					if !withGoal || how == "other write error" || how == "not kept" || how == "refused, room unknown" {
 						if err != nil || scheduled == 0 {
 							t.Fatalf("err %v, scheduled to %d; want the fill as before", err, scheduled)
 						}

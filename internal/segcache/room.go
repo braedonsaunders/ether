@@ -13,10 +13,11 @@ package segcache
 // It is a planning hint: every write still goes through the real admission.
 //
 // Unknown reads as 0: before the startup accounting completes, before the
-// first measurement of the volume, with no limit and nothing measured, before
-// the first admission with a file pool attached, with the cache off or
-// closed, and for a cache shared between nodes, whose usage lives in the
-// shared database rather than in this node's memory.
+// first measurement of the volume, after a failed measurement until the next
+// good one, with no limit and nothing measured, before the first admission
+// with a file pool attached, with the cache off or closed, and for a cache
+// shared between nodes, whose usage lives in the shared database rather than
+// in this node's memory.
 func (c *Cache) AdmissibleRoom() int64 {
 	if c.shared != nil {
 		if fallback := c.shared.localFallback(); fallback != nil {
@@ -34,17 +35,12 @@ func (c *Cache) publishRoomLocked() {
 
 func (c *Cache) roomLocked() int64 {
 	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
-		(c.files != nil && !c.filesKnown) {
-		return 0
+		(c.files != nil && !c.filesKnown) || c.measureFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
+		return 0 // includes a floor with no measurement yet
 	}
-	var limit int64
-	switch {
-	case c.measuredFloor.valid:
+	limit := usageLimit(c.budget, c.floorCapSnap, c.floorOKSnap)
+	if c.measuredFloor.valid {
 		limit = usageLimit(c.budget, max(c.measuredFloor.bytes, 0), true)
-	case c.floorEnabled && !c.floorOKSnap:
-		return 0 // the floor applies but has no measurement yet
-	default:
-		limit = usageLimit(c.budget, c.floorCapSnap, c.floorOKSnap)
 	}
 	if limit < 0 {
 		return 0 // no limit and nothing measured

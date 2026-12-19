@@ -123,6 +123,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 		}
 		c.floor = floorStat{failing: true}
 		c.mu.Lock()
+		c.noteMeasureLocked(true)
 		c.floorEnabled = true
 		c.floorOKSnap = false
 		c.floorCapSnap = 0
@@ -135,6 +136,7 @@ func (c *Cache) floorCap(used func() (int64, error), force bool) (int64, bool) {
 	capBytes := max(u+free-floor, 0)
 	c.floor = floorStat{ok: true, at: now, cap: capBytes, floor: floor, free: free}
 	c.mu.Lock()
+	c.noteMeasureLocked(false)
 	c.floorEnabled = true
 	c.floorOKSnap = true
 	c.floorCapSnap = capBytes
