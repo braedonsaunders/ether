@@ -42,7 +42,8 @@ var (
 
 // LookupKeepItem asks providerID, configured with credentialFP, about item
 // id in namespace kind (a TorBox queue id only in the queue): one request
-// (two on Offcloud, whose status names no hash), on the kept background
+// (on Offcloud, whose status names no hash, a status request and then a
+// read of the whole cloud history), on the kept background
 // lane under a Keep reading's refusals and pacing. It writes nothing Play
 // reads. Gone only on the provider's own answer that the item does not
 // exist; any other answer that does not name the item is Unknown.
@@ -53,7 +54,11 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	}
 	_, ad := e.p.(*allDebrid)
 	_, tb := e.p.(*torBox)
-	if !keepPolicies[e.config().Kind].lists || !keepLists(e.p) || kind != ObservedTorrent && (kind != ObservedQueue || !tb) {
+	// Debrid-Link has no by-id lookup until its answer to an unknown id is
+	// measured: its ids= list can answer with the whole account, so an empty
+	// answer proves nothing. Its listing and detail reads are unchanged.
+	_, dl := e.p.(*debridLink)
+	if dl || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) || kind != ObservedTorrent && (kind != ObservedQueue || !tb) {
 		return KeepLookup{Answer: KeepUnsupported, Err: ErrUnsupported}
 	}
 	if !keepAddressable(e.p, id) || len(id) > 256 || (ad || tb) && !reKeepNumericID.MatchString(id) {
@@ -75,7 +80,7 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 // {"error":"unknown_ressource","error_code":7} and TorBox 404
 // ITEM_NOT_FOUND, measured after a delete; as documented and not measured,
 // AllDebrid's HTTP 200 MAGNET_INVALID_ID error (it answers errors with
-// 200), a Debrid-Link ids= answer listing nothing, Offcloud 404 with an
+// 200), Offcloud 404 with an
 // {"error":...} the classifier reads as not found (its file documents the
 // error object, not this wording), and Torrin 404 "job not found". A queue
 // entry missing from TorBox's queue may have become a torrent: Unknown.
@@ -130,22 +135,6 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			}), derr
 		} else if rows, _ := decodeADMagnetList(data, true); len(rows) == 1 && rows[0].ID.String() == id {
 			hash, state, err = rows[0].Hash, classifyKeepRow(rows[0]), nil
-		}
-	case *debridLink:
-		get.path, get.query = "/seedbox/list", url.Values{"ids": {id}}
-		data, derr := p.do(ctx, get)
-		rows, listed := keepDLRows(data)
-		if derr != nil {
-			err = derr
-			break
-		}
-		// Its no-such-item answer is a success listing nothing; a row for
-		// another id is an answer to some other question: Unknown.
-		gone = keepGone(&reply, ErrGone, http.StatusOK, func([]byte) bool { return listed && len(rows) == 0 })
-		for _, r := range rows {
-			if r.ID == id && len(rows) == 1 {
-				hash, state, err = r.HashString, classifyKeepRow(r), nil
-			}
 		}
 	case *offcloud:
 		data, derr := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: &reply}, map[string]string{"requestId": id})
@@ -205,8 +194,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 // came with status, the status of the provider's no-such-item answer, is
 // exactly that answer (match, on the body), and the provider's own
 // classifier read it as gone (err) and as nothing else: not auth, plan,
-// throttle, transport or blocked. Debrid-Link's answer is a success, read
-// as gone by the caller.
+// throttle, transport or blocked.
 func keepGone(reply *apiReply, err error, status int, match func([]byte) bool) bool {
 	return reply.body != nil && reply.status == status && errors.Is(err, ErrGone) && match(reply.body) &&
 		!errors.Is(err, ErrAuth) && !errors.Is(err, ErrRateLimited) && !errors.Is(err, ErrTransport) && !errors.Is(err, ErrBlocked)

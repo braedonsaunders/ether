@@ -87,9 +87,8 @@ func lookupService(t *testing.T, kind string, answers map[string]lookupAnswer) (
 // answer comes with, is exactly that answer, and the provider's own
 // classifier reads it as gone and as nothing else. Real-Debrid's 404
 // unknown_ressource and TorBox's 404 ITEM_NOT_FOUND were measured after a
-// delete; AllDebrid's 200 MAGNET_INVALID_ID, Debrid-Link's ids= answer
-// with an empty list, Offcloud's 404 not-found error and Torrin's 404
-// "job not found" are documented, not measured. Every neighbour (the same
+// delete; AllDebrid's 200 MAGNET_INVALID_ID, Offcloud's 404 not-found
+// error and Torrin's 404 "job not found" are documented, not measured. Every neighbour (the same
 // status with another code, the same code with another status, an empty,
 // HTML or cut body, an auth error, a throttle) and every answer naming
 // another id is Unknown, whatever Play makes of it.
@@ -101,8 +100,6 @@ func TestKeepLookupAnswers(t *testing.T) {
 		return `{"success":true,"data":{"id":` + id + `,"hash":"` + upper + `","download_state":"` + state + `","download_present":true,"download_finished":true}}`
 	}
 	adStatus := "/v4.1/magnet/status"
-	dlList := "/seedbox/list"
-	dlRow := func(id string) string { return `{"id":"` + id + `","hashString":"` + testHash + `","status":100}` }
 	ocStatus, ocHistory := "/cloud/status", "/cloud/history"
 	ocHeld := lookupAnswer{200, `[{"requestId":"7","originalLink":"magnet:?xt=urn:btih:` + upper + `","status":"downloaded"}]`}
 	tjob := torrinJobsPath + "/7"
@@ -161,20 +158,6 @@ func TestKeepLookupAnswers(t *testing.T) {
 		{config.DebridAllDebrid, "page", "7", map[string]lookupAnswer{adStatus: {200, `<html>`}}, KeepUnknown, 0},
 		{config.DebridAllDebrid, "cut", "7", map[string]lookupAnswer{adStatus: {200, cutBody + `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"x"}}`}}, KeepUnknown, 0},
 		{config.DebridAllDebrid, "throttled", "7", map[string]lookupAnswer{adStatus: {429, `{}`}}, KeepUnknown, 0},
-
-		{config.DebridDebridLink, "finished", "7", map[string]lookupAnswer{dlList: {200, `{"success":true,"value":[` + dlRow("7") + `]}`}}, KeepPresent, ObservedFinished},
-		{config.DebridDebridLink, "answer without the id", "7", map[string]lookupAnswer{dlList: {200, `{"success":true,"value":[]}`}}, KeepGone, 0},
-		{config.DebridDebridLink, "other rows only", "7", map[string]lookupAnswer{dlList: {200, `{"success":true,"value":[` + dlRow("8") + `]}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "empty body", "7", map[string]lookupAnswer{dlList: {200, ``}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "page", "7", map[string]lookupAnswer{dlList: {200, `<html>`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "cut", "7", map[string]lookupAnswer{dlList: {200, cutBody + `{"success":true,"value":[]}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "empty list on a 404", "7", map[string]lookupAnswer{dlList: {404, `{"success":true,"value":[]}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "bad token", "7", map[string]lookupAnswer{dlList: {401, `{"success":false,"error":"badToken"}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "throttled", "7", map[string]lookupAnswer{dlList: {429, `{}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "null value", "7", map[string]lookupAnswer{dlList: {200, `{"success":true,"value":null}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "an unreadable row", "7", map[string]lookupAnswer{dlList: {200, `{"success":true,"value":[{"id":7}]}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "bad id", "7", map[string]lookupAnswer{dlList: {400, `{"success":false,"error":"badId"}`}}, KeepUnknown, 0},
-		{config.DebridDebridLink, "comma id", "7,8", nil, KeepUnknown, 0},
 
 		{config.DebridOffcloud, "finished", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":{"status":"downloaded","requestId":"7"}}`}, ocHistory: ocHeld}, KeepPresent, ObservedFinished},
 		{config.DebridOffcloud, "flat status", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloading"}`}, ocHistory: ocHeld}, KeepPresent, ObservedTransfer},
@@ -339,7 +322,9 @@ func TestKeepLookupRefusals(t *testing.T) {
 			}
 		})
 	}
-	for _, kind := range []string{config.DebridPremiumize, config.DebridDebridge} {
+	// Debrid-Link has no by-id lookup until its answer to an unknown id is
+	// measured: its ids= list can answer with the whole account.
+	for _, kind := range []string{config.DebridPremiumize, config.DebridDebridge, config.DebridDebridLink} {
 		t.Run(kind, func(t *testing.T) {
 			s, e, requests := lookupService(t, kind, nil)
 			got := s.LookupKeepItem(context.Background(), "id-"+kind, e.accountFP(), ObservedTorrent, "7")
@@ -362,7 +347,6 @@ func TestKeepLookupLeavesPlayAlone(t *testing.T) {
 				"/torrents/info/7":    {404, `{"error":"unknown_ressource","error_code":7}`},
 				"/torrents/mylist":    {404, `{"success":true,"error":"ITEM_NOT_FOUND","data":{}}`},
 				"/v4.1/magnet/status": {200, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"x"}}`},
-				"/seedbox/list":       {200, `{"success":true,"value":[]}`},
 				"/cloud/status":       {404, `{"error":"not found"}`},
 				torrinJobsPath + "/7": {404, `{"error":"job not found"}`},
 			}
@@ -371,7 +355,6 @@ func TestKeepLookupLeavesPlayAlone(t *testing.T) {
 			"/torrents/info/7":    {200, `{"id":"7","hash":"` + testHash + `","status":"downloaded"}`},
 			"/torrents/mylist":    {200, `{"success":true,"data":{"id":7,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true}}`},
 			"/v4.1/magnet/status": {200, `{"status":"success","data":{"magnets":{"id":7,"hash":"` + testHash + `","statusCode":4}}}`},
-			"/seedbox/list":       {200, `{"success":true,"value":[{"id":"7","hashString":"` + testHash + `","status":100}]}`},
 			"/cloud/status":       {200, `{"status":"downloaded"}`},
 			"/cloud/history":      {200, `[{"requestId":"7","originalLink":"magnet:?xt=urn:btih:` + testHash + `","status":"downloaded"}]`},
 			torrinJobsPath + "/7": {200, `{"id":"7","info_hash":"` + testHash + `","status":"complete"}`},
@@ -389,7 +372,10 @@ func TestKeepLookupLeavesPlayAlone(t *testing.T) {
 					p.list.byHash = map[string]string{testHash: "7"}
 				}
 				want := KeepPresent
-				if gone {
+				switch {
+				case kind == config.DebridDebridLink:
+					want = KeepUnsupported // no by-id lookup
+				case gone:
 					want = KeepGone
 				}
 				if got := s.LookupKeepItem(t.Context(), "id-"+kind, e.accountFP(), ObservedTorrent, "7"); got.Answer != want {
