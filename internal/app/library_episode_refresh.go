@@ -8,13 +8,19 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+func libraryHasEpisodeOrders(lib core.Library) bool {
+	return !lib.IsPluginBacked() && (lib.MediaType == core.TypeShow || lib.MediaType == "")
+}
+
 // refreshLibraryEpisodeOrders runs only from explicit refresh actions. A
 // library refresh publishes headers; a title refresh publishes a full tree.
 func (a *App) refreshLibraryEpisodeOrders(ctx context.Context, lib core.Library) error {
-	if a.catalog == nil || lib.MediaType != core.TypeShow || lib.IsPluginBacked() {
+	if a.catalog == nil || !libraryHasEpisodeOrders(lib) {
 		return nil
 	}
-	q := core.BrowseQuery{Filter: libraryAccessFilter(lib), Sort: core.SortKey, NoTotal: true, Limit: 200}
+	f := libraryAccessFilter(lib)
+	f.Type = core.TypeShow
+	q := core.BrowseQuery{Filter: f, Sort: core.SortKey, NoTotal: true, Limit: 200}
 	for {
 		page, err := a.catalog.Browse(catalog.WithPublishedMetadata(ctx), q)
 		if err != nil {

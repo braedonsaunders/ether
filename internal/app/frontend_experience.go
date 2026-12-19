@@ -929,7 +929,25 @@ func (a *App) newSurfaceExperience(protocol core.Protocol, artwork ...frontend.A
 		}
 	}
 	if a.collections != nil {
-		deps.WatchOrderEdge = a.collections.WatchOrderSuccessor
+		deps.WatchOrderEdge = func(ctx context.Context, from core.RatingKey) (core.RatingKey, bool, error) {
+			next, handled, err := a.collections.WatchOrderSuccessor(ctx, from)
+			if err != nil || !handled {
+				return next, handled, err
+			}
+			if from.Kind() == core.KindEpisode && !from.IsPluginKey() {
+				active, err := a.catalog.IsPublishedChild(ctx, from)
+				if err != nil || !active {
+					return 0, false, err
+				}
+			}
+			if next.Kind() == core.KindEpisode && !next.IsPluginKey() {
+				active, err := a.catalog.IsPublishedChild(ctx, next)
+				if err != nil || !active {
+					return 0, true, err
+				}
+			}
+			return next, true, nil
+		}
 		deps.WatchOrderAvailable = (surfaceEditions{app: a}).Available
 	}
 	deps.FlatPluginBrowseRules = a.catalog.FlatPluginBrowseRules

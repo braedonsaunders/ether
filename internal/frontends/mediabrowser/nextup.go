@@ -98,7 +98,7 @@ func (i *instance) watchOrderEpisodePage(r *http.Request, v *frontend.Viewer, sh
 
 // Refresh the authorized episode metadata together. An omitted title retains
 // the metadata Next Up already selected, including scheduled episodes.
-func (i *instance) refreshNextUpEpisodes(r *http.Request, viewer *frontend.Viewer, page []frontend.Title, seriesScoped bool) {
+func (i *instance) refreshNextUpEpisodes(r *http.Request, viewer *frontend.Viewer, page []frontend.Title) {
 	var keys []frontend.RatingKey
 	for _, title := range page {
 		if title.Type == frontend.TypeEpisode {
@@ -130,11 +130,11 @@ func (i *instance) refreshNextUpEpisodes(r *http.Request, viewer *frontend.Viewe
 		if title.Type != frontend.TypeEpisode || fresh.Type != frontend.TypeEpisode {
 			continue
 		}
-		if seriesScoped {
-			// The series lookup already projected the viewer's episode order.
-			fresh.ShowKey, fresh.ParentKey = title.ShowKey, title.ParentKey
-			fresh.Season, fresh.SeasonTitle, fresh.Episode = title.Season, title.SeasonTitle, title.Episode
-		}
+		// Metadata enrichment must not replace the coordinates that the
+		// successor query already selected for this viewer.
+		fresh.ShowKey, fresh.ParentKey = title.ShowKey, title.ParentKey
+		fresh.Season, fresh.SeasonTitle, fresh.Episode = title.Season, title.SeasonTitle, title.Episode
+		fresh.EpisodeOrder, fresh.AbsoluteEpisode = title.EpisodeOrder, title.AbsoluteEpisode
 		if fresh.ShowTitle == "" {
 			fresh.ShowTitle = title.ShowTitle
 		}

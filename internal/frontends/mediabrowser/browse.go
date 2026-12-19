@@ -644,7 +644,7 @@ func (i *instance) browseRoutes() error {
 				r = i.withPageEditions(r, v, keys)
 			}
 			if purpose == frontend.RowNextUp && i.host.Experience != nil && !ordered {
-				i.refreshNextUpEpisodes(r, v, page, series != 0)
+				i.refreshNextUpEpisodes(r, v, page)
 			}
 			i.fillSeriesTitles(r, v, page)
 			if i.protocol == "jellyfin" {

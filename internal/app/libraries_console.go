@@ -2133,7 +2133,7 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 			libJSON(w, 200, map[string]int{"upserted": 0, "deleted": 0, "skipped": 0})
 			return
 		}
-		if lib.MediaType == core.TypeShow && c.queueEpisodeOrderRefresh(lib) {
+		if c.queueEpisodeOrderRefresh(lib) {
 			libJSON(w, http.StatusAccepted, map[string]bool{"running": true})
 			return
 		}
@@ -2235,7 +2235,7 @@ func (c *librariesConsole) handleSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *librariesConsole) queueEpisodeOrderRefresh(lib core.Library) bool {
-	if c.app.catalog == nil || lib.MediaType != core.TypeShow {
+	if c.app.catalog == nil || !libraryHasEpisodeOrders(lib) {
 		return false
 	}
 	return c.app.background.Start(func(ctx context.Context) {

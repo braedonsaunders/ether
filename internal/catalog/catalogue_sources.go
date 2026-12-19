@@ -11,7 +11,7 @@ func (c *Catalog) SetCatalogueSourceLoader(load func(context.Context, []string) 
 }
 func (c *Catalog) ensureCatalogueSources(ctx context.Context, f core.Filter) error {
 	// Local search reads the stored membership even if a source is stale.
-	if c.catalogueSourceLoader == nil || core.SearchLocalOnly(ctx) {
+	if c.catalogueSourceLoader == nil || core.SearchLocalOnly(ctx) || publishedMetadata(ctx) {
 		return nil
 	}
 	if len(f.CatalogueSources) > 0 {
