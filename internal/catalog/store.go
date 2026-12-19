@@ -1685,6 +1685,12 @@ func prepareTitleUpsert(t core.Title, o upsertOpts, now int64) (preparedTitleUps
 		showTMDB = t.ShowKey.TMDB()
 	}
 	// For episodes/seasons, IDs.TMDB is their own TMDB id. show_tmdb stored separately.
+	// A season or episode can never carry its show's TMDB id as its own: some
+	// providers report the series id in an episode's external ids, and storing
+	// it would make the child row claim the show's identity.
+	if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && showTMDB > 0 && t.IDs.TMDB == showTMDB {
+		t.IDs.TMDB = 0
+	}
 	var releasedTS int64
 	var releaseEpoch int
 	if t.ManualType != "" && t.Released.IsZero() {
@@ -1794,7 +1800,7 @@ INSERT INTO catalog_titles (key,type,tmdb_id,imdb,tvdb,show_key,show_tmdb,show_t
  year_source,primary_released_ts,summary_language,tagline_language,poster_brand` + foldCols + `)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?` + foldVals + `)
 ON CONFLICT(key) DO UPDATE SET
- type=excluded.type, tmdb_id=excluded.tmdb_id, adult=excluded.adult,
+ type=excluded.type, tmdb_id=CASE WHEN excluded.tmdb_id<>0 THEN excluded.tmdb_id ELSE catalog_titles.tmdb_id END, adult=excluded.adult,
  imdb=CASE WHEN excluded.imdb<>'' THEN excluded.imdb ELSE catalog_titles.imdb END,
  tvdb=CASE WHEN excluded.tvdb<>0 THEN excluded.tvdb ELSE catalog_titles.tvdb END,
  show_key=excluded.show_key, show_tmdb=excluded.show_tmdb, show_title=excluded.show_title,

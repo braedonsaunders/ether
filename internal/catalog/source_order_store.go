@@ -808,7 +808,13 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	for i, row := range rows {
 		season, key := seasons[row.Season], keys[i]
 		if previous, ok := episodeByKey[key]; ok {
-			ids := mergeSourceIDs(previous.ids, row.IDs)
+			// An episode never carries its show's TMDB id as its own; some
+			// providers report the series id among an episode's external ids.
+			providerIDs := row.IDs
+			if show.IDs.TMDB > 0 && providerIDs.TMDB == show.IDs.TMDB {
+				providerIDs.TMDB = 0
+			}
+			ids := mergeSourceIDs(previous.ids, providerIDs)
 			if ids != previous.ids {
 				_, err = tx.ExecContext(ctx, `UPDATE catalog_titles SET tmdb_id=?,tvdb=?,imdb=? WHERE key=?`, ids.TMDB, ids.TVDB, ids.IMDB, key)
 				if err != nil {
