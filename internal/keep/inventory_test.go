@@ -103,8 +103,8 @@ func TestDuePlan(t *testing.T) {
 	if pg {
 		explain = "EXPLAIN "
 	}
-	query := dueJobsSQL
-	rows := must(db.QueryContext(ctx, explain+query, 1, 1, 0, 10000, 10))
+	query := dueJobsSQL + limit(10)
+	rows := must(db.QueryContext(ctx, explain+query))
 	defer rows.Close()
 	var plan string
 	for rows.Next() {
@@ -119,7 +119,7 @@ func TestDuePlan(t *testing.T) {
 	}
 	check(t, rows.Err())
 	t.Log(plan)
-	if !strings.Contains(plan, "keep_jobs_due") || !strings.Contains(plan, "retry_at") {
+	if !strings.Contains(plan, "keep_jobs_due_at") || !strings.Contains(plan, "due_at") {
 		t.Error("missing due index range")
 	}
 }

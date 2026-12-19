@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -26,6 +27,13 @@ var (
 	ErrAlreadyKept = errors.New("keep: title is already kept with different settings")
 	// ErrSlotConflict is an Update to a slot already used by this title and scope.
 	ErrSlotConflict = errors.New("keep: title is already kept in that slot")
+	// ErrInvalidJob is a job no write may store. Met on a stored job, no
+	// claim can ever succeed: for example a job a late publication took
+	// over the add cap.
+	ErrInvalidJob = errors.New("keep: invalid job")
+	// ErrNotLeader is a runner write refused because another node has led
+	// since this one took its leadership epoch.
+	ErrNotLeader = fmt.Errorf("keep: no longer the cluster leader: %w", ErrStale)
 )
 
 // Scope is what a keep covers.
@@ -178,6 +186,9 @@ type Job struct {
 	ResumeRelease   string
 	WaitUntil       time.Time
 	WaitingSince    time.Time
+	// Park says why a passive wait (WaitUntil == Passive) waits: ParkEvidence
+	// or ParkPermanent. It is empty for every other job.
+	Park string
 	// Coverage names the Keep source refusals the last verdict was reached
 	// under (core.ValidKeepCoverage); empty when the search missed none.
 	Coverage  string
@@ -193,9 +204,30 @@ type Progress struct {
 
 // Store reads and writes the keep tables.
 type Store struct {
-	pool *sql.DB
-	db   querier
-	now  func() time.Time
+	pool    *sql.DB
+	db      querier
+	now     func() time.Time
+	changes *changeHook
+	// quiet marks the runner's own view inside Advance: its claims,
+	// renewals and results announce no change.
+	quiet bool
+	// clock, when set, replaces the database clock (SetDatabaseClock).
+	clock func(context.Context) (time.Time, error)
+	// stepAt is the clock Advance gave the runner's step. A deadline the
+	// step set after it but that the write's own clock has reached (the
+	// fencing and publication took that long) is stored just after the
+	// write instead, so a cooldown is never stored already due.
+	stepAt time.Time
+	// leader and epoch fence the runner's recoveries (AsLeader).
+	leader string
+	epoch  int64
+}
+
+// changeHook is shared by a store and its transaction views.
+type changeHook struct {
+	mu    sync.Mutex
+	local []*func(context.Context)
+	inTx  []*func(context.Context, *sql.Tx) error
 }
 
 // NewStore is a Store on db. now may be nil (time.Now).
@@ -203,13 +235,108 @@ func NewStore(db *sql.DB, now func() time.Time) *Store {
 	if now == nil {
 		now = time.Now
 	}
-	return &Store{pool: db, db: db, now: now}
+	return &Store{pool: db, db: db, now: now, changes: &changeHook{}}
+}
+
+// A change is a committed write that creates, replaces, invalidates or
+// reschedules work: a keep, Unkeep, settings, a job added, superseded or
+// updated, a binding, a rekey or a publication outside the runner. The
+// runner's own claims, renewals and results are not changes.
+
+// OnChange adds fn to the functions called after a committed change, on the
+// writer's goroutine; it must not block. The returned function removes it.
+func (s *Store) OnChange(fn func(context.Context)) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.local, fn)
+}
+
+// OnChangeTx adds fn to the functions called inside the transaction of
+// every change, before it commits. An error from fn fails the write, so
+// whatever fn queues on the transaction commits with the change or not at
+// all. The returned function removes it.
+func (s *Store) OnChangeTx(fn func(context.Context, *sql.Tx) error) (remove func()) {
+	return subscribe(&s.changes.mu, &s.changes.inTx, fn)
+}
+
+func subscribe[F any](mu *sync.Mutex, list *[]*F, fn F) func() {
+	p := &fn
+	mu.Lock()
+	*list = append(slices.Clone(*list), p)
+	mu.Unlock()
+	return func() {
+		mu.Lock()
+		*list = slices.DeleteFunc(slices.Clone(*list), func(q *F) bool { return q == p })
+		mu.Unlock()
+	}
+}
+
+func (h *changeHook) snapshot() ([]*func(context.Context), []*func(context.Context, *sql.Tx) error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.local, h.inTx
+}
+
+// Changed reports a committed change to the OnChange functions. Callers
+// that wrote through WithTx call it after their own commit; the store's
+// methods call it themselves.
+func (s *Store) Changed(ctx context.Context) {
+	local, _ := s.changes.snapshot()
+	for _, fn := range local {
+		(*fn)(ctx)
+	}
+}
+
+// notify runs the OnChangeTx functions inside a change's transaction. In a
+// caller's transaction (WithTx) it runs on that transaction, which then
+// carries the notification to its commit.
+func (s *Store) notify(ctx context.Context, tx *sql.Tx) error {
+	if s.quiet {
+		return nil
+	}
+	_, inTx := s.changes.snapshot()
+	for _, fn := range inTx {
+		if err := (*fn)(ctx, tx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// wake calls Changed after a method's own commit. Inside a caller's
+// transaction nothing is committed yet, so the caller reports it.
+func (s *Store) wake(ctx context.Context) {
+	if _, inTx := s.db.(*sql.Tx); !inTx && !s.quiet {
+		s.Changed(ctx)
+	}
 }
 
 // DatabaseTime is the shared clock for lease deadlines and inventory reads.
+// Every comparison with the database clock goes through it.
 func (s *Store) DatabaseTime(ctx context.Context) (time.Time, error) {
+	if s.clock != nil {
+		return s.clock(ctx)
+	}
 	n, err := store.ClockMillis(ctx, store.DialectOf(s.pool), s.db)
 	return fromMS(n), err
+}
+
+// clockSQL is the database time for one statement: the database's own
+// clock as an SQL expression, or the clock SetDatabaseClock set as an
+// argument.
+func (s *Store) clockSQL(ctx context.Context) (string, []any, error) {
+	if s.clock == nil {
+		return store.ClockMillisSQL(store.DialectOf(s.pool)), nil, nil
+	}
+	at, err := s.clock(ctx)
+	if err != nil {
+		return "", nil, err
+	}
+	return `CAST(? AS BIGINT)`, []any{ms(at)}, nil
+}
+
+// SetDatabaseClock replaces the database clock of s and of every view made
+// from it later, for tests. Production reads the database.
+func (s *Store) SetDatabaseClock(clock func(context.Context) (time.Time, error)) {
+	s.clock = clock
 }
 
 func ms(t time.Time) int64 {
@@ -332,14 +459,23 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 				return err
 			}
 			if n > 0 && batch != "" {
-				if _, err := s.WithTx(tx).AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
+				// The press is one change: its notification is sent once, below.
+				in := s.WithTx(tx)
+				in.quiet = true
+				if _, err := in.AddJob(ctx, Job{KeepID: got.ID, Kind: JobAdd, Batch: batch}); err != nil {
 					return err
 				}
 			}
 		}
 		out = got
-		return insertReason(ctx, tx, got.ID, r, now)
+		if err := insertReason(ctx, tx, got.ID, r, now); err != nil {
+			return err
+		}
+		return s.notify(ctx, tx)
 	})
+	if err == nil {
+		s.wake(ctx)
+	}
 	return out, err
 }
 
@@ -413,7 +549,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 		}
 		// Lock the rows the cascade will visit before locking any hold.
 		if store.DialectOf(s.pool) == store.Postgres {
-			if _, err := tx.ExecContext(ctx, `SELECT id FROM keep_jobs WHERE keep_id=? ORDER BY id FOR UPDATE`, id); err != nil {
+			if _, err := s.WithTx(tx).lockIDs(ctx, `SELECT id FROM keep_jobs WHERE keep_id=?`, id); err != nil {
 				return err
 			}
 			if _, err := tx.ExecContext(ctx, `SELECT title_key FROM keep_bindings WHERE keep_id=? ORDER BY title_key FOR UPDATE`, id); err != nil {
@@ -450,8 +586,11 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 			}
 		}
 		removed = true
-		return nil
+		return s.notify(ctx, tx)
 	})
+	if removed && err == nil {
+		s.wake(ctx)
+	}
 	return removed && err == nil, err
 }
 
@@ -514,23 +653,39 @@ func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
 		return Keep{}, err
 	}
 	now := s.now()
-	res, err := s.db.ExecContext(ctx, `UPDATE keep_titles SET slot=?,profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		res, err := tx.ExecContext(ctx, `UPDATE keep_titles SET slot=?,profile=?,monitor=?,target_providers=?,revision=revision+1,updated_at=?
 WHERE id=? AND revision=?`, k.Slot, k.Profile, monitor, targets, ms(now), k.ID, k.Revision)
-	if err != nil {
-		var pgErr *pgconn.PgError
-		var sqliteErr *sqlite.Error
-		// Slot is the only part of a unique key this statement can change.
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "keep_titles_title_key_scope_slot_key" ||
-			errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
-			return Keep{}, ErrSlotConflict
+		if err != nil {
+			var pgErr *pgconn.PgError
+			var sqliteErr *sqlite.Error
+			// Slot is the only part of a unique key this statement can change.
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "keep_titles_title_key_scope_slot_key" ||
+				errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE {
+				return ErrSlotConflict
+			}
+			return err
 		}
-		return Keep{}, err
-	}
-	if err := s.revisionCheck(ctx, res, `SELECT 1 FROM keep_titles WHERE id=?`, k.ID); err != nil {
+		if err := st.revisionCheck(ctx, res, `SELECT 1 FROM keep_titles WHERE id=?`, k.ID); err != nil {
+			return err
+		}
+		// Settings come first in the lock order; then the parks they free.
+		ids, err := st.lockParked(ctx, releaseKeep, k.ID)
+		if err != nil {
+			return err
+		}
+		if _, err := st.byIDs(ctx, releaseSQL, ids); err != nil {
+			return err
+		}
+		return s.notify(ctx, tx)
+	})
+	if err != nil {
 		return Keep{}, err
 	}
 	k.Revision++
 	k.UpdatedAt = fromMS(ms(now))
+	s.wake(ctx)
 	return k, nil
 }
 
@@ -626,7 +781,11 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 // WithTx uses the caller's transaction for all reads and writes. The caller
 // must roll back on error except for a spent add refused by Publish.
-func (s *Store) WithTx(tx *sql.Tx) *Store { return &Store{pool: s.pool, db: tx, now: s.now} }
+func (s *Store) WithTx(tx *sql.Tx) *Store {
+	v := *s
+	v.db = tx
+	return &v
+}
 
 func lockKeep(ctx context.Context, tx *sql.Tx, id int64) (Keep, error) {
 	return scanKeep(tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=? RETURNING `+keepColumns, id))

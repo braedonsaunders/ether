@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -12,15 +13,36 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-type testClock struct{ t time.Time }
+// testClock holds a test store's node clock (t) and its database clock
+// (db), both starting at testEpoch: no test depends on the database's real
+// clock. A test moves either by assignment.
+type testClock struct{ t, db time.Time }
 
 func (c *testClock) now() time.Time { return c.t }
+
+func (c *testClock) database(context.Context) (time.Time, error) { return c.db, nil }
+
+// testEpoch is a fixed instant, so a test reads the same times on every run
+// and engine.
+var testEpoch = time.UnixMilli(1_900_000_000_000)
 
 func newTestStore(t *testing.T) (*Store, *sql.DB, *testClock) {
 	t.Helper()
 	db := store.OpenTest(t)
-	clock := &testClock{t: time.UnixMilli(must(store.ClockMillis(t.Context(), store.DialectOf(db), db)))}
-	return NewStore(db, clock.now), db, clock
+	clock := &testClock{t: testEpoch, db: testEpoch}
+	return clock.store(db), db, clock
+}
+
+// fixedStore opens a store whose clocks both stand at testEpoch.
+func fixedStore(db *sql.DB) *Store {
+	return (&testClock{t: testEpoch, db: testEpoch}).store(db)
+}
+
+// store opens another store on db with these clocks, as a restart would.
+func (c *testClock) store(db *sql.DB) *Store {
+	s := NewStore(db, c.now)
+	s.SetDatabaseClock(c.database)
+	return s
 }
 
 var owner = Reason{Reason: "owner"}
@@ -359,7 +381,8 @@ func TestJobsQueueAndProgress(t *testing.T) {
 	}
 	set(parked, JobParked, 2, clock.t.Add(-time.Minute))
 	due, err = s.DueJobs(ctx, 10)
-	if err != nil || len(due) != 2 || due[0].ID != jobs[2].ID || due[1].ID != jobs[3].ID || due[1].Status != JobQueued {
+	// Earliest deadline first: the requeued job is due from the epoch.
+	if err != nil || len(due) != 2 || due[0].ID != jobs[3].ID || due[1].ID != jobs[2].ID || due[0].Status != JobQueued {
 		t.Fatalf("due after restart %+v %v", due, err)
 	}
 	if js, err := s.Jobs(ctx, jobs[2].KeepID); err != nil || len(js) != 1 || js[0].Adds != 2 {
