@@ -468,13 +468,14 @@ func (s *Server) buildSectionHubs(r *http.Request, sec Section, promotedOnly boo
 		}
 	}
 	perftrace.CataloguePhase(ctx, "render")
-	var candidates []frontend.Title
+	var candidates, published []frontend.Title
 	for _, spec := range specs {
 		if !spec.membershipChecked {
 			candidates = append(candidates, spec.Items...)
+			published = append(published, spec.PublishedItems...)
 		}
 	}
-	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates, published)
 	if !buildingHomeScreen(ctx) {
 		ctx = s.withRatingBatch(ctx, pr.User, candidates)
 	}
@@ -904,12 +905,13 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender
 	var preparePages []func()
-	var candidates []frontend.Title
+	var candidates, published []frontend.Title
 	queuePage := func(spec hubSpec, hc hubCtx, vis frontend.Visibility) {
 		index := len(pages)
 		pages = append(pages, hubRender{})
 		if !spec.membershipChecked && len(spec.Collections) == 0 {
 			candidates = append(candidates, spec.Items...)
+			published = append(published, spec.PublishedItems...)
 		}
 		preparePages = append(preparePages, func() {
 			pages[index] = s.prepareHomeHub(ctx, pr, spec, hc, vis)
@@ -1230,7 +1232,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			finish[sec.ID] = prepareSection(sec, includeContinue, candidateSelection)
 		}
 	}
-	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates, published)
 	for _, prepare := range preparePages {
 		prepare()
 	}

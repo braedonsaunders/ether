@@ -741,6 +741,7 @@ func (s *Server) prepareHubPages(ctx context.Context, pr *Request, pages []hubRe
 		if buildingHomeScreen(ctx) {
 			ctx, batch.spokenCounts = s.homeSpokenFacts(ctx, pr, all)
 			batch.spokenPrepared = true
+			s.preloadHomeShowOrders(ctx, pr, pages, batch.episodeOrder)
 		}
 		batch.state = s.stateFor(ctx, pr, watch)
 		if pr.User != nil {
@@ -876,7 +877,7 @@ func (s *Server) preloadHubRows(ctx context.Context, pr *Request, hubs []fronten
 		for _, hub := range hubs {
 			titles = append(titles, hub.Items...)
 		}
-		ctx = s.preloadHomeRowFacts(ctx, pr, titles)
+		ctx = s.preloadHomeRowFacts(ctx, pr, titles, nil)
 		ctx = s.withRatingBatch(ctx, pr.User, titles)
 	}
 	return ctx
@@ -1226,25 +1227,28 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		discovery = append(discovery, spec.Hub)
 	}
 
-	var candidates []frontend.Title
+	var candidates, published []frontend.Title
 	specs := make([]hubSpec, 0, len(hubs)+len(discovery))
 	filterPromoted := promotedOnly && !composed
 	for _, hub := range hubs {
 		if hub.ID != "home.ondeck" && frontend.HomePurpose(hub) != "continue" && (!filterPromoted || hub.Promoted) {
 			specs = append(specs, hubSpec{Hub: hub})
 			candidates = append(candidates, hub.Items...)
+			published = append(published, hub.PublishedItems...)
 		}
 	}
 	for _, hub := range discovery {
 		specs = append(specs, hubSpec{Hub: hub})
 		candidates = append(candidates, hub.Items...)
+		published = append(published, hub.PublishedItems...)
 	}
 	for _, spec := range progress {
 		if !spec.membershipChecked {
 			candidates = append(candidates, spec.Items...)
+			published = append(published, spec.PublishedItems...)
 		}
 	}
-	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
+	ctx = s.preloadHomeRowFacts(ctx, pr, candidates, published)
 	pages := make([]hubRender, 0, len(progress)+len(specs))
 	ids := make([]string, 0, len(specs))
 	vis := s.visibilityCtx(ctx)

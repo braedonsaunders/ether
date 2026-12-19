@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -23,9 +24,12 @@ type pageReadContext struct {
 func (c pageReadContext) Value(key any) any { return c.values.Value(key) }
 
 // Prime candidate facts before individual shelves select membership.
-func (s *Server) preloadHomeRowFacts(ctx context.Context, pr *Request, candidates []frontend.Title) context.Context {
-	if loader, ok := s.catalog().(frontend.RowFactsLoader); ok && len(candidates) > 0 {
-		loader.LoadRowFacts(ctx, candidates)
+// published lists shelves' full published memberships: a shelf selects its
+// cards from them (buildSnapshotItems), so their row facts are read in the
+// same batch rather than once per shelf. They are not visibility candidates.
+func (s *Server) preloadHomeRowFacts(ctx context.Context, pr *Request, candidates, published []frontend.Title) context.Context {
+	if loader, ok := s.catalog().(frontend.RowFactsLoader); ok && len(candidates)+len(published) > 0 {
+		loader.LoadRowFacts(ctx, slices.Concat(candidates, published))
 	}
 	if len(candidates) == 0 {
 		return ctx

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -24,7 +25,7 @@ type requestVisibilityRows struct {
 
 func (c *Catalog) readVisibilityRows(ctx context.Context, args []any, facts core.TitleFacts) ([]core.Title, error) {
 	cache := core.SearchMemoFrom(ctx)
-	if len(args) == 0 || cache == nil {
+	if len(args) == 0 || cache == nil && !reqmemo.Active(ctx) {
 		return c.readVisibilityRowFacts(ctx, args, facts, facts != 0, false)
 	}
 	// Share raw projections, including misses, without sharing policy
@@ -38,7 +39,18 @@ func (c *Catalog) readVisibilityRows(ctx context.Context, args []any, facts core
 		keys[n] = core.RatingKey(key)
 	}
 	id := fmt.Sprintf("catalog:visibility-rows:%p:%p:%d:%d", c, c.metadataReader(ctx), c.writeGen.Load(), facts)
-	memo := cache.LoadOrStore(id, &requestVisibilityRows{byKey: make(map[core.RatingKey]core.Title)}).(*requestVisibilityRows)
+	var memo *requestVisibilityRows
+	if cache != nil {
+		memo = cache.LoadOrStore(id, &requestVisibilityRows{byKey: make(map[core.RatingKey]core.Title)}).(*requestVisibilityRows)
+	} else {
+		// A read request shares the same projections between its phases:
+		// Home reads the series of every shelf once in prepareHubPages, and
+		// each shelf's admission and cut then find them here instead of
+		// reading their own share again.
+		memo, _ = reqmemo.Do(ctx, id, func() (*requestVisibilityRows, error) {
+			return &requestVisibilityRows{byKey: make(map[core.RatingKey]core.Title)}, nil
+		})
+	}
 	memo.mu.Lock()
 	defer memo.mu.Unlock()
 	var missing []any

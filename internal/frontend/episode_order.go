@@ -31,6 +31,13 @@ type AiredEpisodeTallyReader interface {
 	AiredEpisodeTallies(context.Context, int64, []RatingKey, time.Time, []RatingKey) (map[RatingKey]AiredEpisodeTally, error)
 }
 
+// ShowOrderPreloader reads the episode orders of every show a response will
+// count in one batch, so each shelf's tallies reuse it instead of reading
+// their own shows' orders.
+type ShowOrderPreloader interface {
+	PreloadShowOrders(context.Context, []RatingKey)
+}
+
 // HomeEpisodeGroup is a viewer's stored episode presentation for a Home card.
 type HomeEpisodeGroup struct {
 	Counts    map[int]core.EpisodeTally

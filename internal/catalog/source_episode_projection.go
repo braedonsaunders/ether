@@ -69,6 +69,17 @@ func (c *Catalog) readShowOrders(ctx context.Context, keys []core.RatingKey) (ma
 	return out, nil
 }
 
+// PreloadShowOrders reads the episode orders of shows into this read
+// request's show-order memo in one batch. A Home render calls it once for
+// the shows of every shelf, so each shelf's AiredEpisodeTallies finds its
+// orders (and their library defaults) without another read.
+func (c *Catalog) PreloadShowOrders(ctx context.Context, shows []core.RatingKey) {
+	if !reqmemo.Active(ctx) || ctx.Value(resolvingEpisodeDefault{}) != nil {
+		return
+	}
+	_, _ = c.readShowOrders(ctx, shows)
+}
+
 func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]showOrder, error) {
 	out := make(map[core.RatingKey]showOrder, len(keys))
 	if len(keys) == 0 {

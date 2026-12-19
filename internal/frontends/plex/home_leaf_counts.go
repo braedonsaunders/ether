@@ -10,6 +10,50 @@ import (
 
 type homeLeafOrderKey struct{}
 
+// preloadHomeShowOrders reads, in one batch, the episode orders of every
+// show the shared-order shelves will count (the same selection
+// applyHomeLeafCounts makes per shelf). Each shelf's tallies then find their
+// shows' orders in the request memo, so the order and library reads stay one
+// statement each however many shelves Home paints. Scoped local shelves keep
+// their own reads: an owned source counts without episode orders.
+func (s *Server) preloadHomeShowOrders(ctx context.Context, pr *Request, pages []hubRender, order *episodeOrderView) {
+	if s.state() == nil || pr.User == nil {
+		return
+	}
+	if _, owned := ownedLibrarySource(ctx); owned {
+		return
+	}
+	if _, ok := s.catalog().(frontend.AiredEpisodeTallyReader); !ok {
+		return
+	}
+	preloader, ok := s.catalog().(frontend.ShowOrderPreloader)
+	if !ok {
+		return
+	}
+	var shows []frontend.RatingKey
+	seen := make(map[frontend.RatingKey]bool)
+	for _, page := range pages {
+		if !page.sharedOrder {
+			continue
+		}
+		for i := range page.titles {
+			title := &page.titles[i]
+			show := titleShow(title)
+			if (title.Type != frontend.TypeShow && title.Type != frontend.TypeSeason) || show == 0 || show.Kind() != frontend.KindShow || seen[show] || s.isExpKindKey(title.Key) {
+				continue
+			}
+			if order != nil && order.grouped[show] {
+				continue
+			}
+			seen[show] = true
+			shows = append(shows, show)
+		}
+	}
+	if len(shows) > 1 {
+		preloader.PreloadShowOrders(ctx, shows)
+	}
+}
+
 func (s *Server) applyHomeLeafCounts(ctx context.Context, pr *Request, items []model.Metadata, titles []frontend.Title) bool {
 	reader, ok := s.catalog().(frontend.AiredEpisodeTallyReader)
 	if !ok {
