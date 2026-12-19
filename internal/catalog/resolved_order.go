@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"slices"
 	"strconv"
 	"strings"
@@ -203,8 +204,18 @@ func (c *Catalog) orderCandidates(override, primary core.EpisodeOrder) []core.Ep
 //
 // Every table here carries an alias of its own. The input names the caller's
 // row, often as t, and a table called t in here would answer it with itself.
+//
+// Each choice carries its rank as fixed-width text, and the best choice is
+// the minimum of rank and value together. One rank never holds two different
+// orders: the published order and the manifest each have one row per key, and
+// the two rows a TMDB fallback can produce name the same order. Sorting the
+// choices instead would put a sort in the plan of every listing that asks,
+// once for each of its rows.
 func (c *Catalog) selectedOrderSQL(show string) string {
 	quoted := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
+	fallbacks := c.fallbackOrderIDs()
+	width := len(strconv.Itoa(len(fallbacks) + 3))
+	rank := func(n int) string { return fmt.Sprintf("'%0*d'", width, n) }
 	usable := func(source core.MetadataSource, alias string) string {
 		predicate := alias + ".provider=" + quoted(string(source.ID()))
 		if source.ID() == core.MetadataPlex {
@@ -225,23 +236,23 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 	if len(approved) > 0 {
 		available = "(" + strings.Join(approved, " OR ") + ")"
 	}
-	q := `SELECT order_choice.show_key AS show_key,order_choice.provider AS provider,order_choice.order_kind AS order_kind,1 AS priority
+	q := `SELECT order_choice.show_key AS show_key,order_choice.provider AS provider,order_choice.order_kind AS order_kind,` + rank(1) + ` AS choice_rank
  FROM catalog_resolved_order order_choice WHERE order_choice.show_key=` + show + ` AND ` + available + `
- UNION ALL SELECT order_show.key,'manual','aired',0 FROM catalog_titles order_show
+ UNION ALL SELECT order_show.key,'manual','aired',` + rank(0) + ` FROM catalog_titles order_show
  WHERE order_show.key=` + show + ` AND order_show.manual_type='show'`
 	if len(approvedManifest) != 0 {
-		q += ` UNION ALL SELECT order_layout.show_key,order_layout.provider,order_layout.order_kind,2 FROM catalog_resolved_order order_choice
+		q += ` UNION ALL SELECT order_layout.show_key,order_layout.provider,order_layout.order_kind,` + rank(2) + ` FROM catalog_resolved_order order_choice
  JOIN catalog_order_manifest order_layout ON order_layout.show_key=order_choice.show_key
  AND order_layout.provider=order_choice.primary_provider AND order_layout.order_kind=order_choice.primary_kind
  WHERE order_choice.show_key=` + show + ` AND (` + strings.Join(approvedManifest, " OR ") + `)`
 	}
-	for i, id := range c.fallbackOrderIDs() {
+	for i, id := range fallbacks {
 		source := c.metadataSources.Get(core.MetadataSourceID(id))
 		order := sourceDefaultOrder(source)
 		if order.Source == "" || !source.Configured() {
 			continue
 		}
-		priority := strconv.Itoa(i + 3)
+		priority := rank(i + 3)
 		q += ` UNION ALL SELECT order_layout.show_key,order_layout.provider,order_layout.order_kind,` + priority + ` FROM catalog_order_manifest order_layout
  WHERE order_layout.show_key=` + show + ` AND ` + usable(source, "order_layout") + ` AND order_layout.order_kind=` + quoted(order.Kind)
 		if order == tmdbAired {
@@ -255,11 +266,15 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 		// Pre-publication local mirrors don't require the provider to be
 		// online to read episodes already stored. This does not bypass an
 		// explicit fallback policy or revive a withdrawn resolved order.
-		q += ` UNION ALL SELECT order_show.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+3) + ` FROM catalog_titles order_show
+		q += ` UNION ALL SELECT order_show.key,'tmdb','aired',` + rank(len(fallbacks)+3) + ` FROM catalog_titles order_show
  WHERE order_show.key=` + show + ` AND order_show.key<2900000000000000
  AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order order_choice WHERE order_choice.show_key=order_show.key)`
 	}
-	return `SELECT show_key,provider,order_kind FROM (` + q + `) choices ORDER BY priority LIMIT 1`
+	value := func(column string) string {
+		return `SUBSTR(MIN(choice_rank||` + column + `),` + strconv.Itoa(width+1) + `) AS ` + column
+	}
+	return `SELECT MIN(show_key) AS show_key,` + value("provider") + `,` + value("order_kind") + `
+ FROM (` + q + `) choices HAVING COUNT(*)>0`
 }
 
 func (c *Catalog) alternateOrderSQL(show string) string {
