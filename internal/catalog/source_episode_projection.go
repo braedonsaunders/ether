@@ -417,12 +417,20 @@ func (c *Catalog) orderForParent(ctx context.Context, key core.RatingKey) (*core
 
 func (c *Catalog) orderSeasonByKey(ctx context.Context, show core.RatingKey, order core.EpisodeOrder, key core.RatingKey) (orderSeason, error) {
 	var season orderSeason
-	err := c.db.QueryRowContext(ctx, `SELECT season,season_key,title,summary,poster,air_date,episode_count,fetched_at,provider_id
- FROM catalog_order_seasons WHERE show_key=? AND provider=? AND order_kind=? AND season_key=? LIMIT 1`, show, order.Source, order.Kind, key).
-		Scan(&season.Season, &season.key, &season.Title, &season.Summary, &season.PosterPath, &season.AirDate, &season.EpisodeCount, &season.fetched, &season.Ref.ID)
-	if errors.Is(err, sql.ErrNoRows) {
+	ctx = c.bindOrderAccount(ctx, c.metadataSources.Get(order.Source))
+	if c.checkOrderAccount(ctx, order.Source) != nil {
 		return season, core.ErrNotFound
 	}
+	err := c.db.QueryRowContext(ctx, `SELECT s.season,s.season_key,s.title,s.summary,s.poster,s.air_date,s.episode_count,s.fetched_at,s.provider_id
+ FROM catalog_order_seasons s JOIN catalog_order_manifest m
+ ON m.show_key=s.show_key AND m.provider=s.provider AND m.order_kind=s.order_kind
+ WHERE s.show_key=? AND s.provider=? AND s.order_kind=? AND s.season_key=? AND m.account_scope=? LIMIT 1`,
+		show, order.Source, order.Kind, key, orderAccountScope(ctx)).
+		Scan(&season.Season, &season.key, &season.Title, &season.Summary, &season.PosterPath, &season.AirDate, &season.EpisodeCount, &season.fetched, &season.Ref.ID)
+	if errors.Is(err, sql.ErrNoRows) || c.checkOrderAccount(ctx, order.Source) != nil {
+		return orderSeason{}, core.ErrNotFound
+	}
+	season.Ref.Source, season.Ref.Type = order.Source, core.TypeSeason
 	return season, err
 }
 

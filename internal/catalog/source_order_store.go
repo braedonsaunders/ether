@@ -228,6 +228,9 @@ func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sq
 	if errors.Is(err, sql.ErrNoRows) {
 		err = core.ErrNotFound
 	}
+	if err == nil {
+		err = fenceOrderJob(ctx, tx)
+	}
 
 	if err != nil {
 		tx.Rollback()
@@ -237,6 +240,11 @@ func (c *Catalog) beginOrderWrite(ctx context.Context, show core.RatingKey) (*sq
 }
 
 func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder, rows []core.SeasonSummary) error {
+	release, err := c.acquireOrderPublication(ctx, order.Source)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := c.beginOrderWrite(ctx, show.Key)
 	if err != nil {
 		return err
@@ -258,6 +266,11 @@ func (c *Catalog) storeOrderManifest(ctx context.Context, show *core.Title, orde
 // A forced tree refresh publishes the manifest and all validated memberships
 // together, so incomplete provider reads leave the last complete order intact.
 func (c *Catalog) storeOrderTree(ctx context.Context, show *core.Title, order core.EpisodeOrder, summaries []core.SeasonSummary, episodes map[int][]core.EpisodeDetail) error {
+	release, err := c.acquireOrderPublication(ctx, order.Source)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := c.beginOrderWrite(ctx, show.Key)
 	if err != nil {
 		return err
@@ -392,7 +405,7 @@ func writeOrderManifest(ctx context.Context, tx *sql.Tx, show *core.Title, order
 			}
 		}
 	}
-	if changed || len(removed) != 0 {
+	if changed || len(removed) != 0 || core.MetadataRefreshRequested(ctx) {
 		if err := invalidateReleaseCrosswalk(ctx, tx, show.Key, order); err != nil {
 			return err
 		}
@@ -512,6 +525,11 @@ func (c *Catalog) storeOrderSeason(ctx context.Context, show *core.Title, order 
 }
 
 func (c *Catalog) storeOrderSeasons(ctx context.Context, show *core.Title, order core.EpisodeOrder, batch []orderSeasonEpisodes) error {
+	release, err := c.acquireOrderPublication(ctx, order.Source)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := c.beginOrderWrite(ctx, show.Key)
 	if err != nil {
 		return err

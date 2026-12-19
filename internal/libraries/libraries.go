@@ -231,6 +231,7 @@ type Service struct {
 	now                    func() time.Time
 	gen                    atomic.Uint64
 	onChange               atomic.Pointer[func()]
+	onOrderPolicyChange    atomic.Pointer[func()]
 	snap                   atomic.Pointer[snapshot]
 	showSpecialsDefault    bool
 }
@@ -304,9 +305,16 @@ func (s *Service) SetChangeHook(hook func()) {
 	s.onChange.Store(&hook)
 }
 
+func (s *Service) SetOrderPolicyChangeHook(hook func()) {
+	s.onOrderPolicyChange.Store(&hook)
+}
+
 func (s *Service) changed() {
 	s.gen.Add(1)
 	if hook := s.onChange.Load(); hook != nil && *hook != nil {
+		(*hook)()
+	}
+	if hook := s.onOrderPolicyChange.Load(); hook != nil && *hook != nil {
 		(*hook)()
 	}
 }

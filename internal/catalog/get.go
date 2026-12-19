@@ -452,6 +452,11 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 	if err := c.dateSeasonSummaries(ctx, t, d, seasons); err != nil {
 		return err
 	}
+	release, err := c.acquireOrderPublication(ctx, core.MetadataTMDB)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Publish season summaries before marking the show fresh. Readers can
 	// use these stubs even while the episode payloads are still loading.
 	items := make([]upsertItem, 0, len(seasons)+1)
@@ -462,6 +467,9 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 		keep = append(keep, core.RatingKey(season.Season))
 	}
 	if err := c.upsertItems(ctx, items, func(ctx context.Context, tx *sql.Tx) error {
+		if err := fenceOrderJob(ctx, tx); err != nil {
+			return err
+		}
 		for _, season := range seasons {
 			if err := setCanonicalChild(ctx, tx, season.Key, 1); err != nil {
 				return err
@@ -480,7 +488,13 @@ func (c *Catalog) storeShowDetails(ctx context.Context, t core.Title, d *tmdb.TV
 	}); err != nil {
 		return err
 	}
-	return c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true}, extra...)
+	if err := c.writeDetail(ctx, t, upsertOpts{browsable: c.meetsThreshold(t), detail: true}, extra...); err != nil {
+		return err
+	}
+	if ctx.Value(orderJobKey{}) == nil && !publishedMetadata(ctx) {
+		return c.QueueOrderPublication(ctx, t.Key)
+	}
+	return nil
 }
 
 // showFresh shortens a Returning Series' detail TTL to activeSeasonTTL, as
@@ -1757,6 +1771,17 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 			return t, nil
 		}
 		if t.Type == core.TypeShow && ctx.Value(canonicalTreeRefreshKey{}) == nil {
+			source, err := c.titleDetailsSource(ctx, t)
+			if err != nil {
+				return nil, err
+			}
+			// Root details are a separate preference from episode order.
+			if source != "" && source != core.MetadataPlex && (source != core.MetadataTMDB || t.Key.Allocated()) {
+				t, err = c.sourceTitleDetails(core.WithMetadataRefresh(ctx), t, source, true)
+				if err != nil {
+					return nil, err
+				}
+			}
 			order, err := c.episodeOrderPolicy(ctx, t)
 			if err != nil {
 				return nil, err
@@ -1764,6 +1789,11 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 			ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, order.Override)
 			if err := c.refreshSelectedOrder(ctx, t, order.Override, order.LibraryDefault, true); err != nil {
 				return nil, err
+			}
+			if source == core.MetadataTMDB && !t.Key.Allocated() && order.Order != tmdbAired {
+				if _, err := c.refreshTitle(ctx, key, true, false); err != nil {
+					return nil, err
+				}
 			}
 			return c.StoredTitle(ctx, key)
 		}

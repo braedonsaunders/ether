@@ -138,44 +138,57 @@ func (c *Catalog) ensureReleaseCrosswalk(ctx context.Context, show *core.Title, 
 				return walk, err
 			}
 		}
-		// Build from both committed layouts under the show lock. A
-		// concurrent withdrawal cannot resurrect an older translation.
-		tx, err := c.beginOrderWrite(ctx, show.Key)
-		if err != nil {
-			return walk, err
-		}
-		defer tx.Rollback()
-		if sceneRef.ID != "" {
-			shown, showExists, err := c.readEpisodeLayoutFrom(ctx, tx, show, order)
-			if err != nil {
-				return walk, err
-			}
-			aired, sceneExists, err := c.readEpisodeLayoutFrom(c.bindOrderAccount(ctx, scene), tx, show, tvdbAired)
-			if err != nil {
-				return walk, err
-			}
-			if showExists && sceneExists && watchLayoutComplete(shown) && watchLayoutComplete(aired) {
-				walk = buildReleaseCrosswalk(crosswalkDetails(shown), crosswalkDetails(aired), false)
-			}
-		}
-		walk.Version = releaseCrosswalkVersion
-		payload, err := json.Marshal(walk)
-		if err != nil {
-			return releaseCrosswalk{}, err
-		}
-		if err := c.checkOrderAccount(ctx, order.Source); err != nil {
-			return releaseCrosswalk{}, err
-		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload,account_scope)
- VALUES(?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload,account_scope=excluded.account_scope`,
-			show.Key, order.Source, order.Kind, c.now().Unix(), string(payload), orderAccountScope(ctx)); err != nil {
-			return releaseCrosswalk{}, err
-		}
-		if err := c.checkOrderAccount(ctx, order.Source); err != nil {
-			return releaseCrosswalk{}, err
-		}
-		return walk, tx.Commit()
+		return c.storeCommittedCrosswalk(ctx, show, order)
 	})
+}
+
+func (c *Catalog) publishCommittedCrosswalk(ctx context.Context, show *core.Title, order core.EpisodeOrder) error {
+	if !crosswalkOrder(order) {
+		return nil
+	}
+	_, err := c.storeCommittedCrosswalk(ctx, show, order)
+	return err
+}
+
+func (c *Catalog) storeCommittedCrosswalk(ctx context.Context, show *core.Title, order core.EpisodeOrder) (releaseCrosswalk, error) {
+	var walk releaseCrosswalk
+	release, err := c.acquireOrderPublication(ctx, order.Source)
+	if err != nil {
+		return walk, err
+	}
+	defer release()
+	// A concurrent membership write or claim change cannot resurrect an
+	// older translation. There are no provider calls in this transaction.
+	tx, err := c.beginOrderWrite(ctx, show.Key)
+	if err != nil {
+		return walk, err
+	}
+	defer tx.Rollback()
+	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+		return walk, err
+	}
+	shown, showExists, err := c.readEpisodeLayoutFrom(ctx, tx, show, order)
+	if err != nil {
+		return walk, err
+	}
+	aired, sceneExists, err := c.readEpisodeLayoutFrom(c.bindOrderAccount(ctx, c.metadataSources.Get(core.MetadataTVDB)), tx, show, tvdbAired)
+	if err != nil {
+		return walk, err
+	}
+	if showExists && sceneExists && watchLayoutComplete(shown) && watchLayoutComplete(aired) {
+		walk = buildReleaseCrosswalk(crosswalkDetails(shown), crosswalkDetails(aired), false)
+	}
+	walk.Version = releaseCrosswalkVersion
+	payload, err := json.Marshal(walk)
+	if err != nil {
+		return releaseCrosswalk{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_release_crosswalk(show_key,provider,order_kind,fetched_at,payload,account_scope)
+ VALUES(?,?,?,?,?,?) ON CONFLICT(show_key,provider,order_kind) DO UPDATE SET fetched_at=excluded.fetched_at,payload=excluded.payload,account_scope=excluded.account_scope`,
+		show.Key, order.Source, order.Kind, c.now().Unix(), string(payload), orderAccountScope(ctx)); err != nil {
+		return releaseCrosswalk{}, err
+	}
+	return walk, tx.Commit()
 }
 
 func crosswalkDetails(layout EpisodeLayout) []core.EpisodeDetail {

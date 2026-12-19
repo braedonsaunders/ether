@@ -124,9 +124,13 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 		a.closers = append(a.closers, a.catalog.FollowCatalogueChanges(nil, nil))
 	}
 	var stopJobs context.CancelFunc
+	var orderDone <-chan struct{}
 	a.catalogJobs, stopJobs = context.WithCancel(context.WithoutCancel(ctx))
 	a.closers = append(a.closers, a.shutdownCloser("media catalogue", "catalogue", func() {
 		stopJobs()
+		if orderDone != nil {
+			<-orderDone
+		}
 		a.catalog.Close()
 	}))
 	a.metadataSources = a.catalog.MetadataSources() // Catalog registers the TMDB adapter.
@@ -156,8 +160,8 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	a.catalog.SetSourceIdentityRekey(func(ctx context.Context, tx *sql.Tx, old, next *core.Title, ranges []core.TitleKeyRange) (func(), error) {
 		return a.rekeyTitleBindings(ctx, tx, old, next, ranges, false)
 	})
-
-	return nil
+	orderDone = a.catalog.StartOrderPublication(a.catalogJobs, a.cfg.AcquirePolicy)
+	return a.wireLibraryEpisodeOrders(ctx, cfg)
 }
 
 // tmdbLibraryDemand reports which media types have a live library drawing on

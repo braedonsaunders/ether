@@ -235,6 +235,15 @@ func (a *App) saveArrCatalogueBatch(ctx context.Context, id, key string, pass *a
 	if len(members) > 0 || len(mappings) > 0 || len(incompleteMappings) > 0 || complete {
 		a.catalog.QueueLibraryMembershipRefresh(key)
 	}
+	changedShows := make([]core.RatingKey, 0, len(titles))
+	for _, title := range titles {
+		if current, mapped := snapshotKeys[title.Key]; !mapped || current {
+			changedShows = append(changedShows, title.Key)
+		}
+	}
+	if err := a.catalog.QueueOrderPublication(writeCtx, changedShows...); err != nil {
+		return true, err
+	}
 	return true, nil
 }
 

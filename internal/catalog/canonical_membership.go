@@ -120,6 +120,11 @@ func canonicalEpisodeKeys(ctx context.Context, tx *sql.Tx, show *core.Title, row
 }
 
 func (c *Catalog) storeCanonicalSeason(ctx context.Context, show *core.Title, header core.Title, episodes []core.Title, opts upsertOpts) error {
+	release, err := c.acquireOrderPublication(ctx, core.MetadataTMDB)
+	if err != nil {
+		return err
+	}
+	defer release()
 	tx, err := c.beginOrderWrite(ctx, show.Key)
 	if err != nil {
 		return err

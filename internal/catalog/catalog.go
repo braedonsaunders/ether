@@ -285,6 +285,8 @@ type Catalog struct {
 	sourceIdentityRekey      atomic.Pointer[sourceIdentityRekey]
 	episodeGroupLoader       atomic.Pointer[metadataGroupLoader]
 	orderFlights             flight.Group[orderFetchKey, struct{}]
+	orderPublicationWake     atomic.Pointer[chan struct{}]
+	orderPublicationLease    func(context.Context) (func(), error)
 	crosswalkFlights         flight.Group[orderFetchKey, releaseCrosswalk]
 	metadataMu               sync.RWMutex
 	metadataProviders        map[string]*metadataRegistration

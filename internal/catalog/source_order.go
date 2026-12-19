@@ -236,6 +236,9 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	}
 	ctx = context.WithValue(ctx, editOrderOverrideKey{}, order)
 	err = c.refreshSelectedOrder(ctx, t, order, cfg.LibraryDefault, false)
+	if err == nil {
+		return c.QueueOrderPublication(ctx, show)
+	}
 	if order.Source != "" || !errors.Is(err, core.ErrNotAvailable) {
 		return err
 	}
@@ -252,7 +255,10 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_resolved_order WHERE show_key=?`, show); err != nil {
 		return err
 	}
-	return c.commitOrderWrite(tx)
+	if err := c.commitOrderWrite(tx); err != nil {
+		return err
+	}
+	return c.QueueOrderPublication(ctx, show)
 }
 
 func validSourceOrder(source core.MetadataSource, kind string) bool {

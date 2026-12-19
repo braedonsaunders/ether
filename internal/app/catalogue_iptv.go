@@ -216,6 +216,7 @@ func (a *App) syncIPTVCatalogue(ctx context.Context, id, providerID string) erro
 	}
 	if (inserted > 0 || deleted > 0) && a.catalog != nil {
 		a.catalog.CatalogueSourcesChanged()
+		return a.catalog.QueueOrderPublication(writeCtx, keys...)
 	}
 	return nil
 }

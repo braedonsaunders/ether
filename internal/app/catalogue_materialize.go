@@ -360,6 +360,11 @@ func (a *App) wireCatalogueSourcesWithArr(arrOptions arrCatalogueOptions) {
 		}
 		if err = tx.Commit(); err == nil {
 			a.catalog.CatalogueSourcesChanged()
+			keys := make([]core.RatingKey, 0, len(unique))
+			for _, title := range unique {
+				keys = append(keys, title.Key)
+			}
+			err = a.catalog.QueueOrderPublication(writeCtx, keys...)
 		}
 		return err
 	}

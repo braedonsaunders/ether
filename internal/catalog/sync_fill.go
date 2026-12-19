@@ -427,9 +427,13 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		}
 		var counts [refreshUnchanged + 1]int
 		var addedTitles []core.Title
+		var orderShows []core.RatingKey
 		added := 0
 		committed := func(t core.Title, outcome refreshOutcome, visibleAdded bool) {
 			counts[outcome]++
+			if t.Type == core.TypeShow && (outcome != refreshUnchanged || core.MetadataRefreshRequested(ctx)) {
+				orderShows = append(orderShows, t.Key)
+			}
 			if visibleAdded {
 				added++
 				if w.c.onTitlesAdded != nil {
@@ -452,6 +456,7 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		}
 		err := w.c.upsertSummaryChunks(ctx, items)
 		w.show, w.hide = w.show[:0], w.hide[:0]
+		queueErr := w.c.QueueOrderPublication(ctx, orderShows...)
 		if w.report {
 			w.c.setProgress(func(p *SyncProgress) {
 				p.TitlesAdded += added
@@ -467,8 +472,8 @@ func (w *syncWriter) flush(ctx context.Context) error {
 		if len(addedTitles) > 0 {
 			w.c.onTitlesAdded(addedTitles)
 		}
-		if err != nil {
-			return err
+		if err != nil || queueErr != nil {
+			return errors.Join(err, queueErr)
 		}
 	}
 	if w.onFlush != nil {
