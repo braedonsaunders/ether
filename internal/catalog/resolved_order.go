@@ -240,8 +240,10 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,` + priority + ` FROM catalog_order_manifest m
  WHERE m.show_key=` + show + ` AND ` + usable(source, "m") + ` AND m.order_kind=` + quoted(order.Kind)
 		if order == tmdbAired {
+			// A packed show key is its TMDB identity: the mirror under it
+			// is TMDB's whether or not the row repeats the number.
 			q += ` UNION ALL SELECT t.key,'tmdb','aired',` + priority + ` FROM catalog_titles t
- WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0`
+ WHERE t.key=` + show + ` AND t.key<2900000000000000`
 		}
 	}
 	if c.config().MetadataFallbacks == nil {
@@ -249,7 +251,7 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 		// online to read episodes already stored. This does not bypass an
 		// explicit fallback policy or revive a withdrawn resolved order.
 		q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+3) + ` FROM catalog_titles t
- WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0
+ WHERE t.key=` + show + ` AND t.key<2900000000000000
  AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=t.key)`
 	}
 	return `SELECT show_key,provider,order_kind FROM (` + q + `) choices ORDER BY priority LIMIT 1`
@@ -272,11 +274,14 @@ func parsePublishedOrder(value string) core.EpisodeOrder {
 func (c *Catalog) effectiveChildSQL(alias string, episode bool, seasonKey string) string {
 	selected := c.alternateOrderSQL(alias + ".show_key")
 	match := "m.season_key=" + alias + ".key"
-	from := "catalog_order_seasons m"
+	// Each joined table states its own condition. SQLite has no form that
+	// takes two tables before the first ON.
+	const onChosen = ` ON m.show_key=chosen.show_key AND m.provider=chosen.provider AND m.order_kind=chosen.order_kind`
+	from := "catalog_order_seasons m" + onChosen
 	canonical := canonicalSeason(alias)
 	if episode {
-		from = `catalog_order_episodes m JOIN catalog_order_seasons os
- ON os.show_key=m.show_key AND os.provider=m.provider AND os.order_kind=m.order_kind AND os.season=m.season`
+		from = `catalog_order_episodes m` + onChosen + `
+ JOIN catalog_order_seasons os ON os.show_key=m.show_key AND os.provider=m.provider AND os.order_kind=m.order_kind AND os.season=m.season`
 		match = "m.episode_key=" + alias + ".key"
 		canonical = canonicalEpisode(alias) + " AND " + canonicalSeasonMembership(alias)
 		if seasonKey != "" {
@@ -286,8 +291,7 @@ func (c *Catalog) effectiveChildSQL(alias string, episode bool, seasonKey string
 	}
 	return `((EXISTS(SELECT 1 FROM (` + c.selectedOrderSQL(alias+".show_key") + `) canonical_order
  WHERE canonical_order.provider='tmdb' AND canonical_order.order_kind='aired' AND canonical_order.show_key<2900000000000000) AND ` + canonical + `)
- OR EXISTS(SELECT 1 FROM (` + selected + `) chosen JOIN ` + from + `
- ON m.show_key=chosen.show_key AND m.provider=chosen.provider AND m.order_kind=chosen.order_kind WHERE ` + match + `))`
+ OR EXISTS(SELECT 1 FROM (` + selected + `) chosen JOIN ` + from + ` WHERE ` + match + `))`
 }
 
 func (c *Catalog) ParentViewedStampSQL() string {

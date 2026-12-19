@@ -386,12 +386,15 @@ func (c *Catalog) effectiveChildBrowseQuery(q core.BrowseQuery, alias string) co
 func (c *Catalog) selectedChildFieldSQL(alias string, episode bool, field, fallback string) string {
 	selected := c.alternateOrderSQL(alias + ".show_key")
 	match := "n.season_key"
-	from := "catalog_order_seasons n"
+	// Each joined table states its own condition. SQLite has no form that
+	// takes two tables before the first ON.
+	const onChosen = " ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind"
+	from := "catalog_order_seasons n" + onChosen
 	value := "n.season"
 	if episode {
 		match = "n.episode_key"
-		from = `catalog_order_episodes n JOIN catalog_order_seasons os
- ON os.show_key=n.show_key AND os.provider=n.provider AND os.order_kind=n.order_kind AND os.season=n.season`
+		from = `catalog_order_episodes n` + onChosen + `
+ JOIN catalog_order_seasons os ON os.show_key=n.show_key AND os.provider=n.provider AND os.order_kind=n.order_kind AND os.season=n.season`
 		value = "n.episode"
 	}
 	if episode && field == "season" {
@@ -403,8 +406,7 @@ func (c *Catalog) selectedChildFieldSQL(alias string, episode bool, field, fallb
 	} else if field == "date" {
 		value = "COALESCE(" + c.scheduleDateSQL("n.air_date") + ",0)"
 	}
-	return "COALESCE((SELECT " + value + " FROM (" + selected + ") chosen JOIN " + from +
-		" ON n.show_key=chosen.show_key AND n.provider=chosen.provider AND n.order_kind=chosen.order_kind WHERE " +
+	return "COALESCE((SELECT " + value + " FROM (" + selected + ") chosen JOIN " + from + " WHERE " +
 		match + "=" + alias + ".key LIMIT 1)," + fallback + ")"
 }
 

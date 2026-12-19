@@ -1198,8 +1198,12 @@ func (c *Catalog) seasonEpisodeQuery(ctx context.Context, showID int64, season, 
 	var total int
 	from := `catalog_titles` + c.indexedBy("catalog_titles_show")
 	where := airedSeasonEpisodeWhere
-	countSQL := `SELECT COUNT(*) FROM catalog_titles` + c.indexedBy("catalog_titles_season_aired_count") + ` WHERE ` + airedSeasonEpisodeWhere
-	countArgs := []any{showKey, season, now}
+	// The covering aired-count index holds packed keys only, and may be named
+	// only by a query that says so. An episode admitted under an allocated
+	// key is counted from the show index, whose entries carry the key.
+	countSQL := `SELECT (SELECT COUNT(*) FROM catalog_titles` + c.indexedBy("catalog_titles_season_aired_count") + ` WHERE ` + airedSeasonEpisodeWhere + ` AND key<5000000000000000)
+ + (SELECT COUNT(*) FROM ` + from + ` WHERE ` + airedSeasonEpisodeWhere + ` AND key>=5000000000000000)`
+	countArgs := []any{showKey, season, now, showKey, season, now}
 	if c.playbackPins.Load() != nil {
 		const pinned = `EXISTS (SELECT 1 FROM resolver_pins p WHERE p.rating_key=catalog_titles.key)`
 		where = seasonEpisodeScope + " AND ((" + seasonEpisodeAired + ") OR " + pinned + ")"
