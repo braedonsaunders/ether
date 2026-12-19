@@ -179,13 +179,22 @@ func (c *Catalog) storedSuccessorWindows(ctx context.Context, windows [][]any, u
 	}
 	query := `WITH requested(anchor_key,show_key,season,episode,provider,order_kind,air_date) AS (` + source + `),
 	clock(now_ts,today,uid) AS (SELECT CAST(? AS BIGINT),CAST(? AS TEXT),` + user + `),
+	positioned AS (
+		SELECT r.anchor_key,r.show_key,COALESCE(e.season,r.season) AS season,COALESCE(e.episode,r.episode) AS episode,
+			r.provider,r.order_kind,COALESCE(NULLIF(e.air_date,''),r.air_date) AS air_date
+		FROM requested r LEFT JOIN catalog_order_episodes e
+			ON e.show_key=r.show_key AND e.provider=r.provider AND e.order_kind=r.order_kind AND e.episode_key=r.anchor_key
+	),
 	resolved AS (
 		SELECT r.*, CASE WHEN r.season=0 AND clock.uid>0 THEN (
 			SELECT regular.key FROM state_continue_watch_candidates w
 			JOIN catalog_titles regular ON regular.key=w.rating_key
-			WHERE w.user_id=clock.uid AND w.series=r.show_key AND regular.season>0 AND regular.episode>0
+			LEFT JOIN catalog_order_episodes e
+				ON e.show_key=r.show_key AND e.provider=r.provider AND e.order_kind=r.order_kind AND e.episode_key=regular.key
+			WHERE w.user_id=clock.uid AND w.series=r.show_key
+			  AND ((r.provider='' AND regular.season>0 AND regular.episode>0) OR (e.season>0 AND e.episode>0))
 			ORDER BY w.stamp DESC,w.source_id DESC LIMIT 1) END AS regular_key
-		FROM requested r CROSS JOIN clock
+		FROM positioned r CROSS JOIN clock
 	), anchors AS (
 		SELECT r.anchor_key,r.show_key,COALESCE(t.season,r.season) AS season,COALESCE(t.episode,r.episode) AS episode,
 			r.provider,r.order_kind,CASE WHEN t.release_known=1 THEN ` + regularAirDate + ` ELSE r.air_date END AS air_date,

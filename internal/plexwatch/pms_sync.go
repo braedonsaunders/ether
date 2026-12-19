@@ -1402,6 +1402,10 @@ func (s *Servers) pmsKeyFor(ctx context.Context, p *pmsPair, key core.RatingKey)
 		}
 		for _, candidate := range candidates {
 			items, err := p.client.byGUID(ctx, p.serverToken, sec.Key, libType, candidate)
+			var status *StatusError
+			if candidate != guid && errors.As(err, &status) && status.Status == http.StatusBadRequest {
+				continue // Older PMS agents may not accept an external GUID filter.
+			}
 			if err != nil {
 				return 0, false, err
 			}

@@ -87,9 +87,10 @@ func payloadFor(t *core.Title) (kind string, payload map[string]any) {
 	}
 	switch k {
 	case core.KindEpisode:
-		if order := t.EpisodeOrder; order.Source != "" && order != (core.EpisodeOrder{Source: core.MetadataTMDB, Kind: core.OrderAired}) {
+		if t.EpisodeOrder.Source != "" && t.IDs != (core.IDs{}) {
 			// Trakt's coordinates are not Ether's display order. Use the
-			// episode's verified provider identifiers instead.
+			// episode's verified provider identifiers even when Ether is
+			// showing the default aired order.
 			return "episode", map[string]any{"episode": map[string]any{"ids": idsOf(t.IDs)}}
 		}
 		season, episode := t.Season, t.Episode
