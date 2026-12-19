@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"maps"
 	"slices"
 	"strconv"
@@ -53,9 +52,9 @@ func crosswalkOrder(order core.EpisodeOrder) bool {
 		!(order.Source == core.MetadataTVDB && (order.Kind == core.OrderAired || order.Kind == "official"))
 }
 
-// ReleaseCrosswalk reads the show metadata cache. Old versions rebuild in the
-// background. Foreground release discovery can fill absent or expired entries.
-func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+// ReleaseCrosswalk reads the last published translation. Only metadata refresh
+// jobs can replace it.
+func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, req core.SearchRequest, _ bool) (core.ReleaseNumbering, error) {
 	order := req.EffectiveEpisodeOrder()
 	if !crosswalkOrder(order) || showKey.Kind() != core.KindShow || req.ManualQuery != "" {
 		return core.ReleaseNumbering{}, nil
@@ -64,23 +63,7 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	if scene == nil || !scene.Configured() {
 		return core.ReleaseNumbering{}, nil
 	}
-	previous, fresh, err := c.readReleaseCrosswalk(ctx, showKey, order)
-	if err != nil || cachedOnly || fresh {
-		return previous.numbering(req), err
-	}
-	show, err := c.storedTitle(ctx, showKey)
-	if err != nil {
-		return core.ReleaseNumbering{}, err
-	}
-	if store.CatalogueRead(ctx) || previous.Version != 0 && previous.Version != releaseCrosswalkVersion {
-		c.refreshReleaseCrosswalkLater(ctx, show, order)
-		return previous.numbering(req), nil
-	}
-	walk, err := c.ensureReleaseCrosswalk(ctx, show, order)
-	if err != nil && previous.Different {
-		// A failed refresh cannot make a previously observed conflict safe.
-		return previous.numbering(req), nil
-	}
+	walk, _, err := c.readReleaseCrosswalk(ctx, showKey, order)
 	return walk.numbering(req), err
 }
 
@@ -499,30 +482,10 @@ func (walk releaseCrosswalk) numbering(req core.SearchRequest) core.ReleaseNumbe
 	return out
 }
 
-// Populate the cache on demand as episode metadata arrives. Provider errors
-// never prevent the catalogue from publishing the requested episodes.
+// Populate the cache after an explicit tree refresh. Provider errors never
+// prevent the catalogue from publishing the requested episodes.
 func (c *Catalog) cacheReleaseCrosswalk(ctx context.Context, show *core.Title, order core.EpisodeOrder) {
-	scene := c.metadataSources.Get(core.MetadataTVDB)
-	// Opening one Plex season must not trigger a crosswalk fetch of every
-	// other season. Release discovery can build it on explicit use.
-	if order.Source == core.MetadataPlex || scheduleRefresh(ctx) || !crosswalkOrder(order) || scene == nil || !scene.Configured() {
-		return
-	}
-	if core.MetadataRefreshRequested(ctx) {
+	if core.MetadataRefreshRequested(ctx) && !publishedMetadata(ctx) {
 		_, _ = c.ensureReleaseCrosswalk(ctx, show, order)
-		return
 	}
-	c.refreshReleaseCrosswalkLater(ctx, show, order)
-}
-
-func (c *Catalog) refreshReleaseCrosswalkLater(ctx context.Context, show *core.Title, order core.EpisodeOrder) {
-	key := fmt.Sprintf("release-crosswalk:%d:%s:%s", show.Key, order.Source, order.Kind)
-	if c.refreshMissed(key) {
-		return
-	}
-	seed := *show
-	_ = c.hydrate(ctx, key, 0, func(ctx context.Context) error {
-		_, err := c.ensureReleaseCrosswalk(ctx, &seed, order)
-		return err
-	})
 }

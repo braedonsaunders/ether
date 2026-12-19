@@ -15,13 +15,13 @@ type pmsEpisodeCatalogue interface {
 	WatchEpisodePlexGUID(context.Context, core.RatingKey) (string, error)
 }
 
-func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsMetadata, refresh bool) (core.RatingKey, error) {
+func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsMetadata, _ bool) (core.RatingKey, error) {
 	if show.Kind() != core.KindShow {
 		return 0, nil
 	}
 	cat, ok := s.catalog.(pmsEpisodeCatalogue)
 	if !ok {
-		return pmsEpisodeKey(show, int(md.ParentIndex), int(md.Index)), nil
+		return 0, nil
 	}
 	remote := catalog.WatchEpisode{
 		Number: core.EpisodeNumber{Season: int(md.ParentIndex), Episode: int(md.Index)},
@@ -68,9 +68,6 @@ func (s *Servers) matchEpisode(ctx context.Context, show core.RatingKey, md pmsM
 				return t.Key, nil
 			}
 		}
-	}
-	if refresh {
-		return cat.MatchWatchEpisode(ctx, show, remote, true)
 	}
 	return 0, nil
 }

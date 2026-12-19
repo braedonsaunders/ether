@@ -133,50 +133,31 @@ func (c *Catalog) orderFresh(fetched int64) bool {
 	return fetched > 0 && c.now().Sub(time.Unix(fetched, 0)) < c.staleAfter
 }
 
-type detachedOrderPublicationKey struct{}
+type publishedMetadataKey struct{}
 
-// WithDetachedOrderPublication makes frontend reads publish missing order
-// metadata on catalogue workers.
-func WithDetachedOrderPublication(ctx context.Context) context.Context {
-	return context.WithValue(ctx, detachedOrderPublicationKey{}, true)
+// WithPublishedMetadata keeps client metadata reads on committed catalogue data.
+func WithPublishedMetadata(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publishedMetadataKey{}, true)
+}
+
+func publishedMetadata(ctx context.Context) bool {
+	return ctx.Value(publishedMetadataKey{}) == true
 }
 
 func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder) ([]orderSeason, error) {
+	source := c.metadataSources.Get(order.Source)
+	if order.Source != core.MetadataManual && (source == nil || !source.Configured()) {
+		return nil, nil
+	}
 	seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
-	if err != nil || c.orderFresh(stamp) {
+	if err != nil || source == nil || !source.Configured() || publishedMetadata(ctx) ||
+		!core.MetadataRefreshRequested(ctx) && (!scheduleRefresh(ctx) || c.orderFresh(stamp)) {
+		if err == nil && stamp == 0 {
+			core.ReportDetailPending(ctx, show.Key, "seasons")
+		}
 		return seasons, err
 	}
-	source := c.metadataSources.Get(order.Source)
-	if source == nil || !source.Configured() {
-		return seasons, nil
-	}
-	refreshKey := fmt.Sprintf("order-manifest:%d:%s:%s", show.Key, order.Source, order.Kind)
-	if stamp == 0 && !scheduleRefresh(ctx) && core.ColdDetail(ctx, show.Key) {
-		storedShow := cloneTitle(*show)
-		err = c.waitForPublication(ctx, refreshKey, func(bg context.Context) error {
-			return c.refreshOrderManifest(bg, &storedShow, order, source)
-		})
-	} else if !scheduleRefresh(ctx) && (ctx.Value(detachedOrderPublicationKey{}) == true || core.ColdDetail(ctx, show.Key) ||
-		order.Source == core.MetadataPlex && !core.MetadataRefreshRequested(ctx) && ctx.Value(hydrationPublicationKey{}) == nil ||
-		(noReadWait(ctx) && core.PublishedAvailability(ctx))) {
-		// An interactive stored read can serve a stale manifest while the
-		// refresh runs. A list keeps its short cold allowance.
-		wait := time.Duration(0)
-		if stamp == 0 {
-			wait = hydrateWait
-			ctx = WithReadWaitBudget(ctx, wait)
-		}
-		storedShow := cloneTitle(*show)
-		err = c.hydrate(ctx, refreshKey, wait, func(ctx context.Context) error {
-			return c.refreshOrderManifest(ctx, &storedShow, order, source)
-		})
-	} else {
-		err = c.refreshOrderManifest(ctx, show, order, source)
-	}
-	if err != nil {
-		if stamp != 0 && !scheduleRefresh(ctx) {
-			return seasons, nil
-		}
+	if err := c.refreshOrderManifest(ctx, show, order, source); err != nil {
 		return nil, err
 	}
 	seasons, _, err = c.orderManifest(ctx, show.Key, order)
@@ -186,7 +167,7 @@ func (c *Catalog) ensureOrderManifest(ctx context.Context, show *core.Title, ord
 func (c *Catalog) refreshOrderManifest(ctx context.Context, show *core.Title, order core.EpisodeOrder, source core.MetadataSource) error {
 	_, err := c.orderFlights.Do(ctx, orderFetchKey{show.Key, order, -1}, func(ctx context.Context) (struct{}, error) {
 		_, current, err := readOrderManifest(ctx, c.db, show.Key, order)
-		if err != nil || c.orderFresh(current) {
+		if err != nil || c.orderFresh(current) && !core.MetadataRefreshRequested(ctx) {
 			return struct{}{}, err
 		}
 		ref, err := c.resolveProviderShow(ctx, show, source, true)
@@ -498,7 +479,10 @@ func (c *Catalog) waitOrderedSeasons(ctx context.Context, show *core.Title, orde
 }
 
 func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order core.EpisodeOrder, season orderSeason) error {
-	if c.orderFresh(season.fetched) {
+	if publishedMetadata(ctx) || !core.MetadataRefreshRequested(ctx) && (!scheduleRefresh(ctx) || c.orderFresh(season.fetched)) {
+		if season.fetched <= 0 {
+			core.ReportPendingEpisodeList(ctx, season.key)
+		}
 		return nil
 	}
 	source := c.metadataSources.Get(order.Source)
@@ -514,7 +498,7 @@ func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order
 				Scan(&season.key, &season.Ref.ID, &season.fetched); err != nil {
 				return struct{}{}, err
 			}
-			if c.orderFresh(season.fetched) {
+			if c.orderFresh(season.fetched) && !core.MetadataRefreshRequested(ctx) {
 				return struct{}{}, nil
 			}
 			ref, err := c.providerShow(ctx, show, source)
@@ -525,32 +509,7 @@ func (c *Catalog) ensureOrderSeason(ctx context.Context, show *core.Title, order
 		})
 		return err
 	}
-	var err error
-	cold := core.ColdDetail(ctx, season.key) || core.ColdDetail(ctx, show.Key)
-	if season.fetched <= 0 && !scheduleRefresh(ctx) && cold &&
-		ctx.Value(hydrationPublicationKey{}) == nil {
-		refresh := fmt.Sprintf("order-season:%d:%s:%s:%d", show.Key, order.Source, order.Kind, season.Season)
-		err = c.waitForPublication(ctx, refresh, load)
-	} else if !scheduleRefresh(ctx) && (ctx.Value(detachedOrderPublicationKey{}) == true || cold ||
-		order.Source == core.MetadataPlex && !core.MetadataRefreshRequested(ctx) && ctx.Value(hydrationPublicationKey{}) == nil) {
-		wait := time.Duration(0)
-		if season.fetched <= 0 {
-			wait = hydrateWait
-			ctx = WithReadWaitBudget(ctx, wait)
-		}
-		refresh := fmt.Sprintf("order-season:%d:%s:%s:%d", show.Key, order.Source, order.Kind, season.Season)
-		err = c.hydrate(ctx, refresh, wait, load)
-	} else {
-		err = load(ctx)
-	}
-	if err != nil && !scheduleRefresh(ctx) {
-		var stamp int64
-		if readErr := c.db.QueryRowContext(ctx, `SELECT fetched_at FROM catalog_order_seasons
- WHERE show_key=? AND provider=? AND order_kind=? AND season=?`, show.Key, order.Source, order.Kind, season.Season).Scan(&stamp); readErr == nil && stamp > 0 {
-			return nil
-		}
-	}
-	return err
+	return load(ctx)
 }
 
 type orderSeasonEpisodes struct {

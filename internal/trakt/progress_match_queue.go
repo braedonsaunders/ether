@@ -78,41 +78,8 @@ func (imp *progressImport) retryUnmatched(ctx context.Context, section progressS
 }
 
 func (imp *progressImport) matchUnmatched(ctx context.Context, section progressSection, item progressItem) (*core.Title, error) {
-	c := imp.client
-	title, _, err := c.resolveProgress(ctx, section.media, item)
-	if err != nil || title != nil || section.media != "episodes" {
-		return title, err
-	}
-	if c.episodeCatalogue() != nil {
-		return c.progressEpisode(ctx, item, true)
-	}
-	ids := item.Episode.IDs
-	if ids.TMDB <= 0 && ids.TVDB <= 0 && ids.IMDB == "" {
-		return nil, nil
-	}
-	show, err := c.progressTitle(ctx, item.Show.IDs, core.TypeShow)
-	if err != nil || show == nil || show.IDs.TMDB <= 0 {
-		return nil, err
-	}
-	showID, season, episode := show.IDs.TMDB, item.Episode.Season, item.Episode.Number
-	if season < 0 || season >= 1000 || episode < 0 || episode >= 10_000 {
-		return nil, nil
-	}
-	key := core.EpisodeKey(showID, season, episode)
-	if key.Kind() != core.KindEpisode || key.TMDB() != showID {
-		return nil, nil
-	}
-	seasonKey := core.SeasonKey(showID, season)
-	if !imp.seasons[seasonKey] {
-		imp.seasons[seasonKey] = true
-		c.progressCatalog.MaterializeEpisodeSeason(ctx, seasonKey)
-	}
-	title, err = c.progressTitle(ctx, ids, core.TypeEpisode)
-	if err != nil || title != nil || ids.IMDB == "" && ids.TVDB <= 0 {
-		return title, err
-	}
-	c.progressCatalog.MaterializeEpisodeIDs(ctx, key)
-	return c.progressTitle(ctx, ids, core.TypeEpisode)
+	title, _, err := imp.client.resolveProgress(ctx, section.media, item)
+	return title, err
 }
 
 func (imp *progressImport) finishMatchAttempt(ctx context.Context, path string, id int64, previous, key core.RatingKey, deferred bool, attempted int64) error {

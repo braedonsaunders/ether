@@ -138,7 +138,7 @@ func (c *Catalog) Get(ctx context.Context, key core.RatingKey) (*core.Title, err
 	}
 	// A season none of whose episodes has aired is not listed (seasonsOfShow)
 	// and must not open directly either.
-	if t != nil {
+	if t != nil && !publishedMetadata(ctx) {
 		c.kickMovieYears([]core.Title{*t})
 	}
 	return t, err
@@ -227,6 +227,13 @@ func (c *Catalog) RefreshStoredTitle(ctx context.Context, key core.RatingKey) (*
 }
 
 func (c *Catalog) get(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	if publishedMetadata(ctx) {
+		t, err := c.storedTitle(ctx, key)
+		if errors.Is(err, core.ErrNotFound) {
+			core.ReportDetailPending(ctx, key, "metadata")
+		}
+		return t, err
+	}
 	if key.IsTitleKey() && (key.Allocated() || c.metadataSourceDefault.Load() != nil || !c.MetadataSources().Get(core.MetadataTMDB).Configured()) {
 		t, err := c.storedTitle(ctx, key)
 		if err == nil {
@@ -1140,6 +1147,9 @@ func (c *Catalog) SeasonEpisodePage(ctx context.Context, show core.RatingKey, se
 		return core.Page{}, core.ErrNotFound
 	}
 
+	if publishedMetadata(ctx) {
+		return c.seasonEpisodeQuery(ctx, show.TMDB(), season, offset, limit)
+	}
 	if noReadWait(ctx) {
 		key := core.SeasonKey(show.TMDB(), season)
 		defer c.reportDetailPending(ctx, key)
@@ -1327,10 +1337,10 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 
 	switch key.Kind() {
 	case core.KindShow:
-		if core.ColdDetail(ctx, key) && c.TMDBConfigured() && !key.Allocated() && resolved.ManualType == "" {
+		if !publishedMetadata(ctx) && core.ColdDetail(ctx, key) && c.TMDBConfigured() && !key.Allocated() && resolved.ManualType == "" {
 			return c.coldShowSeasons(ctx, resolved)
 		}
-		if !noReadWait(ctx) {
+		if !publishedMetadata(ctx) && !noReadWait(ctx) {
 			if _, err := c.ensureShow(ctx, key.TMDB()); err != nil && !errors.Is(err, core.ErrDetailPending) {
 				return nil, err
 			}
@@ -1338,6 +1348,9 @@ func (c *Catalog) Children(ctx context.Context, key core.RatingKey) ([]core.Titl
 		items, _, err := c.showSeasonsFromMirror(ctx, resolved, false)
 		return items, err
 	case core.KindSeason:
+		if publishedMetadata(ctx) {
+			return c.episodesOfSeason(ctx, key.TMDB(), key.Season())
+		}
 		if core.ColdDetail(ctx, key) {
 			if err := c.ensureSeasonPage(ctx, key); err != nil {
 				return nil, err
@@ -1376,58 +1389,26 @@ func (c *Catalog) Grandchildren(ctx context.Context, key core.RatingKey) ([]core
 		return nil, err
 	}
 	if show != nil && providerLayout(show, order) {
-		canFallback := !show.Key.Allocated() && show.IDs.TMDB > 0 && c.TMDBConfigured()
-		src := c.metadataSources.Get(order.Source)
-		srcUnavailable := src == nil || !src.Configured()
-		seasons, err := c.ensureOrderManifest(ctx, show, order)
+		seasons, stamp, err := c.orderManifest(ctx, show.Key, order)
 		if err != nil {
-			if order.Source == core.MetadataPlex && (errors.Is(err, errHydrating) || errors.Is(err, core.ErrDetailPending)) {
-				return nil, showEpisodesPending(ctx, key)
-			}
-			if !canFallback || ctx.Err() != nil {
-				return nil, err
-			}
-		} else if len(seasons) > 0 || !canFallback || !srcUnavailable {
-			if !complete && noReadWait(ctx) && core.ColdDetail(ctx, key) {
-				// Read the committed order in one pass. Refresh missing provider
-				// episodes in a shared worker without making the list wait.
-				if err := c.loadOrderedSeasonsLater(ctx, show, order, seasons); err != nil {
-					return nil, coldPublicationError(err)
-				}
-				page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
-				return page.Items, err
-			}
-			seasonFailed := false
-			if complete || core.ColdDetail(ctx, key) {
-				if err := c.waitOrderedSeasons(ctx, show, order, seasons); err != nil {
-					if errors.Is(err, core.ErrDetailPending) {
-						if core.ReportPendingEpisodeList(ctx, key) {
-							page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
-							return page.Items, err
-						}
-						return nil, showEpisodesPending(ctx, key)
-					}
-					if errors.Is(err, context.Canceled) || !canFallback || ctx.Err() != nil {
-						return nil, err
-					}
-					seasonFailed = true
-				}
-			} else {
-				for _, season := range c.pendingOrderedSeasons(order, seasons) {
-					if err := c.ensureOrderSeason(ctx, show, order, season); err != nil {
-						if !canFallback || ctx.Err() != nil {
-							return nil, err
-						}
-						seasonFailed = true
-						break
-					}
-				}
-			}
-			if !seasonFailed {
-				page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
-				return page.Items, err
+			return nil, err
+		}
+		pending := stamp == 0
+		for _, season := range seasons {
+			if season.fetched <= 0 {
+				pending = true
+				break
 			}
 		}
+		if pending {
+			core.ReportPendingEpisodeList(ctx, key)
+		}
+		page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
+		return page.Items, err
+	}
+	if publishedMetadata(ctx) && show != nil {
+		page, err := c.orderedEpisodePage(ctx, show, order, -1, 0, allOrderedEpisodes, false)
+		return page.Items, err
 	}
 
 	cold := core.ColdDetail(ctx, key) && !noReadWait(ctx)
@@ -2034,6 +2015,9 @@ func (c *Catalog) scanTitleKeys(ctx context.Context, q string, args ...any) ([]c
 // NextEpisode returns the next regular episode (specials, season 0, are skipped
 // as a target; calling it on a special jumps to S1E1-order sequence).
 func (c *Catalog) NextEpisode(ctx context.Context, episode core.RatingKey) (*core.Title, error) {
+	if publishedMetadata(ctx) {
+		return c.NextStoredEpisode(ctx, episode)
+	}
 	if episode.Kind() != core.KindEpisode {
 		return nil, core.ErrNotFound
 	}

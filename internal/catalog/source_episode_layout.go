@@ -339,6 +339,7 @@ func appendEpisodeMatchRanges(out []core.TitleKeyRange, old, next EpisodeLayout)
 // HydrateEpisodeLayout loads the selected layout on explicit use, including
 // the destination tree of a user-requested match correction.
 func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey) (EpisodeLayout, error) {
+	ctx = core.WithMetadataRefresh(ctx)
 	if show.Kind() != core.KindShow {
 		return EpisodeLayout{}, core.ErrNotFound
 	}
@@ -373,36 +374,16 @@ func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey)
 	return layout, err
 }
 
-// ResolveEpisodeAt opens one season on use, then resolves a displayed episode
-// coordinate to its stable identity. Feed matching can instead use the
-// cache-only layout and its EpisodeAt and EpisodeOn methods.
+// ResolveEpisodeAt joins a displayed coordinate to committed membership.
 func (c *Catalog) ResolveEpisodeAt(ctx context.Context, show core.RatingKey, season, episode int) (EpisodeCoordinate, error) {
 	if show.Kind() != core.KindShow || season < 0 || episode < 0 {
 		return EpisodeCoordinate{}, core.ErrNotFound
 	}
-	parent, err := c.Get(ctx, show)
+	parent, err := c.StoredTitle(ctx, show)
 	if err != nil {
 		return EpisodeCoordinate{}, err
 	}
 	order := parent.EpisodeOrder
-	if providerLayout(parent, order) {
-		seasons, err := c.ensureOrderManifest(ctx, parent, order)
-		if err != nil {
-			return EpisodeCoordinate{}, err
-		}
-		if selected, ok := orderedSeason(seasons, season); ok {
-			if err := c.ensureOrderSeason(ctx, parent, order, selected); err != nil {
-				return EpisodeCoordinate{}, err
-			}
-		}
-	} else {
-		if !episodeKeyFits(season, episode) {
-			return EpisodeCoordinate{}, core.ErrNotFound
-		}
-		if _, err := c.fetchSeason(ctx, parent.IDs.TMDB, season); err != nil && !errors.Is(err, core.ErrNotFound) {
-			return EpisodeCoordinate{}, err
-		}
-	}
 	scope, args := episodeScope([]core.RatingKey{parent.Key}, map[core.RatingKey]showOrder{parent.Key: {title: *parent, order: order}})
 	args = append(args, season, episode)
 	var key core.RatingKey

@@ -607,7 +607,7 @@ func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, ne
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
 			ctx := context.WithValue(r.Context(), frontendQueryContextKey{}, true)
-			r = r.WithContext(catalog.WithDetachedOrderPublication(ctx))
+			r = r.WithContext(catalog.WithPublishedMetadata(ctx))
 		}
 		scoped, progressive := playbackDiscoveryRoute(id, r)
 		if id == "plex" && (scoped || strings.HasPrefix(r.URL.Path, "/library/metadata/") ||

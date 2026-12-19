@@ -28,9 +28,6 @@ func traktsEpisodeIDs(ids traktIDs) core.IDs {
 func (c *Client) matchEpisode(ctx context.Context, show, episode traktIDs, season, number int, refresh bool) (core.RatingKey, error) {
 	cat := c.episodeCatalogue()
 	if cat == nil {
-		if show.TMDB > 0 && season >= 0 && season < 1000 && number >= 0 && number < 10_000 {
-			return core.EpisodeKey(show.TMDB, season, number), nil
-		}
 		return 0, nil
 	}
 	var key core.RatingKey
@@ -60,7 +57,7 @@ func (c *Client) matchEpisode(ctx context.Context, show, episode traktIDs, seaso
 
 func (c *Client) progressEpisode(ctx context.Context, item progressItem, refresh bool) (*core.Title, error) {
 	if c.episodeCatalogue() == nil {
-		return c.progressTitle(ctx, item.Episode.IDs, core.TypeEpisode)
+		return nil, nil
 	}
 	// Resume/watch changes still require episode IDs. A history-only
 	// observation can use the default aired coordinate when IDs are absent.
