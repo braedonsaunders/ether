@@ -113,7 +113,8 @@ type Reading struct {
 type Link uint8
 
 const (
-	// LinkNone: not shown to be ours. Bound only when usable, as a match.
+	// LinkNone: not shown to be ours. Bound only when usable, as a match;
+	// followed, never selected, while not usable yet.
 	LinkNone Link = iota
 	// LinkFollow: ours, to wait on read-only. The dispatch recorded the
 	// item or queue entry, or an answered claim of this add on this
@@ -178,16 +179,16 @@ const (
 	DispatchRelease
 	// DispatchBind binds the usable item (or records it unbound) and closes.
 	DispatchBind
-	// DispatchFollow keeps the row open as pending, read-only: our item or
-	// queue entry is on the account and not usable yet (or waits for a
-	// selection Keep has no authority to send).
+	// DispatchFollow keeps the row open as pending, read-only: an item or
+	// queue entry of the content is on the account and not usable yet (or
+	// waits for a selection Keep has no authority to send).
 	DispatchFollow
 	// DispatchResume keeps the row open as selecting: our item waits for its
 	// file selection.
 	DispatchResume
 	// DispatchClose closes the row: the provider refused or failed the add,
-	// or nothing of ours arrived. The release is not blocked from later
-	// adds.
+	// or the content is not on the account. The release is not blocked from
+	// later adds.
 	DispatchClose
 )
 
@@ -218,10 +219,12 @@ type DispatchDecision struct {
 // A definite receipt decides; "nothing left" only for a row that shows no
 // sign of a send. Otherwise only a complete reading begun at least
 // DispatchReadAfter after authorization decides: a usable holding binds;
-// an item linked to the add (linkOf) that is not usable yet is followed,
-// resumed for a selection only with selection authority, or closed when it
-// failed; anything else counts as nothing of ours having arrived and
-// closes. The claims record alone never decides: it only links an item.
+// an item or queue entry of the content that is not usable yet is
+// followed, whether or not it is linked to the add (linkOf), and resumed
+// for a selection only with selection authority; a failed item or no item
+// closes. A matching item that is not linked is followed only: the match
+// never gives selection authority. The claims record alone never decides:
+// it only links an item.
 // A row without an authorization time (zero) has no earliest deciding
 // reading: unless a definite receipt decides, it waits with a zero ReadAt
 // and the caller supplies the deadline of its next reading.
@@ -270,7 +273,7 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 	switch {
 	case read.Item == ItemUsable:
 		return on(DispatchBind, charge, read.ItemID, "")
-	case link == LinkNone || read.Item == ItemAbsent:
+	case read.Item == ItemAbsent:
 	case read.Item == ItemTransfer || read.Item == ItemSelect && link < LinkSelect:
 		return on(DispatchFollow, charge, read.ItemID, read.QueueID)
 	case read.Item == ItemSelect:
