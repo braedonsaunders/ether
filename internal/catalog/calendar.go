@@ -125,7 +125,7 @@ func (c *Catalog) seasonSizesQuery(source string) string {
 	SELECT x.season_key, COALESCE(CASE WHEN x.uses_layout=0 THEN (
 		SELECT e.episode FROM catalog_titles e` + c.indexedBy("catalog_titles_show") + `
 		WHERE e.show_key=x.show_key AND e.season=x.season AND e.season>0
-		  AND e.type='episode' AND e.key<5000000000000000
+		  AND e.type='episode' AND ` + canonicalEpisode("e") + ` AND ` + canonicalSeasonMembership("e") + `
 		  AND 3000000000000000+e.show_tmdb*10000+e.season=x.season_key
 		ORDER BY e.episode DESC LIMIT 1
 	) ELSE (
@@ -426,7 +426,7 @@ func (c *Catalog) RefreshSchedule(ctx context.Context, show core.RatingKey) erro
 	if ended && !t.LastAirDate.IsZero() && c.now().Sub(t.LastAirDate) > scheduleQuietAfter {
 		return nil
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT season, released_ts FROM catalog_titles WHERE type='season' AND show_key=? AND season>0 ORDER BY season DESC LIMIT 2`, int64(show))
+	rows, err := c.db.QueryContext(ctx, `SELECT season, released_ts FROM catalog_titles s WHERE type='season' AND show_key=? AND season>0 AND `+canonicalSeason("s")+` ORDER BY season DESC LIMIT 2`, int64(show))
 	if err != nil {
 		return err
 	}

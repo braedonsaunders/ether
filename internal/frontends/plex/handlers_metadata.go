@@ -1111,19 +1111,6 @@ func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.Rati
 	if err != nil {
 		return nil, nil
 	}
-	if len(eps) == 0 && frontend.ColdDetail(ctx, show) {
-		seasons, _ := s.metadataChildren(ctx, pr, show)
-		seasonCtx := s.withRatingBatch(ctx, pr.User, seasons)
-		vis := s.visibilityCtx(ctx)
-		for _, season := range seasons {
-			if season.Season > 0 && season.ChildCount > 0 && s.visibleTitleWith(seasonCtx, vis, pr.User, &season) {
-				// The show already admitted its background fill. The optional
-				// On Deck block must not join a separate season publication.
-				eps, _ = s.metadataChildren(s.exp().NoProviderWait(ctx), pr, season.Key)
-				break
-			}
-		}
-	}
 	if len(eps) == 0 {
 		return nil, nil
 	}

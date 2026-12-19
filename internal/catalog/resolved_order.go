@@ -27,12 +27,26 @@ INSERT INTO catalog_resolved_order(show_key,provider,order_kind,account_scope)
  ON m.show_key=o.show_key AND m.provider=o.provider AND m.order_kind=o.order_kind
  WHERE o.provider<>'plex';
 `)
+	store.Register("catalog", 112, `
+CREATE TABLE catalog_plex_show_snapshot (
+ show_key BIGINT NOT NULL,
+ account_scope TEXT NOT NULL,
+ title TEXT NOT NULL,
+ summary TEXT NOT NULL,
+ tagline TEXT NOT NULL,
+ poster TEXT NOT NULL,
+ backdrop TEXT NOT NULL,
+ PRIMARY KEY(show_key,account_scope)
+);
+`)
 }
 
 type orderAccountScopeKey struct{}
 type publishResolvedOrderKey struct{}
 type editOrderOverrideKey struct{}
+type expectedOrderOverrideKey struct{}
 type canonicalTreeRefreshKey struct{}
+type plexShowPublicationKey struct{}
 
 func metadataScope(source core.MetadataSource) string {
 	if account, ok := source.(interface{ MetadataScope() string }); ok {
@@ -76,6 +90,16 @@ func writeResolvedOrder(ctx context.Context, tx *sql.Tx, show core.RatingKey, or
 }
 
 func writeOrderSelection(ctx context.Context, tx *sql.Tx, show core.RatingKey, order core.EpisodeOrder) error {
+	if expected, ok := ctx.Value(expectedOrderOverrideKey{}).(core.EpisodeOrder); ok {
+		var current core.EpisodeOrder
+		err := tx.QueryRowContext(ctx, `SELECT provider,order_kind FROM catalog_episode_order WHERE show_key=?`, show).Scan(&current.Source, &current.Kind)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if current != expected {
+			return core.ErrNotAvailable
+		}
+	}
 	if override, ok := ctx.Value(editOrderOverrideKey{}).(core.EpisodeOrder); ok {
 		if override.Source == "" {
 			if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_episode_order WHERE show_key=?`, show); err != nil {
@@ -99,6 +123,17 @@ func (c *Catalog) finishOrderPublication(ctx context.Context, tx *sql.Tx, show c
 	}
 	if err := c.checkOrderAccount(ctx, order.Source); err != nil {
 		return err
+	}
+	if fields, ok := ctx.Value(plexShowPublicationKey{}).(*core.Title); ok && order.Source == core.MetadataPlex {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_plex_show_snapshot(show_key,account_scope,title,summary,tagline,poster,backdrop)
+ VALUES(?,?,?,?,?,?,?) ON CONFLICT(show_key,account_scope) DO UPDATE SET title=excluded.title, summary=excluded.summary,
+ tagline=excluded.tagline,poster=excluded.poster,backdrop=excluded.backdrop`, show, orderAccountScope(ctx),
+			fields.Title, fields.Summary, fields.Tagline, fields.PosterPath, fields.BackdropPath); err != nil {
+			return err
+		}
+		if err := c.checkOrderAccount(ctx, order.Source); err != nil {
+			return err
+		}
 	}
 	return c.commitOrderWrite(tx)
 }
@@ -186,8 +221,14 @@ func (c *Catalog) selectedOrderSQL(show string) string {
  WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0`
 		}
 	}
-	q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+2) + ` FROM catalog_titles t
- WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0`
+	if c.config().MetadataFallbacks == nil {
+		// Pre-publication local mirrors don't require the provider to be
+		// online to read episodes already stored. This does not bypass an
+		// explicit fallback policy or revive a withdrawn resolved order.
+		q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+2) + ` FROM catalog_titles t
+ WHERE t.key=` + show + ` AND t.key<2900000000000000 AND t.tmdb_id>0
+ AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=t.key)`
+	}
 	return `SELECT show_key,provider,order_kind FROM (` + q + `) choices ORDER BY priority LIMIT 1`
 }
 
@@ -292,6 +333,16 @@ func (c *Catalog) refreshSelectedOrder(ctx context.Context, show *core.Title, or
 		}
 		ref, err := c.resolveProviderShow(work, show, source, false)
 		var seasons []core.SeasonSummary
+		if err == nil && order.Source == core.MetadataPlex {
+			var fields *core.Title
+			fields, err = source.Lookup(work, ref)
+			if err == nil && (fields == nil || fields.Type != core.TypeShow || fields.Adult || !matchIdentity(show.IDs, fields.IDs).compatible()) {
+				err = core.ErrMetadataIdentity
+			}
+			if err == nil {
+				work = context.WithValue(work, plexShowPublicationKey{}, fields)
+			}
+		}
 		if err == nil {
 			seasons, err = source.Seasons(work, ref, order)
 		}
@@ -344,5 +395,6 @@ func (c *Catalog) RefreshEpisodeOrder(ctx context.Context, show core.RatingKey) 
 	if err != nil {
 		return err
 	}
+	ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, effective.Override)
 	return c.refreshSelectedOrder(ctx, t, c.orderCandidates(effective.Override, effective.LibraryDefault), false)
 }

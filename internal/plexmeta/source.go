@@ -203,7 +203,9 @@ func (s *Source) Lookup(ctx context.Context, ref core.ProviderRef) (*core.Title,
 	if err != nil {
 		return nil, err
 	}
-	return &core.Title{Type: core.TypeShow, IDs: ids, Title: item.Title}, nil
+	return &core.Title{Type: core.TypeShow, IDs: ids, Title: item.Title, Summary: item.Summary, Tagline: item.Tagline,
+		PosterPath:   allowedPlexImage(absURL(s.client.o.BaseURL, item.Thumb)),
+		BackdropPath: allowedPlexImage(absURL(s.client.o.BaseURL, item.Art))}, nil
 }
 
 func (s *Source) Seasons(ctx context.Context, ref core.ProviderRef, order core.EpisodeOrder) ([]core.SeasonSummary, error) {

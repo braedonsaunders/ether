@@ -111,7 +111,11 @@ func (c *Catalog) orderManifest(ctx context.Context, show core.RatingKey, order 
 			return nil, 0, nil
 		}
 	}
-	return readOrderManifest(ctx, c.metadataReader(ctx), show, order)
+	rows, stamp, err := readOrderManifest(ctx, c.metadataReader(ctx), show, order)
+	if c.checkOrderAccount(ctx, order.Source) != nil {
+		return nil, 0, nil
+	}
+	return rows, stamp, err
 }
 
 func readOrderManifest(ctx context.Context, db identityQueryDB, show core.RatingKey, order core.EpisodeOrder) ([]orderSeason, int64, error) {
@@ -623,6 +627,8 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 	if len(moves.seasons) != 0 {
 		return moves
 	}
+	proposed := make([]core.RatingKey, len(rows))
+	proposalCount := map[core.RatingKey]int{}
 	for i, row := range rows {
 		candidate, disputed := assigned[i], false
 		for _, item := range episodeFacts(row.IDs, "", "") {
@@ -638,7 +644,13 @@ func (c *Catalog) writeOrderSeasons(ctx context.Context, tx *sql.Tx, show *core.
 			return core.ErrMetadataIdentity
 		}
 		if !disputed && candidate != 0 && !used[candidate] {
-			assigned[i], used[candidate] = candidate, true
+			proposed[i] = candidate
+			proposalCount[candidate]++
+		}
+	}
+	for i, key := range proposed {
+		if key != 0 && proposalCount[key] == 1 {
+			assigned[i], used[key] = key, true
 		}
 	}
 	now := c.now().Unix()

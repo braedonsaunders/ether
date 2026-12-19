@@ -1066,13 +1066,13 @@ func (c *Catalog) episodesOfSeason(ctx context.Context, showID int64, season int
 	if items, ok := c.exportChildrenFor(ctx, core.SeasonKey(showID, season)); ok {
 		return items, nil
 	}
-	return c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND show_key=? AND season=? AND `+canonicalEpisode("catalog_titles")+` ORDER BY episode ASC`, int64(core.ShowKey(showID)), season)
+	return c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND show_key=? AND season=? AND `+canonicalEpisode("catalog_titles")+` AND `+canonicalSeasonMembership("catalog_titles")+` ORDER BY episode ASC`, int64(core.ShowKey(showID)), season)
 }
 
 const seasonEpisodeAired = knownReleaseSQL + ` AND released_ts<=?`
 
 var (
-	seasonEpisodeScope      = `type='episode' AND show_key=? AND season=? AND adult=0 AND ` + canonicalEpisode("catalog_titles")
+	seasonEpisodeScope      = `type='episode' AND show_key=? AND season=? AND adult=0 AND ` + canonicalEpisode("catalog_titles") + ` AND ` + canonicalSeasonMembership("catalog_titles")
 	airedSeasonEpisodeWhere = seasonEpisodeScope + " AND " + seasonEpisodeAired
 )
 
@@ -1092,14 +1092,14 @@ func (c *Catalog) SeasonEpisodePage(ctx context.Context, show core.RatingKey, se
 	}
 	if parent != nil && providerLayout(parent, order) {
 		if offset == 0 {
-			seasons, err := c.ensureOrderManifest(ctx, parent, order)
+			seasons, stamp, err := c.orderManifest(ctx, parent.Key, order)
 			if err != nil {
 				return core.Page{}, err
 			}
-			if selected, ok := orderedSeason(seasons, season); ok {
-				if err := c.ensureOrderSeason(ctx, parent, order, selected); err != nil {
-					return core.Page{}, err
-				}
+			if stamp == 0 {
+				core.ReportPendingEpisodeList(ctx, parent.Key)
+			} else if selected, ok := orderedSeason(seasons, season); ok && selected.fetched <= 0 {
+				core.ReportPendingEpisodeList(ctx, selected.key)
 			}
 		}
 		return c.orderedEpisodePage(ctx, parent, order, season, offset, limit, false)
@@ -1856,6 +1856,7 @@ func (c *Catalog) refreshTitle(ctx context.Context, key core.RatingKey, persist,
 			if err != nil {
 				return nil, err
 			}
+			ctx = context.WithValue(ctx, expectedOrderOverrideKey{}, order.Override)
 			if err := c.refreshSelectedOrder(ctx, t, c.orderCandidates(order.Override, order.LibraryDefault), true); err != nil {
 				return nil, err
 			}

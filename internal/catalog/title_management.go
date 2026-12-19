@@ -57,7 +57,7 @@ func (c *Catalog) refreshShowTree(ctx context.Context, client TMDB, show core.Ti
 		if err := writeCanonicalManifest(ctx, tx, show.Key, c.now().Unix()); err != nil {
 			return err
 		}
-		return writeResolvedOrder(ctx, tx, show.Key, tmdbAired)
+		return writeOrderSelection(ctx, tx, show.Key, tmdbAired)
 	}); err != nil {
 		return err
 	}

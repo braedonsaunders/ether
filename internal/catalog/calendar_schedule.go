@@ -54,23 +54,21 @@ var scheduledEpisodesSQL = `SELECT ` + prefixedCols("t") + `,e.air_ts,e.season,e
 	WHERE t.key=e.key AND t.adult=0`
 
 func (c *Catalog) scheduledPremieresSQL(candidates string) string {
-	// A season placeholder is needed only when the selected order has no
-	// dated first episode. A dated provider season takes precedence over the
-	// canonical announcement for the same season.
+	// A season placeholder belongs to the selected order and is needed
+	// only when that order has no dated first episode.
 	return `SELECT ` + prefixedCols("t") + `,air.air_ts,air.season,0,air.show_key,0
 	FROM (
-		SELECT s.key,s.show_key,s.season,COALESCE(` + c.scheduleDateSQL("m.air_date") + `,CASE WHEN s.release_known=1 THEN s.released_ts END) AS air_ts
+		SELECT s.key,s.show_key,COALESCE(m.season,s.season) AS season,
+		  CASE WHEN o.uses_layout=0 OR o.provider='manual' THEN CASE WHEN s.release_known=1 THEN s.released_ts END
+		    ELSE ` + c.scheduleDateSQL("m.air_date") + ` END AS air_ts
 		FROM chosen_orders o CROSS JOIN catalog_titles s
+		LEFT JOIN catalog_order_manifest h ON h.show_key=o.show_key AND h.provider=o.provider AND h.order_kind=o.order_kind
+		  AND h.account_scope=o.account_scope
 		LEFT JOIN catalog_order_seasons m
-		  ON o.uses_layout=1 AND m.show_key=o.show_key AND m.provider=o.provider
-		  AND m.order_kind=o.order_kind AND m.season=s.season
-		WHERE s.show_key=o.show_key AND s.type='season' AND s.season>0
-		AND (m.season_key=s.key OR (
-			(m.season_key IS NULL OR m.air_date='') AND (s.key<5000000000000000 OR NOT EXISTS (
-				SELECT 1 FROM catalog_order_seasons other WHERE other.season_key=s.key
-				AND other.show_key=s.show_key LIMIT 1 OFFSET 0
-			))
-		))
+		  ON o.uses_layout=1 AND m.show_key=h.show_key AND m.provider=h.provider
+		  AND m.order_kind=h.order_kind AND m.season_key=s.key
+		WHERE s.show_key=o.show_key AND s.type='season' AND COALESCE(m.season,s.season)>0
+		AND (m.season_key IS NOT NULL OR (o.uses_layout=0 AND ` + canonicalSeason("s") + `))
 	) air CROSS JOIN catalog_titles t
 	WHERE t.key=air.key AND t.adult=0 AND air.air_ts IS NOT NULL ` + candidates + `
 	AND NOT EXISTS (SELECT 1 FROM calendar_episodes e

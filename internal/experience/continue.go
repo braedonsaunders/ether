@@ -214,7 +214,9 @@ func (c Continue) advanceSeries(ctx context.Context, viewer *core.User, titles [
 		}
 		return titles
 	}
-	home := indexed || (frontend.FullHomeBuild(ctx) || frontend.HasHomeResponseBudget(ctx)) && c.NextEpisodes != nil
+	// Use the batch walk wherever the catalog supports it. A miss or an
+	// already-watched successor cannot fall back to per-show reads.
+	home := c.NextEpisodes != nil
 	if indexed && c.ownedEpisodeSources != nil {
 		scope, _ := core.LibraryVisibilityScope(ctx)
 		ownedSection := len(scope.CatalogueSources) == 1 &&

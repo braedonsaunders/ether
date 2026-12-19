@@ -3,8 +3,7 @@ package catalog
 import (
 	"context"
 	"errors"
-	"strconv"
-	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -26,6 +25,10 @@ func (c *Catalog) ScheduledEpisodes(ctx context.Context, key core.RatingKey) ([]
 		return nil, core.ErrNotFound
 	}
 	if key.Kind() == core.KindEpisode {
+		active, err := c.IsPublishedChild(ctx, key)
+		if err != nil || !active {
+			return nil, err
+		}
 		if err := c.projectSingle(ctx, parent); err != nil {
 			return nil, err
 		}
@@ -60,8 +63,8 @@ func (c *Catalog) ScheduledEpisodes(ctx context.Context, key core.RatingKey) ([]
 		return nil, core.ErrNotFound
 	}
 	out, err := c.scanTitleKeys(ctx, `SELECT `+titleCols+` FROM catalog_titles
- WHERE type='episode' AND show_key=? AND season=? AND key<5000000000000000 AND adult=0 AND released_ts>?
- ORDER BY episode LIMIT ?`, show.Key, parent.Season, c.now().Unix(), scheduledSeasonLimit)
+ WHERE type='episode' AND show_key=? AND season=? AND `+canonicalEpisode("catalog_titles")+` AND `+canonicalSeasonMembership("catalog_titles")+`
+ AND adult=0 AND released_ts>? ORDER BY episode LIMIT ?`, show.Key, parent.Season, c.now().Unix(), scheduledSeasonLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -76,86 +79,38 @@ func (c *Catalog) ScheduledEpisodes(ctx context.Context, key core.RatingKey) ([]
 
 const scheduledSeasonLimit = 1000
 
-// ScheduledSeasonBatch reads the stored future tail for canonical seasons
-// in one series. Other episode orders retain their existing schedule reader.
+// ScheduledSeasonBatch reads the stored future tail of the selected order in
+// one query, irrespective of how many season headers the caller is rendering.
 func (c *Catalog) ScheduledSeasonBatch(ctx context.Context, showKey core.RatingKey, keys []core.RatingKey) (map[core.RatingKey][]core.Title, bool, error) {
 	out := make(map[core.RatingKey][]core.Title, len(keys))
 	if !c.config().ShowUpcomingEpisodes || len(keys) == 0 {
 		return out, true, nil
 	}
-	if showKey.Allocated() {
-		return nil, false, nil
-	}
-	show, err := c.storedTitle(ctx, showKey)
+	scope, args, err := c.currentEpisodeScope(ctx, []core.RatingKey{showKey})
 	if err != nil {
-		return nil, false, nil
+		return nil, true, err
 	}
-	var order core.EpisodeOrder
-	if c.canProjectAlternateOrders() {
-		effective, err := c.effectiveEpisodeOrder(ctx, show)
-		if err != nil {
-			return nil, false, err
-		}
-		order = effective.Order
-	} else {
-		effective, err := c.episodeLibraryDefault(ctx, show)
-		if err != nil {
-			return nil, false, err
-		}
-		order = effective.LibraryDefault
-	}
-	if providerLayout(show, order) {
-		return nil, false, nil
-	}
-	if show.Adult {
-		return out, true, nil
-	}
-	stored, err := c.readStoredBatch(ctx, keys)
-	if err != nil {
-		return nil, false, err
-	}
-	byNumber := make(map[int]core.RatingKey, len(stored))
-	var numbers []string
-	for _, key := range keys {
-		if key.Allocated() {
-			return nil, false, nil
-		}
-		row, found := stored[key]
-		if !found || row.t.Adult {
-			continue
-		}
-		season := row.t
-		if season.ShowKey != showKey || season.Season != key.Season() || key.Parent() != showKey {
-			return nil, false, nil
-		}
-		if season.Season > 0 && c.visibleTitle(&season) && byNumber[season.Season] == 0 {
-			numbers = append(numbers, strconv.Itoa(season.Season))
-			byNumber[season.Season] = key
-		}
-	}
-	if len(numbers) == 0 {
-		return out, true, nil
-	}
-	selected, err := c.scanTitleKeys(ctx, `SELECT `+titleCols+` FROM (
- SELECT catalog_titles.*,ROW_NUMBER() OVER (PARTITION BY season ORDER BY episode) AS season_position
- FROM catalog_titles WHERE type='episode' AND show_key=? AND season IN (`+strings.Join(numbers, ",")+`)
- AND key<5000000000000000 AND adult=0 AND released_ts>?
-) scheduled WHERE season_position<=? ORDER BY season,season_position`, showKey, c.now().Unix(), scheduledSeasonLimit)
+	in, keysArgs := c.keyMembership("e.season_key", false, keys)
+	now := c.now()
+	args = append(append(args, keysArgs...), now.Unix(), now.UTC().Format(time.DateOnly), scheduledSeasonLimit)
+	selected, err := c.scanTitleKeys(ctx, scope+`, scheduled AS (
+ SELECT e.key,e.season,e.episode,ROW_NUMBER() OVER (PARTITION BY e.season_key ORDER BY e.episode) AS season_position
+ FROM scoped_episodes e JOIN catalog_titles t ON t.key=e.key AND t.adult=0
+ JOIN catalog_titles s ON s.key=e.season_key AND s.adult=0
+ WHERE e.season>0 AND `+in+` AND `+scopedAirAfter+`
+) SELECT `+prefixedCols("t")+` FROM scheduled p JOIN catalog_titles t ON t.key=p.key
+ WHERE p.season_position<=? ORDER BY p.season,p.episode`, args...)
 	if err != nil {
 		return nil, false, err
 	}
 	if err := c.hydrateSlice(ctx, selected); err != nil {
 		return nil, false, err
 	}
-	seasons := make([]int, len(selected))
-	for n, title := range selected {
-		seasons[n] = title.Season
-	}
 	if err := c.ProjectEpisodeTitles(ctx, selected); err != nil {
 		return nil, false, err
 	}
-	for n, title := range selected {
-		key := byNumber[seasons[n]]
+	for _, title := range selected {
+		key := title.ParentKey
 		if key != 0 {
 			out[key] = append(out[key], title)
 		}

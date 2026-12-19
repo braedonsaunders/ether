@@ -17,9 +17,11 @@ import (
 )
 
 type showOrder struct {
-	title core.Title
-	order core.EpisodeOrder
-	scope string
+	title      core.Title
+	order      core.EpisodeOrder
+	scope      string
+	plex       core.Title
+	legacyPlex bool
 }
 
 func (c *Catalog) showOrder(title core.Title, order core.EpisodeOrder) showOrder {
@@ -81,19 +83,31 @@ func (c *Catalog) queryShowOrders(ctx context.Context, keys []core.RatingKey) (m
 		return out, nil
 	}
 	filter, args := c.keyMembership("t.key", false, keys)
+	claim := metadataScope(c.metadataSources.Get(core.MetadataPlex))
+	args = append([]any{claim}, args...)
 	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT `+prefixedCols("t")+`,`+c.selectedOrderValueSQL("t.key")+
-		` FROM catalog_titles t WHERE t.type='show' AND `+filter, args...)
+		`,COALESCE(raw.provider,''),
+ COALESCE(px.title,''),COALESCE(px.summary,''),COALESCE(px.tagline,''),COALESCE(px.poster,''),COALESCE(px.backdrop,'')
+ FROM catalog_titles t LEFT JOIN catalog_title_detail_source raw ON raw.key=t.key
+ LEFT JOIN catalog_plex_show_snapshot px ON px.show_key=t.key AND px.account_scope=?
+ WHERE t.type='show' AND `+filter, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var order string
-		st, err := scanTitle(extraScan{rows, []any{&order}})
+		var order, raw string
+		var display core.Title
+		st, err := scanTitle(extraScan{rows, []any{&order, &raw, &display.Title, &display.Summary, &display.Tagline, &display.PosterPath, &display.BackdropPath}})
 		if err != nil {
 			return nil, err
 		}
-		out[st.t.Key] = c.showOrder(st.t, parsePublishedOrder(order))
+		choice := c.showOrder(st.t, parsePublishedOrder(order))
+		choice.legacyPlex = raw == string(core.MetadataPlex)
+		if choice.order.Source == core.MetadataPlex {
+			choice.scope, choice.plex = claim, display
+		}
+		out[st.t.Key] = choice
 	}
 	return out, rows.Err()
 }
@@ -149,6 +163,7 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 			choice, ok := selected[t.Key]
 			if ok {
 				t.EpisodeOrder = choice.order
+				c.applyPublishedShowFields(t, choice)
 			} else {
 				t.EpisodeOrder = tmdbAired
 			}
@@ -280,6 +295,24 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 		return err
 	}
 	return nil
+}
+
+func (c *Catalog) applyPublishedShowFields(t *core.Title, choice showOrder) {
+	if choice.legacyPlex {
+		t.Title, t.Summary, t.Tagline = t.OriginalTitle, "", ""
+	}
+	if choice.order.Source != core.MetadataPlex || choice.scope == "" || choice.scope != metadataScope(c.metadataSources.Get(core.MetadataPlex)) {
+		return
+	}
+	p := choice.plex
+	for _, field := range []struct {
+		dst *string
+		src string
+	}{{&t.Title, p.Title}, {&t.Summary, p.Summary}, {&t.Tagline, p.Tagline}, {&t.PosterPath, p.PosterPath}, {&t.BackdropPath, p.BackdropPath}} {
+		if field.src != "" {
+			*field.dst = field.src
+		}
+	}
 }
 
 // episodeProjectionQuery reads the provider-order coordinates for the chosen

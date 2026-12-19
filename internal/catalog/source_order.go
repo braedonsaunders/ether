@@ -233,7 +233,24 @@ func (c *Catalog) SetEpisodeOrder(ctx context.Context, show core.RatingKey, orde
 		return err
 	}
 	ctx = context.WithValue(ctx, editOrderOverrideKey{}, order)
-	return c.refreshSelectedOrder(ctx, t, c.orderCandidates(order, cfg.LibraryDefault), false)
+	err = c.refreshSelectedOrder(ctx, t, c.orderCandidates(order, cfg.LibraryDefault), false)
+	if order.Source != "" || !errors.Is(err, core.ErrNotAvailable) {
+		return err
+	}
+	// Clearing a setting must work even when no provider can refresh.
+	// Only the saved preference and obsolete selection are withdrawn.
+	tx, err := c.beginOrderWrite(ctx, show)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := writeOrderSelection(ctx, tx, show, core.EpisodeOrder{}); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_resolved_order WHERE show_key=?`, show); err != nil {
+		return err
+	}
+	return c.commitOrderWrite(tx)
 }
 
 func validSourceOrder(source core.MetadataSource, kind string) bool {
