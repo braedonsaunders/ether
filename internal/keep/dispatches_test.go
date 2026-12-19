@@ -748,7 +748,8 @@ func dispatchRow(t *testing.T, q interface {
 // provider (BeginDispatch before an add, BindSelection before a file
 // selection): the store view's own leadership fences it the same way. An
 // AsLeader view passes only while its node holds its epoch; a plain view
-// (epoch 0) passes only while no node leads. A refused gate leaves nothing:
+// (epoch 0) passes only while no node leads. A step-down leaves the row at
+// its epoch with no node: that leads nobody, not a view with no node. A refused gate leaves nothing:
 // BeginDispatch's row goes with its transaction (its insert comes before
 // the fence, in the lock order), and BindSelection changes nothing even
 // inside the refused transaction before it rolls back. BindSelection runs
@@ -758,17 +759,22 @@ func TestDispatchGatesLeaderFence(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		leader string // the cluster_leader node at epoch 2, "" for none
+		down   bool   // the row stays at epoch 2 with no node (a step-down)
 		view   func(*Store) *Store
 		want   error
 	}{
-		{"no leader, plain view", "", nil, nil},
-		{"a leader, plain view", "a", nil, ErrNotLeader},
-		{"another node leads, plain view", "b", nil, ErrNotLeader},
-		{"the current epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 2) }, nil},
-		{"an old epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 1) }, ErrNotLeader},
-		{"a later epoch", "a", func(s *Store) *Store { return s.AsLeader("a", 3) }, ErrNotLeader},
-		{"another node at the current epoch", "b", func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
-		{"no leader, an AsLeader view", "", func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+		{"no leader, plain view", "", false, nil, nil},
+		{"a leader, plain view", "a", false, nil, ErrNotLeader},
+		{"another node leads, plain view", "b", false, nil, ErrNotLeader},
+		{"the current epoch", "a", false, func(s *Store) *Store { return s.AsLeader("a", 2) }, nil},
+		{"an old epoch", "a", false, func(s *Store) *Store { return s.AsLeader("a", 1) }, ErrNotLeader},
+		{"a later epoch", "a", false, func(s *Store) *Store { return s.AsLeader("a", 3) }, ErrNotLeader},
+		{"another node at the current epoch", "b", false, func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+		{"no leader, an AsLeader view", "", false, func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+		{"stepped down, plain view", "", true, nil, ErrNotLeader},
+		{"stepped down, a view with no node", "", true, func(s *Store) *Store { return s.AsLeader("", 2) }, ErrNotLeader},
+		{"stepped down, the old leader's view", "", true, func(s *Store) *Store { return s.AsLeader("a", 2) }, ErrNotLeader},
+		{"a leader, a view with no node", "a", false, func(s *Store) *Store { return s.AsLeader("", 2) }, ErrNotLeader},
 	} {
 		for _, gate := range gates {
 			t.Run(gate+"/"+tc.name, func(t *testing.T) {
@@ -780,7 +786,7 @@ func TestDispatchGatesLeaderFence(t *testing.T) {
 					begun = must(s.BeginDispatch(ctx, dispatchFor(j, "acct", hashA)))
 					must(s.RemoveReason(ctx, j.KeepID, owner))
 				}
-				if tc.leader != "" {
+				if tc.leader != "" || tc.down {
 					must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,2,?,0)`, tc.leader))
 				}
 				v := s
@@ -919,11 +925,18 @@ func TestBindSelectionTimeAfterLeaderWait(t *testing.T) {
 	}
 }
 
-// BeginDispatch refuses a dispatch whose job belongs to another title as
-// soon as it has read the job: before it locks that job's binding or reads
-// the database time, and with no row written. On PostgreSQL it does not
-// wait on the binding another writer holds.
+// BeginDispatch refuses a dispatch whose job belongs to another title
+// (another title key, or another kept title) as soon as it has read the
+// job: before it locks that job's binding or reads the database time, and
+// with no row written. On PostgreSQL it does not wait on the binding
+// another writer holds.
 func TestBeginDispatchIdentityFirst(t *testing.T) {
+	for _, half := range []string{"title key", "keep id"} {
+		t.Run(half, func(t *testing.T) { beginDispatchIdentityFirst(t, half) })
+	}
+}
+
+func beginDispatchIdentityFirst(t *testing.T, half string) {
 	s, db, clock := newTestStore(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -931,7 +944,11 @@ func TestBeginDispatchIdentityFirst(t *testing.T) {
 	s.SetDatabaseClock(reads.database)
 	j := runningJob(t, s, clock, 1)
 	d := dispatchFor(j, "acct", hashA)
-	d.TitleKey++
+	if half == "title key" {
+		d.TitleKey++
+	} else {
+		d.KeepID = must(s.Add(ctx, Keep{TitleKey: core.MovieKey(2)}, owner)).ID
+	}
 	var err error
 	reads.reset()
 	if store.DialectOf(db) == store.Postgres {
