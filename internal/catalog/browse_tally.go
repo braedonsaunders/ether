@@ -647,7 +647,10 @@ func (c *Catalog) tallyTotal(ctx context.Context, f core.Filter, where string, a
 		dims, dimArgs, member, memberArgs = s.genreDims()
 	}
 	unsettled, unsettledArgs := c.tallyUnsettled(s, f)
-	query := `SELECT (SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT n FROM ` + table + ` WHERE ` + dims + ` UNION ALL SELECT d FROM ` + table + `_delta WHERE ` + dims + `) s)
+	// The tally rows are read as "tallied": a studio filter's browse
+	// predicate names catalog_studios "s", and a derived table sharing
+	// that name reads in query plans as a scan of every title's studios.
+	query := `SELECT (SELECT CAST(COALESCE(SUM(n),0) AS BIGINT) FROM (SELECT n FROM ` + table + ` WHERE ` + dims + ` UNION ALL SELECT d FROM ` + table + `_delta WHERE ` + dims + `) tallied)
  + (SELECT COUNT(CASE WHEN ` + where + ` THEN 1 END) - COUNT(CASE WHEN ` + member + ` THEN 1 END) FROM catalog_titles t WHERE t.key IN (` + unsettled + `))`
 	all := make([]any, 0, 2*len(dimArgs)+len(args)+len(memberArgs)+len(unsettledArgs))
 	all = append(append(append(append(append(all, dimArgs...), dimArgs...), args...), memberArgs...), unsettledArgs...)
