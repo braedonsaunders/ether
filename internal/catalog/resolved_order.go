@@ -200,6 +200,9 @@ func (c *Catalog) orderCandidates(override, primary core.EpisodeOrder) []core.Ep
 // selectedOrderSQL supplies the same published selection to endpoints which
 // must admit and count children before paging. The input is a SQL identifier;
 // live source IDs and account scopes are quoted literals, never SQL syntax.
+//
+// Every table here carries an alias of its own. The input names the caller's
+// row, often as t, and a table called t in here would answer it with itself.
 func (c *Catalog) selectedOrderSQL(show string) string {
 	quoted := func(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") + "'" }
 	usable := func(source core.MetadataSource, alias string) string {
@@ -215,20 +218,22 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 	}
 	var approved, approvedManifest []string
 	for _, source := range c.metadataSources.Configured() {
-		approved = append(approved, usable(source, "r"))
-		approvedManifest = append(approvedManifest, usable(source, "m"))
+		approved = append(approved, usable(source, "order_choice"))
+		approvedManifest = append(approvedManifest, usable(source, "order_layout"))
 	}
 	available := "1=0"
 	if len(approved) > 0 {
 		available = "(" + strings.Join(approved, " OR ") + ")"
 	}
-	q := `SELECT r.show_key,r.provider,r.order_kind,1 AS priority FROM catalog_resolved_order r
- WHERE r.show_key=` + show + ` AND ` + available + `
- UNION ALL SELECT t.key,'manual','aired',0 FROM catalog_titles t WHERE t.key=` + show + ` AND t.manual_type='show'`
+	q := `SELECT order_choice.show_key AS show_key,order_choice.provider AS provider,order_choice.order_kind AS order_kind,1 AS priority
+ FROM catalog_resolved_order order_choice WHERE order_choice.show_key=` + show + ` AND ` + available + `
+ UNION ALL SELECT order_show.key,'manual','aired',0 FROM catalog_titles order_show
+ WHERE order_show.key=` + show + ` AND order_show.manual_type='show'`
 	if len(approvedManifest) != 0 {
-		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,2 FROM catalog_resolved_order r
- JOIN catalog_order_manifest m ON m.show_key=r.show_key AND m.provider=r.primary_provider AND m.order_kind=r.primary_kind
- WHERE r.show_key=` + show + ` AND (` + strings.Join(approvedManifest, " OR ") + `)`
+		q += ` UNION ALL SELECT order_layout.show_key,order_layout.provider,order_layout.order_kind,2 FROM catalog_resolved_order order_choice
+ JOIN catalog_order_manifest order_layout ON order_layout.show_key=order_choice.show_key
+ AND order_layout.provider=order_choice.primary_provider AND order_layout.order_kind=order_choice.primary_kind
+ WHERE order_choice.show_key=` + show + ` AND (` + strings.Join(approvedManifest, " OR ") + `)`
 	}
 	for i, id := range c.fallbackOrderIDs() {
 		source := c.metadataSources.Get(core.MetadataSourceID(id))
@@ -237,22 +242,22 @@ func (c *Catalog) selectedOrderSQL(show string) string {
 			continue
 		}
 		priority := strconv.Itoa(i + 3)
-		q += ` UNION ALL SELECT m.show_key,m.provider,m.order_kind,` + priority + ` FROM catalog_order_manifest m
- WHERE m.show_key=` + show + ` AND ` + usable(source, "m") + ` AND m.order_kind=` + quoted(order.Kind)
+		q += ` UNION ALL SELECT order_layout.show_key,order_layout.provider,order_layout.order_kind,` + priority + ` FROM catalog_order_manifest order_layout
+ WHERE order_layout.show_key=` + show + ` AND ` + usable(source, "order_layout") + ` AND order_layout.order_kind=` + quoted(order.Kind)
 		if order == tmdbAired {
 			// A packed show key is its TMDB identity: the mirror under it
 			// is TMDB's whether or not the row repeats the number.
-			q += ` UNION ALL SELECT t.key,'tmdb','aired',` + priority + ` FROM catalog_titles t
- WHERE t.key=` + show + ` AND t.key<2900000000000000`
+			q += ` UNION ALL SELECT order_show.key,'tmdb','aired',` + priority + ` FROM catalog_titles order_show
+ WHERE order_show.key=` + show + ` AND order_show.key<2900000000000000`
 		}
 	}
 	if c.config().MetadataFallbacks == nil {
 		// Pre-publication local mirrors don't require the provider to be
 		// online to read episodes already stored. This does not bypass an
 		// explicit fallback policy or revive a withdrawn resolved order.
-		q += ` UNION ALL SELECT t.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+3) + ` FROM catalog_titles t
- WHERE t.key=` + show + ` AND t.key<2900000000000000
- AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order r WHERE r.show_key=t.key)`
+		q += ` UNION ALL SELECT order_show.key,'tmdb','aired',` + strconv.Itoa(len(c.fallbackOrderIDs())+3) + ` FROM catalog_titles order_show
+ WHERE order_show.key=` + show + ` AND order_show.key<2900000000000000
+ AND NOT EXISTS(SELECT 1 FROM catalog_resolved_order order_choice WHERE order_choice.show_key=order_show.key)`
 	}
 	return `SELECT show_key,provider,order_kind FROM (` + q + `) choices ORDER BY priority LIMIT 1`
 }
