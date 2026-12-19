@@ -212,7 +212,7 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	delete(tables, "catalog_stats_revision")
 	// Live tallies sit in their delta tables until the catalogue folds
 	// them; compare the sums a read takes.
-	for name, dims := range map[string]string{"catalog_browse_tally": "type,genre,rating_rank", "catalog_stats_tally": "kind,browsable,home,year_pending", "catalog_facet_tally": "type,facet,value,rating_rank", "catalog_franchise_counts": "id"} {
+	for name, dims := range map[string]string{"catalog_browse_tally": "type,genre,rating_rank", "catalog_stats_tally": "kind,browsable,home,year_pending", "catalog_facet_tally": "type,facet,value,rating_rank", "catalog_franchise_counts": "id", "catalog_filter_tally": "type,facet,value,rating_rank,aired"} {
 		delete(tables, name+"_delta")
 		tables[name] = `SELECT ` + dims + `,SUM(n) FROM (SELECT ` + dims + `,n FROM ` + name + ` UNION ALL SELECT ` + dims + `,d FROM ` + name + `_delta) GROUP BY ` + dims + ` HAVING SUM(n)<>0`
 	}
@@ -227,6 +227,11 @@ func TestGenerateMatchesLiveTriggers(t *testing.T) {
 	for _, skip := range []string{"catalog_title_short_pending", "catalog_alt_short_pending", "catalog_short_bootstrap"} {
 		delete(tables, skip)
 	}
+	// A series' air proof keeps its row when its last regular child goes;
+	// the rebuild writes rows for series and parents that have children.
+	// The live cursor stays where the empty catalogue's migration left it.
+	tables["catalog_show_air_proof"] = `SELECT * FROM catalog_show_air_proof WHERE witnesses<>0 OR children<>0 OR show_key IN (SELECT key FROM catalog_titles WHERE type='show')`
+	tables["catalog_filter_tally_progress"] = `SELECT id,done FROM catalog_filter_tally_progress`
 	// A series' rating that no episode carries any more keeps a zero row.
 	tables["catalog_show_episode_ratings"] = `SELECT * FROM catalog_show_episode_ratings WHERE known<>0`
 	// The search indexes hold the same terms.

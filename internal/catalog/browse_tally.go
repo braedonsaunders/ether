@@ -169,6 +169,9 @@ func rebuildLibraryCounts(ctx context.Context, db *sql.DB, includePersonRank boo
 	if err := rebuildFacetTally(ctx, tx); err != nil {
 		return err
 	}
+	if err := rebuildFilterTally(ctx, tx); err != nil {
+		return err
+	}
 	for _, q := range []string{`DELETE FROM catalog_show_episode_ratings`, showEpisodeRatingsBackfill} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
 			return err
@@ -212,6 +215,7 @@ var libraryTallies = []libraryTally{
 	{"catalog_stats_tally", "kind,browsable,home,year_pending"},
 	{"catalog_facet_tally", "type,facet,value,rating_rank"},
 	{"catalog_franchise_counts", "id"},
+	{"catalog_filter_tally", "type,facet,value,rating_rank,aired"},
 }
 
 // foldLibraryTallies moves every tally's pending deltas into it, one
@@ -337,6 +341,10 @@ type tallyShape struct {
 	names  sortNameRange
 	ranked bool
 	lo, hi int
+	// aired: the listing hides series that have not aired yet
+	// (GateShowAired); facetTallyShape admits it once catalog_filter_tally
+	// is ready, and counts subtract its unaired series (filter_tally.go).
+	aired bool
 }
 
 // tallyShape reports whether f's predicate, outside the titles tallyTotal
@@ -783,6 +791,22 @@ func (c *Catalog) tallyUnsettled(s tallyShape, f core.Filter) (string, []any) {
 			unsettledArgs = append(unsettledArgs, typ)
 		}
 		unsettledArgs = append(unsettledArgs, f.ManualLibraryID)
+	}
+	if s.aired {
+		aired, airedArgs := c.airedUnsettled(f)
+		unsettled = append(unsettled, aired)
+		unsettledArgs = append(unsettledArgs, airedArgs...)
+	}
+	// A playback pin admits a title past the release and gate predicates
+	// (orPlaybackPin). The pins are a short in-memory list.
+	if c.playbackPins.Load() != nil {
+		pins := c.pinSnapshot()
+		if len(pins.keys) > 0 {
+			unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE key IN (`+joinInts(pins.keys)+`)`)
+		}
+		if len(pins.shows) > 0 {
+			unsettled = append(unsettled, `SELECT key FROM catalog_titles WHERE key IN (`+joinInts(pins.shows)+`)`)
+		}
 	}
 	// All callers use the result as a membership predicate. IN already
 	// handles a key that appears in more than one exception source.

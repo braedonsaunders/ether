@@ -758,6 +758,10 @@ func (c *Catalog) tierSwap(ctx context.Context, p *TierMigration) error {
 	if err := rebuildFacetTally(ctx, tx); err != nil {
 		return err
 	}
+	// The filter tally is counted again online, not inside the swap.
+	if err := resetFilterTally(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_show_episodes"); err != nil {
 		return err
 	}
@@ -783,6 +787,7 @@ func (c *Catalog) tierSwap(ctx context.Context, p *TierMigration) error {
 	if err := tx.Commit(); err != nil {
 		return err
 	}
+	c.restartFilterTally()
 	c.writeGen.Add(1)
 	c.log.Info("catalog: tier migration swapped in the library tier", "hold", time.Since(began).Round(time.Millisecond), "late_touched", len(late.keys), "slow", slow, "late_check", lateTook.Round(time.Millisecond), "tallies", tallyTook.Round(time.Millisecond))
 	return nil

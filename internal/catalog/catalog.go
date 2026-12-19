@@ -429,6 +429,8 @@ type Catalog struct {
 	tier tierMigrationState
 	// rankReady is set once the popularity rank (rank.go) has been built.
 	rankReady atomic.Bool
+	// filterTally caches whether catalog_filter_tally counts every title.
+	filterTally filterTallyState
 	// titleIndexesSwapped is set once popularity left the title indexes
 	// (titleidx.go).
 	titleIndexesSwapped atomic.Bool
@@ -747,6 +749,9 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 		}
 		c.pgSearchReady.Store(ready)
 	}
+	// Learn once whether the filter tally is ready, so a request never
+	// checks it on its own (filter_tally.go).
+	c.filterTallyReady(ctx)
 	c.startupContext = nil
 	return c, nil
 }
