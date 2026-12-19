@@ -322,13 +322,26 @@ func appendEpisodeMatchRanges(out []core.TitleKeyRange, old, next EpisodeLayout)
 }
 
 // HydrateEpisodeLayout loads the selected layout on explicit use, including
-// the destination tree of a user-requested match correction.
+// the destination tree of a user-requested match correction. It publishes
+// the episode order and nothing else: the show's own details come from
+// their own source, which numbering episodes neither needs nor waits for.
 func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey) (EpisodeLayout, error) {
 	if show.Kind() != core.KindShow {
 		return EpisodeLayout{}, core.ErrNotFound
 	}
-	if _, err := c.RefreshTitleTree(ctx, show); err != nil {
+	t, err := c.storedTitle(ctx, show)
+	if err != nil {
 		return EpisodeLayout{}, err
+	}
+	if t.ManualType == "" {
+		order, err := c.episodeOrderPolicy(ctx, t)
+		if err != nil {
+			return EpisodeLayout{}, err
+		}
+		publish := context.WithValue(ctx, expectedOrderOverrideKey{}, order.Override)
+		if err := c.refreshSelectedOrder(publish, t, order.Override, order.LibraryDefault, true); err != nil {
+			return EpisodeLayout{}, err
+		}
 	}
 	return c.EpisodeLayout(ctx, show)
 }
