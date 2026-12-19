@@ -56,17 +56,16 @@ func (m *Manager) unverifiedLeadContext(ctx context.Context, s *session, res *co
 			exclude = append(exclude, id)
 		}
 	}
+	var staleReleases []core.Release
 	m.mu.Lock()
 	for id := range m.openFailures[s.ident.key] {
 		if id != pref {
 			exclude = append(exclude, id)
 		}
 	}
-	for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
-		if id != pref {
-			exclude = append(exclude, id)
-		}
-	}
+	ids, _, rels := m.staleExclusionsLocked(s.ident.key, pref, m.now())
+	exclude = append(exclude, ids...)
+	staleReleases = rels
 	m.mu.Unlock()
 	gate := m.failoverPreferenceGate(ctx, s, exclude)
 	cfg := m.config().Resolver
@@ -83,7 +82,7 @@ func (m *Manager) unverifiedLeadContext(ctx context.Context, s *session, res *co
 		if checkedOnly && len(payload) == 0 || usenetFirst && alt.Protocol != core.ProtocolUsenet {
 			continue
 		}
-		if alt.ID == "" || slices.Contains(exclude, alt.ID) ||
+		if alt.ID == "" || slices.Contains(exclude, alt.ID) || excludedByStaleReleases(staleReleases, alt) ||
 			gate.blocks(alt.ID) || !m.ownerPinAllows(s, alt.ID) || m.alternateUnreachable(alt) ||
 			!m.channelSourceAllowed(s, alt) || m.titleReleaseRejected(ctx, s.ident.key, alt) ||
 			m.releaseNamesakeRejected(ctx, s, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(ctx, alt, s.title) {

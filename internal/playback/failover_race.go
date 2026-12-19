@@ -366,15 +366,24 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	if m.deps.FetchNZB == nil || len(alternates) == 0 {
 		return initialRaceOutcome{remaining: alternates, allUncached: true}
 	}
+	pref, _ := m.preferredRelease(s)
+	if ownerReleaseSwitch(openCtx) {
+		pref = ""
+	}
+	var staleReleases []core.Release
 	m.mu.Lock()
 	openFailed := make(map[string]bool, len(m.openFailures[s.ident.key]))
 	for id := range m.openFailures[s.ident.key] {
-		openFailed[id] = true
-	}
-	if core.IsExplicitVersionSlotSelector(s.prefer) {
-		for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
+		if id != pref {
 			openFailed[id] = true
 		}
+	}
+	if !s.exact {
+		ids, _, rels := m.staleExclusionsLocked(s.ident.key, pref, m.now())
+		for _, id := range ids {
+			openFailed[id] = true
+		}
+		staleReleases = rels
 	}
 	m.mu.Unlock()
 
@@ -391,7 +400,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		}
 		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) ||
 			slices.Contains(tried, alt.ID) || slices.Contains(s.caps.BroadcastExclude, alt.ID) ||
-			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
+			openFailed[alt.ID] || excludedByStaleReleases(staleReleases, alt) || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {
@@ -469,8 +478,16 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
+			openStarted := time.Now()
 			g, err := m.openInitialGeneration(rctx, s, res, fallback, cached)
 			if err != nil {
+				if !s.exact && !m.ownerChoiceCovers(s, res.Release.ID) && m.ctx.Err() == nil {
+					if openCtx.Err() == nil && rctx.Err() == nil && shouldRememberTransientOpenFailure(err) {
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
+					} else if errors.Is(openCtx.Err(), context.DeadlineExceeded) && time.Since(openStarted) >= time.Second {
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, openCtx.Err())
+					}
+				}
 				publish(initialRaceResult{alt: res.Release, err: err})
 				return
 			}

@@ -1278,7 +1278,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 		if prefer != "" && !exact && m.preferenceStaleLocked(key, prefer, m.now()) {
 			entry := m.stalePrefers[stalePreferKey{key, prefer}]
 			latchedPick := prefer
-			retry := stalePreferTTL - m.now().Sub(entry.at)
+			retry := entry.ttl - m.now().Sub(entry.at)
 			// Record after admission, outside m.mu, including when Auto reused
 			// an existing session and never called Resolve.
 			defer func() {
