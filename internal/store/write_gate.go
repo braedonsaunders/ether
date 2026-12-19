@@ -44,6 +44,8 @@ type writeGate struct {
 	maintRefs   int
 	maintUntil  time.Time
 	mu          sync.Mutex
+	waiters     int
+	preempt     context.CancelFunc
 	holder      string
 	started     time.Time
 	watchdog    *time.Timer
@@ -286,7 +288,7 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	start := time.Now()
 	select {
 	case g.slot <- struct{}{}:
-		g.held()
+		g.held(ctx)
 		return nil
 	default:
 	}
@@ -297,9 +299,18 @@ func (g *writeGate) acquire(ctx context.Context) error {
 		defer finish()
 	}
 	g.mu.Lock()
+	g.waiters++
+	if g.preempt != nil {
+		g.preempt()
+	}
 	prior, priorStart := g.holder, g.started
 	wait := g.queueWaitLocked()
 	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.waiters--
+		g.mu.Unlock()
+	}()
 	var deadline <-chan time.Time
 	var timer *time.Timer
 	if ctx.Value(sqliteWriterTurnKey{}) == nil {
@@ -310,7 +321,7 @@ func (g *writeGate) acquire(ctx context.Context) error {
 	for {
 		select {
 		case g.slot <- struct{}{}:
-			g.held()
+			g.held(ctx)
 			wait := time.Since(start)
 			args := []any{"wait", wait}
 			if prior != "" && !priorStart.IsZero() {
@@ -353,10 +364,8 @@ func (g *writeGate) pause(ctx context.Context, until time.Time) (release func(),
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	g.held()
-	g.mu.Lock()
-	g.pausedUntil = until
-	g.mu.Unlock()
+	g.held(ctx)
+	g.extendHeld(until)
 	return func() {
 		g.mu.Lock()
 		g.pausedUntil = time.Time{}
@@ -365,7 +374,7 @@ func (g *writeGate) pause(ctx context.Context, until time.Time) (release func(),
 	}, nil
 }
 
-func (g *writeGate) held() {
+func (g *writeGate) held(ctx context.Context) {
 	var pcs [32]uintptr
 	n := runtime.Callers(3, pcs[:])
 	frames := runtime.CallersFrames(pcs[:n])
@@ -387,6 +396,12 @@ func (g *writeGate) held() {
 	id, _, _ := bytes.Cut(header[:nHeader], []byte(" ["))
 	started := time.Now()
 	g.mu.Lock()
+	g.preempt, _ = ctx.Value(preemptibleSQLiteIndexKey{}).(context.CancelFunc)
+	if g.preempt != nil && g.waiters != 0 {
+		// A writer can arrive after taking the slot but before publishing
+		// the interrupt hook. Don't make that writer wait for the build.
+		g.preempt()
+	}
 	g.holder, g.started = label, started
 	g.watchdog = time.AfterFunc(writerStallThreshold, func() {
 		g.logStall(label, started, string(id), pcs[:n])
@@ -442,10 +457,9 @@ func (g *writeGate) logHolder(wait time.Duration) {
 	}
 }
 
-// extendHeld lets a known long maintenance transaction (CreateIndexAnalyzed,
-// analyzeFull) that already holds the gate keep in-process writers queued up
-// to until, subject to each caller's own context deadline, instead of failing
-// at writeGateWait (10 s). release clears pausedUntil when the holder finishes.
+// extendHeld lets an explicitly coordinated rewrite keep in-process writers
+// queued longer than writeGateWait. Ordinary index maintenance doesn't use
+// it. release clears pausedUntil when the holder finishes.
 func (g *writeGate) extendHeld(until time.Time) {
 	if g == nil {
 		return
@@ -465,6 +479,7 @@ func (g *writeGate) release() {
 		g.watchdog = nil
 	}
 	g.holder, g.started = "", time.Time{}
+	g.preempt = nil
 	g.pausedUntil = time.Time{}
 	g.mu.Unlock()
 	<-g.slot

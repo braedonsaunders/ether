@@ -30,7 +30,7 @@ func (a *App) runUpgradeWork(ctx context.Context) {
 				return
 			}
 			if err != nil {
-				if !errors.Is(err, context.Canceled) {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 					a.log.Warn("database: will retry client sort indexes", "err", err)
 				}
 				continue
@@ -101,8 +101,8 @@ func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, e
 	return store.CheckUpgrade(scan, a.db, path, func() bool { return playing.Load() || a.sqliteReadGate.ClientBusy() })
 }
 
-// Keep the eight indexes in the original single transaction. Older
-// binaries can retry v1 after shutdown without encountering duplicate DDL.
+// Each analysed index commits independently. A client arriving during a
+// build interrupts the current index without discarding completed ones.
 func (a *App) buildUpgradeIndexes(ctx context.Context) error {
 	build, cancel := context.WithCancel(ctx)
 	defer cancel()

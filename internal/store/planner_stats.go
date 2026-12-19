@@ -146,12 +146,9 @@ func AnalyzeFull(ctx context.Context, db *sql.DB, names ...string) error {
 	return err
 }
 
-// maintenanceHold bounds how long other in-process writers queue behind
-// one analysed index build or ANALYZE. release clears it the moment the
-// build commits, so the bound only bites a stuck build; each waiter's own
-// context deadline still applies. It is generous because a full index
-// build on a million-title catalogue is minutes of legitimate work, and a
-// writer that gives up here fails exactly as it did at 10 s before #407.
+// maintenanceHold is the queue allowance for startup migrations and
+// credential conversion. Live index and statistics work must not extend
+// every other writer's wait.
 const maintenanceHold = 10 * time.Minute
 
 var dbGates sync.Map // weak.Pointer[sql.DB] -> *writeGate
@@ -231,13 +228,11 @@ func CreateIndexAnalyzed(ctx context.Context, db *sql.DB, name, create string) e
 		return err
 	}
 	defer conn.Close()
-	gate := connGate(conn)
 	return withFullAnalysis(ctx, conn, func() error {
 		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
-		gate.extendHeld(time.Now().Add(maintenanceHold))
 		if _, err := tx.ExecContext(ctx, create); err != nil {
 			tx.Rollback()
 			return err
@@ -383,7 +378,6 @@ func analyzeFull(ctx context.Context, conn *sql.Conn, name string) (time.Duratio
 	if len(idx) > 0 {
 		targets = idx
 	}
-	gate := connGate(conn)
 	var longest time.Duration
 	var ran int
 	for _, t := range targets {
@@ -392,7 +386,6 @@ func analyzeFull(ctx context.Context, conn *sql.Conn, name string) (time.Duratio
 		if err != nil {
 			return longest, ran, err
 		}
-		gate.extendHeld(time.Now().Add(maintenanceHold))
 		if _, err := tx.ExecContext(ctx, `ANALYZE `+quoteIdent(t)); err != nil {
 			tx.Rollback()
 			return longest, ran, fmt.Errorf("store: analyze %s: %w", t, err)

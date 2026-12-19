@@ -434,6 +434,7 @@ type Catalog struct {
 	// (titleidx.go).
 	titleIndexesSwapped     atomic.Bool
 	clientSortPending       atomic.Bool
+	clientSortOnline        atomic.Bool
 	unicodeFoldIndexesReady atomic.Bool
 	onStatusChange          func(progressOnly bool)
 	onSyncEvent             func(SyncEvent)
@@ -726,11 +727,9 @@ func New(db *sql.DB, client TMDB, cfg config.Catalog, log *slog.Logger, opts ...
 	}
 	c.ownerCollectionLabels = ownerCollectionLabels
 	if store.DialectOf(db) == store.SQLite {
-		var applied bool
-		if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE component=? AND version=1)`, ClientSortMigration).Scan(&applied); err != nil {
+		if err := c.loadClientSortIndexes(ctx); err != nil {
 			return nil, err
 		}
-		c.clientSortPending.Store(!applied)
 	}
 	c.loadRankReady(ctx)
 	c.loadTitleIndexState(ctx)

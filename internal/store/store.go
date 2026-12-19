@@ -39,14 +39,15 @@ import (
 )
 
 type migration struct {
-	component   string
-	version     int
-	sql         string
-	registered  bool
-	overrides   map[Dialect]string
-	sqliteApply func(context.Context, *sql.Tx) error
-	pgApply     func(context.Context, *sql.Tx) error
-	pgChunk     func(context.Context, *sql.Tx, string) (string, bool, error)
+	component     string
+	version       int
+	sql           string
+	registered    bool
+	overrides     map[Dialect]string
+	sqliteApply   func(context.Context, *sql.Tx) error
+	sqliteIndexes []SQLiteIndex
+	pgApply       func(context.Context, *sql.Tx) error
+	pgChunk       func(context.Context, *sql.Tx, string) (string, bool, error)
 }
 
 var (
@@ -682,18 +683,6 @@ func migrateSQLiteWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, pro
 	return migrateSQLiteSteps(ctx, db, log, progress, pendingFor(ctx))
 }
 
-// ApplyDeferredIndex runs the original migration and statistics in one
-// transaction. A cancelled build leaves neither partial indexes nor a
-// misleading ledger entry, including when reopening with an older binary.
-func ApplyDeferredIndex(ctx context.Context, db *sql.DB, component string) error {
-	for _, m := range registered() {
-		if m.component == component && m.version == 1 {
-			return migrateSQLiteSteps(ctx, db, nil, nil, []migration{m})
-		}
-	}
-	return fmt.Errorf("unknown deferred index component %q", component)
-}
-
 func migrateSQLiteSteps(ctx context.Context, db *sql.DB, log *slog.Logger, progress func(Progress), steps []migration) error {
 	if log == nil {
 		log = storeLog()
@@ -712,7 +701,10 @@ func migrateSQLiteSteps(ctx context.Context, db *sql.DB, log *slog.Logger, progr
 		var n int
 		err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE component=? AND version=?`,
 			m.component, m.version).Scan(&n)
-		return n > 0, err
+		if err != nil || n > 0 || len(m.sqliteIndexes) == 0 {
+			return n > 0, err
+		}
+		return sqliteIndexesReady(ctx, db, m.sqliteIndexes)
 	}
 	// Counted up front for progress; each is checked again right before it
 	// runs, because a migration may record another as applied.
