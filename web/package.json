@@ -57,7 +57,7 @@
     "ai": "^7.1.1",
     "jsdom": "^31.0.0",
     "prettier": "3.10.2",
-    "qrcode-generator": "1.4.4",
+    "qrcode-generator": "2.0.4",
     "tailwindcss": "^4.3.5",
     "typescript": "^7.0.2",
     "typescript-api": "npm:typescript@^5.9.3",
