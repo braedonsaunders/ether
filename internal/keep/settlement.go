@@ -12,7 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// DownloadRecheck is how long a download, or an add being followed, waits
+// DownloadRecheck is the minimum time a download or followed add waits
 // before it is looked at again.
 const DownloadRecheck = 5 * time.Minute
 
@@ -29,6 +29,11 @@ func Backoff(elapsed time.Duration, jitter float64) time.Duration {
 	low := max(30*time.Second, base*3/4)
 	high := min(30*time.Minute, base*5/4)
 	return low + time.Duration(float64(high-low)*jitter)
+}
+
+// FollowDelay backs off observations from the start of a download.
+func FollowDelay(elapsed time.Duration, jitter float64) time.Duration {
+	return max(DownloadRecheck, Backoff(elapsed, jitter))
 }
 
 // Publication is the verified reading of a usable item (its hold, route
@@ -400,7 +405,7 @@ func (s *Store) releaseRow(ctx context.Context, id string) error {
 //     authorization + DispatchReadAfter; without an authorization time,
 //     from the row's updated_at, which such a wait leaves as it is, and
 //     with neither the longest step: never a retry 1 ms after at;
-//   - Follow and Resume recheck after DownloadRecheck;
+//   - Follow and Resume back off from authorization with a DownloadRecheck floor;
 //   - every transition that leaves the row open (Wait, Follow, Resume) is
 //     due no earlier than the row's read_at, the provider's retry time and
 //     SentBy + DispatchReadAfter, and always after at.
@@ -430,11 +435,11 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
-	case dec.Action == DispatchResume && d.SelectCount >= MaxSelections:
-		dec.Action = DispatchFollow
-		dec.ReadAt = at.Add(max(DownloadRecheck, Backoff(at.Sub(d.AuthorizedAt), in.Jitter)))
 	case dec.Action == DispatchFollow || dec.Action == DispatchResume:
-		dec.ReadAt = at.Add(DownloadRecheck)
+		if d.SelectCount >= MaxSelections {
+			dec.Action = DispatchFollow
+		}
+		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter))
 	}
 	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone
 	timed := in.Reading.State == ReadComplete && ms(in.Reading.At) != 0

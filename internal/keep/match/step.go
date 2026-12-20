@@ -21,7 +21,7 @@ import (
 )
 
 // Sources supplies the catalogue, resolver.SearchForKeep and debrid.KeepInventories.
-// When Add is set, supply the installation ID, claim and removal readers,
+// Always supply RemovalStarted. With Add, supply the installation ID, Claim
 // and Download from the inverse of the server's cached-only setting.
 // MemberHealth reads existing evidence for one exact member, never samples articles.
 type Sources struct {
@@ -51,7 +51,8 @@ func (s Sources) NewPass() runner.Step {
 }
 
 func (s Sources) newPass() *pass {
-	return &pass{Sources: s, results: make(map[request]decision), details: make(map[itemKey][]debrid.KeepFile)}
+	invalid := s.Store == nil || s.Title == nil || s.Search == nil || s.RemovalStarted == nil || s.Add != nil && (s.Claim == nil || s.InstallID == "")
+	return &pass{invalid: invalid, Sources: s, results: make(map[request]decision), details: make(map[itemKey][]debrid.KeepFile)}
 }
 
 type request struct {
@@ -61,6 +62,8 @@ type request struct {
 }
 type pass struct {
 	Sources
+	invalid                  bool
+	reload                   map[string]bool
 	loaded                   bool
 	readAt                   time.Time
 	accounts                 []debrid.KeepInventory
@@ -138,6 +141,9 @@ func current(accounts []debrid.KeepInventory) bool {
 }
 
 func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
+	if p.invalid {
+		return runner.Result{Err: runner.Permanent(errors.New("keep: incomplete matcher sources"))}
+	}
 	if core.ExplicitPlay(ctx) {
 		return runner.Result{Err: core.ErrSourceUnavailable}
 	}
@@ -147,6 +153,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	defer stop()
 	defer func() {
 		if out.Settle != nil && stepCtx.Err() != nil {
+			// The runner still checks its own context and lease. These
+			// receipts need no publication or further provider evidence.
+			switch out.Settle.Receipt.Outcome {
+			case keep.ReceiptUnsent, keep.ReceiptRejected, keep.ReceiptFailed:
+				return
+			}
 			out = runner.Result{Err: stepCtx.Err(), Release: out.Release}
 		}
 	}()
@@ -246,7 +258,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			}
 			return runner.Result{Err: vault.ErrPayloadMissing, ResumeRelease: resume}
 		}
-		if p.Add != nil && d.hold.Protocol == core.ProtocolTorrent {
+		if d.hold.Protocol == core.ProtocolTorrent {
 			r.Settle, r.Err = p.adopt(ctx, j, d)
 			if r.Err != nil {
 				r.Verdict = runner.Retry
@@ -390,12 +402,10 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		return decision{result: r}
 	}
 	for i, r := range rows {
-		if r.Protocol == core.ProtocolTorrent && !p.loaded {
-			if p.Inventories != nil {
-				p.readAt = now
-				p.accounts = p.Inventories(ctx)
+		if r.Protocol == core.ProtocolTorrent && (!p.loaded || len(p.reload) > 0) {
+			if err := p.load(ctx, now); err != nil {
+				return decision{result: runner.Result{Err: err}}
 			}
-			p.loaded = true
 		}
 		budget.candidate(r, p.accounts)
 		if i < start {
@@ -500,6 +510,47 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	return d
 }
 
+// A later match must see the changed account through all its aliases.
+// Decisions can depend on a miss anywhere. Keep unrelated file details.
+func (p *pass) changed(fp string) {
+	clear(p.results)
+	p.resultBytes = 0
+	if p.reload == nil {
+		p.reload = make(map[string]bool)
+	}
+	p.reload[fp] = true
+	for k, files := range p.details {
+		if k.fp == fp {
+			delete(p.details, k)
+			for _, f := range files {
+				p.detailBytes -= len(f.Path) + 32
+			}
+		}
+	}
+}
+
+func (p *pass) load(ctx context.Context, now time.Time) error {
+	if !p.loaded && p.Inventories != nil {
+		p.accounts = p.Inventories(ctx)
+		p.readAt = now
+	}
+	for i, a := range p.accounts {
+		if p.loaded && p.reload[a.Fingerprint] {
+			if a.Refresh == nil {
+				return debrid.ErrListIncomplete
+			}
+			a = a.Refresh(ctx)
+			p.accounts[i] = a
+		}
+		if a.Files == nil && p.Add != nil && a.Err == nil {
+			return debrid.ErrListIncomplete
+		}
+	}
+	clear(p.reload)
+	p.loaded = true
+	return nil
+}
+
 type itemKey struct{ provider, fp, hash, id string }
 type probes struct {
 	left, skip, position             int
@@ -559,6 +610,9 @@ func (p *pass) files(ctx context.Context, a debrid.KeepInventory, hash, id strin
 	b.note(key)
 	b.position++
 	b.left--
+	if a.Files == nil {
+		return nil, debrid.ErrListIncomplete
+	}
 	f, err := a.Files(ctx, hash, id)
 	if err == nil && len(p.details) < 1024 {
 		size := 0
