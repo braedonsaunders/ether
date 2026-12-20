@@ -81,8 +81,8 @@ func claimRemoveState(t *testing.T, db *sql.DB, id string) (state string, remove
 // its kind or provider has no lookup, its id now names another hash (the
 // original is not claimed present), or the provider cannot address its
 // id. Anything else (a failure, a throttle, an unreadable answer) leaves
-// it removing and tries again after a backoff. A record of another
-// installation, or not removing, is never read. No delete is ever sent.
+// it removing and tries again after a backoff. All installations participate.
+// Only removing records are read. No delete is ever sent.
 func TestKeepRemovalRecovery(t *testing.T) {
 	db := store.OpenTest(t)
 	other := strings.Repeat("cd", 20)
@@ -109,7 +109,7 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	old := now.Add(-60 * time.Second).UnixMilli()
 	young := now.Add(-59 * time.Second).UnixMilli()
 	rd := func(id, item string, started int64) removingClaim {
-		return removingClaim{id: id, provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: claimTestInstall,
+		return removingClaim{id: id, provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: "another",
 			itemKind: itemTorrent, item: item, state: removeStarting, started: started}
 	}
 	rows := []removingClaim{
@@ -135,7 +135,6 @@ func TestKeepRemovalRecovery(t *testing.T) {
 		rows = append(rows, r)
 	}
 	notRead := []removingClaim{
-		func() removingClaim { r := rd("j-other-install", "7", old); r.install = "another"; return r }(),
 		func() removingClaim { r := rd("k-kept", "7", old); r.state = removeKept; return r }(),
 		func() removingClaim { r := rd("l-due", "7", old); r.state = removeDue; return r }(),
 		func() removingClaim { r := rd("m-removed", "7", old); r.removed = 1; return r }(),
@@ -173,7 +172,7 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	want := map[string]string{"a-young": removeStarting, "b-gone": "removed", "c-present": removeKept, "d-other-hash": removeKept,
 		"e-unknown": removeStarting, "f-other-account": removeKept, "g-other-kind": removeKept, "h-unconfigured": removeKept,
 		"i-no-lookup": removeKept, "n-bad-id": removeKept, "o-queue-on-rd": removeKept,
-		"j-other-install": removeStarting, "k-kept": removeKept, "l-due": removeDue}
+		"k-kept": removeKept, "l-due": removeDue}
 	for id, w := range want {
 		if got, _, _ := claimRemoveState(t, db, id); got != w {
 			t.Errorf("%s: remove_state %q, want %q", id, got, w)
@@ -191,6 +190,13 @@ func TestKeepRemovalRecovery(t *testing.T) {
 	for item, started := range map[string]bool{"1": true, "2": true, "3": false, "4": false, "5": true} {
 		if got, err := s.RemovalStarted(t.Context(), acct, item); err != nil || got != started {
 			t.Errorf("RemovalStarted(%s) = %v, %v; want %v", item, got, err, started)
+		}
+	}
+
+	// A stale result cannot settle a restarted or already settled removal.
+	for id, stamp := range map[string]int64{"e-unknown": old - 1, "c-present": old} {
+		if changed, err := s.settleRemoving(t.Context(), id, stamp, true, now); err != nil || changed {
+			t.Fatalf("stale settlement of %s: %v, %v", id, changed, err)
 		}
 	}
 
@@ -230,7 +236,7 @@ func TestKeepRemovalRecoveryBackoffOnRow(t *testing.T) {
 		return func(context.Context) (time.Time, error) { return now.Add(d), nil }
 	}
 	insertClaim(t, db, removingClaim{id: "e-unknown", provider: "rd", kind: config.DebridRealDebrid, account: first.entryByID("rd").accountFP(),
-		hash: testHash, install: claimTestInstall, itemKind: itemTorrent, item: "5", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
+		hash: testHash, install: "another", itemKind: itemTorrent, item: "5", state: removeStarting, started: now.Add(-time.Hour).UnixMilli()})
 	page, err := first.RecoverKeepRemovals(t.Context(), at(0), "", 10)
 	if err != nil || !page.NextAt.Equal(now.Add(5*time.Minute)) || fmt.Sprint(requests()) != "[GET /torrents/info/5]" {
 		t.Fatalf("first pass: %+v, %v", page, err)
@@ -290,7 +296,7 @@ func TestKeepRemovalRecoveryPages(t *testing.T) {
 	clock := func(context.Context) (time.Time, error) { return now, nil }
 	for i := range 5 {
 		insertClaim(t, db, removingClaim{id: fmt.Sprintf("c%d", i), provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash,
-			install: claimTestInstall, itemKind: itemTorrent, item: fmt.Sprint(i), state: removeStarting, started: now.UnixMilli()})
+			install: fmt.Sprint(i % 2), itemKind: itemTorrent, item: fmt.Sprint(i), state: removeStarting, started: now.UnixMilli()})
 	}
 	var cursors []string
 	after := ""
@@ -343,7 +349,7 @@ func TestKeepRemovingUsesIndex(t *testing.T) {
 			if _, err := db.ExecContext(ctx, `ANALYZE`); err != nil {
 				t.Fatal(err)
 			}
-			args := []any{claimTestInstall, "", 100}
+			args := []any{"", 100}
 			explain := `EXPLAIN QUERY PLAN `
 			if store.DialectOf(db) == store.Postgres {
 				explain = `EXPLAIN `
@@ -412,7 +418,7 @@ func TestKeepReadsWithoutStep12Indexes(t *testing.T) {
 	}
 }
 
-// One claim read for Keep: found only when it is this installation's
+// One claim read for Keep: found only when it is the dispatch installation's
 // claim for the provider, the credentials and the hash named (the hash in
 // either case); no row is an answer, not an error; any other row, or a
 // failed read, is an error and never an empty claim.
@@ -427,7 +433,7 @@ func TestKeepClaimRead(t *testing.T) {
 	}
 	insertClaim(t, db, removingClaim{id: "c2", provider: "rd", kind: config.DebridRealDebrid, account: acct, hash: testHash, install: "another",
 		itemKind: itemTorrent, item: "7"})
-	c, ok, err := s.ReadKeepClaim(t.Context(), "c1", "rd", acct, strings.ToUpper(testHash))
+	c, ok, err := s.ReadKeepClaim(t.Context(), "c1", claimTestInstall, "rd", acct, strings.ToUpper(testHash))
 	if err != nil || !ok {
 		t.Fatalf("read %v %v", ok, err)
 	}
@@ -435,8 +441,14 @@ func TestKeepClaimRead(t *testing.T) {
 		State: "acked", Origin: "created", Proof: "strong", ItemKind: itemQueued, QueueID: "q9"}); c != want {
 		t.Fatalf("claim %+v, want %+v", c, want)
 	}
-	if c, ok, err := s.ReadKeepClaim(t.Context(), "none", "rd", acct, testHash); err != nil || ok || c != (KeepClaim{}) {
+	if c, ok, err := s.ReadKeepClaim(t.Context(), "c2", "another", "rd", acct, testHash); err != nil || !ok || c.InstallID != "another" {
+		t.Errorf("former installation: %+v %v %v", c, ok, err)
+	}
+	if c, ok, err := s.ReadKeepClaim(t.Context(), "none", claimTestInstall, "rd", acct, testHash); err != nil || ok || c != (KeepClaim{}) {
 		t.Fatalf("no row: %+v %v %v", c, ok, err)
+	}
+	if _, ok, err := s.ReadKeepClaim(t.Context(), "c1", "", "rd", acct, testHash); err == nil || ok {
+		t.Fatal("accepted an empty expected installation")
 	}
 	for _, tc := range []struct{ name, id, provider, acct, hash string }{
 		{"other installation", "c2", "rd", acct, testHash},
@@ -445,12 +457,12 @@ func TestKeepClaimRead(t *testing.T) {
 		{"other hash", "c1", "rd", acct, strings.Repeat("cd", 20)},
 		{"no claim id", "", "rd", acct, testHash},
 	} {
-		if c, ok, err := s.ReadKeepClaim(t.Context(), tc.id, tc.provider, tc.acct, tc.hash); err == nil || ok || c != (KeepClaim{}) {
+		if c, ok, err := s.ReadKeepClaim(t.Context(), tc.id, claimTestInstall, tc.provider, tc.acct, tc.hash); err == nil || ok || c != (KeepClaim{}) {
 			t.Errorf("%s: %+v %v %v, want an error", tc.name, c, ok, err)
 		}
 	}
 	db.Close()
-	if c, ok, err := s.ReadKeepClaim(t.Context(), "c1", "rd", acct, testHash); err == nil || ok || c != (KeepClaim{}) {
+	if c, ok, err := s.ReadKeepClaim(t.Context(), "c1", claimTestInstall, "rd", acct, testHash); err == nil || ok || c != (KeepClaim{}) {
 		t.Fatalf("failed read: %+v %v %v", c, ok, err)
 	}
 }
