@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -354,6 +355,11 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	p.member = m.Name
 	p.lay = lay
 	p.restored = true
+	if kind == kindRAR && slices.Contains(verified, false) {
+		p.uniformRAR = true
+		p.rarTail = len(verified)
+		p.extendRARAnchors()
+	}
 	first := m.Extents[0]
 	pf := b.rel.files[first.File]
 	seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)

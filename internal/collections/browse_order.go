@@ -18,10 +18,28 @@ func browseRank(rank int) int64 {
 	return int64(rank) - 1
 }
 
+const collectionBrowseLockSQL = `pg_advisory_xact_lock(186734219, 32)`
+
+// lockCollectionSpecWrites takes the group-order guard before any row lock,
+// matching the trigger that runs before a spec document write on PostgreSQL.
+func lockCollectionSpecWrites(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	if dialect != store.Postgres {
+		return nil
+	}
+	_, err := tx.ExecContext(ctx, "SELECT "+collectionBrowseLockSQL)
+	return err
+}
+
 func init() {
 	store.Register("collections", 15, `SELECT 1;`)
 	store.RegisterApply("collections", 15, migrateBrowseOrder)
-	store.RegisterRestore("collections_browse_order", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+	store.RegisterRestore("collections_browse_order", func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		// Logical copies already include the browse columns from schema 15
+		// onward. Recomputing them would rewrite every restored spec and
+		// fire its update triggers again.
+		if store.RestoreSourceVersion(ctx, "collections") >= 15 {
+			return nil, nil
+		}
 		return backfillBrowseOrder, nil
 	})
 	store.RegisterDialect("collections", 16, store.SQLite, `
@@ -42,7 +60,7 @@ END;`)
 CREATE FUNCTION collections_browse_lock() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
 	-- Serialize changes to group minima across writers before row locks.
-	PERFORM pg_advisory_xact_lock(186734219, 32);
+	PERFORM `+collectionBrowseLockSQL+`;
 	RETURN NULL;
 END; $$;
 CREATE TRIGGER collections_browse_lock BEFORE INSERT OR DELETE OR UPDATE OF browse_group ON collections_specs
@@ -137,7 +155,7 @@ DROP INDEX collections_specs_grouped;`); err != nil {
 }
 
 func backfillBrowseOrder(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs`)
+	rows, err := tx.QueryContext(ctx, `SELECT `+specColsBeforePartialBuild+`,0 FROM collections_specs`)
 	if err != nil {
 		return err
 	}

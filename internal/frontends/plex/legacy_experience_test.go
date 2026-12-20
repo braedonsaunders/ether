@@ -11,7 +11,7 @@ import (
 
 var _ core.ArtworkAccessPolicy = (*safety.Service)(nil)
 
-type unknownPolicy struct{}
+type unknownPolicy struct{ testListingDefaults }
 
 func (unknownPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized

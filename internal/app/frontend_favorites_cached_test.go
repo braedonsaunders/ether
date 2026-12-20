@@ -325,7 +325,7 @@ func TestFavoriteListBatchesAvailabilityStatements(t *testing.T) {
 		}
 		var statements int64
 		for _, stmt := range stats.Statements() {
-			if strings.Contains(stmt.SQL, "SELECT t.key FROM catalog_titles t WHERE") {
+			if strings.Contains(stmt.SQL, "/* published discovery shows */") {
 				statements += stmt.Count
 			}
 		}

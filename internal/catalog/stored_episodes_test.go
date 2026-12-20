@@ -599,7 +599,7 @@ func TestBrowseStoredChildrenRespectLibraryScoping(t *testing.T) {
 }
 
 func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
-	for _, boundary := range []string{"clock and gate publication", "page cache eviction", "different client", "different filter"} {
+	for _, boundary := range []string{"clock and gate publication", "catalogue write", "page cache eviction", "different client", "different filter"} {
 		t.Run(boundary, func(t *testing.T) {
 			ctx := core.WithBrowseScope(context.Background(), "tracearr|/library/sections/2/allLeaves|")
 			c := newChunkTestCatalog(t)
@@ -630,7 +630,9 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 					t.Fatalf("page at offset %d: %+v", q.Offset, page.Items)
 				}
 				for _, st := range stats.Statements() {
-					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") {
+					// PostgreSQL records the key window separately from title hydration.
+					if strings.HasPrefix(st.SQL, "SELECT e.key,e.type,") ||
+						strings.HasPrefix(st.SQL, "SELECT e.key FROM catalog_titles e WHERE ") {
 						if usedOffset := strings.Contains(st.SQL, "LIMIT ? OFFSET ?"); usedOffset != wantOffset {
 							t.Fatalf("page at offset %d used OFFSET = %v, want %v", q.Offset, usedOffset, wantOffset)
 						}
@@ -647,6 +649,7 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 				now = now.Add(time.Minute)
 				q.Filter.GateNow = now.Unix()
 				q.Filter.GateRev++
+			case "catalogue write":
 				c.writeGen.Add(1)
 			case "page cache eviction":
 				c.cacheMu.Lock()
@@ -660,7 +663,7 @@ func TestStoredEpisodeWalkKeepsKeySeek(t *testing.T) {
 			if boundary == "different filter" {
 				checkPage(ctx, 4, true)
 			} else {
-				checkPage(ctx, 3, boundary == "different client")
+				checkPage(ctx, 3, boundary == "different client" || boundary == "catalogue write")
 			}
 		})
 	}

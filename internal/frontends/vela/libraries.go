@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
@@ -656,6 +657,9 @@ func markLandscapeRows(rows []frontend.Row, view frontend.View) {
 }
 
 func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
+	// Keep the grant record shared by the cursor and artwork checks for the
+	// duration of this page. Each check still validates its own scope.
+	r = r.WithContext(reqmemo.WithPageSnapshot(r.Context()))
 	v, token, err := i.viewer(r)
 	if err != nil {
 		fail(w, err, r)

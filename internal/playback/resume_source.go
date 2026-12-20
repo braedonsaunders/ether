@@ -23,6 +23,8 @@ func (m *Manager) sourceAllowedByAlwaysUsenet(release core.Release) bool {
 func (m *Manager) resumeSourceAllowed(release core.Release) bool {
 	cfg := m.config().Resolver
 	switch strings.ToLower(strings.TrimSpace(cfg.SourcePreference)) {
+	case "iptv":
+		return release.IsIPTVVOD()
 	case "debrid":
 		return release.Protocol == core.ProtocolTorrent || release.Protocol == core.ProtocolHTTP
 	case "usenet":

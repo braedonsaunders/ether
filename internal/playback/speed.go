@@ -241,7 +241,7 @@ func mediaBps(info core.MediaInfo, size int64) float64 {
 	return 0
 }
 
-// RecentSourceRouteKbps reports raw measured input capacity for ABR admission.
+// RecentSourceRouteKbps reports raw measured input capacity for runtime rendition warming.
 func (m *Manager) RecentSourceRouteKbps(ps *core.PlaySession) int {
 	if remoteSourceBitrate(ps) == 0 {
 		return 0
@@ -391,6 +391,35 @@ type slowSpeedChecks struct {
 	slowBlockedSince time.Time
 }
 
+func advanceSlowSpeedChecks(checks *slowSpeedChecks, eligible bool, ratio float64, blocked time.Duration, now time.Time, read readEvidence, clearlySourceLimited bool) (fresh bool, count int) {
+	switch {
+	case !eligible || ratio >= 1:
+		*checks = slowSpeedChecks{}
+	case blocked >= 6*time.Second:
+		since := now.Add(-blocked)
+		if !since.Equal(checks.slowBlockedSince) {
+			*checks = slowSpeedChecks{slowBlockedSince: since}
+		}
+		fresh = true
+	default:
+		if !checks.slowBlockedSince.IsZero() || read.first.After(checks.lastSlowRead) {
+			*checks = slowSpeedChecks{}
+		}
+		sampledAt := read.last
+		if clearlySourceLimited {
+			sampledAt = now
+		}
+		if sampledAt.After(checks.lastSlowRead) {
+			checks.lastSlowRead = sampledAt
+			fresh = true
+		}
+	}
+	if fresh {
+		checks.slowChecks++
+	}
+	return fresh, checks.slowChecks
+}
+
 func encoderBound(s *session, hls core.HLSSession) bool {
 	if s != nil {
 		if g := s.current(); g != nil && g.videoAbsent() {
@@ -511,6 +540,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	s.mu.Lock()
 	decision, downs, misses, viewerState := s.decision, s.downFailovers, s.downMisses, s.viewerState
+	startupEpoch, tracksStartup := s.startupDeliveryEpoch, s.tracksStartupDeliveryLocked(g)
 	realPlay := !s.caps.Download && (viewerState == "playing" || !s.exp.pictureAt.IsZero() ||
 		s.caps.NoPlaybackTelemetry && s.mediaDeliveredLocked())
 	s.mu.Unlock()
@@ -559,23 +589,25 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 	blocked := evidence.blocked
 	if (tracksSeeks || (!hasHLS && decision == core.DecisionDirectPlay)) &&
-		m.checkStartupStarvation(s, g, recovery, blocked, now) {
+		m.checkStartupStarvation(s, g, recovery, blocked, now, startupEpoch) {
 		return
 	}
 	m.noteTimelineStall(s, now)
 	m.observeTimelineStall(s, now, g, evidence)
 	// A blocked read with no recent progress needs source recovery even
 	// while the player is consuming previously buffered media.
-	if g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet && blocked >= deadSourceReadTime &&
+	usenet := g.res != nil && g.res.Release.Protocol == core.ProtocolUsenet
+	if usenet && blocked >= deadSourceReadTime &&
 		!evidence.netProgress.After(now.Add(-deadSourceReadTime)) &&
 		!evidence.read.last.After(now.Add(-deadSourceReadTime)) {
-		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending)
+		m.recoverStalledRead(s, g, hls, seekSource, recovery, evidence.pending, now, realPlay)
 		return
 	}
 	// Timeline stalls are independent evidence. Pulled segments can have a
 	// fast cache-hit read rate and still arrive too late to play.
 	s.mu.Lock()
 	firstStall := g.stallTimes[0]
+	lastStall := g.stallTimes[len(g.stallTimes)-1]
 	replacementAllowed := s.replaceableLocked(true)
 	repeated := s.cur == g && downs < m.opts.MaxDownFailovers &&
 		s.stallDownAttempts < m.opts.MaxDownFailovers &&
@@ -585,7 +617,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	s.mu.Unlock()
 	if pull, ok := hls.(core.ClientPullSource); ok && pull.ClientPull(viewerPosition).ViewerLimited() {
 		s.speedMu.Lock()
-		s.slowChecks = 0
+		s.clearSlowChecksLocked()
 		s.speedMu.Unlock()
 		return
 	}
@@ -598,6 +630,11 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	linkLimit := directLinkLimit(media, sourceRate, evidence.clientBps)
 	if repeated && ((hasHLS && replacementAllowed) ||
 		(!hasHLS && decision == core.DecisionDirectPlay && s.canRestartDirectPlay() && ((replacementAllowed && !retryableDirect) || linkLimit > 0))) {
+		if linkLimit == 0 && realPlay && media > 0 && evidence.stallBps(media) > 0 && (sourceRate <= 0 || sourceRate < media) {
+			if observer, ok := m.deps.Resolver.(core.PlaybackSourceSpeedObserver); ok {
+				g.observePlaybackSpeed(observer, s.ident.key, now, true)
+			}
+		}
 		stillNeeded := func() bool {
 			s.mu.Lock()
 			active := !s.closed && s.viewerState != "paused" && s.viewerState != "stopped"
@@ -628,6 +665,9 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	}
 
 	_, buffer, bufferKnown := m.recoveryHorizon(g, core.RepairEvent{Offset: -1}, recovery)
+	recentStall := !lastStall.IsZero() && now.Sub(lastStall) <= speedWindow*time.Second &&
+		(recovery.SeekAt.IsZero() || lastStall.After(recovery.SeekAt)) &&
+		(!bufferKnown || buffer < 12*time.Second)
 	srcDelivery, hasDelivery := evidence.delivery, evidence.hasDelivery
 	readBps, netBps := evidence.read.bps, evidence.netBps
 	readOK, netOK := readBps > 0, netBps > 0
@@ -644,7 +684,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	grace := now.Before(s.graceUntil) || age < m.opts.SpeedGrace
 	// A source that stopped delivering bytes cannot produce completed-read
 	// samples. A live blocked read is evidence; a quiet/paused encoder is not.
-	if evidence.hasDelivery && sourceRate > 0 && (blocked >= time.Second || (bufferKnown && buffer < 12*time.Second)) {
+	if evidence.hasDelivery && sourceRate > 0 && (blocked >= time.Second || recentStall || (bufferKnown && buffer < 12*time.Second)) {
 		fetch, ok = sourceRate, true
 	}
 	sourceBps, sourceMeasured := sourceRate, sourceRate > 0
@@ -661,6 +701,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	// rescuing inside grace only when a previously built cushion (>= 12s) has
 	// genuinely drained almost dry after sustained observation.
 	drainingBuiltBuffer := hasHLS && bufferKnown && s.gracePeakBuffer >= 12*time.Second && buffer <= 4*time.Second && age >= 6*time.Second
+	emptyBuffer := tracksSeeks && buffer == 0
 	var sampleBps float64
 	var sampleOK bool
 	if hasDelivery {
@@ -675,42 +716,20 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	clearlySourceLimited := evidence.hasDelivery && sourceRate > 0 && sourceRate < media*m.opts.SpeedThreshold &&
 		age >= 6*time.Second && (blocked >= time.Second || (tracksSeeks && buffer <= 4*time.Second))
 	eligible := ok && (!grace || clearlySourceLimited || (drainingBuiltBuffer && bufferRunway(buffer, ratio) <= 5*time.Second))
-	// Delivery history can still learn after adaptation is disabled, but
-	// those samples must never carry into the adaptation hysteresis.
-	checks := &s.slowSpeedChecks
-	if !canAdapt {
-		s.slowSpeedChecks = slowSpeedChecks{}
-		checks = &s.deliverySlowChecks
+	// A slow verdict (and delivery-backed speed checks) requires
+	// evidence that playback was actually waiting on the source: stalls, an
+	// unanswered read, or a draining buffer while reads are outstanding.
+	bufferDraining := (emptyBuffer || drainingBuiltBuffer || (bufferKnown && buffer < 12*time.Second)) && ratio < 1
+	readsOutstanding := evidence.pending != nil || (hasDelivery && srcDelivery.InFlight > 0)
+	waitingOnSource := recentStall || blocked >= time.Second || (bufferDraining && readsOutstanding)
+	var freshSlow bool
+	var slow int
+	if canAdapt {
+		freshSlow, slow = advanceSlowSpeedChecks(&s.slowSpeedChecks, eligible && (!hasDelivery || waitingOnSource), ratio, blocked, now, evidence.read, clearlySourceLimited)
 	} else {
-		s.deliverySlowChecks = slowSpeedChecks{}
+		s.slowSpeedChecks = slowSpeedChecks{}
 	}
-	freshSlow := false
-	switch {
-	case !eligible || ratio >= 1:
-		*checks = slowSpeedChecks{}
-	case blocked >= 6*time.Second:
-		since := now.Add(-blocked)
-		if !since.Equal(checks.slowBlockedSince) {
-			*checks = slowSpeedChecks{slowBlockedSince: since}
-		}
-		freshSlow = true
-	default:
-		if !checks.slowBlockedSince.IsZero() || evidence.read.first.After(checks.lastSlowRead) {
-			*checks = slowSpeedChecks{}
-		}
-		sampledAt := evidence.read.last
-		if clearlySourceLimited {
-			sampledAt = now
-		}
-		if sampledAt.After(checks.lastSlowRead) {
-			checks.lastSlowRead = sampledAt
-			freshSlow = true
-		}
-	}
-	if freshSlow {
-		checks.slowChecks++
-	}
-	slow := checks.slowChecks
+	verdictFresh, verdictSlow := advanceSlowSpeedChecks(&s.deliverySlowChecks, eligible && waitingOnSource, ratio, blocked, now, evidence.read, clearlySourceLimited)
 	lastSrcPos := s.lastSrcPos
 	s.speedMu.Unlock()
 	if sampleOK {
@@ -721,7 +740,7 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	observer, learnsPlaybackSpeed := m.deps.Resolver.(core.PlaybackSourceSpeedObserver)
 	// Fresh network bytes delivered faster than playback also prove
 	// recovery when the buffer is already healthy.
-	fastSource := sourceRate >= media*1.15 && (!hasDelivery || sampleOK || netBps >= media*1.15)
+	fastSource := sourceRate >= media*1.15 && (!hasDelivery || sampleOK || evidence.burstBps >= media*1.15 || netBps >= media*1.15)
 	if learnsPlaybackSpeed && realPlay && !grace && blocked < time.Second && fastSource {
 		g.observePlaybackSpeed(observer, s.ident.key, now, false)
 	}
@@ -746,13 +765,17 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 	if bufferKnown && bufferRunway(buffer, ratio) > 25*time.Second {
 		return
 	}
-	// The first segment can still be pending at position zero, before
-	// recoveryHorizon has an end timestamp to measure.
-	emptyBuffer := tracksSeeks && buffer == 0
-	urgent := slow >= 2 && (clearlySourceLimited || (hasHLS &&
-		((!grace && ratio < 1 && (emptyBuffer || (bufferKnown && bufferRunway(buffer, ratio) <= 25*time.Second))) ||
-			(grace && drainingBuiltBuffer && ratio < m.opts.SpeedThreshold && bufferRunway(buffer, ratio) <= 5*time.Second))))
-	if !freshSlow || (!urgent && (grace || ratio >= m.opts.SpeedThreshold || slow < m.opts.SpeedSlowChecks)) {
+	isUrgent := func(count int) bool {
+		return count >= 2 && (clearlySourceLimited || (hasHLS &&
+			((!grace && ratio < 1 && (emptyBuffer || (bufferKnown && bufferRunway(buffer, ratio) <= 25*time.Second))) ||
+				(grace && drainingBuiltBuffer && ratio < m.opts.SpeedThreshold && bufferRunway(buffer, ratio) <= 5*time.Second))))
+	}
+	triggered := func(fresh bool, count int) bool {
+		return fresh && (isUrgent(count) || (!grace && ratio < m.opts.SpeedThreshold && count >= m.opts.SpeedSlowChecks))
+	}
+	adaptTriggered := canAdapt && triggered(freshSlow, slow)
+	verdictTriggered := waitingOnSource && triggered(verdictFresh, verdictSlow)
+	if !adaptTriggered && !verdictTriggered {
 		return
 	}
 	var at time.Duration
@@ -766,12 +789,20 @@ func (m *Manager) checkSpeed(s *session, now time.Time) {
 		s.speedMu.Unlock()
 		return
 	}
-	checks.slowChecks = 0
+	if adaptTriggered {
+		s.slowSpeedChecks.slowChecks = 0
+	}
+	if verdictTriggered {
+		s.deliverySlowChecks.slowChecks = 0
+	}
 	s.speedMu.Unlock()
-	if learnsPlaybackSpeed && realPlay {
+	if tracksStartup {
+		s.noteStartupDeliveryInterruption(g, startupEpoch)
+	}
+	if verdictTriggered && learnsPlaybackSpeed && realPlay {
 		g.observePlaybackSpeed(observer, s.ident.key, now, true)
 	}
-	if !canAdapt {
+	if !adaptTriggered {
 		return
 	}
 	if observer, yes := m.deps.Resolver.(core.SourceDeliveryObserver); yes {

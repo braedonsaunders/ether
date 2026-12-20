@@ -15,13 +15,20 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
-type collectionGridPolicy struct{ key core.RatingKey }
+type collectionGridPolicy struct {
+	testListingDefaults
+	key core.RatingKey
+}
 
 func (collectionGridPolicy) SetMaxRating(context.Context, *core.User, string) error {
 	return core.ErrUnauthorized
 }
 
 func (p collectionGridPolicy) Allowed(_ *core.User, t *core.Title) bool { return t.Key != p.key }
+
+func (p collectionGridPolicy) BrowseExcludedKeys(context.Context, *core.User) ([]core.RatingKey, error) {
+	return []core.RatingKey{p.key}, nil
+}
 
 type collectionGridSource struct {
 	core.Collections

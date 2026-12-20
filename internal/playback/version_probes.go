@@ -1738,6 +1738,36 @@ func (m *Manager) recordVersionProbeAttempt(id versionProbeCandidate, attempt ve
 }
 
 func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.RatingKey, rel core.Release, budget int, yield func() bool) versionProbeResult {
+	info, payload, result := m.readVersionHeader(ctx, rel, budget, yield)
+	if result == versionProbeProbed {
+		m.persistReleaseProbe(ctx, rel, payload, info)
+		if m.deps.OnVersionProbed != nil {
+			m.deps.OnVersionProbed(key, rel)
+		}
+	}
+	return result
+}
+
+// ReadTitlePageTorrent reads only a cached torrent's header. It shares the
+// version probe reader and never opens the Usenet path.
+func (m *Manager) ReadTitlePageTorrent(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
+	if rel.Protocol != core.ProtocolTorrent {
+		return core.MediaInfo{}, false
+	}
+	budget := m.deps.HeaderProbeBudget
+	if budget <= 0 {
+		budget = transcode.DefaultHeaderProbeBudget
+	}
+	ctx = core.WithUnattendedSearch(ctx)
+	info, payload, result := m.readVersionHeader(ctx, rel, budget, m.isShuttingDown)
+	if result != versionProbeProbed {
+		return core.MediaInfo{}, false
+	}
+	m.persistReleaseProbe(ctx, rel, payload, info)
+	return info, true
+}
+
+func (m *Manager) readVersionHeader(ctx context.Context, rel core.Release, budget int, yield func() bool) (core.MediaInfo, []byte, versionProbeResult) {
 	bgCtx := ctx
 	if !core.IsBackgroundCheck(bgCtx) {
 		bgCtx = core.WithBackgroundBudget(bgCtx, func(context.Context, string, string, int64) error { return nil })
@@ -1753,31 +1783,31 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 	switch rel.Protocol {
 	case core.ProtocolTorrent, core.ProtocolHTTP:
 		if m.deps.OpenCachedDebrid == nil {
-			return versionProbeUnavailable
+			return core.MediaInfo{}, nil, versionProbeUnavailable
 		}
 		src, err = m.deps.OpenCachedDebrid(probeCtx, rel)
 	case core.ProtocolUsenet:
 		if m.deps.OpenVaulted == nil {
-			return versionProbeUnavailable
+			return core.MediaInfo{}, nil, versionProbeUnavailable
 		}
 		src, rawPayload, err = m.deps.OpenVaulted(probeCtx, rel)
 	default:
-		return versionProbeUnavailable
+		return core.MediaInfo{}, nil, versionProbeUnavailable
 	}
 	if errors.Is(err, core.ErrNotAvailable) || (err == nil && src == nil) {
-		return versionProbeUnavailable
+		return core.MediaInfo{}, nil, versionProbeUnavailable
 	}
 	if err != nil {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	defer func() { _ = src.Close() }()
 
 	if probeCtx.Err() != nil || (yield != nil && yield()) {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	size := src.Size()
 	if size <= 0 {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	reader := &budgetedHeaderReader{
 		src:   src,
@@ -1787,7 +1817,7 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 
 	info, err := transcode.ProbeHeader(probeCtx, reader, size, budget)
 	if err != nil || info == nil || probeCtx.Err() != nil || (yield != nil && yield()) {
-		return versionProbeFailed
+		return core.MediaInfo{}, nil, versionProbeFailed
 	}
 	mi := core.CloneMediaInfo(*info)
 	if mi.Size <= 0 {
@@ -1798,11 +1828,7 @@ func (m *Manager) probeOneVersionHeaderWithYield(ctx context.Context, key core.R
 	}
 	mi.Estimated = false
 
-	m.persistReleaseProbe(ctx, rel, rawPayload, mi)
-	if m.deps.OnVersionProbed != nil {
-		m.deps.OnVersionProbed(key, rel)
-	}
-	return versionProbeProbed
+	return mi, rawPayload, versionProbeProbed
 }
 
 type prefetchReaderAt interface {

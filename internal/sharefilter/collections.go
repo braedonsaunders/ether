@@ -20,16 +20,32 @@ func OwnerCollectionsAvailable(ctx context.Context, db *sql.DB) (bool, error) {
 
 // OwnerCollectionMatchSQL matches only shared members of collections
 // created by the owner. keySQL is a trusted SQL expression for a movie or show.
+//
+// Restricted listings evaluate this once per candidate row (per episode
+// and again for its series on an allLeaves page). On SQLite a correlated
+// join lets the planner start from collections_specs and parse every owner
+// collection's spec_json per row, or scan collections_members when its
+// statistics predate the collections (an imported 5k-title list made each
+// probe ~0.3 ms: 4 s for one restricted allLeaves page). SQLite instead
+// builds the labelled members once per statement, an uncorrelated IN list
+// with its own index, and each row is one lookup in it. COALESCE keeps the
+// EXISTS result for a NULL key. PostgreSQL keeps the keyed EXISTS probe,
+// which it plans from current statistics without a per-row JSON parse.
 func OwnerCollectionMatchSQL(d store.Dialect, keySQL string, labels []string) (string, []any) {
 	name := "json_extract(cs.spec_json, '$.name')"
 	if d == store.Postgres {
 		name = "(cs.spec_json::jsonb->>'name')"
 	}
 	match, args := collectionMatchSQL(d, name, labels)
+	if d != store.Postgres {
+		return "COALESCE((" + keySQL + ") IN (SELECT cm.key FROM collections_members cm WHERE cm.shared=1" +
+			" AND cm.spec_id IN (SELECT cs.id FROM collections_specs cs WHERE cs.owner_user_id=0 AND cs.builtin=0 AND " +
+			match + ")),0)", args
+	}
 	return `EXISTS (
 		SELECT 1 FROM collections_members cm JOIN collections_specs cs ON cs.id=cm.spec_id
 		WHERE cm.key=` + keySQL + ` AND cm.shared=1
-		AND cs.owner_user_id=0 AND cs.builtin=0 AND ` + match + ")", args
+		AND cs.owner_user_id=0 AND cs.builtin=0 AND ` + match + " LIMIT 1 OFFSET 0)", args
 }
 
 func collectionMatchSQL(d store.Dialect, name string, labels []string) (string, []any) {
@@ -89,5 +105,5 @@ func OwnerTagMatchSQL(keys []string, labels []string) (string, []any) {
 	for _, label := range labels {
 		args = append(args, strings.ToLower(strings.TrimSpace(label)))
 	}
-	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + ")", args
+	return "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE " + where + " LIMIT 1 OFFSET 0)", args
 }

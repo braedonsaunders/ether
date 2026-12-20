@@ -150,6 +150,65 @@ type ImageGrantCatalogPage interface {
 	IssueCatalogPage(context.Context, ImageBatchRequest) ([]ImageBatchItem, error)
 }
 
+// DirectMetadataArtworkURL resolves a provider artwork path to a public URL.
+func DirectMetadataArtworkURL(path, tmdbBase string) string {
+	if ValidArtworkPath(path) {
+		return tmdbBase + path
+	}
+	u, err := url.Parse(path)
+	if err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" && u.User == nil && u.Path != "" {
+		return u.String()
+	}
+	return ""
+}
+
+// CatalogArtwork shares authorization and title hydration for the poster
+// and preview treatments on this page. Only preview cards use backdrops.
+func (h *Host) CatalogArtwork(ctx context.Context, base *url.URL, credential string, device Device, titles, previews []Title) (map[RatingKey]string, map[RatingKey]string, bool) {
+	source, ok := h.ImageGrants.(ImageGrantCatalogPage)
+	if !ok || base == nil || len(previews) == 0 {
+		return nil, nil, false
+	}
+	keys := make([]RatingKey, 0, len(titles))
+	for _, title := range titles {
+		keys = append(keys, title.Key)
+	}
+	useBackdrop := make(map[RatingKey]bool, len(previews))
+	for _, title := range previews {
+		useBackdrop[title.Key] = true
+	}
+	items, err := source.IssueCatalogPage(WithoutArtworkMetadata(ctx), ImageBatchRequest{
+		Credential: credential, Device: device, Items: keys, Kinds: []string{ImagePoster, ImageBackdrop},
+	})
+	if err != nil {
+		return nil, nil, false
+	}
+	posters, backdrops := map[RatingKey]string{}, map[RatingKey]string{}
+	for _, item := range items {
+		if !item.Authoritative {
+			continue
+		}
+		for _, image := range item.Images {
+			if image.Secret == "" {
+				continue
+			}
+			u := *base
+			u.Path += image.Secret
+			switch image.Image.Kind {
+			case ImagePoster:
+				if posters[item.Item] == "" {
+					posters[item.Item] = u.String()
+				}
+			case ImageBackdrop:
+				if useBackdrop[item.Item] && backdrops[item.Item] == "" {
+					backdrops[item.Item] = u.String()
+				}
+			}
+		}
+	}
+	return posters, backdrops, true
+}
+
 // ItemArtworkPage authorizes and lists artwork for one grid in a batch.
 // Present keys have authoritative listings (including empty listings); missing
 // keys must not be granted. SignPage and IssueBatch use it without falling back

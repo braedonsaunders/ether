@@ -107,9 +107,75 @@ func (s *source) SetPlaybackRate(bytesPerSecond int64) {
 	}
 }
 
+// SetPlaybackPaused suspends speculative near and far Usenet read-ahead while
+// the viewer is paused, and resumes filling when playback resumes.
+func (s *source) SetPlaybackPaused(paused bool) {
+	if paused {
+		s.playPaused.Store(true)
+		s.mu.Lock()
+		cancel := s.playPauseCancel
+		s.playPauseCancel = nil
+		s.raPending = false
+		for _, c := range s.cursors {
+			c.frontier = min(c.frontier, max(c.scheduled, c.next))
+		}
+		s.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return
+	}
+	if !s.playPaused.Swap(false) {
+		return
+	}
+	now := time.Now()
+	s.lastRead.Store(now.UnixNano())
+	s.mu.Lock()
+	for _, c := range s.cursors {
+		c.used = now
+	}
+	s.mu.Unlock()
+	s.kickReadAhead()
+	s.kickPlayAhead()
+}
+
+// ReleasePausedBuffers stops read-ahead and drops unread in-memory article
+// buffers once an idle paused session transitions to away.
+func (s *source) ReleasePausedBuffers() {
+	s.SetPlaybackPaused(true)
+	s.mu.Lock()
+	s.cursors = nil
+	s.mu.Unlock()
+	if s.e == nil || s.rel == nil {
+		return
+	}
+	s.e.mu.Lock()
+	sole := s.rel.refs <= 1
+	s.e.mu.Unlock()
+	if sole {
+		s.e.hot.dropRelease(s.rel.digest)
+	}
+}
+
+func (s *source) beginPlayAheadContext() (context.Context, context.CancelFunc, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ctx.Err() != nil || s.playPaused.Load() {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.playPauseCancel = cancel
+	return ctx, func() {
+		cancel()
+		s.mu.Lock()
+		s.playPauseCancel = nil
+		s.mu.Unlock()
+	}, true
+}
+
 // kickPlayAhead wakes (starting once) the playback read-ahead loop.
 func (s *source) kickPlayAhead() {
-	if s.playRate.Load() <= 0 || s.e.cache == nil || s.e.playbackReadAhead() <= 0 {
+	if s.playPaused.Load() || s.playRate.Load() <= 0 || s.e.cache == nil || s.e.playbackReadAhead() <= 0 {
 		return
 	}
 	s.mu.Lock()
@@ -187,7 +253,10 @@ func (s *source) playAheadBatch() (again bool, err error) {
 	}
 	to = min(to, from+playBatch)
 	parallel := max(1, min(s.e.prefetchParallel(), s.raLimit()/2))
-	batchCtx, cancel := context.WithCancel(s.ctx)
+	batchCtx, cancel, ok := s.beginPlayAheadContext()
+	if !ok {
+		return false, nil
+	}
 	defer cancel()
 	moved := make(chan bool, 1) // the target moved: whether to start again
 	watched := make(chan struct{})
@@ -218,6 +287,9 @@ func (s *source) playAheadBatch() (again bool, err error) {
 	case again := <-moved:
 		return again, nil
 	default:
+	}
+	if s.playPaused.Load() {
+		return false, nil
 	}
 	if err != nil && !isMissing(err) {
 		return false, err
@@ -262,7 +334,10 @@ func (s *source) playAheadRun() (again bool, err error) {
 	if !ok {
 		return false, nil
 	}
-	runCtx, cancelRun := context.WithCancel(s.ctx)
+	runCtx, cancelRun, ok := s.beginPlayAheadContext()
+	if !ok {
+		return false, nil
+	}
 	var (
 		mu       sync.Mutex
 		spans    []*playSpan
@@ -309,6 +384,9 @@ func (s *source) playAheadRun() (again bool, err error) {
 		mu.Lock()
 		if failed != nil {
 			mu.Unlock()
+			if s.playPaused.Load() {
+				return false, nil
+			}
 			return false, failed
 		}
 		busy, pending := inflight, len(spans)
@@ -445,6 +523,9 @@ func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
 // playTarget is the reader to read ahead of and the uncovered part of its
 // target, [from, to); from may reach to.
 func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
+	if s.playPaused.Load() {
+		return nil, 0, 0, false
+	}
 	depth := s.playAheadBytes()
 	if depth <= 0 {
 		return nil, 0, 0, false
@@ -471,5 +552,9 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 		from = max(from, c.next+min(c.window, share))
 	}
 	to = min(c.next+depth, s.plan.size)
+	if end := s.plan.beforeRARGap(c.next, to); end < to {
+		to = end
+		from = min(from, to)
+	}
 	return c, from, to, true
 }

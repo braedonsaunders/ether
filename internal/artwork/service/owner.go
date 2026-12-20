@@ -66,7 +66,15 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 		t   *core.Title
 		err error
 	)
-	if a.isPersonalKey(req.Item) {
+	if req.Item.IsPluginKey() {
+		if a.PluginItem == nil {
+			return core.ErrNotFound
+		}
+		t, _, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
+		if err != nil || t == nil || t.Key != req.Item {
+			return core.ErrNotFound
+		}
+	} else if a.isPersonalKey(req.Item) {
 		t, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
 		if err != nil || t == nil {
 			return core.ErrNotFound
@@ -89,6 +97,11 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 			return err
 		}
 		defer tx.Rollback()
+		if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+			if _, err := store.LockCatalogueShows(ctx, tx, nil, []int64{int64(req.Item)}); err != nil {
+				return err
+			}
+		}
 		bits := map[string]int{frontend.ImagePoster: core.ManualPoster, frontend.ImageBackdrop: core.ManualBackdrop, frontend.ImageLogo: core.ManualLogo, frontend.ImageStill: core.ManualStill}
 		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork | ? WHERE key=? AND (manual_type<>'' OR type='episode' AND ?='still')`, bits[kind], req.Item, kind)
 		if err != nil {

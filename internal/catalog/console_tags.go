@@ -67,7 +67,7 @@ func ownerTagMatch(tags []string, keys ...string) (string, []any) {
 		if key == "" {
 			continue
 		}
-		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+")")
+		predicates = append(predicates, "EXISTS (SELECT 1 FROM catalog_owner_tags ot WHERE ot.key="+key+condition+" LIMIT 1 OFFSET 0)")
 		for _, tag := range tags {
 			args = append(args, strings.ToLower(strings.TrimSpace(tag)))
 		}
@@ -219,6 +219,9 @@ func (c *Catalog) SetTitleTags(ctx context.Context, key core.RatingKey, tags []s
 	if err = writeTitleTags(ctx, tx, key, clean); err != nil {
 		return err
 	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), key); err != nil {
+		return err
+	}
 	if err = tx.Commit(); err != nil {
 		return err
 	}
@@ -238,6 +241,7 @@ type BulkTagResult struct {
 // A title that would end up with more than 16 tags keeps its tags and is
 // reported in Skipped.
 func (c *Catalog) BulkTags(ctx context.Context, keys []core.RatingKey, add, remove []string) (BulkTagResult, error) {
+	var changed []core.RatingKey
 	var out BulkTagResult
 	if len(keys) == 0 {
 		return out, nil
@@ -307,10 +311,14 @@ func (c *Catalog) BulkTags(ctx context.Context, keys []core.RatingKey, add, remo
 		if err := writeTitleTags(ctx, tx, key, next); err != nil {
 			return BulkTagResult{}, err
 		}
+		changed = append(changed, key)
 		out.Changed++
 	}
 	if out.Changed == 0 {
 		return out, nil
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(c.db), changed...); err != nil {
+		return BulkTagResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
 		return BulkTagResult{}, err

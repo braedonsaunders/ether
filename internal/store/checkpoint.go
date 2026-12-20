@@ -55,6 +55,11 @@ func Checkpoint(ctx context.Context, db *sql.DB, _ bool) error {
 }
 
 func walCheckpoint(ctx context.Context, conn *sql.Conn, mode string) (busy, logFrames, checkpointed int, err error) {
+	// The main file of a fenced database is the snapshot still being copied
+	// (premigrate_online.go). Report busy, as for a reader pinning the WAL.
+	if connGate(conn).snapshotFenced() {
+		return 1, 0, 0, nil
+	}
 	var query string
 	switch mode {
 	case "PASSIVE":
@@ -130,6 +135,22 @@ func RunCheckpointer(ctx context.Context, db *sql.DB, _ func() bool, onErr func(
 			onErr(err)
 		}
 	}
+}
+
+// CheckpointBulkWrite gives chunked writers a checkpoint opportunity after
+// commit, including before the runtime checkpointer starts. As on the live
+// pool, copy with PASSIVE and only try to truncate an already copied WAL
+// under the nonblocking writer fence.
+func CheckpointBulkWrite(ctx context.Context, db *sql.DB) error {
+	if db == nil || DialectOf(db) == Postgres {
+		return nil
+	}
+	large, err := walLargerThan(ctx, db, journalSizeLimit)
+	if err != nil || !large {
+		return err
+	}
+	_, err = checkpointLargeWAL(ctx, db)
+	return err
 }
 
 func walLargerThan(ctx context.Context, db *sql.DB, limit int64) (bool, error) {
@@ -218,13 +239,10 @@ func tryReclaimWAL(ctx context.Context, conn *sql.Conn, version int64) (bool, er
 			_ = conn.Raw(func(any) error { return driver.ErrBadConn })
 		}
 	}()
-	select {
-	case gate.slot <- struct{}{}:
-		gate.held()
-		defer gate.release()
-	default:
+	if !gate.tryAcquire() {
 		return false, nil
 	}
+	defer gate.release()
 	var current int64
 	if err := conn.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&current); err != nil || version != current {
 		return false, err

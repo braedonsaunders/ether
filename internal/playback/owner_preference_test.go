@@ -2,6 +2,7 @@ package playback
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sync"
@@ -406,11 +407,11 @@ func (r realPinResolver) PreferredRelease(req core.ResolveRequest) (string, bool
 
 func newRealPins(t *testing.T, h *harness, key core.RatingKey, preferred string) *resolver.Service {
 	t.Helper()
-	db, err := store.OpenMemory(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
+	return installRealPins(t, h, store.OpenTest(t), key, preferred)
+}
+
+func installRealPins(t *testing.T, h *harness, db *sql.DB, key core.RatingKey, preferred string) *resolver.Service {
+	t.Helper()
 	svc := resolver.New(nil, nil, db, config.Defaults(t.TempDir()), resolver.Options{})
 	t.Cleanup(func() { svc.Close() })
 	if _, err := svc.PinWithFallback(context.Background(), key, "", core.Release{ID: preferred, Name: "Release." + preferred}, "", true); err != nil {

@@ -405,6 +405,9 @@ func (a Source) readEntry(ctx context.Context, req frontend.ArtworkRequest, entr
 		p.Width = width
 		return a.Generated.Title(ctx, p)
 	case entry.discovery:
+		if entry.discoveryContext != nil {
+			ctx = entry.discoveryContext
+		}
 		t, err := a.title(ctx, req.Item)
 		if err != nil || req.Viewer == nil || !a.visible(ctx, req.Viewer, t) {
 			return nil, "", core.ErrNotFound

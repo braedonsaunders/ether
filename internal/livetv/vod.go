@@ -57,20 +57,39 @@ type VODStatus struct {
 // AcquireProvider shares the live tap budget with each VOD HTTP request.
 // A lease lasts until the response body closes, including cancelled seeks.
 func (s *Service) AcquireProvider(ctx context.Context, id string) (func(), error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	// The delivery caller owns the HTTP request. Cancel it when placement
+	// closes and hold admission until the caller closes the response body.
+	stop := func() bool { return false }
+	if cancel := core.ProviderLeaseCancel(ctx); cancel != nil {
+		stop = context.AfterFunc(ctx, cancel)
+	}
+	finish := func() { stop(); done() }
 	src, err := s.storedSourceByID(ctx, id)
 	if err != nil || src.Disabled || !src.VOD || src.Auth == nil || src.Auth.Type != "xtream" {
+		finish()
 		return nil, core.ErrSourceUnavailable
 	}
 	e, err := s.sourceEntry(ctx, id)
 	if err != nil {
+		finish()
 		return nil, err
 	}
 	limit := e.limit
 	if limit == 0 {
 		limit = 1
 	}
-	return s.reserveVODProvider(ctx, id, limit, core.SpeculativeIndexerWork(ctx))
+	release, err := s.reserveVODProvider(ctx, id, limit, core.SpeculativeIndexerWork(ctx))
+	if err != nil {
+		finish()
+		return nil, err
+	}
+	return sync.OnceFunc(func() { release(); finish() }), nil
 }
+
 func (s *Service) vodClient(src Source, background bool) xtream.Client {
 	a := src.Auth
 	return xtream.Client{Base: a.Server, Username: a.Username, Password: a.Password, Open: func(ctx context.Context, raw string) (io.ReadCloser, error) {
@@ -238,6 +257,11 @@ func (s *Service) vodLoop() {
 // RefreshVOD streams large lists into a transaction. Unchanged revisions keep
 // cached details; a failed refresh never removes the previous index.
 func (s *Service) RefreshVOD(ctx context.Context, id string) (err error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if !s.vodRefreshMu.TryLock() {
 		return ErrProviderBusy
 	}
@@ -521,6 +545,11 @@ func (s *Service) searchVOD(ctx context.Context, req core.SearchRequest, arrived
 
 // SearchVODLocal streams batches from this worker after admission by the app.
 func (s *Service) SearchVODLocal(ctx context.Context, req core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	kind := "movie"
 	if req.Type == core.TypeEpisode {
 		kind = "series"

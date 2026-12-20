@@ -123,7 +123,13 @@ func (r *Recorder) collect(snap finishSnap, uses []secretUse) ([]archived, []Gap
 			put("release-search.json", releaseSearchDocument(in, snap.flags[0], uses))
 		}
 	}
-	gaps = append(gaps, Gap{Collector: "logs", Status: "unavailable", Detail: "Rotated logs were not read."})
+	logs, logGaps := r.collectCaptureLogs(snap, uses)
+	return append(files, logs...), append(gaps, logGaps...)
+}
+
+func (r *Recorder) collectCaptureLogs(snap finishSnap, uses []secretUse) ([]archived, []Gap) {
+	var files []archived
+	gaps := []Gap{{Collector: "logs", Status: "unavailable", Detail: "Rotated logs were not read."}}
 	q := logQuery(snap)
 	if r.deps.LogExtract == nil {
 		gaps = append(gaps, Gap{Collector: "logs", Status: "unavailable", Detail: "No correlated log extract was available."})

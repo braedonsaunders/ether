@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 func TestPausedDASHOpenReleasesProducerAndServesLaterDemand(t *testing.T) {
@@ -110,5 +112,63 @@ func TestPausedVideoReleasesSlotAndResumesHLS(t *testing.T) {
 				t.Fatalf("resumed encoder failed to reacquire the slot: %v", err)
 			}
 		})
+	}
+}
+
+func TestPausedHLSDemandResumesEncoderWithOlderDeliveryOpen(t *testing.T) {
+	proc := &fakeProc{done: make(chan struct{})}
+	if err := proc.Pause(); err != nil {
+		t.Fatal(err)
+	}
+	s := &Session{
+		proto: core.ProtocolHLS,
+		m:     &Manager{opts: defaultOptions()},
+		info: core.MediaInfo{
+			Duration: time.Hour,
+			Streams:  []core.StreamInfo{{Type: "video"}},
+		},
+		segDur: 4 * time.Second,
+		log:    slog.New(slog.DiscardHandler),
+		sessionEncoding: sessionEncoding{cur: &run{
+			proc: proc, paused: true, pausedDone: 5, maxDone: 5, produced: 6,
+		}},
+		sessionDelivery: sessionDelivery{done: []map[int]bool{{0: true, 5: true}}},
+	}
+	s.pausedAt.Store(1)
+	s.beginFetchLocked(0, 0) // Published media, still being delivered.
+	s.throttleLocked()
+	if !proc.isPaused() {
+		t.Fatal("delivery of cached media woke the encoder")
+	}
+	s.beginFetchLocked(0, 6)
+	s.throttleLocked()
+	s.throttleLocked()
+	if proc.isPaused() || s.encoderPlayheadLocked() != 0 {
+		t.Fatal("missing media must keep the encoder running without moving the playhead")
+	}
+	s.done[0][6] = true
+	s.cur.produced++
+	s.cur.maxDone = 6
+	s.throttleLocked()
+	if !proc.isPaused() {
+		t.Fatal("encoder did not yield after publishing the requested media")
+	}
+}
+
+func TestRetiredHLSRunRestartsPastCachedDelivery(t *testing.T) {
+	s := &Session{
+		proto:           core.ProtocolHLS,
+		m:               &Manager{opts: defaultOptions()},
+		sessionDelivery: sessionDelivery{done: []map[int]bool{{2: true}}},
+	}
+	s.fixedVelaTrack.Store(1)
+	s.beginFetchLocked(0, 2)
+	s.beginFetchLocked(0, 4)
+	if !s.mayMoveEncoderLocked(0, 4, true) {
+		t.Fatal("cached delivery blocked a restart on the same rendition")
+	}
+	s.beginFetchLocked(0, 3)
+	if s.mayMoveEncoderLocked(0, 4, true) {
+		t.Fatal("newer demand displaced an older request for missing media")
 	}
 }

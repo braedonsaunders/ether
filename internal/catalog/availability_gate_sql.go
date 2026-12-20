@@ -4,11 +4,42 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// searchShowEvidence carries proofs from title and credit reads to subsequent
+// projections under the same published gate revision and cutoff.
+func (c *Catalog) searchShowEvidence(ctx context.Context, f core.Filter, generation uint64) *sync.Map {
+	memo := core.SearchMemoFrom(ctx)
+	if memo == nil || !core.PublishedAvailability(ctx) || f.GatePolicy == "" ||
+		f.GateNow == 0 || f.ShowGateCutoff == 0 {
+		return nil
+	}
+	key := fmt.Sprintf("catalog:search-show-gate:%p:%d:%s:%d:%d:%d:%d:%d:%t",
+		c, generation, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff,
+		f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired)
+	proofs := memo.LoadOrStore(key, new(sync.Map))
+	return proofs.(*sync.Map)
+}
+
+func (c *Catalog) rememberSearchShowEvidence(ctx context.Context, generation uint64, titles []core.Title) {
+	filter, ok := GateFilterFrom(ctx)
+	if !ok {
+		return
+	}
+	proofs := c.searchShowEvidence(ctx, filter, generation)
+	if proofs != nil {
+		for _, title := range titles {
+			if title.Type == core.TypeShow {
+				proofs.Store(title.Key, true)
+			}
+		}
+	}
+}
 
 type gateFilterKey struct{}
 
@@ -50,6 +81,7 @@ func clearGateFields(f *core.Filter) {
 	f.GateNow = 0
 	f.GateUpcomingMovies = false
 	f.GateRev = 0
+	f.SharedGateRevision = ""
 	f.GateSeedCutoff = 0
 }
 
@@ -71,7 +103,7 @@ func gateEvidenceSQL(key string, f core.Filter) (string, []any) {
 	if f.GateSeedCutoff == 0 {
 		return published, args
 	}
-	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=?) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
+	provisional := "NOT EXISTS (SELECT 1 FROM availability_gate_policy apc WHERE apc.policy=? LIMIT 1 OFFSET 0) AND EXISTS (SELECT 1 FROM availability_releases ap WHERE ap.rating_key=" +
 		key + " AND ap.last_seen>=? AND ap.state='verified' LIMIT 1 OFFSET 0)"
 	provisional += " AND " + store.AvailabilityGateNotClosedSQL(key)
 	args = append(args, f.GatePolicy, f.GateSeedCutoff, f.GatePolicy)
@@ -316,7 +348,7 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 		{"episode", f.HiddenEpisodeSeq},
 	} {
 		if hidden.seq != 0 {
-			parts = append(parts, "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key="+alias+".key)")
+			parts = append(parts, "NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind=? AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key="+alias+".key LIMIT 1 OFFSET 0)")
 			args = append(args, hidden.kind, hidden.seq, hidden.seq)
 		}
 	}
@@ -326,28 +358,42 @@ func (c *Catalog) searchGateConds(ctx context.Context, alias string) (string, []
 	return c.gateWithPlaybackPins(alias, "("+strings.Join(parts, " AND ")+")", f, nowTS, args)
 }
 
-func (c *Catalog) publishedShowPredicate(keys []core.RatingKey, f core.Filter) (string, []any) {
-	member, args := c.keyMembership("t.key", false, keys)
+// publishedShowRows probes the requested keys before evaluating the shared
+// paging gate. This keeps either engine from driving the query by release
+// date or scanning other shows for a small response.
+func (c *Catalog) publishedShowRows(keys []core.RatingKey, f core.Filter, columns string) (string, []any) {
+	gate, gateArgs := c.publishedShowCondition("t", f)
+	return keyedTitleRows(c.db, columns, "", gate) + " /* published discovery shows */", append([]any{ratingKeyJSON(keys)}, gateArgs...)
+}
+
+func (c *Catalog) publishedShowCondition(alias string, f core.Filter) (string, []any) {
 	now := c.now().Unix()
-	gate, gateArgs := c.showGateSQL("t", f, now)
+	gate, gateArgs := c.showGateSQL(alias, f, now)
 	if f.GateShowAired {
-		gate, gateArgs = c.gateWithPlaybackPins("t", gate, f, now, gateArgs)
+		gate, gateArgs = c.gateWithPlaybackPins(alias, gate, f, now, gateArgs)
 	}
-	if gate != "" {
-		member += " AND (" + gate + ")"
-		args = append(args, gateArgs...)
-	}
-	return member, args
+	return gate, gateArgs
 }
 
 // PublishedDiscoveryEvidence checks show and release evidence for one batch.
 func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, releases []core.RatingKey, f core.Filter) (map[core.RatingKey]core.PublishedDiscoveryEvidence, error) {
+	evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence)
+	if proofs := c.searchShowEvidence(ctx, f, c.writeGen.Load()); proofs != nil && len(shows) > 0 {
+		var unresolved []core.RatingKey
+		for _, key := range shows {
+			if admitted, known := proofs.Load(key); known {
+				evidence[key] = core.PublishedDiscoveryEvidence{Admitted: admitted.(bool)}
+			} else {
+				unresolved = append(unresolved, key)
+			}
+		}
+		shows = unresolved
+	}
 	if len(releases) == 0 {
 		visible, err := c.PublishedDiscoveryShows(ctx, shows, f)
 		if err != nil {
 			return nil, err
 		}
-		evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence, len(visible))
 		for key := range visible {
 			evidence[key] = core.PublishedDiscoveryEvidence{Admitted: true}
 		}
@@ -356,9 +402,9 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 	var queries []string
 	var args []any
 	if len(shows) > 0 {
-		member, keys := c.publishedShowPredicate(shows, f)
-		queries = append(queries, "SELECT t.key,TRUE,FALSE,CAST(0 AS BIGINT),FALSE FROM catalog_titles t WHERE "+member)
-		args = append(args, keys...)
+		query, showArgs := c.publishedShowRows(shows, f, "t.key,TRUE,FALSE,CAST(0 AS BIGINT),FALSE")
+		queries = append(queries, query)
+		args = append(args, showArgs...)
 	}
 	if len(releases) > 0 && f.GatePolicy != "" {
 		source := "SELECT CAST(value AS BIGINT) AS key FROM json_each(?)"
@@ -374,7 +420,7 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 		if f.DigitalDateEvidence || f.DigitalDiscovery {
 			admitted = gate
 			args = append(args, gateArgs...)
-			home = "h.key IS NOT NULL,COALESCE(h.earliest_ts,0),EXISTS (SELECT 1 FROM catalog_home_release_sources hsrc WHERE hsrc.key=requested.key)"
+			home = "h.key IS NOT NULL,COALESCE(h.earliest_ts,0),EXISTS (SELECT 1 FROM catalog_home_release_sources hsrc WHERE hsrc.key=requested.key LIMIT 1 OFFSET 0)"
 			join = " LEFT JOIN catalog_home_release h ON h.key=requested.key AND h.checked=1"
 			where = ""
 		}
@@ -384,7 +430,6 @@ func (c *Catalog) PublishedDiscoveryEvidence(ctx context.Context, shows, release
 			args = append(args, gateArgs...)
 		}
 	}
-	evidence := make(map[core.RatingKey]core.PublishedDiscoveryEvidence)
 	if len(queries) == 0 {
 		return evidence, nil
 	}
@@ -414,8 +459,8 @@ func (c *Catalog) PublishedDiscoveryShows(ctx context.Context, keys []core.Ratin
 	if len(keys) == 0 {
 		return visible, nil
 	}
-	member, args := c.publishedShowPredicate(keys, f)
-	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT t.key FROM catalog_titles t WHERE "+member, args...)
+	query, args := c.publishedShowRows(keys, f, "t.key")
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, args...)
 	if err != nil {
 		return nil, err
 	}

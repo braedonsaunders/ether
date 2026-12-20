@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 	"time"
 
@@ -150,8 +151,27 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	}
 	var refs []core.NeutralEntryRef
 	spans := make([]int, len(reqs)+1)
+	totals := make([]int, len(reqs))
 	for n, id := range ids {
-		refs = append(refs, records[id.(string)].snapshot.Entries...)
+		entries := records[id.(string)].snapshot.Entries
+		q := reqs[n]
+		if strings.HasPrefix(id.(string), velaRowPrefix) {
+			// Vela's revision-scoped visits already hold ordered identities.
+			// Enforce current title policy on exactly the page being offered;
+			// a later cursor has to prove its own titles before it can serve.
+			var page []core.NeutralEntryRef
+			for _, ref := range entries {
+				if !rowViewKindAllowed(q.Kinds, frontend.RowEntryKind(ref.Kind)) {
+					continue
+				}
+				if totals[n] >= q.Offset && len(page) < q.Limit {
+					page = append(page, ref)
+				}
+				totals[n]++
+			}
+			entries = page
+		}
+		refs = append(refs, entries...)
 		spans[n+1] = len(refs)
 	}
 	validate := func(active *core.User, current bool) ([]frontend.RowEntry, error) {
@@ -200,26 +220,31 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 	for n, q := range reqs {
 		rec := records[ids[n].(string)]
 		snap := rec.snapshot
-		entries := make([]frontend.RowEntry, 0, spans[n+1]-spans[n])
-		for _, entry := range resolved[spans[n]:spans[n+1]] {
-			allowed := len(q.Kinds) == 0
-			for _, kind := range q.Kinds {
-				if kind == entry.Kind {
-					allowed = true
+		entries := resolved[spans[n]:spans[n+1]]
+		total := totals[n]
+		start := min(q.Offset, total)
+		end := start + len(entries)
+		if !strings.HasPrefix(ids[n].(string), velaRowPrefix) {
+			filtered := make([]frontend.RowEntry, 0, len(entries))
+			for _, entry := range entries {
+				if rowViewKindAllowed(q.Kinds, entry.Kind) {
+					filtered = append(filtered, entry)
 				}
 			}
-			if allowed {
-				entry.Handle = ""
-				entries = append(entries, entry)
-			}
+			total = len(filtered)
+			start = min(q.Offset, total)
+			end = start + min(q.Limit, total-start)
+			entries = filtered[start:end]
 		}
-		start := min(q.Offset, len(entries))
-		end := min(start+q.Limit, len(entries))
+		// ResolveAll copies the entries for each occurrence in the visit.
+		for i := range entries {
+			entries[i].Handle = ""
+		}
 		description := &frontend.RowViewDescription{
 			RowView:    frontend.RowView{ID: q.ID, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank, ExpiresAt: time.UnixMilli(rec.expires)},
 			Collection: snap.Row.Collection, Placement: snap.Placement, ViewID: snap.ViewID, Tab: snap.Tab, Item: snap.Item,
 		}
-		page := frontend.RowViewPage{Description: description, ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: len(entries), TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < len(entries), Entries: entries[start:end]}
+		page := frontend.RowViewPage{Description: description, ExpiresAt: time.UnixMilli(rec.expires), RankedTop10: snap.Row.RankedTop10 || snap.Row.Layout.RankedTop10, Total: total, TotalExact: !snap.Truncated, Truncated: snap.Truncated, More: end < total, Entries: entries}
 		pages[n] = page
 		offsets[n] = len(subjects)
 		if len(page.Entries) == 0 {
@@ -227,7 +252,7 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 		imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 		for _, entry := range page.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist, DetailCollectionMember: entry.DetailCollectionMember})
 			if entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}
@@ -360,4 +385,8 @@ func (s *RowViewService) resolveRowViews(ctx context.Context, reqs []frontend.Ro
 		}
 	}
 	return pages, nil
+}
+
+func rowViewKindAllowed(kinds []frontend.RowEntryKind, kind frontend.RowEntryKind) bool {
+	return len(kinds) == 0 || slices.Contains(kinds, kind)
 }

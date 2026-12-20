@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 // RelatedCandidate contains protocol-neutral item candidates for one row.
@@ -19,6 +20,9 @@ type RelatedCandidate struct {
 // requests while a full source page leaves a row short.
 func LoadRelated(ctx context.Context, viewer *core.User, visibility Visibility, count int, seen map[core.RatingKey]bool, load func(context.Context, int) ([]RelatedCandidate, error)) ([]RelatedCandidate, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	fetch := count
 	for {
 		rows, err := load(ctx, fetch)
@@ -31,22 +35,40 @@ func LoadRelated(ctx context.Context, viewer *core.User, visibility Visibility, 
 		}
 		out := make([]RelatedCandidate, 0, len(rows))
 		more := false
+		var ordinary, matches, collections []core.Title
+		for _, row := range rows {
+			switch {
+			case core.IsDetailCollectionRow(row.ID):
+				collections = append(collections, row.Items...)
+			case core.IsTMDBMatchRow(row.ID):
+				matches = append(matches, row.Items...)
+			default:
+				ordinary = append(ordinary, row.Items...)
+			}
+		}
+		visible := visibility.VisibleTitleMask(ctx, viewer, ordinary)
+		matchCtx, admitted := visibility.AdmitTitles(ctx, viewer, matches)
+		available := make(map[core.RatingKey]bool, len(admitted))
+		if len(admitted) > 0 {
+			for _, item := range visibility.Available(matchCtx, viewer, admitted) {
+				available[item.Key] = true
+			}
+		}
+		collectionCtx := visibility.PrepareTitles(core.WithDetailCollectionPolicy(ctx), viewer, collections)
 		for _, row := range rows {
 			var items []core.Title
 			switch {
 			case core.IsDetailCollectionRow(row.ID):
-				policyCtx, candidates := visibility.AdmitTitles(core.WithDetailCollectionPolicy(ctx), viewer, row.Items)
-				for _, item := range candidates {
-					if visibility.Playable(policyCtx, viewer, &item) {
+				for _, item := range row.Items {
+					if visibility.Playable(collectionCtx, viewer, &item) {
 						items = append(items, item)
 					}
 				}
 				items = core.LimitDetailCollection(items, row.Current, count)
 			case core.IsTMDBMatchRow(row.ID):
 				rowSeen := map[core.RatingKey]bool{row.Current: true}
-				policyCtx, candidates := visibility.AdmitTitles(ctx, viewer, row.Items)
-				for _, item := range visibility.Available(policyCtx, viewer, candidates) {
-					if !rowSeen[item.Key] && visibility.Playable(policyCtx, viewer, &item) {
+				for _, item := range row.Items {
+					if !rowSeen[item.Key] && available[item.Key] && visibility.Playable(matchCtx, viewer, &item) {
 						rowSeen[item.Key] = true
 						items = append(items, item)
 						if count > 0 && len(items) >= count {
@@ -55,7 +77,16 @@ func LoadRelated(ctx context.Context, viewer *core.User, visibility Visibility, 
 					}
 				}
 			default:
-				items = UniqueRelated(ctx, viewer, visibility, row.Items, trial, count)
+				for i, item := range row.Items {
+					if visible[i] && !trial[item.Key] {
+						trial[item.Key] = true
+						items = append(items, item)
+						if count > 0 && len(items) >= count {
+							break
+						}
+					}
+				}
+				visible = visible[len(row.Items):]
 			}
 			if !core.IsDetailCollectionRow(row.ID) && !core.IsTMDBMatchRow(row.ID) && len(items) < count && len(row.Items) >= fetch {
 				more = true

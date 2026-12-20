@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 var joinedTitleSeparator = regexp.MustCompile(`(?i)[&+,/]|\s+and\s+`)
@@ -15,6 +16,19 @@ var joinedTitleSeparator = regexp.MustCompile(`(?i)[&+,/]|\s+and\s+`)
 // search. It returns the candidate keys together so policy and detail reads
 // can use one batch across all the component titles.
 func (c *Catalog) joinedRootTitles(ctx context.Context, query string, wantMovie, wantTV, indexed, skipRelease, unfiltered bool, limit int) ([]core.RatingKey, map[core.RatingKey]float64, []core.Title, [][]core.RatingKey) {
+	var localExact func(string) []core.RatingKey
+	if indexed {
+		localExact = func(text string) []core.RatingKey {
+			keys, _, names := c.searchKeys(parseSearchQuery(text), wantMovie, wantTV, limit, false)
+			return slices.DeleteFunc(keys, func(key core.RatingKey) bool { return names[key] == "" })
+		}
+	}
+	return c.resolveJoinedRootTitles(ctx, query, wantMovie, wantTV, skipRelease, unfiltered, limit, localExact)
+}
+
+func (c *Catalog) resolveJoinedRootTitles(ctx context.Context, query string, wantMovie, wantTV, skipRelease, unfiltered bool, limit int,
+	localExact func(string) []core.RatingKey,
+) ([]core.RatingKey, map[core.RatingKey]float64, []core.Title, [][]core.RatingKey) {
 	separators := joinedTitleSeparator.FindAllStringIndex(query, 5)
 	if len(separators) == 0 || len(separators) >= 5 {
 		return nil, nil, nil, nil
@@ -31,13 +45,8 @@ func (c *Catalog) joinedRootTitles(ctx context.Context, query string, wantMovie,
 		var found matches
 		if text != "" && ctx.Err() == nil {
 			sq := parseSearchQuery(text)
-			if indexed {
-				keys, _, names := c.searchKeys(sq, wantMovie, wantTV, limit, false)
-				for _, key := range keys {
-					if names[key] != "" {
-						found.keys = append(found.keys, key)
-					}
-				}
+			if localExact != nil {
+				found.keys = localExact(text)
 			}
 			exact := ExactTitleMatcher(text)
 			hits, _ := c.searchTail(sq, wantMovie, wantTV, limit)
@@ -99,6 +108,110 @@ func (c *Catalog) joinedRootTitles(ctx context.Context, query string, wantMovie,
 		tail = append(tail, part.tail...)
 	}
 	return keys, scores, tail, groups
+}
+
+// searchJoinedRanks accepts a split only if every component has an admitted
+// representative. Read all admitted exact keys for each component so neither
+// split recognition nor the final page/count loses matches to a candidate cap.
+func (c *Catalog) searchJoinedRanks(ctx context.Context, query string, types []core.MediaType, filters []core.Filter,
+	authorizeLive func(context.Context, []core.Title) ([]core.Title, error),
+) ([]core.TitleSearchKey, []core.Title, bool, error) {
+	if !joinedTitleSeparator.MatchString(query) {
+		return nil, nil, false, nil
+	}
+	if _, year := searchTitleYear(query); year != 0 {
+		return nil, nil, false, nil
+	}
+	movie, show := slices.Contains(types, core.TypeMovie), slices.Contains(types, core.TypeShow)
+	if !movie && !show {
+		return nil, nil, false, nil
+	}
+	rootTypes := make([]core.MediaType, 0, 2)
+	if movie {
+		rootTypes = append(rootTypes, core.TypeMovie)
+	}
+	if show {
+		rootTypes = append(rootTypes, core.TypeShow)
+	}
+	policy, values, err := c.searchRootAdmission(ctx, filters, "t.key")
+	if err != nil {
+		return nil, nil, false, err
+	}
+	_, local := localSearchScope(ctx)
+	var lexiconErr error
+	probe := func(text string) []core.RatingKey {
+		if lexiconErr != nil {
+			return nil
+		}
+		arms, err := c.storedPostingArms(ctx, parseSearchQuery(text), rootTypes, core.ScopedSearch(ctx), true)
+		if err != nil {
+			lexiconErr = err
+			return nil
+		}
+		source := renderStoredPostingRanks(arms, policy, values, 0, false)
+		if source.sql == "" {
+			return nil
+		}
+		sql := "SELECT key FROM (" + source.sql + ") exact_matches"
+		if text == query {
+			// A visible literal title wins over the joined reading.
+			sql += " LIMIT 1"
+		}
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), sql, source.args...)
+		if err != nil {
+			lexiconErr = err
+			return nil
+		}
+		defer rows.Close()
+		var keys []core.RatingKey
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				lexiconErr = err
+				return nil
+			}
+			keys = append(keys, key)
+		}
+		lexiconErr = rows.Err()
+		return keys
+	}
+	keys, scores, tail, groups := c.resolveJoinedRootTitles(ctx, query, movie, show, local, false, 20, probe)
+	if lexiconErr != nil {
+		return nil, nil, false, lexiconErr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, false, err
+	}
+	if len(groups) == 0 {
+		return nil, nil, false, nil
+	}
+	if core.ScopedSearch(ctx) {
+		tail = nil
+	}
+	if authorizeLive != nil && len(tail) > 0 {
+		var err error
+		tail, err = authorizeLive(ctx, tail)
+		if err != nil {
+			return nil, nil, false, err
+		}
+	}
+	name := strings.Join(parseSearchQuery(query).words, " ")
+	admitted := make(map[core.RatingKey]bool, len(keys)+len(tail))
+	out := make([]core.TitleSearchKey, 0, len(keys))
+	for _, key := range keys {
+		admitted[key] = true
+		out = append(out, core.TitleSearchKey{Key: key, Score: scores[key], NameRank: core.ExactTitleName})
+	}
+	for i := range tail {
+		tail[i].SearchExactName = name
+		admitted[tail[i].Key] = true
+	}
+	for _, group := range groups {
+		if !slices.ContainsFunc(group, func(key core.RatingKey) bool { return admitted[key] }) {
+			return nil, nil, false, nil
+		}
+	}
+	return out, tail, true, nil
 }
 
 func hasEveryJoinedTitle(items []core.Title, groups [][]core.RatingKey) bool {

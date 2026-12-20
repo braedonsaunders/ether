@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -253,7 +254,12 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		// or policy revision; replace it instead of rejecting a fresh visit.
 		req.Refresh = errors.Is(err, ErrRowViewStale)
 	}
-	rows, err := s.o.Build(ctx, req)
+	var homePending atomic.Bool
+	buildCtx := frontend.WithHomeWorkPending(ctx, func() {
+		homePending.Store(true)
+		frontend.ReportHomeWorkPending(ctx)
+	})
+	rows, err := s.o.Build(buildCtx, req)
 	if err != nil {
 		return nil, err
 	}
@@ -364,7 +370,7 @@ func (s *RowViewService) ListRowViews(ctx context.Context, req frontend.RowViewR
 		})
 	}
 	if tokenVisit {
-		return s.newVelaVisit(req, manifestScope, candidates)
+		return s.newVelaVisit(req, manifestScope, candidates, !homePending.Load())
 	}
 	// UUIDs have no embedded visit data. Clustered clients can use a new
 	// UUID on another node immediately, so publish shared visits before reply.
@@ -885,7 +891,7 @@ func (s *RowViewService) ResolveRowView(ctx context.Context, req frontend.RowVie
 	}
 	imp := &core.NeutralImpression{RowID: snap.Row.ID, Kind: snap.Row.Kind, Title: snap.Row.Title, Purpose: snap.Row.Purpose, Rank: snap.Row.Rank, Situation: snap.Situation, Collection: snap.Row.Collection, Placement: string(snap.Placement), ViewID: snap.ViewID, Item: snap.Item}
 	for _, e := range page.Entries {
-		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist})
+		imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(e.Kind), ID: entryIdentity(e), Watchlist: e.Watchlist, DetailCollectionMember: e.DetailCollectionMember})
 		if e.Title != nil {
 			imp.Items = append(imp.Items, e.Title.Key)
 		}

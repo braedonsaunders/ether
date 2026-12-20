@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/schedule"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -69,7 +70,7 @@ func (c *Catalog) startTailLoad() <-chan struct{} {
 // every node that serves search; nodes that never search (source roles)
 // do not, and report the index as disabled.
 func (c *Catalog) RunTail(ctx context.Context) {
-	ctx = tmdb.Background(ctx) // the export download yields to viewers
+	ctx = tmdb.Background(store.WithBackgroundDB(ctx)) // the export job yields to viewers
 	if c.tail.dir == "" || c.exports == nil {
 		return
 	}

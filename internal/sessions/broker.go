@@ -355,6 +355,8 @@ type Broker struct {
 	lazyCleanupDone      chan struct{}
 	versionOffersShown   *lru.Cache[versionOfferScope, core.ReleaseVariant]
 	devices              map[deviceKey]frontend.SessionCapabilities
+	startupExpiryLogs    *lru.Cache[startupExpiryLogKey, struct{}] // guarded by mu
+	playCapsWriteMu      sync.Mutex
 	playCapsByDevice     map[deviceKey]rememberedPlayCaps
 	owners               *PlaybackOwners
 	gates                *Lifecycle
@@ -1133,7 +1135,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 	if req.Intent.Estimate {
 		var info core.MediaInfo
 		if chosen != nil {
-			info = chosen.Info
+			info = chosen.PlaybackFacts()
 		} else {
 			info = b.deps.Playback.Estimate(ctx, title, req.Caps)
 		}
@@ -1294,7 +1296,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		if err != nil && !errors.Is(err, core.ErrPrepareSlow) && allowListedLookup && !req.Intent.KeepVersion && prepareExact && versionHandle != "" && !autoRelease && !core.IsAutoVersionSelector(selector) {
 			offered = b.listedVersionOffer(req.Item, release, versionDeliveryFacts(chosen, offered))
 			audio := ""
-			if track, _ := selectedOfferedAudio(&req.Intent, offered.Info); track != nil {
+			if track, _ := selectedOfferedAudio(&req.Intent, offered.PlaybackFacts()); track != nil {
 				audio = track.Language
 			}
 			ps, err = core.RetryVersionCopy(ctx, offered, audio, err, func(copyCtx context.Context, slot string) (*core.PlaySession, error) {
@@ -2119,7 +2121,7 @@ func (b *Broker) Sessions(ctx context.Context, a frontend.SessionAccess) ([]fron
 				// stream/subtitle/control lookups right after PlaybackInfo, while
 				// excluding Idle and Stopped sessions.
 				st := livenessState.SessionLiveness(s.playID)
-				if st != core.SessionLivenessStarting && st != core.SessionLivenessPlaying && st != core.SessionLivenessPaused {
+				if st != core.SessionLivenessStarting && st != core.SessionLivenessPlaying && st != core.SessionLivenessPaused && st != core.SessionLivenessAway {
 					continue
 				}
 			} else if checkVisible {
@@ -2559,7 +2561,11 @@ func (b *Broker) recordItemTimeline(ctx context.Context, a frontend.SessionAcces
 			return err
 		}
 	}
-	if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
+	if progress, ok := b.deps.Playback.(interface {
+		PlaybackProgressAction(int64, string, core.RatingKey, time.Duration, string, bool)
+	}); ok {
+		progress.PlaybackProgressAction(viewer.ID, clientKey(a.Protocol, a.Device), item, t.Position, t.State, t.UserAction || t.Started)
+	} else if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
 		progress.PlaybackProgress(viewer.ID, clientKey(a.Protocol, a.Device), item, t.Position, t.State)
 	}
 	if b.deps.OnTimeline != nil {
@@ -2764,7 +2770,11 @@ func (b *Broker) ReportProgress(ctx context.Context, a frontend.SessionAccess, i
 			return err
 		}
 	}
-	if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
+	if progress, ok := b.deps.Playback.(interface {
+		PlaybackProgressAction(int64, string, core.RatingKey, time.Duration, string, bool)
+	}); ok {
+		progress.PlaybackProgressAction(viewer.ID, a.Device.ID, item, t.Position, t.State, t.UserAction || t.Started)
+	} else if progress, ok := b.deps.Playback.(core.PlaybackTimeline); ok {
 		progress.PlaybackProgress(viewer.ID, a.Device.ID, item, t.Position, t.State)
 	}
 	if b.deps.OnTimeline != nil {
@@ -3321,10 +3331,12 @@ func (b *Broker) preferHLSForSlowSource(ps *core.PlaySession, req frontend.PlanR
 		return dec
 	}
 	var sourceKbps, outputKbps int
-	if budget, ok := b.deps.Playback.(interface {
-		SourceRateBudget(*core.PlaySession) (int, int)
-	}); ok {
-		sourceKbps, outputKbps = budget.SourceRateBudget(ps)
+	if !req.VelaClientOpening {
+		if budget, ok := b.deps.Playback.(interface {
+			SourceRateBudget(*core.PlaySession) (int, int)
+		}); ok {
+			sourceKbps, outputKbps = budget.SourceRateBudget(ps)
+		}
 	}
 	clientCap, copyPeak, measuredLink := b.clientOpeningBudget(ps, req, dec)
 	// The encoder targets an average. Leave room inside the opening
@@ -3336,7 +3348,7 @@ func (b *Broker) preferHLSForSlowSource(ps *core.PlaySession, req frontend.PlanR
 	if clientOpening {
 		sourceKbps, outputKbps = copyPeak, clientTarget
 		coldOpening = true
-	} else if outputKbps <= 0 && dec.Kind != core.DecisionDirectPlay {
+	} else if !req.VelaClientOpening && outputKbps <= 0 && dec.Kind != core.DecisionDirectPlay {
 		if cold, ok := b.deps.Playback.(interface {
 			ColdCopyRateBudget(*core.PlaySession) (int, int)
 		}); ok {

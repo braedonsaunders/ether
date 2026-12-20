@@ -520,10 +520,7 @@ func (p *perfObserver) writeTrace(rec PerfTraceRecord) {
 }
 
 func poolWaitTime(db *sql.DB) time.Duration {
-	if db == nil {
-		return 0
-	}
-	return db.Stats().WaitDuration
+	return store.PoolWaitTime(db)
 }
 
 // budget logs every 503 and rate-limits ordinary budget warnings by route.
@@ -557,8 +554,8 @@ func (p *perfObserver) budget(surface string, r *http.Request, contentType strin
 	}
 	attrs := []any{"surface", surface, "method", r.Method, "route", routeShape(r.URL.Path), "duration", elapsed.Round(time.Millisecond),
 		"queries", stats.Queries(), "writes", stats.Writes(), "rows", stats.Rows(), "db_time", stats.DBTime().Round(time.Millisecond), "lock_wait", stats.LockWait().Round(time.Millisecond)}
-	// database/sql exposes wait totals pool-wide. Keep those separate from
-	// this request's measured checkout and from time executing statements.
+	// Pool wait totals are pool-wide. Keep those separate from this
+	// request's measured checkout and from time executing statements.
 	attrs = append(attrs,
 		"pool_acquire", waits.PoolAcquire.Round(time.Millisecond),
 		"shared_pool_wait", poolDelta.Round(time.Millisecond),
@@ -589,9 +586,10 @@ func (p *perfObserver) budget(surface string, r *http.Request, contentType strin
 }
 
 // streamingResponse reports media, event and socket responses whose
-// duration is the client's viewing time, not server work.
+// duration is the client's viewing time, not server work, and long polls
+// whose duration is time spent waiting for something to happen.
 func streamingResponse(contentType string, r *http.Request) bool {
-	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") || plexCompanionLongPoll(r) {
 		return true
 	}
 	ct := strings.ToLower(contentType)
@@ -606,6 +604,21 @@ func streamingResponse(contentType string, r *http.Request) bool {
 	if (strings.HasPrefix(ct, "application/x-subrip") || strings.HasPrefix(ct, "text/vtt")) &&
 		(r.URL.Path == "/subtitles/:/transcode/universal/start" || r.URL.Path == "/video/:/transcode/universal/subtitles") {
 		return true
+	}
+	return false
+}
+
+// plexCompanionLongPoll reports a Plex remote-control poll, which the
+// relay holds open (20 s) until a command or timeline change arrives.
+// A player polls /player/proxy/poll continuously while its app is open; a
+// controller's /player/timeline/poll waits only when it asks to.
+func plexCompanionLongPoll(r *http.Request) bool {
+	switch r.URL.Path {
+	case "/player/proxy/poll":
+		return true
+	case "/player/timeline/poll":
+		wait := r.URL.Query().Get("wait")
+		return wait == "1" || strings.EqualFold(wait, "true")
 	}
 	return false
 }

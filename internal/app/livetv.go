@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/markers"
@@ -42,7 +45,7 @@ func (a *App) buildLiveTV() error {
 	if a.tmdb != nil {
 		imageURL = a.tmdb.ImageURL
 	}
-	svc, err := livetv.New(livetv.Options{WorkAllowed: a.liveTVWorkAllowed, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: a.loadPlacedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
+	svc, err := livetv.New(livetv.Options{CatchUpTitleAdmission: a.catchUpTitleAdmission, WorkAllowed: a.liveTVWorkAllowed, AdmitWork: a.admitLiveTVWork, PlacedVODSearch: a.searchPlacedVOD, PlacedGuide: a.loadPlacedGuide, CheckProfilePIN: func(ctx context.Context, viewer int64, pin core.LivePIN) error {
 		return identity.CheckLivePIN(ctx, a.db, viewer, pin)
 	}, OperatorPolicy: a.cfg.OperatorPolicy(), ActivityChanged: a.onair.SetEnabled, SessionsChanged: a.notifySessionsChanged, SessionExpired: a.liveTVSessionExpired, ObserveSession: func(p *core.PlaySession, ended bool, problem string) {
 		if a.stats == nil || p == nil {
@@ -117,10 +120,18 @@ func (a *App) buildLiveTV() error {
 }
 
 func (a *App) subscribeLiveTVConfig(svc *livetv.Service) {
+	initial := a.cfg.Read().LiveTV
 	var offered atomic.Bool
-	offered.Store(a.cfg.Read().LiveTV.AppsOffered())
+	var placement atomic.Value
+	offered.Store(initial.AppsOffered())
+	placement.Store(initial.NodeID)
 	a.cfg.Subscribe(func(cfg config.Config) {
-		if next := cfg.LiveTV.AppsOffered(); offered.Swap(next) != next {
+		changed := placement.Swap(cfg.LiveTV.NodeID) != cfg.LiveTV.NodeID
+		if changed {
+			svc.InvalidatePlacedGuide()
+			a.liveTVActivityAt.Store(0)
+		}
+		if offered.Swap(cfg.LiveTV.AppsOffered()) != cfg.LiveTV.AppsOffered() || changed {
 			a.frontends.notifyLiveLineup(0)
 		}
 		svc.RequestGuideRefresh()
@@ -183,4 +194,35 @@ func (a *App) liveTVAudioTrack(ctx context.Context, user *core.User, key core.Ra
 		return -1
 	}
 	return sel.Audio
+}
+
+func (a *App) catchUpTitleAdmission(ctx context.Context, viewer *core.User, liveRating, key string) (string, []any, error) {
+	if a.catalog == nil {
+		return "0=1", nil, nil
+	}
+	var filters []core.Filter
+	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow, core.TypeSeason, core.TypeEpisode} {
+		section := core.LibraryShows
+		shareType := core.TypeShow
+		if typ == core.TypeMovie {
+			section, shareType = core.LibraryMovies, core.TypeMovie
+		}
+		if len(viewer.AllowedLibraries) > 0 && !slices.Contains(viewer.AllowedLibraries, section) {
+			continue
+		}
+		filter := core.Filter{Type: typ, MaxContentRating: liveRating}
+		if viewer.MaxContentRating != "" && (liveRating == "" || contentrating.EnforceLevelOf(viewer.MaxContentRating) < contentrating.EnforceLevelOf(liveRating)) {
+			filter.MaxContentRating = viewer.MaxContentRating
+		}
+		if a.safety != nil {
+			filter.ExcludeGenres, filter.ExcludeKeywords = a.safety.BrowseBlocks(viewer)
+			var none bool
+			filter, none = experience.MergeShareFilter(filter, a.safety.BrowseShareFilter(viewer, shareType))
+			if none {
+				continue
+			}
+		}
+		filters = append(filters, filter)
+	}
+	return a.catalog.CatchUpTitleAdmission(core.WithCatalogViewer(ctx, viewer), key, filters)
 }

@@ -1169,7 +1169,7 @@ func TestReadFailuresRecoverWithoutPoisoningReleases(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, b := mkv("A", 100000, 100*time.Second), mkv("B", 100000, 100*time.Second)
-			h := newHarness(t, []*fakeRelease{a, b}, []string{"A", "B"})
+			h := newHarness(t, []*fakeRelease{a, b}, []string{"A", "B"}, withPlaybackDB)
 			ps := h.prepare(owner, movieKey, "reader")
 			a.setFail(5000, 10000, tc.err)
 			srv := directPlayServer(t, h.m, ps.ID)

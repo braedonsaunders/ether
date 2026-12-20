@@ -52,6 +52,10 @@ func (a *App) buildAdmin() http.Handler {
 	a.wireIdentityLimiter(pollLimiter, "poll")
 	a.wireIdentityQuickConnect(quick)
 	a.wireIdentityInvite(invites)
+	var frontends admin.FrontendAdmin
+	if a.frontends.control != nil {
+		frontends = a.frontends.control
+	}
 	deps := admin.Deps{
 		DiskUsage: func(path string) (int64, int64, error) {
 			if a.cache != nil && path == a.cache.Directory() {
@@ -62,7 +66,7 @@ func (a *App) buildAdmin() http.Handler {
 			return admin.DiskUsage(path)
 		},
 		SignInPlugins:    a.signInPluginChoices,
-		SQLiteHealth:     a.sqliteHealth,
+		SQLiteHealth:     a.sqliteLiveness,
 		ReadyCheck:       a.readyCheck,
 		EventBus:         a.eventBus,
 		AuditLog:         a.auditLog(),
@@ -109,7 +113,8 @@ func (a *App) buildAdmin() http.Handler {
 		AuthenticatePlex: a.users.Authenticate, LinkPlex: a.users.LinkPlex, LocalIdentity: local, IdentityGrants: grants, IdentityLimiter: limiter, OwnerCredentialChanged: a.syncOwnerRecovery, PollLimiter: pollLimiter, QuickConnect: quick, RefreshViewers: a.users.RefreshViewers, OwnerConfigured: func(ctx context.Context) bool { _, err := a.users.Owner(ctx); return err == nil },
 		Config:           a.cfg,
 		OwnerAPIReady:    a.ownerAPIUnderstood,
-		Frontends:        a.frontends.control,
+		Frontends:        frontends,
+		PeerWebPlayers:   a.peerWebPlayers,
 		FrontendAPIKeys:  a.mustAPIKeyStore(),
 		Vela:             a.velaManager(),
 		VelaSkins:        a.velaSkinsAdmin(),
@@ -258,7 +263,7 @@ func (a *App) buildAdmin() http.Handler {
 			return out, err
 		},
 		SessionsStatus: func(context.Context) any {
-			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).Sessions())
+			return a.ownerSessionStatusesWithBudget((ownerPlayback{Playback: a.playback, app: a}).consoleSessions())
 		},
 		CacheStatus:          a.cacheStatus,
 		CacheRestartRequired: a.cacheRestartRequired,

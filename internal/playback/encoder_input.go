@@ -16,8 +16,6 @@ import (
 
 const maxEncoderInputs = 128
 
-var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
-
 type encoderInputKey struct{}
 
 type encoderInputRequestScope struct {
@@ -89,9 +87,9 @@ func (m *Manager) ReserveEncoderInput(ctx context.Context, id string, expected c
 	if _, exists := m.encoderInputs[scope.id]; exists {
 		return nil, core.ErrNotAvailable
 	}
-	select {
-	case encoderInputSlots <- struct{}{}:
-	default:
+	// The registry counts reservations until their producers have drained.
+	// Capacity belongs to the manager that serves these inputs.
+	if len(m.encoderInputs) >= maxEncoderInputs {
 		return nil, core.ErrNotAvailable
 	}
 	scope.session = s
@@ -317,7 +315,6 @@ func (s *encoderInputScope) drain() {
 		delete(m.encoderInputs, s.id)
 	}
 	m.mu.Unlock()
-	<-encoderInputSlots
 	// Ownership is released and the immutable result is visible before either
 	// the completion channel or the trusted reentrant callback can be observed.
 	close(s.done)

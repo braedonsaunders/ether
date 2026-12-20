@@ -689,6 +689,9 @@ func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer,
 		seen[key] = true
 		keys = append(keys, key)
 	}
+	if len(keys) == 0 {
+		return
+	}
 	parents, err := seriesDisplayTitles(r.Context(), source, viewer, keys)
 	if err != nil {
 		return
@@ -717,14 +720,22 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 		return
 	}
 	names := map[frontend.RatingKey]string{}
+	studios, _ := r.Context().Value(seriesStudioCacheKey{}).(map[frontend.RatingKey]string)
 	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
 		var keys []frontend.RatingKey
+		wantsName := make(map[frontend.RatingKey]bool)
 		for _, title := range titles {
-			if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
+			if title.Type != "episode" && title.Type != "season" {
 				continue
 			}
 			show := parentShowKey(title)
-			if _, seen := names[show]; show != 0 && !seen {
+			if show == 0 {
+				continue
+			}
+			_, studioLoaded := studios[show]
+			needStudio := i.protocol == "jellyfin" && studios != nil && !studioLoaded
+			wantsName[show] = wantsName[show] || title.ShowTitle == ""
+			if _, seen := names[show]; !seen && (wantsName[show] || needStudio) {
 				keys = append(keys, show)
 				names[show] = ""
 			}
@@ -742,9 +753,9 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 				}
 			}
 			for _, parent := range parents {
+				i.rememberSeriesStudio(r, parent.Key, parent.Studios)
 				if parent.Title != "" && (parent.Type == "" || parent.Type == "show") {
 					names[parent.Key] = parent.Title
-					i.rememberSeriesStudio(r, parent.Key, parent.Studios)
 				}
 			}
 			if published {
@@ -752,7 +763,7 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 				// those parents the same second chance in one batch.
 				var missing []frontend.RatingKey
 				for _, key := range keys {
-					if names[key] == "" && !key.IsPluginKey() {
+					if wantsName[key] && names[key] == "" && !key.IsPluginKey() {
 						missing = append(missing, key)
 					}
 				}
@@ -760,9 +771,6 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 					ctx := frontend.WithDirectLookup(r.Context())
 					fallback, err := seriesDisplayTitles(ctx, batch, viewer, missing)
 					if err == nil {
-						for _, key := range missing {
-							i.rememberSeriesStudio(r, key, nil)
-						}
 						for _, parent := range fallback {
 							if parent.Type == "" || parent.Type == "show" {
 								names[parent.Key] = parent.Title
@@ -774,6 +782,11 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 							delete(names, key)
 						}
 					}
+				}
+			}
+			if err == nil {
+				for _, key := range keys {
+					i.rememberSeriesStudio(r, key, nil)
 				}
 			}
 		}

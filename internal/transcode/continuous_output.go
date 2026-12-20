@@ -378,6 +378,7 @@ func (s *continuousSegmentIndex) serveFile(w http.ResponseWriter, r *http.Reques
 	}
 	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", ctype)
+	armSegmentDeadline(w)
 	http.ServeContent(w, r, name, at, body)
 }
 

@@ -522,8 +522,8 @@ func (p *passthroughProducer) releaseInput() {
 func (p *passthroughProducer) run(ctx context.Context) {
 	defer p.releaseInput()
 	err := p.open(ctx, p.src, p.raw, p.headers, false)
-	if errors.Is(err, errNeedsRelay) {
-		p.tl.fail(errNeedsRelay)
+	if errors.Is(err, errNeedsRelay) || errors.Is(err, errStreamDestination) {
+		p.tl.fail(err)
 		return
 	}
 	if err != nil && ctx.Err() == nil {
@@ -578,6 +578,12 @@ func (p *passthroughProducer) run(ctx context.Context) {
 		}
 		progress, err := p.ingest.step(ctx)
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errStreamDestination) && !p.tl.started() {
+			// Let the tune try its remaining inputs instead of waiting for
+			// a segment this input has no permission to fetch.
+			p.tl.fail(err)
 			return
 		}
 		var oversize *passthroughOversize

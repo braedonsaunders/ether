@@ -78,14 +78,24 @@ func (s surfaceViewerPolicy) IndexedSeasonPolicy(ctx context.Context) (hideSpeci
 // IndexedSeasonFilter translates catalogue library membership and season rules
 // into the filter shared by the stored child count and page queries.
 func (s surfaceViewerPolicy) IndexedSeasonFilter(ctx context.Context) (*core.IndexedSeasonFilter, bool, error) {
+	return s.indexedSeasonFilter(ctx, false)
+}
+
+// IndexedSearchSeasonFilter retains order choices even without season rules:
+// a presented season-number request still needs its provider coordinates.
+func (s surfaceViewerPolicy) IndexedSearchSeasonFilter(ctx context.Context) (*core.IndexedSeasonFilter, bool, error) {
+	return s.indexedSeasonFilter(ctx, true)
+}
+
+func (s surfaceViewerPolicy) indexedSeasonFilter(ctx context.Context, coordinateRequest bool) (*core.IndexedSeasonFilter, bool, error) {
 	sets := s.app.seasonRuleSets(ctx)
-	if len(sets) == 0 || len(sets) == 1 && sets[0].lib.ShowSpecials && !sets[0].filter.HasSeasonRules() {
+	if !coordinateRequest && (len(sets) == 0 || len(sets) == 1 && sets[0].lib.ShowSpecials && !sets[0].filter.HasSeasonRules()) {
 		return nil, false, nil
 	}
 	if s.app.catalog == nil {
 		return nil, true, nil
 	}
-	filter := &core.IndexedSeasonFilter{ShowSpecials: sets[0].lib.ShowSpecials}
+	filter := &core.IndexedSeasonFilter{ShowSpecials: len(sets) == 0 || sets[0].lib.ShowSpecials}
 	for _, set := range sets {
 		if !set.filter.HasSeasonRules() && !set.lib.ShowSpecialsSet {
 			continue
@@ -110,9 +120,19 @@ func (s surfaceViewerPolicy) IndexedSeasonFilter(ctx context.Context) (*core.Ind
 		}
 		filter.Libraries = append(filter.Libraries, entry)
 	}
-	supported, err := s.app.catalog.CanIndexSeasonFilter(ctx, filter)
-	if err != nil || !supported {
-		return nil, true, err
+	libraries, err := s.app.libraries.List(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	for _, lib := range libraries {
+		if lib.Source == core.LibraryPlugin || (lib.MediaType != core.TypeShow && (lib.MediaType != "" || lib.IsPluginBacked())) {
+			continue
+		}
+		membership := libraryScopeFilter(lib, core.Filter{Type: core.TypeShow})
+		membership.Type = core.TypeShow
+		filter.OrderChoices = append(filter.OrderChoices, core.IndexedEpisodeOrderChoice{
+			Membership: membership, LibraryID: lib.ID, Order: s.app.episodeOrderForLibrary(lib).LibraryDefault,
+		})
 	}
 	return filter, false, nil
 }
@@ -284,6 +304,13 @@ func (s surfaceViewerPolicy) AllowDownloads(u *core.User) bool {
 	return s.app.safety.AllowDownloads(u)
 }
 
+func (s surfaceViewerPolicy) BrowseExcludedKeys(ctx context.Context, u *core.User) ([]core.RatingKey, error) {
+	if s.app == nil || s.app.state == nil || u == nil {
+		return nil, nil
+	}
+	return s.app.state.HiddenRecordingCopies(ctx, u.ID)
+}
+
 func (s surfaceViewerPolicy) BrowseBlocks(u *core.User) ([]string, []string) {
 	if s.app == nil || s.app.safety == nil {
 		return nil, nil
@@ -314,6 +341,7 @@ var (
 	_ frontend.DownloadLimitPolicy        = surfaceViewerPolicy{}
 	_ frontend.BrowseBlocksPolicy         = surfaceViewerPolicy{}
 	_ frontend.BrowseShareFilterPolicy    = surfaceViewerPolicy{}
+	_ frontend.ListingPolicy              = surfaceViewerPolicy{}
 )
 
 func (s surfaceViewerPolicy) CanChooseRelease(u *core.User) bool {

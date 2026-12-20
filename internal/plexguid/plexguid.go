@@ -436,7 +436,7 @@ func resolvableKey(k core.RatingKey) bool {
 // has no record and keeps serving while repairMappings re-verifies it; once a
 // record exists it must match, so a re-verification that disproves the guid
 // withholds it. Every mapping must still be verified.
-const identityVerified = `(NOT EXISTS (SELECT 1 FROM plexguid_verified v WHERE v.rating_key=m.rating_key) OR EXISTS (SELECT 1 FROM plexguid_verified v WHERE v.rating_key=m.rating_key AND v.guid=m.guid)) AND (NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key) OR EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid))`
+const identityVerified = `(NOT EXISTS (SELECT 1 FROM plexguid_verified v WHERE v.rating_key=m.rating_key LIMIT 1 OFFSET 0) OR EXISTS (SELECT 1 FROM plexguid_verified v WHERE v.rating_key=m.rating_key AND v.guid=m.guid LIMIT 1 OFFSET 0)) AND (NOT EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key LIMIT 1 OFFSET 0) OR EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid LIMIT 1 OFFSET 0))`
 
 // identityExists is true when the mapping row for m carries an identity record
 // matching its guid. A false value on a row with a guid is what makes it a
@@ -453,13 +453,13 @@ var childGUIDCollision = `(` + verifiedKeyKind + ` IN (3,4) AND m.guid<>'' AND E
  (SELECT 1 FROM plexguid_mappings peer WHERE peer.guid=m.guid AND peer.rating_key<>m.rating_key))`
 
 // identityCurrent is true when the mapping row carries a current rule-2 proof.
-const identityCurrent = `EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid AND i.credits_rule=2)`
+const identityCurrent = `EXISTS (SELECT 1 FROM plexguid_identity i WHERE i.rating_key=m.rating_key AND i.guid=m.guid AND i.credits_rule=2 LIMIT 1 OFFSET 0)`
 
 // VerifiedMappingSQL matches the same current proof required by Cached. Its
 // only parameter is the cache freshness cutoff in Unix seconds.
 func VerifiedMappingSQL(keyColumn, guidColumn string) (string, int64) {
 	return `EXISTS (SELECT 1 FROM plexguid_mappings m WHERE m.rating_key=` + keyColumn + ` AND m.guid=` + guidColumn +
-		` AND m.checked_at>? AND ` + identityVerified + ` AND ` + identityCurrent + `)`, time.Now().Add(-cacheTTL).Unix()
+		` AND m.checked_at>? AND ` + identityVerified + ` AND ` + identityCurrent + ` LIMIT 1 OFFSET 0)`, time.Now().Add(-cacheTTL).Unix()
 }
 
 // unprovenMapping reports whether k currently has a stored guid not proved
