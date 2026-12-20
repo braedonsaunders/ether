@@ -107,15 +107,19 @@ func TestReadAheadLeadReaderSelection(t *testing.T) {
 		for _, off := range []int64{playSize - 1<<20, 10 << 20} {
 			time.Sleep(time.Nanosecond)
 			side := &cursor{next: off, used: time.Now(), consumed: 1024}
+			src.mu.Lock()
 			src.cursors = append(src.cursors, side)
+			src.mu.Unlock()
 			time.Sleep(playReplan)
 			synctest.Wait()
 			if got, _, _, _ := src.playTarget(); got != c || f.canceled.Load() != 0 {
 				t.Error("short side read took fill")
 			}
 		}
+		src.mu.Lock()
 		seek := src.cursors[2]
 		seek.consumed = playMinConsumed
+		src.mu.Unlock()
 		time.Sleep(playReplan)
 		synctest.Wait()
 		if got, _, _, _ := src.playTarget(); got != seek || f.canceled.Load() == 0 {
@@ -400,10 +404,14 @@ func TestReadAheadLeadResumesAfterPeerFill(t *testing.T) {
 				d.playNext = 0
 				a.kickPlayAhead()
 				synctest.Wait()
+				a.mu.Lock()
 				if c.playNext != base {
 					t.Errorf("extended before peer fill: %d", c.playNext)
 				}
+				a.mu.Unlock()
+				b.mu.Lock()
 				d.playNext = d.next + b.playAheadBytes()
+				b.mu.Unlock()
 				time.Sleep(playReplan)
 				synctest.Wait()
 				if c.playNext != c.next+14<<20 {
