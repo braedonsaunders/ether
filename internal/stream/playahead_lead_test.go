@@ -1,10 +1,13 @@
 package stream
 
 import (
+	"context"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // roomCache reports a set admissible room.
@@ -52,47 +55,33 @@ func testLeadTarget(t *testing.T) {
 	if src.playAheadBytes() < goalDepth-1<<10 || today >= 16<<20 {
 		t.Fatalf("depth %d from %d: the fixture needs room for a lead past it", src.playAheadBytes(), c.next)
 	}
-	other := &source{} // a second playing viewer
+	other, _ := coveredSource(e)
 	for _, tc := range []struct {
-		name  string
-		lead  int64
-		room  int64
-		other int64 // the other viewer's lead; -1: not playing
-		want  func(from int64) int64
+		name                    string
+		lead, room, other, want int64
 	}{
-		{"no lead", 0, 64 << 20, -1, func(int64) int64 { return today }},
-		{"room unknown or none keeps the depth", 18 << 20, 0, -1, func(int64) int64 { return today }},
-		{"ample room reaches the lead", 18 << 20, 64 << 20, -1, func(int64) int64 { return c.next + 18<<20 }},
-		{"short room bounds the extension", 18 << 20, 8 << 20, -1, func(from int64) int64 { return from + 8<<20 }},
-		{"room below the depth keeps the depth", 18 << 20, 1 << 20, -1, func(int64) int64 { return today }},
-		{"two viewers with leads split the room", 18 << 20, 16 << 20, 1, func(from int64) int64 { return from + 8<<20 }},
-		{"a viewer without a lead takes no share", 18 << 20, 16 << 20, 0, func(from int64) int64 { return from + 16<<20 }},
-		{"short lead keeps the depth", today - c.next - 1, 64 << 20, -1, func(int64) int64 { return today }},
-		{"lead equal to depth", today - c.next, 64 << 20, -1, func(int64) int64 { return today }},
-		{"a lead past the end of the file", 100 << 20, 1 << 30, -1, func(int64) int64 { return playSize }},
+		{"no lead", 0, 64 << 20, -1, today},
+		{"room unknown or none keeps the depth", 18 << 20, 0, -1, today},
+		{"ample room reaches the lead", 18 << 20, 64 << 20, -1, c.next + 18<<20},
+		{"short room bounds the extension", 18 << 20, 8 << 20, -1, today + 8<<20},
+		{"room below the depth", 18 << 20, 1 << 20, -1, today + 1<<20},
+		{"two viewers with leads split the room", 18 << 20, 16 << 20, 1, today + 8<<20},
+		{"a viewer without a lead takes no share", 18 << 20, 16 << 20, 0, c.next + 18<<20},
+		{"short lead keeps the depth", today - c.next - 1, 64 << 20, -1, today},
+		{"lead equal to depth", today - c.next, 64 << 20, -1, today},
+		{"a lead past the end of the file", 100 << 20, 1 << 30, -1, playSize},
 	} {
-		func() {
-			src.playLead.Store(tc.lead)
-			cache.room.Store(tc.room)
-			e.playSources.Delete(other)
-			if tc.other >= 0 {
-				now := time.Now().UnixNano()
-				src.lastRead.Store(now)
-				other.lastRead.Store(now)
-				other.playLead.Store(tc.other)
-				e.playSources.Store(src, struct{}{})
-				e.playSources.Store(other, struct{}{})
-				defer e.playSources.Delete(src)
-				defer e.playSources.Delete(other)
-			}
-			got, from, to, ok := src.playTarget()
-			if !ok || got != c {
-				t.Fatalf("target %v for reader %p, want one for %p", ok, got, c)
-			}
-			if want := tc.want(from); to != want {
-				t.Fatalf("%s: target end %d, want %d (from %d, depth end %d)", tc.name, to, want, from, today)
-			}
-		}()
+		src.playLead.Store(tc.lead)
+		cache.room.Store(tc.room)
+		e.playSources.Delete(other)
+		if tc.other >= 0 {
+			other.playLead.Store(tc.other)
+			e.playSources.Store(other, struct{}{})
+		}
+		got, from, to, ok := src.playTarget()
+		if !ok || got != c || to != tc.want {
+			t.Errorf("%s: reader %p range [%d,%d), want %p ending at %d", tc.name, got, from, to, c, tc.want)
+		}
 	}
 }
 
@@ -184,4 +173,159 @@ func TestReadAheadLeadIdle(t *testing.T) {
 		c.used = time.Now()
 		check(true)
 	})
+}
+
+// No articles are needed when stepping coverage through a large file.
+func coveredSource(e *Engine) (*source, *cursor) {
+	c := &cursor{next: 2 << 20, consumed: playMinConsumed, used: time.Now()}
+	s := &source{e: e, plan: &plan{size: 32 << 30}, cursors: []*cursor{c}}
+	s.lastRead.Store(c.used.UnixNano())
+	s.playRate.Store(1 << 20)
+	s.playLead.Store(10 << 30)
+	e.playSources.Store(s, struct{}{})
+	c.playNext = c.next + s.playAheadBytes()
+	return s, c
+}
+
+func TestReadAheadLeadTotalShare(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, order := range []string{"0000011111", "1111100000", "0101010101"} {
+			cache := &roomCache{}
+			cache.room.Store(16 << 20)
+			e := playEngine(t, newFakeFetcher(), cache)
+			a, ac := coveredSource(e)
+			b, bc := coveredSource(e)
+			base := ac.playNext
+			for _, id := range order {
+				s := []*source{a, b}[id-'0']
+				c, from, to, ok := s.playTarget()
+				if !ok || max(from, to) != base+8<<20 {
+					t.Fatalf("%s reader %c: target %d past depth, want 8 MiB", order, id, to-base)
+				}
+				n := min(max(0, to-from), 4<<20)
+				c.playNext += n
+				if cache.room.Add(-n) < 0 {
+					t.Fatal("overspent room")
+				}
+			}
+			if ac.playNext != base+8<<20 || bc.playNext != ac.playNext || cache.room.Load() != 0 {
+				t.Fatal("unequal final coverage")
+			}
+		}
+	})
+}
+
+func TestReadAheadLeadShareChanges(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &roomCache{}
+		cache.room.Store(5_000_000_000)
+		e := playEngine(t, newFakeFetcher(), cache)
+		a, c := coveredSource(e)
+		b, d := coveredSource(e)
+		for range 3 {
+			coveredSource(e)
+		}
+		base := c.playNext
+		check := func(s *source, want int64) {
+			t.Helper()
+			_, _, to, ok := s.playTarget()
+			if !ok || to != base+want {
+				t.Fatalf("end %d past depth, want %d", to-base, want)
+			}
+		}
+		check(a, 1_000_000_000)
+		// A had already filled 3 GB when four others joined.
+		c.playNext += 3_000_000_000
+		cache.room.Store(2_000_000_000)
+		check(b, 500_000_000)
+		if _, from, to, _ := a.playTarget(); to > from {
+			t.Fatal("over share and still extending")
+		}
+		a.playPaused.Store(true)
+		check(b, 500_000_000)
+		a.playPaused.Store(false)
+		c.playNext = base
+		check(b, 400_000_000)
+		a.playLead.Store(0)
+		check(b, 500_000_000)
+		e.playSources.Delete(a)
+		check(b, 500_000_000)
+		d.playNext += 400_000_000
+		cache.room.Store(1_600_000_000)
+		d.next += 100_000_000
+		check(b, 575_000_000)
+		seek := &cursor{next: 12 << 30, consumed: playMinConsumed, used: d.used.Add(time.Second)}
+		seek.playNext = seek.next + b.playAheadBytes()
+		b.cursors = append(b.cursors, seek)
+		check(b, 12<<30-(2<<20)+400_000_000)
+		d.used = seek.used.Add(time.Second)
+		check(b, 575_000_000)
+	})
+}
+
+type fillingCache struct{ roomCache }
+
+func (c *fillingCache) Put(id string, seg int, data []byte) error {
+	c.room.Add(-playPart)
+	return c.memSegmentCache.Put(id, seg, data)
+}
+
+type firstStall struct {
+	*stallFetcher
+	first string
+}
+
+func (f *firstStall) BodyPart(ctx context.Context, id string, groups []string, p core.Priority) ([]byte, core.ArticlePart, error) {
+	if id == f.first {
+		return f.stallFetcher.BodyPart(ctx, id, groups, p)
+	}
+	return f.fakeFetcher.BodyPart(ctx, id, groups, p)
+}
+
+// Delay the oldest article while the other slots finish. Even before
+// coverage catches up, the rolling frontier must stay inside the share.
+func TestReadAheadLeadDispatch(t *testing.T) {
+	for _, mode := range []string{"batch", "rolling"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const name = "dispatch.mkv"
+				f := &firstStall{&stallFetcher{fakeFetcher: newFakeFetcher(), release: make(chan struct{})}, postID(name, 6<<20/playPart+1)}
+				cache := &fillingCache{}
+				e := playEngine(t, f, cache)
+				if mode == "rolling" {
+					e = rollingEngine(t, f, cache)
+				}
+				e.UpdatePlaybackReadAhead(4 * time.Second)
+				s := goalSource(t, f.fakeFetcher, e, name)
+				synctest.Wait()
+				c := goalCursor(t, s)
+				c.consumed = playMinConsumed
+				s.playRate.Store(1 << 20)
+				c.playNext = c.next + s.playAheadBytes()
+				s.playLead.Store(20 << 20)
+				e.playSources.Store(s, struct{}{})
+				coveredSource(e)
+				cache.room.Store(16 << 20)
+				f.resetCounts()
+				s.kickPlayAhead()
+				synctest.Wait()
+				if f.stalled.Load() != 1 {
+					t.Fatal("oldest article did not stall")
+				}
+				for n := 10<<20/playPart + 1; n <= 14<<20/playPart; n++ {
+					if got := f.calls(postID(name, n)); got != 1 {
+						t.Fatalf("article %d fetched %d times", n, got)
+					}
+				}
+				if f.calls(postID(name, 14<<20/playPart+1)) != 0 {
+					t.Fatal("dispatched beyond 8 MiB")
+				}
+				close(f.release)
+				synctest.Wait()
+				if c.playNext != 14<<20 {
+					t.Errorf("coverage %d, want 14 MiB", c.playNext)
+				}
+			})
+		})
+	}
 }
