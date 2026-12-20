@@ -118,6 +118,7 @@ type Service struct {
 	revealInFlight       map[core.RatingKey]bool
 	revealChecked        map[core.RatingKey]time.Time
 	revealRuns           []time.Time
+	revisitAt            time.Time // guarded by revealMu
 	gateRev              atomic.Uint64
 	gateSeedWork         lifecycle.Activity
 	gateSeeds            map[string]gateSeedState // guarded by visibilityMu
@@ -623,6 +624,7 @@ func (s *Service) cycle(ctx context.Context, seedDiscovery bool) error {
 			s.log.Warn("availability gate review failed", "error", err)
 		}
 	}
+	s.revisitSeasons(ctx, cfg)
 	if s.checksEnabled(cfg) {
 		if err := s.verify(ctx); err != nil && !benign(err) {
 			return err
