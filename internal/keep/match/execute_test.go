@@ -575,10 +575,29 @@ func TestExecuteAdoption(t *testing.T) {
 	}
 }
 
+func TestExecuteDownloadRevoked(t *testing.T) {
+	ctx := t.Context()
+	s, j := execution(t)
+	allowed := true
+	s.Download = func() bool { return allowed }
+	s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		if !q.Download {
+			t.Fatal("expected an uncached request")
+		}
+		allowed = false
+		return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, authorize(ctx, id, q)
+	}
+	r := s.NewPass().Run(ctx, j)
+	rows := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+	if allowed || !errors.Is(r.Err, keep.ErrStale) || r.Verdict != runner.Retry || len(rows) != 0 || r.Settle != nil {
+		t.Fatal(r, rows)
+	}
+}
+
 func TestExecuteFreshChoice(t *testing.T) {
 	ctx := t.Context()
 	s, j := execution(t)
-	s.Download = true
+	s.Download = func() bool { return true }
 	calls := 0
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 		rows := rankedRows(2)

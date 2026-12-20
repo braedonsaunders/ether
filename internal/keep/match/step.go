@@ -30,7 +30,7 @@ type Sources struct {
 	Claim             func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
 	RemovalStarted    func(context.Context, string, string) (bool, error)
 	InstallID         string
-	Download          bool
+	Download          func() bool
 	Store             *keep.Store
 	Vault             vault.Store
 	Title             func(context.Context, core.RatingKey) (*core.Title, error)

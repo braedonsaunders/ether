@@ -107,8 +107,12 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 	defer cancel()
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: p.Download && !private, Sends: j.Adds}
+	canDownload := func() bool { return !private && p.Download != nil && p.Download() }
+	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Download: canDownload(), Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
+		if !req.CachedOnly && !canDownload() {
+			return keep.ErrStale
+		}
 		if req.CredentialFP != a.CredentialFP || !current(p.accounts) {
 			return keep.ErrStale
 		}

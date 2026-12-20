@@ -39,7 +39,7 @@ func TestExecuteProviders(t *testing.T) {
 			t.Run(kind+"/"+state, func(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
-				s.Download = state == "pending"
+				s.Download = func() bool { return state == "pending" }
 				adds := 0
 				transport := scriptedProvider(t, s, j, kind, state, &adds)
 				cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}
@@ -117,7 +117,7 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 		case "/torrents/addMagnet", "/v4/magnet/upload", "/torrents/createtorrent", "/cloud":
 			(*adds)++
 			rows, err := s.Store.TitleDispatches(r.Context(), j.KeepID, j.TitleKey)
-			if err != nil || len(rows) != 1 || rows[0].ProviderKind != kind || rows[0].ClaimID == "" || rows[0].CachedOnly == s.Download {
+			if err != nil || len(rows) != 1 || rows[0].ProviderKind != kind || rows[0].ClaimID == "" || rows[0].CachedOnly == s.Download() {
 				t.Errorf("dispatch at send: %+v %v", rows, err)
 			}
 			switch kind {

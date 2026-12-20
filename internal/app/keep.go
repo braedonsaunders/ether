@@ -23,7 +23,7 @@ func (a *App) initKeep(installID string) {
 				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 				ResumeSelection: a.debrid.ResumeKeepSelection,
 				Claim:           a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.RemovalStarted,
-				InstallID: installID, Download: !a.cfg.Read().Debrid.CachedOnly,
+				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 			}.LeaderPass(leader)
 		},
 	}
