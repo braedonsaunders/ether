@@ -973,6 +973,9 @@ func (m *Manager) SetConfig(cfg config.Config) {
 	m.mu.Unlock()
 	for _, s := range sessions {
 		s.reserve.stop()
+		if cfg.Cache.Mode == "off" || cfg.Cache.PlaybackReadAhead() == 0 {
+			s.withdrawReadAheadLead()
+		}
 	}
 }
 

@@ -427,3 +427,63 @@ func TestDirectPlayGoalLifecycle(t *testing.T) {
 		}
 	})
 }
+
+func TestDirectPlayLeadWithdrawal(t *testing.T) {
+	for _, reason := range []string{"inactive", "cache off", "no cache", "zero read-ahead", "lost duration", "shared lost duration", "disable shared", "end"} {
+		t.Run(reason, func(t *testing.T) {
+			h, e, _ := goalHarness(t, false)
+			ps := prepareDirect(h, "lead")
+			s := h.m.lookup(ps.ID)
+			if reason == "shared lost duration" || reason == "disable shared" {
+				prepareDirect(h, "other")
+				h.m.PlaybackProgress(owner.ID, "other", movieKey, 10*time.Second, "playing")
+			}
+			drainGoals(e)
+			h.m.PlaybackProgress(owner.ID, "lead", movieKey, 10*time.Second, "playing")
+			if nextGoal(t, e).lead <= 0 {
+				t.Fatal("missing initial lead")
+			}
+			g := s.current()
+			switch reason {
+			case "inactive":
+				s.rawTicket = true
+			case "cache off", "disable shared":
+				h.cfg.Cache.Mode = "off"
+				h.m.SetConfig(h.cfg)
+				if nextGoal(t, e).lead != 0 {
+					t.Fatal("config disable kept lead")
+				}
+				drainGoals(e)
+			case "no cache":
+				h.m.deps.Cache = nil
+			case "zero read-ahead":
+				zero := 0
+				h.cfg.Cache.PlaybackReadAheadMinutes = &zero
+				h.m.SetConfig(h.cfg)
+				if nextGoal(t, e).lead != 0 {
+					t.Fatal("config disable kept lead")
+				}
+			case "lost duration", "shared lost duration":
+				g.mu.Lock()
+				g.info.Duration = 0
+				g.mu.Unlock()
+			case "end":
+				if h.m.publishReadAheadLead(s, g, 100*time.Second, 100*time.Second, time.Minute) {
+					t.Error("zero lead suppressed reserve")
+				}
+			}
+			if reason != "end" {
+				h.m.maintainReserve(s, 11*time.Second, "playing")
+			}
+			if reason == "shared lost duration" {
+				select {
+				case got := <-e.goals:
+					t.Fatalf("other viewer lost lead: %+v", got)
+				default:
+				}
+			} else if nextGoal(t, e).lead != 0 {
+				t.Fatal("lead remained")
+			}
+		})
+	}
+}

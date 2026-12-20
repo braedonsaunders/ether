@@ -90,7 +90,7 @@ const (
 )
 
 // SetReadAheadLead implements core.ReadAheadLeadSetter: n bytes ahead of
-// the reader, 0 to withdraw. It reports false when there is no cache to fill.
+// the reader, nonpositive to withdraw. Only a positive lead with a cache is accepted.
 func (s *source) SetReadAheadLead(n int64) bool {
 	if s.e.cache == nil {
 		return false
@@ -98,7 +98,7 @@ func (s *source) SetReadAheadLead(n int64) bool {
 	if old := s.playLead.Swap(max(n, 0)); n > old {
 		s.kickPlayAhead()
 	}
-	return true
+	return n > 0
 }
 
 // UpdatePlaybackReadAhead changes the media time playing sources keep

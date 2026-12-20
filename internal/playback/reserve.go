@@ -94,12 +94,14 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	if !m.sessionCountsForLimit(s, m.now()) {
 		s.reserve.stop()
+		m.releaseReadAheadLead(s)
 		return
 	}
 	version := m.reserveConfigVersion.Load()
 	config := m.config()
 	cfg := config.Cache
 	if m.deps.Cache == nil || cfg.Mode == "off" || cfg.PlaybackReadAhead() == 0 {
+		s.withdrawReadAheadLead()
 		return
 	}
 	g := s.current()
@@ -123,6 +125,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	info := g.infoSnapshot()
 	if info.Duration <= 0 {
+		m.releaseReadAheadLead(s)
 		return
 	}
 	if m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead()) {
@@ -267,7 +270,7 @@ func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, posi
 		return false
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
-	return setter.SetReadAheadLead(end - from)
+	return setter.SetReadAheadLead(end-from) && end > from
 }
 
 // releaseReadAheadLead withdraws the lead of a session that stopped playing,
@@ -310,6 +313,12 @@ func directPlayGoal(tm TimeMap, duration, position, target time.Duration) (from,
 		return from, tm.Size
 	}
 	return from, max(from, tm.OffsetAt(position+target))
+}
+
+func (s *session) withdrawReadAheadLead() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.withdrawReadAheadLeadLocked()
 }
 
 func (s *session) withdrawReadAheadLeadLocked() {

@@ -142,8 +142,11 @@ func TestSetReadAheadLead(t *testing.T) {
 	if !src.SetReadAheadLead(9<<20) || src.playLead.Load() != 9<<20 {
 		t.Fatalf("lead %d, want 9 MiB", src.playLead.Load())
 	}
-	if !src.SetReadAheadLead(0) || src.playLead.Load() != 0 {
+	if src.SetReadAheadLead(0) || src.playLead.Load() != 0 {
 		t.Fatal("0 did not withdraw the lead")
+	}
+	if src.SetReadAheadLead(-1) || src.playLead.Load() != 0 {
+		t.Fatal("negative lead accepted")
 	}
 
 	bare := newTestEngine(t, f, nil, Options{PlaybackReadAhead: 5 * time.Minute})
