@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type gateCarryReview struct {
@@ -108,7 +107,7 @@ func (s *Service) publishCarryReview(ctx context.Context, input discoverySnapsho
 	if err := s.recordPlayableEpisodes(ctx, keys, input.now); err != nil {
 		return false, err
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, input.gatePolicy)
 	if err != nil {
 		return false, err
 	}
@@ -160,9 +159,14 @@ func (s *Service) evaluateCarriedGates(ctx context.Context, input discoverySnaps
 		if t == nil || t.Adult || !input.needsEvidence(*t) {
 			continue
 		}
-		seen[key] = true
 		f := feeds[source]
-		if source != "probe" && (f.ID == "" || f.Generation != generation || !selected(input.availability.IndexerIDs, source)) {
+		if source != "probe" && (f.ID == "" || !selected(input.availability.IndexerIDs, source)) {
+			// A removed, disabled or unselected source says nothing about
+			// the title: its evidence is missing, so the admission stays carried.
+			continue
+		}
+		seen[key] = true
+		if source != "probe" && f.Generation != generation {
 			continue
 		}
 		r, err := s.decode(payload)

@@ -28,8 +28,7 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	if browsable {
 		return c.upsertMany(ctx, titles, upsertOpts{browsable: true, preserveDetailed: preserveDetailed})
 	}
-	// Retain each title's threshold. Keep a single transaction in HA to
-	// avoid extra network round trips per tile.
+	// Retain each title's threshold.
 	if len(titles) == 0 {
 		return nil
 	}
@@ -38,36 +37,34 @@ func (c *Catalog) upsertSummaryBatch(ctx context.Context, titles []core.Title, b
 	titles = append([]core.Title(nil), titles...)
 	sort.SliceStable(titles, func(i, j int) bool { return titles[i].Key < titles[j].Key })
 	postgres := store.DialectOf(c.db) == store.Postgres
-	write := func(start, end int) (time.Duration, error) {
+	write := func(start, end int) error {
 		now := c.now().Unix()
 		items := make([]upsertItem, end-start)
 		for i, t := range titles[start:end] {
 			items[i] = upsertItem{t: t, o: upsertOpts{browsable: c.meetsThreshold(t), preserveDetailed: preserveDetailed, postgres: postgres}}
 		}
-		var budget time.Duration
-		if !postgres && len(items) > 1 {
-			budget = catalogWriteChunkBudget
-		}
 		var aliases []sourceAliasWrite
+		var aliasLocks sourceAliasLocks
 		packedKeys := packedWriteKeys(titles[start:end])
-		held, err := c.runWriteChunk(ctx, budget, func(ctx context.Context, tx *sql.Tx) error {
+		err := c.runWriteChunk(ctx, func(ctx context.Context, tx *sql.Tx) error {
+			if postgres {
+				if err := lockUpsertShows(ctx, tx, items, aliasLocks); err != nil {
+					return err
+				}
+			}
 			for _, item := range items {
 				if err := upsertOne(ctx, tx, item.t, item.o, now); err != nil {
 					return err
 				}
 			}
 			var err error
-			aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys)
+			aliases, err = c.reconcilePackedWrites(ctx, tx, packedKeys, &aliasLocks)
 			return err
 		})
 		if err == nil {
 			c.writeGen.Add(1)
 			c.publishSourceAliases(ctx, aliases, titles[start:end])
 		}
-		return held, err
-	}
-	if postgres {
-		_, err := write(0, len(titles))
 		return err
 	}
 	return c.writeSummaryChunks(ctx, len(titles), write)
@@ -310,6 +307,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	matchName := TitleNameMatcher(query)
 	tmdbLookupStarted := false
 	externalID, personID := false, false
+	rankedRoots := false
 	finish := func(items []core.Title) ([]core.Title, error) {
 		defer core.MeasureSearch(ctx, "catalog_finish")()
 		doneVisibility := core.MeasureSearch(ctx, "catalog_policy")
@@ -359,7 +357,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 			}
 		}
 		if !personID {
-			applySearchAffinity(ctx, items)
+			if !rankedRoots {
+				applySearchAffinity(ctx, items)
+			}
 		} else if PersonSearchCandidatesRequested(ctx) {
 			limit = min(limit, PersonSearchCandidateLimit)
 		} else {
@@ -489,7 +489,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	var out []core.Title
 	add := func(ts []core.Title) {
 		for _, t := range ts {
-			if t.Adult || (!skipRelease && !t.IsReleased(c.now())) || t.Key == 0 || seen[t.Key] {
+			if t.Adult || (!skipRelease && !t.IsReleased(c.now()) && !c.upcomingMovie(&t)) || t.Key == 0 || seen[t.Key] {
 				continue
 			}
 			seen[t.Key] = true
@@ -649,7 +649,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 					extra, _ = ix.childShort.candidates(query, target.kind == core.TypeSeason, target.kind == core.TypeEpisode)
 				}
 			}
-			keys, err := c.scopedSearchTitleKeys(ctx, searchScope, target.kind, query, year, max(limit*3, 30), skipRelease, extra)
+			keys, err := c.scopedSearchTitleKeys(ctx, searchScope, target.kind, query, year, limit, skipRelease, extra)
 			if err != nil {
 				return nil, err
 			}
@@ -724,11 +724,46 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 		var exact map[core.RatingKey]string
 		if ix != nil {
 			doneLexicon := core.MeasureSearch(ctx, "title_lexicon")
-			var keys []core.RatingKey
-			keys, scores, exact = c.searchKeys(sq, wantMovie, wantTV, max(limit*3, 30), localLibrary || core.ScopedSearch(ctx))
+			// With no other title source and no title-name promotion, the
+			// index score and affinity completely determine root ordering.
+			// SQL can apply the row eligibility and take the page before
+			// sending title metadata to the caller.
+			generation := c.writeGen.Load()
+			c.searchIx.mu.Lock()
+			current := c.searchIx.gen == generation && c.searchIx.ix.Load() == ix
+			c.searchIx.mu.Unlock()
+			useRanked := current && deferredLocal && cand != nil && !unfiltered && !localLibrary &&
+				!core.ScopedSearch(ctx) && sq.yearless == nil && !tmdbConfigured &&
+				c.tail.cur.Load() == nil && len(c.sourceSearches(wantMovie, wantTV)) == 0
+			var names func(core.Title) TitleNameRank
+			if useRanked {
+				names = matchName
+			}
+			candidateWindow := limit
+			keys, indexScores, exactNames, requiresTitleRows := c.searchKeyRanks(sq, wantMovie, wantTV, candidateWindow,
+				localLibrary || core.ScopedSearch(ctx), names)
+			scores, exact = indexScores, exactNames
 			doneLexicon()
-			local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
-		} else {
+			if useRanked && !requiresTitleRows {
+				local, err = c.readRankedRoots(ctx, query, keys, scores, exact, limit)
+				rankedRoots = err == nil && c.writeGen.Load() == generation && c.tail.cur.Load() == nil &&
+					!c.TMDBConfigured() && len(c.sourceSearches(wantMovie, wantTV)) == 0
+				if rankedRoots {
+					for _, item := range local {
+						scores[item.Key] = item.SearchScore
+					}
+				}
+			}
+			if !rankedRoots {
+				if useRanked {
+					keys = keys[:min(len(keys), candidateWindow)]
+				}
+				local, err = c.searchCandidateRows(ctx, keys, skipRelease, cand != nil)
+			}
+		}
+		if ix == nil || (err == nil && len(local) == 0 && year > 0) {
+			// A year retry must still find an admitted title when the
+			// popularity-ranked lexicon cut held only future titles.
 			var roots []string
 			if wantMovie {
 				roots = append(roots, "'movie'")
@@ -755,6 +790,9 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 				localKeys[item.Key] = true
 				partial[item.Key] = true
 			}
+		}
+		if rankedRoots {
+			return finish(out)
 		}
 	}
 	if !scoped && (ix == nil || wantSeason || wantEpisode) {
@@ -861,7 +899,7 @@ func (c *Catalog) searchTitlesOpts(ctx, coldCtx context.Context, query string, t
 	tailAnswered := false
 	if wantMovie || wantTV {
 		doneTail := core.MeasureSearch(ctx, "tail_lexicon")
-		hits, scores := c.searchTail(sq, wantMovie, wantTV, max(limit*3, 30))
+		hits, scores := c.searchTail(sq, wantMovie, wantTV, limit)
 		doneTail()
 		tail := make([]core.Title, 0, len(hits))
 		for _, e := range hits {
@@ -1150,6 +1188,13 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 			gateWhere = " AND " + gc
 			gateArgs = ga
 		}
+		if year > 0 {
+			// Both literal root legs must discard unreleased titles
+			// before they pick their preferred-year/popularity prefix.
+			release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+			gateWhere += " AND " + release
+			gateArgs = append(gateArgs, releaseArgs...)
+		}
 	}
 	var q string
 	var args []any
@@ -1191,18 +1236,29 @@ func (c *Catalog) searchLiteral(ctx context.Context, query, types string, year, 
 		args = append(args, gateArgs...)
 		args = append(args, year, year, n)
 	}
+	generation := c.writeGen.Load()
 	if deferFacts {
-		return c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
+		titles, err := c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
+		if err == nil && !unfiltered && gateWhere != "" {
+			c.rememberSearchShowEvidence(ctx, generation, titles)
+		}
+		return titles, err
 	}
 	if unfiltered {
 		return c.queryTitlesUnfiltered(ctx, q, args...)
 	}
-	if core.SearchSummaryFacts(ctx) && core.SearchCandidatesFrom(ctx) != nil {
+	if candidate := core.SearchCandidatesFrom(ctx); core.SearchSummaryFacts(ctx) && candidate != nil {
 		// Card and hint searches need episode ancestry and policy facts,
 		// but do not render credits, trailers or alternative titles.
-		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factsVisibility)
+		facts := candidate.Facts | c.viewerPolicyFacts(ctx) | c.policyFacts(c.visibilityFor(ctx))
+		// Inherited episode policy uses the child's keywords when present.
+		ctx = context.WithValue(ctx, listDisplayFactsKey{}, factSet(facts|core.FactKeywords))
 	}
-	return c.queryTitlesRows(ctx, false, partial, q, args...)
+	titles, err := c.queryTitlesRows(ctx, false, partial, q, args...)
+	if err == nil && gateWhere != "" {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
+	}
+	return titles, err
 }
 
 // Intersect individual trigrams because upgraded SQLite indexes may use
@@ -1633,7 +1689,7 @@ func (c *Catalog) fetchSimilar(ctx context.Context, key core.RatingKey) ([]core.
 		recErr = c.saveDetailList(ctx, "recommendations", int64(key), "", recs)
 	}
 	if simErr != nil || recErr != nil {
-		c.noteRefreshMiss("similar:" + key.String())
+		c.noteRefreshMiss("similar:"+key.String(), errors.Join(simErr, recErr))
 		if simErr != nil && recErr != nil {
 			return nil, errors.Join(simErr, recErr)
 		}
@@ -2083,16 +2139,25 @@ func (c *Catalog) searchCandidateRows(ctx context.Context, keys []core.RatingKey
 	if memoRatings {
 		columns += ", " + storedEnforcementSQL("catalog_titles")
 	}
-	q := `SELECT ` + columns + ` FROM catalog_titles WHERE ` + filter + ` AND ` + searchWithoutAlias("catalog_titles.key")
+	q := `SELECT ` + columns + ` FROM catalog_titles WHERE ` + filter + ` AND adult=0 AND ` + searchWithoutAlias("catalog_titles.key")
 	if !unfiltered {
+		// This projection reads raw title rows, before home release facts
+		// are hydrated. Match the raw release check in querySearchRows.
+		release, releaseArgs := c.searchRootReleaseSQL("catalog_titles")
+		q += " AND " + release
+		args = append(args, releaseArgs...)
 		if gc, ga := c.searchGateConds(ctx, "catalog_titles"); gc != "" {
 			q += " AND " + gc
 			args = append(args, ga...)
 		}
 	}
+	generation := c.writeGen.Load()
 	titles, err := c.querySearchRows(ctx, unfiltered, partial, memoRatings, q, args...)
 	if err != nil {
 		return nil, err
+	}
+	if !unfiltered {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
 	}
 	byKey := make(map[core.RatingKey]core.Title, len(titles))
 	for _, t := range titles {
@@ -2172,6 +2237,7 @@ func (c *Catalog) searchCandidates(ctx context.Context, keys []core.RatingKey, u
 			args = append(args, ga...)
 		}
 	}
+	generation := c.writeGen.Load()
 	var titles []core.Title
 	var err error
 	if unfiltered {
@@ -2181,6 +2247,9 @@ func (c *Catalog) searchCandidates(ctx context.Context, keys []core.RatingKey, u
 	}
 	if err != nil {
 		return nil, err
+	}
+	if !unfiltered {
+		c.rememberSearchShowEvidence(ctx, generation, titles)
 	}
 	sort.SliceStable(titles, func(i, j int) bool { return at[titles[i].Key] < at[titles[j].Key] })
 	return titles, nil

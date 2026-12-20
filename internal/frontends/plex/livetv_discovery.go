@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -321,6 +323,40 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 
 func (s *Server) liveDiscoveryItems(r *http.Request, id string, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
 	viewer := FromContext(r.Context()).User
+	if id != "all" {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVGuideShelfReader); ok {
+			now := s.now()
+			from, until := now, now.Add(26*time.Hour)
+			if id == "tonight" {
+				from = time.Date(now.Year(), now.Month(), now.Day(), 18, 0, 0, 0, now.Location())
+				if !now.Before(from.Add(8 * time.Hour)) {
+					from = from.AddDate(0, 0, 1)
+				}
+				until = from.Add(8 * time.Hour)
+			} else if encoded, ok := strings.CutPrefix(id, "genre-"); ok {
+				raw, err := base64.RawURLEncoding.DecodeString(encoded)
+				if err != nil {
+					return nil, nil, frontend.ErrNotFound
+				}
+				id = string(raw)
+			}
+			items, channels, err := reader.GuideShelf(r.Context(), viewer, from, until, id, limit)
+			byID := make(map[string]frontend.LiveTVChannel, len(channels))
+			for _, ch := range channels {
+				byID[ch.ID] = ch
+			}
+			return items, byID, err
+		}
+	}
+	if id == "all" && buildingHomeScreen(r.Context()) {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler); ok {
+			items, channels, err := s.liveDiscoverySample(r, reader, s.now(), limit)
+			if err != nil {
+				responseexpiry.Note(r.Context(), s.now())
+			}
+			return items, channels, err
+		}
+	}
 	snapshot := s.liveDiscoverySnapshot(r.Context(), viewer)
 	items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, id, limit)
 	if id != "all" {

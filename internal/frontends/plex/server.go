@@ -127,6 +127,8 @@ type hostServices struct {
 // Server is the PMS API handler. It is an http.Handler; call Close on
 // shutdown to stop background work and notification streams.
 type Server struct {
+	titlePages          titlePageLookups
+	detailBursts        frontend.DetailBurstTracker
 	liveFavoriteJobs    *bgQueue
 	liveFavoriteRefresh sync.Map
 	watchFallbackMu     sync.Mutex
@@ -149,13 +151,15 @@ type Server struct {
 	pluginShelvesClosed bool
 	pluginShelfLastGood pluginShelfSnapshots
 
-	activityMu      sync.Mutex
-	activities      map[string]recordedActivity
-	hubCandidates   flight.Group[hubCandidateKey, []hubSpec]
-	emittedHubMu    sync.Mutex
-	emittedHubs     map[string]emittedHub
-	emittedHubBytes int
-	hubPresentation map[string]presentedHub
+	activityMu            sync.Mutex
+	activities            map[string]recordedActivity
+	hubCandidates         flight.Group[hubCandidateKey, hubCandidateResult]
+	emittedHubMu          sync.Mutex
+	emittedHubs           map[string]emittedHub
+	emittedHubBytes       int
+	emittedHubSerial      uint64
+	hubPresentation       map[string]presentedHub
+	relatedRenderWarnings sync.Map
 
 	historyMu         sync.Mutex
 	historyBoundaries map[historyBoundaryKey]historyBoundary
@@ -169,13 +173,13 @@ type Server struct {
 	plexEncoderMu     sync.RWMutex
 	plexEncoder       SegmentedEncoder
 	homeSharedMu      sync.Mutex
-	homeShared        map[string]*homeSharedEntry
 	hubCandidateCache *lru.Cache[hubCandidateKey, hubCandidateSnapshot]
 	shelfRefMu        sync.Mutex
 	shelfRefs         map[string]shelfRef
 	shelfRefRebuilt   time.Time
 	shelfRebuild      chan struct{}
 	guidResolveMu     sync.Mutex
+	guidResolveClosed bool
 	liveLogoKeyOnce   sync.Once
 	liveLogoKey       []byte
 	publishedLogos    publishedLiveLogoIndex
@@ -730,8 +734,6 @@ func (s *Server) attachExperienceLocked(exp frontend.Experience, curSvc *hostSer
 		if _, hasRev, _ := exp.HomeRevision(s.ctx, nil); hasRev {
 			hc := newHomeCache()
 			s.homePtr.Store(hc)
-			s.wg.Add(1)
-			go s.homeRefresher()
 		}
 	}
 	secs := s.buildSections()
@@ -743,6 +745,14 @@ func (s *Server) policy() frontend.AccessPolicy {
 		return nil
 	}
 	return s.getHost().ViewerPolicy
+}
+
+func (s *Server) listingPolicy() frontend.ListingPolicy {
+	if s == nil {
+		return nil
+	}
+	policy, _ := s.getHost().ViewerPolicy.(frontend.ListingPolicy)
+	return policy
 }
 
 func (s *Server) listUsers(ctx context.Context) ([]frontend.User, error) {
@@ -915,6 +925,9 @@ func (s *Server) Done() <-chan struct{} { return s.ctx.Done() }
 // Close stops background goroutines and disconnects notification clients.
 func (s *Server) Close() error {
 	s.once.Do(func() {
+		s.titlePages.mu.Lock()
+		s.titlePages.closed = true
+		s.titlePages.mu.Unlock()
 		s.unauthorized.Swap(nil).Close()
 		s.subtitleAdmissionMu.Lock()
 		s.subtitleAdmissionClosed = true
@@ -929,10 +942,10 @@ func (s *Server) Close() error {
 			home.closing = true
 			home.mu.Unlock()
 		}
+		s.guidResolveMu.Lock()
+		s.guidResolveClosed = true
+		s.guidResolveMu.Unlock()
 		s.pauseDownloads(true)
-		if home != nil {
-			home.work.Wait()
-		}
 		s.liveDiscovery.mu.Lock()
 		s.liveDiscovery.closed = true
 		if s.liveDiscovery.idleTimer != nil {

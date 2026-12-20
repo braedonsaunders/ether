@@ -46,22 +46,22 @@ type Source struct {
 	LiveTV               interface {
 		PermittedChannels(context.Context, *core.User, []string) (map[string]livetv.Channel, error)
 	}
-	Discovery             *frontend.DiscoveryFeatures
-	Images                frontend.ArtworkImageCache
-	ImageURL              core.ImageURLFunc
-	Palettes              *PaletteCache
-	Now                   func() time.Time
-	DefaultLanguage       func() string
-	Variants              func(*core.Title, string) (*frontend.ArtworkImages, bool)
-	CachedVariants        func(*core.Title, string) (*frontend.ArtworkImages, bool)
-	PrepareSchedulePolicy func(context.Context, *core.User, []core.Title) context.Context
-	Metadata              func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
-	meta                  *MetadataQueue
-	VirtualSeason         func(context.Context, *core.User, core.RatingKey) (*core.Title, error)
-	PluginItem            func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, []frontend.Image, error)
-	PersonalItem          func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, error)
-	PersonalPoster        func(context.Context, *core.User, int64) ([]byte, string, error)
-	LibraryLiveThumb      func(context.Context, *core.Viewer, string, string) (string, error)
+	Discovery          *frontend.DiscoveryFeatures
+	Images             frontend.ArtworkImageCache
+	ImageURL           core.ImageURLFunc
+	Palettes           *PaletteCache
+	Now                func() time.Time
+	DefaultLanguage    func() string
+	Variants           func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	CachedVariants     func(*core.Title, string) (*frontend.ArtworkImages, bool)
+	PrepareTitlePolicy func(context.Context, *core.User, []core.Title) context.Context
+	Metadata           func(context.Context, frontend.ArtworkRequest, frontend.Image) frontend.Image
+	meta               *MetadataQueue
+	VirtualSeason      func(context.Context, *core.User, core.RatingKey) (*core.Title, error)
+	PluginItem         func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, []frontend.Image, error)
+	PersonalItem       func(context.Context, *core.User, core.Device, core.RatingKey) (*core.Title, error)
+	PersonalPoster     func(context.Context, *core.User, int64) ([]byte, string, error)
+	LibraryLiveThumb   func(context.Context, *core.Viewer, string, string) (string, error)
 	// PluginImage authorizes a plugin-named image (frontend.PluginImagePrefix)
 	// for viewer and returns the upstream URL to fetch.
 	PluginImage       func(context.Context, *core.Viewer, string, string) (string, error)
@@ -189,6 +189,7 @@ type frontendArtworkEntry struct {
 	element, personKind, personID string
 	subject                       string
 	discoveryKind                 string
+	discoveryContext              context.Context
 	discovery                     bool
 	remotePath                    string
 	pluginLibrary                 core.LibraryID
@@ -281,6 +282,10 @@ func (a Source) ChannelImage(viewer *core.Viewer, channel livetv.Channel) fronte
 }
 
 func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]frontendArtworkEntry, bool, error) {
+	return a.entriesForPageViewer(ctx, req, nil)
+}
+
+func (a Source) entriesForPageViewer(ctx context.Context, req frontend.ArtworkRequest, pageViewer *core.User) ([]frontendArtworkEntry, bool, error) {
 	if req.Viewer != nil && (req.Item.IsHomeNetwork() || frontend.CollectionCardArtwork(ctx) && req.Item.Kind() == core.KindSmart) {
 		return a.collectionCardEntries(ctx, req)
 	}
@@ -293,7 +298,9 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 		return nil, false, core.ErrUnauthorized
 	}
 	s := a
-	if policy, ok := s.Visibility.Policy.(core.UserPolicySource); ok {
+	if pageViewer != nil {
+		req.Viewer = pageViewer
+	} else if policy, ok := s.Visibility.Policy.(core.UserPolicySource); ok {
 		viewer := policy.UserPolicy(req.Viewer)
 		if viewer == nil || viewer.ID != req.Viewer.ID {
 			return nil, false, core.ErrUnauthorized
@@ -425,12 +432,15 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 	var selected frontend.DiscoveryArtworkSelection
 	if title != nil && virtualSeason == nil && s.Discovery != nil {
 		allowed := false
-		if frontend.CalendarArtwork(ctx) {
+		if frontend.CalendarArtwork(ctx) || pageViewer != nil && s.PrepareTitlePolicy != nil {
 			allowed = frontend.ScheduledTitleAllowed(ctx, s.Visibility.Policy, req.Viewer, title)
 		} else {
 			allowed = experience.TitleAllowed(s.Visibility.Policy, req.Viewer, title)
 		}
 		if allowed {
+			if pageViewer == nil {
+				ctx = s.Discovery.WithArtworkCredits(ctx, title)
+			}
 			selected = s.Discovery.SelectArtwork(ctx, req.Viewer, title, req.Device.Language)
 		}
 	}
@@ -543,7 +553,9 @@ func (a Source) entries(ctx context.Context, req frontend.ArtworkRequest) ([]fro
 			kind = "logo"
 		}
 		if version != "" {
-			add(item.kind, discoveryIdentity(req.Item, version, kind, req.Device.Language), frontendArtworkEntry{discovery: true, discoveryKind: kind})
+			add(item.kind, discoveryIdentity(req.Item, version, kind, req.Device.Language), frontendArtworkEntry{
+				discovery: true, discoveryKind: kind, discoveryContext: ctx,
+			})
 			continue
 		}
 		if (err != nil || path == "" || frontend.CalendarArtwork(ctx) && !validRemoteArtwork(path)) && !generated {
@@ -841,8 +853,21 @@ func (a Source) pluginEntries(ctx context.Context, req frontend.ArtworkRequest) 
 			path = raw.Path
 		}
 		if path == "" {
-			deferredGenerated = append(deferredGenerated, item.kind)
-			continue
+			// Some music sources supply their only image as a backdrop.
+			// Plex also needs that image as a selectable poster candidate.
+			if item.kind != frontend.ImagePoster || !req.PluginNetwork ||
+				title.MediaClass != core.MediaClassMusic && title.MediaRole != core.MediaRoleArtist &&
+					title.MediaRole != core.MediaRoleAlbum && title.MediaRole != core.MediaRoleTrack {
+				deferredGenerated = append(deferredGenerated, item.kind)
+				continue
+			}
+			raw = byKind[frontend.ImageBackdrop]
+			path = firstNonEmptyPath(raw.Path, title.BackdropPath)
+			if path == "" {
+				// Only fall back to a generated image when no real art exists.
+				deferredGenerated = append(deferredGenerated, item.kind)
+				continue
+			}
 		}
 		emittedPrimary[item.kind] = path
 		if item.kind == frontend.ImagePoster {
@@ -987,8 +1012,9 @@ func (a Source) ListPage(ctx context.Context, viewer *core.Viewer, device core.D
 			catalogTitles = append(catalogTitles, titles[i])
 		}
 	}
-	if frontend.CalendarArtwork(ctx) && a.PrepareSchedulePolicy != nil {
-		ctx = a.PrepareSchedulePolicy(ctx, viewer, catalogTitles)
+	// The evidence is bound to the viewer instance used by the point policy.
+	if a.PrepareTitlePolicy != nil && (frontend.CalendarArtwork(ctx) || a.Discovery != nil) {
+		ctx = a.PrepareTitlePolicy(ctx, pageViewer, catalogTitles)
 	}
 
 	ctx = a.WithOwnerArtworkPage(ctx, catalogTitles)
@@ -1038,7 +1064,7 @@ func (a Source) ListPage(ctx context.Context, viewer *core.Viewer, device core.D
 	var lookups []artworkMetadataLookup
 	for i := range titles {
 		req := frontend.ArtworkRequest{Viewer: viewer, Device: device, Item: titles[i].Key}
-		entries, _, err := a.entries(frontend.WithArtworkTitle(ctx, &titles[i]), req)
+		entries, _, err := a.entriesForPageViewer(frontend.WithArtworkTitle(ctx, &titles[i]), req, pageViewer)
 		if errors.Is(err, core.ErrNotFound) {
 			continue
 		}

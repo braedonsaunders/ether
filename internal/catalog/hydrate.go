@@ -4,11 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -23,17 +24,15 @@ const (
 	hydrateBudget = 45 * time.Second
 )
 
-// errHydrating means a refresh is still running (or could not start because
-// hydrateLimit refreshes already are); the caller serves what it has. A
-// title with nothing stored yet is not available to this read, so the error
-// is a not-found: pages skip the title instead of failing, and the fetch
-// carries on so the next read has it.
-var errHydrating = fmt.Errorf("%w: metadata refresh in progress", core.ErrNotFound)
+// errHydrating covers both a running refresh and an unavailable refresh slot.
+var errHydrating = fmt.Errorf("%w: metadata refresh incomplete", core.ErrNotAvailable)
 
 type hydration struct {
-	done chan struct{}
-	val  any
-	err  error
+	done        chan struct{}
+	published   chan struct{}
+	publishOnce sync.Once
+	val         any
+	err         error
 }
 
 // hydrate runs fetch for refreshKey detached from ctx's cancellation (it keeps
@@ -65,82 +64,226 @@ func (c *Catalog) hydrateValue(ctx context.Context, refreshKey string, wait time
 	if h == nil || wait <= 0 {
 		return nil, errHydrating
 	}
+	strict := scheduleRefresh(ctx)
+	published := h.published
+	// Cold readers use waitForPublication to return at the primary commit.
+	// Let ordinary show reads finish the flight within their short budget so
+	// a later refresh does not join a flight that has already published.
+	if strict || strings.HasPrefix(refreshKey, "show:") {
+		published = nil
+	}
 	select {
+	case <-published:
+		return nil, nil
 	case <-h.done:
+		if !strict && h.isPublished() {
+			return nil, nil
+		}
 		return h.val, h.err
 	case <-deadline:
+		if !strict && h.isPublished() {
+			return nil, nil
+		}
 		return nil, errHydrating
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 }
 
+// waitForPublication joins the flight without spending a browse allowance.
+func (c *Catalog) waitForPublication(ctx context.Context, refreshKey string, fetch func(context.Context) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return core.DuringPublicationWait(ctx, func() error {
+		wait, cancel := context.WithTimeout(ctx, core.ColdPublicationWait(ctx))
+		defer cancel()
+		h := c.startHydration(wait, refreshKey, true, nil, func(bg context.Context) (any, error) {
+			return nil, fetch(bg)
+		})
+		if h == nil {
+			return coldPublicationError(wait.Err())
+		}
+		return waitForHydration(wait, h)
+	})
+}
+
+// A required canonical TV read waits for the committed snapshot or caller
+// cancellation. The same finite set of slots also serves background reads.
+func (c *Catalog) waitForTVPublication(ctx context.Context, refreshKey string, fetch func(context.Context) error) error {
+	return core.DuringPublicationWait(ctx, func() error {
+		h := c.startHydration(ctx, refreshKey, true, nil, func(bg context.Context) (any, error) {
+			return nil, fetch(bg)
+		})
+		if h == nil {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			if c.hydrationHold.held.Load() {
+				return errHydrating
+			}
+			return context.Canceled
+		}
+		err := waitForHydration(ctx, h)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	})
+}
+
+// A waiter deadline is pending only while the requested job still owns work.
+func waitForHydration(ctx context.Context, h *hydration) error {
+	select {
+	case <-h.published:
+		return nil
+	case <-h.done:
+	case <-ctx.Done():
+		if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return ctx.Err()
+		}
+		if h.isPublished() {
+			return nil
+		}
+		select {
+		case <-h.done:
+		default:
+			return fmt.Errorf("%w: %w", core.ErrDetailPending, ctx.Err())
+		}
+	}
+	if h.isPublished() {
+		return nil
+	}
+	return h.err
+}
+
+func coldPublicationError(err error) error {
+	switch {
+	case err == nil:
+		return core.ErrNotAvailable
+	case errors.Is(err, core.ErrDetailPending), errors.Is(err, core.ErrNotFound), errors.Is(err, context.Canceled), errors.Is(err, core.ErrNotAvailable):
+		return err
+	default:
+		return fmt.Errorf("%w: %w", core.ErrNotAvailable, err)
+	}
+}
+
+func (h *hydration) isPublished() bool {
+	if h == nil {
+		return false
+	}
+	select {
+	case <-h.published:
+		return true
+	default:
+		return false
+	}
+}
+
+type hydrationPublicationKey struct{}
+
+// signalHydrationPublication releases explicit readers as soon as the
+// requested snapshot commits, even if optional writes remain in flight.
+func signalHydrationPublication(ctx context.Context) {
+	if h, ok := ctx.Value(hydrationPublicationKey{}).(*hydration); ok {
+		h.publishOnce.Do(func() { close(h.published) })
+	}
+}
+
 // startHydration joins the running refresh of refreshKey or starts one in a
 // free slot. It returns nil when no slot came free in time.
 func (c *Catalog) startHydration(ctx context.Context, refreshKey string, block bool, deadline <-chan time.Time, fetch func(context.Context) (any, error)) *hydration {
-	c.hydrateMu.Lock()
-	if h := c.hydrating[refreshKey]; h != nil {
-		c.hydrateMu.Unlock()
-		return h
+	if c.hydrationRefused(refreshKey) {
+		return nil
 	}
-	c.hydrateMu.Unlock()
-	if block {
+	c.hydrateMu.Lock()
+	for {
+		if h := c.hydrating[refreshKey]; h != nil {
+			c.hydrateMu.Unlock()
+			return h
+		}
+		if len(c.hydrating) < hydrateLimit {
+			break
+		}
+		if !block {
+			c.hydrateMu.Unlock()
+			return nil
+		}
+		if c.hydrationChanged == nil {
+			c.hydrationChanged = make(chan struct{})
+		}
+		changed := c.hydrationChanged
+		c.hydrateMu.Unlock()
 		select {
-		case c.hydrateSlots <- struct{}{}:
+		case <-changed:
+			c.hydrateMu.Lock()
 		case <-deadline:
 			return nil
 		case <-ctx.Done():
 			return nil
 		}
-	} else {
-		select {
-		case c.hydrateSlots <- struct{}{}:
-		default:
-			return nil
-		}
 	}
-	c.hydrateMu.Lock()
-	if h := c.hydrating[refreshKey]; h != nil {
-		// Started by another reader while this one waited for a slot.
+	if ctx.Err() != nil || !c.beginBackground() {
 		c.hydrateMu.Unlock()
-		<-c.hydrateSlots
-		return h
-	}
-	if !c.beginBackground() {
-		c.hydrateMu.Unlock()
-		<-c.hydrateSlots
 		return nil
 	}
 	if c.hydrating == nil {
 		c.hydrating = make(map[string]*hydration)
 	}
-	h := &hydration{done: make(chan struct{})}
+	h := &hydration{done: make(chan struct{}), published: make(chan struct{})}
 	c.hydrating[refreshKey] = h
+	c.signalHydrationChangeLocked()
 	c.hydrateMu.Unlock()
 	bg := context.WithoutCancel(ctx)
 	if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); deferred {
 		bg = ctx
 	}
+	bg = core.WithoutPublicationWaitScope(bg)
 	if !block || noReadWait(ctx) {
 		// Publish through the background hydration worker even when an
 		// explicit cold page waits briefly for its first stored snapshot.
 		bg = store.WithoutCatalogueRead(store.DetachQueryStats(bg))
 	}
-	bg, cancel := context.WithTimeout(bg, hydrateBudget)
+	var cancel context.CancelFunc
+	canonicalTV := strings.HasPrefix(refreshKey, "show:") ||
+		(strings.HasPrefix(refreshKey, "season:") && !strings.HasSuffix(refreshKey, ":credits"))
+	if canonicalTV {
+		// A required reader can join any TV flight, even one admitted by
+		// a browse. Keep its publication alive until completion or shutdown.
+		bg, cancel = c.publicationLifecycleContext(ctx)
+		bg = context.WithValue(bg, hydrationPublicationKey{}, h)
+	} else if strings.HasPrefix(refreshKey, "order-manifest:") || strings.HasPrefix(refreshKey, "order-season:") {
+		bg, cancel = c.publicationContext(ctx)
+		bg = context.WithValue(bg, hydrationPublicationKey{}, h)
+	} else {
+		bg, cancel = context.WithTimeout(bg, hydrateBudget)
+	}
+	if !block || noReadWait(ctx) {
+		// Nobody waits for this refresh, so its catalogue writes take their
+		// turn behind every writer a request or a playback is waiting on.
+		bg = store.WithSQLiteBackgroundWriter(store.WithBackgroundDB(bg))
+	}
 	go func() {
 		defer c.background.Done()
 		defer cancel()
 		h.val, h.err = fetch(bg)
-		if h.err != nil && !errors.Is(bg.Err(), context.DeadlineExceeded) {
-			c.noteRefreshMiss(refreshKey)
+		if h.err != nil && bg.Err() == nil && !h.isPublished() && !errors.Is(h.err, core.ErrDetailPending) {
+			c.noteRefreshMiss(refreshKey, h.err)
 		}
 		c.hydrateMu.Lock()
 		delete(c.hydrating, refreshKey)
-		c.hydrateMu.Unlock()
-		<-c.hydrateSlots
 		close(h.done)
+		c.signalHydrationChangeLocked()
+		c.hydrateMu.Unlock()
 	}()
 	return h
+}
+
+func (c *Catalog) signalHydrationChangeLocked() {
+	if c.hydrationChanged != nil {
+		close(c.hydrationChanged)
+		c.hydrationChanged = nil
+	}
 }
 
 // waitBudget is what is left of one request's time to wait on TMDB.
@@ -165,35 +308,60 @@ func (c *Catalog) refreshing(refreshKey string) bool {
 	return c.hydrating[refreshKey] != nil
 }
 
-// waitColdSeasonLoad lets several page opens share one season queue. The
-// caller stops waiting at its deadline, while the queue gets up to one
-// hydration budget beyond it to finish the seasons that were requested.
-func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, load func(context.Context) error) error {
+// A failed show refresh or discovery can leave a usable but incomplete
+// season mirror. Its readers can serve that mirror during the cooldown.
+func (c *Catalog) showPublicationFailed(showID int64) bool {
+	if c.refreshMissed(showRefreshKey(showID)) {
+		return true
+	}
+	c.hydrateMu.Lock()
+	defer c.hydrateMu.Unlock()
+	failure := c.seasonLoaded[showID]
+	return failure.err != nil && c.now().Sub(failure.at) < refreshMissTTL
+}
+
+// waitColdSeasonLoad shares an explicitly requested episode fill. A viewer
+// can leave while the admitted queue finishes for the next viewer.
+func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, joinDiscovery bool, load func(context.Context) error) (joinedDiscovery bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	c.hydrateMu.Lock()
 	job := c.coldSeasonLoads[showID]
 	if job == nil {
-		if err := ctx.Err(); err != nil {
+		job = c.seasonLoading[showID]
+		joinedDiscovery = job != nil
+		if joinedDiscovery && !joinDiscovery {
 			c.hydrateMu.Unlock()
-			return err
+			return false, core.ErrNotAvailable
+		}
+		if job == nil {
+			if result := c.seasonLoaded[showID]; result.err != nil && c.now().Sub(result.at) < refreshMissTTL {
+				c.hydrateMu.Unlock()
+				return false, result.err
+			}
+		}
+	}
+	if job == nil {
+		if len(c.coldSeasonLoads) >= 2 {
+			c.hydrateMu.Unlock()
+			return false, core.ErrNotAvailable
 		}
 		if !c.beginBackground() {
 			c.hydrateMu.Unlock()
-			return core.ErrDetailPending
+			return false, context.Canceled
 		}
 		if c.coldSeasonLoads == nil {
 			c.coldSeasonLoads = make(map[int64]*hydration)
 		}
 		job = &hydration{done: make(chan struct{})}
 		c.coldSeasonLoads[showID] = job
-		budget := hydrateBudget
-		if deadline, ok := ctx.Deadline(); ok {
-			budget += min(hydrateBudget, max(0, time.Until(deadline)))
+		loadCtx := ctx
+		if core.ColdPublicationWait(ctx) <= 0 || noReadWait(ctx) {
+			loadCtx = store.WithBackgroundDB(ctx)
 		}
-		// The request's provider allowance bounds the caller's wait. The
-		// admitted job has its own deadline and must finish queued seasons
-		// even after parallel fetches have spent the caller's allowance.
-		bg := context.WithValue(context.WithoutCancel(ctx), waitBudgetKey{}, struct{}{})
-		worker, cancel := context.WithTimeout(bg, budget)
+		worker, cancel := c.publicationLifecycleContext(loadCtx)
+		worker = context.WithValue(worker, waitBudgetKey{}, struct{}{})
 		go func() {
 			defer c.background.Done()
 			defer cancel()
@@ -205,19 +373,43 @@ func (c *Catalog) waitColdSeasonLoad(ctx context.Context, showID int64, load fun
 		}()
 	}
 	c.hydrateMu.Unlock()
-	if budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget); ok {
-		wait, cancel := context.WithTimeout(ctx, time.Duration(budget.remaining.Load()))
-		defer cancel()
-		start := time.Now()
-		defer func() { budget.remaining.Add(-int64(time.Since(start))) }()
-		ctx = wait
+	if core.ColdPublicationWait(ctx) <= 0 {
+		select {
+		case <-job.done:
+			return joinedDiscovery, job.err
+		default:
+			return joinedDiscovery, core.ErrDetailPending
+		}
+	}
+	err = core.DuringPublicationWait(ctx, func() error {
+		select {
+		case <-job.done:
+			return job.err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	return joinedDiscovery, err
+}
+
+func waitSeasonLoad(ctx context.Context, job *hydration) error {
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	select {
-	case <-ctx.Done():
-		return ctx.Err()
 	case <-job.done:
 		return job.err
+	default:
 	}
+	return core.DuringPublicationWait(ctx, func() error {
+		wait, cancel := context.WithTimeout(ctx, core.ColdPublicationWait(ctx))
+		defer cancel()
+		err := waitForHydration(wait, job)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	})
 }
 
 // WaitRefreshes blocks until no metadata refresh started by a read is still
@@ -233,9 +425,15 @@ func (c *Catalog) waitHydrations() {
 			break
 		}
 		var seasonDone chan struct{}
-		for _, done := range c.seasonLoading {
-			seasonDone = done
+		for _, job := range c.seasonLoading {
+			seasonDone = job.done
 			break
+		}
+		if seasonDone == nil {
+			for _, job := range c.orderedSeasonLoads {
+				seasonDone = job.done
+				break
+			}
 		}
 		if h == nil {
 			for _, job := range c.coldSeasonLoads {
@@ -259,7 +457,7 @@ func (c *Catalog) waitHydrations() {
 func (c *Catalog) BackgroundBusy() int {
 	c.hydrateMu.Lock()
 	defer c.hydrateMu.Unlock()
-	return len(c.hydrating) + len(c.seasonLoading) + len(c.coldSeasonLoads)
+	return len(c.hydrating) + len(c.seasonLoading) + len(c.coldSeasonLoads) + len(c.orderedSeasonLoads)
 }
 
 // noReadWait reports an explicit local-response policy. Hydrations may still
@@ -273,39 +471,59 @@ func noReadWait(ctx context.Context) bool {
 // Orchestrators use their own small, on-demand allowance: holding a hydration
 // slot while waiting for child hydrations can exhaust every slot and deadlock
 // discovery. No queue accumulates behind these two jobs; later reads can retry.
-func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []core.Title) {
+func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []core.Title) (bool, error) {
 	if !c.TMDBConfigured() {
-		return
+		return false, core.ErrNotAvailable
 	}
 	c.hydrateMu.Lock()
-	if c.seasonLoading[showID] != nil || c.coldSeasonLoads[showID] != nil || len(c.seasonLoading) >= 2 || c.now().Sub(c.seasonLoaded[showID]) < time.Minute {
+	if c.seasonLoading[showID] != nil || c.coldSeasonLoads[showID] != nil {
 		c.hydrateMu.Unlock()
-		return
+		return true, nil
 	}
-	if !c.beginBackground() {
+	if result, ok := c.seasonLoaded[showID]; ok && c.now().Sub(result.at) < refreshMissTTL {
 		c.hydrateMu.Unlock()
-		return
+		return false, result.err
+	}
+	if len(c.seasonLoading) >= 2 || ctx.Err() != nil || !c.beginBackground() {
+		c.hydrateMu.Unlock()
+		return false, core.ErrNotAvailable
 	}
 	if c.seasonLoading == nil {
-		c.seasonLoading = make(map[int64]chan struct{})
+		c.seasonLoading = make(map[int64]*hydration)
 	}
-	done := make(chan struct{})
-	c.seasonLoading[showID] = done
+	job := &hydration{done: make(chan struct{})}
+	c.seasonLoading[showID] = job
 	c.hydrateMu.Unlock()
-	bg := store.WithoutCatalogueRead(store.DetachQueryStats(reqmemo.With(context.WithoutCancel(ctx))))
-	bg, cancel := context.WithTimeout(bg, hydrateBudget)
+	bg, cancel := c.publicationLifecycleContext(store.WithBackgroundDB(ctx))
 	go func() {
 		defer c.background.Done()
 		defer cancel()
-		worker := context.WithValue(context.WithValue(bg, deferAiredCountsKey{}, true), waitBudgetKey{}, struct{}{})
+		worker := core.WithColdDetail(core.WithCompleteEpisodeList(bg, core.ShowKey(showID)), core.ShowKey(showID))
+		worker = context.WithValue(worker, deferAiredCountsKey{}, true)
+		worker = context.WithValue(worker, waitBudgetKey{}, struct{}{})
 		if len(seasons) == 0 {
-			if _, err := c.ensureShow(worker, showID); err == nil {
+			_, job.err = c.ensureShow(worker, showID)
+			if job.err == nil {
+				// A mirror fallback can return while the show refresh is
+				// publishing its summaries. Wait here in the discovery worker.
+				c.hydrateMu.Lock()
+				flight := c.hydrating[showRefreshKey(showID)]
+				c.hydrateMu.Unlock()
+				if flight != nil {
+					if err := waitForHydration(worker, flight); errors.Is(err, core.ErrDetailPending) {
+						job.err = err
+					}
+				}
+			}
+			if job.err == nil {
 				// Discovery must include undated summaries: their first aired
 				// episode can establish the premiere that makes them listable.
-				seasons, _ = c.scanTitleKeys(worker, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND show_key=? ORDER BY season`, int64(core.ShowKey(showID)))
+				seasons, job.err = c.scanTitleKeys(worker, `SELECT `+titleCols+c.indexedSeasonSummaries()+` AND released_ts<=? ORDER BY season`, int64(core.ShowKey(showID)), c.now().Unix())
 			}
 		}
-		_ = c.loadSeasons(worker, showID, seasons)
+		if job.err == nil {
+			_, _, job.err = c.loadSeasonSet(worker, showID, seasons, false)
+		}
 		// Publish final tallies only once, after the chunked fills. Intermediate
 		// metadata loads must not recount the show after each season/chunk.
 		c.cacheMu.Lock()
@@ -324,11 +542,19 @@ func (c *Catalog) loadSeasonsLater(ctx context.Context, showID int64, seasons []
 		c.PreloadStored(bg, keys)
 		c.hydrateMu.Lock()
 		if c.seasonLoaded == nil || len(c.seasonLoaded) >= 256 {
-			c.seasonLoaded = map[int64]time.Time{}
+			c.seasonLoaded = map[int64]refreshFailure{}
 		}
-		c.seasonLoaded[showID] = c.now()
+		if err := worker.Err(); err != nil {
+			job.err = err
+		}
+		if errors.Is(job.err, core.ErrDetailPending) {
+			delete(c.seasonLoaded, showID)
+		} else {
+			c.seasonLoaded[showID] = refreshFailure{at: c.now(), err: job.err}
+		}
 		delete(c.seasonLoading, showID)
-		close(done)
+		close(job.done)
 		c.hydrateMu.Unlock()
 	}()
+	return true, nil
 }

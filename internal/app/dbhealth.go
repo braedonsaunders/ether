@@ -38,11 +38,31 @@ type databaseHealth struct {
 	// Checks run during maintenance, on demand, or after a restore.
 	Integrity *store.Integrity    `json:"integrity,omitempty"`
 	SQLite    *store.SQLiteHealth `json:"sqlite,omitempty"`
+	// Upgrade is set while an upgrade is finishing after the server started
+	// listening. The server answers every request meanwhile.
+	Upgrade *databaseUpgrade `json:"upgrade,omitempty"`
+}
+
+// databaseUpgrade is how far the part of an upgrade that finishes after the
+// server listens has come: Done of its Steps are complete. Both are zero
+// while only the copy of the database from before the upgrade is written.
+type databaseUpgrade struct {
+	Steps int `json:"steps"`
+	Done  int `json:"done"`
+}
+
+func (a *App) databaseUpgrade() *databaseUpgrade {
+	// The progress is counted in memory; this reads no rows.
+	status := store.UpgradeProgress(context.Background(), a.db)
+	if !status.Pending() {
+		return nil
+	}
+	return &databaseUpgrade{Steps: status.Steps, Done: status.Done}
 }
 
 func (a *App) databaseHealth() databaseHealth {
 	if a.dbAvail == nil {
-		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), SQLite: a.sqliteHealth()}
+		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), SQLite: a.sqliteHealth(), Upgrade: a.databaseUpgrade()}
 		if h.SQLite != nil {
 			h.State, h.Reachable = h.SQLite.State, h.SQLite.State == "ok"
 		}
@@ -51,7 +71,7 @@ func (a *App) databaseHealth() databaseHealth {
 		}
 		return h
 	}
-	h := databaseHealth{Engine: "postgres", Clustered: a.clustered()}
+	h := databaseHealth{Engine: "postgres", Clustered: a.clustered(), Upgrade: a.databaseUpgrade()}
 	av := a.dbAvail.State()
 	h.Reachable, h.LastError = av.Reachable, av.LastError
 	if !av.DownSince.IsZero() {
@@ -99,6 +119,14 @@ func (a *App) sqliteHealth() *store.SQLiteHealth {
 		return nil
 	}
 	h := a.sqliteMonitor.Snapshot()
+	return &h
+}
+
+func (a *App) sqliteLiveness() *store.SQLiteHealth {
+	if a.sqliteMonitor == nil {
+		return nil
+	}
+	h := a.sqliteMonitor.Liveness()
 	return &h
 }
 

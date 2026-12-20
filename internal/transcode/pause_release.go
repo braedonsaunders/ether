@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"errors"
+	"os"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -15,8 +16,8 @@ func (s *Session) releasePausedResources(now time.Time, after time.Duration) {
 	defer s.mu.Unlock()
 	at := s.pausedAt.Load()
 	if at == 0 || now.Sub(time.Unix(0, at)) < after || s.closed || s.stoppedAt.Load() != 0 ||
-		s.liveInput || s.archiveInput || s.proto != core.ProtocolHLS || s.pauseReleased ||
-		s.pendingStart || s.encoder == nil || s.encoder.isSealed() {
+		s.liveInput || s.archiveInput || (s.proto != core.ProtocolHLS && s.proto != core.ProtocolDASH) || s.pauseReleased ||
+		s.pendingStart || s.activitySnapshot(now).busy || s.encoder == nil || s.encoder.isSealed() {
 		return
 	}
 	if !s.encoder.encoding.Load() && s.encoder.runs.Load() == 0 {
@@ -24,6 +25,49 @@ func (s *Session) releasePausedResources(now time.Time, after time.Duration) {
 	}
 	s.releasePausedRunLocked("long player pause")
 	s.log.Info("releasing encoder after long player pause")
+}
+
+// ReleaseAwayResources stops any running encoder and deletes buffered segment
+// files once the shared session layer marks a paused session "away". A later
+// media pull restarts encoding on the same representation via reservePausedRunLocked.
+func (s *Session) ReleaseAwayResources() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.stoppedAt.Load() != 0 || s.liveInput || s.archiveInput ||
+		(s.proto != core.ProtocolHLS && s.proto != core.ProtocolDASH) {
+		return
+	}
+	if !s.pauseReleased && !s.pendingStart && s.mediaReads.Load() == 0 &&
+		s.encoder != nil && !s.encoder.isSealed() &&
+		(s.encoder.encoding.Load() || s.encoder.runs.Load() > 0) {
+		s.releasePausedRunLocked("away player pause")
+		s.log.Info("releasing encoder for away session")
+	}
+	if s.mediaReads.Load() == 0 {
+		s.pruneAwayBuffersLocked()
+	}
+}
+
+func (s *Session) pruneAwayBuffersLocked() {
+	landing := s.velaLanding
+	holdLanding := !landing.until.IsZero() && s.m.now().Before(landing.until)
+	for t, done := range s.done {
+		if s.total == 0 && !s.isDASH() {
+			s.listedLocked(t)
+		}
+		for n := range done {
+			if s.inflightTracks[n][t] > 0 || (holdLanding && t == landing.track && n >= landing.first && n <= landing.last) {
+				continue
+			}
+			if t == 0 && n < replayOpeningCount && s.replayKey != ([32]byte{}) {
+				continue
+			}
+			if err := os.Remove(s.trackSegPath(t, n)); err == nil || errors.Is(err, os.ErrNotExist) {
+				delete(done, n)
+				delete(s.velaAliases, [2]int{t, n})
+			}
+		}
+	}
 }
 
 // A reopened DASH tab can ask for init and a few media segments before
@@ -45,8 +89,8 @@ func (s *Session) releasePausedDASHOpeningLocked() bool {
 func (s *Session) releasePausedRunLocked(reason string) {
 	s.pauseRunLocked()
 	s.resumeAt = -1
-	// A segment already waiting when release begins cannot wake the run.
-	// A player that needs more data retries through the original media URL.
+	// Fence off requests from before the release. Subsequent media demand
+	// restarts on the same representation and media clock.
 	s.movedBy = s.reqSeq + 1
 	s.runSeq++
 	s.stopRunForLocked(reason)

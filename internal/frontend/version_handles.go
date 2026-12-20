@@ -103,6 +103,12 @@ type VersionHandleBatch interface {
 	IssueBatch(context.Context, VersionScope, core.RatingKey, []string) (map[string]string, error)
 }
 
+// AvailableVersionHandles issues the eligible subset of a version menu in
+// one authorization pass. A selector absent from the current menu is omitted.
+type AvailableVersionHandles interface {
+	IssueAvailableVersions(context.Context, VersionScope, RatingKey, []string) (map[string]string, error)
+}
+
 // VersionOfferRecorder associates rendered release facts with the handles
 // issued to this device, so admission can honour the source and track menu.
 type VersionOfferRecorder interface {

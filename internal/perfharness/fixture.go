@@ -65,6 +65,10 @@ func SharedFilmographyFacetID() string {
 
 const sharedFilmographyPerson = 2_100_000_000
 
+// PairedPortraitEpisode is the same aired episode with the same credited
+// portraits in each side of the scale fixture.
+func PairedPortraitEpisode() core.RatingKey { return core.EpisodeKey(1, 1, 1) }
+
 // Rows is the number of catalogue rows the scale produces.
 func (s Scale) Rows() int {
 	opened := s.Shows
@@ -152,6 +156,7 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 	restore, reindex := func() error { return nil }, func() error { return nil }
 	if !live {
 		g.seenEmbyFacets = make(map[string]bool)
+		g.recordSearchWrites = true
 		var err error
 		if restore, err = suspendSelectedTriggers(ctx, db, "tbl_name", fixtureTriggerTables, keepFixtureTrigger); err != nil {
 			return err
@@ -166,6 +171,11 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 	if err := g.titles(s); err != nil {
 		return fmt.Errorf("titles: %w", err)
 	}
+	if s.HasSharedCatalogue() {
+		if err := g.stockPortraitEpisode(); err != nil {
+			return fmt.Errorf("paired episode: %w", err)
+		}
+	}
 	if err := g.ratings(); err != nil {
 		return fmt.Errorf("ratings: %w", err)
 	}
@@ -173,12 +183,16 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 		if err := reindex(); err != nil {
 			return fmt.Errorf("indexes: %w", err)
 		}
-		if err := rebuildDerived(ctx, db, now, g.embyFacetRefs); err != nil {
+		if err := rebuildDerived(ctx, db, now, g.embyFacetRefs, postgresStaging); err != nil {
 			return fmt.Errorf("rebuild: %w", err)
 		}
 		if err := restore(); err != nil {
 			return err
 		}
+		if err := catalog.BackfillSQLiteStoredSearch(ctx, db, g.searchWrites); err != nil {
+			return fmt.Errorf("stored search index: %w", err)
+		}
+		g.recordSearchWrites, g.searchWrites = false, nil
 	}
 	if err := g.fixtureViewers(s); err != nil {
 		return fmt.Errorf("viewers: %w", err)
@@ -198,7 +212,7 @@ func generate(ctx context.Context, db *sql.DB, s Scale, now time.Time, live, pos
 // rebuildDerived rebuilds, from the stored rows, every table and column the
 // suspended triggers keep; TestGenerateMatchesLiveTriggers proves the
 // result is what the triggers write.
-func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRefs []string) error {
+func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRefs []string, postgresStaging bool) error {
 	// The live trigger uses SQLite's clock. Apply the fixture's requested
 	// cutoff when it gives a different date.
 	if _, err := db.ExecContext(ctx, `UPDATE catalog_titles AS t SET show_added_ts=x.ts
@@ -212,6 +226,7 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 	if _, err := db.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		return err
 	}
+	personSearchTerms := `UPDATE catalog_person_names SET search_terms=` + namematch.SQLiteIndexExpression("name")
 	for _, q := range []string{
 		// Per-series episode counts.
 		`DELETE FROM catalog_show_episodes`,
@@ -223,8 +238,15 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		// Credited people and their search index.
 		`DELETE FROM catalog_person_names`,
 		`INSERT INTO catalog_person_names(person_tmdb,name,credits) SELECT person_tmdb, MAX(name), COUNT(*) FROM catalog_credits WHERE person_tmdb>0 GROUP BY person_tmdb`,
-		`UPDATE catalog_person_names SET search_terms=` + namematch.SQLiteIndexExpression("name"),
+		personSearchTerms,
 		`INSERT INTO catalog_person_names_fts(catalog_person_names_fts) VALUES('rebuild')`,
+		// The credit and title triggers also maintain the ranked person/title
+		// pairs used to establish visibility in people search.
+		`DELETE FROM catalog_person_title_rank`,
+		`INSERT INTO catalog_person_title_rank(person_tmdb,key,type,popularity)
+		SELECT DISTINCT cr.person_tmdb,t.key,t.type,t.popularity
+		FROM catalog_credits cr JOIN catalog_titles t ON t.key=cr.key
+		WHERE cr.person_tmdb>0 AND t.adult=0`,
 		`INSERT INTO catalog_alt_titles_fts(catalog_alt_titles_fts) VALUES('rebuild')`,
 		// The studio vocabulary and its search index.
 		`DELETE FROM catalog_studio_names`,
@@ -245,6 +267,11 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		// Every catalogue write advances the viewer-policy generation.
 		`UPDATE viewer_policy_epoch SET generation=generation+1 WHERE id=1`,
 	} {
+		// PostgreSQL generates search terms from the copied names. Keep
+		// the staging FTS rebuilds so later fixture writes can update them.
+		if postgresStaging && q == personSearchTerms {
+			continue
+		}
 		if _, err := db.ExecContext(ctx, q); err != nil {
 			return fmt.Errorf("%.60s: %w", q, err)
 		}
@@ -265,6 +292,9 @@ func rebuildDerived(ctx context.Context, db *sql.DB, now time.Time, embyFacetRef
 		return fmt.Errorf("rebuild Emby facet IDs: %w", err)
 	}
 	// The library totals, the dashboard tally and the per-series ratings.
+	if postgresStaging {
+		return catalog.RebuildPostgresStagingCounts(ctx, db)
+	}
 	return catalog.RebuildLibraryCounts(ctx, db)
 }
 
@@ -390,6 +420,9 @@ type generator struct {
 
 	seenEmbyFacets map[string]bool // set only when the catalogue triggers are suspended
 	embyFacetRefs  []string
+	// Set while the search triggers are suspended.
+	recordSearchWrites bool
+	searchWrites       []catalog.StoredSearchWrite
 
 	creditRNG     *rand.Rand
 	sharedCredits int
@@ -478,6 +511,9 @@ func (g *generator) write(b *pendingInsert) error {
 	if g.seenEmbyFacets != nil {
 		g.recordEmbyFacets(b)
 	}
+	if g.recordSearchWrites {
+		g.recordSearchWrite(b)
+	}
 	b.args, b.rows = b.args[:0], 0
 	return nil
 }
@@ -512,6 +548,25 @@ func (g *generator) recordEmbyFacets(b *pendingInsert) {
 			g.seenEmbyFacets[ref] = true
 			g.embyFacetRefs = append(g.embyFacetRefs, ref)
 		}
+	}
+}
+
+// The live search triggers number a title's names as its rows are
+// written; record that order for the bulk backfill.
+func (g *generator) recordSearchWrite(b *pendingInsert) {
+	alternate := b.table == "catalog_alt_titles"
+	if b.table != "catalog_titles" && !alternate {
+		return
+	}
+	cols := strings.Split(b.cols, ",")
+	keyCol, titleCol := slices.Index(cols, "key"), slices.Index(cols, "title")
+	for row := 0; row < b.rows; row++ {
+		vals := b.args[row*b.width : (row+1)*b.width]
+		w := catalog.StoredSearchWrite{Key: core.RatingKey(vals[keyCol].(int64)), Alternate: alternate}
+		if alternate {
+			w.Title = vals[titleCol].(string)
+		}
+		g.searchWrites = append(g.searchWrites, w)
 	}
 }
 
@@ -599,6 +654,15 @@ func (g *generator) titles(s Scale) error {
 			sh.Cast, sh.Directors, sh.Writers, sh.Crew, sh.CrowdRecs = 8, 1, 2, 2, 12
 			title = "Aaa Sweep Feature"
 		}
+		// Both gate scales need a full second Recently Added page, including
+		// for the PG viewer. These movies reached digital just before the
+		// fixture clock, in the same order in both libraries.
+		stockRecent := s.HasSharedCatalogue() && i >= SweepAnchorMovie && i < SweepAnchorMovie+96
+		homeReleased := rel.AddDate(0, 0, 42)
+		if stockRecent {
+			homeReleased = g.now.Add(-time.Duration(i-SweepAnchorMovie+1) * time.Minute)
+			rel = homeReleased.AddDate(0, 0, -1)
+		}
 		sortTitle, added := window(title, rel.Unix(), i, commonMovies)
 		if sweep && i == SweepAnchorMovie {
 			sortTitle = "000 sweep feature"
@@ -625,8 +689,13 @@ func (g *generator) titles(s Scale) error {
 			franchise = first + g.rng.IntN(pool)
 			collection = g.franchiseName(franchise)
 		}
-		if err := g.insert("catalog_titles", titleCols, int64(key), "movie", i, fmt.Sprintf("tt%07d", i), 0, 0, 0, "", "", 0, 0, title, title, sortTitle, tagline, "A synthetic film.", rel.Year(), rel.Unix(), rel.Unix(), 0, 5400+g.rng.IntN(3600), "Released", "en",
-			[]string{"G", "PG", "PG-13", "R"}[g.rng.IntN(4)], "tmdb:US:3", sh.Rating, sh.Votes, sh.Popularity, "/p.jpg", "/b.jpg", logo, franchise, collection, 0, 0, 1, added, fresh, 1, fresh, "primary"); err != nil {
+		runtime := 5400 + g.rng.IntN(3600)
+		rating := []string{"G", "PG", "PG-13", "R"}[g.rng.IntN(4)]
+		if stockRecent {
+			rating = "PG"
+		}
+		if err := g.insert("catalog_titles", titleCols, int64(key), "movie", i, fmt.Sprintf("tt%07d", i), 0, 0, 0, "", "", 0, 0, title, title, sortTitle, tagline, "A synthetic film.", rel.Year(), rel.Unix(), rel.Unix(), 0, runtime, "Released", "en",
+			rating, "tmdb:US:3", sh.Rating, sh.Votes, sh.Popularity, "/p.jpg", "/b.jpg", logo, franchise, collection, 0, 0, 1, added, fresh, 1, fresh, "primary"); err != nil {
 			return err
 		}
 		g.movies = append(g.movies, key)
@@ -641,9 +710,9 @@ func (g *generator) titles(s Scale) error {
 		if s.HasSharedCatalogue() && i == s.sharedMovies {
 			g.sharedCredits = len(g.people.dealt)
 		}
-		// The movie's home release was checked: it reached home media six
-		// weeks after the cinema.
-		if err := g.insert("catalog_home_release", "key,checked,earliest_ts,fallback_admitted,attempted_at", int64(key), 1, rel.Unix()+42*24*3600, 0, fresh); err != nil {
+		// The home media release was checked. Most movies reached home
+		// media six weeks after the cinema.
+		if err := g.insert("catalog_home_release", "key,checked,earliest_ts,fallback_admitted,attempted_at", int64(key), 1, homeReleased.Unix(), 0, fresh); err != nil {
 			return err
 		}
 	}
@@ -659,6 +728,11 @@ func (g *generator) titles(s Scale) error {
 		id := int64(i)
 		key := core.ShowKey(id)
 		title := g.name(i)
+		if s.HasSharedCatalogue() && i%8 == 1 {
+			// The gate searches for Star. Stock successful series search
+			// pages at both sizes while the term's match set still grows.
+			title = fixtureWords[0] + " " + title
+		}
 		rel := g.released()
 		sh := g.shape(core.TypeShow)
 		sortTitle, added := window(title, rel.Unix(), i, commonShows)
@@ -711,6 +785,28 @@ func (g *generator) titles(s Scale) error {
 		return err
 	}
 	return g.flush()
+}
+
+func (g *generator) stockPortraitEpisode() error {
+	key := PairedPortraitEpisode()
+	tx, err := g.db.BeginTx(g.ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(g.ctx, `UPDATE catalog_titles SET content_rating='TV-PG' WHERE key=?`, int64(key.Parent().Parent())); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(g.ctx, `DELETE FROM catalog_credits WHERE key=?`, int64(key)); err != nil {
+		return err
+	}
+	for n, name := range []string{"Fixture Guest Actor", "Fixture Lead Actor"} {
+		if _, err := tx.ExecContext(g.ctx, `INSERT INTO catalog_credits (key,person_tmdb,name,role,kind,ord,thumb) VALUES (?,?,?,'Actor','cast',?,'/p.jpg')`,
+			int64(key), int64(sharedFilmographyPerson+2+n), name, n); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (g *generator) sharedFilmographyCredit(key core.RatingKey) error {
@@ -777,7 +873,7 @@ func (g *generator) viewers(s Scale) error {
 			return err
 		}
 		if v == RestrictedViewer {
-			if err := g.restrict(id, now); err != nil {
+			if err := g.restrict(id, now, s.PluginItems > 0); err != nil {
 				return err
 			}
 		}
@@ -894,12 +990,16 @@ func (g *generator) ratings() error {
 // share filter, so restricted listings are measured on a full library.
 const RestrictedViewer = 2
 
-func (g *generator) restrict(user, now int64) error {
+func (g *generator) restrict(user, now int64, pluginShelves bool) error {
 	if _, err := g.db.ExecContext(g.ctx, `UPDATE auth_users SET max_content_rating='TV-14' WHERE id=?`, user); err != nil {
 		return err
 	}
-	_, err := g.db.ExecContext(g.ctx, `INSERT INTO auth_plex_defaults(user_id,plex_id,payload,updated_at) VALUES(?,?,?,?)`, user, 9000+user,
-		`{"filterMovies":"contentRating!=NC-17","filterTelevision":"contentRating!=TV-MA%2CNC-17|label!=Hidden","hasSettings":true}`, now)
+	movies := "contentRating!=NC-17"
+	if pluginShelves {
+		movies += "|label=Featured%20Clips"
+	}
+	payload := fmt.Sprintf(`{"filterMovies":%q,"filterTelevision":"contentRating!=TV-MA%%2CNC-17|label!=Hidden","hasSettings":true}`, movies)
+	_, err := g.db.ExecContext(g.ctx, `INSERT INTO auth_plex_defaults(user_id,plex_id,payload,updated_at) VALUES(?,?,?,?)`, user, 9000+user, payload, now)
 	return err
 }
 

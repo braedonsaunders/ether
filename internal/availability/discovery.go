@@ -358,7 +358,7 @@ func (s *Service) recent(ctx context.Context, kind string, input discoverySnapsh
 }
 
 func hiddenKey(kind string, input discoverySnapshot) string {
-	return fmt.Sprintf("%s:%s:%+v:%+v:%t", kind, input.policy, input.availability, input.sources.all, input.showUpcomingMovies)
+	return fmt.Sprintf("%s:%s:%+v:%t:%t", kind, input.gatePolicy, input.availability, input.usesReleaseDate(core.MediaType(kind)), input.showUpcomingMovies)
 }
 
 func (s *Service) hidden(ctx context.Context, kind string, input discoverySnapshot) []core.RatingKey {

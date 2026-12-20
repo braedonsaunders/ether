@@ -144,6 +144,8 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 	if _, err := h.m.ReserveEncoderInput(context.Background(), ps.ID, outcome); !errors.Is(err, core.ErrNotAvailable) {
 		t.Fatalf("scope capacity=%v", err)
 	}
+	other, otherPlay, otherSource := inputHarness(t)
+	inputLease(t, other.m, otherPlay.ID, otherSource)
 	for _, scope := range scopes {
 		scope.SealInput()
 		var called atomic.Bool
@@ -158,6 +160,25 @@ func TestEncoderInputSealReleaseRacesAndAdmission(t *testing.T) {
 	cancel()
 	if _, err := h.m.ReserveEncoderInput(ctx, ps.ID, outcome); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled mint=%v", err)
+	}
+}
+
+func TestEncoderInputManagerCloseSealsOutstandingReservations(t *testing.T) {
+	h, ps, outcome := inputHarness(t)
+	unclaimed := inputLease(t, h.m, ps.ID, outcome)
+	claimed := inputLease(t, h.m, ps.ID, outcome)
+	var calls atomic.Int32
+	if err := claimed.ClaimInput(func(error) { calls.Add(1) }); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if unclaimed.InputErr() != nil || claimed.InputErr() != nil || calls.Load() != 1 {
+		t.Fatalf("shutdown did not drain input reservations: unclaimed=%v claimed=%v callbacks=%d", unclaimed.InputErr(), claimed.InputErr(), calls.Load())
+	}
+	if h.m.encoderInputHolds(ps.ID) {
+		t.Fatal("shutdown kept input reservations registered")
 	}
 }
 

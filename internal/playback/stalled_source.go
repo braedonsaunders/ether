@@ -21,13 +21,18 @@ type stalledFileRange struct {
 	offset, length int64
 }
 
-func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSession, seekSource core.RecoveryBufferSource, recovery core.RecoveryBuffer, read *sourceRead) {
+func (m *Manager) recoverStalledRead(s *session, g *generation, hls core.HLSSession, seekSource core.RecoveryBufferSource, recovery core.RecoveryBuffer, read *sourceRead, now time.Time, realPlay bool) {
 	if s.current() != g || !g.reads.contains(read) {
 		return
 	}
 	previous := g.deadRead.Swap(read)
 	if previous != read {
 		m.rememberStalledRead(g, read)
+		// A live read that made no progress is source evidence on its
+		// own. Keep the verdict even if this client can't switch sources.
+		if observer, ok := m.deps.Resolver.(core.PlaybackSourceSpeedObserver); ok && realPlay {
+			g.observePlaybackSpeed(observer, s.ident.key, now, true)
+		}
 	}
 
 	at := g.directFailureTime(read.offset)

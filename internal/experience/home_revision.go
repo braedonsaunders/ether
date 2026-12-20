@@ -15,6 +15,7 @@ import (
 type HomeRevision = frontend.HomeRevision
 
 const watchRevisionSQL = `COALESCE((SELECT committed FROM state_watch_listing WHERE user_id=?),0)`
+const watchMembershipSQL = `COALESCE((SELECT membership FROM state_watch_listing WHERE user_id=?),0)`
 const watchlistRevisionSQL = `COALESCE((SELECT generation FROM watchlist_items_revision WHERE user_id=?),0)`
 
 type WatchlistRevision struct {
@@ -47,10 +48,10 @@ func ReadCachedRowRevision(ctx context.Context, db *sql.DB, id int64, pending ui
 	watch := WatchRevision{Pending: pending}
 	var policy int64
 	var list WatchlistRevision
-	err := db.QueryRowContext(ctx, `SELECT generation,`+watchRevisionSQL+`,`+watchlistRevisionSQL+`,
+	err := db.QueryRowContext(ctx, `SELECT generation,`+watchMembershipSQL+`,`+watchlistRevisionSQL+`,
 COALESCE((SELECT revision FROM watchlist_revisions WHERE user_id=?),0),
 COALESCE((SELECT item_count FROM watchlist_revisions WHERE user_id=?),0)
-FROM viewer_policy_epoch WHERE id=1`, id, id, id, id).Scan(
+FROM viewer_policy_generation WHERE id=1`, id, id, id, id).Scan(
 		&policy, &watch.Persisted, &list.Generation, &list.Revision, &list.Count)
 	return policy, watch, list, err
 }
@@ -78,7 +79,7 @@ func ReadPlexHomeRevision(ctx context.Context, db *sql.DB, id int64, pending uin
 	section := sectionHubRead{gatePolicy: gatePolicy, sources: sources, collectionID: collectionID}
 	viewer, err := readViewerRevision(ctx, db, id, pending, &section, nil)
 	rev := viewer.Home()
-	rev.SectionViewer, rev.SectionGatePolicy = rev.Viewer, gatePolicy
+	rev.SectionViewer, rev.SectionGatePolicy = rev.Listing, gatePolicy
 	rev.MovieHubs, rev.ShowHubs, rev.ScopedSectionHubs = section.media[0], section.media[1], true
 	rev.SectionMembership, rev.SectionMembershipLoss = section.membership, section.loss
 	rev.SectionCollectionHash = section.collectionHash
@@ -100,14 +101,14 @@ func readViewerRevision(ctx context.Context, db *sql.DB, id int64, pending uint6
 	m.PendingWatch = pending
 	query := `SELECT
 ` + watchRevisionSQL + `,
-COALESCE((SELECT membership FROM state_watch_listing WHERE user_id=?),0),
+` + watchMembershipSQL + `,
 COALESCE((SELECT generation FROM state_continue_hidden_revision WHERE user_id=?),0),
 COALESCE((SELECT generation FROM state_playlists_revision WHERE user_id=?),0),
 ` + watchlistRevisionSQL + `,
 COALESCE((SELECT updated_at FROM favorites_mirror WHERE viewer_id=?),0),
 COALESCE((SELECT revision FROM notinterested_revisions WHERE viewer_id=?),0),
 COALESCE((SELECT revision FROM catalog_viewer_rules WHERE viewer_id=?),0),
-COALESCE((SELECT generation FROM viewer_policy_epoch WHERE id=1),0)`
+COALESCE((SELECT generation FROM viewer_policy_generation WHERE id=1),0)`
 	dest := []any{&rev.Watch.Persisted, &m.Watch, &m.Hidden, &m.Playlists, &m.Watchlist, &m.Favorites, &m.Exclusions, &m.Rules, &rev.Policy}
 	args := []any{id, id, id, id, id, id, id, id}
 	if section != nil {

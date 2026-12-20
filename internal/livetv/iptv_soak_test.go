@@ -655,6 +655,7 @@ type soakEncoder struct {
 	tick       int64
 	samples    []soakFrameSample
 	pcmSamples int64
+	wrote      chan struct{} // closed and cleared on the next write
 }
 
 func (e *soakEncoder) Write(ctx context.Context, f transcode.RawFrame) error {
@@ -691,6 +692,10 @@ func (e *soakEncoder) WriteShared(ctx context.Context, f transcode.RawFrame) err
 		seq:  seq,
 		at:   time.Now(),
 	})
+	if e.wrote != nil {
+		close(e.wrote)
+		e.wrote = nil
+	}
 	e.mu.Unlock()
 	e.index.recordTick(tick, f.OutputTime, f.PolicyTags)
 	return nil
@@ -717,6 +722,38 @@ type soakTranscoder struct {
 }
 
 func (t *soakTranscoder) ContinuousBudget() (float64, bool) { return 100, false }
+
+// awaitHold returns once the broadcast airs a held picture: its decoded input
+// has run dry. It waits for the first encoder's writes, never on a clock.
+func (t *soakTranscoder) awaitHold(ctx context.Context) error {
+	t.mu.Lock()
+	var enc *soakEncoder
+	if len(t.encoders) > 0 {
+		enc = t.encoders[0]
+	}
+	t.mu.Unlock()
+	if enc == nil {
+		return nil // nothing airs before an encoder exists
+	}
+	for {
+		enc.mu.Lock()
+		holding := len(enc.samples) > 0 && enc.samples[len(enc.samples)-1].kind == soakKindHold
+		wrote := enc.wrote
+		if wrote == nil {
+			wrote = make(chan struct{})
+			enc.wrote = wrote
+		}
+		enc.mu.Unlock()
+		if holding {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wrote:
+		}
+	}
+}
 
 func (t *soakTranscoder) ProbeLive(ctx context.Context, input string) (*core.MediaInfo, error) {
 	return t.Probe(ctx, input)
@@ -873,22 +910,13 @@ func (d *soakTSDecoder) maybeInjectDecoderGap(ctx context.Context) error {
 	if !d.tc.gapTriggered.CompareAndSwap(false, true) {
 		return nil
 	}
-	// Let already-queued frames in broadcastInput.frames drain first so the
-	// broadcast clock experiences the full scripted decoder gap without any
-	// upstream transport fault.
-	if s := d.tc.svc.Load(); s != nil {
-		if chID := d.tc.channelID.Load(); chID != nil {
-			if b := s.broadcasts.running(broadcastKey{channelID: *chID}); b != nil && b.current != nil {
-				ch := b.current.frames
-				for len(ch) > 0 {
-					select {
-					case <-ctx.Done():
-						return ctx.Err()
-					case <-time.After(10 * time.Millisecond):
-					}
-				}
-			}
-		}
+	// Start the gap once the broadcast has aired everything it can and
+	// holds its picture, so its clock experiences the full scripted decoder
+	// gap without any upstream transport fault. Waiting for this decoder's
+	// last picture to air instead would never end: while the reserve pacer
+	// stretches it keeps that picture until the next one's audio arrives.
+	if err := d.tc.awaitHold(ctx); err != nil {
+		return err
 	}
 	select {
 	case <-ctx.Done():

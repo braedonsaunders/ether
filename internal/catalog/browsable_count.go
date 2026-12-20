@@ -91,10 +91,74 @@ BEGIN
  END IF;
  RETURN NULL;
 END $$;`)
+	// Upserting the claimed shard once per title made a bulk import update
+	// the same row thousands of times in one transaction; every PostgreSQL
+	// update walks that row's growing version chain, so seeding was
+	// quadratic. Writes now append deltas (one per INSERT/DELETE statement,
+	// one per browsable UPDATE) that a deferred trigger sums into a single
+	// shard upsert per type at commit. DDL only: existing counts stay as
+	// they are.
+	store.Register(component, 3, "SELECT 1;")
+	store.RegisterDialect(component, 3, store.Postgres, `
+CREATE TABLE IF NOT EXISTS catalog_browsable_counts_delta (type TEXT NOT NULL, n BIGINT NOT NULL);
+CREATE TABLE IF NOT EXISTS catalog_browsable_counts_fold (xid BIGINT PRIMARY KEY);
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_queue() RETURNS void LANGUAGE sql AS $$
+ INSERT INTO catalog_browsable_counts_fold(xid) VALUES (txid_current()) ON CONFLICT (xid) DO NOTHING
+$$;
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_added() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO catalog_browsable_counts_delta(type,n)
+ SELECT a.type, COUNT(*) FROM ether_browsable_added a WHERE `+browsableCountMember("a.")+` GROUP BY a.type;
+ IF FOUND THEN PERFORM catalog_browsable_counts_queue(); END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_removed() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ INSERT INTO catalog_browsable_counts_delta(type,n)
+ SELECT r.type, -COUNT(*) FROM ether_browsable_removed r WHERE `+browsableCountMember("r.")+` GROUP BY r.type;
+ IF FOUND THEN PERFORM catalog_browsable_counts_queue(); END IF;
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_change() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+ IF `+browsableCountMember("OLD.")+` THEN
+  INSERT INTO catalog_browsable_counts_delta(type,n) VALUES (OLD.type,-1);
+ END IF;
+ IF `+browsableCountMember("NEW.")+` THEN
+  INSERT INTO catalog_browsable_counts_delta(type,n) VALUES (NEW.type,1);
+ END IF;
+ PERFORM catalog_browsable_counts_queue();
+ RETURN NULL;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_browsable_counts_fold() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE claimed integer; r record;
+BEGIN
+ DELETE FROM catalog_browsable_counts_fold WHERE xid=NEW.xid;
+ FOR r IN WITH d AS (DELETE FROM catalog_browsable_counts_delta RETURNING type,n)
+  SELECT type, SUM(n)::bigint AS n FROM d GROUP BY type HAVING SUM(n)<>0 ORDER BY type LOOP
+  IF claimed IS NULL THEN claimed := catalog_browsable_counts_shard(); END IF;
+  INSERT INTO catalog_browsable_counts(type,shard,n) VALUES (r.type,claimed,r.n)
+  ON CONFLICT(type,shard) DO UPDATE SET n=catalog_browsable_counts.n+excluded.n;
+ END LOOP;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS catalog_browsable_counts_change ON catalog_titles;
+CREATE OR REPLACE TRIGGER catalog_browsable_counts_insert AFTER INSERT ON catalog_titles
+ REFERENCING NEW TABLE AS ether_browsable_added FOR EACH STATEMENT EXECUTE FUNCTION catalog_browsable_counts_added();
+CREATE OR REPLACE TRIGGER catalog_browsable_counts_delete AFTER DELETE ON catalog_titles
+ REFERENCING OLD TABLE AS ether_browsable_removed FOR EACH STATEMENT EXECUTE FUNCTION catalog_browsable_counts_removed();
+DROP TRIGGER IF EXISTS catalog_browsable_counts_fold ON catalog_browsable_counts_fold;
+CREATE CONSTRAINT TRIGGER catalog_browsable_counts_fold AFTER INSERT ON catalog_browsable_counts_fold
+ DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION catalog_browsable_counts_fold();`)
 	store.RegisterLocalTable(browsableCountTable)
 	store.RegisterRestore(component, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error { return rebuildBrowsableCount(ctx, tx) }, nil
 	}, browsableCountTable)
+	// The delta queue is empty outside a transaction; restores rebuild the
+	// counts directly and must not replay into it.
+	for _, table := range []string{"catalog_browsable_counts_delta", "catalog_browsable_counts_fold"} {
+		store.RegisterLocalTable(table)
+		store.RegisterRestore(table, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+			return nil, nil
+		}, table)
+	}
 }
 
 func rebuildBrowsableCount(ctx context.Context, db execer) error {

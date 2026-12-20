@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 // minServerVersion is PostgreSQL 14 (server_version_num).
@@ -37,7 +38,7 @@ type backgroundDBKey struct{}
 
 // WithBackgroundDB marks work that can queue independently of requests.
 func WithBackgroundDB(ctx context.Context) context.Context {
-	return context.WithValue(ctx, backgroundDBKey{}, true)
+	return WithSQLiteBackgroundWriter(context.WithValue(ctx, backgroundDBKey{}, true))
 }
 
 func WorkDB(ctx context.Context, db *sql.DB) *sql.DB {
@@ -55,10 +56,10 @@ func BackgroundDB(db *sql.DB) *sql.DB {
 	return db
 }
 
-func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int) *sql.DB {
+func postgresAuxPool(cfg *pgx.ConnConfig, name string, capacity int, opts ...stdlib.OptionOpenDB) *sql.DB {
 	cfg = cfg.Copy()
 	cfg.RuntimeParams["application_name"] += "-" + name
-	db := sql.OpenDB(newPGConnector(cfg, nil))
+	db := sql.OpenDB(newPGConnector(cfg, nil, opts...))
 	db.SetMaxOpenConns(capacity)
 	db.SetMaxIdleConns(capacity)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -81,7 +82,12 @@ func WithCatalogueRead(ctx context.Context) context.Context {
 
 // WithoutCatalogueRead returns detached work to the ordinary database pools.
 func WithoutCatalogueRead(ctx context.Context) context.Context {
-	return context.WithValue(ctx, catalogueReadKey{}, false)
+	ctx = context.WithValue(ctx, catalogueReadKey{}, false)
+	ctx = context.WithValue(ctx, catalogueReaderPoolKey{}, false)
+	ctx = context.WithValue(ctx, sqliteCatalogueReaderKey{}, nil)
+	ctx = context.WithValue(ctx, bulkCatalogueReadKey{}, false)
+	ctx = context.WithValue(ctx, catalogueReadGateKey{}, nil)
+	return context.WithValue(ctx, catalogueReadLeaseKey{}, nil)
 }
 
 // CatalogueRead reports whether a read is serving an interactive catalogue page.
@@ -181,17 +187,20 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	if cfg.RuntimeParams["application_name"] == "" {
 		cfg.RuntimeParams["application_name"] = "ether"
 	}
-	reader := postgresAuxPool(cfg, "catalogue", PostgresCatalogueCapacity)
+	commits := &postgresCatalogueCommitObserver{}
+	watchCommit := stdlib.OptionBeforeConnect(commits.configure)
+	reader := postgresAuxPool(cfg, "catalogue", PostgresCatalogueCapacity, watchCommit)
 	workers := postgresWorkPools{
-		background: postgresAuxPool(cfg, "background", 4),
-		locks:      postgresAuxPool(cfg, "session-lock", 4),
+		background: postgresAuxPool(cfg, "background", 4, watchCommit),
+		locks:      postgresAuxPool(cfg, "session-lock", 4, watchCommit),
 	}
 	var db *sql.DB
 	db = sql.OpenDB(newPGConnector(cfg, func() error {
 		postgresCatalogueReaders.Delete(db)
 		postgresWorkers.Delete(db)
+		postgresCatalogueCommitObservers.Delete(db)
 		return errors.Join(reader.Close(), workers.background.Close(), workers.locks.Close())
-	}))
+	}, watchCommit))
 	db.SetMaxOpenConns(16 - PostgresCatalogueCapacity)
 	db.SetMaxIdleConns(8)
 	db.SetConnMaxIdleTime(5 * time.Minute)
@@ -201,6 +210,7 @@ func openPostgres(ctx context.Context, rawURL string, log *slog.Logger, gate Mig
 	}
 	postgresCatalogueReaders.Store(db, reader)
 	postgresWorkers.Store(db, workers)
+	postgresCatalogueCommitObservers.Store(db, commits)
 	return db, nil
 }
 
@@ -305,10 +315,17 @@ func migratePostgresWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, g
 			}
 		}
 	}
-	steps := pendingFor(ctx)
-	if deferIndexes, _ := ctx.Value(deferPostgresIndexesKey{}).(bool); deferIndexes && len(applied) != 0 {
+	steps, chunked := splitPostgresChunkMigrations(pendingFor(ctx))
+	if len(chunked) > 0 {
+		if _, err := tx.ExecContext(ctx, createMigrationProgress); err != nil {
+			return err
+		}
+	}
+	deferIndexes, _ := ctx.Value(deferPostgresIndexesKey{}).(bool)
+	if deferIndexes && len(applied) != 0 {
 		// Fresh schemas have no populated tables to index.
 		steps = slices.DeleteFunc(steps, func(m migration) bool { return len(deferredPostgresIndexes(m)) != 0 })
+		chunked = nil
 	}
 	seeded := map[string]bool{}
 	total, done := 0, 0
@@ -364,7 +381,10 @@ func migratePostgresWithLog(ctx context.Context, db *sql.DB, log *slog.Logger, g
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return finishPostgresChunkMigrations(ctx, db, gate, chunked)
 }
 
 // tunePostgresUpgrade asks the server to check the client connection during

@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"fmt"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -105,6 +106,11 @@ func (s *ImageGrantService) issuePrimaryImages(ctx context.Context, req frontend
 			return nil, err
 		}
 		item, err := sealTitleBatchItem(macKey, encBlock, string(s.surface), viewer.ID, req.Device.Language, key, images, complete, wanted, false, false)
+		if errors.Is(err, frontend.ErrImageGrantSigning) {
+			// Batch issuance closes as unavailable, exactly like a missing
+			// signing key above; only Vela's artwork set reports it as a fault.
+			return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, err)
+		}
 		if err != nil {
 			return nil, err
 		}

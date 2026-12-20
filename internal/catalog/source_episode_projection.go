@@ -150,6 +150,14 @@ func (c *Catalog) ProjectEpisodeTitles(ctx context.Context, titles []core.Title)
 	if ctx.Value(resolvingEpisodeDefault{}) != nil {
 		return nil
 	}
+	for i := range titles {
+		t := &titles[i]
+		if t.Type == core.TypeEpisode && t.ShowKey == 0 && t.Key.Kind() == core.KindEpisode && !t.Key.Allocated() {
+			// A legacy packed episode still has a parent to authorize, even
+			// when its row lacks the explicit show key.
+			t.ShowKey = t.Key.Parent().Parent()
+		}
+	}
 	if !c.canProjectAlternateOrders() {
 		for i := range titles {
 			t := &titles[i]

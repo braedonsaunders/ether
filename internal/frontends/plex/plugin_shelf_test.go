@@ -239,13 +239,13 @@ func TestIncompletePluginShelfServesRowsWithoutPublishingCaches(t *testing.T) {
 	}
 }
 
-func TestPluginShelfSaturationUsesLastGoodRows(t *testing.T) {
+func TestPluginShelfReadsDoNotRejectAColdLibraryAtCapacity(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		const rowID = "plugin:9:shelf:featured"
+		const rowID = "plugin:14:shelf:featured"
 		exp := &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
 			kindVideoHubExperience: &kindVideoHubExperience{Experience: frontend.NoopExperience()},
 			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, view, _ string) ([]frontend.Row, error) {
-				if view == "9" {
+				if view == "14" {
 					return []frontend.Row{{ID: rowID, Items: kindClipItems()}}, nil
 				}
 				<-ctx.Done()
@@ -255,24 +255,81 @@ func TestPluginShelfSaturationUsesLastGoodRows(t *testing.T) {
 		srv := newTestServer(testServerDeps{Experience: exp})
 		defer srv.Close()
 		pr := &Request{User: &ownerUser, ClientID: "plexamp"}
-		if rows, stale, err := srv.readPluginShelfRows(t.Context(), pr, Section{ID: 9}, exp, nil); len(rows.Rows) != 1 || stale || err != nil {
-			t.Fatalf("prime snapshot: rows=%d stale=%v err=%v", len(rows.Rows), stale, err)
-		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		for i := range pluginShelfMaxConcurrentReads {
+		for id := 10; id < 14; id++ {
 			go func() {
-				_, _, _ = srv.readPluginShelfRows(ctx, pr, Section{ID: 10 + i}, exp, nil)
+				_, _, _ = srv.readPluginShelfRows(ctx, pr, Section{ID: id}, exp, nil)
 			}()
 		}
 		synctest.Wait()
-		if _, _, err := srv.readPluginShelfRows(ctx, pr, Section{ID: 10 + pluginShelfMaxConcurrentReads}, exp, nil); !errors.Is(err, frontend.ErrNotAvailable) {
-			t.Fatalf("cold shelf at capacity: %v", err)
+		rows, stale, err := srv.readPluginShelfRows(ctx, pr, Section{ID: 14}, exp, nil)
+		if err != nil || stale || len(rows.Rows) != 1 || rows.Rows[0].ID != rowID {
+			t.Fatalf("cold shelf with other reads in flight: rows=%d stale=%v err=%v", len(rows.Rows), stale, err)
 		}
-		rows, stale, err := srv.readPluginShelfRows(ctx, pr, Section{ID: 9}, exp, []string{rowID})
-		if err != nil || !stale || len(rows.Rows) != 1 || rows.Rows[0].ID != rowID {
-			t.Fatalf("primed shelf at capacity: rows=%d stale=%v err=%v", len(rows.Rows), stale, err)
+	})
+}
+
+func TestPluginShelfSharesAcrossDevicesAndCancelsWithoutWaiters(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var starts atomic.Int32
+		stopped := make(chan struct{}, 2)
+		exp := &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
+			kindVideoHubExperience: &kindVideoHubExperience{Experience: frontend.NoopExperience()},
+			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, _, _ string) ([]frontend.Row, error) {
+				starts.Add(1)
+				<-ctx.Done()
+				stopped <- struct{}{}
+				return nil, ctx.Err()
+			},
+		}}
+		srv := newTestServer(testServerDeps{Experience: exp})
+		defer srv.Close()
+		start := func(id, language string) (context.CancelFunc, <-chan error) {
+			ctx, cancel := context.WithCancel(t.Context())
+			done := make(chan error, 1)
+			go func() {
+				pr := &Request{User: &ownerUser, ClientID: id, Language: language}
+				_, _, err := srv.readPluginShelfRows(ctx, pr, Section{ID: 9}, exp, nil)
+				done <- err
+			}()
+			synctest.Wait()
+			return cancel, done
 		}
+		cancelFirst, first := start("one", "en-US")
+		defer cancelFirst()
+		cancelSecond, second := start("two", "en-CA")
+		defer cancelSecond()
+		if calls := starts.Load(); calls != 1 {
+			t.Fatalf("started %d reads for the same shelf", calls)
+		}
+		cancelFirst()
+		if err := <-first; !errors.Is(err, context.Canceled) {
+			t.Fatalf("first waiter: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-stopped:
+			t.Fatal("read canceled with a waiter remaining")
+		default:
+		}
+		cancelSecond()
+		if err := <-second; !errors.Is(err, context.Canceled) {
+			t.Fatalf("last waiter: %v", err)
+		}
+		synctest.Wait()
+		select {
+		case <-stopped:
+		default:
+			t.Fatal("read still running without waiters")
+		}
+		cancelNext, next := start("three", "en")
+		defer cancelNext()
+		if calls := starts.Load(); calls != 2 {
+			t.Fatalf("replacement joined the canceled read: %d starts", calls)
+		}
+		cancelNext()
+		<-next
 	})
 }
 

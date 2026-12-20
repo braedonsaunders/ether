@@ -160,9 +160,6 @@ func (c *Catalog) Run(ctx context.Context) {
 	// Everything Run starts is bulk work: it yields TMDB's budget to
 	// viewer-facing requests (tmdb.Background).
 	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
-	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
-		c.log.Error("catalog: re-rank content ratings", "err", err)
-	}
 	workerCtx, stopWorkers := context.WithCancel(ctx)
 	var workers sync.WaitGroup
 	defer func() {
@@ -247,9 +244,6 @@ func (c *Catalog) Run(ctx context.Context) {
 // ranking are invoked by scheduled maintenance.
 func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
 	ctx = tmdb.Background(store.WithBackgroundDB(ctx))
-	if err := c.rankRatings(ctx); err != nil && ctx.Err() == nil {
-		c.log.Error("catalog: re-rank content ratings", "err", err)
-	}
 	var workers sync.WaitGroup
 	c.startFeatureWorkers(ctx, &workers)
 	workers.Go(func() { c.warmCollectionDetailsLoop(ctx) })
@@ -257,24 +251,11 @@ func (c *Catalog) RunFeatureWorkers(ctx context.Context) {
 }
 
 func (c *Catalog) startFeatureWorkers(ctx context.Context, workers *sync.WaitGroup) {
-	workers.Go(func() {
-		if err := c.backfillChildRatings(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: season and episode ratings", "err", err)
-		}
-	})
 	workers.Go(func() { c.refreshShowAddedLoop(ctx) })
 	workers.Go(func() { c.foldLibraryTalliesLoop(ctx) })
 	workers.Go(func() { c.correctMovieYears(ctx) })
 	workers.Go(func() { c.fillLoop(ctx) })
 	workers.Go(func() { c.runTierMigration(ctx) })
-	if store.DialectOf(c.db) == store.SQLite {
-		workers.Go(func() { c.catchUpShortLiteralLoop(ctx) })
-	}
-	workers.Go(func() {
-		if err := c.ensureUnicodeFoldIndexes(ctx); err != nil && ctx.Err() == nil {
-			c.log.Warn("catalog: unicode fold indexes", "err", err)
-		}
-	})
 }
 
 // MaintenanceInterval is the configured interval for a full catalogue sweep.
@@ -308,7 +289,7 @@ func (c *Catalog) MaintainWithRetry(ctx context.Context, retryAt time.Time) erro
 		_, err := c.RebuildRank(ctx)
 		errs = append(errs, err)
 	}
-	return errors.Join(append(errs, c.swapTitleIndexes(ctx), c.ensureUnicodeFoldIndexes(ctx))...)
+	return errors.Join(append(errs, c.swapTitleIndexes(ctx), c.buildDeferredKeywordFoldIndexes(ctx))...)
 }
 
 func (c *Catalog) refreshInterval() time.Duration {
@@ -709,11 +690,7 @@ const syncWriteBatch = 250
 // catalogue on a spinning disk a title's index pages are mostly not cached
 // and each costs a seek, so the batch shrinks until one transaction takes
 // about this long, and grows back when the disk keeps up.
-const syncWriteHold = backgroundWriteHold
-
-func nextSyncBatch(limit, stored int, took time.Duration) int {
-	return nextBatch(limit, stored, took, syncWriteBatch)
-}
+const syncWriteHold = 150 * time.Millisecond
 
 // nextBatch sizes the next write batch so one transaction holds the write
 // lock about syncWriteHold, between 1 and most. It shrinks at once (a long

@@ -697,13 +697,14 @@ func (s *Service) expandPlaylistKeys(ctx context.Context, v *core.User, keys []c
 		}
 		switch key.Kind() {
 		case core.KindShow:
-			if _, err := s.item(ctx, v, key); err != nil {
+			expansionCtx := core.WithCompleteEpisodeList(core.WithColdDetail(ctx, key), key)
+			if _, err := s.item(expansionCtx, v, key); err != nil {
 				return nil, false, err
 			}
 			var eps []core.Title
 			if s.d.Grandchildren != nil {
 				var err error
-				eps, err = s.d.Grandchildren(ctx, v, key)
+				eps, err = s.d.Grandchildren(expansionCtx, v, key)
 				if err != nil {
 					return nil, false, err
 				}

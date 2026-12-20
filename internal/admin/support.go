@@ -9,6 +9,7 @@ import (
 )
 
 var supportID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var supportReportID = regexp.MustCompile(`^VD-[23456789A-HJ-NP-Z]{4}$`)
 
 type supportObservation struct {
 	diagnostics.Observation
@@ -84,6 +85,9 @@ func (h *Handler) handleSupportGet(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view, err := rec.Get(tokenFromRequest(r), id)
+	if access, _ := RequestAccess(r.Context()); access.Owner && errors.Is(err, diagnostics.ErrNotFound) {
+		view, err = rec.ClientCapture(r.Context(), id)
+	}
 	if err != nil {
 		writeSupportErr(w, err)
 		return
@@ -172,6 +176,9 @@ func (h *Handler) handleSupportArchive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	blob, err := rec.Archive(tokenFromRequest(r), id)
+	if access, _ := RequestAccess(r.Context()); access.Owner && errors.Is(err, diagnostics.ErrNotFound) {
+		blob, err = rec.ClientArchive(r.Context(), id)
+	}
 	if err != nil {
 		writeSupportErr(w, err)
 		return
@@ -189,7 +196,9 @@ func (h *Handler) supportCapture(w http.ResponseWriter, r *http.Request) (*diagn
 		return nil, "", false
 	}
 	id := r.PathValue("id")
-	if !supportID.MatchString(id) {
+	access, _ := RequestAccess(r.Context())
+	readReport := access.Owner && (r.Method == http.MethodGet || r.Method == http.MethodHead) && supportReportID.MatchString(id)
+	if !supportID.MatchString(id) && !readReport {
 		writeSupportErr(w, diagnostics.ErrNotFound)
 		return nil, "", false
 	}

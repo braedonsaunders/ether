@@ -124,7 +124,7 @@ func (s *Service) collectionCardHeaders(ctx context.Context, user *core.User, ke
 			}
 			served, ms, err := s.serveWithMembers(ctx, row, user, false)
 			if err != nil {
-				continue
+				return nil, err
 			}
 			served = served[:min(len(served), collectionReadLimit(row.spec))]
 			for _, key := range byBase[row.key()] {

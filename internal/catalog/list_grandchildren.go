@@ -120,25 +120,6 @@ func (c *Catalog) storedProviderGrandchildren(ctx context.Context, shows []core.
 func (c *Catalog) storedGrandchildren(ctx context.Context, shows []core.RatingKey, gen uint64, minute int64, out map[core.RatingKey][]core.Title, full bool) error {
 	member, keys := c.keyMembership("show_key", false, shows)
 	showMember, showKeys := c.keyMembership("key", false, shows)
-	// Get and getShow wait on TMDB for a show without details.
-	detailed := map[core.RatingKey]bool{}
-	rows, err := c.db.QueryContext(ctx, `SELECT key, detail FROM catalog_titles WHERE type='show' AND `+showMember, showKeys...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var key int64
-		var detail int
-		if err := rows.Scan(&key, &detail); err != nil {
-			rows.Close()
-			return err
-		}
-		detailed[core.RatingKey(key)] = detail != 0
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
 	// seasonsOfShow: hydrated season rows, then listableSeason.
 	all, err := c.queryTitles(ctx, `SELECT `+titleCols+` FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND key<3900000000000000 AND `+member+` ORDER BY show_key ASC, season ASC`, keys...)
 	if err != nil {
@@ -151,58 +132,56 @@ func (c *Catalog) storedGrandchildren(ctx context.Context, shows []core.RatingKe
 			listed[all[i].ShowKey] = append(listed[all[i].ShowKey], all[i])
 		}
 	}
-	// loadSeasons: which listed seasons it would fetch.
+	// Detail readiness, stored season metadata and episode coverage share
+	// one read across the page. The following episode read uses only shows
+	// that can be answered from their stored layout.
 	type mirrored struct{ episodes, pending int }
-	have := map[core.RatingKey]map[int]mirrored{}
-	rows, err = c.db.QueryContext(ctx, `SELECT show_key,season,COUNT(*),COUNT(CASE WHEN release_known=0 OR released_ts>? THEN 1 END)
-		FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='episode' AND key<5000000000000000 AND `+member+` GROUP BY show_key,season`, append([]any{now.Unix()}, keys...)...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var show int64
-		var season int
-		var m mirrored
-		if err := rows.Scan(&show, &season, &m.episodes, &m.pending); err != nil {
-			rows.Close()
-			return err
-		}
-		k := core.RatingKey(show)
-		if have[k] == nil {
-			have[k] = map[int]mirrored{}
-		}
-		have[k][season] = m
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
 	type record struct {
 		detailed, fresh bool
 		episodes        int
 	}
+	detailed := map[core.RatingKey]bool{}
+	have := map[core.RatingKey]map[int]mirrored{}
 	records := map[core.RatingKey]map[int]record{}
-	rows, err = c.db.QueryContext(ctx, `SELECT show_key,season,detail,detail_at,child_count FROM catalog_titles`+c.indexedBy("catalog_titles_show")+` WHERE type='season' AND key<3900000000000000 AND `+member, keys...)
+	from := " FROM catalog_titles" + c.indexedBy("catalog_titles_show")
+	readargs := append(append(append(append([]any{}, showKeys...), now.Unix()), keys...), keys...)
+	rows, err := c.db.QueryContext(ctx, `
+		SELECT 0,key,0,detail,0,0 FROM catalog_titles WHERE type='show' AND `+showMember+`
+		UNION ALL
+		SELECT 1,show_key,season,COUNT(*),COUNT(CASE WHEN release_known=0 OR released_ts>? THEN 1 END),0`+from+`
+		    WHERE type='episode' AND key<5000000000000000 AND `+member+` GROUP BY show_key,season
+		UNION ALL
+		SELECT 2,show_key,season,detail,detail_at,child_count`+from+`
+		    WHERE type='season' AND key<3900000000000000 AND `+member, readargs...)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
-		var show int64
-		var season, detail, child int
-		var detailAt int64
-		if err := rows.Scan(&show, &season, &detail, &detailAt, &child); err != nil {
+		var show core.RatingKey
+		var tag, season, n, child int
+		var stamp int64
+		if err := rows.Scan(&tag, &show, &season, &n, &stamp, &child); err != nil {
 			rows.Close()
 			return err
 		}
-		st := storedTitle{detail: detail != 0}
-		if detailAt != 0 {
-			st.detailAt = time.Unix(detailAt, 0).UTC()
+		switch tag {
+		case 0:
+			detailed[show] = n != 0
+		case 1:
+			if have[show] == nil {
+				have[show] = map[int]mirrored{}
+			}
+			have[show][season] = mirrored{episodes: n, pending: int(stamp)}
+		case 2:
+			st := storedTitle{detail: n != 0}
+			if stamp != 0 {
+				st.detailAt = time.Unix(stamp, 0).UTC()
+			}
+			if records[show] == nil {
+				records[show] = map[int]record{}
+			}
+			records[show][season] = record{detailed: st.detail && stamp != 0, fresh: c.fresh(&st), episodes: child}
 		}
-		k := core.RatingKey(show)
-		if records[k] == nil {
-			records[k] = map[int]record{}
-		}
-		records[k][season] = record{detailed: st.detail && detailAt != 0, fresh: c.fresh(&st), episodes: child}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {

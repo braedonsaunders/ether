@@ -1,4 +1,5 @@
 import { cn } from "@braedonsaunders/appkit-ui";
+import { Film } from "lucide-react";
 import type { ReactNode } from "react";
 import { t } from "../../../i18n";
 import type { BuiltinLayerId, CanvasElementKind } from "../model";
@@ -27,6 +28,12 @@ function MiniPosterFrame({ children }: { children: ReactNode }) {
 
 function BuiltinGlyph({ id }: { id: BuiltinLayerId }) {
   switch (id) {
+    case "credits":
+      return (
+        <MiniPosterFrame>
+          <Film x={21} y={7} width={16} height={16} />
+        </MiniPosterFrame>
+      );
     case "ratings":
       return (
         <MiniPosterFrame>
@@ -281,6 +288,7 @@ export function ElementPalette({
     { id: "marks", label: t("Quality mark") },
     { id: "age", label: t("Age rating") },
     { id: "logo", label: t("Clearlogo") },
+    { id: "credits", label: t("Credits scene") },
     { id: "network", label: t("Network") },
     { id: "vignette", label: t("Vignette") },
   ];

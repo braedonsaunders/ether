@@ -106,6 +106,8 @@ type connLimit struct {
 	refusedAt       int       // connections the server carried at the last refusal
 	probed          bool      // cap widened since the last refusal
 	dialing         int       // unfinished dial attempts (counted in pool.live)
+	detachedDialing int       // unfinished normal dials detached after caller cancel
+	detachedWaiters int       // checkouts waiting for an in-flight detached dial
 	dialPeak        int       // peak established sockets across the overlapping attempts
 	widenGeneration uint64    // advances whenever a success widens the cap
 	dialFails       int       // consecutive failed handshakes (not refusals)
@@ -116,10 +118,12 @@ type connLimit struct {
 	// local closes cannot hide a real limit. A sliding window avoids dropping
 	// recent closes when an older window rolls over, and lets hedges account
 	// for sockets the server may still be tearing down.
-	lastClose    time.Time
-	closing      int           // sockets currently executing Close/Quit before TCP teardown completes
-	closeWake    chan struct{} // closed and cleared whenever a closing socket finishes
-	recentCloses []recentClose
+	lastClose       time.Time
+	closing         int           // sockets currently executing Close/Quit before TCP teardown completes
+	closeWake       chan struct{} // signalled when a socket closes or a handshake slot frees up
+	liveDialWaiters int
+	authDialing     int
+	recentCloses    []recentClose
 
 	// Speculative hedge dial accounting (guarded by pool.mu).
 	hedgeReserved  int       // admitted hedges not yet holding or dialing a socket
@@ -212,11 +216,38 @@ func (p *pool) applySize() (int, bool) {
 	p.mu.Unlock()
 	changed := p.sem.setSize(n, fraction)
 	if changed {
+		p.sockets.signalBodyCapacity()
 		p.sockets.mu.Lock()
 		p.sockets.signalLocked()
 		p.sockets.mu.Unlock()
 	}
 	return n, changed
+}
+
+// bodyAtConnectionLimit reports whether all slots at a learned or stated
+// ceiling are occupied. Use the ceiling even while applySize is catching up.
+func (p *pool) bodyAtConnectionLimit() bool {
+	p.mu.Lock()
+	limited := p.limit.cap > 0 || p.limit.ceiling > 0
+	size := p.effectiveLocked()
+	p.mu.Unlock()
+	return limited && p.sem.stats().InUse >= size
+}
+
+// Before a refusal, wait for this provider's dial state to change. Once a
+// ceiling is known, a free slot on any provider can affect the route.
+func (p *pool) bodyCapacityWake() <-chan struct{} {
+	p.mu.Lock()
+	if p.limit.cap == 0 && p.limit.ceiling == 0 {
+		if p.limit.closeWake == nil {
+			p.limit.closeWake = make(chan struct{})
+		}
+		wake := p.limit.closeWake
+		p.mu.Unlock()
+		return wake
+	}
+	p.mu.Unlock()
+	return p.sockets.bodyCapacityWake()
 }
 
 // noteClose records that Ether closed n of this pool's sockets.
@@ -259,36 +290,7 @@ func (p *pool) closingLocked(now time.Time) int {
 // connection limits, and general 400/502 service outages).
 func isTemporaryHedgeCapacityRefusal(err error, established int) bool {
 	return established > 0 && !isIPLimitErr(err) && statedConnLimit(err) == 0 &&
-		isHedgeCapacityReply(err)
-}
-
-func isHedgeCapacityReply(err error) bool {
-	if !errors.Is(err, ErrServiceUnavailable) || isDialOutageReply(err) {
-		return false
-	}
-	var pe *ProtocolError
-	if !errors.As(err, &pe) {
-		return errors.Is(err, ErrConnectionLimit)
-	}
-	msg := strings.ToLower(pe.Msg)
-	return strings.Contains(msg, "too many connections") ||
-		strings.Contains(msg, "too many sessions") ||
-		strings.Contains(msg, "connection limit") ||
-		strings.Contains(msg, "session limit") ||
-		strings.Contains(msg, "max connections") ||
-		strings.Contains(msg, "maximum number of connections") ||
-		strings.Contains(msg, "no free connection") ||
-		strings.Contains(msg, "connections in use")
-}
-
-func isDialOutageReply(err error) bool {
-	var pe *ProtocolError
-	if !errors.As(err, &pe) || (pe.Code != 400 && pe.Code != 502) {
-		return false
-	}
-	msg := strings.ToLower(pe.Msg)
-	return strings.Contains(msg, "maintenance") || strings.Contains(msg, "disabled") ||
-		strings.Contains(msg, "unavailable") || strings.Contains(msg, "shutting down")
+		errors.Is(err, ErrConnectionLimit)
 }
 
 // noteCloseLocked is noteClose with p.mu held.
@@ -465,9 +467,20 @@ func (p *pool) paceDial(ctx context.Context) error {
 // dialSucceeded records an established socket, clears handshake backoff,
 // and raises an unknown-limit cap if more sockets are now open simultaneously.
 func (p *pool) dialSucceeded() {
-	resized := false
 	p.mu.Lock()
+	resized := p.dialSucceededLocked()
+	p.mu.Unlock()
+	if resized {
+		p.applySize()
+	}
+}
+
+// dialSucceededLocked updates dial accounting with p.mu held and reports
+// whether applySize should run after releasing p.mu.
+func (p *pool) dialSucceededLocked() bool {
+	resized := false
 	p.limit.dialing--
+	p.signalDialLocked()
 	p.limit.dialFails = 0
 	p.limit.dialAfter = time.Time{}
 	est := p.live - p.limit.dialing
@@ -486,10 +499,7 @@ func (p *pool) dialSucceeded() {
 			resized = true
 		}
 	}
-	p.mu.Unlock()
-	if resized {
-		p.applySize()
-	}
+	return resized
 }
 
 // dialFailed backs off the next handshake exponentially, with jitter.

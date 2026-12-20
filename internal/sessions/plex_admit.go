@@ -176,8 +176,9 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	if !copyFallback {
 		retry = b.noteClientStartupRetry(recovery, ps, req.Intent.ClientSessionID)
 	}
-	if b.applyStartupRecovery(ctx, &recovery, ps, media, directFileDecision(media, opts), retry) ||
-		b.applyStartupRecovery(ctx, &recovery, ps, media, dec, retry) {
+	load := b.startupRecoveryFailures(ctx, &recovery, ps)
+	if b.applyStartupRecoveryWith(&recovery, ps, media, directFileDecision(media, opts), retry, load) ||
+		b.applyStartupRecoveryWith(&recovery, ps, media, dec, retry, load) {
 		dec, err = b.decideProfile(ps, recovery)
 		if err != nil {
 			return frontend.PlayPlan{}, err

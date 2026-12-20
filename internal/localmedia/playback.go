@@ -444,6 +444,7 @@ func textSidecarStream(fileID int64, id int, sc Sidecar) (core.StreamInfo, bool)
 		hi := true
 		st.HearingImpaired = &hi
 	}
+	st.InferSubtitleHearingImpaired()
 	return st, true
 }
 

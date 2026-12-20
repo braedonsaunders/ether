@@ -27,6 +27,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -100,6 +101,9 @@ CREATE UNIQUE INDEX state_history_imported ON state_history(user_id, rating_key,
 	store.Register("state_watch_undated", 1, `CREATE INDEX state_watch_undated ON state_watch(user_id, rating_key) WHERE last_viewed_at<=0;`)
 	store.RegisterAfter("state_plex_deck", "state")
 	store.Register("state_plex_deck", 1, `CREATE INDEX plex_deck_watch_entity ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`));`)
+	store.Register("state_plex_deck", 2, `CREATE INDEX plex_deck_watch_entity_time
+		ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`),last_viewed_at)
+		WHERE view_offset_ns>0 OR view_count>0;`)
 	store.Register("state", 6, `ALTER TABLE state_playlists ADD COLUMN smart_uri TEXT NOT NULL DEFAULT '';`)
 
 }
@@ -828,11 +832,22 @@ func addHistoryTx(ctx context.Context, tx *sql.Tx, userID int64, key core.Rating
 // Get returns the status for one key. A never-touched key returns a zero
 // status (with Key set) and no error.
 func (s *State) Get(ctx context.Context, userID int64, key core.RatingKey) (core.WatchStatus, error) {
-	m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
-	if err != nil {
-		return core.WatchStatus{Key: key}, err
+	load := func() (core.WatchStatus, error) {
+		m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
+		if err != nil {
+			return core.WatchStatus{Key: key}, err
+		}
+		return m[key], nil
 	}
-	return m[key], nil
+	if !reqmemo.PageSnapshot(ctx) {
+		return load()
+	}
+	status, err := reqmemo.Snapshot(ctx, fmt.Sprintf("state:get:%p:%d:%d", s, userID, key), load)
+	if status.Reading != nil {
+		reading := *status.Reading
+		status.Reading = &reading
+	}
+	return status, err
 }
 
 // GetMany returns a status for every requested key (zero when untouched).
@@ -853,39 +868,59 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 	if len(keys) == 0 {
 		return out, nil
 	}
-	// A single array bind keeps watch reads constant for large episode lists
-	// without exceeding either driver's parameter limit.
+	// Resolve direct watch rows and the inherited timestamp in one page
+	// read. An unplayed parent can inherit a stamp even without a watch row.
+	type watchKey [5]int64 // key, parent range, parent flag, pending flag
+	wanted := make([]watchKey, 0, len(out))
+	for key := range out {
+		entry := watchKey{int64(key)}
+		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
+			lo, hi := viewingParentRange(key)
+			entry[1], entry[2], entry[3] = int64(lo), int64(hi), 1
+		}
+		if _, ok := pending[key]; ok {
+			entry[4] = 1
+		}
+		wanted = append(wanted, entry)
+	}
+	encoded, _ := json.Marshal(wanted)
+	parents := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
+		json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?)`
+	watchRows := "LEFT JOIN state_watch ON user_id=viewer.id AND rating_key=parents.key"
+	if store.DialectOf(s.db) == store.Postgres {
+		parents = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT),
+			CAST(value->>3 AS BIGINT),CAST(value->>4 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+		watchRows = "LEFT JOIN LATERAL (SELECT * FROM state_watch WHERE user_id=viewer.id AND rating_key=parents.key LIMIT 1) direct_watch ON true"
+	}
+	parentStamps := make(map[core.RatingKey]int64)
 	{
-		q := `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at, counted, watch_at, rating_at,
-			reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at, listening_completions
-			FROM state_watch WHERE user_id=? AND rating_key IN (`
-		ids := make([]int64, len(keys))
-		for i, k := range keys {
-			ids[i] = int64(k)
-		}
-		encoded, _ := json.Marshal(ids)
-		if store.DialectOf(s.db) == store.Postgres {
-			q += `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
-		} else {
-			q += `SELECT value FROM json_each(?)`
-		}
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q+")", userID, string(encoded))
+		q := `WITH parents(key,lo,hi,is_parent,is_pending) AS (` + parents + `),viewer(id) AS (SELECT CAST(? AS BIGINT))
+			SELECT parents.key,COALESCE(view_offset_ns,0),COALESCE(duration_ns,0),COALESCE(view_count,0),COALESCE(last_viewed_at,0),
+			COALESCE(user_rating,0),COALESCE(updated_at,0),COALESCE(counted,0),COALESCE(watch_at,0),COALESCE(rating_at,0),
+			COALESCE(reading_locator,''),COALESCE(reading_fraction,0),COALESCE(reading_label,''),COALESCE(reading_observed_at,0),
+			COALESCE(reading_updated_at,0),COALESCE(listening_completions,''),
+			CASE WHEN is_parent=1 AND (COALESCE(last_viewed_at,0)=0 OR is_pending=1) THEN ` + parentViewedStampSQL + ` ELSE 0 END
+			FROM parents CROSS JOIN viewer ` + watchRows
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q, string(encoded), userID)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var ws core.WatchStatus
-			var key, off, dur, last, upd, watch, rated int64
+			var key, off, dur, last, upd, watch, rated, inherited int64
 			var wasCounted int
 			var readLoc, readLabel, listeningCompletions string
 			var readFrac float64
 			var readObs, readUpd int64
 			if err := rows.Scan(&key, &off, &dur, &ws.ViewCount, &last, &ws.UserRating, &upd, &wasCounted, &watch, &rated,
-				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions); err != nil {
+				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions, &inherited); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			ws.Key = core.RatingKey(key)
+			if inherited != 0 {
+				parentStamps[ws.Key] = inherited
+			}
 			if _, ok := pending[ws.Key]; ok {
 				saved[ws.Key] = row{counted: wasCounted != 0, watchAt: unixTime(watch), listeningCompletions: listeningCompletions}
 			}
@@ -910,8 +945,13 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
-	// A failed parent timestamp lookup leaves the primary watch rows intact.
-	return out, s.fillParentViewed(ctx, userID, out)
+	for key, stamp := range parentStamps {
+		if status := out[key]; status.LastViewedAt.IsZero() {
+			status.LastViewedAt = unixTime(stamp)
+			out[key] = status
+		}
+	}
+	return out, nil
 }
 
 // PageUserData reads watch progress and the page's favorite, not-interested

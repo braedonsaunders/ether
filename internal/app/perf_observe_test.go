@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/store"
 )
@@ -179,6 +180,47 @@ func TestPerfObserverRetainsLateRequestWork(t *testing.T) {
 	}
 	if rec.Queries != 1 || rec.Rows != 1 {
 		t.Fatalf("late request work lost: queries=%d rows=%d", rec.Queries, rec.Rows)
+	}
+}
+
+func TestStreamingResponseClassifiesPlexCompanionLongPolls(t *testing.T) {
+	cases := []struct {
+		target string
+		want   bool
+	}{
+		{"/player/proxy/poll?deviceClass=stb&protocolVersion=3", true},
+		{"/player/timeline/poll?wait=1&commandID=4", true},
+		{"/player/timeline/poll?wait=true", true},
+		{"/player/timeline/poll?commandID=4", false},
+		{"/player/timeline/poll?wait=0", false},
+		{"/player/playback/play", false},
+		{"/player/proxy/response", false},
+	}
+	for _, tc := range cases {
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		if got := streamingResponse("text/xml", req); got != tc.want {
+			t.Errorf("streamingResponse(text/xml, %q) = %v, want %v", tc.target, got, tc.want)
+		}
+	}
+}
+
+// A held remote-control poll is not slow server work and must not log.
+func TestBudgetIgnoresPlexCompanionLongPollWait(t *testing.T) {
+	for _, tc := range []struct {
+		target string
+		warns  bool
+	}{
+		{"/player/proxy/poll", false},
+		{"/player/timeline/poll?wait=1", false},
+		{"/player/timeline/poll", true},
+	} {
+		var logs bytes.Buffer
+		p := &perfObserver{log: slog.New(slog.NewTextHandler(&logs, nil)), lastWarn: map[string]time.Time{}}
+		req := httptest.NewRequest(http.MethodGet, tc.target, nil)
+		p.budget("plex", req, "text/xml", 20*time.Second, &store.QueryStats{}, http.StatusOK, "", store.QueryWaitTimes{}, 0, 0, "", nil)
+		if got := strings.Contains(logs.String(), "request over performance budget"); got != tc.warns {
+			t.Errorf("%s: warned = %v, want %v: %s", tc.target, got, tc.warns, &logs)
+		}
 	}
 }
 

@@ -235,23 +235,7 @@ func compilePluginViewerGroup(g *core.FilterGroup, viewerID int64) (string, []an
 			// "Jump back in" albums when tracks were played) match without
 			// scanning plugin_items: every branch drives from state_watch and
 			// walks plugin_items by seq/item_ref PK.
-			watchCond := fmt.Sprintf("w.user_id=? AND w.rating_key>%d AND w.rating_key<%d AND (w.last_viewed_at>0 OR w.view_count>0 OR w.view_offset_ns>0)", keyBase, keyEnd)
-			rolledSubq := fmt.Sprintf(
-				`SELECT p0.item_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d WHERE %s
-UNION
-SELECT p0.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d WHERE %s AND p0.parent_ref <> ''
-UNION
-SELECT p1.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> ''
-UNION
-SELECT p2.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref JOIN plugin_items p2 ON p2.item_ref = p1.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> '' AND p2.parent_ref <> ''
-UNION
-SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref JOIN plugin_items p2 ON p2.item_ref = p1.parent_ref JOIN plugin_items p3 ON p3.item_ref = p2.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> '' AND p2.parent_ref <> '' AND p3.parent_ref <> ''`,
-				keyBase, watchCond,
-				keyBase, watchCond,
-				keyBase, watchCond,
-				keyBase, watchCond,
-				keyBase, watchCond,
-			)
+			rolledSubq := pluginHistoryRefs()
 			if *g.History {
 				parts = append(parts, "i.item_ref IN ("+rolledSubq+")")
 			} else {
@@ -346,6 +330,112 @@ SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.ratin
 		return "1=0", nil
 	}
 	return strings.Join(parts, " AND "), args
+}
+
+func pluginHistoryRefs() string {
+	keyBase := core.PluginKeyOffset
+	keyEnd := keyBase + core.PluginKeyMaxSeq
+	watchCond := fmt.Sprintf("w.user_id=? AND w.rating_key>%d AND w.rating_key<%d AND (w.last_viewed_at>0 OR w.view_count>0 OR w.view_offset_ns>0)", keyBase, keyEnd)
+	return fmt.Sprintf(
+		`SELECT p0.item_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d WHERE %s
+UNION
+SELECT p0.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d WHERE %s AND p0.parent_ref <> ''
+UNION
+SELECT p1.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> ''
+UNION
+SELECT p2.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref JOIN plugin_items p2 ON p2.item_ref = p1.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> '' AND p2.parent_ref <> ''
+UNION
+SELECT p3.parent_ref FROM state_watch w JOIN plugin_items p0 ON p0.seq = w.rating_key - %d JOIN plugin_items p1 ON p1.item_ref = p0.parent_ref JOIN plugin_items p2 ON p2.item_ref = p1.parent_ref JOIN plugin_items p3 ON p3.item_ref = p2.parent_ref WHERE %s AND p0.parent_ref <> '' AND p1.parent_ref <> '' AND p2.parent_ref <> '' AND p3.parent_ref <> ''`,
+		keyBase, watchCond,
+		keyBase, watchCond,
+		keyBase, watchCond,
+		keyBase, watchCond,
+		keyBase, watchCond,
+	)
+}
+
+// PluginShelfViewerRefs returns candidates for policies whose allow rules
+// all require viewer activity. The candidate set grows with viewer state,
+// independent of the library size. The full rule remains the final check.
+func (f *Filter) PluginShelfViewerRefs(viewer int64) (string, []any) {
+	if f == nil || f.movieFallback != "hide" || f.showFallback != "hide" {
+		return "", nil
+	}
+	var arms []string
+	var args []any
+	for _, rule := range f.rules {
+		if rule.action != "show" {
+			continue
+		}
+		sql, binds := pluginShelfConditionRefs(rule.rules, rule.match == "any", viewer)
+		if sql == "" {
+			return "", nil
+		}
+		arms = append(arms, sql)
+		args = append(args, binds...)
+	}
+	return strings.Join(arms, " UNION "), args
+}
+
+func pluginShelfConditionRefs(conditions []condition, anyMatch bool, viewer int64) (string, []any) {
+	var arms []string
+	var args []any
+	for _, c := range conditions {
+		var sql string
+		var binds []any
+		if c.field == "group" && c.op != "isNot" {
+			sql, binds = pluginShelfConditionRefs(c.children, c.op == "in", viewer)
+		} else if conditionHasPositiveViewer(c) {
+			sql, binds = pluginShelfActivityRefs(c.predicate.Group, viewer)
+		}
+		if sql == "" {
+			if anyMatch {
+				return "", nil
+			}
+			continue
+		}
+		if !anyMatch {
+			return sql, binds
+		}
+		arms = append(arms, sql)
+		args = append(args, binds...)
+	}
+	return strings.Join(arms, " UNION "), args
+}
+
+func pluginShelfActivityRefs(g *core.FilterGroup, viewer int64) (string, []any) {
+	if g.UserID > 0 {
+		viewer = g.UserID
+	}
+	if viewer <= 0 {
+		return "SELECT item_ref FROM plugin_items WHERE 0=1", nil
+	}
+	if g.History != nil && *g.History {
+		return pluginHistoryRefs(), []any{viewer, viewer, viewer, viewer, viewer}
+	}
+	var source string
+	var args []any
+	base := core.PluginKeyOffset
+	end := base + core.PluginKeyMaxSeq
+	switch {
+	case g.RatingAtLeast != nil:
+		source, args = pluginRatingSeqs(viewer, *g.RatingAtLeast)
+	case g.Favorite != nil && *g.Favorite:
+		source, args = pluginFavoriteSeqs(viewer)
+	case g.Watchlist != nil && *g.Watchlist || g.OnWatchlist != nil && *g.OnWatchlist:
+		source = fmt.Sprintf("SELECT item_key-%d AS seq FROM watchlist_items WHERE user_id=? AND item_key>%d AND item_key<%d", base, base, end)
+		args = []any{viewer}
+	default:
+		condition := "last_viewed_at>0"
+		if g.Watched != nil && *g.Watched || g.Unwatched != nil && !*g.Unwatched {
+			condition = "view_count>0"
+		} else if g.InProgress != nil && *g.InProgress {
+			condition = "view_offset_ns>0"
+		}
+		source = fmt.Sprintf("SELECT rating_key-%d AS seq FROM state_watch WHERE user_id=? AND rating_key>%d AND rating_key<%d AND %s", base, base, end, condition)
+		args = []any{viewer}
+	}
+	return "SELECT i.item_ref FROM (" + source + ") state_candidates JOIN plugin_items i ON i.seq=state_candidates.seq", args
 }
 
 func pluginRatingSeqs(uid int64, minimum float64) (string, []any) {

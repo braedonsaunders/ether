@@ -117,7 +117,7 @@ func (s surfaceLiveTV) ReadChannelSelection(ctx context.Context, v *core.Viewer,
 func (s surfaceLiveTV) ChannelSelectionRevision(ctx context.Context) (frontend.LiveChannelRevision, error) {
 	var rev frontend.LiveChannelRevision
 	err := s.app.db.QueryRowContext(ctx, `SELECT v.generation, c.generation
-		FROM viewer_policy_epoch v CROSS JOIN livetv_channel_epoch c WHERE v.id=1 AND c.id=1`).Scan(&rev.Policy, &rev.Lineup)
+		FROM viewer_policy_generation v CROSS JOIN livetv_channel_epoch c WHERE v.id=1 AND c.id=1`).Scan(&rev.Policy, &rev.Lineup)
 	rev.Hidden = !s.appsOffered()
 	return rev, err
 }
@@ -138,7 +138,7 @@ func (s surfaceLiveTV) channels(ctx context.Context, viewer *core.Viewer, ids []
 		channels, err = s.app.livetv.AllowedChannelsForIDs(ctx, viewer, ids)
 	}
 	if err == nil {
-		s.app.livetv.NoteClientActivity()
+		s.NoteClientActivity()
 	}
 	if err != nil {
 		return nil, err
@@ -244,7 +244,7 @@ func (s surfaceLiveTV) guidePage(ctx context.Context, v *core.Viewer, pageQuery 
 	if s.app.livetv == nil {
 		return frontend.LiveGuidePage{}, core.ErrNotAvailable
 	}
-	s.app.livetv.NoteClientActivity()
+	s.NoteClientActivity()
 	finishEPG := frontend.MeasureSearch(ctx, "epg")
 	const seekPrefix = "provider:"
 	seekSnapshot := strings.HasPrefix(pageQuery.Snapshot, seekPrefix)
@@ -608,7 +608,7 @@ func (s surfaceLiveTV) GuideWindowBatch(ctx context.Context, v *core.Viewer, q f
 	if s.app == nil || s.app.livetv == nil {
 		return frontend.LiveGuideWindow{}, core.ErrNotAvailable
 	}
-	s.app.livetv.NoteClientActivity()
+	s.NoteClientActivity()
 	finishEPG := frontend.MeasureSearch(ctx, "epg")
 	window, err := s.app.livetv.GuideWindowForChannels(ctx, viewer, q.From, q.Until, q.Channels)
 	finishEPG()
@@ -829,7 +829,7 @@ func (s surfaceLiveTV) ResolveProgrammeGUID(ctx context.Context, v *core.Viewer,
 	if !q.Until.After(q.From) {
 		return frontend.LiveProgramme{}, errLiveQuery
 	}
-	s.app.livetv.NoteClientActivity()
+	s.NoteClientActivity()
 	p, err := s.app.livetv.ProgrammeByGUID(ctx, viewer, normalized, q.From, q.Until, q.Channels)
 	if err != nil {
 		return frontend.LiveProgramme{}, err
@@ -1030,6 +1030,7 @@ func (s surfaceLiveTV) TuneWithSession(ctx context.Context, u *frontend.User, id
 	if s.appsOffered() && s.app.liveTVRemote() {
 		in := liveTVWorkFor(s.withApp(ctx), u)
 		in.ID, in.Caps, in.Session = id, liveTVClientCaps(caps), sessionID
+		in.DeferPlaylist = caps.DeferLivePlaylist
 		return callLiveTVWorker[frontend.LiveTVSessionInfo](ctx, s.app, "tune", in)
 	}
 	h := s.host()
@@ -1093,12 +1094,14 @@ func (s surfaceLiveTV) ViewingSessions() []*frontend.PlaySession {
 	return nil
 }
 func (s surfaceLiveTV) NoteClientActivity() {
-	if s.appsOffered() && s.app.liveTVRemote() {
+	if !s.appsOffered() {
 		return
 	}
-	if h := s.host(); h != nil {
-		h.NoteClientActivity()
+	if !s.app.liveTVRemote() {
+		s.app.livetv.NoteClientActivity()
+		return
 	}
+	s.app.notePlacedLiveTVActivity()
 }
 func (s surfaceLiveTV) AuthenticateMediaGrant(r *http.Request, active func(context.Context, int64) *frontend.User) (*frontend.User, bool) {
 	if s.appsOffered() && s.app.liveTVRemote() {
@@ -1134,6 +1137,23 @@ func (s surfaceLiveTV) SampleOnNow(ctx context.Context, u *frontend.User, now ti
 		return h.SampleOnNow(s.withApp(ctx), viewer, now, limit)
 	}
 	return nil, nil, frontend.ErrNotAvailable
+}
+
+func (s surfaceLiveTV) GuideShelf(ctx context.Context, u *frontend.User, from, until time.Time, category string, limit int) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
+	if !s.appsOffered() {
+		return nil, nil, core.ErrNotAvailable
+	}
+	viewer, err := s.viewer(ctx, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	ctx = s.withApp(ctx)
+	_, programmes, err := s.app.livetv.GuideShelf(ctx, viewer, from, until, category, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	items, channels, err := s.FilterDiscovery(ctx, viewer, livetv.ToFrontendProgrammes(programmes))
+	return items[:min(len(items), limit)], channels, err
 }
 
 func (s surfaceLiveTV) FilterDiscovery(ctx context.Context, u *frontend.User, ps []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
@@ -1483,6 +1503,7 @@ func (s surfaceLiveTV) LiveHomeShelves(ctx context.Context, v *frontend.Viewer, 
 	if !s.appsOffered() {
 		return nil, core.ErrNotAvailable
 	}
+	s.NoteClientActivity()
 	rows, err := s.app.livetv.HomeLiveRows(s.withApp(core.WithCatalogViewer(ctx, v)), v, now, now.Add(time.Second), limit, kinds...)
 	if err != nil {
 		return nil, err

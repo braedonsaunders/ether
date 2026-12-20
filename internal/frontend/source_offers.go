@@ -31,6 +31,12 @@ type SourceOffers interface {
 	Revoke(context.Context, VersionScope, string) error
 }
 
+// ListedSourceOffers filters one published version menu and issues offers
+// using the same authorization result for both operations.
+type ListedSourceOffers interface {
+	IssueListedSourceOffers(context.Context, VersionScope, RatingKey, []Version) ([]Version, []SourceOffer, error)
+}
+
 type legacySourceOffersKey struct{}
 
 // WithLegacySourceOffers preserves numeric IDs for clients that cannot send

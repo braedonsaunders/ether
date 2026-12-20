@@ -33,6 +33,7 @@ type AiredEpisodeTallyReader interface {
 
 // HomeEpisodeGroup is a viewer's stored episode presentation for a Home card.
 type HomeEpisodeGroup struct {
+	Counts    map[int]core.EpisodeTally
 	Seasons   []Title
 	Episodes  []Title
 	Positions map[RatingKey]HomeEpisodePosition

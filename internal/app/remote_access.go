@@ -42,7 +42,10 @@ WHERE cluster_plex_status.epoch <= excluded.epoch`, string(data), epoch)
 
 func (a *App) remoteStatus(ctx context.Context) plextv.Status {
 	if !a.clustered() {
-		return a.registrar.Status()
+		st := a.registrar.Status()
+		check := a.registrar.HealthCheck(st, false, true)
+		st.HealthWAN = &check
+		return st
 	}
 	var epoch int64
 	var data []byte
@@ -51,7 +54,8 @@ func (a *App) remoteStatus(ctx context.Context) plextv.Status {
 	err := a.db.QueryRowContext(ctx, `SELECT s.epoch, s.status FROM cluster_plex_status s
 JOIN cluster_leader l ON l.id=s.id AND l.epoch=s.epoch
 WHERE s.id=1 AND s.seen_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 second')`, int64(remoteSnapshotTTL/time.Second)).Scan(&epoch, &data)
-	st := a.registrar.NodeStatus(epoch == a.plexRegistrarEpoch.Load() && a.activePlexLeader())
+	leader := a.activePlexLeader()
+	st := a.registrar.NodeStatus(leader && epoch == a.plexRegistrarEpoch.Load())
 	st.ClusterStatus = "waiting"
 	st.Presence = plextv.PresenceStatus{}
 	st.Listed, st.PlexPass, st.TokenRejected, st.ServerTokenRequired = false, false, false, false
@@ -70,6 +74,8 @@ WHERE s.id=1 AND s.seen_at >= CURRENT_TIMESTAMP - (? * INTERVAL '1 second')`, in
 		st.PlexReachable, st.PlexReachableCheckedAt = shared.PlexReachable, shared.PlexReachableCheckedAt
 	}
 	st.PublicAddress = st.NodeWAN.Address
+	check := a.registrar.HealthCheck(st, true, leader)
+	st.HealthWAN = &check
 	return st
 }
 

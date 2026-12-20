@@ -211,7 +211,7 @@ func (s *Service) resolveCachedCopyFit(ctx context.Context, req core.ResolveRequ
 	videoOff, remote := s.transcodeSettingsFor(req.Client)
 	selection, hasSelection := core.PlaybackSourceDecision(ctx)
 	heightCap := 0
-	for _, h := range []int{req.Client.MaxHeight, req.Client.DeviceMaxHeight, req.Client.PreferredSourceHeight, screenCeiling(req), selection.Options.MaxHeight} {
+	for _, h := range []int{req.Client.MaxHeight, req.Client.DeviceMaxHeight, req.Client.PreferredSourceHeight, selection.Options.MaxHeight} {
 		if h > 0 && (heightCap == 0 || h < heightCap) {
 			heightCap = h
 		}

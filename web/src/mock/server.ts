@@ -168,6 +168,8 @@ export interface FakeOptions {
   cacheFolderFallback?: boolean;
   /** Report a damaged SQLite database in the health checklist. */
   damagedDatabase?: boolean;
+  /** Report an update that is still finishing in the background. */
+  upgradingDatabase?: boolean;
   /** Start with a restore report ("restored", "failed") or a scheduled restore ("pending"). */
   restore?: string;
   /** Household audio and subtitle choices, for the Playback screen in the browser mock. */
@@ -177,7 +179,6 @@ export interface FakeOptions {
   /** Preview the global disc-menu switch. */
   discMenus?: "on" | "off" | "locked";
   /** Include a remote stream capped by the shared upload budget (browser mock preview). */
-  screenFitDemo?: boolean;
   remoteBudgetDemo?: boolean;
   encodeSpeedDemo?: boolean;
   pausedSessionDemo?: boolean;
@@ -1188,14 +1189,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const watchlistChanges = new Map<string, boolean>();
   const savedForViewer = (viewerId: number, key: string) =>
     watchlistChanges.get(`${viewerId}:${key}`) ?? Number(key.slice(-2)) % 4 === 0;
-  const releaseConsole = createReleaseConsoleMock(catalog, opts.screenFitDemo);
+  const releaseConsole = createReleaseConsoleMock(catalog);
   const trash = createTrashMock();
   const maintenance = createMaintenance(opts.hostedHealth);
   const experience = createExperienceMock(
     undefined,
     releaseConsole.samplePlay(),
     opts.sourceCooldown,
-    opts.screenFitDemo,
     opts.viewerConnectionDemo,
   );
   const sites = createSitesMock();
@@ -2526,11 +2526,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
         "upload-budget": uploadBudget,
         cache: { used: 87 * 1024 ** 3, budget: state.config.cache.budgetBytes },
         database: state.clustered
-          ? { clustered: true, state: "ok", reachable: true, held: 0 }
+          ? {
+              clustered: true,
+              state: "ok",
+              reachable: true,
+              held: 0,
+              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
+            }
           : {
               clustered: false,
               state: "ok",
               reachable: true,
+              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
               integrity: opts.damagedDatabase
                 ? {
                     ok: false,
@@ -2654,9 +2661,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 TitleName: "Saturday Football",
                 Username: "Sam Rivera",
                 Client: {
-                  product: opts.screenFitDemo ? "Plex Web" : "Plex for Apple TV",
-                  deviceName: opts.screenFitDemo ? "MacBook Pro" : "Living Room",
-                  platform: opts.screenFitDemo ? "Chrome" : "tvOS",
+                  product: "Plex for Apple TV",
+                  deviceName: "Living Room",
+                  platform: "tvOS",
                 },
                 Decision: "copy",
                 decisionVideoCopy: true,
@@ -2689,7 +2696,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 Key: session.key,
                 ratingKey: Number(session.key) || 0,
                 TitleName: `${session.title} (${session.year})`,
-                ...(opts.screenFitDemo ? { screen: { width: 2560, height: 1440 } } : {}),
                 Username: "Sam Rivera",
                 Client: {
                   product: opts.household ? "Jellyfin" : "Plex for Apple TV",
@@ -4381,9 +4387,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         return json(mockArr);
       }
-      if (method === "DELETE" && stored) {
+      if (stored && (method === "DELETE" || (method === "POST" && seg[2] === "remove"))) {
         mockArr.splice(mockArr.indexOf(stored), 1);
-        return new Response(null, { status: 204 });
+        const cleanup = stored.url.includes("unreachable") ? "manual" : "done";
+        return json({
+          webhook: stored.mode === "full" ? cleanup : "not_configured",
+          downloadClient:
+            stored.mode === "full" && stored.handleDownloads !== false ? cleanup : "not_configured",
+        });
       }
       const kind = b.kind === "sonarr" ? "sonarr" : "radarr";
       const brand = kind === "sonarr" ? "Sonarr" : "Radarr";

@@ -319,14 +319,10 @@ func (p *accountPacer) reserve(ctx context.Context, add bool) (admission, func()
 	}
 }
 
-// window reserves a request or returns the earliest free slot. The total
-// budget is 132/min against Real-Debrid's documented 250/min. Background
-// calls can use at most a third of either budget, leaving the rest for Play.
-func (p *accountPacer) window(now time.Time, add, background bool) time.Time {
-	return p.windowAt(now, add, background, nil)
-}
-
-// windowAt is window recording the place taken in slot.
+// windowAt reserves a request or returns the earliest free slot, recording
+// the place taken in slot. The total budget is 132/min against Real-Debrid's
+// documented 250/min. Background calls can use at most a third of either
+// budget, leaving the rest for Play.
 func (p *accountPacer) windowAt(now time.Time, add, background bool, slot *admission) time.Time {
 	times, limit := &p.other, 120
 	if add {

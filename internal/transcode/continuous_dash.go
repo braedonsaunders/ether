@@ -196,6 +196,7 @@ func (s *continuousSegmentIndex) ServeDASHTrack(w http.ResponseWriter, r *http.R
 	}
 	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", tracks[rep].Kind+"/mp4")
+	armSegmentDeadline(w)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 }
 

@@ -34,54 +34,73 @@ func (b *Broker) velaOpeningPolicy(s *brokerSession, ps *core.PlaySession, hint 
 		}
 		policy.ObserveDelivery = func(kbps int) { b.noteVelaDelivery(key, kbps) }
 	}
-	policy.SustainableKbps = hint.SustainableBitrateKbps
 	clientHistory := hint.EstimateSource == "history" && hint.SustainableBitrateKbps > 0
-	policy.Uncertain = !clientHistory || policy.RouteKbps <= 0
-	if !clientHistory && policy.RouteKbps <= 0 {
+	// Keep the seed as a starting budget only while neither side has measured
+	// the route. Fits applies both measured limits, including route headroom.
+	if clientHistory || policy.RouteKbps <= 0 {
+		policy.SustainableKbps = hint.SustainableBitrateKbps
+	}
+	policy.Uncertain = !clientHistory && policy.RouteKbps <= 0
+	if policy.Uncertain {
 		policy.SeedHeight = 1080
 		if hint.NetworkClass == "metered" {
 			policy.SeedHeight = 720
 		}
 	}
-	if meter, ok := b.deps.Playback.(interface{ RecentSourceRouteKbps(*core.PlaySession) int }); ok {
-		policy.SourceRouteKbps = meter.RecentSourceRouteKbps(ps)
-		policy.RouteKbps = stricterLimit(policy.RouteKbps, policy.SourceRouteKbps)
-	}
 	return policy
 }
 
-// VelaDirectOpeningFits checks the progressive file against the same delivery
-// budgets used by HLS. A viewport is only an encode selection hint.
-func (b *Broker) VelaDirectOpeningFits(ctx context.Context, access frontend.SessionAccess, id string, hint *frontend.VelaABRHint) bool {
+func (b *Broker) velaSourceRouteKbps(ps *core.PlaySession) int {
+	if meter, ok := b.deps.Playback.(interface{ RecentSourceRouteKbps(*core.PlaySession) int }); ok {
+		return meter.RecentSourceRouteKbps(ps)
+	}
+	return 0
+}
+
+// VelaDirectOpeningFits checks whether the original file can open directly.
+func (b *Broker) VelaDirectOpeningFits(ctx context.Context, access frontend.SessionAccess, id string, hint *frontend.VelaABRHint) (bool, frontend.VelaOpeningDecision) {
 	s, _, err := b.access(ctx, access, id)
 	if err != nil {
-		return false
+		return false, frontend.VelaOpeningDecision{}
 	}
 	ps, ok := b.deps.Playback.Session(s.playID)
 	if !ok || ps == nil {
-		return false
+		return false, frontend.VelaOpeningDecision{}
 	}
 	video := ps.Info.Video()
 	if video == nil {
-		return false
+		return false, frontend.VelaOpeningDecision{}
 	}
 	if hint == nil {
 		hint = &frontend.VelaABRHint{NetworkClass: "unmetered"}
 	}
 	policy := b.velaOpeningPolicy(s, ps, hint)
-	if s.caps.Remote && policy.SeedHeight > 0 && core.ResolutionTier(video.Width, video.Height) == 2160 {
-		return false
+	opening := frontend.VelaOpeningDecision{RouteKbps: policy.RouteKbps}
+	// Remote UHD keeps its legacy HLS start when the client sends no hint.
+	if policy.Uncertain && (hint.EstimateSource != "" ||
+		s.caps.Remote && core.ResolutionTier(video.Width, video.Height) == 2160) {
+		opening.Reason = "unmeasured"
+		return false, opening
 	}
-	// Match the LAN copy policy. With no client hint, use a measured route
-	// if available and otherwise keep the client's ordinary transport choice.
-	if hint.EstimateSource == "" || !s.caps.Remote && hint.NetworkClass != "metered" {
-		if policy.RouteKbps == 0 && policy.SustainableKbps == 0 {
-			return true
-		}
-		policy.Uncertain = false
+	// Clients without a hint keep their ordinary transport when there is no
+	// measured client route.
+	if policy.Uncertain {
+		opening.Reason = "no_estimate"
+		return true, opening
 	}
-	peak := transcode.HLSCopyPeakKbps(ps.Info, 0)
-	return !policy.Uncertain && peak > 0 && policy.Fits(peak)
+	// A progressive file can buffer across bitrate swings. Its delivery
+	// budget covers the complete file without HLS segment and mux overhead.
+	rate := transcode.SourceBitrateKbps(ps.Info)
+	if rate <= 0 {
+		opening.Reason = "unknown_source_rate"
+		return false, opening
+	}
+	if !policy.Fits(rate) {
+		opening.Reason = "bitrate_limit"
+		return false, opening
+	}
+	opening.Reason = "direct_fits"
+	return true, opening
 }
 
 func (b *Broker) noteVelaDelivery(key velaDeliveryKey, kbps int) {
@@ -111,6 +130,7 @@ func (b *Broker) noteVelaDelivery(key velaDeliveryKey, kbps int) {
 
 func (b *Broker) velaOpeningSet(ps *core.PlaySession, s *brokerSession, request *core.HLSRequest, dec core.Decision, hint *frontend.VelaABRHint, hardCap int) (core.Decision, []core.QualityVariant, []core.QualityLimitation, string) {
 	policy := b.velaOpeningPolicy(s, ps, hint)
+	policy.SourceRouteKbps = b.velaSourceRouteKbps(ps)
 	request.VelaOpening = policy
 
 	// A viewport influences the opening encode selection. The ladder still
@@ -118,18 +138,13 @@ func (b *Broker) velaOpeningSet(ps *core.PlaySession, s *brokerSession, request 
 	policy.MaxWidth, policy.MaxHeight = hint.Viewport.Width, hint.Viewport.Height
 	if dec.VideoCopy {
 		peak := transcode.VerifiedCopyPeakKbps(ps.Info, request.SegmentDuration)
-		if !s.caps.Remote && hint.NetworkClass != "metered" {
-			// When the switching clock is unverified, keep the original
-			// on a standalone copy timeline with separate fixed choices.
+		if !policy.Uncertain && !s.caps.Remote && hint.NetworkClass != "metered" && peak <= 0 {
+			// When the switching clock is unverified, a measured fit can
+			// keep the original on a standalone copy timeline.
 			copyPeak := transcode.HLSCopyPeakKbps(ps.Info, request.SegmentDuration)
-			if peak <= 0 && (policy.RouteKbps == 0 && policy.SustainableKbps == 0 || copyPeak > 0 && policy.Fits(copyPeak)) &&
-				(hardCap == 0 || copyPeak > 0 && copyPeak <= hardCap) {
-				request.VelaOpening = nil
+			if copyPeak > 0 && policy.Fits(copyPeak) && (hardCap == 0 || copyPeak <= hardCap) {
 				return dec, nil, nil, "local_video_copy"
 			}
-			// A capable LAN client can start with a verified copy clock
-			// before it has any delivery history.
-			policy.Uncertain, policy.SeedHeight = false, 0
 		}
 		if policy.Uncertain || peak <= 0 || !policy.Fits(peak) || (hardCap > 0 && peak > hardCap) {
 			if encoded, ok := b.budgetedHLSEncode(ps, s, dec, hardCap); ok {

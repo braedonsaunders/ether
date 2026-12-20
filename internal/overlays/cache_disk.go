@@ -16,11 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
-const (
-	posterDiskQueueBytes = 8 << 20
-	posterVolumeRefresh  = 2 * time.Second
-	posterDiskSweep      = 30 * time.Second
-)
+const posterDiskQueueBytes = 8 << 20
 
 // The first eight digest bytes identify the design generation. The rest
 // identify the exact pixels, including source, title facts and output size.
@@ -76,8 +72,6 @@ func (s *Service) Close() {
 func (c *posterCache) runDisk(ctx context.Context) {
 	defer close(c.diskDone)
 	c.indexDisk(ctx)
-	tick := time.NewTicker(posterDiskSweep)
-	defer tick.Stop()
 	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
@@ -89,13 +83,6 @@ func (c *posterCache) runDisk(ctx context.Context) {
 				c.writeDisk(job.key, job.data, job.epoch)
 				c.diskQueuedBytes.Add(-int64(len(job.data)))
 			}
-		case <-tick.C:
-			c.diskIO.Lock()
-			if root, err := c.openRoot(); err == nil {
-				c.pruneDisk(root, 0, "")
-				root.Close()
-			}
-			c.diskIO.Unlock()
 		}
 	}
 }
@@ -124,6 +111,7 @@ func (c *posterCache) publishDisk(key string, data []byte, epoch uint64) {
 func (c *posterCache) indexDisk(ctx context.Context) {
 	c.diskIO.Lock()
 	defer c.diskIO.Unlock()
+	defer c.diskRevision.Add(1)
 	if err := os.MkdirAll(c.dir, 0700); err != nil {
 		c.diskErrors.Add(1)
 		return
@@ -181,7 +169,9 @@ func (c *posterCache) indexDisk(ctx context.Context) {
 	c.diskReady = true
 	c.diskMu.Unlock()
 	if c.diskLimit > 0 {
-		c.pruneDisk(root, 0, "")
+		// Startup enforces the configured budget. The first write samples
+		// volume headroom after the complete index has been published.
+		c.pruneDisk(root, 0, 0, 0, "")
 	}
 }
 
@@ -253,28 +243,71 @@ func (c *posterCache) persistTouch(key string, epoch uint64) {
 	}
 }
 
-// pruneDisk holds diskIO. Like the segment cache, account for writes between
-// volume samples and leave the same minimum free space on the actual volume.
-func (c *posterCache) pruneDisk(root *os.Root, incoming int64, keep string) bool {
+// lockDiskSpace takes a fresh stat outside diskIO. If another poster
+// operation changed the volume while we sampled, retry before admission.
+func (c *posterCache) lockDiskSpace() (int64, bool) {
+	return c.lockDiskSpaceWith(nil)
+}
+
+func (c *posterCache) lockDiskSpaceWith(usage segcache.DiskUsageFunc) (int64, bool) {
+	for {
+		revision := c.diskRevision.Load()
+		var total, free int64
+		var err error
+		if usage != nil {
+			total, free, err = usage()
+		} else {
+			total, free, err = c.diskUsage(c.dir)
+		}
+		if err != nil || total <= 0 {
+			c.diskErrors.Add(1)
+			return 0, false
+		}
+		c.diskIO.Lock()
+		if revision == c.diskRevision.Load() {
+			return min(max(free, 0), total) - segcache.MinFreeBytes(total), true
+		}
+		c.diskIO.Unlock()
+	}
+}
+
+// TrimDiskSpace reuses write-time eviction when the volume needs the
+// reserve back even though no new posters are being generated, falling back
+// to the cache's own volume stat when usage is nil.
+func (s *Service) TrimDiskSpace(usage segcache.DiskUsageFunc) {
+	c := s.generated
+	if c.dir == "" {
+		return
+	}
+	headroom, ok := c.lockDiskSpaceWith(usage)
+	if !ok {
+		return
+	}
+	defer c.diskIO.Unlock()
+	if headroom >= 0 {
+		return
+	}
+	root, err := c.openRoot()
+	if err != nil {
+		c.diskErrors.Add(1)
+		return
+	}
+	defer root.Close()
+	defer c.diskRevision.Add(1)
+	c.pruneDisk(root, headroom, 0, 0, "")
+}
+
+// pruneDisk runs with diskIO held. The budget credits a replacement, but
+// the filesystem must fit the entire temporary file before the rename.
+func (c *posterCache) pruneDisk(root *os.Root, headroom, incoming, replaced int64, keep string) bool {
 	c.diskMu.Lock()
 	used := c.diskBytes
 	c.diskMu.Unlock()
-	now := time.Now()
-	if now.Sub(c.diskMeasured) >= posterVolumeRefresh {
-		total, free, err := datafs.Usage(c.dir)
-		if err != nil || total <= 0 {
-			c.diskErrors.Add(1)
-			c.diskMeasured = time.Time{}
-			return false
-		}
-		c.diskMeasured = now
-		c.diskCap = used + free - segcache.MinFreeBytes(total)
-	}
-	limit := c.diskCap
+	needed := incoming - headroom
+
 	if c.diskLimit > 0 {
-		limit = min(limit, c.diskLimit)
+		needed = max(needed, used+incoming-replaced-c.diskLimit)
 	}
-	needed := used + incoming - limit
 	if needed <= 0 {
 		return true
 	}
@@ -315,6 +348,7 @@ func (c *posterCache) clearDisk() {
 	c.diskEpoch.Add(1)
 	c.diskIO.Lock()
 	defer c.diskIO.Unlock()
+	defer c.diskRevision.Add(1)
 	root, err := c.openRoot()
 	if err != nil {
 		c.diskErrors.Add(1)
@@ -336,5 +370,4 @@ func (c *posterCache) clearDisk() {
 		c.forgetDisk(key)
 		c.diskMu.Unlock()
 	}
-	c.diskMeasured = time.Time{}
 }

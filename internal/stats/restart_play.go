@@ -3,6 +3,7 @@ package stats
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -75,6 +76,13 @@ func (s *Service) interruptedPlay(ctx context.Context, scope restartScope, now t
 		return nil, err
 	}
 	defer rows.Close()
+	return readInterruptedPlay(rows, scope)
+}
+
+// readInterruptedPlay reads the single row selected by interruptedPlay or
+// pausedWakePlay (both select the same columns). More than one candidate
+// row is ambiguous and resumes nothing.
+func readInterruptedPlay(rows *sql.Rows, scope restartScope) (*interruptedPlay, error) {
 	if !rows.Next() {
 		return nil, rows.Err()
 	}
@@ -243,6 +251,15 @@ func (s *Service) resumeSource(ctx context.Context, p *core.PlaySession, now tim
 	if v := s.viewings.byKey[k]; v != nil && v.written {
 		return
 	}
+	s.bindResumedViewing(p, k, match, now)
+	delete(s.restarted, scope)
+}
+
+// bindResumedViewing binds replacement session p to the interrupted play's
+// History row: the row becomes the baseline of a new viewing keyed like p,
+// so later observations upsert the original row instead of creating one.
+// The caller holds s.vmu and has checked no written viewing owns the key.
+func (s *Service) bindResumedViewing(p *core.PlaySession, k viewingKey, match *interruptedPlay, now time.Time) {
 	s.viewings.evict()
 	v := &viewing{
 		row: match.session.ID, k: k, started: match.session.StartedAt, last: now,
@@ -253,5 +270,4 @@ func (s *Service) resumeSource(ctx context.Context, p *core.PlaySession, now tim
 	v.latest.measure.release = match.release
 	v.latest.releaseID = match.releaseID
 	s.viewings.byKey[k], s.viewings.bySession[p.ID] = v, v
-	delete(s.restarted, scope)
 }

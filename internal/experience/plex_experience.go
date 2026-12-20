@@ -47,11 +47,12 @@ func (s *Service) NewEpisodeBatch(o frontend.EpisodeBatchOptions) frontend.Episo
 func (*Service) NewContinueDeck(o frontend.ContinueDeckOptions) frontend.ContinueDeck {
 	return &ContinueDeck{LoadStoredHome: o.LoadStoredHome, Load: o.Load, PrepareOrder: o.PrepareOrder, Order: o.Order, Hydrate: o.Hydrate, Unavailable: o.Unavailable, PrepareAvailability: o.PrepareAvailability, Fallback: o.Fallback}
 }
-func (*Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
+func (s *Service) NewContinue(o frontend.ContinueOptions) frontend.Continue {
 	c := Continue{
+		IndexedHome: o.IndexedHome, ownedEpisodeSources: s.ownedEpisodeSources,
 		ShowOnDeck: o.ShowOnDeck, PrepareShowOnDeck: o.PrepareShowOnDeck, PrefetchTitles: o.PrefetchTitles,
 		Filter: o.Filter, State: o.State, Now: o.Now, Grandchildren: o.Grandchildren,
-		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, PreloadRatings: o.PreloadRatings,
+		NextEpisode: o.NextEpisode, NextEpisodes: o.NextEpisodes, Visible: o.Visible, Listed: o.Listed, PrepareVisibility: o.PrepareVisibility, PreloadRatings: o.PreloadRatings,
 		SameDayUnavailable: o.SameDayUnavailable, PrepareAvailability: o.PrepareAvailability, GetTitles: o.GetTitles, SectionAllowed: o.SectionAllowed,
 		OnError: o.OnError, FavoriteShows: o.FavoriteShows, Unrestricted: o.Unrestricted,
 	}
@@ -85,6 +86,10 @@ func (s *Service) SearchFor(src frontend.SearchSources, vis frontend.Visibility,
 	out := SearchFor(src, vis, unrestricted)
 	if s != nil {
 		out.gate = s.ensureSearchGate()
+		if s.d.StoredRootSearchPage != nil {
+			out.indexedTitles = s.indexedResolvedTitles
+			out.indexedReady = s.storedSearch
+		}
 		out.PrefetchParents = s.d.Search.PrefetchParents
 		out.Vibe.PrefetchParents = s.d.Search.PrefetchParents
 		out.CandidateParents = s.d.Search.CandidateParents

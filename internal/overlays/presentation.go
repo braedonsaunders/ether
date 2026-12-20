@@ -46,6 +46,9 @@ func (s *Service) InspectWithLang(ctx context.Context, u *core.User, t *core.Tit
 
 func (s *Service) inspectWithAspect(ctx context.Context, u *core.User, t *core.Title, cfg Settings, lang string, landscape bool) Presentation {
 	out := s.presentation(ctx, u, t, cfg, lang)
+	if cfg.hasCreditsLayer() {
+		out.Layers = append(out.Layers, creditsLayerReport(t, cfg, out.Elements.CreditsLabel, lang))
+	}
 	if cfg.ArtworkMode == ArtworkModeTextless {
 		out.Layers = append(out.Layers, s.logoLayerReport(ctx, u, t, cfg, lang, landscape))
 	}
@@ -137,6 +140,12 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		regions = contentrating.PreferredRegions(lang, serverRegion)
 	}
 	now := s.o.Now()
+	if evalCfg.showsCreditsLayer() {
+		page, _ := ctx.Value(creditsPageKey{}).(map[core.RatingKey]core.CreditsEvidence)
+		if evidence, ok := page[t.Key]; ok {
+			f.credits = &evidence
+		}
+	}
 	result := posterPlan(t, evalCfg, now, f, scores, sets, pluginLabels, lang, regions...)
 	if evalCfg.Enabled && !result.EpisodeBadgesOff && evalCfg.StatusFrame.active() {
 		ctx = s.withFrameEvidence(ctx, []core.Title{*t})
@@ -147,6 +156,7 @@ func (s *Service) presentation(ctx context.Context, u *core.User, t *core.Title,
 		}
 	}
 	if preview != nil {
+		preview.creditsLang = lang
 		preview.ageText, _ = posterAge(t, Settings{AgeStyle: AgeStyleShield}, lang, regions)
 		preview.officialAgeText, preview.ageBadgeKey = posterAge(t, Settings{AgeRatingFormat: AgeRatingBadge, RatingLayout: RatingLayoutPills}, lang, regions)
 		preview.numericAgeText, _ = posterAge(t, Settings{AgeRatingFormat: AgeRatingNumber}, lang, regions)
@@ -491,6 +501,16 @@ func posterPlan(t *core.Title, cfg Settings, now time.Time, f Facts, scores []ra
 			ContentRating:      age,
 			certificationBadge: badge,
 			Year:               t.Year,
+		}
+		if cfg.showsCreditsLayer() && t.Type == core.TypeMovie {
+			evidence := f.credits
+			if evidence == nil {
+				local := creditsFromTitle(t)
+				evidence = &local
+			}
+			scene := creditsScene(*evidence, cfg.CreditsLocal)
+			out.Elements.CreditsLabel = creditsLabel(scene, lang)
+			out.Elements.CreditsFallback = creditsLabel(scene, "en")
 		}
 		if cfg.Status && cfg.RibbonTrigger == RibbonTriggerStatus {
 			out.Elements.statusFallback, out.Elements.StatusColor = showRibbonStatus(t, "en")

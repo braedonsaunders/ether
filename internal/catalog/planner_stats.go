@@ -45,6 +45,10 @@ func (c *Catalog) RunPlannerStats(ctx context.Context) {
 	}
 }
 
+// WakePlannerStats asks the statistics job to look again soon, for a caller
+// that just finished building tables or indexes outside a catalogue sync.
+func (c *Catalog) WakePlannerStats() { c.wakePlannerStats() }
+
 func (c *Catalog) wakePlannerStats() {
 	select {
 	case c.plannerStatsWake <- struct{}{}:

@@ -80,8 +80,8 @@ type posterCache struct {
 	lifetime                                   context.Context
 	stop                                       context.CancelFunc
 	diskDone                                   chan struct{}
-	diskCap                                    int64
-	diskMeasured                               time.Time
+	diskUsage                                  func(string) (int64, int64, error)
+	diskRevision                               atomic.Uint64 // advances after a disk mutation
 	styleGeneration                            atomic.Pointer[styleGeneration]
 	dir                                        string
 	disk                                       map[string]*list.Element
@@ -108,7 +108,7 @@ func newPosterCache(o Options) *posterCache {
 	if o.RenderConcurrency <= 0 {
 		o.RenderConcurrency = max(2, runtime.GOMAXPROCS(0)/2)
 	}
-	c := &posterCache{flights: make(map[string]*posterFlight), memoryLimit: o.MemoryCacheBytes, diskLimit: o.DiskCacheBytes, renderLimit: min(o.RenderConcurrency, 16), playbackBusy: o.PlaybackBusy, renderChanged: make(chan struct{}), disk: make(map[string]*list.Element)}
+	c := &posterCache{flights: make(map[string]*posterFlight), memoryLimit: o.MemoryCacheBytes, diskLimit: o.DiskCacheBytes, diskUsage: datafs.Usage, renderLimit: min(o.RenderConcurrency, 16), playbackBusy: o.PlaybackBusy, renderChanged: make(chan struct{}), disk: make(map[string]*list.Element)}
 	c.lifetime, c.stop = context.WithCancel(context.Background())
 	if isAutomatic && c.memoryLimit > 0 {
 		c.decodedLimit = min(c.memoryLimit/4, 32<<20)
@@ -450,8 +450,12 @@ func (c *posterCache) writeDisk(key string, data []byte, epoch uint64) {
 	if c.dir == "" || !validCacheName(key+".jpg") || (c.diskLimit > 0 && size > c.diskLimit) || size > maxCachedPoster || len(data) == 0 {
 		return
 	}
-	c.diskIO.Lock()
+	headroom, ok := c.lockDiskSpace()
+	if !ok {
+		return
+	}
 	defer c.diskIO.Unlock()
+	defer c.diskRevision.Add(1)
 	if epoch != c.diskEpoch.Load() {
 		return
 	}
@@ -474,10 +478,7 @@ func (c *posterCache) writeDisk(key string, data []byte, epoch uint64) {
 		replaced = entry.Value.(diskPoster).size
 	}
 	c.diskMu.Unlock()
-	if c.diskLimit == 0 {
-		replaced = 0
-	}
-	if !c.pruneDisk(root, size-replaced, key) {
+	if !c.pruneDisk(root, headroom, size, replaced, key) {
 		return
 	}
 

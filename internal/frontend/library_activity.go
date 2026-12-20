@@ -83,3 +83,8 @@ type NextUpActivity interface {
 	// A zero limit returns the complete bounded selection for paging.
 	NextUp(context.Context, *Viewer, Device, string, int) ([]Title, error)
 }
+
+// MixedRecentlyAddedPager lists an admitted mixed library in added order.
+type MixedRecentlyAddedPager interface {
+	MixedRecentlyAddedPage(context.Context, *Viewer, Device, string, int, int) (Page, error)
+}

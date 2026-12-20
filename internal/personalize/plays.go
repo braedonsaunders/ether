@@ -130,10 +130,10 @@ func (e *Engine) handleEvent(ctx context.Context, ev state.Event) {
 	case state.EventProgress, state.EventPlayback, state.EventCompleted:
 		e.trackProgress(ctx, ev)
 		if ev.Completed || ev.Kind == state.EventCompleted || ev.State == "stopped" || ev.Imported || ev.Account || ev.Offline {
-			e.scheduleRebuild(ev.UserID)
+			e.debounceBuild(ev.UserID, false)
 		}
 	case state.EventScrobble, state.EventUnscrobble, state.EventRated:
-		e.scheduleRebuild(ev.UserID)
+		e.debounceBuild(ev.UserID, false)
 	}
 }
 
@@ -312,11 +312,16 @@ func (e *Engine) flushAttribution(ctx context.Context, viewer int64) {
 // scheduleRebuild rebuilds a viewer's model shortly after their state
 // changes, coalescing bursts (a season scrobble, a flurry of stops).
 func (e *Engine) scheduleRebuild(userID int64) {
+	e.debounceBuild(userID, true)
+}
+
+func (e *Engine) debounceBuild(userID int64, force bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.closed {
 		return
 	}
+	e.debounceForce[userID] = e.debounceForce[userID] || force
 	if t, ok := e.debounce[userID]; ok {
 		if t.Stop() {
 			t.Reset(e.opts.RebuildDebounce)
@@ -328,7 +333,14 @@ func (e *Engine) scheduleRebuild(userID int64) {
 		defer e.work.Done()
 		e.mu.Lock()
 		delete(e.debounce, userID)
+		force := e.debounceForce[userID]
+		delete(e.debounceForce, userID)
 		e.mu.Unlock()
-		e.request(userID)
+		if force {
+			e.request(userID)
+		} else {
+			// A peer may already have built this exact committed watch revision.
+			e.queueModel(userID, false, true, false, time.Time{})
+		}
 	})
 }
