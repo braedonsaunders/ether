@@ -128,10 +128,8 @@ func TestCodecsKeptOutsideAndroidMatroskaHLS(t *testing.T) {
 // Plex for Android (Mobile) asking for Matroska HLS gets no CODECS; Apple TV
 // asking for the same container does.
 //
-// Plex for Android (TV) (Shield, Google TV, Fire TV) matches the same quirk
-// and runs the same media3 code, so it gets the same variant. If TV ever needs
-// CODECS, narrow the "plex-android-matroska-hls" registry match and change
-// that case here.
+// Plex for Android (TV) and Plex for Amazon FireTV use the same variant when
+// their profiles ask for Matroska HLS.
 func TestDecideDrivesCodecsForAndroidMatroskaHLS(t *testing.T) {
 	info := android191Info(t, nil)
 	info.Video().ColorTransfer = "smpte2084"
@@ -142,6 +140,8 @@ func TestDecideDrivesCodecsForAndroidMatroskaHLS(t *testing.T) {
 	}
 	tv := mobile
 	tv.Product, tv.Device = "Plex for Android (TV)", "SHIELD Android TV"
+	fireTV := tv
+	fireTV.Product, fireTV.Device = "Plex for Amazon FireTV", ""
 	opts := allow()
 	opts.DirectPlay = false // the player asked for HLS, as it does for a stream
 
@@ -154,6 +154,8 @@ func TestDecideDrivesCodecsForAndroidMatroskaHLS(t *testing.T) {
 	}{
 		{"Plex for Android (Mobile), Matroska HLS", mobile, ContainerMatroska, true, false},
 		{"Plex for Android (TV), Matroska HLS (same quirk)", tv, ContainerMatroska, true, false},
+		{"Plex for Amazon FireTV, Matroska HLS", fireTV, ContainerMatroska, true, false},
+		{"Plex for Amazon FireTV, fMP4 HLS", fireTV, ContainerFMP4, true, true},
 		{"Plex for Android (Mobile), fMP4 HLS", mobile, ContainerFMP4, true, true},
 		{"Plex for Apple TV, Matroska HLS", appleTV, ContainerMatroska, false, true},
 		{"Plex Web, MPEG-TS HLS", plexWeb, ContainerMPEGTS, false, true},
@@ -171,6 +173,59 @@ func TestDecideDrivesCodecsForAndroidMatroskaHLS(t *testing.T) {
 			if got := hasCodecs(HLSVariantAttributes(info, d)); got != tc.wantCodecs {
 				t.Fatalf("CODECS present = %v, want %v: %s", got, tc.wantCodecs, HLSVariantAttributes(info, d))
 			}
+		})
+	}
+}
+
+func TestFireTVMatroskaHLSCopiesHEVCWithNegotiatedDynamicRange(t *testing.T) {
+	info := android191Info(t, func(v *core.StreamInfo) {
+		v.ColorTransfer = "smpte2084"
+		v.HEVCParameterSets = true
+		v.DolbyVision, v.DolbyVisionProfile, v.DolbyVisionLevel, v.DolbyVisionCompatibilityID = true, 8, 6, 1
+	})
+	info.Streams[1].Channels = 8
+	caps := core.ClientCaps{
+		Protocol: "plex", Product: "Plex for Amazon FireTV", Platform: "Android", Version: "2026.24.1",
+		MaxHeight: 2160, HDR10: true,
+		VideoCodecs: []string{"hevc"}, AudioCodecs: []string{"eac3"},
+		Containers: []string{"mkv"}, HLSContainers: []string{ContainerMatroska},
+	}
+	opts := allow()
+	opts.Protocol = core.ProtocolHLS
+	opts.DirectPlay = false
+	for _, tc := range []struct {
+		name        string
+		dolbyVision bool
+		filter      string
+	}{
+		{"HDR10 base layer", false, "dovi_rpu=strip=1,hevc_mp4toannexb"},
+		{"Dolby Vision", true, "hevc_mp4toannexb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := caps
+			if tc.dolbyVision {
+				client.DolbyVision, client.DVProfiles = true, []int{8}
+				direct := opts
+				direct.DirectPlay = true
+				if d := Decide(info, client, direct, Policy{}); d.Kind != core.DecisionDirectPlay || d.StripDolbyVision {
+					t.Fatalf("Dolby Vision direct play: %+v", d)
+				}
+			}
+			d := Decide(info, client, opts, Policy{})
+			if d.Kind != core.DecisionRemux || d.Container != ContainerMatroska || !d.AndroidMatroskaHLS ||
+				!d.VideoCopy || !d.AudioCopy || d.StripDolbyVision != !tc.dolbyVision {
+				t.Fatalf("Fire TV copy decision: %+v", d)
+			}
+			if attrs := HLSVariantAttributes(info, d); hasCodecs(attrs) || !strings.Contains(attrs, ",VIDEO-RANGE=PQ") {
+				t.Fatalf("Fire TV variant attributes: %s", attrs)
+			}
+			spec := baseSpec(info, d)
+			spec.Start, spec.StartSeg = 0, 0
+			args := buildArgs(spec)
+			if got := argValue(args, "-bsf:v"); got != tc.filter {
+				t.Fatalf("video filter = %q, want %q", got, tc.filter)
+			}
+			mustContain(t, args, "-r:v 23.976000")
 		})
 	}
 }

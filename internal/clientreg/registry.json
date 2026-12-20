@@ -1729,9 +1729,12 @@
     {
       "id": "plex-android-matroska-hls",
       "role": "quirk",
-      "notes": "Plex for Android Matroska-in-HLS transport. Its master playlist must not declare CODECS or SUPPLEMENTAL-CODECS, or the app's media3 player drops the muxed subtitle track (listed, never drawn); see transcode.HLSVariantAttributes. The match also covers Plex for Android (TV), which shares the player code.",
+      "notes": "Plex for Android and Plex for Amazon FireTV Matroska-in-HLS transport. Its master playlist omits CODECS and SUPPLEMENTAL-CODECS so the player discovers the muxed tracks in the media. See transcode.HLSVariantAttributes.",
       "quirks": ["plex-android-matroska-hls"],
-      "match": {"field": "product", "op": "contains", "value": "plex for android"}
+      "match": {"any": [
+        {"field": "product", "op": "contains", "value": "plex for android"},
+        {"field": "product", "op": "equals", "value": "plex for amazon firetv"}
+      ]}
     },
     {
       "id": "plex-android-mobile",
