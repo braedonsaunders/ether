@@ -423,3 +423,25 @@ func TestKeepLookupLeavesPlayAlone(t *testing.T) {
 		t.Fatalf("Play's TorBox read of a malformed answer: %v, want gone", err)
 	}
 }
+
+func TestKeepLookupAccountConfigured(t *testing.T) {
+	for kind := range keepPolicies {
+		t.Run(kind, func(t *testing.T) {
+			cfg := config.DebridProvider{ID: "p", Kind: kind, APIKey: testKey, Enabled: true}
+			e := newEntry(cfg, 1)
+			s := &Service{entries: []*entry{e}}
+			fp := e.accountFP()
+			// Even a provider that failed to start is still configured.
+			e.err = errors.New("unavailable")
+			if !s.KeepAccountConfigured("p", kind, fp) || s.KeepAccountConfigured("missing", kind, fp) ||
+				s.KeepAccountConfigured("p", "changed", fp) || s.KeepAccountConfigured("p", kind, "rotated") {
+				t.Fatal("wrong account identity")
+			}
+			cfg.Enabled = false
+			s.entries = []*entry{newEntry(cfg, 1)}
+			if s.KeepAccountConfigured("p", kind, fp) {
+				t.Fatal("disabled account")
+			}
+		})
+	}
+}
