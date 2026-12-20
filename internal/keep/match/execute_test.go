@@ -597,3 +597,44 @@ func TestExecuteFreshChoice(t *testing.T) {
 		t.Fatal(calls)
 	}
 }
+
+func TestExecuteResume(t *testing.T) {
+	for _, name := range []string{"own", "retry", "foreign", "spent"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			if name == "retry" {
+				j = leaseJob(t, s, must(s.Store.SupersedeJob(ctx, j, keep.JobRetry)))
+			}
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				check(t, q.AuthorizeSelect(ctx, debrid.KeepSelection{ItemID: "item", FileIDs: []string{"old"}}))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepInterrupted, ItemID: "item", ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+			}
+			j = leaseJob(t, s, settle(t, s, j, s.NewPass().Run(ctx, j)))
+			row := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]
+			if name == "spent" {
+				must(s.Store.BindSelection(ctx, row.ID, "item", []string{"old"}))
+			}
+			if name == "foreign" {
+				s.InstallID = "other"
+			}
+			a := s.Inventories(ctx)[0]
+			a.Items = map[string][]debrid.KeepItem{row.ContentKey: {{ID: "item", Pending: true}}}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			called := false
+			s.ResumeSelection = func(ctx context.Context, id string, q debrid.KeepResume) error {
+				called = true
+				if id != row.ProviderID || q.ItemID != row.ItemID || q.ClaimID != row.ClaimID || q.SelectCount != 1 || q.Release.Target == nil || q.Release.Target.Episode != 2 || q.Release.InfoHash != row.ContentKey || q.CredentialFP != row.CredentialFP {
+					t.Fatal(q)
+				}
+				return q.AuthorizeSelect(ctx, debrid.KeepSelection{ItemID: "item", FileIDs: []string{"new"}})
+			}
+			r := s.NewPass().Run(ctx, j)
+			d := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]
+			if called != (name == "own" || name == "retry") || r.Settle != nil || r.Verdict != runner.Downloading || called && (d.SelectCount != 2 || d.Selected[0] != "new") {
+				t.Fatalf("called %v, result %+v, row %+v", called, r, d)
+			}
+		})
+	}
+}

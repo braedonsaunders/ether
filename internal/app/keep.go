@@ -18,7 +18,8 @@ func (a *App) initKeep(installID string) {
 			return match.Sources{
 				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, Vault: a.vault,
 				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
-				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.RemovalStarted,
+				ResumeSelection: a.debrid.ResumeKeepSelection,
+				Claim:           a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.RemovalStarted,
 				InstallID: installID, Download: !a.cfg.Read().Debrid.CachedOnly,
 			}.LeaderPass(leader)
 		},

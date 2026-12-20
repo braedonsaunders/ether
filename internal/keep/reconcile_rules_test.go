@@ -497,3 +497,27 @@ func TestReconcileUnreadableColumns(t *testing.T) {
 		t.Errorf("only %d unreadable values stored, want at least %d", marked, floor)
 	}
 }
+
+func TestReconcileSelectionDue(t *testing.T) {
+	for _, created := range []bool{false, true} {
+		s, _, clock := newTestStore(t)
+		ctx := t.Context()
+		j, d := openAdd(t, s, clock, 1)
+		d = must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+		asJob(t, s, j, JobParked, d.ReadAt)
+		clock.db = d.ReadAt
+		in := Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemSelect, "T1")}
+		if created {
+			in.Claim = Claim{ClaimID: d.ClaimID, InstallID: d.InstallID, KeepLane: true, State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, ItemID: "T1"}
+		}
+		out := must(s.SettleDispatch(ctx, leader, in, park))
+		got := must(s.Job(ctx, j.ID))
+		want := out.ReadAt
+		if created {
+			want = clock.db
+		}
+		if out.Decision.Action != DispatchResume || out.Decision.Created != created || !out.ReadAt.After(clock.db) || !got.WaitUntil.Equal(want) {
+			t.Errorf("created %v: decision %+v, wait %v, now %v", created, out.Decision, got.WaitUntil, clock.db)
+		}
+	}
+}

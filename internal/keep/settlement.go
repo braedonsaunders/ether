@@ -220,7 +220,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		// One clock: every write below (row, job, publication) uses at, so
 		// the job's next run is exactly the row's stored read_at, except for
-		// an adoption, which makes it due at at.
+		// a handoff to the job, which makes it due now.
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
 		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
@@ -331,7 +331,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if n.Status != JobRunning {
 				n.OwnerNode = j.OwnerNode
 			}
-			if out.Adopt && (n.Status == JobParked || n.Status == JobQueued) {
+			resume := !inline && current && dec.Action == DispatchResume && dec.Created
+			if (out.Adopt || resume) && (n.Status == JobParked || n.Status == JobQueued) {
 				// Due now, whatever the continuation chose: the row reads
 				// again only after DownloadRecheck, so the job walk, which
 				// runs after reconciliation, meets the job first.

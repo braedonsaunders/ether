@@ -188,9 +188,10 @@ type keepTicket struct {
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
 	authorizeSelect func(context.Context, KeepSelection) error
-	slot            int   // the one add: free, held or spent (keepSlot*)
-	selects         int   // selection requests on the created item
-	denied          error // why the boundary refused a mutation (the first cause)
+	slot            int    // the one add: free, held or spent (keepSlot*)
+	selects         int    // selection requests on the created item
+	resumeItem      string // exact item proved by ResumeKeepSelection, with the add slot spent
+	denied          error  // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
 	sent   bool            // an add request left, in whatever lane

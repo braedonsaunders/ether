@@ -25,6 +25,7 @@ import (
 // and Download from the inverse of the server's cached-only setting.
 // MemberHealth reads existing evidence for one exact member, never samples articles.
 type Sources struct {
+	ResumeSelection   func(context.Context, string, debrid.KeepResume) error
 	Add               func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
 	Claim             func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
 	RemovalStarted    func(context.Context, string, string) (bool, error)
@@ -156,6 +157,20 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	}
 	if err != nil {
 		return runner.Result{Err: err}
+	}
+	// The ordinary matcher treats a torrent waiting for selection as
+	// downloading. Finish our own selection before that exit, using the
+	// original target even if the release has left the search results.
+	if p.ResumeSelection != nil && j.Adds > 0 && j.Kind != keep.JobPutBack {
+		open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+		if err != nil {
+			return runner.Result{Err: err}
+		}
+		for _, d := range open {
+			if !d.Unreadable && d.JobID == j.ID && d.State == keep.DispatchSelecting && d.Charged {
+				return p.resume(stepCtx, j, d)
+			}
+		}
 	}
 	key := request{title: j.TitleKey, profile: k.Profile}
 	var prior Resume

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
@@ -121,22 +122,49 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 		return err
 	}
 	q.AuthorizeSelect = func(ctx context.Context, sel debrid.KeepSelection) error {
-		// A renewal may have advanced the revision since the step started.
-		live, err := p.Store.Job(ctx, j.ID)
-		if err != nil {
-			return err
-		}
-		if live.OwnerNode != j.OwnerNode || !current(p.accounts) {
-			return keep.ErrStale
-		}
-		if err = p.Store.CheckLease(ctx, live); err != nil {
-			return err
-		}
-		_, err = p.Store.BindSelection(ctx, row.ID, sel.ItemID, sel.FileIDs)
-		return err
+		return p.bindSelection(ctx, j, row.ID, sel)
 	}
 	receipt, err := p.Add(ctx, a.ProviderID, q)
 	return receipt, row, err
+}
+
+func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel debrid.KeepSelection) error {
+	// A renewal may have advanced the revision since the step started.
+	live, err := p.Store.Job(ctx, j.ID)
+	if err != nil {
+		return err
+	}
+	if live.OwnerNode != j.OwnerNode || !current(p.accounts) {
+		return keep.ErrStale
+	}
+	if err = p.Store.CheckLease(ctx, live); err != nil {
+		return err
+	}
+	_, err = p.Store.BindSelection(ctx, id, sel.ItemID, sel.FileIDs)
+	return err
+}
+
+func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
+	r := runner.Result{Verdict: runner.Downloading, Coverage: j.Coverage}
+	if d.InstallID != p.InstallID || d.ProviderKind != config.DebridRealDebrid || d.SelectCount >= keep.MaxSelections {
+		return r
+	}
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, Private: d.Private, InfoHash: d.ContentKey}
+	if d.Target != "" {
+		rel.Target = &core.ReleaseTarget{}
+		if err := json.Unmarshal([]byte(d.Target), rel.Target); err != nil {
+			return runner.Result{Err: err}
+		}
+	}
+	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{
+		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel,
+		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
+			return p.bindSelection(ctx, j, d.ID, sel)
+		},
+	})
+	// No new add receipt. The next reading confirms the selection.
+	*p = *p.newPass()
+	return r
 }
 
 func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, dispatchID string, rc debrid.KeepReceipt, now time.Time, r *runner.Result) {

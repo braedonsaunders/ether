@@ -133,9 +133,8 @@ type Service struct {
 	keepBeforeSend func()
 	// keepMemory is Keep's own refusal state without a database.
 	keepMemory keepMemory
-	// cleanups tracks the removal work running off any caller: the startup
-	// runs of finishClaimCleanup and the deferred removal decisions. Close
-	// cancels them (life) and waits for them; none starts once it began.
+	// cleanups tracks startup and deferred removals and resumed Keep
+	// selections. Close cancels and joins them before draining claims.
 	cleanups   sync.WaitGroup
 	lifeMu     sync.Mutex
 	life       context.Context

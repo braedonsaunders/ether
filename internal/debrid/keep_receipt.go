@@ -347,7 +347,7 @@ func guardSelect(ctx context.Context, r apiRequest) error {
 		add = t.adds[n-1] // the ticket's one add
 	}
 	t.mu.Unlock()
-	if !createdBy(add, id) {
+	if id != t.resumeItem && !createdBy(add, id) {
 		return t.deny(errKeepSelectOwner)
 	}
 	if err := t.localChecks(ctx); err != nil {

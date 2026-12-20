@@ -644,7 +644,7 @@ func (s *Service) startClaimCleanup(nodeID string) {
 	}()
 }
 
-// startWork registers removal work that runs off its caller, with parent's
+// startWork registers removal or selection work with parent's
 // values and a context Close cancels; ok is false once Close began, and
 // then nothing may start. end is called when the work is over. A nil
 // Service (a test's scope) registers nothing.
