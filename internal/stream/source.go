@@ -50,8 +50,9 @@ type cursor struct {
 	backoffBlocked bool // paused during provider backoff; resumes once active read succeeds
 
 	// Playback read-ahead (playahead.go).
-	consumed int64 // sequential bytes this reader has read
-	playNext int64 // playback read-ahead covered up to here
+	consumed  int64  // sequential bytes this reader has read
+	playNext  int64  // playback read-ahead covered up to here
+	playLogID uint64 // assigned only by the play-ahead loop with debug enabled
 
 	// Of consumed, bytes whose reads completed, each counted once; spans are
 	// those reads, sorted and disjoint.
@@ -104,6 +105,7 @@ type source struct {
 	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
 	playRunning     bool               // protected by mu
 
+	playLog  *playLog                      // owned by the play-ahead loop
 	playLead atomic.Pointer[readAheadLead] // position and length from one playback report
 
 	meter      deliveryMeter // network delivery for this source (delivery.go)

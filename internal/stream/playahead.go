@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -306,6 +307,7 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			}
 		}
 	}()
+	s.logPlayFill(from)
 	err = s.e.prefetchRangeN(batchCtx, s.rel, s.plan, s.fo.cacheID, from, to-from, s.playAheadFetchOpts(batchCtx, c, parallel))
 	cancel()
 	<-watched
@@ -446,6 +448,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 				return yielding, nil
 			}
 		} else if busy < max(1, min(s.e.prefetchParallel(), s.raLimit()/2)) && pending < s.e.playMaxSpans {
+			s.logPlayFill(next)
 			chunkCtx, cancel := context.WithCancel(runCtx)
 			sp := &playSpan{from: next, to: min(next+playChunk, to), cancel: cancel}
 			next = sp.to
@@ -545,7 +548,7 @@ func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
 	for {
 		c, from, to, yielding := s.playTarget()
 		if c != nil && s.playReady(from, to, s.playAheadBytes()) {
-			s.logLeadShortfall(c, to)
+			s.logLeadShortfall(to)
 			return c, from, to, true
 		}
 		if !yielding {
@@ -565,19 +568,77 @@ func (s *source) playReady(from, to, depth int64) bool {
 	return from < to && (to == s.plan.size || to-from >= min(playLowWater, depth/8))
 }
 
-// logLeadShortfall logs, once per run or batch, a lead the plan stops short
-// of: by the room, a peer filling its depth or a gap in a RAR set.
-func (s *source) logLeadShortfall(c *cursor, to int64) {
-	lead := s.playLead.Load()
-	if lead == nil || !debuggate.Enabled(s.ctx, s.e.log) {
+// Only the source's own loop records transitions. Peer scans and the
+// batch watcher take snapshots without changing the log.
+var playLogSeq atomic.Uint64
+
+type playLog struct {
+	source, reader                uint64
+	offset, consumed, minConsumed int64
+	lead                          *readAheadLead
+	started                       readAheadLead
+	share                         int64
+	reason                        string
+}
+
+func (s *source) logPlayTarget(w playWindow, room, share int64, reason string) {
+	if !debuggate.Enabled(s.ctx, s.e.log) {
+		s.playLog = nil
 		return
 	}
-	s.mu.Lock()
-	next := c.next
-	s.mu.Unlock()
-	if end := next + min(lead.n, s.plan.size-next); end > to {
-		s.e.log.Debug("playback read-ahead short of the lead",
-			"release_ref", logredact.Fingerprint(s.fo.cacheID),
+	if s.playLog == nil {
+		s.playLog = &playLog{source: playLogSeq.Add(1)}
+	}
+	d := s.playLog
+	d.offset, d.consumed, d.minConsumed, d.lead = w.offset, w.consumed, w.minConsumed, w.lead
+	var reader uint64
+	if w.c != nil {
+		if w.c.playLogID == 0 {
+			w.c.playLogID = playLogSeq.Add(1)
+		}
+		reader = w.c.playLogID
+	}
+	if reader != d.reader {
+		s.e.log.Debug("playback read-ahead reader changed", "source", d.source,
+			"oldReader", d.reader, "reader", reader, "offset", w.offset)
+	}
+	if reader != d.reader || w.lead == nil {
+		d.started = readAheadLead{}
+	}
+	d.reader = reader
+	if reason == "inactive" && d.reason == "" {
+		return
+	}
+	if share != d.share || reason != d.reason {
+		d.share, d.reason = share, reason
+		s.e.log.Debug("playback read-ahead extension changed", "source", d.source,
+			"shareBytes", share, "roomBytes", room, "heldBytes", w.held, "reason", reason)
+	}
+}
+
+// A plan may already be covered. Log only the first dispatch for a
+// distinct report or a change of reader, including in a rolling run.
+func (s *source) logPlayFill(from int64) {
+	d := s.playLog
+	if d == nil || d.lead == nil || d.started == *d.lead {
+		return
+	}
+	d.started = *d.lead
+	s.e.log.Debug("playback read-ahead fill started", "source", d.source, "reader", d.reader,
+		"offset", d.offset, "consumedBytes", d.consumed, "minBytes", d.minConsumed,
+		"position", d.lead.position, "leadBytes", d.lead.n, "from", from)
+}
+
+// logLeadShortfall logs, once per run or batch, a lead the plan stops short
+// of: by the room, a peer filling its depth or a gap in a RAR set.
+func (s *source) logLeadShortfall(to int64) {
+	d := s.playLog
+	if d == nil || d.lead == nil {
+		return
+	}
+	next := d.offset
+	if end := next + min(d.lead.n, s.plan.size-next); end > to {
+		s.e.log.Debug("playback read-ahead short of the lead", "source", d.source,
 			"wantedBytes", end-next, "plannedBytes", max(0, to-next), "shortBytes", end-to)
 	}
 }
@@ -587,6 +648,8 @@ func (s *source) logLeadShortfall(c *cursor, to int64) {
 type playWindow struct {
 	c                                *cursor
 	from, ordinary, end, held, depth int64
+	offset, consumed, minConsumed    int64
+	lead                             *readAheadLead
 }
 
 func (s *source) playWindow() playWindow {
@@ -641,7 +704,8 @@ func (s *source) playWindow() playWindow {
 		end = gap
 		from = min(from, end)
 	}
-	return playWindow{c: c, depth: depth, from: from, ordinary: min(ordinary, end), end: end, held: max(0, c.playNext-ordinary)}
+	return playWindow{c: c, depth: depth, from: from, ordinary: min(ordinary, end), end: end,
+		held: max(0, c.playNext-ordinary), offset: c.next, consumed: c.consumed, minConsumed: minConsumed, lead: lead}
 }
 
 // playTarget caps total coverage beyond ordinary depth. A batch finishes
@@ -651,17 +715,21 @@ func (s *source) playTarget() (c *cursor, from, to int64, yielding bool) {
 	w := s.playWindow()
 	r, ok := s.e.cache.(core.SegmentCacheRoom)
 	if !ok || w.end <= w.ordinary {
+		s.logPlayTarget(w, 0, 0, "inactive")
 		return w.c, w.from, w.ordinary, false
 	}
 	room := r.AdmissibleRoom()
 	if room <= 0 {
+		s.logPlayTarget(w, 0, 0, "no_room")
 		return w.c, w.from, w.ordinary, false
 	}
 	share, short := s.extensionShare(room, w.held)
 	to = w.ordinary + min(w.end-w.ordinary, share)
 	if short {
+		s.logPlayTarget(w, room, share, "peer_depth")
 		return w.c, w.from, w.ordinary, s.playReady(w.from, to, w.depth)
 	}
+	s.logPlayTarget(w, room, share, "available")
 	return w.c, w.from, to, false
 }
 
