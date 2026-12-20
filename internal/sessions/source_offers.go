@@ -193,6 +193,53 @@ func (s *sourceOffers) IssueBatch(ctx context.Context, scope frontend.VersionSco
 			break
 		}
 	}
+	return s.issueAuthorizedBatch(ctx, scope, item, targets, allowed)
+}
+
+func (s *sourceOffers) IssueListedSourceOffers(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
+	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	if len(versions) == 0 || len(versions) > 128 {
+		return nil, nil, core.ErrNotAvailable
+	}
+	handles := s.broker.versionHandles(s.protocol)
+	_, allowed, err := handles.allowedOffers(frontend.WithQuietIdentity(ctx), scope, item)
+	if errors.Is(err, core.ErrNotFound) {
+		return nil, nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	kept := make([]frontend.Version, 0, len(versions))
+	targets := make([]frontend.SourceOfferTarget, 0, len(versions))
+	week := versionWeek(s.broker.deps.Now())
+	for _, version := range versions {
+		if version.ID == "" || len(version.ID) > 512 || !allowed[version.ID] {
+			continue
+		}
+		target := frontend.SourceOfferTarget{Item: item,
+			VersionHandle: encodeVersionHandle(handles.key, s.protocol, versionClaims{item: item, release: version.ID, week: week})}
+		if version.ReleaseID != version.ID && !strings.HasPrefix(version.ReleaseID, frontend.VersionSelectorPrefix) {
+			target.ListedRelease = version.ReleaseID
+		}
+		targets = append(targets, target)
+		kept = append(kept, version)
+	}
+	if len(targets) == 0 {
+		return nil, nil, nil
+	}
+	scope, err = s.authorize(ctx, scope, item)
+	if err != nil {
+		return nil, nil, err
+	}
+	offers, err := s.issueAuthorizedBatch(ctx, scope, item, targets, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	return kept, offers, nil
+}
+
+func (s *sourceOffers) issueAuthorizedBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, targets []frontend.SourceOfferTarget, allowed map[string]bool) ([]frontend.SourceOffer, error) {
 	if frontend.LegacySourceOffers(ctx) {
 		return s.issueLegacy(ctx, scope, targets, allowed)
 	}

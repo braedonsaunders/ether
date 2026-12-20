@@ -48,7 +48,7 @@ func (s *RowViewService) rowTokenMAC(data []byte, req frontend.RowViewRequest) [
 	return mac.Sum(nil)
 }
 
-func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate) ([]frontend.RowView, error) {
+func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string, candidates []rowViewCandidate, complete bool) ([]frontend.RowView, error) {
 	now := s.o.Now()
 	expires := now.Add(s.o.TTL).UnixMilli()
 	manifestExpiry := expires
@@ -90,7 +90,7 @@ func (s *RowViewService) newVelaVisit(req frontend.RowViewRequest, scope string,
 		manifestExpiry = min(manifestExpiry, row.expires)
 		views = append(views, frontend.RowView{ExpiresAt: time.UnixMilli(row.expires), ID: row.ref.Snapshot, Key: snap.Row.ID, Title: snap.Row.Title, Kind: snap.Row.Kind, Purpose: snap.Row.Purpose, Layout: snap.Row.Layout, Rank: snap.Row.Rank})
 	}
-	if len(views) > 0 {
+	if complete && len(views) > 0 {
 		s.velaManifests.Add(scope, velaVisitManifest{views, manifestExpiry})
 	} else {
 		s.velaManifests.Remove(scope)

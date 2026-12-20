@@ -367,6 +367,10 @@ func writePlaylistError(w http.ResponseWriter, err error) {
 		http.Error(w, "Forbidden", http.StatusForbidden)
 	case errors.Is(err, frontend.ErrBadPlaylist), errors.Is(err, frontend.ErrPlaylistTooLarge):
 		http.Error(w, "Bad Request", http.StatusBadRequest)
+	case errors.Is(err, frontend.ErrDetailPending):
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "2")
+		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 	default:
 		http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 	}

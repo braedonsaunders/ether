@@ -512,6 +512,9 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), priority, releaseID)
 	if err != nil {
 		e.release(rel)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if IsRejection(err) {
 			err = fmt.Errorf("%w: %w", core.ErrReleaseRejected, err)
 		}
@@ -526,6 +529,39 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) && rel.par2IndexFile() != nil {
 		e.warmRepair(rel, releaseID)
 	}
+	if p.kind == kindArchiveRaw {
+		if !openStart.IsZero() {
+			e.log.Debug("stream: release opened",
+				"release_ref", logredact.Fingerprint(releaseID),
+				"kind", p.kind,
+				"size", p.size,
+				"restored", p.restored,
+				"duration", time.Since(openStart),
+			)
+		}
+		return e.openArchiveVolumesSource(rel, p, releaseID, liveStart, missingStart), nil
+	}
+	src := newSource(e, rel, p, releaseID)
+	if p.hasRARGap() {
+		src.reportResolvedLayout = sync.OnceFunc(func() { e.reportOpenedLayout(p, releaseID, feedbackID) })
+	} else {
+		e.reportOpenedLayout(p, releaseID, feedbackID)
+	}
+	src.liveStart, src.missingStart = liveStart, missingStart
+	if !openStart.IsZero() {
+		e.log.Debug("stream: release opened",
+			"release_ref", logredact.Fingerprint(releaseID),
+			"kind", p.kind,
+			"size", p.size,
+			"restored", p.restored,
+			"duration", time.Since(openStart),
+		)
+	}
+	return src, nil
+}
+
+func (e *Engine) reportOpenedLayout(p *plan, releaseID, feedbackID string) {
+	rel := p.rel
 	if cb := e.opts.OnLayout; cb != nil && rel.doc.MetaValue(nzb.MetaRuntimeExcluded) == "" && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
 		p.report.Do(func() {
 			e.mu.Lock()
@@ -542,30 +578,6 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 			})
 		})
 	}
-	if p.kind == kindArchiveRaw {
-		if !openStart.IsZero() {
-			e.log.Debug("stream: release opened",
-				"release_ref", logredact.Fingerprint(releaseID),
-				"kind", p.kind,
-				"size", p.size,
-				"restored", p.restored,
-				"duration", time.Since(openStart),
-			)
-		}
-		return e.openArchiveVolumesSource(rel, p, releaseID, liveStart, missingStart), nil
-	}
-	src := newSource(e, rel, p, releaseID)
-	src.liveStart, src.missingStart = liveStart, missingStart
-	if !openStart.IsZero() {
-		e.log.Debug("stream: release opened",
-			"release_ref", logredact.Fingerprint(releaseID),
-			"kind", p.kind,
-			"size", p.size,
-			"restored", p.restored,
-			"duration", time.Since(openStart),
-		)
-	}
-	return src, nil
 }
 
 // openArchiveVolumesSource builds an archiveVolumesSource backed by either one

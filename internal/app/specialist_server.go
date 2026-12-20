@@ -77,7 +77,11 @@ func (a *App) buildServerRole(ctx context.Context, _ config.Config) error {
 	a.closers = append(a.closers, a.frontends.close)
 	a.buildFlows()
 	consoleMux := http.NewServeMux()
-	consoleMux.Handle("/ether/", a.perf.wrap("console", a.buildAdmin()))
+	console := a.buildAdmin()
+	if a.clustered() && a.catalog != nil {
+		console = withCatalogueRevision(console, a.catalog.PrepareCatalogueRequest)
+	}
+	consoleMux.Handle("/ether/", a.perf.wrap("console", console))
 	consoleRedirect := a.consoleRedirect()
 	consoleMux.Handle("/ether", consoleRedirect)
 	consoleMux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

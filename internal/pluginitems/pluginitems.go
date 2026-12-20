@@ -25,13 +25,27 @@ import (
 )
 
 const currentFTSVersion int64 = 1
+const reindexCursorMigrationVersion = 88
 
 var pluginItemsRestoreGen atomic.Uint64
+
+func addReindexCursorColumn(dialect store.Dialect) func(context.Context, *sql.Tx) error {
+	return func(ctx context.Context, tx *sql.Tx) error {
+		if hasColumnTx(ctx, tx, dialect, "plugin_kinds", "reindex_after_ref") {
+			return nil
+		}
+		_, err := tx.ExecContext(ctx, `ALTER TABLE plugin_kinds ADD COLUMN reindex_after_ref TEXT NOT NULL DEFAULT ''`)
+		return err
+	}
+}
 
 func init() {
 	store.Register("pluginitems", 26, `ALTER TABLE plugin_sync_state ADD COLUMN failure_json TEXT NOT NULL DEFAULT '';`)
 	store.Register("pluginitems", 27, `SELECT 1;`)
 	store.Register("pluginitems", 75, `ALTER TABLE plugin_resolutions ADD COLUMN winner_generation TEXT NOT NULL DEFAULT '';`)
+	store.Register("pluginitems", reindexCursorMigrationVersion, "SELECT 1;")
+	store.RegisterSQLiteApply("pluginitems", reindexCursorMigrationVersion, addReindexCursorColumn(store.SQLite))
+	store.RegisterPostgresApply("pluginitems", reindexCursorMigrationVersion, addReindexCursorColumn(store.Postgres))
 	store.Register("pluginitems", 31, `
 CREATE TABLE IF NOT EXISTS plugin_catalogue_revision (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -45,31 +59,15 @@ INSERT INTO plugin_catalogue_revision (id, revision) VALUES (1, 0) ON CONFLICT(i
 	// search_tsv exists only on PostgreSQL (SQLite searches plugin_item_fts),
 	// so a cluster's dump restored on a standalone server skips it.
 	store.RegisterLocalColumn("plugin_items", "search_tsv")
-	// Logical restores never carry SQLite's virtual plugin_item_fts table,
-	// and a SQLite backup restored onto PostgreSQL lacks plugin_items.search_tsv
-	// (which defaults to ''::tsvector). Mark affected kinds pending so startup
-	// rebuilds the engine's search index in bounded, resumable keyset batches.
+	// The physical search indexes are local to the destination engine.
+	// Repair them as part of the restore write, before the service opens.
 	store.RegisterRestore("pluginitems_search", func(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
+			if err := repairPluginProjectionsTx(ctx, tx, store.RestoreDialect(ctx) == store.Postgres); err != nil {
+				return err
+			}
 			pluginItemsRestoreGen.Add(1)
-			if err := advanceCatalogueRevision(ctx, tx, true); err != nil {
-				return err
-			}
-			if store.RestoreDialect(ctx) == store.Postgres {
-				_, err := tx.ExecContext(ctx, `
-UPDATE plugin_kinds
-SET fts_version = 0
-WHERE EXISTS (
-	SELECT 1
-	FROM plugin_items i
-	WHERE i.plugin_id = plugin_kinds.plugin_id
-	  AND i.kind_key = plugin_kinds.kind_key
-	  AND i.search_tsv = ''::tsvector
-)`)
-				return err
-			}
-			_, err := tx.ExecContext(ctx, `UPDATE plugin_kinds SET fts_version = 0`)
-			return err
+			return advanceCatalogueRevision(ctx, tx, true)
 		}, nil
 	})
 	// Migration 9: persist each item's content-rating enforcement level
@@ -169,6 +167,15 @@ DROP INDEX IF EXISTS plugin_item_fields_lookup_int;
 CREATE INDEX plugin_item_fields_lookup_int ON plugin_item_fields(field, v_int, item_ref) WHERE v_text = '' OR v_int <> 0;
 `)
 
+	const consoleFacetCountIndex = `
+CREATE INDEX IF NOT EXISTS plugin_item_field_tally_console_count
+	ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text) WHERE cnt > 0;
+`
+	// Repair installations where migration 7 already ran. PostgreSQL bounds
+	// index keys for long plugin facet values using the existing count index.
+	store.Register("pluginitems", 76, consoleFacetCountIndex)
+	store.RegisterDialect("pluginitems", 76, store.Postgres, "SELECT 1;")
+
 	fieldTallyMigration := func(from string) string {
 		return `
 CREATE TABLE plugin_item_field_tally (
@@ -193,7 +200,7 @@ CREATE INDEX plugin_item_field_tally_count
 	ON plugin_item_field_tally(library_id, level, field, cnt DESC, v_text);
 `
 	}
-	store.Register("pluginitems", 7, fieldTallyMigration("plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref"))
+	store.Register("pluginitems", 7, fieldTallyMigration("plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref")+consoleFacetCountIndex)
 	store.RegisterDialect("pluginitems", 7, store.Postgres, pgItemBackfillStats+store.TranslateDDL(fieldTallyMigration(pgBackfillItemFieldSource)))
 
 	store.Register("pluginitems", 5, `
@@ -527,6 +534,8 @@ type Options struct {
 	OnAttention func(ctx context.Context, pluginID, reason string)
 	// OnSyncEvent is an optional non-blocking observer for plugin library sync lifecycle.
 	OnSyncEvent func(SyncEvent)
+	// OnPushCatalogueWrite publishes host viewer policy after a push mutation commits.
+	OnPushCatalogueWrite func(context.Context, core.LibraryID)
 	// DisableWriteChunkBudget lets fixtures use the caller's context for
 	// SQLite writes when they are exercising behavior outside the write budget.
 	DisableWriteChunkBudget bool
@@ -561,6 +570,7 @@ type Service struct {
 	isLeader          func() bool
 	onAttention       func(ctx context.Context, pluginID, reason string)
 	onSyncEvent       func(SyncEvent)
+	onPushWrite       func(context.Context, core.LibraryID)
 	metadataObserver  atomic.Pointer[func(context.Context, []core.RatingKey)]
 	maxPluginItems    int
 	maxPluginItemsFor func(pluginID string) int
@@ -614,7 +624,6 @@ type Service struct {
 	playlistReverseReady atomic.Bool
 	playlistIndexDone    chan struct{}
 	playlistOrderDone    chan struct{}
-	searchUpgradeDone    chan struct{}
 }
 
 // New opens the pluginitems Service over a migrated database.
@@ -631,7 +640,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	if o.MaxPluginItems <= 0 {
 		o.MaxPluginItems = DefaultMaxPluginItems
 	}
-	bgCtx, bgCancel := context.WithCancel(context.Background())
+	bgCtx, bgCancel := context.WithCancel(store.WithBackgroundDB(context.Background()))
 	s := &Service{
 		db:                db,
 		log:               o.Logger.With("component", "pluginitems"),
@@ -642,6 +651,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 		isLeader:          o.IsLeader,
 		onAttention:       o.OnAttention,
 		onSyncEvent:       o.OnSyncEvent,
+		onPushWrite:       o.OnPushCatalogueWrite,
 		maxPluginItems:    o.MaxPluginItems,
 		maxPluginItemsFor: o.MaxPluginItemsFor,
 		kindCacheGen:      pluginItemsRestoreGen.Load(),
@@ -666,18 +676,7 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 
 		disableWriteChunkBudget: o.DisableWriteChunkBudget,
 	}
-	// Seed the sequence row if a test opened the table without data, and
-	// load the highest stored sync generation so PageFreshness never rewinds.
-	if _, err := db.ExecContext(ctx, `INSERT INTO plugin_items_seq(id, next) VALUES(1, 1) ON CONFLICT(id) DO NOTHING`); err != nil {
-		bgCancel()
-		return nil, fmt.Errorf("pluginitems: seed seq: %w", err)
-	}
-	if err := s.reindexPendingKinds(ctx); err != nil {
-		bgCancel()
-		return nil, fmt.Errorf("pluginitems: reindex pending kinds: %w", err)
-	}
-	s.scheduleStaleArtistReindexes(ctx)
-	s.ensureParentTallies(ctx)
+	// Load the highest stored sync generation so PageFreshness never rewinds.
 	var maxGen int64
 	if err := db.QueryRowContext(ctx, `SELECT COALESCE(MAX(generation), 0) FROM plugin_sync_state`).Scan(&maxGen); err != nil {
 		bgCancel()
@@ -691,8 +690,6 @@ func New(ctx context.Context, db *sql.DB, o Options) (*Service, error) {
 	if store.DialectOf(db) == store.Postgres {
 		s.playlistIndexDone = make(chan struct{})
 		go s.runPlaylistIndexWorker()
-		s.searchUpgradeDone = make(chan struct{})
-		go s.runPostgresSearchUpgrade()
 	}
 	s.playlistOrderDone = make(chan struct{})
 	go s.backfillPlaylistOrder()

@@ -81,7 +81,7 @@ func (a *App) notifySessionsChanged() {
 		return
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
-	if a.streamRT.PublishSessions(context.Background(), owner.localSessions()) {
+	if a.streamRT.PublishSessions(context.Background(), owner.localConsoleSessions()) {
 		a.streamRT.PublishDashboard(context.Background())
 	}
 }
@@ -278,7 +278,7 @@ func (a *App) watchConsoleSessions(ctx context.Context) {
 		return
 	}
 	owner := ownerPlayback{Playback: a.playback, app: a}
-	a.streamRT.watchSessions(ctx, consoleSessionsEvery, owner.localSessions)
+	a.streamRT.watchSessions(ctx, consoleSessionsEvery, owner.localConsoleSessions)
 }
 
 func (r *consoleStreamRuntime) watchSessions(ctx context.Context, every time.Duration, list func() []*core.PlaySession) {
@@ -335,9 +335,9 @@ func consoleSessionsSignature(sessions []*core.PlaySession) string {
 		if display := frontend.PlayingSourceDisplay(s); display != nil {
 			rel, origin = display.ReleaseName, display.SourceOrigin
 		}
-		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%t\t%t\t%s\t%t\t%d\t%s\t%s\t%s\t%s",
+		rows = append(rows, fmt.Sprintf("%s\t%d\t%s\t%s\t%s\t%t\t%t\t%s\t%s\t%t\t%d\t%s\t%s\t%s\t%s",
 			s.ID, s.Key, s.TitleName, s.Decision, s.DecisionReason,
-			s.DecisionVideoCopy, s.DecisionAudioCopy, s.ViewerState,
+			s.DecisionVideoCopy, s.DecisionAudioCopy, s.Liveness, s.ViewerState,
 			s.ViewOffset != nil, s.Failovers, origin, s.QualityFallback,
 			rel, liveChannel))
 	}

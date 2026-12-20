@@ -15,13 +15,38 @@ const (
 	startupRecoveryLimit = 25 * time.Second
 )
 
+func (s *session) resetStartupDeliveryLocked() {
+	s.startupDeliveryEpoch++
+	s.startupDeliveryInterrupted = false
+	s.outputViewing = outputViewingClock{}
+}
+
+func (s *session) startupDeliveryActiveLocked() bool {
+	return s.registered && !s.closed && !s.preparedOnly && !s.stoppedBySurface &&
+		s.viewerState != "paused" && s.viewerState != "stopped"
+}
+
+// A provisional playing report can mark the picture before the player
+// has advanced. Use actual viewing progress to bound source evidence.
+func (s *session) tracksStartupDeliveryLocked(g *generation) bool {
+	return s.startupDeliveryActiveLocked() && s.cur == g && s.outputViewing.watched < core.StartupSuccessProgress
+}
+
+func (s *session) noteStartupDeliveryInterruption(g *generation, epoch uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.startupDeliveryEpoch == epoch && s.tracksStartupDeliveryLocked(g) {
+		s.startupDeliveryInterrupted = true
+	}
+}
+
 var errStartupSourceUnavailable = errors.New("playback could not start: no playable source")
 var errChosenSourceTooSlow = errors.New("the source is too slow to play the version you chose")
 
 // checkStartupStarvation gives a blocked startup read a recovery window.
 // Once armed, the deadline belongs to the playback session: encoder retries,
 // short gaps between reads and provisional selections cannot renew it.
-func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, blocked time.Duration, now time.Time) bool {
+func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.RecoveryBuffer, blocked time.Duration, now time.Time, epoch uint64) bool {
 	s.mu.Lock()
 	if s.closed || s.cur != g {
 		s.mu.Unlock()
@@ -36,6 +61,9 @@ func (m *Manager) checkStartupStarvation(s *session, g *generation, b core.Recov
 	}
 	if s.startupDeadline.IsZero() && blocked >= startupStallEvidence {
 		s.startupDeadline = now.Add(startupStallDeadline - blocked)
+	}
+	if blocked >= startupStallEvidence && s.startupDeliveryEpoch == epoch && s.tracksStartupDeliveryLocked(g) {
+		s.startupDeliveryInterrupted = true
 	}
 	armed := !s.startupDeadline.IsZero()
 	if !armed || now.Before(s.startupDeadline) || s.startupRecovering {

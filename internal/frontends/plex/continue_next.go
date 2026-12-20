@@ -5,7 +5,15 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
+
+type indexedContinueKey struct{}
+
+func indexedContinue(ctx context.Context) bool {
+	_, global := ctx.Value(indexedContinueKey{}).(struct{})
+	return global || buildingHomeScreen(ctx)
+}
 
 func (s *Server) continueExperience(pr *Request) frontend.Continue {
 	return s.continueExperienceForSection(pr, Section{})
@@ -19,9 +27,6 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 	batch := s.exp().NewEpisodeBatch(batchOpts)
 	vis := frontend.Visibility{Policy: s.policy()}
 	deckOpts := frontend.ContinueDeckOptions{
-		LoadStoredHome: func(ctx context.Context, shows []frontend.RatingKey) (map[frontend.RatingKey][]frontend.Title, map[frontend.RatingKey]frontend.WatchStatus, bool) {
-			return s.loadHomeDeckEpisodes(ctx, pr, shows)
-		},
 		Load: func(ctx context.Context, shows []frontend.RatingKey) (map[frontend.RatingKey][]frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
 			titles := make([]frontend.Title, 0, len(shows))
 			for _, show := range shows {
@@ -72,6 +77,9 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		Grandchildren: func(ctx context.Context, k frontend.RatingKey) ([]frontend.Title, error) {
 			return s.metadataGrandchildren(frontend.WithNoContainerExpand(ctx), pr, k)
 		},
+		Listed: func(ctx context.Context, titles []frontend.Title) []frontend.Title {
+			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
+		}, PrepareVisibility: vis.PrepareTitles,
 		Unrestricted: func(u *frontend.Viewer) bool { return !s.viewerRestricted(u) },
 		NextEpisode: func(ctx context.Context, k frontend.RatingKey) (*frontend.Title, error) {
 			if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
@@ -104,6 +112,10 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		OnError:   func(err error) { s.log.Warn("load in-progress", "err", err) }}
 	if scope.ID != 0 {
 		vis := s.sectionVisibility(s.ctx, scope)
+		opts.Listed = func(ctx context.Context, titles []frontend.Title) []frontend.Title {
+			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
+		}
+		opts.PrepareVisibility = vis.PrepareTitles
 		opts.Visible = func(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
 			return s.visibleTitleWith(ctx, vis, u, t)
 		}
@@ -126,104 +138,26 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		opts.EpisodeOrder = s.episodeOrder()
 	}
 	if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
-		opts.NextEpisodes = local.ContinueEpisodes
+		reader, indexed := s.catalog().(frontend.HomeEpisodeSuccessors)
+		if indexed {
+			opts.IndexedHome = indexedContinue
+		} else {
+			opts.IndexedHome = buildingHomeScreen
+		}
+		opts.NextEpisodes = func(ctx context.Context, keys []frontend.RatingKey) (map[frontend.RatingKey]*frontend.Title, error) {
+			var rows map[frontend.RatingKey]*frontend.Title
+			var err error
+			if indexed && pr.User != nil && indexedContinue(ctx) {
+				rows, err = reader.HomeNextEpisodes(ctx, pr.User.ID, keys)
+			} else {
+				rows, err = local.ContinueEpisodes(ctx, keys)
+			}
+			if err != nil {
+				responseexpiry.Note(ctx, s.now())
+			}
+			return rows, err
+		}
 	}
 	opts.Filter = s.exp().ContinueFilter(opts.State, opts.Filter)
 	return s.exp().NewContinue(opts)
-}
-
-// loadHomeDeckEpisodes prepares the ordered episode lists before the selector
-// chooses among watched, resumable and available episodes.
-func (s *Server) loadHomeDeckEpisodes(ctx context.Context, pr *Request, shows []frontend.RatingKey) (map[frontend.RatingKey][]frontend.Title, map[frontend.RatingKey]frontend.WatchStatus, bool) {
-	reader, ok := s.catalog().(frontend.HomeContinueEpisodeCatalog)
-	if !ok || !buildingHomeScreen(ctx) {
-		return nil, nil, false
-	}
-	ctx = reqmemo.WithPageSnapshot(ctx)
-	episodes := make(map[frontend.RatingKey][]frontend.Title, len(shows))
-	owned, err := s.homeOwnedEpisodes(ctx, pr, shows)
-	if err != nil {
-		return nil, nil, true
-	}
-	for show, rows := range owned {
-		episodes[show] = rows
-	}
-	unowned := make([]frontend.RatingKey, 0, len(shows))
-	for _, show := range shows {
-		if _, found := owned[show]; !found {
-			unowned = append(unowned, show)
-		}
-	}
-	shows = unowned
-	var grouped map[frontend.RatingKey]bool
-	if order, ok := s.episodeOrder().(frontend.HomeEpisodeOrder); ok {
-		var err error
-		grouped, err = order.HomeGrouped(ctx, pr.User, shows)
-		if err != nil {
-			return nil, nil, true
-		}
-		var keys []frontend.RatingKey
-		for show := range grouped {
-			keys = append(keys, show)
-		}
-		groups, err := order.HomeGroups(ctx, pr.User, keys)
-		if err != nil {
-			return nil, nil, true
-		}
-		for show, group := range groups {
-			episodes[show] = group.Episodes
-		}
-	}
-	var remaining []frontend.RatingKey
-	for _, show := range shows {
-		if !grouped[show] {
-			remaining = append(remaining, show)
-		}
-	}
-	var canonical, projected []frontend.RatingKey
-	for _, title := range s.getTitles(withStoredPolicy(ctx), remaining) {
-		if viewerEpisodeOrder(&title) && !title.Key.Allocated() {
-			canonical = append(canonical, title.Key)
-		} else {
-			projected = append(projected, title.Key)
-		}
-	}
-	stored, err := reader.HomeGroupEpisodes(ctx, canonical)
-	if err != nil {
-		return nil, nil, true
-	}
-	for show, rows := range stored {
-		episodes[show] = rows
-	}
-	if len(projected) > 0 {
-		stored, err := reader.StoredGrandchildren(ctx, projected)
-		if err != nil {
-			return nil, nil, true
-		}
-		for show, rows := range stored {
-			episodes[show] = rows
-		}
-	}
-	var candidates []frontend.Title
-	for _, rows := range episodes {
-		candidates = append(candidates, rows...)
-	}
-	vis := frontend.Visibility{Policy: s.policy()}
-	ctx = frontend.WithCatalogViewer(ctx, pr.User)
-	allowed := make(map[frontend.RatingKey]bool, len(candidates))
-	for _, title := range vis.Listed(ctx, candidates) {
-		allowed[title.Key] = true
-	}
-	candidates = candidates[:0]
-	for show, rows := range episodes {
-		kept := make([]frontend.Title, 0, len(rows))
-		for _, title := range rows {
-			if allowed[title.Key] {
-				kept = append(kept, title)
-			}
-		}
-		episodes[show] = kept
-		candidates = append(candidates, kept...)
-	}
-	return episodes, s.stateFor(ctx, pr, candidates), true
 }

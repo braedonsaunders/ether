@@ -125,9 +125,9 @@ func (b *Broker) refreshStartupClientVersion(ctx context.Context, viewer int64, 
 func (b *Broker) storePlayCaps(ctx context.Context, viewer int64, protocol frontend.Protocol, device string, caps core.ClientCaps) {
 	caps = copyRequest(frontend.PlanRequest{Caps: caps}).Caps
 	identity := startupCapsIdentity(caps)
-	now := b.deps.Now()
 	key := deviceKey{viewer: viewer, protocol: protocol, device: device}
 	b.mu.Lock()
+	now := b.deps.Now()
 	if b.playCapsByDevice == nil {
 		b.playCapsByDevice = make(map[deviceKey]rememberedPlayCaps)
 	}
@@ -183,7 +183,7 @@ func (b *Broker) rememberedPlayCaps(ctx context.Context, viewer int64, protocol 
 			b.mu.Unlock()
 			return copyRequest(frontend.PlanRequest{Caps: caps}).Caps, true
 		}
-		b.playCapsByDevice[key] = rememberedPlayCaps{caps: copyRequest(frontend.PlanRequest{Caps: caps}).Caps, at: at, stored: at}
+		b.playCapsByDevice[key] = rememberedPlayCaps{caps: copyRequest(frontend.PlanRequest{Caps: caps}).Caps, at: at, stored: at, failureIdentity: startupCapsIdentity(caps)}
 	}
 	b.mu.Unlock()
 	return caps, true

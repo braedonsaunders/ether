@@ -66,14 +66,7 @@ func (s *Server) serveMusicCover(w http.ResponseWriter, r *http.Request, title *
 		if err != nil || len(data) == 0 || ctx.Err() != nil {
 			return false
 		}
-		data, ct, err = s.transformPhoto(r, data, ct)
-		if err != nil || len(data) == 0 {
-			return false
-		}
-		w.Header().Add("Vary", "X-Plex-Product")
-		w.Header().Add("Vary", "X-Plex-Token")
-		writeArtworkBytes(w, r, data, ct, kitimages.Revalidate)
-		return true
+		return s.tryWritePluginImageBytes(w, r, data, ct)
 	}
 
 	// Prefer real artwork before any generated placeholder:
@@ -104,14 +97,12 @@ func (s *Server) serveMusicCover(w http.ResponseWriter, r *http.Request, title *
 				return
 			}
 		}
-		if !musicTitleHasExplicitCover(title, element) && !musicTitleHasExplicitCover(album, "thumb") {
-			placeholderTitle, fallbackKind := title, "SONG"
-			if album != nil {
-				placeholderTitle, fallbackKind = album, "ALBUM"
-			}
-			if s.tryMusicPlaceholder(r, placeholderTitle, fallbackKind, width, write) {
-				return
-			}
+		placeholderTitle, fallbackKind := title, "SONG"
+		if album != nil {
+			placeholderTitle, fallbackKind = album, "ALBUM"
+		}
+		if s.tryMusicPlaceholder(r, placeholderTitle, fallbackKind, width, write) {
+			return
 		}
 	} else if s.plexTypeFor(ctx, title) == plexBaseAlbum {
 		if s.tryMusicAlbumTrackCover(realReq, title, 0, width, write) {
@@ -123,21 +114,17 @@ func (s *Server) serveMusicCover(w http.ResponseWriter, r *http.Request, title *
 				return
 			}
 		}
-		if !musicTitleHasExplicitCover(title, element) {
-			if s.tryMusicPlaceholder(r, title, "ALBUM", width, write) ||
-				s.tryMusicCover(r, title, element, width, write) {
-				return
-			}
+		if s.tryMusicPlaceholder(r, title, "ALBUM", width, write) ||
+			!musicTitleHasExplicitCover(title, element) && s.tryMusicCover(r, title, element, width, write) {
+			return
 		}
 	} else if s.plexTypeFor(ctx, title) == plexBaseArtist {
 		if s.tryMusicArtistAlbumCover(realReq, title, width, write) {
 			return
 		}
-		if !musicTitleHasExplicitCover(title, element) {
-			if s.tryMusicPlaceholder(r, title, "ARTIST", width, write) ||
-				s.tryMusicCover(r, title, element, width, write) {
-				return
-			}
+		if s.tryMusicPlaceholder(r, title, "ARTIST", width, write) ||
+			!musicTitleHasExplicitCover(title, element) && s.tryMusicCover(r, title, element, width, write) {
+			return
 		}
 	}
 	// Keep a temporary failure retryable. No image bytes have been written.

@@ -382,6 +382,11 @@ func (k *kindMediaSource) ReadMetadataAtContext(ctx context.Context, p []byte, o
 	}
 	return k.ReadAtContext(ctx, p, off)
 }
+func (k *kindMediaSource) NeedsEncoderWarmBuffer() bool {
+	_, prefetchedBySource := k.inner.(core.PrefetchReaderAt)
+	return !prefetchedBySource
+}
+
 func (k *kindMediaSource) ReadAtPrefetchContext(ctx context.Context, p []byte, off int64) (int, error) {
 	if pr, ok := k.inner.(core.PrefetchReaderAt); ok {
 		return pr.ReadAtPrefetchContext(ctx, p, off)

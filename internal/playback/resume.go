@@ -1074,6 +1074,7 @@ func (s *resumeStore) manyLookups(ctx context.Context, userID int64) bool {
 // forgetResume drops a read request's memo of one record and of the set.
 func forgetResume(ctx context.Context, userID int64, key core.RatingKey) {
 	reqmemo.Forget(ctx, resumeMemoKey(userID, key))
+	reqmemo.Forget(ctx, resumeMemoKey(userID, key)+":snapshot")
 	reqmemo.Forget(ctx, resumeKeysMemoKey(userID))
 	reqmemo.ForgetPrefix(ctx, resumeMemoKey(userID, key)+":probe:")
 }
@@ -1087,7 +1088,11 @@ const resumeKeySetAfter = 8
 // reads which titles have a record at all, once: a Home or list page asks
 // for every title it shows, and most have none.
 func (s *resumeStore) get(ctx context.Context, userID int64, key core.RatingKey) (*resumeRecord, error) {
-	rec, err := reqmemo.Do(ctx, resumeMemoKey(userID, key), func() (*resumeRecord, error) {
+	memoKey := resumeMemoKey(userID, key)
+	rec, err := reqmemo.Snapshot(ctx, memoKey, func() (*resumeRecord, error) {
+		if preloaded, ok := reqmemo.Lookup[*resumeRecord](ctx, memoKey); ok {
+			return preloaded, nil
+		}
 		if reqmemo.Active(ctx) && s.manyLookups(ctx, userID) {
 			set, err := reqmemo.Do(ctx, resumeKeysMemoKey(userID), func() (resumeKeySet, error) {
 				rows, err := s.db.QueryContext(ctx, `SELECT rating_key FROM playback_resume WHERE user_id=? LIMIT ?`, userID, resumeKeySetMax+1)

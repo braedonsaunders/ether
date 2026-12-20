@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"log/slog"
+	"math"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -44,16 +45,19 @@ type LibraryPageExclusions struct {
 	Movie, Television              core.Filter
 	Availability                   core.Filter
 	AvailabilityInSQL              bool
+	RecordingCopiesInSQL           bool
 	Err                            error
 }
 
 // ServiceDeps contains trusted host dependencies, never provided by a frontend.
 type ServiceDeps struct {
-	ResolveTitleAliases func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
-	ResolveTitleAlias   func(context.Context, core.RatingKey) (core.RatingKey, error)
-	CollectionLayout    CollectionLayoutDesigner
-	WatchOrderEdge      func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
-	WatchOrderAvailable func(context.Context, core.RatingKey) (bool, bool)
+	StoredRootSearchPage func(context.Context, string, []core.MediaType, []core.Filter, core.SearchPageOrder, int, int, []core.StoredPluginSearchRank, []core.Title, core.SearchLeadingResults, func(context.Context, []core.Title) ([]core.Title, error)) (core.CanonicalSearchPage, bool, error)
+	StoredSearchReady    func(context.Context) bool // no while an upgrade still fills the stored index (Service.storedSearch); nil means yes
+	ResolveTitleAliases  func(context.Context, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	ResolveTitleAlias    func(context.Context, core.RatingKey) (core.RatingKey, error)
+	CollectionLayout     CollectionLayoutDesigner
+	WatchOrderEdge       func(context.Context, core.RatingKey) (core.RatingKey, bool, error)
+	WatchOrderAvailable  func(context.Context, core.RatingKey) (bool, bool)
 	// ActivityScopeTitles reads bounded history candidates before library admission.
 	ActivityScopeTitles func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// ContinueCandidates returns the bounded TV continuation selection for the viewer.
@@ -92,6 +96,8 @@ type ServiceDeps struct {
 	// CachedGetMany reads current cached rows in bounded batches without refresh.
 	CachedGetMany func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	// LocalMovieTitles reads stored movies admitted by a Local folders library.
+	// LocalMovieLibraryList lets playback supply a fresh or retained declaration set.
+	LocalMovieLibraryList       func(context.Context) ([]core.Library, error)
 	LocalMovieTitles            func(context.Context, *core.User, core.Filter, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 	LocalMovieSearchMemberships func(context.Context, string, []string, int) (map[string]map[core.RatingKey]float64, error)
 	// ArtworkGet and ArtworkGetMany are CachedGet and CachedGetMany for
@@ -236,6 +242,7 @@ type ServiceDeps struct {
 	// Scheduled lists metadata-only future episodes for one season. Nil means
 	// the host has not opted in. Callers must not resolve a release from it.
 	Scheduled               func(context.Context, core.RatingKey) ([]core.Title, error)
+	ScheduledSeasonBatch    func(context.Context, core.RatingKey, []core.RatingKey) (map[core.RatingKey][]core.Title, bool, error)
 	UpcomingEpisodesEnabled func() bool
 	// Grouped reports shows whose episode order is not the canonical season
 	// tree. Future episodes stay off those shows.
@@ -256,9 +263,11 @@ type ServiceDeps struct {
 	RowOffered             func(frontend.Row) bool
 	Protocol               core.Protocol
 	// Favorites manages the stable, per-viewer Favorites playlist mapping.
-	Favorites      func(context.Context, *core.User, core.RatingKey, bool) (bool, error)
-	IsFavorite     func(context.Context, *core.User, core.RatingKey) (bool, error)
-	IsFavoriteMany func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
+	Favorites  func(context.Context, *core.User, core.RatingKey, bool) (bool, error)
+	IsFavorite func(context.Context, *core.User, core.RatingKey) (bool, error)
+	// AdmittedTitleFlags reads membership after Item has authorized the title.
+	AdmittedTitleFlags func(context.Context, int64, core.RatingKey) (favorite, notInterested bool, err error)
+	IsFavoriteMany     func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]bool, error)
 	// FavoriteTitleKeys lists up to n of a viewer's favorite titles and
 	// whether that is all of them, so a favorites filter seeks those titles
 	// instead of walking the library. Optional.
@@ -316,13 +325,14 @@ type ServiceDeps struct {
 }
 
 type Service struct {
-	searchTurns   *core.SearchTurnTable
-	d             ServiceDeps
-	cursors       *episodeCursors
-	pluginCursors *pluginCursorCache
-	pluginCounts  *pluginCountCache
-	searchGate    *descriptiveGate
-	imports       *importJobs
+	peopleSnapshot bool
+	searchTurns    *core.SearchTurnTable
+	d              ServiceDeps
+	cursors        *episodeCursors
+	pluginCursors  *pluginCursorCache
+	pluginCounts   *pluginCountCache
+	searchGate     *descriptiveGate
+	imports        *importJobs
 }
 
 func (s *Service) ensureSearchGate() *descriptiveGate {
@@ -368,6 +378,9 @@ func (s *Service) libraries() []Library {
 func (s *Service) viewer(ctx context.Context, v *core.User) (*core.User, error) {
 	if v == nil || v.ID <= 0 {
 		return nil, core.ErrNotFound
+	}
+	if s.peopleSnapshot {
+		return s.d.Active(ctx, v.ID)
 	}
 	if memo := frontend.RequestMemoFrom(ctx); memo != nil {
 		memo.Mu.Lock()
@@ -709,6 +722,15 @@ func (s *Service) LibraryItems(ctx context.Context, viewer *core.Viewer, device 
 	// Person/Music* favorites asks used to scan the whole TV library.
 	if !s.requestedTypesServable(ctx, v, q) {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
+	}
+	if term := strings.TrimSpace(q.Filter.Query); term != "" && s.storedSearch(ctx) &&
+		(viewID != "" && (s.d.Protocol == "plex" || s.d.Protocol == "stremio" || s.d.Protocol == "dlna")) {
+		q.Filter.Query, q.SearchView = "", viewID
+		page, err := s.Search(ctx, v, device, term, q)
+		if err == nil && s.d.Protocol == "dlna" && page.Pending {
+			return core.Page{}, core.ErrLibraryPageUnavailable
+		}
+		return page.Page, err
 	}
 	if q.FilterByProviderIDs {
 		if q.SeekOnly {
@@ -1522,8 +1544,14 @@ func (s *Service) Item(ctx context.Context, req frontend.ItemRequest) (frontend.
 	if err != nil {
 		return frontend.ItemDetail{}, err
 	}
-	if key != req.Key && core.ColdDetail(ctx, req.Key) {
-		ctx = core.WithColdDetail(ctx, key)
+	if key != req.Key {
+		core.RebindDetailPending(ctx, req.Key, key)
+		if core.ColdDetail(ctx, req.Key) {
+			ctx = core.WithColdDetail(ctx, key)
+		}
+		if core.IsTitleTrackDetail(ctx, req.Key) {
+			ctx = core.WithTitleTrackDetail(ctx, key)
+		}
 	}
 	req.Key = key
 	if s.IsLocalPersonalKey(req.Key) {
@@ -1677,18 +1705,22 @@ func (s *Service) Item(ctx context.Context, req frontend.ItemRequest) (frontend.
 		}
 		d.Extras = extras
 	}
-	if req.ExtrasOnly || req.MarkersOnly {
+	if req.ExtrasOnly || req.MarkersOnly || req.VersionsOnly {
 		return d, nil
 	}
 	d.UserData, err = s.d.State.Get(ctx, v.ID, title.Key)
 	if err != nil {
 		return frontend.ItemDetail{}, err
 	}
-	if s.d.IsFavorite != nil {
-		d.UserData.IsFavorite, err = s.d.IsFavorite(ctx, v, title.Key)
-	}
-	if err == nil && s.d.IsNotInterested != nil {
-		d.UserData.IsNotInterested, err = s.d.IsNotInterested(ctx, v, title.Key)
+	if s.d.AdmittedTitleFlags != nil {
+		d.UserData.IsFavorite, d.UserData.IsNotInterested, err = s.d.AdmittedTitleFlags(ctx, v.ID, title.Key)
+	} else {
+		if s.d.IsFavorite != nil {
+			d.UserData.IsFavorite, err = s.d.IsFavorite(ctx, v, title.Key)
+		}
+		if err == nil && s.d.IsNotInterested != nil {
+			d.UserData.IsNotInterested, err = s.d.IsNotInterested(ctx, v, title.Key)
+		}
 	}
 	if err == nil && s.d.IsWatchlisted != nil {
 		d.UserData.InWatchlist, err = s.d.IsWatchlisted(ctx, v, title.Key)
@@ -2666,7 +2698,8 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 	} else if page, handled, pageErr := s.pagedSeason(ctx, v, key, q); handled || pageErr != nil {
 		// pageErr, not err: the branches below assign the outer err.
 		return page, pageErr
-	} else if page, ok, pageErr := s.indexedParentEpisodes(ctx, v, parent, q); ok || pageErr != nil {
+	} else if page, ok, pageErr := s.indexedParentEpisodes(ctx, v, parent, q); pageErr != nil ||
+		(ok && (!core.CompleteEpisodeList(ctx, key) || page.Total > 0 || len(page.Items) > 0)) {
 		return page, pageErr
 	} else if q.Recursive && key.Kind() == core.KindShow {
 		if page, ok, err := s.favoriteEpisodePage(ctx, v, &Library{Type: core.TypeShow}, key, q); err != nil {
@@ -2684,17 +2717,23 @@ func (s *Service) Children(ctx context.Context, viewer *core.Viewer, device core
 		} else if ok {
 			return page, nil
 		}
-		if s.d.Grandchildren == nil {
-			return core.Page{}, errors.New("experience: recursive children unavailable")
-		}
+		seasonHandled := false
 		if q.Season != nil && s.d.SeasonEpisodes != nil {
-			// Filters and navigation anchors use the existing whole-show
-			// ordering below. Fill only the season that query will keep.
-			if _, _, err := s.d.SeasonEpisodes(ctx, v, key, *q.Season, 0, 1); err != nil && !errors.Is(err, core.ErrNotFound) {
-				return core.Page{}, err
+			// Read the requested season before applying filters and anchors.
+			// Other seasons may still be publishing.
+			var seasonPage core.Page
+			seasonPage, seasonHandled, err = s.d.SeasonEpisodes(ctx, v, key, *q.Season, 0, 0)
+			if errors.Is(err, core.ErrNotFound) {
+				seasonHandled, err = true, nil
 			}
+			items = seasonPage.Items
 		}
-		items, err = s.d.Grandchildren(ctx, v, key)
+		if !seasonHandled && err == nil {
+			if s.d.Grandchildren == nil {
+				return core.Page{}, errors.New("experience: recursive children unavailable")
+			}
+			items, err = s.d.Grandchildren(ctx, v, key)
+		}
 	} else {
 		items, err = s.d.Children(ctx, v, key)
 	}
@@ -3019,6 +3058,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if q.Limit <= 0 {
 		q.Limit = 50
 	}
+	indexed := s.storedSearch(ctx)
 	var scope core.Library
 	var scopeType core.MediaType
 	if q.SearchView != "" {
@@ -3028,6 +3068,9 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		if scope.IsPluginBacked() {
 			sub := s.sanitizePluginLibraryQuery(ctx, scope, q)
+			if indexed {
+				return s.searchStoredPage(ctx, v, query, sub.Types, scope, sub, unified)
+			}
 			return s.searchPluginLibraryPage(ctx, v, scope, query, sub)
 		}
 		filter := s.libraryBrowseFilter(ctx, v, scope, core.Filter{})
@@ -3111,14 +3154,20 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		}
 		types = filtered
 	}
-	window := searchWindowLimit
-	if q.NoTotal && q.SearchView == "" && q.Sort == "" && reflect.DeepEqual(q.Filter, core.Filter{}) &&
-		q.Watched == nil && !q.Resumable && q.Favorite == nil && !q.FilterByProviderIDs &&
-		q.Level == "" && q.Role == "" && q.Season == nil && !q.RegularEpisodesOnly {
-		// Relevance-only pages without a total need the requested prefix
-		// and one result to distinguish a next page from exhaustion.
-		_, end := paging.Bounds(searchWindowLimit, q.Offset, q.Limit)
-		window = min(searchWindowLimit, end+1)
+	if indexed {
+		return s.searchStoredPage(ctx, v, query, types, scope, q, unified)
+	}
+	// Standalone consumers can supply a catalogue without indexed paging.
+	// Keep the wider first read for totals, sorting, and filters evaluated
+	// here. A plain relevance page only needs one continuation witness.
+	_, prefix := paging.Bounds(math.MaxInt-1, q.Offset, q.Limit)
+	needed := prefix + 1
+	window := needed
+	if !q.NoTotal || q.CountOnly || q.SearchView != "" || q.Sort != "" || !reflect.DeepEqual(q.Filter, core.Filter{}) ||
+		q.Watched != nil || q.Resumable || q.Favorite != nil || q.FilterByProviderIDs ||
+		q.Level != "" || q.Role != "" || q.Season != nil || q.RegularEpisodesOnly {
+		const standaloneSearchInitialWindow = 1000
+		window = max(window, standaloneSearchInitialWindow)
 	}
 	if core.SearchLocalOnly(ctx) && core.SearchSummaryFacts(ctx) {
 		window = 100 // The local typeahead generation reserves a few extra candidates.
@@ -3137,8 +3186,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 		window = catalog.PersonSearchCandidateLimit
 		ctx = catalog.WithPersonSearchCandidates(ctx)
 	}
-	readCtx, cancelRead := frontend.SearchBudget(ctx)
-	defer cancelRead()
+	readCtx := ctx
 	findCtx, cand := readCtx, s.searchCandidates(ctx, v, q)
 	if cand != nil {
 		findCtx = core.WithSearchCandidates(findCtx, cand)
@@ -3180,25 +3228,55 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			// Authorize the candidates against all allowed libraries below.
 			search.Visibility = withoutSectionCheck(search.Visibility)
 		}
-		candidates, err := search.Find(findCtx, v, query, types, window)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
-		}
-		candidates, err = s.visibleCandidates(findCtx, v, candidates)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
-		}
-		if s.d.Protocol == "vela" && show && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
-			containsMediaType(types, core.TypeShow) && !externalID {
-			parents, err := s.exactEpisodeShows(findCtx, v, query)
+		target := min(needed, window)
+		for fetch := window; ; fetch += min(fetch, math.MaxInt-fetch) {
+			candidates, err := search.Find(findCtx, v, query, types, fetch)
 			if err != nil {
 				return frontend.SearchPage{}, false, err
 			}
-			candidates = mergeRankedSearchTitles(parents, candidates)
-		}
-		items, err = s.filterTitleCandidates(ctx, v, candidates, q)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
+			exhausted := len(candidates) < fetch
+			if q.Filter.MinRating > 0 || q.Filter.MaxRating > 0 {
+				// These indexed facts already travelled with the ranked rows.
+				// They do not depend on the release or library authorization read.
+				candidates = slices.DeleteFunc(candidates, func(title core.Title) bool {
+					if title.Key.IsPluginKey() || s.IsLocalPersonalKey(title.Key) {
+						return false
+					}
+					return q.Filter.MinRating > 0 && title.Rating < q.Filter.MinRating ||
+						q.Filter.MaxRating > 0 && title.Rating > q.Filter.MaxRating
+				})
+			}
+			candidates, err = s.visibleCandidates(findCtx, v, candidates)
+			if err != nil {
+				return frontend.SearchPage{}, false, err
+			}
+			if s.d.Protocol == "vela" && show && q.CatalogueOnly && slices.Equal(q.Types, []core.MediaType{core.TypeShow}) &&
+				containsMediaType(types, core.TypeShow) && !externalID {
+				parents, err := s.exactEpisodeShows(findCtx, v, query)
+				if err != nil {
+					return frontend.SearchPage{}, false, err
+				}
+				candidates = mergeRankedSearchTitles(ctx, parents, candidates)
+			}
+			items, err = s.filterTitleCandidates(findCtx, v, candidates, q)
+			if err != nil {
+				return frontend.SearchPage{}, false, err
+			}
+			if q.SearchView != "" {
+				items, err = s.searchScopeItems(findCtx, v, scope, items)
+				if err != nil {
+					return frontend.SearchPage{}, false, err
+				}
+			}
+			if err := findCtx.Err(); err != nil {
+				return frontend.SearchPage{}, false, err
+			}
+			// Request-level filters are applied after Find's own admission.
+			// A full prefix can still leave this page or its witness short.
+			if len(items) >= target || exhausted || externalID || fetch == math.MaxInt {
+				window = fetch
+				break
+			}
 		}
 	}
 	if localMovies != nil {
@@ -3223,13 +3301,7 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 	if plugin.err != nil && len(items) == 0 && ctx.Err() == nil {
 		return frontend.SearchPage{}, false, plugin.err
 	}
-	if q.SearchView != "" {
-		items, err = s.searchScopeItems(ctx, v, scope, items)
-		if err != nil {
-			return frontend.SearchPage{}, false, err
-		}
-	}
-	items = mergeKeywordSearch(query, items, plugin.items)
+	items = mergeKeywordSearch(ctx, query, items, plugin.items)
 	confident := plugin.best >= pluginNamedScore || namesTitle(query, items)
 	var aiItems []core.Title
 	if externalID {
@@ -3291,10 +3363,10 @@ func (s *Service) searchOnce(ctx context.Context, v *core.User, query string, q 
 			return frontend.SearchPage{}, false, err
 		}
 	}
-	items = mergeAIAndKeyword(aiItems, items)
 	if personID {
 		window = min(window, catalog.PersonSearchLimit)
 	}
+	items = mergeAIAndKeyword(aiItems, items)
 	if len(items) > window {
 		items = items[:window]
 	}
@@ -3534,6 +3606,19 @@ func (s *Service) userDataAllowedKeys(ctx context.Context, v *core.User, keys []
 			}
 			for _, title := range permitted {
 				tmdbAllowed[title.Key] = true
+			}
+			var unresolved []core.RatingKey
+			for _, key := range tmdbKeys {
+				if key.Kind() == core.KindMovie && !tmdbAllowed[key] {
+					unresolved = append(unresolved, key)
+				}
+			}
+			local, err := s.localMovieTitles(ctx, v, unresolved)
+			if err != nil {
+				return nil, err
+			}
+			for key := range local {
+				tmdbAllowed[key] = true
 			}
 		} else {
 			for _, key := range tmdbKeys {

@@ -343,3 +343,9 @@ func (i *plexInstance) BackgroundSignals() []<-chan struct{} {
 	}
 	return i.server.backgroundSignals()
 }
+
+func (i *plexInstance) NotifyDetailMedia(key frontend.RatingKey, kind frontend.MediaType, title string, viewerID int64) {
+	if i != nil && i.server != nil && viewerID > 0 {
+		i.server.notifyDetailMedia(key, kind, title, viewerID)
+	}
+}

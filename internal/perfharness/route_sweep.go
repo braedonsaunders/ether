@@ -296,13 +296,19 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 						delete(s.vars, "sweepQuickSecret")
 						handle = sweepQuickConnect()
 					case row:
-						handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows}
+						handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverSweepVelaRows}
 						delete(s.vars, "velaHomeRow")
 						if strings.Contains(request.step.Path, "{matrixVelaRow}") {
 							delete(s.vars, "matrixVelaRow")
 							delete(s.vars, "matrixVelaRowCursor")
 							handle = Step{Name: "sweep bootstrap handle", Path: "/bootstrap", Discover: discoverMatrixVelaRow}
 						}
+						// Settle the first visit's background work before obtaining
+						// the revision-bound handle used by the measured request.
+						prime := handle
+						prime.Name = "sweep prime row visit"
+						prime.Discover = nil
+						prerequisites = append(prerequisites, prime)
 					}
 					if handle.Path != "" {
 						prerequisites = append(prerequisites, handle)
@@ -347,7 +353,7 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal Viewer, inventor
 					} else if predecessorUnsettled {
 						sample.Issue = "cold request did not settle"
 					} else if request.skip == "" && pathOK {
-						step := request.step
+						step := sweepFixtureContract(request.step)
 						step.Name = request.key.Method + " " + request.key.Pattern
 						res := r.doAt(ctx, "sweep-"+phase, request.client, s, step, worker.Port)
 						sample.Status = res.Status

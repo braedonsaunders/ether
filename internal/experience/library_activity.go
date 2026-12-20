@@ -222,7 +222,7 @@ func (s *Service) latestFromLibrary(ctx context.Context, v *core.User, lib core.
 	}
 	baseFilter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{
 		KnownAddedDate:  true,
-		SaferPlexRating: lib.FolderOnly() && core.PlexSaferRating(ctx),
+		SaferPlexRating: core.PlexSaferRating(ctx),
 	})
 	if lib.ArrBacked() || lib.FolderOnly() {
 		ctx = core.WithLibraryVisibilityScope(ctx, baseFilter)
@@ -903,4 +903,84 @@ func (s *Service) NextUp(ctx context.Context, viewer *core.Viewer, dev core.Devi
 		memo.Mu.Unlock()
 	}
 	return titles, nil
+}
+
+// MixedRecentlyAddedPage uses the combined catalogue and personal ranks to
+// count and select from the same admitted library.
+func (s *Service) MixedRecentlyAddedPage(ctx context.Context, viewer *core.Viewer, device core.Device, viewID string, offset, limit int) (core.Page, error) {
+	if s.d.PluginLibraries == nil {
+		return core.Page{}, core.ErrNotAvailable
+	}
+	ctx = core.WithCatalogViewer(ctx, viewer)
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return core.Page{}, err
+	}
+	lib, mt, err := s.resolveActivityLibrary(ctx, v, viewID)
+	if err != nil {
+		return core.Page{}, err
+	}
+	if mt != "" || lib.IsPluginBacked() || s.d.PageExclusions == nil || s.d.BrowseTitleUnion == nil {
+		return core.Page{}, core.ErrNotAvailable
+	}
+	if !s.activityRowEnabled(ctx, v, device, int(lib.ID), "library.recent."+viewID) {
+		return core.Page{TotalExact: true}, nil
+	}
+	var filters []core.Filter
+	for _, typ := range []core.MediaType{core.TypeMovie, core.TypeShow} {
+		f := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: typ, KnownAddedDate: true, SaferPlexRating: core.PlexSaferRating(ctx)})
+		ex := s.d.PageExclusions(ctx, v, typ)
+		if ex.Err != nil {
+			return core.Page{}, ex.Err
+		}
+		if f, empty := applyViewerBrowseFilter(f, v, ex, typ); !empty {
+			filters = append(filters, f)
+		}
+	}
+	var ranks []core.TitleBrowseRank
+	source, ok := s.d.LocalPersonal.(interface {
+		PersonalRecentlyAddedRank(context.Context, *core.User, core.Library) (core.TitleBrowseRank, error)
+		PersonalRecentTitles(context.Context, *core.User, core.Library, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	})
+	if lib.HasFolderSources() && s.d.LocalPersonal != nil {
+		if !ok {
+			return core.Page{}, core.ErrNotAvailable
+		}
+		rank, err := source.PersonalRecentlyAddedRank(ctx, v, lib)
+		if err != nil {
+			return core.Page{}, err
+		}
+		if rank.SQL != "" {
+			ranks = append(ranks, rank)
+		}
+	}
+	page, err := s.d.BrowseTitleUnion(ctx, core.BrowseQuery{
+		Sort: core.SortAdded, Desc: true, Offset: max(0, offset), Limit: limit, DirectTitleUnion: true,
+	}, filters, ranks...)
+	if err != nil {
+		return core.Page{}, err
+	}
+	var personal []core.RatingKey
+	for _, item := range page.Items {
+		if item.Key.IsLocalPersonalKey() {
+			personal = append(personal, item.Key)
+		}
+	}
+	if len(personal) > 0 {
+		stored, err := source.PersonalRecentTitles(ctx, v, lib, personal)
+		if err != nil {
+			return core.Page{}, err
+		}
+		for i, item := range page.Items {
+			if !item.Key.IsLocalPersonalKey() {
+				continue
+			}
+			row, ok := stored[item.Key]
+			if !ok {
+				return core.Page{}, core.ErrNotAvailable
+			}
+			page.Items[i] = row
+		}
+	}
+	return page, nil
 }

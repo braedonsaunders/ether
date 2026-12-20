@@ -56,30 +56,41 @@ func (s *Service) stackManifests(ctx context.Context, files []int64) (map[int64]
 // Publication uses inventory versions even when the root is offline. The
 // serving query still validates availability on the node that will open it.
 func readStackManifests(ctx context.Context, q store.Querier, dialect store.Dialect, files []int64, nodeID string, online bool) (map[int64]stackResult, error) {
-	selection := `SELECT p.file_id, p.ord, p.relpath, owner.relpath,
-		f.id, f.disk_relpath, f.kind, f.size, f.mtime, f.key_volume, f.key_index, COALESCE(f.probe,''),
-		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
-		FROM local_file_parts p JOIN local_files owner ON owner.id=p.file_id
-        JOIN local_roots r ON r.id=owner.root_id`
-	var args []any
-	if online {
-		selection += RootNodeJoinSQL
-		args = append(args, nodeID)
-	}
-	selection += ` LEFT JOIN local_files f ON f.root_id=owner.root_id AND f.relpath=p.relpath`
-	if online {
-		selection += ` AND ` + RootOnlineSQL + `<>0 AND f.missing_since=0 AND f.unreadable=0`
-	}
 	out := map[int64]stackResult{}
 	if len(files) == 0 {
 		return out, nil
 	}
 	encoded, _ := json.Marshal(files)
-	keys := `SELECT value FROM json_each(?)`
+	keys := `SELECT DISTINCT value FROM json_each(?)`
+	owners := `CROSS JOIN local_file_parts p ON p.file_id=requested.id
+		CROSS JOIN local_files owner ON owner.id=p.file_id
+		CROSS JOIN local_roots r ON r.id=owner.root_id`
 	if dialect == store.Postgres {
-		keys = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+		keys = `SELECT DISTINCT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+		owners = `CROSS JOIN LATERAL (SELECT * FROM local_file_parts WHERE file_id=requested.id OFFSET 0) p
+			CROSS JOIN LATERAL (SELECT * FROM local_files WHERE id=p.file_id OFFSET 0) owner
+			CROSS JOIN LATERAL (SELECT * FROM local_roots WHERE id=owner.root_id OFFSET 0) r`
 	}
-	rows, err := store.QueryRead(ctx, q, selection+` WHERE p.file_id IN (`+keys+`) ORDER BY p.file_id, p.ord`, append(args, string(encoded))...)
+	selection := `WITH requested(id) AS (` + keys + `)
+		SELECT p.file_id, p.ord, p.relpath, owner.relpath,
+		f.id, f.disk_relpath, f.kind, f.size, f.mtime, f.key_volume, f.key_index, COALESCE(f.probe,''),
+		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
+		FROM requested ` + owners
+	args := []any{string(encoded)}
+	if online {
+		selection += RootNodeJoinSQL
+		args = append(args, nodeID)
+	}
+	member := `f.root_id=owner.root_id AND f.relpath=p.relpath`
+	if online {
+		member += ` AND ` + RootOnlineSQL + `<>0 AND f.missing_since=0 AND f.unreadable=0`
+	}
+	if dialect == store.Postgres {
+		selection += ` LEFT JOIN LATERAL (SELECT f.* FROM local_files f WHERE ` + member + ` OFFSET 0) f ON TRUE`
+	} else {
+		selection += ` LEFT JOIN local_files f ON ` + member
+	}
+	rows, err := store.QueryRead(ctx, q, selection+` ORDER BY p.file_id, p.ord`, args...)
 	if err != nil {
 		return nil, err
 	}

@@ -699,6 +699,7 @@ func (s *Service) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted [
 		info.AudioCodec = cmp.Or(info.AudioCodec, parsed.AudioCodec)
 		info.Channels = cmp.Or(info.Channels, parsed.Channels)
 		info.Container = cmp.Or(info.Container, parsed.Container)
+		info.Dubbed = info.Dubbed || parsed.Dubbed
 		if len(info.Languages) == 0 {
 			info.Languages = parsed.Languages
 		}
@@ -712,7 +713,9 @@ func (s *Service) EstimateReleaseMedia(t *core.Title, rel core.Release, wanted [
 func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.MediaInfo {
 	info := rel.Info
 	if len(info.Languages) == 0 && !strings.HasPrefix(rel.ID, core.VersionSelectorPrefix) {
-		info.Languages = releaseparse.Parse(rel.Name).Languages
+		parsed := releaseparse.Parse(rel.Name)
+		info.Languages = parsed.Languages
+		info.Dubbed = info.Dubbed || parsed.Dubbed
 	}
 	// Bitrate guesses need a height. The picture shown on a detail page must
 	// not: an unparsed name is not 1080p, and inventing E-AC-3 5.1 is how a
@@ -775,7 +778,7 @@ func estimateVariantInfo(t *core.Title, rel core.Release, wanted []string) core.
 		original = t.Language
 	}
 	var audioStreams []core.StreamInfo
-	if audioCodec != "" || len(info.Languages) > 0 || rel.SourceLanguage != "" {
+	if audioCodec != "" || len(info.Languages) > 0 || rel.SourceLanguage != "" || info.Dubbed {
 		audioStreams = estimateAudioStreams(info, original, rel.SourceLanguage, wanted)
 		for i := range audioStreams {
 			if channels.count > 0 {
@@ -864,7 +867,9 @@ func refreshCachedAudio(title *core.Title, versions []core.ReleaseVariant) {
 			continue
 		}
 		info := v.Release.Info
-		info.Languages = append(slices.Clone(info.Languages), releaseparse.Parse(v.Release.Name).Languages...)
+		parsed := releaseparse.Parse(v.Release.Name)
+		info.Languages = append(slices.Clone(info.Languages), parsed.Languages...)
+		info.Dubbed = info.Dubbed || parsed.Dubbed
 		langs := estimateAudioLanguages(info, titleOriginalLanguage(title), v.Release.SourceLanguage)
 		if len(langs) == 0 {
 			continue
@@ -906,7 +911,7 @@ func refreshCachedAudio(title *core.Title, versions []core.ReleaseVariant) {
 // never claims a language the release name does not state. Probing at play
 // replaces the estimate. The stream the viewer would actually hear (their
 // wanted language when the name states it, otherwise the original) is
-// flagged Default. One stream (the original) is kept when nothing is known.
+// flagged Default. One unlabelled stream is kept when nothing is known.
 func estimateAudioStreams(info core.ReleaseInfo, original, sourceLang string, wanted []string) []core.StreamInfo {
 	langs := estimateAudioLanguages(info, original, sourceLang)
 	if len(langs) == 0 {
@@ -935,6 +940,7 @@ func estimateAudioStreams(info core.ReleaseInfo, original, sourceLang string, wa
 // a bare DUAL from a pt-BR tracker, on an English film, shows the dub as
 // pt-BR rather than guessed from the viewer. An untagged release uses the
 // declared source language when available, then the catalogue original.
+// A dub with no declared audio language stays unlabelled.
 func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) []string {
 	var out []string
 	seen := map[string]bool{}
@@ -990,7 +996,7 @@ func estimateAudioLanguages(info core.ReleaseInfo, original, sourceLang string) 
 			}
 		}
 	}
-	if len(out) == 0 && (wide || !add(sourceLang)) {
+	if len(out) == 0 && !info.Dubbed && !add(sourceLang) {
 		add(original)
 	}
 	return out

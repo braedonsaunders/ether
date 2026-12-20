@@ -882,7 +882,7 @@ FROM (
 	LIMIT ?
 ) p
 JOIN livetv_channels c
-	ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=COALESCE(g.source_id,p.source_id)
+	ON coalesce(nullif(c.data::jsonb->>'guideSourceId',''),c.data::jsonb->>'sourceId')=p.source_id
 	AND (c.data::jsonb->>'guideId')=p.channel_id`
 	}
 	rows, err := s.o.DB.QueryContext(ctx, query, startMinMS, startMaxMS, endMinMS, limit)

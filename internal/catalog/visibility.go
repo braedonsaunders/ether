@@ -145,10 +145,14 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 			missing = append(missing, key)
 		}
 	}
-	enfCol := storedEnforcementSQL("catalog_titles")
 	if len(missing) > 0 {
 		where, args := c.keyMembership("key", false, missing)
-		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE `+where, args...)
+		query := `SELECT key, content_rating, ` + storedEnforcementSQL("catalog_titles") + `, certifications FROM catalog_titles WHERE ` + where
+		if store.DialectOf(c.db) == store.Postgres {
+			query = keyedTitleRows(c.db, "t.key, t.content_rating, "+storedEnforcementSQL("t")+" AS enforcement, t.certifications", "", "")
+			args = []any{ratingKeyJSON(missing)}
+		}
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), query, args...)
 		if err != nil {
 			return err
 		}

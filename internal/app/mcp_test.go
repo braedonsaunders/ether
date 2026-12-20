@@ -21,6 +21,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/agent/tools"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/extend"
 	"github.com/braedonsaunders/ether/internal/identity"
@@ -58,12 +59,12 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}
 	t.Cleanup(a.Close)
 
-	// 1. Verify all 90 built-in tools are registered in both the tool catalogue
+	// 1. Verify all 93 built-in tools are registered in both the tool catalogue
 	// and the descriptor registry (extend.KindTool). web_search and web_fetch
 	// are among them but stay invisible to MCP principals.
 	toolDescs := a.extendRT.registry.List(extend.KindTool)
-	if len(toolDescs) != 92 {
-		t.Fatalf("expected 92 extend.KindTool descriptors, got %d", len(toolDescs))
+	if len(toolDescs) != 93 {
+		t.Fatalf("expected 93 extend.KindTool descriptors, got %d", len(toolDescs))
 	}
 
 	owner := tools.Principal{IsOwner: true, Surface: "mcp", Scopes: []string{"full"}}
@@ -75,6 +76,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	}{
 		{"audit_log_list", true},
 		{"backup_list", true},
+		{"client_diagnostics", true},
 		{"start_fresh", false},
 		{"arr_options", true},
 		{"arr_title_state", true},
@@ -402,6 +404,57 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 	approveInConsole := func(approvalID string) map[string]any {
 		return decideInConsole(approvalID, "approved")
 	}
+
+	t.Run("client diagnostics", func(t *testing.T) {
+		a.support.Observe(diagnostics.Event{
+			Kind:      diagnostics.KindPlaybackRequested,
+			DeviceKey: "vela:shield-living-room",
+			ViewerID:  ownerID,
+			Route:     "/vela/v0/sessions",
+			Status:    http.StatusOK,
+		})
+		receipt, err := a.support.RecordClient(ctx, diagnostics.ClientSubmission{
+			DeviceKey:  "vela:shield-living-room",
+			ViewerID:   ownerID,
+			ViewerName: "owner",
+			Credential: "vela-test-credential",
+			Body:       []byte(`{"generation":1,"category":"playback","note":"stalled after seek","app":{"version":"0.4.2","platform":"android"},"device":{"model":"SHIELD Android TV"}}`),
+		})
+		if err != nil || !strings.HasPrefix(receipt.ReportID, "VD-") {
+			t.Fatalf("RecordClient: %+v, err=%v", receipt, err)
+		}
+		diagRes := mcpCall("client_diagnostics", map[string]any{"reportId": receipt.ReportID})
+		clientInfo, _ := diagRes["client"].(map[string]any)
+		if diagRes["category"] != "playback" ||
+			clientInfo["reportId"] != receipt.ReportID ||
+			clientInfo["viewer"] != "owner" ||
+			clientInfo["device"] != "SHIELD Android TV" ||
+			clientInfo["appVersion"] != "0.4.2" {
+			t.Fatalf("unexpected client_diagnostics summary: %v", diagRes)
+		}
+		if obs, _ := diagRes["observations"].([]any); len(obs) == 0 {
+			t.Fatalf("expected recent device observation in client_diagnostics: %v", diagRes)
+		}
+		archivePath, _ := diagRes["archivePath"].(string)
+		wantArchivePath := "/api/support/captures/" + url.PathEscape(receipt.ReportID) + "/archive"
+		if archivePath != wantArchivePath {
+			t.Fatalf("client_diagnostics archivePath = %q, want %q", archivePath, wantArchivePath)
+		}
+		archReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/ether"+archivePath, nil)
+		archReq.Header.Set("Authorization", "Bearer "+ownerToken)
+		archReq.Header.Set("X-Ether-Console-Key", proxyKey)
+		archResp, err := http.DefaultClient.Do(archReq)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archBytes, _ := io.ReadAll(archResp.Body)
+		archResp.Body.Close()
+		if archResp.StatusCode != http.StatusOK ||
+			!strings.Contains(archResp.Header.Get("Content-Type"), "application/zip") ||
+			len(archBytes) < 2 || archBytes[0] != 'P' || archBytes[1] != 'K' {
+			t.Fatalf("owner archive fetch %s: status=%d type=%q len=%d", archivePath, archResp.StatusCode, archResp.Header.Get("Content-Type"), len(archBytes))
+		}
+	})
 
 	t.Run("viewer approval", func(t *testing.T) {
 		eventLog := events.NewRecorder(a.EventBus(), events.EventViewerAccessChanged)

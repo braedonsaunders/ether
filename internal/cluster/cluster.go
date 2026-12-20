@@ -13,6 +13,7 @@ package cluster
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"sort"
@@ -38,6 +39,8 @@ const (
 	// have been missed, so caches that rely on bus invalidations should drop
 	// everything.
 	TopicResync = "bus:resync"
+	// TopicDisconnected is delivered locally when the LISTEN connection drops.
+	TopicDisconnected = "bus:disconnected"
 )
 
 // MaxPayload is the largest event payload Publish accepts. PostgreSQL
@@ -92,6 +95,8 @@ type Caps struct {
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.
 	OnAirAssets int `json:"onairAssets,omitempty"`
+	// WebPlayers contains browser-facing launch URLs for locally mounted players.
+	WebPlayers map[string]string `json:"webPlayers,omitempty"`
 }
 
 // Node is one cluster member.
@@ -178,6 +183,16 @@ type Cluster interface {
 	// Close leaves the cluster: stops background work, releases
 	// leadership and removes this node's heartbeat row.
 	Close() error
+}
+
+// TxPublisher is a cluster whose bus can send an event as part of a
+// database transaction on its shared database: other nodes receive it
+// once the transaction commits, and never when it rolls back. Local
+// subscribers are not called; the caller delivers locally after its commit.
+// A writer whose event must not be lost uses it, since a separate
+// publication after the commit can fail once the change is committed.
+type TxPublisher interface {
+	PublishTx(ctx context.Context, tx *sql.Tx, topic string, payload []byte) error
 }
 
 // Local describes this node to the runtime. Addrs, Caps and Load are

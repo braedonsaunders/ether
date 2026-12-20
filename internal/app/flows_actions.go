@@ -649,7 +649,7 @@ func (s appFlowSources) RefreshSource(ctx context.Context, sourceKind, sourceID 
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		if err := s.app.livetv.RefreshGuide(ctx); err != nil {
+		if err := s.app.refreshLiveTVGuide(ctx); err != nil {
 			return actions.RefreshResult{}, err
 		}
 		return actions.RefreshResult{Target: "guide", Kind: sourceKind}, nil
@@ -658,17 +658,17 @@ func (s appFlowSources) RefreshSource(ctx context.Context, sourceKind, sourceID 
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		src, err := s.app.livetv.RefreshSource(ctx, sourceID)
+		src, err := s.app.refreshLiveTVSource(ctx, sourceID)
 		if err != nil {
 			return actions.RefreshResult{}, err
 		}
-		return actions.RefreshResult{Target: src.ID, Kind: sourceKind, Items: src.ChannelCount}, nil
+		return actions.RefreshResult{Target: src.ID, Kind: sourceKind, Items: src.Channels}, nil
 
 	case "livetv_vod":
 		if s.app.livetv == nil {
 			return actions.RefreshResult{}, errors.New("Live TV service unavailable")
 		}
-		if err := s.app.livetv.RefreshVOD(ctx, sourceID); err != nil {
+		if err := s.app.refreshLiveTVVOD(ctx, sourceID); err != nil {
 			return actions.RefreshResult{}, err
 		}
 		return actions.RefreshResult{Target: sourceID, Kind: sourceKind}, nil

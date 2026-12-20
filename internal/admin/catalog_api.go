@@ -478,8 +478,7 @@ func (h *Handler) handleCatalogSearch(w http.ResponseWriter, r *http.Request) {
 		items []core.Title
 		err   error
 	)
-	readCtx, cancel := frontend.SearchBudget(ctx)
-	defer cancel()
+	readCtx := ctx
 	var episodeRead <-chan []core.Title
 	if commandSearch {
 		if search, ok := h.deps.CatalogHelper.(interface {

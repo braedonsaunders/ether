@@ -283,7 +283,7 @@ func (s *Service) infrastructure(w http.ResponseWriter, r *http.Request) {
 	}
 	var monthPlays, failovers, failedPlays int64
 	monthStart, _ := time.Parse("2006-01-02", month)
-	if err := s.db.QueryRowContext(r.Context(), `SELECT COUNT(*), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL`, monthStart.Unix()).Scan(&monthPlays, &failovers, &failedPlays); err != nil {
+	if err := s.db.QueryRowContext(r.Context(), `SELECT CAST(COALESCE(SUM(plays),0) AS BIGINT), CAST(COALESCE(SUM(failovers),0) AS BIGINT), CAST(COALESCE(SUM(failed),0) AS BIGINT) FROM stats_source_play_hours WHERE hour>=?`, monthStart.Unix()/3600).Scan(&monthPlays, &failovers, &failedPlays); err != nil {
 		fail(w, 500, "Monthly play count unavailable")
 		return
 	}

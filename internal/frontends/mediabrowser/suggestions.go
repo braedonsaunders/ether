@@ -66,7 +66,7 @@ func (i *instance) suggestions(w http.ResponseWriter, r *http.Request) {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return
 		}
-		rows, _, err = i.personalLibraryRows(r.Context(), v, device(r), viewID)
+		rows, _, err = i.personalLibraryRows(r.Context(), v, device(r), viewID, nil)
 		if errors.Is(err, frontend.ErrNotFound) {
 			i.pageWithCount(w, r, v, frontend.Page{Items: []frontend.Title{}, Total: 0}, offset, 0, "", &count)
 			return

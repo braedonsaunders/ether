@@ -1123,6 +1123,8 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
+	// A specialist has no public listener to wait for.
+	a.nowListening()
 	defer a.stopCluster()
 	var background backgroundGroup
 	defer a.stopStep("background jobs", startup.StopWork{Kind: "jobs"}, background.Wait)
@@ -1135,6 +1137,9 @@ func (a *App) runSpecialist(ctx context.Context) error {
 	}
 	stopPlacement := a.startLiveTVPlacement(ctx)
 	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
+	if a.stats != nil {
+		background.start(func() { a.stats.Run(ctx) })
+	}
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	if !a.cfg.Get().Server.NodeRoles.Has(config.RoleLiveTV) {
 		background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
@@ -1200,6 +1205,7 @@ func (a *App) privateServicesReadyObserved(observation *privateReadinessSnapshot
 }
 func (a *App) markPublicReady() {
 	a.serving.Store(true)
+	a.nowListening()
 	if p := a.deployment; p != nil {
 		p.publicReady.Store(true)
 		if a.privateServicesReady() {

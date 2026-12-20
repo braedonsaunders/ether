@@ -65,6 +65,10 @@ func plansRestrictedSteps(base []perfharness.Step) []perfharness.Step {
 		"shows all titleSort p1":  4,
 		"shows allLeaves p1":      6,
 		"show children":           2,
+		// The restricted label filter on a deep key-ordered episode
+		// window and on the season count (gate run 50449805835).
+		"shows allLeaves deep": 0,
+		"shows all type=3 p1":  0,
 	}
 	var out []perfharness.Step
 	for _, st := range base {
@@ -466,8 +470,11 @@ func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans 
 	}
 }
 
+// episodeReleaseCountRanges counts the release-range subtractions in an
+// episode count statement. Its known term is either the per-show histogram
+// or the maintained library total, so key on the subtractions themselves.
 func episodeReleaseCountRanges(q string) int {
-	if !strings.HasPrefix(q, "SELECT (SELECT COALESCE(SUM(") || !strings.Contains(q, "FROM catalog_show_episode") {
+	if !strings.HasPrefix(q, "SELECT (") {
 		return 0
 	}
 	return len(plansEpisodeCountRange.FindAllStringIndex(q, -1))

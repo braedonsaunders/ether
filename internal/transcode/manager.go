@@ -236,7 +236,8 @@ func WithInputFailureHandler(f func(sessionID, inputURL string, at time.Duration
 
 // WithRunStartHandler is told, before ffmpeg is spawned, which part of the
 // input a new run will read first, so the source can fetch it in parallel
-// while the encoder starts and locates it.
+// while the encoder starts and locates it. The handler queues the reads
+// and returns before launch.
 func WithRunStartHandler(f func(inputURL string, from, to time.Duration)) Option {
 	return func(o *options) { o.onRunStart = f }
 }
@@ -1239,7 +1240,8 @@ func (m *Manager) startHLS(ctx context.Context, req core.HLSRequest, life *encod
 	}
 	// Playback already reads SeekHead/Cues through its metadata range reader.
 	// Join that exact input's bounded index task before committing an MKV
-	// copy timeline, even when the admission snapshot preceded its result.
+	// copy timeline when the admission snapshot has no Cues. The input returns
+	// already-landed Cues immediately, and indexed starts need no packet scan.
 	var keyframeIndexWait time.Duration
 	waitedForMKVIndex := false
 	if input, ok := req.InputLease.(core.IndexedEncoderInput); ok && d.Container == ContainerMatroska &&

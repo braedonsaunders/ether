@@ -68,7 +68,7 @@ func (s *Service) feedEvaluationForProfile(ctx context.Context, media string, p 
 	if err != nil {
 		return nil, err
 	}
-	e := &feedEvaluation{s: s, media: normalizeMedia(media), profile: p, env: rankEnv{policy: policy, exclude: map[string]bool{}, rcfg: s.resolverCfg(), lang: s.catalogLanguage()}}
+	e := &feedEvaluation{s: s, media: normalizeMedia(media), profile: p, env: rankEnv{policy: policy, rcfg: s.resolverCfg(), lang: s.catalogLanguage()}}
 	if usesPluginRanking(p) {
 		e.env.hot = s.rankingSession(ctx, feedClient)
 	}

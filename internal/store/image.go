@@ -36,9 +36,13 @@ func withSQLiteConn(ctx context.Context, db *sql.DB, fn func(sqliteImage) error)
 		if !ok {
 			return fmt.Errorf("unexpected driver connection %T", dc)
 		}
-		img, ok := sc.inner.(sqliteImage)
+		native, err := sc.native(ctx)
+		if err != nil {
+			return err
+		}
+		img, ok := native.inner.(sqliteImage)
 		if !ok {
-			return fmt.Errorf("driver connection %T cannot serialize", sc.inner)
+			return fmt.Errorf("driver connection %T cannot serialize", native.inner)
 		}
 		return fn(img)
 	})
@@ -81,11 +85,16 @@ func migratedImage(ctx context.Context, progress func(Progress)) ([]byte, error)
 func sqliteRegistryKey(ctx context.Context) [sha256.Size]byte {
 	h := sha256.New()
 	for _, m := range pendingFor(ctx) {
-		var apply uintptr
+		var apply, chunk uintptr
 		if m.sqliteApply != nil {
 			apply = reflect.ValueOf(m.sqliteApply).Pointer()
+		} else if m.sqliteChunk != nil {
+			apply = reflect.ValueOf(m.sqliteChunk).Pointer()
 		}
-		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%x\x00%s\x00", m.component, m.version, len(m.sqlFor(SQLite)), apply, m.sqlFor(SQLite))
+		if m.sqliteChunk != nil {
+			chunk = reflect.ValueOf(m.sqliteChunk).Pointer()
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00%x\x00%x\x00%s\x00", m.component, m.version, len(m.sqlFor(SQLite)), apply, chunk, m.sqlFor(SQLite))
 	}
 	var key [sha256.Size]byte
 	h.Sum(key[:0])

@@ -75,6 +75,15 @@ func (c *Catalog) refreshShowAdded(ctx context.Context) (bool, error) {
 		return batch[i].ts < batch[j].ts
 	})
 	batch = batch[:min(len(batch), batchSize)]
+	if store.DialectOf(c.db) == store.Postgres {
+		shows := make([]int64, 0, len(batch))
+		for _, date := range batch {
+			shows = append(shows, date.show)
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, shows, nil); err != nil {
+			return false, err
+		}
+	}
 	for _, date := range batch {
 		if date.typ == "episode" {
 			// A recomputation handles a premiere later than an earlier aired episode.

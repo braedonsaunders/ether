@@ -344,7 +344,6 @@ export function createExperienceMock(
   nowMs = Date.now(),
   sample?: { title: string; ratingKey: number; releaseId: string; releaseName: string },
   sourceCooldown = false,
-  screenFitDemo = false,
   viewerConnectionDemo = false,
 ) {
   const now = Math.floor(nowMs / 1000);
@@ -422,9 +421,6 @@ export function createExperienceMock(
         ? { attemptOutcome: { state: "empty", code: "no_release", candidates: 148 } }
         : {}),
       failovers: p.failovers,
-      ...(screenFitDemo && p === samplePlay
-        ? { device: "MacBook Pro", platform: "Chrome", screen: { width: 2560, height: 1440 } }
-        : {}),
       ...(sample && p === samplePlay ? { ...sample, release: sample.releaseName } : {}),
     };
   }

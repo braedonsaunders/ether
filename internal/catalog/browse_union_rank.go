@@ -216,13 +216,11 @@ func (c *Catalog) rankTitleUnion(ctx context.Context, plan titleUnionPlan, q cor
 				source = "SELECT * FROM (" + source + ") seek_source WHERE " + seek.where
 				args = append(args, seek.args...)
 			}
-			if q.Sort != core.SortAdded && (len(plan.sources) > 1 || len(seeks) > 1) {
+			if len(plan.sources) > 1 || len(seeks) > 1 {
 				// The per-source indexes bound the inputs to the final merge.
 				source = "SELECT * FROM (" + source + order + " LIMIT ?) source_page"
 				args = append(args, prefix)
 			}
-			// DateCreated branches already follow their date indexes.
-			// Leaving them flat lets the database merge directly to OFFSET.
 			parts = append(parts, source)
 		}
 	}
@@ -365,7 +363,7 @@ func (c *Catalog) readTitleUnionPage(ctx context.Context, q core.BrowseQuery, pl
 func (c *Catalog) hydrateTitleUnionPage(ctx context.Context, q core.BrowseQuery, total int, rows []titleUnionRow) (core.Page, error) {
 	var nativeKeys []core.RatingKey
 	for _, row := range rows {
-		if !row.key.IsPluginKey() {
+		if !row.key.IsPluginKey() && !row.key.IsLocalPersonalKey() {
 			nativeKeys = append(nativeKeys, row.key)
 		}
 	}
@@ -387,7 +385,7 @@ func (c *Catalog) hydrateTitleUnionPage(ctx context.Context, q core.BrowseQuery,
 	for _, row := range rows {
 		title, ok := native[row.key]
 		if !ok {
-			if !row.key.IsPluginKey() {
+			if !row.key.IsPluginKey() && !row.key.IsLocalPersonalKey() {
 				// A catalogue write can remove a ranked key before hydration.
 				page.Total--
 				continue

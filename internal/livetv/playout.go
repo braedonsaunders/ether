@@ -3,7 +3,6 @@ package livetv
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"strconv"
@@ -88,6 +87,8 @@ type session struct {
 	consumed             bool
 	mediaStarted         bool
 	activeReads          atomic.Int32
+	pendingDeliveries    atomic.Int32
+	lastDeliveryStart    atomic.Int64
 	startupCancel        context.CancelFunc // immutable after publication; cancels I/O before locking
 	view                 core.PlaySession   // immutable monitoring snapshot, including pending tunes
 	reserved             bool
@@ -492,9 +493,11 @@ func (s *Service) Tune(ctx context.Context, u *core.User, channelID string, caps
 // TuneWithSession preserves the client's playback-session identity independently
 // of the server's stream, subscription and activity identities.
 func (s *Service) TuneWithSession(ctx context.Context, u *core.User, channelID string, caps core.ClientCaps, clientSessionID string) (SessionInfo, error) {
-	if !s.WorkAllowed() {
-		return SessionInfo{}, core.ErrNotAvailable
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
 	}
+	defer done()
 	return s.tuneWithSession(ctx, u, channelID, caps, clientSessionID)
 }
 
@@ -560,15 +563,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 			s.observePreviewCancellation(&snap)
 			return
 		}
-		detail := Diagnose("tune", resultErr)
-		msg := detail.Error()
-		if detail.UpstreamStatus >= 300 {
-			snap.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: detail.Code,
-				Stage: detail.Stage, Detail: fmt.Sprintf("Provider HTTP %d (%s)", detail.UpstreamStatus, detail.Stage)}
-		}
-		snap.ViewerState = ""
-		snap.Experience = &core.PlayExperience{Requested: true, RequestedAt: snap.StartedAt, StartFailure: msg}
-		s.observeSession(&snap, true, msg)
+		s.recordTuneFailure(requestCtx, &snap, resultErr)
 	}()
 
 	if clientSessionID == "" {
@@ -839,9 +834,11 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 // library live tab item) through Ether's HLS passthrough and relay pipeline
 // without requiring Live TV channels to exist or registering one in Live TV.
 func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectStream, caps core.ClientCaps, clientSessionID string) (result SessionInfo, resultErr error) {
-	if !s.WorkAllowed() {
-		return SessionInfo{}, core.ErrNotAvailable
+	ctx, done, admissionErr := s.admitWork(ctx)
+	if admissionErr != nil {
+		return SessionInfo{}, admissionErr
 	}
+	defer done()
 	if !validHTTP(ds.URL) && ds.Resolve == nil {
 		return SessionInfo{}, core.ErrNotAvailable
 	}
@@ -895,14 +892,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 							LiveChannel:    &core.LiveChannel{ID: tunedCh.ID, Name: tunedCh.Name},
 						}
 					}
-					msg := detail.Error()
-					snap.ViewerState = ""
-					snap.Experience = &core.PlayExperience{
-						Requested:    true,
-						RequestedAt:  snap.StartedAt,
-						StartFailure: msg,
-					}
-					s.observeSession(&snap, true, msg)
+					s.recordTuneFailure(requestCtx, &snap, resultErr)
 				}
 			}
 		} else {
@@ -1144,6 +1134,26 @@ func (s *Service) getSession(ctx context.Context, id string, u *core.User) (*ses
 	return ss, nil
 }
 
+// beginDelivery holds the viewer lease while an authorized manifest or segment
+// request waits for the producer. The reaper uses the same registry lock.
+func (s *Service) beginDelivery(r *http.Request, id string, u *core.User) (*session, func(), error) {
+	ss, err := s.getSession(r.Context(), id, u)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.sessions[id] != ss {
+		return nil, nil, core.ErrNotFound
+	}
+	if r.Method == http.MethodHead {
+		return ss, func() {}, nil
+	}
+	ss.lastDeliveryStart.Store(s.clockNow().UnixNano())
+	ss.pendingDeliveries.Add(1)
+	return ss, func() { ss.pendingDeliveries.Add(-1) }, nil
+}
+
 // Media consumption renews the lease and records playback evidence.
 func (s *Service) touchMedia(ss *session) {
 	ss.mu.Lock()
@@ -1368,11 +1378,12 @@ func writeStreamError(w http.ResponseWriter, err error) {
 // ServePlaylist writes the shared broadcast view or the owner's unchanged
 // IPTV passthrough/relay view when continuous output is disabled.
 func (s *Service) ServePlaylist(w http.ResponseWriter, r *http.Request, id string, u *core.User) {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	ss.consumed = true
 	shared := ss.broadcast != nil
@@ -1738,11 +1749,12 @@ func (s *Service) passthroughToRelay(ctx context.Context, ss *session) (*ownedLe
 // ServeRelaySegment serves segment n of the session's owned timeline (or of
 // its shared broadcast).
 func (s *Service) ServeRelaySegment(w http.ResponseWriter, r *http.Request, id string, n int, u *core.User) {
-	ss, err := s.getSession(r.Context(), id, u)
+	ss, done, err := s.beginDelivery(r, id, u)
 	if err != nil {
 		writeStreamError(w, err)
 		return
 	}
+	defer done()
 	ss.mu.Lock()
 	shared := ss.broadcast != nil
 	fmp4 := broadcastUsesFMP4(ss.caps)
@@ -1823,9 +1835,15 @@ func (s *Service) sessionLivenessLocked(ss *session, now time.Time) core.Session
 		in.MediaBytes = max(int64(1), ss.bytesServed)
 	}
 	liveness := core.EvaluateSessionLiveness(in, now)
+	deliveryPending := false
+	if ss.pendingDeliveries.Load() > 0 {
+		manager, _ := s.transcoder().(*transcode.Manager)
+		deliveryPending = now.Sub(time.Unix(0, ss.lastDeliveryStart.Load())) <= manager.SegmentDeliveryTimeout()
+	}
 	// Player observations and completed deliveries renew the viewer lease
 	// independently of playback accounting.
-	if !ss.closed && !ss.lastControl.IsZero() && now.Sub(ss.lastControl) <= in.IdleTimeout {
+	if !ss.closed && (deliveryPending ||
+		!ss.lastControl.IsZero() && now.Sub(ss.lastControl) <= in.IdleTimeout) {
 		liveness.Expired = false
 	}
 	return liveness

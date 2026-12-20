@@ -651,7 +651,7 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			if err := partial.Reserve(span.total); err != nil {
+			if err := partial.Reserve(fetchCtx, span.total); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
 					_ = partial.Discard()
@@ -661,7 +661,7 @@ func (h *host) httpFetchToCacheResumable(
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 
-			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial, resp.Body, span.end-cached, buf)
+			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial.Writer(fetchCtx), resp.Body, span.end-cached, buf)
 			totalTransferred += transferred
 			_ = resp.Body.Close()
 			if copyErr != nil {
@@ -737,14 +737,14 @@ func (h *host) httpFetchToCacheResumable(
 			return FetchCacheResult{}, err
 		}
 		if expectedTotal > 0 {
-			if err := partial.Reserve(expectedTotal); err != nil {
+			if err := partial.Reserve(fetchCtx, expectedTotal); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 		}
 
 		reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
-		_, copyErr := io.CopyBuffer(partial, reader, buf)
+		_, copyErr := io.CopyBuffer(partial.Writer(fetchCtx), reader, buf)
 		totalTransferred += reader.size
 		_ = resp.Body.Close()
 		if copyErr != nil {

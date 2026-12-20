@@ -27,6 +27,13 @@ type scorecardSessionWrapper struct {
 func scorecardSessions(a *App, s frontend.Sessions) frontend.Sessions {
 	return scorecardSessionWrapper{embeddedScorecardSessions: s, app: a}
 }
+
+func (s scorecardSessionWrapper) VelaDirectOpeningFits(ctx context.Context, a frontend.SessionAccess, id string, hint *frontend.VelaABRHint) (bool, frontend.VelaOpeningDecision) {
+	if admission, ok := s.embeddedScorecardSessions.(frontend.VelaDirectOpeningAdmitter); ok {
+		return admission.VelaDirectOpeningFits(ctx, a, id, hint)
+	}
+	return false, frontend.VelaOpeningDecision{}
+}
 func scorecardErrorCategory(err error) string {
 	for _, entry := range []struct {
 		err  error

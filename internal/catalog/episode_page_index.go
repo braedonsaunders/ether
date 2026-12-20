@@ -25,10 +25,18 @@ func (c *Catalog) indexedEpisodeWindow(ctx context.Context, index, where string,
 	if store.DialectOf(c.db) == store.Postgres {
 		return c.readEpisodeRanges(ctx, "catalog_titles e", where, args, order, []consoleSeekRange{{}}, offset, limit, false)
 	}
-	query := "WITH keys AS MATERIALIZED (SELECT e.key FROM catalog_titles e" + c.indexedBy(index) +
-		" WHERE " + where + " ORDER BY " + order + " LIMIT ? OFFSET ?) SELECT " + prefixedCols("e") +
-		" FROM keys CROSS JOIN catalog_titles e WHERE e.key=keys.key ORDER BY " + order
-	return c.queryPagedTitles(ctx, query, append(append([]any(nil), args...), limit, offset)...)
+	window := "SELECT e.key FROM catalog_titles e" + c.indexedBy(index) +
+		" WHERE " + where + " ORDER BY " + order + " LIMIT ?"
+	bind := append(append([]any(nil), args...), limit)
+	if offset > 0 {
+		window += " OFFSET ?"
+		bind = append(bind, offset)
+	}
+	// The LIMIT in the joined subquery prevents SQLite from flattening the
+	// key window into the hydration query.
+	query := "SELECT " + prefixedCols("e") + " FROM (" + window +
+		") keys CROSS JOIN catalog_titles e WHERE e.key=keys.key ORDER BY " + order
+	return c.queryPagedTitles(ctx, query, bind...)
 }
 
 func (c *Catalog) indexedEpisodeReleaseWindow(ctx context.Context, q core.BrowseQuery, where string, args []any, offset, limit int) ([]core.Title, error) {

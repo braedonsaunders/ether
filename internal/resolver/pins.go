@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -176,6 +177,7 @@ func (s *Service) learnPinnedReleaseFile(ctx context.Context, key core.RatingKey
 	}
 	if changed {
 		s.con.pins[key] = pin
+		s.con.pinWrites++
 	}
 	s.con.mu.Unlock()
 	if changed && s.db != nil && ctx.Value(speculativeHealthKey{}) == nil {
@@ -249,45 +251,65 @@ func (s *Service) PinWithFallback(ctx context.Context, key core.RatingKey, title
 		}
 	}
 	s.con.mu.Lock()
-	_, had := s.con.pins[key]
+	prev, had := s.con.pins[key]
 	stored := p
 	stored.BlocklistRemoved = false
 	s.con.setPinLocked(stored)
+	s.con.pinWrites++
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(prev), UpkeepHash(stored))
 	s.con.mu.Unlock()
 	if !had {
 		s.invalidatePinVisibility()
 	}
 	s.InvalidateDetailVariants()
 	s.notifyPin(key)
+	if upkeep {
+		s.notePinsChanged()
+	}
 	s.emitPinCreated(p, "owner")
 	return p, nil
 }
 
-// Unpin removes a title's pin; it reports whether there was one.
+// Unpin removes a title's pin; it reports whether there was one. The
+// cached pin goes only once the stored one is deleted, as PinWithFallback
+// changes it only once the new one is stored: a failed delete keeps it, and
+// a retry still sees what it removes.
 func (s *Service) Unpin(ctx context.Context, key core.RatingKey) (bool, error) {
+	var n int64
+	if s.db != nil {
+		res, err := s.db.ExecContext(ctx, `DELETE FROM resolver_pins WHERE rating_key=?`, int64(key))
+		if err != nil {
+			s.con.mu.Lock()
+			_, had := s.con.pins[key]
+			s.con.mu.Unlock()
+			return had, err
+		}
+		n, _ = res.RowsAffected()
+	}
 	s.con.mu.Lock()
 	prev, had := s.con.pins[key]
 	s.con.deletePinLocked(key)
+	s.con.pinWrites++
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(prev), "")
 	s.con.mu.Unlock()
-	if had {
-		s.InvalidateDetailVariants()
-	}
 	if s.db == nil {
 		if had {
+			s.InvalidateDetailVariants()
+			if upkeep {
+				s.notePinsChanged()
+			}
 			s.invalidatePinVisibility()
 			s.emitPinRemoved(key, prev, true, "owner")
 		}
 		return had, nil
 	}
-	res, err := s.db.ExecContext(ctx, `DELETE FROM resolver_pins WHERE rating_key=?`, int64(key))
-	if err != nil {
-		return had, err
-	}
 	s.InvalidateDetailVariants()
 	s.notifyPin(key)
-	n, _ := res.RowsAffected()
 	removed := had || n > 0
 	if removed {
+		if upkeep {
+			s.notePinsChanged()
+		}
 		s.invalidatePinVisibility()
 		s.emitPinRemoved(key, prev, had, "owner")
 	}
@@ -362,12 +384,34 @@ func (s *Service) ReloadStoredChoices(ctx context.Context) {
 	s.loadViewerChoices(ctx)
 }
 
-// loadPins replaces the in-memory pins with the stored ones.
+// loadPins replaces the in-memory pins with the stored ones. A read that
+// fails, or that began before a pin write on this node, keeps the cached
+// pins and joins the pin recovery.
 func (s *Service) loadPins(ctx context.Context) {
+	if err := s.loadPinsOnce(ctx); err != nil {
+		if !errors.Is(err, errPinReadStale) {
+			s.log.Warn("resolver pins unavailable", "err", err)
+		}
+		s.recoverPins(0, true)
+	}
+}
+
+// errPinReadStale is a pin read that began before a write on this node: it
+// may predate that write, so it is discarded and read again.
+var errPinReadStale = errors.New("resolver: pins changed during the read")
+
+// pinWritesNow returns the count of this node's pin writes so far.
+func (s *Service) pinWritesNow() uint64 {
+	s.con.mu.Lock()
+	defer s.con.mu.Unlock()
+	return s.con.pinWrites
+}
+
+func (s *Service) loadPinsOnce(ctx context.Context) error {
+	writes := s.pinWritesNow()
 	rows, err := s.db.QueryContext(ctx, `SELECT `+pinColumns+` FROM resolver_pins`)
 	if err != nil {
-		s.log.Warn("resolver pins unavailable", "err", err)
-		return
+		return err
 	}
 	defer rows.Close()
 	pins := map[core.RatingKey]Pin{}
@@ -381,18 +425,65 @@ func (s *Service) loadPins(ctx context.Context) {
 		pins[p.TitleKey] = p
 		byRelease[p.Release.ID] = append(byRelease[p.Release.ID], p.TitleKey)
 	}
-	if rows.Err() != nil {
-		return
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	if s.afterPinRead != nil {
+		s.afterPinRead()
 	}
 	s.con.mu.Lock()
+	if s.con.pinWrites != writes {
+		s.con.mu.Unlock()
+		return errPinReadStale
+	}
 	// Browse visibility depends on which titles have pins, not the pin's
 	// release or last check result. A full cluster reload can follow a burst
 	// of verification hints even when no pin was added or removed.
 	changed := !maps.EqualFunc(s.con.pins, pins, func(Pin, Pin) bool { return true })
+	upkeep := !maps.Equal(upkeepHashes(s.con.pins), upkeepHashes(pins))
 	s.con.pins, s.con.pinsByRelease = pins, byRelease
 	s.con.mu.Unlock()
 	if changed {
 		s.invalidatePinVisibility()
+	}
+	if upkeep {
+		s.notePinsChanged()
+	}
+	return nil
+}
+
+// upkeepHashes is the set of torrents pin upkeep checks for pins.
+func upkeepHashes(pins map[core.RatingKey]Pin) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range pins {
+		if h := UpkeepHash(p); h != "" {
+			out[h] = true
+		}
+	}
+	return out
+}
+
+// upkeepChangedLocked reports whether replacing one pin, whose upkeep hash
+// was before and is now after, changed the set of torrents upkeep checks.
+// c.mu must be held, after the change.
+func (c *consoleState) upkeepChangedLocked(before, after string) bool {
+	if before == after {
+		return false
+	}
+	n := map[string]int{}
+	for _, p := range c.pins {
+		if h := UpkeepHash(p); h != "" && (h == before || h == after) {
+			n[h]++
+		}
+	}
+	return before != "" && n[before] == 0 || after != "" && n[after] == 1
+}
+
+// notePinsChanged tells the preferred pin upkeep that the torrents it
+// checks have changed. A pin's status note does not call it.
+func (s *Service) notePinsChanged() {
+	if s.pinsChanged != nil {
+		s.pinsChanged()
 	}
 }
 
@@ -402,26 +493,162 @@ func (s *Service) invalidatePinVisibility() {
 	}
 }
 
-// reloadPin re-reads one title's pin after another node changed it.
+// reloadPin re-reads one title's pin after another node changed it. A read
+// that fails, or that began before a pin write on this node, keeps the
+// cached pin and joins the pin recovery.
 func (s *Service) reloadPin(ctx context.Context, key core.RatingKey) {
 	if s.db == nil || key == 0 {
 		return
 	}
+	if err := s.reloadPinOnce(ctx, key); err != nil {
+		if !errors.Is(err, errPinReadStale) {
+			s.log.Warn("resolver pin unavailable", "err", err)
+		}
+		s.recoverPins(key, false)
+	}
+}
+
+func (s *Service) reloadPinOnce(ctx context.Context, key core.RatingKey) error {
+	writes := s.pinWritesNow()
 	p, err := scanPin(s.db.QueryRowContext(ctx, `SELECT `+pinColumns+` FROM resolver_pins WHERE rating_key=?`, int64(key)))
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if s.afterPinRead != nil {
+		s.afterPinRead()
+	}
 	s.con.mu.Lock()
-	_, had := s.con.pins[key]
-	switch {
-	case err == nil:
+	if s.con.pinWrites != writes {
+		s.con.mu.Unlock()
+		return errPinReadStale
+	}
+	before, had := s.con.pins[key]
+	if err == nil {
 		s.con.setPinLocked(p)
-	case errors.Is(err, sql.ErrNoRows):
+	} else {
 		s.con.deletePinLocked(key) // unpinned on another node
 	}
-	_, has := s.con.pins[key]
+	after, has := s.con.pins[key]
+	upkeep := s.con.upkeepChangedLocked(UpkeepHash(before), UpkeepHash(after))
 	s.con.mu.Unlock()
 	if had != has {
 		s.invalidatePinVisibility()
 	}
 	s.InvalidateDetailVariants()
+	if upkeep {
+		s.notePinsChanged()
+	}
+	return nil
+}
+
+// pinReloadRetries bounds the reads of one pin recovery.
+const pinReloadRetries = 5
+
+// pinRecovery is the set of pin reads that failed and wait for a retry:
+// some titles, or all pins. One recovery at a time serves them all.
+type pinRecovery struct {
+	mu      sync.Mutex
+	keys    map[core.RatingKey]bool
+	all     bool
+	running bool
+}
+
+// recoverPins adds a failed read, of one title or of all pins (all), to
+// the pin recovery and starts it unless it is already running: a failed
+// read joins the one in flight instead of starting another. The recovery
+// reads again after 1, 2, 4, 8 and 16 seconds, each time what is still
+// waiting, on the service's own context; then it gives up and logs, and the
+// next change to a pin or the next full reload reads it again. Close stops
+// it.
+func (s *Service) recoverPins(key core.RatingKey, all bool) {
+	r := &s.pinRecovery
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if all {
+		r.all = true
+	} else {
+		if r.keys == nil {
+			r.keys = map[core.RatingKey]bool{}
+		}
+		r.keys[key] = true
+	}
+	if r.running {
+		return
+	}
+	s.bgMu.Lock()
+	defer s.bgMu.Unlock()
+	if s.bgClosed {
+		r.keys, r.all = nil, false
+		return
+	}
+	r.running = true
+	s.bgWG.Add(1)
+	go s.runPinRecovery()
+}
+
+func (s *Service) runPinRecovery() {
+	defer s.bgWG.Done()
+	r := &s.pinRecovery
+	for try := 0; ; try++ {
+		t := time.NewTimer(time.Second << try)
+		select {
+		case <-s.bgCtx.Done():
+			t.Stop()
+			r.mu.Lock()
+			r.keys, r.all, r.running = nil, false, false
+			r.mu.Unlock()
+			return
+		case <-t.C:
+		}
+		r.mu.Lock()
+		keys, all := r.keys, r.all
+		r.keys, r.all = nil, false
+		r.mu.Unlock()
+		if s.onPinRecovery != nil {
+			s.onPinRecovery(slices.Sorted(maps.Keys(keys)), all)
+		}
+		var failed []core.RatingKey
+		failedAll := false
+		var err error
+		if all {
+			// A full read also covers every single title.
+			if err = s.loadPinsOnce(s.bgCtx); err != nil {
+				failedAll = true
+			}
+		} else {
+			for key := range keys {
+				if e := s.reloadPinOnce(s.bgCtx, key); e != nil {
+					err = e
+					failed = append(failed, key)
+				}
+			}
+		}
+		r.mu.Lock()
+		if failedAll {
+			r.all = true
+		}
+		for _, key := range failed {
+			if r.keys == nil {
+				r.keys = map[core.RatingKey]bool{}
+			}
+			r.keys[key] = true
+		}
+		if len(r.keys) == 0 && !r.all {
+			r.running = false
+			r.mu.Unlock()
+			return
+		}
+		if try+1 >= pinReloadRetries {
+			titles, all := len(r.keys), r.all
+			r.keys, r.all, r.running = nil, false, false
+			r.mu.Unlock()
+			// The last error, or none when only reads asked for during the
+			// last round are dropped.
+			s.log.Warn("resolver pin reload given up", "titles", titles, "all", all, "err", err)
+			return
+		}
+		r.mu.Unlock()
+	}
 }
 
 // setPinLocked makes p its title's pin, replacing any earlier one in both
@@ -498,6 +725,7 @@ func (s *Service) notePinStatus(ctx context.Context, key core.RatingKey, release
 	if matched {
 		p.LastStatus, p.LastReason, p.LastCheckedAt = status, reason, now
 		s.con.pins[key] = p
+		s.con.pinWrites++
 	}
 	s.con.mu.Unlock()
 	if matched {

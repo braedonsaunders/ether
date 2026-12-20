@@ -284,31 +284,28 @@ func (c *PaletteCache) Preload(ctx context.Context, wants []PaletteWant) {
 	}
 	qctx, cancel := context.WithTimeout(ctx, ultraBlurDBQueryTime)
 	defer cancel()
-	if err := c.preloadMissing(qctx, wants); err != nil && ctx.Err() == nil {
+	if err := c.preloadPage(qctx, wants); err != nil && ctx.Err() == nil {
 		c.log.Debug("ultrablur preload", "err", err)
 	}
 }
 
-func (c *PaletteCache) preloadMissing(ctx context.Context, wants []PaletteWant) error {
-	missing := make(map[PaletteWant]struct{}, len(wants))
+func (c *PaletteCache) preloadPage(ctx context.Context, wants []PaletteWant) error {
+	requested := make(map[PaletteWant]struct{}, len(wants))
 	ids := make([]core.RatingKey, 0, len(wants))
 	keys := make(map[core.RatingKey]struct{}, len(wants))
-	c.mu.Lock()
+	// Use the page's artwork identities for this read. Local palette hits
+	// can help paint the page while the durable cache is being populated,
+	// but do not determine which indexed keys the page reads.
 	for _, w := range wants {
 		if w.Path == "" || w.Key == 0 || w.Key.IsPluginKey() {
 			continue
 		}
-		entries, _ := c.items.Peek(w.Key)
-		if palettePathIndex(entries, w.Path) >= 0 {
-			continue
-		}
-		missing[w] = struct{}{}
+		requested[w] = struct{}{}
 		if _, ok := keys[w.Key]; !ok {
 			keys[w.Key] = struct{}{}
 			ids = append(ids, w.Key)
 		}
 	}
-	c.mu.Unlock()
 	if len(ids) == 0 {
 		return nil
 	}
@@ -326,7 +323,7 @@ func (c *PaletteCache) preloadMissing(ctx context.Context, wants []PaletteWant) 
 			return err
 		}
 		key := core.RatingKey(k)
-		if _, ok := missing[PaletteWant{Key: key, Path: path}]; ok {
+		if _, ok := requested[PaletteWant{Key: key, Path: path}]; ok {
 			c.mu.Lock()
 			entries, _ := c.items.Peek(key)
 			if palettePathIndex(entries, path) < 0 {

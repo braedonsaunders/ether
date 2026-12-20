@@ -283,8 +283,11 @@ func (i *instance) renderCatalog(w http.ResponseWriter, r *http.Request, credent
 			previewItems = append(previewItems, card.title)
 		}
 	}
-	posters := i.artwork(r, credential, viewer, device, titles)
-	backdrops := i.backdropArtwork(r, credential, viewer, device, previewItems)
+	posters, backdrops, batched := i.host.CatalogArtwork(r.Context(), i.imageBase(r), credential, device, titles, previewItems)
+	if !batched {
+		posters = i.artwork(r, credential, viewer, device, titles)
+		backdrops = i.backdropArtwork(r, credential, device, previewItems)
+	}
 	metas := make([]map[string]any, 0, len(cards))
 	for _, card := range cards {
 		title := card.title

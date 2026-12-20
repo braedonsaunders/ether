@@ -119,6 +119,9 @@ type consoleState struct {
 	// pinsByRelease lists the titles pinned to each release. It changes
 	// with pins, under mu, through setPinLocked and deletePinLocked.
 	pinsByRelease map[string][]core.RatingKey
+	// pinWrites counts this node's writes to pins, under mu. A reload
+	// whose read began before one of them is discarded (pinReadStale).
+	pinWrites     uint64
 	viewerChoices map[viewerChoiceKey]ViewerChoice
 	recent        map[string]rememberedRelease
 	order         []string

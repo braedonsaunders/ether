@@ -15,6 +15,12 @@ import (
 func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, typ core.MediaType, filter *core.Filter, offset, limit int,
 	evaluate func([]core.Collection) ([]core.Collection, error),
 ) ([]core.Collection, int, bool, error) {
+	return s.indexedOwnedCollections(ctx, user, typ, filter, offset, limit, evaluate, nil)
+}
+
+func (s *Service) indexedOwnedCollections(ctx context.Context, user *core.User, typ core.MediaType, filter *core.Filter, offset, limit int,
+	evaluate func([]core.Collection) ([]core.Collection, error), adjust func([]core.Collection) []core.Collection,
+) ([]core.Collection, int, bool, error) {
 	if !s.plainMemberViewer(user) || (typ != "" && typ != core.TypeMovie && typ != core.TypeShow) {
 		return nil, 0, false, nil
 	}
@@ -84,6 +90,9 @@ func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, 
 		if err != nil {
 			return nil, 0, true, err
 		}
+		if adjust != nil {
+			cols = adjust(cols)
+		}
 		for _, col := range cols {
 			key, _ := col.Key.CollectionSection()
 			id := key.TMDB()
@@ -129,6 +138,9 @@ func (s *Service) IndexedOwnedCollections(ctx context.Context, user *core.User, 
 		}
 	}
 	ephemeral := s.listEphemeral(user, typ)
+	if adjust != nil {
+		ephemeral = adjust(ephemeral)
+	}
 	if evaluate != nil {
 		ephemeral, err = evaluate(ephemeral)
 		if err != nil {

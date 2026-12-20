@@ -738,7 +738,13 @@ func TestFilteredLibraryFillsRecentAndRatedRows(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	viewer := &core.User{ID: 42, IsOwner: true}
+	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
+		t.Fatal(err)
+	}
+	viewer, err := a.users.Owner(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := a.personalize.Rebuild(ctx, viewer); err != nil {
 		t.Fatal(err)
 	}

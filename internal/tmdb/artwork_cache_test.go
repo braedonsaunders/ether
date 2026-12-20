@@ -126,6 +126,8 @@ func TestDetailsSeedArtworkVariantsWithoutExtraCalls(t *testing.T) {
 		t.Fatalf("CachedArtworkVariants(show, en-US) = (%+v, %v), want seeded TV backdrop", gotShow, ok)
 	}
 
+	c.Close()
+
 	// Simulate a restart with empty memory cache and warm disk cache:
 	// ArtworkVariants must serve from disk without contacting TMDB.
 	c2 := New("key", nil, WithBaseURL(srv.URL), WithCacheTTL(time.Hour), WithCacheDir(cacheDir))

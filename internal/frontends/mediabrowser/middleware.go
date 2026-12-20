@@ -166,7 +166,7 @@ func isSensitiveAuthRoute(pattern string) bool {
 	switch pattern {
 	case "/QuickConnect/Connect", "/Ether/WebExtras", "/Auth/Keys", "/Auth/Keys/{key}", "/Auth/Keys/{key}/Delete",
 		"/Users/New", "/Users/{userId}/Password", "/Users/Password",
-		"/Library/Media/Updated", "/Library/MediaFolders", "/Library/VirtualFolders":
+		"/Library/Media/Updated", "/Library/MediaFolders", "/Library/VirtualFolders", "/Library/PhysicalPaths":
 		return true
 	}
 	return false
@@ -187,6 +187,7 @@ func (i *instance) authenticatedRoute(rt route.Route, next http.Handler) http.Ha
 			home := next
 			cached := i.pages.wrap(original, i.host, i.warmCachedDetail)
 			next = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r = r.WithContext(frontend.WithHomeSourceReporter(r.Context(), i.host.ReportHomeSourceFailure))
 				if frontend.HasHomeResponseBudget(r.Context()) {
 					home.ServeHTTP(w, r)
 				} else {

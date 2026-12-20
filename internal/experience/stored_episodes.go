@@ -28,6 +28,8 @@ type StoredEpisodeDeps struct {
 	Searchable func() bool
 	// HiddenSpecials is the viewer layout’s membership exclusion for aired episodes.
 	HiddenSpecials func(context.Context, *core.User) ([]core.RatingKey, error)
+	// ShowReady checks the canonical mirror before returning a whole-show page.
+	ShowReady func(context.Context, core.RatingKey) (bool, error)
 }
 
 func (d StoredEpisodeDeps) complete() bool {

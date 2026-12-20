@@ -169,6 +169,43 @@ func TestDiscoverySnapshotConcurrentUpdateAndInvalidation(t *testing.T) {
 	t.Log("in-flight inputs isolated; next-call source updates and concurrent generation invalidation honored")
 }
 
+type discoveryEvidenceCatalog struct {
+	*fakeCatalog
+	admitted bool
+	calls    int
+}
+
+func (c *discoveryEvidenceCatalog) PublishedDiscoveryEvidence(_ context.Context, _, releases []core.RatingKey, _ core.Filter) (map[core.RatingKey]core.PublishedDiscoveryEvidence, error) {
+	c.calls++
+	result := make(map[core.RatingKey]core.PublishedDiscoveryEvidence, len(releases))
+	for _, key := range releases {
+		result[key] = core.PublishedDiscoveryEvidence{Admitted: c.admitted}
+	}
+	return result, nil
+}
+
+func TestDiscoveryMemoRefreshesEvidenceAfterVisibilityInvalidation(t *testing.T) {
+	x := setup(t)
+	x.c.Availability.MovieMode = config.ModePlayable
+	catalog := &discoveryEvidenceCatalog{fakeCatalog: x.cat, admitted: true}
+	x.s.d.Catalog = catalog
+	items := []core.Title{x.cat.titles[core.MovieKey(1)]}
+	base := core.WithPublishedAvailability(t.Context())
+	request := WithDiscoveryMemo(base)
+	if got := x.s.FilterDiscovery(request, items); len(got) != 1 || catalog.calls != 1 {
+		t.Fatalf("first projection = %v, evidence reads = %d", got, catalog.calls)
+	}
+
+	catalog.admitted = false
+	x.s.clearVisibility() // Invalidate between projections without changing gateRev.
+	if got := x.s.FilterDiscovery(request, items); len(got) != 0 {
+		t.Errorf("second projection reused stale evidence: %v", got)
+	}
+	if got := x.s.FilterDiscovery(WithDiscoveryMemo(base), items); len(got) != 0 || catalog.calls != 2 {
+		t.Fatalf("fresh request = %v, evidence reads = %d, want cached rejection", got, catalog.calls)
+	}
+}
+
 // ETHE-16 A: the snapshot owns all referenced discovery inputs, not only the
 // Config struct header. Mutating the dependency's later values cannot change it.
 func TestDiscoverySnapshotOwnsInputs(t *testing.T) {
