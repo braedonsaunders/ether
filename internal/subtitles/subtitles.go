@@ -304,8 +304,13 @@ type Candidate struct {
 	Uploader       string
 	UploaderRank   string
 	HearingImp     bool
-	AITranslated   bool
-	HashMatch      bool
+	// AITranslated is the provider's AI-translation flag (OpenSubtitles and
+	// SubDL ai_translated, SubSource, a plugin's aiTranslated).
+	// MachineTranslated is OpenSubtitles' separate machine_translated flag.
+	// Either one means no person translated the file; see Machine.
+	AITranslated      bool
+	MachineTranslated bool
+	HashMatch         bool
 	// Forced marks a real forced track: OpenSubtitles'
 	// foreign_parts_only and NOT hearing_impaired (a HI
 	// foreign-parts track is SDH, not forced; HearingImp
@@ -325,6 +330,9 @@ type Candidate struct {
 	providerOrder    int
 }
 
+// Machine reports a file the provider marks as AI or machine translated.
+func (c Candidate) Machine() bool { return c.AITranslated || c.MachineTranslated }
+
 type searchResponse struct {
 	Data []struct {
 		Attributes struct {
@@ -336,6 +344,7 @@ type searchResponse struct {
 			Release       string  `json:"release"`
 			HearingImp    bool    `json:"hearing_impaired"`
 			AITranslated  bool    `json:"ai_translated"`
+			Machine       bool    `json:"machine_translated"`
 			ForeignOnly   bool    `json:"foreign_parts_only"`
 			Uploader      struct {
 				Name string `json:"name"`
@@ -487,7 +496,7 @@ func (s *Service) searchWithHashAndSize(ctx context.Context, title *core.Title, 
 			HashMatch: a.HashMatch, FileID: a.Files[0].FileID, FileName: a.Files[0].FileName, Language: a.Language,
 			Release: a.Release, FPS: a.FPS, DownloadCount: a.DownloadCount, Ratings: a.Ratings,
 			Uploader: a.Uploader.Name, UploaderRank: a.Uploader.Rank,
-			HearingImp: a.HearingImp, AITranslated: a.AITranslated, Forced: a.ForeignOnly && !a.HearingImp,
+			HearingImp: a.HearingImp, AITranslated: a.AITranslated, MachineTranslated: a.Machine, Forced: a.ForeignOnly && !a.HearingImp,
 		})
 	}
 	if len(out) == 0 {
@@ -566,7 +575,7 @@ func Rank(cands []Candidate, releaseName string) {
 			}
 			score += 30 * float64(hit) / float64(len(want))
 		}
-		if c.AITranslated {
+		if c.Machine() {
 			score -= 20
 		}
 		if c.HearingImp {

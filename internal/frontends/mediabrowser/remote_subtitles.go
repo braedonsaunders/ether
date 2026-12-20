@@ -195,7 +195,7 @@ func (i *instance) remoteSubtitleDTO(requested, normalized string, offer fronten
 			"Id": offer.ID, "ProviderName": offer.Provider, "Name": name, "Format": offer.Format,
 			"ThreeLetterISOLanguageName": iso3, "IsHashMatch": offer.HashMatch,
 			"Forced": offer.Forced, "HearingImpaired": offer.HearingImpaired,
-			"AiTranslated": offer.AITranslated, "MachineTranslated": false,
+			"AiTranslated": offer.AITranslated, "MachineTranslated": offer.MachineTranslated,
 		}
 		if offer.Author != "" {
 			item["Author"] = offer.Author

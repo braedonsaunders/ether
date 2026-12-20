@@ -1236,6 +1236,10 @@ type SubtitleItem struct {
 	Label           string `json:"label,omitempty"`
 	Format          string `json:"format,omitempty"`
 	HearingImpaired bool   `json:"hearingImpaired,omitempty"`
+	// AITranslated marks a file the provider reports as AI or machine
+	// translated. Ether names it in the track label and does not choose it
+	// for automatic subtitles.
+	AITranslated bool `json:"aiTranslated,omitempty"`
 }
 
 // SubtitlesRequest is passed to a Subtitles route handler.

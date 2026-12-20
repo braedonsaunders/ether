@@ -295,7 +295,7 @@ func automaticCandidate(release, lang string, prefs Preferences, candidates []Ca
 		if c.languageMatch.tier == 0 {
 			c.languageMatch = matchProviderLanguage(searchLanguages(lang), c.Language)
 		}
-		if c.AITranslated || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+		if c.Machine() || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
 			continue
 		}
 		if c.HashMatch {

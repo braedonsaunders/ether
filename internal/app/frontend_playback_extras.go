@@ -364,7 +364,7 @@ func (s subtitleSurface) Search(ctx context.Context, viewer *core.Viewer, device
 			ID: strconv.FormatInt(candidate.FileID, 10), Language: lang, Name: name,
 			Provider: provider, Format: "srt", Author: candidate.Uploader, Downloads: candidate.DownloadCount,
 			Rating: candidate.Ratings, HearingImpaired: candidate.HearingImp, Forced: candidate.Forced,
-			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated,
+			HashMatch: candidate.HashMatch, AITranslated: candidate.AITranslated, MachineTranslated: candidate.MachineTranslated,
 		})
 	}
 	return out, nil

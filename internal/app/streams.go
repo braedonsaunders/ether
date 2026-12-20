@@ -212,7 +212,8 @@ func (s subtitleSurface) SearchSubtitles(ctx context.Context, t *core.Title, u *
 		out = append(out, frontend.SubtitleSearchOffer{
 			ID: c.FileID, Language: lang, Title: title, Provider: provider,
 			Score: int(math.Round(c.Score)), HearingImpaired: c.HearingImp, Forced: c.Forced,
-			PerfectMatch: c.HashMatch || (release != "" && strings.EqualFold(c.Release, release)),
+			PerfectMatch:      c.HashMatch || (release != "" && strings.EqualFold(c.Release, release)),
+			MachineTranslated: c.Machine(),
 		})
 	}
 	if s.app.lang != nil {

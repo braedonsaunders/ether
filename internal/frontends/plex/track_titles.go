@@ -120,6 +120,27 @@ var trackWordTranslations = map[string][4]string{
 	"ro": {"Necunoscut", "Forțat", "SDH", "Extern"},
 }
 
+// machineTranslatedWords names an AI or machine translation in a subtitle
+// label. PMS has no such word; other locales fall back to English.
+var machineTranslatedWords = map[string]string{
+	"en": "Machine translated", "de": "Maschinell übersetzt", "fr": "Traduction automatique",
+	"es": "Traducción automática", "it": "Traduzione automatica", "pt": "Tradução automática",
+	"nl": "Machinevertaling", "pl": "Tłumaczenie maszynowe", "cs": "Strojový překlad",
+	"sk": "Strojový preklad", "sv": "Maskinöversatt", "da": "Maskinoversat",
+	"nb": "Maskinoversatt", "nn": "Maskinoversatt", "no": "Maskinoversatt", "fi": "Konekäännös",
+	"ru": "Машинный перевод", "uk": "Машинний переклад", "hu": "Gépi fordítás",
+	"ro": "Traducere automată", "ja": "機械翻訳", "ko": "기계 번역", "zh": "机器翻译",
+}
+
+func machineTranslatedWord(locale string) string {
+	if !traditionalChinese(locale) {
+		if w, ok := machineTranslatedWords[primaryLang(locale)]; ok {
+			return w
+		}
+	}
+	return machineTranslatedWords["en"]
+}
+
 func trackWords(locale string) [4]string {
 	if traditionalChinese(locale) {
 		return [4]string{"Unknown", "Forced", "SDH", "External"}
@@ -196,6 +217,9 @@ func trackParts(st frontend.StreamInfo, locale string) []string {
 		}
 		if st.HearingImpaired != nil && *st.HearingImpaired {
 			parts = append(parts, words[2])
+		}
+		if st.MachineTranslated {
+			parts = append(parts, machineTranslatedWord(locale))
 		}
 		parts = append(parts, trackCodec(st))
 		if st.External {
