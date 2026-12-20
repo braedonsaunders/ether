@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +20,7 @@ const hostPrefixTTL = 30 * time.Second
 var hostPrefixState struct {
 	mu           sync.RWMutex
 	fetched      time.Time
-	prefixes     []netip.Prefix
+	prefixes     interfacePrefixes
 	overrideSet  bool
 	overrideList []netip.Prefix
 }
@@ -56,10 +57,15 @@ func OverrideHostPrefixes(prefixes []netip.Prefix) func() {
 	}
 }
 
-func hostPrefixes() []netip.Prefix {
+type interfacePrefixes struct {
+	legacy   []netip.Prefix
+	playback []netip.Prefix
+}
+
+func cachedInterfacePrefixes() interfacePrefixes {
 	hostPrefixState.mu.RLock()
 	if hostPrefixState.overrideSet {
-		out := hostPrefixState.overrideList
+		out := interfacePrefixes{legacy: hostPrefixState.overrideList, playback: hostPrefixState.overrideList}
 		hostPrefixState.mu.RUnlock()
 		return out
 	}
@@ -73,7 +79,7 @@ func hostPrefixes() []netip.Prefix {
 	hostPrefixState.mu.Lock()
 	defer hostPrefixState.mu.Unlock()
 	if hostPrefixState.overrideSet {
-		return hostPrefixState.overrideList
+		return interfacePrefixes{legacy: hostPrefixState.overrideList, playback: hostPrefixState.overrideList}
 	}
 	if !hostPrefixState.fetched.IsZero() && time.Since(hostPrefixState.fetched) < hostPrefixTTL {
 		return hostPrefixState.prefixes
@@ -83,14 +89,15 @@ func hostPrefixes() []netip.Prefix {
 		hostPrefixState.prefixes = prefixesFromInterfaces(ifaces, func(iface net.Interface) ([]net.Addr, error) {
 			return iface.Addrs()
 		})
+	} else {
+		hostPrefixState.prefixes.playback = nil
 	}
 	hostPrefixState.fetched = time.Now()
 	return hostPrefixState.prefixes
 }
 
-func prefixesFromInterfaces(ifaces []net.Interface, addrsOf func(net.Interface) ([]net.Addr, error)) []netip.Prefix {
-	var out []netip.Prefix
-	seen := make(map[netip.Prefix]struct{})
+func prefixesFromInterfaces(ifaces []net.Interface, addrsOf func(net.Interface) ([]net.Addr, error)) interfacePrefixes {
+	var out interfacePrefixes
 	for _, iface := range ifaces {
 		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 || iface.Flags&net.FlagPointToPoint != 0 {
 			continue
@@ -108,11 +115,19 @@ func prefixesFromInterfaces(ifaces []net.Interface, addrsOf func(net.Interface) 
 			if !ok {
 				continue
 			}
-			if _, dup := seen[p]; dup {
-				continue
+			if !slices.Contains(out.legacy, p) {
+				out.legacy = append(out.legacy, p)
 			}
-			seen[p] = struct{}{}
-			out = append(out, p)
+			if p.Addr().Is6() {
+				// Keep the assigned subnet when a host has a /128 or a
+				// more specific prefix. A broad allocation is not a LAN.
+				bits, _ := ipnet.Mask.Size()
+				ip, _ := netip.AddrFromSlice(ipnet.IP)
+				p = netip.PrefixFrom(ip, max(64, bits)).Masked()
+			}
+			if !slices.Contains(out.playback, p) {
+				out.playback = append(out.playback, p)
+			}
 		}
 	}
 	return out
@@ -150,7 +165,7 @@ func prefixFromIPNet(ipnet *net.IPNet) (netip.Prefix, bool) {
 }
 
 func matchHostPrefix(ip netip.Addr) (netip.Prefix, bool) {
-	for _, p := range hostPrefixes() {
+	for _, p := range cachedInterfacePrefixes().legacy {
 		if p.Contains(ip) {
 			return p, true
 		}

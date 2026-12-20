@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -19,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/remote"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -187,6 +189,8 @@ type Registrar struct {
 	addrRunning       bool
 	addrRevision      uint64
 	lastWANConfigured bool
+	playbackWAN       netip.Addr
+	playbackWANAt     time.Time
 
 	mu                   sync.Mutex
 	st                   Status
@@ -481,6 +485,7 @@ func (r *Registrar) RunPortMapping(ctx context.Context) {
 				r.addrMu.Lock()
 				r.addrRefresh = time.Time{}
 				r.addrRevision++
+				r.playbackWAN = netip.Addr{}
 				r.addrMu.Unlock()
 			}
 		}
@@ -1053,6 +1058,8 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 		}
 	}
 	wan, wanErr := "", ""
+	var observedWAN netip.Addr
+	var observedAt time.Time
 	if !envPublic && plexAppsEnabled(cfg) && cfg.Plex.EffectiveRemoteAccess() {
 		switch {
 		case strings.TrimSpace(cfg.Plex.PublicHost) != "":
@@ -1060,10 +1067,21 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 		default:
 			if m := r.o.Mapper.Status(); m.Active && m.ExternalIP != "" && remote.IsPublicIP(net.ParseIP(m.ExternalIP)) {
 				wan = m.ExternalIP
-			} else if ip, err := r.o.WAN.Detect(ctx); err == nil {
-				wan = ip.String()
+				// A mapping's timestamp belongs to its last gateway
+				// exchange. Reusing a lease cannot refresh that evidence.
+				observedWAN, _ = netip.ParseAddr(m.ExternalIP)
+				observedAt = m.UpdatedAt
 			} else {
-				wanErr = err.Error()
+				ip, direct, err := r.detectWAN(ctx)
+				if err != nil {
+					wanErr = err.Error()
+				} else {
+					wan = ip.String()
+					if direct {
+						observedWAN, _ = netip.AddrFromSlice(ip)
+						observedAt = r.o.Now()
+					}
+				}
 			}
 		}
 	}
@@ -1074,6 +1092,7 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 		return
 	}
 	r.addrRefresh = r.o.Now()
+	r.playbackWAN, r.playbackWANAt = observedWAN.Unmap(), observedAt
 	r.mu.Lock()
 	if lanFailed {
 		lan = r.lastLAN
@@ -1099,6 +1118,32 @@ func (r *Registrar) refreshAddresses(ctx context.Context, cfg config.Config) {
 	if addrChanged {
 		r.notifyChange()
 	}
+}
+
+func (r *Registrar) detectWAN(ctx context.Context) (net.IP, bool, error) {
+	if detector, ok := r.o.WAN.(interface {
+		DetectWithDirectRoute(context.Context) (net.IP, bool, error)
+	}); ok {
+		return detector.DetectWithDirectRoute(ctx)
+	}
+	ip, err := r.o.WAN.Detect(ctx)
+	return ip, false, err
+}
+
+// PlaybackWAN reads only fresh node-local observations. Publication can retain
+// an old address after a failed probe or publish an operator-supplied address.
+func (r *Registrar) PlaybackWAN(cfg config.Config) netip.Addr {
+	if !plexAppsEnabled(cfg) || !cfg.Plex.EffectiveRemoteAccess() || strings.TrimSpace(cfg.Plex.PublicHost) != "" {
+		return netip.Addr{}
+	}
+	r.addrMu.Lock()
+	ip, observed := r.playbackWAN, r.playbackWANAt
+	r.addrMu.Unlock()
+	age := r.o.Now().Sub(observed)
+	if observed.IsZero() || age < 0 || age >= 2*r.o.AddressInterval || !safefetch.IsPublicIP(ip) {
+		return netip.Addr{}
+	}
+	return ip
 }
 
 // connections builds the connection list from the latest addresses.

@@ -45,7 +45,7 @@ func TestHomeDNSRefreshDoesNotGrantProxyTrust(t *testing.T) {
 	if reason := LocalityReason(old.String(), false, entries...); reason != "Home network (source 203.0.113.8, listed in Home networks)" {
 		t.Fatalf("home reason = %q", reason)
 	}
-	if !PlaybackLAN(ipv6, entries) || LAN(old) || LAN(ipv6) || len(ProxyPrefixes([]string{name})) != 0 {
+	if !PlaybackLAN(ipv6, entries) || !PlaybackOnSubnet(ipv6, entries) || LAN(old) || LAN(ipv6) || len(ProxyPrefixes([]string{name})) != 0 {
 		t.Fatal("public DNS answers must apply only to playback")
 	}
 
@@ -80,7 +80,45 @@ func TestHomeDNSRefreshDoesNotGrantProxyTrust(t *testing.T) {
 	delete(table, name)
 	mu.Unlock()
 	refresh(false)
-	if PlaybackLAN(updated, entries) {
+	if PlaybackLAN(updated, entries) || PlaybackOnSubnet(updated, entries) {
 		t.Fatal("expired DNS answer still matched")
+	}
+}
+
+func TestPlaybackOnSubnetUsesAttachedAndConfiguredNetworks(t *testing.T) {
+	t.Cleanup(OverrideHostPrefixes([]netip.Prefix{
+		netip.MustParsePrefix("192.168.3.0/24"),
+		netip.MustParsePrefix("172.18.0.0/16"), // attached container bridge
+		netip.MustParsePrefix("2001:db8:abcd:1::/64"),
+	}))
+	home := []string{"10.40.5.0/24", "100.64.11.21", "fd02::/64"}
+	for _, tc := range []struct {
+		source string
+		local  bool
+	}{
+		{"192.168.3.10", true},
+		{"::ffff:192.168.3.10", true},
+		{"192.168.4.10", false},
+		{"172.18.0.2", true},
+		{"172.19.0.2", false},
+		{"10.40.5.12", true},
+		{"10.40.6.12", false},
+		{"100.64.11.21", true},
+		{"100.64.11.22", false},
+		{"fd02::12", true},
+		{"fd03::12", false},
+		{"2001:db8:abcd:1::42", true},
+		{"2001:db8:abcd:2::42", false},
+		{"127.0.0.1", true},
+		{"::1", true},
+		{"fe80::1%en0", false},
+		{"0.0.0.0", false},
+		{"224.0.0.1", false},
+		{"", false},
+	} {
+		ip, _ := netip.ParseAddr(tc.source)
+		if got := PlaybackOnSubnet(ip, home); got != tc.local {
+			t.Errorf("PlaybackOnSubnet(%q) = %v, want %v", tc.source, got, tc.local)
+		}
 	}
 }

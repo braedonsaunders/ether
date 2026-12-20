@@ -916,8 +916,9 @@ type ClientCaps struct {
 	SubtitleCodecs       []string            `json:"subtitleCodecs"`                 // native image/text subtitle rendering
 	DVProfiles           []int               `json:"dvProfiles,omitempty"`           // explicit Dolby Vision profiles; empty uses defaults unless DVProfilesExplicit
 	VideoProfiles        map[string][]string `json:"videoProfiles,omitempty"`
-	VideoLevels          map[string]int      `json:"videoLevels,omitempty"` // codec level in ffprobe units (H.264 51 = 5.1)
-	Remote               bool                `json:"remote"`                // not on the server's LAN
+	VideoLevels          map[string]int      `json:"videoLevels,omitempty"`     // codec level in ffprobe units (H.264 51 = 5.1)
+	Remote               bool                `json:"remote"`                    // existing playback access and transport classification
+	PlaybackNetwork      PlaybackNetwork     `json:"playbackNetwork,omitempty"` // server-observed source and bandwidth class
 
 	// AudioLimits are request-declared limits on source audio and encoded output.
 	AudioLimits []AudioLimit `json:"audioLimits,omitempty"`

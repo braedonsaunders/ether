@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"strings"
+	"time"
 )
 
 // InvalidHomeEntry explains the formats accepted by the Home networks field.
@@ -76,4 +77,47 @@ func ClassifyHome(ip netip.Addr, entries []string) Locality {
 // PlaybackLAN classifies a verified source for playback quality and policy.
 func PlaybackLAN(ip netip.Addr, entries []string) bool {
 	return ClassifyHome(ip, entries).Local
+}
+
+// PlaybackOnSubnet reports whether the resolved source is on an attached
+// subnet or an explicitly configured Home network. Configured names use the
+// existing background cache and never trigger a lookup here.
+func PlaybackOnSubnet(ip netip.Addr, entries []string) bool {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() || ip.IsUnspecified() || ip.IsMulticast() {
+		return false
+	}
+	if ip.IsLoopback() {
+		return true
+	}
+	for _, p := range cachedInterfacePrefixes().playback {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	for _, raw := range entries {
+		if p, err := ParseProxyEntry(raw); err == nil {
+			if p.Contains(ip) {
+				return true
+			}
+		} else if name, ok := homeHostName(raw); ok && cachedHomeContains(name, ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func cachedHomeContains(name string, ip netip.Addr) bool {
+	homeHosts.mu.Lock()
+	defer homeHosts.mu.Unlock()
+	entry := homeHosts.entries[name]
+	if entry == nil || !time.Now().Before(entry.staleUntil) {
+		return false
+	}
+	for _, p := range entry.prefixes {
+		if p.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }

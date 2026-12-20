@@ -101,8 +101,12 @@ func TestPrefixesFromInterfacesDetectsIPv4SubnetsAndIPv6Slash64(t *testing.T) {
 		netip.MustParsePrefix("2001:db8:1111:3333::/64"),
 		netip.MustParsePrefix("2001:db8:4444:5555::/64"),
 	}
-	if !slices.Equal(got, want) {
-		t.Fatalf("prefixesFromInterfaces = %v, want %v", got, want)
+	if !slices.Equal(got.legacy, want) {
+		t.Fatalf("legacy prefixes = %v, want %v", got.legacy, want)
+	}
+	want[2] = netip.MustParsePrefix("2001:db8:1111:3333::10/128")
+	if !slices.Equal(got.playback, want) {
+		t.Fatalf("playback prefixes = %v, want %v", got.playback, want)
 	}
 }
 
