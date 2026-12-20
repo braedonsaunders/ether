@@ -90,6 +90,8 @@ func TestSettleLookup(t *testing.T) {
 		{"clean miss: closed", nil, func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},
 		{"recorded item gone: closed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},
 		{"failed item: closed", nil, func(at time.Time) Reading { return lookup(at, ItemFailed, "T9", "") }, DispatchClose, false, "", "", false},
+		{"no account at deadline", nil, func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchClose, false, "", "", false},
+		{"no account before selection deadline", selected("T1"), func(time.Time) Reading { return lookup(testEpoch.Add(DispatchReadAfter), ItemNoAccount, "", "") }, DispatchWait, false, "", "", false},
 		{"early lookup: waits", nil, func(time.Time) Reading { return lookup(testEpoch.Add(justBefore), ItemAbsent, "", "") }, DispatchWait, false, "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

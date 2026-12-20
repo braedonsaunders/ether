@@ -8,8 +8,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // The rule under test (Reduce): the add's own account first (provider,
@@ -260,6 +264,7 @@ type fakeAccounts struct {
 
 func (f *fakeAccounts) sources() ReconcileSources {
 	return ReconcileSources{
+		Configured: func(string, string, string) bool { return true },
 		Observe: func(ctx context.Context, clock func(context.Context) (time.Time, error)) []debrid.Observation {
 			f.observe++
 			if clock != nil {
@@ -288,7 +293,7 @@ func (f *fakeAccounts) sources() ReconcileSources {
 			f.lookups = append(f.lookups, providerID+"/"+id)
 			return f.answers[id]
 		},
-		Claim: func(_ context.Context, claimID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error) {
+		Claim: func(_ context.Context, claimID, installID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error) {
 			f.claims++
 			return debrid.KeepClaim{}, false, f.claimErr
 		},
@@ -477,4 +482,99 @@ func TestAccountsPerPass(t *testing.T) {
 			t.Errorf("account c asked %d times after a failed queue lookup", n)
 		}
 	})
+}
+
+// A sent and recorded the add. B takes over after A's lease expires.
+// Only a matching claim can link the transfer to the dispatch.
+func TestReconcileHandoff(t *testing.T) {
+	for _, present := range []bool{true, false} {
+		t.Run(fmt.Sprintf("present=%v", present), func(t *testing.T) {
+			ctx := t.Context()
+			db := store.OpenTest(t)
+			now := rcAt.Add(-2 * time.Minute)
+			st := keep.NewStore(db, func() time.Time { return now })
+			st.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+			must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,1,'a',0)`))
+			a := st.AsLeader("a", 1)
+			k := must(a.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, keep.Reason{Reason: "owner", Source: "1"}))
+			j := must(a.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd}))
+			j = must(a.Advance(ctx, j, "a", 1, func(_ *keep.Store, cur keep.Job, at time.Time, _ bool) (keep.Job, error) {
+				cur.Status, cur.OwnerNode, cur.LeaseUntil = keep.JobRunning, "a", at.Add(90*time.Second)
+				return cur, nil
+			}))
+			d := rcDispatch(nil)
+			d.JobID, d.KeepID, d.TitleKey, d.Node, d.Purpose = j.ID, k.ID, j.TitleKey, "a", "keep-new"
+			d = must(a.BeginDispatch(ctx, d))
+			must(db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at,
+ item_id, item_kind, origin, proof, lane) VALUES (?, ?, ?, ?, ?, ?, 'keep-new', 'acked', 1, 1, 'T', 'torrent', 'created', 'strong', 'keep-add')`,
+				d.ClaimID, d.ProviderID, d.ProviderKind, d.CredentialFP, d.ContentKey, d.InstallID))
+			now = rcAt
+			must(db.ExecContext(ctx, `UPDATE cluster_leader SET epoch=2,node_id='b' WHERE id=1`))
+			b := st.AsLeader("b", 2)
+			must(b.RequeueExpired(ctx))
+			svc := debrid.NewService(config.Debrid{}, debrid.Options{DB: db, InstallID: "successor"})
+			defer svc.Close()
+			o := rcReading(debrid.CoverageComplete, nil)
+			if present {
+				o.Rows = []debrid.ObservedItem{torrent("T", debrid.ObservedTransfer)}
+			}
+			src := (&fakeAccounts{readings: []debrid.Observation{o}}).sources()
+			src.Claim, src.Clock = svc.ReadKeepClaim, b.DatabaseTime
+			settle := func() keep.Settled {
+				rows := must(b.TitleDispatches(ctx, k.ID, j.TitleKey))
+				if len(rows) != 1 {
+					t.Fatalf("open dispatches: %v", rows)
+				}
+				row := rows[0]
+				in := Reduce(row, src.NewAccounts().Evidence(ctx, row))
+				return must(b.SettleDispatch(ctx, keep.Settler{Node: "b"}, in, runner.Continuation(runner.Result{})))
+			}
+			out := settle()
+			if !out.Charged {
+				t.Fatalf("unsettled add: %+v", out)
+			}
+			reason := "not-arrived"
+			if present {
+				if out.Decision.Action != keep.DispatchFollow || !out.Decision.Created || out.Decision.ItemID != "T" {
+					t.Fatalf("transfer: %+v", out)
+				}
+				// The account disappears before the recheck of the charged add.
+				now = out.ReadAt
+				src.Configured = svc.KeepAccountConfigured
+				out = settle()
+				if out.Charged {
+					t.Fatal("charged twice")
+				}
+				reason = "no-account"
+			}
+			j = must(b.Job(ctx, j.ID))
+			if out.Decision.Action != keep.DispatchClose || out.Bound || out.Adopt || j.Adds != 1 || len(j.Attempts) == 0 || j.Attempts[len(j.Attempts)-1].Outcome != reason ||
+				len(must(b.TitleDispatches(ctx, k.ID, j.TitleKey))) != 0 || len(must(b.DueJobs(ctx, 1))) != 1 {
+				t.Fatalf("close: %+v job %+v", out, j)
+			}
+		})
+	}
+}
+
+func TestReconcileNoAccount(t *testing.T) {
+	for _, ids := range []struct{ item, queue string }{{"T", ""}, {"", "Q"}, {}} {
+		d := rcDispatch(nil)
+		d.ItemID, d.QueueID = ids.item, ids.queue
+		f := &fakeAccounts{}
+		src := f.sources()
+		src.Configured = func(provider, kind, fp string) bool {
+			if provider != d.ProviderID || kind != d.ProviderKind || fp != d.CredentialFP {
+				t.Fatal("wrong dispatch identity")
+			}
+			return false
+		}
+		read := func() keep.Reading { return Reduce(d, src.NewAccounts().Evidence(t.Context(), d)).Reading }
+		if r := read(); r != (keep.Reading{State: keep.ReadLookup, Item: keep.ItemNoAccount, At: rcAt}) || f.observe != 0 || len(f.lookups) != 0 {
+			t.Fatalf("%+v: %+v, observations %d, lookups %v", ids, r, f.observe, f.lookups)
+		}
+		src.Clock = func(context.Context) (time.Time, error) { return rcAt, errors.New("clock") }
+		if read().State != keep.ReadFailed {
+			t.Fatal("closed without database time")
+		}
+	}
 }
