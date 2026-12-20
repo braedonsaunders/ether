@@ -656,11 +656,12 @@ type playWindow struct {
 	lead                             *readAheadLead
 }
 
-// DrivingReadAhead requires the same positive depth and eligible reader
-// as the planner. A covered reader still owns the fill.
-func (s *source) DrivingReadAhead() bool {
+// DrivingReadAhead uses the planner's selected reader, but the reporting
+// viewer's lead. Another viewer can be reading much farther into the file.
+func (s *source) DrivingReadAhead(position, n int64) bool {
 	w := s.playWindow()
-	return w.c != nil && w.lead != nil
+	return w.c != nil && w.lead != nil && position >= 0 && n > 0 &&
+		w.offset >= position && w.offset-position-w.minConsumed <= n
 }
 
 func (s *source) playMinBytes() int64 {

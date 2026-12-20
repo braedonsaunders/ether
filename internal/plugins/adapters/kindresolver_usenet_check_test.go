@@ -995,7 +995,9 @@ func (s *richUsenetMediaSource) BufferedAhead() int64                { return 8 
 func (s *richUsenetMediaSource) Origin() string                      { return "usenet" }
 func (s *richUsenetMediaSource) MIME() string                        { return "video/x-matroska" }
 
-func (s *richUsenetMediaSource) DrivingReadAhead() bool { return s.lead > 0 }
+func (s *richUsenetMediaSource) DrivingReadAhead(position, n int64) bool {
+	return s.lead > 0 && s.position == position && s.lead == n
+}
 
 func (s *richUsenetMediaSource) SetReadAheadLead(position, n int64) bool {
 	s.position, s.lead = position, n
@@ -1049,11 +1051,11 @@ func TestWrapUsenetPlaybackSourcePreservesOptionalInterfaces(t *testing.T) {
 		t.Fatalf("read-ahead lead not forwarded: position %d, lead %d", inner.position, inner.lead)
 	}
 
-	if !wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead() {
+	if !wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead(20, 2) {
 		t.Fatal("read-ahead reader not forwarded")
 	}
 	inner.lead = 0
-	if wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead() {
+	if wrapped.(core.ReadAheadLeadSetter).DrivingReadAhead(20, 2) {
 		t.Fatal("reported an absent reader")
 	}
 	// Archive volumes must also preserve SourceDeliveryReporter on child volumes.

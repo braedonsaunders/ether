@@ -450,7 +450,9 @@ func TestPluginByteSourceDirectPlayRangesSuffixAndParallel(t *testing.T) {
 
 type leadTakingSource struct{ position, lead int64 }
 
-func (s *leadTakingSource) DrivingReadAhead() bool { return s.lead > 0 }
+func (s *leadTakingSource) DrivingReadAhead(position, n int64) bool {
+	return s.lead > 0 && s.position == position && s.lead == n
+}
 
 func (s *leadTakingSource) SetReadAheadLead(position, n int64) bool {
 	s.position, s.lead = position, n
@@ -465,11 +467,11 @@ func TestKindMediaSourceForwardsTheReadAheadLead(t *testing.T) {
 	if (&kindMediaSource{inner: struct{}{}}).SetReadAheadLead(90, 9) {
 		t.Fatal("a source without a read-ahead lead reported taking one")
 	}
-	if !(&kindMediaSource{inner: inner}).DrivingReadAhead() {
+	if !(&kindMediaSource{inner: inner}).DrivingReadAhead(90, 9) {
 		t.Fatal("read-ahead reader not forwarded")
 	}
 	inner.lead = 0
-	if (&kindMediaSource{inner: inner}).DrivingReadAhead() {
+	if (&kindMediaSource{inner: inner}).DrivingReadAhead(90, 9) {
 		t.Fatal("reported an absent reader")
 	}
 	// Pause is not forwarded: a wrapped debrid source sees no new call.

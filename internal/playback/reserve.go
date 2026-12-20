@@ -53,6 +53,15 @@ func (w *swapLatencyWindow) target() time.Duration {
 	return min(2*time.Minute, max(playableReserve, 2*slowest+20*time.Second))
 }
 
+type readAheadReport struct {
+	source         core.ReadAheadLeadSetter
+	position, lead int64
+}
+
+func (r *readAheadReport) driving() bool {
+	return r.source.DrivingReadAhead(r.position, r.lead)
+}
+
 type reserveState struct {
 	mu         sync.Mutex
 	from       time.Duration
@@ -60,20 +69,20 @@ type reserveState struct {
 	generation *generation
 	running    bool
 	cancel     context.CancelFunc
-	yield      *atomic.Bool
+	report     *atomic.Pointer[readAheadReport]
 }
 
 func (r *reserveState) stop() { r.clear(false) }
 
 func (r *reserveState) clear(handover bool) {
 	r.mu.Lock()
-	if handover && r.yield != nil {
+	if handover && r.report != nil {
 		// Let issued articles drain under the original deadline. Pause,
 		// stop and a new reserve can still cancel them.
-		r.yield.Store(true)
+		r.report.Store(nil)
 	} else if r.cancel != nil {
 		r.cancel()
-		r.cancel, r.yield = nil, nil
+		r.cancel, r.report = nil, nil
 	}
 	r.generation = nil
 	r.running = false
@@ -136,8 +145,8 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		m.releaseReadAheadLead(s)
 		return
 	}
-	driver := m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead())
-	if driver != nil && driver.DrivingReadAhead() {
+	report := m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead())
+	if report != nil && report.driving() {
 		s.reserve.clear(true)
 		return
 	}
@@ -192,6 +201,11 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	if r.generation == g && position >= from && position < r.until &&
 		(r.running || position+refill <= r.until) {
+		// A running reserve follows its own viewer's latest report,
+		// even if another viewer has since updated the shared lead.
+		if r.report != nil && report != nil {
+			r.report.Store(report)
+		}
 		r.mu.Unlock()
 		return
 	}
@@ -199,12 +213,16 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		r.cancel()
 	}
 	ctx, cancel := context.WithTimeout(core.WithWarmReadWindow(core.WithReadOrigin(g.ctx, "playback.reserve", "resume"), g.warmReads), deadline)
-	var yielded *atomic.Bool
-	if driver != nil {
-		yielded = new(atomic.Bool)
-		ctx = core.WithPlaybackReserve(ctx, func() bool { return yielded.Load() || driver.DrivingReadAhead() })
+	var current *atomic.Pointer[readAheadReport]
+	if report != nil {
+		current = new(atomic.Pointer[readAheadReport])
+		current.Store(report)
+		ctx = core.WithPlaybackReserve(ctx, func() bool {
+			latest := current.Load()
+			return latest == nil || latest.driving()
+		})
 	}
-	r.yield = yielded
+	r.report = current
 	r.generation = g
 	r.from, r.until = position, until
 	r.running = true
@@ -213,7 +231,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if !g.acquire() {
 		cancel()
 		r.mu.Lock()
-		if r.generation == g && r.until == until && r.yield == yielded {
+		if r.generation == g && r.until == until && r.report == current {
 			r.running = false
 			r.until = position
 		}
@@ -226,7 +244,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		cancel()
 		g.release()
 		r.mu.Lock()
-		if r.generation == g && r.until == until && r.yield == yielded {
+		if r.generation == g && r.until == until && r.report == current {
 			r.running = false
 			r.until = position
 		}
@@ -254,7 +272,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		m.log.Debug("source reserve finished", "session", s.id, "release", g.releaseID(), "position", position,
 			"bytes", n, "prefetch_ms", time.Since(started).Milliseconds(), "ok", err == nil)
 		r.mu.Lock()
-		if r.generation == g && r.until == until && r.yield == yielded {
+		if r.generation == g && r.until == until && r.report == current {
 			r.running = false
 			if err != nil {
 				r.until = position
@@ -272,7 +290,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // on a cached opening. Nothing here reads or waits on the cache. While a
 // session on the backend, this one included, is not direct play, the lead
 // is withdrawn and the reserve applies as before.
-func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) core.ReadAheadLeadSetter {
+func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) *readAheadReport {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
 	s.mu.Lock()
 	direct := s.decision == core.DecisionDirectPlay // not empty or unknown
@@ -280,17 +298,14 @@ func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, posi
 	if !ok || !direct {
 		return nil
 	}
-	if _, encoder := m.backendUse(s, g.src); encoder {
-		setter.SetReadAheadLead(0, 0)
-		// Keep the reserve ready to yield if the encoder leaves and
-		// playback publishes a lead while this range is still running.
-		return setter
-	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
-	if setter.SetReadAheadLead(from, end-from) && end > from {
-		return setter
+	if _, encoder := m.backendUse(s, g.src); encoder {
+		// Keep the reserve ready to yield if the encoder leaves.
+		setter.SetReadAheadLead(0, 0)
+	} else if !setter.SetReadAheadLead(from, end-from) || end <= from {
+		return nil
 	}
-	return nil
+	return &readAheadReport{source: setter, position: from, lead: end - from}
 }
 
 // releaseReadAheadLead withdraws the lead of a session that stopped playing,

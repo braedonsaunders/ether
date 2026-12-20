@@ -481,7 +481,7 @@ func TestReadAheadLeadPlayhead(t *testing.T) {
 			if tc.n > 0 && len(s.playWake) == 0 {
 				t.Errorf("%s: position change did not wake fill", tc.name)
 			}
-			if got := s.DrivingReadAhead(); got != (tc.want != nil && tc.n > 0) {
+			if got := s.DrivingReadAhead(tc.position, tc.n); got != (tc.want != nil && tc.n > 0) {
 				t.Errorf("%s: driving = %t", tc.name, got)
 			}
 			if got, _, _, _ := s.playTarget(); got != tc.want {
@@ -515,10 +515,40 @@ func TestReadAheadLeadDriving(t *testing.T) {
 			{"unlimited", -1, true},
 		} {
 			cache.limit = tc.limit
-			got := s.DrivingReadAhead()
+			got := s.DrivingReadAhead(c.next, 10<<30)
 			planned := s.playWindow().c == c
 			if got != tc.want || planned != tc.want {
 				t.Errorf("%s: driving %t, planner %t, want %t", tc.name, got, planned, tc.want)
+			}
+		}
+	})
+}
+
+// A later report can change the shared lead. Each reserve must compare
+// the selected reader with its own playhead and lead.
+func TestReadAheadLeadDrivingForReport(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, c := coveredSource(playEngine(t, newFakeFetcher(), &roomCache{}))
+		const mib = 1 << 20
+		const lead = 60 * mib
+		c.next = 100 * mib
+		s.playLead.Store(&readAheadLead{position: c.next, n: mib})
+		for _, tc := range []struct {
+			name        string
+			position, n int64
+			want        bool
+		}{
+			{"at playhead", c.next, lead, true},
+			{"behind", c.next + 1, lead, false},
+			{"trailing viewer", 0, lead, false},
+			{"within lead", 40 * mib, lead, true},
+			{"including player buffer", 25 * mib, lead, true},
+			{"one byte past buffer", 25*mib - 1, lead, false},
+			{"no lead", c.next, 0, false},
+			{"large lead", 1, 1<<63 - 1, true},
+		} {
+			if got := s.DrivingReadAhead(tc.position, tc.n); got != tc.want {
+				t.Errorf("%s: driving %t, want %t", tc.name, got, tc.want)
 			}
 		}
 	})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -20,11 +21,12 @@ const reservePart = 128 << 10
 
 type reservePosting struct {
 	core.ArticleFetcher
-	name  string
-	data  []byte
-	mu    sync.Mutex
-	calls map[string]int
-	stall chan struct{}
+	name    string
+	data    []byte
+	mu      sync.Mutex
+	calls   map[string]int
+	stall   chan struct{}
+	stalled atomic.Int32
 }
 
 func (f *reservePosting) nzb() []byte {
@@ -48,6 +50,8 @@ func (f *reservePosting) BodyPart(ctx context.Context, id string, _ []string, pr
 	f.calls[id]++
 	f.mu.Unlock()
 	if f.stall != nil && prio == core.PriorityPrefetch {
+		f.stalled.Add(1)
+		defer f.stalled.Add(-1)
 		select {
 		case <-f.stall:
 		case <-ctx.Done():
@@ -84,13 +88,15 @@ func (c *prefixCache) UsageLimit() int64 { return c.limit }
 
 func (c *prefixCache) Has(_ string, i int) bool { _, ok := c.parts.Load(i); return ok }
 
-// The engine takes over the reserve only when it has a playing reader.
+// The selected reader must be within the reporting viewer's lead and buffer
+// to take over that session's reserve, including on a shared source.
 // The cached read must succeed without admitting the generation to Usenet.
 func TestDirectPlayCachedPrefix(t *testing.T) {
 	for _, kind := range []string{"plain", "rar"} {
 		for _, mode := range []string{"batch", "rolling"} {
 			for _, scenario := range []string{
 				"open", "seek", "cached", "paused", "idle", "cold", "zero cap", "handover", "between reports", "drain", "encoder leaves",
+				"shared opening", "caught up",
 			} {
 				t.Run(kind+"/"+mode+"/"+scenario, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) { checkReservePrefix(t, kind, mode, scenario) })
@@ -101,7 +107,11 @@ func TestDirectPlayCachedPrefix(t *testing.T) {
 }
 
 func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
-	const duration = 256 * time.Second
+	duration := 256 * time.Second
+	shared := scenario == "shared opening" || scenario == "caught up"
+	if shared {
+		duration = 1024 * time.Second
+	}
 	const size = 4 << 20
 	f := &reservePosting{name: "movie.mkv", data: decoyMKV(duration, size), calls: make(map[string]int)}
 	if kind == "rar" {
@@ -137,6 +147,9 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	}
 	off := tm.OffsetAt(pos)
 	edge := off + 1<<20
+	if shared {
+		edge = 32 << 10
+	}
 	if scenario == "cached" {
 		edge = size
 	}
@@ -161,13 +174,69 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		now: time.Now, log: slog.New(slog.DiscardHandler), deps: Deps{Cache: cache, Engine: e},
 		sessions: map[string]*session{s.id: s},
 	}
-	read := func(at int64) {
+	readFor := func(g *generation, at int64) {
 		t.Helper()
 		ctx := m.withUsenetRead(t.Context(), g)
 		if _, err := src.(core.ContextReaderAt).ReadAtContext(ctx, make([]byte, 4096), at); err != nil {
 			t.Fatal(err)
 		}
 		synctest.Wait()
+	}
+	read := func(at int64) { readFor(g, at) }
+	if shared {
+		// At 4 KiB/s the leader is 512 seconds into the same file,
+		// beyond both the 300 second lead and the extra 15 seconds.
+		leader := newSession("front", s.ident, owner, defaultCaps("front"), s.title, "", time.Now())
+		defer leader.stopCancel()
+		defer leader.sources.seal()
+		defer leader.reserve.stop()
+		defer s.reserve.stop()
+		front := &generation{ctx: t.Context(), sess: leader, src: src, tmap: tm, info: g.info, res: g.res}
+		leader.cur, leader.decision, leader.viewerState = front, core.DecisionDirectPlay, "playing"
+		leader.lastProgressAt = time.Now()
+		m.sessions[leader.id] = leader
+		f.stall = make(chan struct{})
+		const ahead = 2 << 20
+		readFor(front, ahead)
+		readFor(front, ahead+4096)
+		readFor(front, ahead+64<<10)
+		m.maintainReserve(leader, 512*time.Second, "playing")
+		synctest.Wait()
+		if !front.usesUsenet() || f.stalled.Load() == 0 {
+			t.Fatal("expected a cold leading reader with a stalled fill")
+		}
+		read(0)
+		m.maintainReserve(s, 0, "playing")
+		synctest.Wait()
+		// Let the planner recheck the reader before the leader reports.
+		time.Sleep(2 * time.Second)
+		m.maintainReserve(s, 2*time.Second, "playing")
+		synctest.Wait()
+		m.maintainReserve(leader, 513*time.Second, "playing")
+		synctest.Wait()
+		close(f.stall)
+		synctest.Wait()
+		if !cache.Has("movie", 23) {
+			t.Fatal("leader lost its fill")
+		}
+		if scenario == "shared opening" && (!cache.Has("movie", 2) || g.usesUsenet()) {
+			t.Fatal("trailing reserve did not cross the cached opening before a demand miss")
+		}
+		if scenario == "caught up" {
+			// The leader has read 68 KiB past 512 s. Catch up exactly.
+			read(ahead + 68<<10)
+			m.maintainReserve(s, 529*time.Second, "playing")
+			synctest.Wait()
+			if s.reserve.generation != nil || g.usesUsenet() {
+				t.Fatal("viewer at the leading reader kept a reserve or used a slot")
+			}
+		}
+		for id, n := range f.calls {
+			if n > 1 {
+				t.Errorf("shared article %s fetched %d times", id, n)
+			}
+		}
+		return
 	}
 	if scenario == "cold" || scenario == "zero cap" {
 		// An uncached read admits the generation. The next read creates

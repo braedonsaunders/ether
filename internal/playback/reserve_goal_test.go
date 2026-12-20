@@ -145,7 +145,7 @@ func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
 
 func (s *goalFakeSource) ReleasePausedBuffers() { s.e.note("release") }
 
-func (s *goalFakeSource) DrivingReadAhead() bool { return s.driving.Load() }
+func (s *goalFakeSource) DrivingReadAhead(int64, int64) bool { return s.driving.Load() }
 
 func (s *goalFakeSource) SetReadAheadLead(position, n int64) bool {
 	s.driving.Store(n > 0 && !s.e.refuse)
