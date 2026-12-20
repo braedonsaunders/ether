@@ -974,9 +974,6 @@ func (v *validator) cache(section string, c config.Cache) {
 	if n := c.PreloadHistoryDays; n < 0 || n > 730 {
 		v.add(section+".preloadHistoryDays", "must be between 0 and 730 (0 uses 90)")
 	}
-	if n := c.PreloadFollowDays; n < 0 || n > 365 {
-		v.add(section+".preloadFollowDays", "must be between 0 and 365 (0 uses 7)")
-	}
 	if c.PreloadSource != "" && c.PreloadSource != "popular" && c.PreloadSource != "recent" && c.PreloadSource != "smart" {
 		v.add(section+".preloadSource", "must be smart, popular or recent")
 	}

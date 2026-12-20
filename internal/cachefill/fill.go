@@ -140,6 +140,11 @@ type Manager struct {
 	// following holds the shows the last household selection planned
 	// (guarded by mu); a new episode of one of them wakes a shelf pass.
 	following map[core.RatingKey]bool
+	// playable queues newly playable episodes for followedBecamePlayable
+	// (guarded by mu); playableWake signals that it is non-empty.
+	playable         map[core.RatingKey]bool
+	playableOverflow bool
+	playableWake     chan struct{}
 	// failed holds titles waiting out failureBackoff (guarded by mu).
 	failed         map[core.RatingKey]failure
 	prefixFailures map[core.RatingKey]failure
@@ -173,7 +178,7 @@ func New(dir string, d Deps) (*Manager, error) {
 	if d.Logger == nil {
 		d.Logger = slog.Default()
 	}
-	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1), intentsWake: make(chan struct{}, 1)}
+	m := &Manager{deps: d, path: filepath.Join(dir, "preload.json"), wake: make(chan struct{}, 1), intentsWake: make(chan struct{}, 1), playableWake: make(chan struct{}, 1)}
 	st := Status{State: "idle"}
 	var b []byte
 	var err error
@@ -368,42 +373,87 @@ func (m *Manager) Wake() {
 	}
 }
 
-// WakeForEpisodes schedules a shelf pass when a newly playable episode
-// belongs to a show the household shelf follows. Unlike Wake it leaves a
-// running fill alone: the pass starts once the current one finishes.
-func (m *Manager) WakeForEpisodes(ctx context.Context, keys []core.RatingKey) {
-	if m == nil || len(keys) == 0 || !enabled(m.deps.Config()) {
+// maxPendingPlayable bounds the episodes queued between checks. A larger
+// burst (an upgrade reopening every gate) is checked as a plain wake.
+const maxPendingPlayable = 1 << 16
+
+// NotePlayable queues episodes the availability gate just made playable.
+// It never blocks: the manager checks the queue against the followed shows
+// between passes, so a running fill is left alone.
+func (m *Manager) NotePlayable(keys []core.RatingKey) {
+	if m == nil || len(keys) == 0 {
 		return
 	}
 	m.mu.Lock()
-	following := len(m.following) > 0
-	m.mu.Unlock()
-	if !following {
-		return
-	}
-	hit := false
 	for _, k := range keys {
 		if k.Kind() != core.KindEpisode {
 			continue
 		}
-		show := m.episodePosition(ctx, k).show
-		m.mu.Lock()
-		hit = show != 0 && m.following[show]
-		m.mu.Unlock()
-		if hit {
+		if len(m.playable) >= maxPendingPlayable {
+			m.playableOverflow = true
 			break
 		}
+		if m.playable == nil {
+			m.playable = map[core.RatingKey]bool{}
+		}
+		m.playable[k] = true
 	}
-	if !hit {
-		return
-	}
-	if m.deps.Shared != nil {
-		m.deps.Shared.wake(true)
-	}
+	m.mu.Unlock()
 	select {
-	case m.wake <- struct{}{}:
+	case m.playableWake <- struct{}{}:
 	default:
 	}
+}
+
+// followedBecamePlayable drains the queue and reports whether any queued
+// episode belongs to a followed show. Allocated episode keys carry no show,
+// so they are resolved together in one catalogue read.
+func (m *Manager) followedBecamePlayable(ctx context.Context) bool {
+	m.mu.Lock()
+	pending, overflow := m.playable, m.playableOverflow
+	m.playable, m.playableOverflow = nil, false
+	following := m.following
+	m.mu.Unlock()
+	if len(following) == 0 || !enabled(m.deps.Config()) {
+		return false
+	}
+	if overflow {
+		return true
+	}
+	var allocated []core.RatingKey
+	for k := range pending {
+		if !k.Allocated() {
+			if following[rootKey(k)] {
+				return true
+			}
+			continue
+		}
+		allocated = append(allocated, k)
+	}
+	if len(allocated) == 0 {
+		return false
+	}
+	if batch, ok := m.deps.Catalog.(interface {
+		CachedTitles(context.Context, []core.RatingKey) ([]core.Title, error)
+	}); ok {
+		titles, err := batch.CachedTitles(ctx, allocated)
+		if err != nil {
+			m.deps.Logger.Debug("resolve newly playable episodes", "err", err)
+			return false
+		}
+		for _, t := range titles {
+			if following[t.ShowKey] {
+				return true
+			}
+		}
+		return false
+	}
+	for _, k := range allocated {
+		if following[m.episodePosition(ctx, k).show] {
+			return true
+		}
+	}
+	return false
 }
 
 // WakeIntents schedules persisted watchlist work without starting a shelf fill.
@@ -482,15 +532,37 @@ func (m *Manager) Run(ctx context.Context) {
 				m.deps.Logger.Warn("cache preload pass", "err", err)
 			}
 		}
+		if !m.waitForPass(ctx, ticker.C, &scheduled) {
+			return
+		}
+	}
+}
+
+// waitForPass blocks until the next pass is due and reports whether the
+// manager is still running. Newly playable episodes of shows the shelf does
+// not follow are dropped without a pass.
+func (m *Manager) waitForPass(ctx context.Context, tick <-chan time.Time, scheduled *bool) bool {
+	for {
 		select {
 		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			scheduled = true
+			return false
+		case <-tick:
+			*scheduled = true
+			return true
 		case <-m.intentsWake:
-			scheduled = true
+			*scheduled = true
+			return true
 		case <-m.wake:
-			scheduled = false
+			*scheduled = false
+			return true
+		case <-m.playableWake:
+			if m.followedBecamePlayable(ctx) {
+				if m.deps.Shared != nil {
+					m.deps.Shared.wake(true)
+				}
+				*scheduled = false
+				return true
+			}
 		}
 	}
 }

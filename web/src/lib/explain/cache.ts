@@ -569,26 +569,6 @@ export const entries: Record<string, Explain> = {
     },
     related: ["selection-strategy", "household-influence"],
   },
-  "follow-shows-for": {
-    get label() {
-      return t("Follow shows for");
-    },
-    aliases: ["continue watching", "next episode", "following", "active shows"],
-    config: "cache.preloadFollowDays",
-    get summary() {
-      return t("How recently a show must have been watched for the shelf to keep its next episodes ready.");
-    },
-    tier: "more",
-    get what() {
-      return t(
-        "A show stays followed while a household viewer has watched it within this many days, up to 365. When a followed show gets a new playable episode, Ether starts a preload pass for it.",
-      );
-    },
-    get default() {
-      return t("7 days.");
-    },
-    related: ["episode-window-per-show", "household-history-window"],
-  },
   "maximum-preloaded-titles": {
     get label() {
       return t("Maximum preloaded titles");

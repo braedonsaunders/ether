@@ -275,14 +275,9 @@ func (s *Service) episodesPlayable(keys ...core.RatingKey) {
 			eps = append(eps, k)
 		}
 	}
-	if len(eps) == 0 {
-		return
+	if len(eps) > 0 {
+		s.d.EpisodesPlayable(eps)
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		s.d.EpisodesPlayable(ctx, eps)
-	}()
 }
 
 func openingKeys(ops []gateOpening) []core.RatingKey {

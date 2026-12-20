@@ -674,9 +674,6 @@ type Cache struct {
 	PreloadHouseholdScope  string `json:"preloadHouseholdScope,omitempty"`  // home (default), all
 	PreloadEpisodesAhead   int    `json:"preloadEpisodesAhead,omitempty"`   // per-show shelf window; 0 = 3
 	PreloadHistoryDays     int    `json:"preloadHistoryDays,omitempty"`     // 0 = 90
-	// PreloadFollowDays is how recently a household viewer must have watched
-	// a show for the shelf to keep following it (0 = 7).
-	PreloadFollowDays int `json:"preloadFollowDays,omitempty"`
 
 	// Mode: empty/demand retains fetched bytes; adaptive favours replayed titles;
 	// off bypasses persistent media writes. Zero budget remains unlimited.

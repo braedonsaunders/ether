@@ -84,9 +84,9 @@ type Deps struct {
 	// Async enables resumable admission of retained evidence for a new gate policy.
 	Async     bool
 	Clustered bool
-	// EpisodesPlayable learns which episodes a gate change made playable.
-	// It runs on its own goroutine and must not block for long.
-	EpisodesPlayable func(context.Context, []core.RatingKey)
+	// EpisodesPlayable receives the episodes a gate change made playable.
+	// It is called synchronously after the gate commit and must not block.
+	EpisodesPlayable func([]core.RatingKey)
 }
 
 type Service struct {

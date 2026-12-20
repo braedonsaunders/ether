@@ -362,6 +362,11 @@ func TestWarmPriorityUnderTightBudget(t *testing.T) {
 	older := movie(4, .001, now)
 	cat.items = append(cat.items, older)
 	completed(w, 1, core.EpisodeKey(20, 1, 2), now.Add(-20*24*time.Hour))
+	// Show 20 has left the viewer's Continue Watching, so only the
+	// watchlist warms it; show 10 is still on deck.
+	m.deps.State = deckWatch{watchFake: w, anchors: map[int64][]core.HistoryEntry{
+		1: {{Key: core.EpisodeKey(10, 1, 1), ViewedAt: now.Add(-time.Minute), Completed: true}},
+	}}
 	intents := []WarmIntent{{UserID: 1, User: core.User{ID: 1}, Key: older.Key, Added: now.Add(-time.Hour)}, {UserID: 1, User: core.User{ID: 1}, Key: watchShow.Key, Added: now}}
 	m.deps.WatchlistIntents = func(context.Context) ([]WarmIntent, error) { return intents, nil }
 	m.deps.WatchlistDone = func(_ context.Context, done WarmIntent) error {

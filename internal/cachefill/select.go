@@ -19,6 +19,21 @@ type WatchReader interface {
 	InProgress(context.Context, int64, int) ([]core.WatchStatus, error)
 }
 
+// continueAnchors is the source of the Home Continue Watching row: each
+// show's most recently finished episode for one viewer. A show waiting for
+// its next episode keeps its anchor, so the shelf keeps following it.
+type continueAnchors interface {
+	ContinueEpisodeAnchors(context.Context, int64, int) ([]core.HistoryEntry, error)
+}
+
+// continueHidden reports the shows a viewer removed from Continue Watching.
+type continueHidden interface {
+	ContinueHidden(context.Context, int64, []core.RatingKey) (map[core.RatingKey]bool, error)
+}
+
+// continueAnchorLimit matches the Home row's bounded anchor window.
+const continueAnchorLimit = 200
+
 type Selection struct {
 	Key         core.RatingKey `json:"key"`
 	Title       string         `json:"title"`
@@ -60,23 +75,15 @@ type signals struct {
 	viewers   map[core.RatingKey]int
 	cursors   map[core.RatingKey]map[int64]cursor
 	resumes   map[core.RatingKey]bool
-	genres    map[string]float64
-	count     int
+	// onDeck holds the shows on some household viewer's Continue Watching.
+	onDeck map[core.RatingKey]bool
+	genres map[string]float64
+	count  int
 }
 
 func contentAllowed(c config.Cache, k core.RatingKey) bool {
 	return k.Kind() == core.KindMovie && c.PreloadContent != "tv" || k.Kind() == core.KindEpisode && c.PreloadContent != "movies"
 }
-
-// followDays is how recently a show must have been watched to keep its
-// next episodes on the shelf.
-func followDays(c config.Cache) int {
-	if c.PreloadFollowDays > 0 {
-		return c.PreloadFollowDays
-	}
-	return 7
-}
-
 func rootKey(k core.RatingKey) core.RatingKey {
 	if k.Kind() == core.KindEpisode && !k.Allocated() {
 		return core.ShowKey(k.TMDB())
@@ -135,7 +142,7 @@ func displayTitle(t core.Title) string {
 	return t.Title
 }
 func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) {
-	s := signals{started: map[core.RatingKey]bool{}, frequency: map[core.RatingKey]float64{}, viewers: map[core.RatingKey]int{}, cursors: map[core.RatingKey]map[int64]cursor{}, resumes: map[core.RatingKey]bool{}, genres: map[string]float64{}}
+	s := signals{started: map[core.RatingKey]bool{}, frequency: map[core.RatingKey]float64{}, viewers: map[core.RatingKey]int{}, cursors: map[core.RatingKey]map[int64]cursor{}, resumes: map[core.RatingKey]bool{}, onDeck: map[core.RatingKey]bool{}, genres: map[string]float64{}}
 	if m.deps.State == nil || m.deps.Household == nil {
 		return s, nil
 	}
@@ -166,6 +173,7 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 		}
 		return allocated[k]
 	}
+	anchors, _ := m.deps.State.(continueAnchors)
 	for _, u := range users {
 		if seenUsers[u.ID] {
 			continue
@@ -178,6 +186,57 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 		progress, err := m.deps.State.InProgress(ctx, u.ID, 200)
 		if err != nil {
 			return s, fmt.Errorf("read household progress: %w", err)
+		}
+		if anchors != nil {
+			deck, err := anchors.ContinueEpisodeAnchors(ctx, u.ID, continueAnchorLimit)
+			if err != nil {
+				return s, fmt.Errorf("read household continue watching: %w", err)
+			}
+			type anchor struct {
+				h core.HistoryEntry
+				p episodePosition
+			}
+			var onDeck []anchor
+			var shows []core.RatingKey
+			for _, h := range deck {
+				if !h.Completed || h.Key.Kind() != core.KindEpisode || h.ViewedAt.After(now) {
+					continue
+				}
+				// Anchors carry their show snapshot, as the Home row reads it;
+				// only an entry without one needs a catalogue lookup.
+				p := episodePosition{}
+				if t := h.Snapshot; t != nil && t.ShowKey != 0 {
+					p = episodePosition{t.ShowKey, t.Season, t.Episode}
+				} else {
+					p = position(h.Key)
+				}
+				if p.show != 0 {
+					onDeck = append(onDeck, anchor{h, p})
+					shows = append(shows, p.show)
+				}
+			}
+			var hidden map[core.RatingKey]bool
+			if hider, ok := m.deps.State.(continueHidden); ok && len(shows) > 0 {
+				if hidden, err = hider.ContinueHidden(ctx, u.ID, shows); err != nil {
+					return s, fmt.Errorf("read household continue watching: %w", err)
+				}
+			}
+			for _, a := range onDeck {
+				h, p := a.h, a.p
+				if hidden[p.show] {
+					continue
+				}
+				s.onDeck[p.show] = true
+				// The anchor is the viewer's place in the show however long ago
+				// it was watched; history below can only move it forward.
+				c := cursor{key: h.Key, at: h.ViewedAt, position: p}
+				if c.preferredTo(s.cursors[p.show][u.ID], time.Time{}, now) {
+					if s.cursors[p.show] == nil {
+						s.cursors[p.show] = map[int64]cursor{}
+					}
+					s.cursors[p.show][u.ID] = c
+				}
+			}
 		}
 		active := false
 		for _, h := range history {
@@ -231,6 +290,9 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 				continue
 			}
 			setCursor(h.Key, p, h.ViewedAt, false)
+			if anchors == nil && h.Key.Kind() == core.KindEpisode {
+				s.onDeck[k] = true
+			}
 			bucket := fmt.Sprintf("%d/%s", k, h.ViewedAt.UTC().Format("2006-01-02"))
 			daily[bucket]++
 			// A bulk season scrobble or long binge cannot overwhelm everyone else.
@@ -273,12 +335,15 @@ func (m *Manager) learn(ctx context.Context, cfg config.Cache) (signals, error) 
 	}
 	return s, nil
 }
-func (s signals) continuing(key core.RatingKey, activeSince time.Time) bool {
-	if s.resumes[key] {
+
+// continuing is a show some household viewer is partway through or has on
+// their Continue Watching.
+func (s signals) continuing(key core.RatingKey) bool {
+	if s.resumes[key] || s.onDeck[key] {
 		return true
 	}
 	for _, c := range s.cursors[key] {
-		if c.resume || !c.at.Before(activeSince) {
+		if c.resume {
 			return true
 		}
 	}
@@ -317,7 +382,6 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		return selectionPlan{}, err
 	}
 	now := m.deps.Now()
-	activeSince := now.Add(-time.Duration(followDays(cfg)) * 24 * time.Hour)
 	order := core.SortPopularity
 	if cfg.PreloadSource == "recent" {
 		order = core.SortReleased
@@ -363,7 +427,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		householdKeys[k] = true
 	}
 	for k := range householdKeys {
-		if (!cfg.PreloadEnabled || cfg.SpeculativeWarming == "off") && !s.continuing(k, activeSince) {
+		if (!cfg.PreloadEnabled || cfg.SpeculativeWarming == "off") && !s.continuing(k) {
 			continue
 		}
 		if _, ok := roots[k]; ok {
@@ -438,7 +502,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 			reason = "Owner pin"
 			codes = []string{"owner-pin"}
 		}
-		if s.continuing(t.Key, activeSince) {
+		if s.continuing(t.Key) {
 			priority = priorityContinuation
 		}
 		ranked = append(ranked, candidate{Title: t, priority: priority, genreAffinity: affinity, Selection: Selection{Key: t.Key, Title: displayTitle(t), Type: t.Type, Score: 100 * score, Catalogue: 100 * cat, Household: 100 * household, Reason: reason, ReasonCodes: codes, ReasonArgs: args}})
