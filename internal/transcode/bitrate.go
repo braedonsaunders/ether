@@ -58,7 +58,7 @@ func SourceBitrateLimit(info core.MediaInfo, caps core.ClientCaps, opts core.Dec
 // playbackBitrateLimit compares the whole file against the effective delivery
 // ceiling. A remote policy applies only away from home.
 func playbackBitrateLimit(sourceKbps int, caps core.ClientCaps, opts core.DecideOptions, remoteCap int) core.PlaybackBitrateLimit {
-	if !caps.Remote {
+	if !caps.RemoteBandwidth() {
 		remoteCap = 0
 	}
 	limit := minPositive(opts.MaxBitrateKbps, caps.MaxBitrateKbps, remoteCap)

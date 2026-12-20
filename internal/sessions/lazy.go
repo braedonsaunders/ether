@@ -49,6 +49,7 @@ type lazyStreams struct {
 	remote               func(*http.Request) bool
 	clientIP             func(*http.Request) (netip.Addr, bool)
 	playbackLAN          func(netip.Addr) bool
+	playbackNetwork      func(netip.Addr) core.PlaybackNetwork
 	newHeartbeat         func(time.Duration) (<-chan time.Time, func())
 	directTickets        cipher.AEAD
 	statelessLinks       bool
@@ -60,6 +61,11 @@ type lazyStreams struct {
 func (s *lazyStreams) SetClientIP(fn func(*http.Request) (netip.Addr, bool), playbackLAN func(netip.Addr) bool) {
 	s.clientIP = fn
 	s.playbackLAN = playbackLAN
+}
+
+// SetPlaybackNetwork binds the bandwidth classifier for MediaBrowser.
+func (s *lazyStreams) SetPlaybackNetwork(fn func(netip.Addr) core.PlaybackNetwork) {
+	s.playbackNetwork = fn
 }
 
 // NewLazyStreams creates a surface-bound durable, reusable capability issuer.
@@ -447,6 +453,7 @@ func sameLazyDecision(a, b frontend.PlanRequest) bool {
 		r.Caps.DeviceName = ""
 		r.Caps.ClientID = ""
 		r.Caps.Remote = false
+		r.Caps.PlaybackNetwork = ""
 		return r
 	}
 	x, errX := json.Marshal(normalize(a))
@@ -542,7 +549,7 @@ func (s *lazyStreams) OpenFileMetadata(ctx context.Context, credential string, r
 	access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
 	active, viewer, err := s.broker.accessSessionBinding(ctx, access, entry.id, true, false)
 	if err != nil || active.public.Item != req.Item || active.format != frontend.StreamDirect ||
-		active.caps.Remote != req.Caps.Remote || active.originalFailure || active.originalReplaced ||
+		active.caps.Remote != req.Caps.Remote || active.caps.PlaybackNetwork != req.Caps.PlaybackNetwork || active.originalFailure || active.originalReplaced ||
 		!s.broker.currentItemPolicy(ctx, viewer, active) {
 		return 0, "", false
 	}
@@ -659,10 +666,17 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Caps.PlaybackNetwork = ""
 	if s.clientIP != nil {
+		if s.playbackNetwork != nil {
+			req.Caps.PlaybackNetwork = core.PlaybackNetworkWAN
+		}
 		if ip, ok := s.clientIP(r); ok && ip.IsValid() && !ip.IsUnspecified() && !ip.IsMulticast() {
 			req.Caps.ClientIP = ip.Unmap().String()
 			req.Caps.Remote = !s.playbackLAN(ip)
+			if s.playbackNetwork != nil {
+				req.Caps.PlaybackNetwork = s.playbackNetwork(ip)
+			}
 		} else {
 			req.Caps.ClientIP = ""
 			req.Caps.Remote = true
@@ -737,7 +751,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			id := s.broker.lazySessions[binding].id
 			s.broker.mu.Unlock()
 			access := frontend.SessionAccess{Viewer: viewer, Device: req.Device, Protocol: s.protocol}
-			if existing, _, err := s.broker.access(ctx, access, id); err == nil && existing.format == frontend.StreamDirect && req.Caps.Remote == existing.caps.Remote {
+			if existing, _, err := s.broker.access(ctx, access, id); err == nil && existing.format == frontend.StreamDirect && req.Caps.Remote == existing.caps.Remote && req.Caps.PlaybackNetwork == existing.caps.PlaybackNetwork {
 				if existing.originalReplaced && r.URL.Query().Get("sourceRevision") != existing.sourceETag {
 					w.Header().Set("Cache-Control", "no-store")
 					w.WriteHeader(http.StatusConflict)
@@ -855,7 +869,7 @@ func (s *lazyStreams) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if id != "" {
 		if existing, _, err := s.broker.access(ctx, access, id); err != nil {
 			id = ""
-		} else if req.Caps.Remote != existing.caps.Remote {
+		} else if req.Caps.Remote != existing.caps.Remote || req.Caps.PlaybackNetwork != existing.caps.PlaybackNetwork {
 			if err := s.broker.Stop(ctx, access, id); err != nil {
 				http.NotFound(w, r)
 				return

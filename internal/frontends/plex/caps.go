@@ -64,6 +64,7 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 		AudioCodecs:                slices.Clone(b.audio),
 		Containers:                 slices.Clone(b.containers),
 		Remote:                     pr.Remote,
+		PlaybackNetwork:            pr.playbackNetwork,
 	}
 	if pr.hasDisplayScreen() {
 		c.Screen = clientcaps.ParseScreenResolution(pr.ScreenResolution, pr.DevicePixelRatio)
@@ -117,7 +118,7 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 	if pr.ClientCapabilities == "" && pr.ProfileExtra == "" {
 		c.ForcedOverrideApplied = false
 	}
-	if c.Remote && remoteMaxKbps > 0 && (c.MaxBitrateKbps == 0 || c.MaxBitrateKbps > remoteMaxKbps) {
+	if c.RemoteBandwidth() && remoteMaxKbps > 0 && (c.MaxBitrateKbps == 0 || c.MaxBitrateKbps > remoteMaxKbps) {
 		c.DefaultRemoteBitrate = true
 		c.MaxBitrateKbps = remoteMaxKbps
 	}
@@ -1354,10 +1355,13 @@ func splitDecoders(s string) []decoder {
 // (maxVideoBitrate, videoResolution, audio limits). Locality (Remote) is
 // decided solely by the authenticated source IP resolved in ParseRequest,
 // never by the client-claimed location parameter.
-func applyDecisionQuery(c *frontend.ClientCaps, q url.Values) {
+func applyDecisionQuery(c *frontend.ClientCaps, q url.Values) (requestedKbps int) {
 	for _, name := range []string{"maxVideoBitrate", "videoBitrate", "musicBitrate"} {
 		if n, err := strconv.Atoi(q.Get(name)); err == nil && n > 0 {
 			c.DefaultRemoteBitrate = false
+			if requestedKbps == 0 || n < requestedKbps {
+				requestedKbps = n
+			}
 			if c.MaxBitrateKbps == 0 || n < c.MaxBitrateKbps {
 				c.MaxBitrateKbps = n
 			}
@@ -1389,6 +1393,7 @@ func applyDecisionQuery(c *frontend.ClientCaps, q url.Values) {
 			}
 		}
 	}
+	return requestedKbps
 }
 
 // parseResolutionHeight parses "1920x1080" / "1280:720" / "1080" into a

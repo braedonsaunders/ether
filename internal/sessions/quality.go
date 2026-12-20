@@ -110,7 +110,7 @@ func (b *Broker) qualityBitrateCap(ctx context.Context, s *brokerSession, viewer
 			kbps = limit
 		}
 	}
-	if s.caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if s.caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		if limit := b.deps.RemoteBitrateLimit(); limit > 0 && (kbps == 0 || limit < kbps) {
 			kbps = limit
 		}
@@ -122,7 +122,7 @@ func (b *Broker) qualityBitrateCap(ctx context.Context, s *brokerSession, viewer
 			kbps = limit
 		}
 	}
-	if s.caps.Remote && b.deps.RemoteUploadCap != nil {
+	if s.caps.RemoteBandwidth() && b.deps.RemoteUploadCap != nil {
 		if limit, fromBudget := b.deps.RemoteUploadCap(ctx, s.playID, s.caps, true, kbps, demand); fromBudget && limit > 0 && (kbps == 0 || limit < kbps) {
 			kbps = limit
 		}
@@ -274,7 +274,7 @@ func (b *Broker) AdaptiveHLSUnavailable(ctx context.Context, a frontend.SessionA
 		return "", core.ErrNotAvailable
 	}
 	demand := 0
-	if s.caps.Remote && dec.VideoCopy {
+	if s.caps.RemoteBandwidth() && dec.VideoCopy {
 		demand = transcode.HLSCopyPeakKbps(ps.Info, 0)
 	}
 	maxKbps := b.qualityBitrateCap(ctx, s, viewer, demand)

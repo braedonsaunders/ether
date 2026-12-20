@@ -1891,7 +1891,7 @@ func selectedImageSubtitleNeedsConversion(info core.MediaInfo, req frontend.Plan
 
 func (b *Broker) originalBudgetRejection(info core.MediaInfo, req frontend.PlanRequest) []string {
 	remoteCap := 0
-	if req.Caps.Remote && b != nil && b.deps.RemoteBitrateLimit != nil {
+	if req.Caps.RemoteBandwidth() && b != nil && b.deps.RemoteBitrateLimit != nil {
 		remoteCap = b.deps.RemoteBitrateLimit()
 	}
 	return transcode.OriginalPlaybackBudgetRejection(info, req.Caps, req.Intent.Options, remoteCap)

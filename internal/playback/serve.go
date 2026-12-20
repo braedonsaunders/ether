@@ -332,7 +332,7 @@ func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID s
 		if m.remoteDelivery.Load() != nil {
 			now := m.now()
 			s.mu.Lock()
-			isRemote := s.caps.Remote
+			isRemote := s.caps.RemoteBandwidth()
 			mediaKbps := 0
 			lastBufEv := 0
 			isMediaRange := false

@@ -282,7 +282,8 @@ func (s *Server) restartPlexHLS(ctx context.Context, pr *Request, b restartHLSBi
 		return
 	}
 	p := replayPlay(playRequest{key: b.Item, sessionID: b.ID}, b.entry())
-	p.caps.Remote = pr.ClientCaps(0).Remote
+	p.caps.Remote = pr.Remote
+	p.caps.PlaybackNetwork = pr.playbackNetwork
 	p.caps.RestartSourceID = b.PlayID
 	s.stampViewerTranscoding(user, &p.caps)
 	if limit, ok := s.policy().(frontend.BitrateAccessPolicy); ok {

@@ -40,7 +40,7 @@ func (b *Broker) playCaps(v *core.Viewer, protocol frontend.Protocol, device cor
 	if protocol == "jellyfin" || protocol == "emby" {
 		caps = applyProfileRangeCaps(caps)
 	}
-	if caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		if limit := b.deps.RemoteBitrateLimit(); limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 		}
@@ -196,6 +196,7 @@ func (b *Broker) WarmDetail(ctx context.Context, req frontend.PlanRequest) bool 
 	}
 	if req.Caps.ClientIP != "" {
 		declared.ClientIP = req.Caps.ClientIP
+		declared.PlaybackNetwork = req.Caps.PlaybackNetwork
 	}
 	if v, err = b.confirmPreview(ctx, v, declared, true); err != nil {
 		return false

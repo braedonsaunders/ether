@@ -582,7 +582,7 @@ func (s *Service) tuneWithSession(ctx context.Context, u *core.User, channelID s
 	ctx, switchTx := s.beginDeviceSwitch(ctx, u.ID, caps, attemptID)
 	switchCtx = ctx
 	defer switchTx.abort()
-	if caps.Remote && s.o.RemoteUploadCap != nil {
+	if caps.RemoteBandwidth() && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 			caps.UploadBudgetCapKbps = limit
@@ -919,7 +919,7 @@ func (s *Service) TuneDirectStream(ctx context.Context, u *core.User, ds DirectS
 	ctx, switchTx := s.beginDeviceSwitch(ctx, u.ID, caps, attemptID)
 	switchCtx = ctx
 	defer switchTx.abort()
-	if caps.Remote && s.o.RemoteUploadCap != nil {
+	if caps.RemoteBandwidth() && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, attemptID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 			caps.UploadBudgetCapKbps = limit

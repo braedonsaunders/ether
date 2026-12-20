@@ -95,7 +95,7 @@ func exceedsVideoBitrate(info core.ReleaseInfo, average float64, caps core.Clien
 	if caps.Download {
 		return limit > 0 && average*1.1 > float64(limit)
 	}
-	if caps.Remote && remoteCap > 0 && (limit == 0 || remoteCap < limit) {
+	if caps.RemoteBandwidth() && remoteCap > 0 && (limit == 0 || remoteCap < limit) {
 		limit = remoteCap
 	}
 	switch info.AudioCodec {

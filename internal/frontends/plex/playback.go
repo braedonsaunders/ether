@@ -300,7 +300,8 @@ type playRequest struct {
 	// The named client profile explicitly refuses conversion.
 	refuseConversion bool
 	// Preserve an explicit automatic-quality request across decision and start.
-	autoAdjustQuality bool
+	autoAdjustQuality  bool
+	requestBitrateKbps int
 	// ownerBitrateCap: the server's per-user bitrate access policy lowered
 	// MaxBitrateKbps; unlike a client transcode quality hint, an owner policy
 	// still governs source selection when directPlay=1.
@@ -456,7 +457,8 @@ func (p playRequest) normalizedSettings() playRequest {
 	p.profileResult = nil
 	p.offset = 0
 	p.offsetSet = false
-	p.caps = frontend.ClientCaps{}
+	p.caps = frontend.ClientCaps{PlaybackNetwork: p.caps.PlaybackNetwork}
+	p.requestBitrateKbps = 0
 	p.sourceLimits = nil
 	p.listAllTracks = false
 	p.variantRelease = ""
@@ -868,16 +870,16 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		sourceLimits.MaxBitrateKbps = 0
 		sourceLimits.DefaultRemoteBitrate = false
 	}
-	applyDecisionQuery(&caps, q)
-	// Remote bitrate ceilings apply only when the authenticated source address
-	// is remote. This ceiling constrains delivery, including direct play.
-	if limit := s.cfg().Transcode.RemoteMaxBitrateKbps; caps.Remote && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
+	requestedKbps := applyDecisionQuery(&caps, q)
+	// Remote bandwidth ceilings constrain delivery, including direct play.
+	// A verified WAN match can use LAN bandwidth while remaining remote.
+	if limit := s.cfg().Transcode.RemoteMaxBitrateKbps; caps.RemoteBandwidth() && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 		if caps.MaxBitrateKbps == 0 {
 			caps.DefaultRemoteBitrate = true
 		}
 		caps.MaxBitrateKbps = limit
 	}
-	if caps.Remote && s.host.RemoteUploadCap != nil {
+	if caps.RemoteBandwidth() && s.host.RemoteUploadCap != nil {
 		allowTC := !s.cfg().Transcode.VideoTranscodingOff() && !caps.NoVideoTranscode
 		if limit, fromBudget := s.host.RemoteUploadCap(r.Context(), sessionID, caps, allowTC, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			if caps.MaxBitrateKbps == 0 {
@@ -943,6 +945,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 			p.caps.HLSContainers = []string{rawContainer}
 		}
 	}
+	p.requestBitrateKbps = requestedKbps
 	p.opts = frontend.DecideOptions{
 		DirectPlay:     q.Get("directPlay") != "0",
 		DirectStream:   q.Get("directStream") != "0",
@@ -989,11 +992,17 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		if pr.ScreenResolution == "" {
 			p.caps.Screen = prior.caps.Screen
 		}
-		if !q.Has("maxVideoBitrate") && !q.Has("videoBitrate") && prior.opts.MaxBitrateKbps > 0 &&
-			(p.opts.MaxBitrateKbps == 0 || prior.opts.MaxBitrateKbps < p.opts.MaxBitrateKbps) {
-			p.opts.MaxBitrateKbps = prior.opts.MaxBitrateKbps
-			p.caps.MaxBitrateKbps = prior.opts.MaxBitrateKbps
-			p.caps.DefaultRemoteBitrate = prior.caps.DefaultRemoteBitrate
+		if !q.Has("maxVideoBitrate") && !q.Has("videoBitrate") && !q.Has("musicBitrate") {
+			p.requestBitrateKbps = prior.requestBitrateKbps
+			limit, defaultRemote := prior.opts.MaxBitrateKbps, prior.caps.DefaultRemoteBitrate
+			if prior.caps.PlaybackNetwork != p.caps.PlaybackNetwork {
+				limit, defaultRemote = p.requestBitrateKbps, false
+			}
+			if limit > 0 && (p.opts.MaxBitrateKbps == 0 || limit < p.opts.MaxBitrateKbps) {
+				p.opts.MaxBitrateKbps = limit
+				p.caps.MaxBitrateKbps = limit
+				p.caps.DefaultRemoteBitrate = defaultRemote
+			}
 		}
 		if !q.Has("videoResolution") {
 			p.opts.MaxWidth = prior.opts.MaxWidth

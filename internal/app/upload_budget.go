@@ -158,7 +158,7 @@ func (a *App) observeTranscodeRemoteDelivery(ev transcode.RemoteDeliveryEvent) {
 	sessionID := ev.SessionID
 	starved := false
 	if matched != nil {
-		if !matched.Client.Remote {
+		if !matched.Client.RemoteBandwidth() {
 			return // LAN stream: never feed WAN upload capacity estimator.
 		}
 		sessionID = matched.ID
@@ -224,7 +224,7 @@ func (a *App) uploadBudgetStatus(context.Context) any {
 }
 
 func (a *App) sessionBudgetCapInfo(p *core.PlaySession) (capKbps int, source string) {
-	if a == nil || p == nil || !p.Client.Remote {
+	if a == nil || p == nil || !p.Client.RemoteBandwidth() {
 		return 0, ""
 	}
 	txID := a.transcodeSessionIDForPlay(p.ID)

@@ -534,6 +534,13 @@ func (i *instance) away(r *http.Request) bool {
 	return !i.playbackLAN(ip)
 }
 
+func (i *instance) endpointLAN(ip netip.Addr) bool {
+	if i.host.PlaybackNetwork != nil {
+		return !i.host.PlaybackNetwork(ip).SourceRemote(true)
+	}
+	return i.playbackLAN(ip)
+}
+
 func (i *instance) playbackLAN(ip netip.Addr) bool {
 	if i.host.HostConfig == nil {
 		return clientnet.LAN(ip)

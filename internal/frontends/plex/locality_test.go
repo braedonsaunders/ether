@@ -16,6 +16,7 @@ import (
 func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	restore := clientnet.OverrideHostPrefixes([]netip.Prefix{
 		netip.MustParsePrefix("2001:db8:abcd:1::/64"),
+		netip.MustParsePrefix("192.168.3.0/24"),
 	})
 	t.Cleanup(restore)
 
@@ -29,12 +30,23 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 		setDepsConfig(d, func() config.Config { return cfg })
 	})
 	defer f.srv.Close()
+	ownWAN := netip.MustParseAddr("203.0.113.100")
+	f.srv.host.PlaybackNetwork = func(ip netip.Addr) core.PlaybackNetwork {
+		switch {
+		case clientnet.PlaybackOnSubnet(ip, cfg.Server.HomeNetworks):
+			return core.PlaybackNetworkLAN
+		case ip == ownWAN:
+			return core.PlaybackNetworkSharedWAN
+		default:
+			return core.PlaybackNetworkWAN
+		}
+	}
 	f.srv.host.RemoteUploadCap = func(context.Context, string, core.ClientCaps, bool, int, int) (int, bool) {
 		uploadCapCalls++
 		return 6000, true
 	}
 
-	sendDecision := func(remoteAddr, xff, clientID, sessionID, loc string) {
+	sendDecision := func(remoteAddr, xff, clientID, sessionID, loc string, relayed ...bool) {
 		t.Helper()
 		q := "/video/:/transcode/universal/decision?path=/library/metadata/" + fightClub.Key.String() +
 			"&directPlay=1&directStream=1&protocol=hls&session=" + sessionID + "&location=" + loc
@@ -42,6 +54,9 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 		req.RemoteAddr = remoteAddr
 		if xff != "" {
 			req.Header.Set("X-Forwarded-For", xff)
+		}
+		if len(relayed) > 0 && relayed[0] {
+			req.Header.Set("X-Plex-Relay", "1")
 		}
 		req.Header.Set("X-Plex-Token", ownerToken)
 		req.Header.Set("X-Plex-Client-Identifier", clientID)
@@ -112,6 +127,23 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	}
 	uploadCapCalls = 0
 
+	sendDecision("172.16.50.5:41004", ownWAN.String(), "shared-wan", "sess-shared-wan", "wan")
+	if !f.trans.lastCaps.Remote || !f.trans.lastCaps.PlaybackSourceRemote() || f.trans.lastCaps.RemoteBandwidth() ||
+		f.trans.lastCaps.MaxBitrateKbps != 0 || uploadCapCalls != 0 {
+		t.Fatalf("shared WAN should use LAN bandwidth with remote permissions: %+v, budget calls %d", f.trans.lastCaps, uploadCapCalls)
+	}
+	sendTimeline("172.16.50.5:41004", ownWAN.String(), "shared-wan", "sess-shared-wan")
+
+	sendDecision("198.51.100.77:41005", ownWAN.String(), "spoofed-wan", "sess-spoofed-wan", "lan")
+	if !f.trans.lastCaps.RemoteBandwidth() || f.trans.lastCaps.MaxBitrateKbps != 6000 {
+		t.Fatalf("untrusted forwarded WAN changed bandwidth: %+v", f.trans.lastCaps)
+	}
+	sendDecision("172.16.50.5:41006", ownWAN.String(), "relay-wan", "sess-relay-wan", "lan", true)
+	if !f.trans.lastCaps.RemoteBandwidth() || f.trans.lastCaps.MaxBitrateKbps != 6000 {
+		t.Fatalf("relay got a WAN bandwidth exception: %+v", f.trans.lastCaps)
+	}
+	uploadCapCalls = 0
+
 	// 3. Public IPv4 client behind trusted reverse proxy claiming location=lan stays remote:
 	// remote bitrate cap and upload budget cap BOTH apply.
 	sendDecision("172.16.50.5:41002", "203.0.113.10", "wan-lan-claim", "sess-wan-lan", "lan")
@@ -154,6 +186,7 @@ func TestSourceIPDecidesLocalityOverDecisionLocationParam(t *testing.T) {
 	}
 	for id, want := range map[string]struct{ addr, local, loc string }{
 		"configured-home": {"198.51.100.8", "1", "lan"},
+		"shared-wan":      {"203.0.113.100", "0", "wan"},
 		"lan-wan-claim":   {"192.168.3.10", "1", "lan"},
 		"lan-v6-claim":    {"2001:db8:abcd:1::42", "1", "lan"},
 		"wan-lan-claim":   {"203.0.113.10", "0", "wan"},

@@ -91,7 +91,7 @@ func attemptSnapshot(p core.PlaySession, at time.Time, problem string) playSnaps
 			StartedAt: p.StartedAt, Experience: &experience, AttemptOutcome: p.AttemptOutcome,
 			Client: core.ClientCaps{
 				Device: p.Client.Device, DeviceName: p.Client.DeviceName, Platform: p.Client.Platform,
-				ClientIP: p.Client.ClientIP, Remote: p.Client.Remote, Protocol: p.Client.Protocol,
+				ClientIP: p.Client.ClientIP, Remote: p.Client.PlaybackSourceRemote(), Protocol: p.Client.Protocol,
 			},
 		},
 		at: at, ended: true, problem: problem,
@@ -132,7 +132,7 @@ func (s *Service) recordAttempt(ctx context.Context, r playSnapshot, start time.
 		attempt_ms=CASE WHEN stats_plays.updated=excluded.updated AND excluded.attempt_ms=0 THEN stats_plays.attempt_ms ELSE excluded.attempt_ms END
 		WHERE stats_plays.recovered_cancel=0 AND stats_plays.attempt_ms IS NOT NULL AND stats_plays.updated<=excluded.updated`,
 		p.ID, p.UserID, int64(p.Key), p.Username, p.TitleName, p.Client.Platform, device,
-		start.Unix(), r.at.Unix(), r.at.Unix(), problem, store.BoolInt(failed), store.BoolInt(p.Client.Remote), nullIP(p.Client.ClientIP), *p.Experience.AttemptMS, encodeAttemptOutcome(p.AttemptOutcome, problem, false, true), p.Client.Protocol)
+		start.Unix(), r.at.Unix(), r.at.Unix(), problem, store.BoolInt(failed), store.BoolInt(p.Client.PlaybackSourceRemote()), nullIP(p.Client.ClientIP), *p.Experience.AttemptMS, encodeAttemptOutcome(p.AttemptOutcome, problem, false, true), p.Client.Protocol)
 	return err
 }
 

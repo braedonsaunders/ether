@@ -48,7 +48,7 @@ type playMeasure struct {
 }
 
 func measure(p *core.PlaySession, release string) playMeasure {
-	q := playMeasure{unmeasured: p.Client.NoPlaybackTelemetry, ttffMS: -1, remote: store.BoolInt(p.Client.Remote)}
+	q := playMeasure{unmeasured: p.Client.NoPlaybackTelemetry, ttffMS: -1, remote: store.BoolInt(p.Client.PlaybackSourceRemote())}
 	if e := p.Experience; e != nil {
 		q.played = store.BoolInt(e.Requested && e.AttemptMS == nil)
 		q.pictured = store.BoolInt(e.Pictured)
@@ -926,7 +926,7 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 		"switches":       failovers,
 		"error":          "",
 		"ip":             ip,
-		"networkReason":  s.localityReason(live.Client.ClientIP, live.Client.Remote),
+		"networkReason":  s.localityReason(live.Client.ClientIP, live.Client.PlaybackSourceRemote()),
 		"measured":       measured,
 		"startMs":        startMS,
 		"ttffMs":         startMS,
@@ -939,7 +939,7 @@ func (s *Service) livePlayDetail(id string, live *core.PlaySession, lv liveViewi
 		"release":        rel,
 		"releaseName":    rel,
 		"releaseId":      live.SourceReleaseID(),
-		"remote":         live.Client.Remote,
+		"remote":         live.Client.PlaybackSourceRemote(),
 		"sourceKbps":     q.sourceKbps,
 		"chapterCount":   live.ProbedChapterCount(),
 		"avgBitrateKbps": avgBitrateKbps,
@@ -1043,8 +1043,8 @@ func (s *Service) overlayLivePlay(out map[string]any, live *core.PlaySession, lv
 		ipStr = live.Client.ClientIP
 		out["ip"] = ipStr
 	}
-	out["remote"] = live.Client.Remote
-	out["networkReason"] = s.localityReason(ipStr, live.Client.Remote)
+	out["remote"] = live.Client.PlaybackSourceRemote()
+	out["networkReason"] = s.localityReason(ipStr, live.Client.PlaybackSourceRemote())
 	if device := cmp.Or(live.Client.DeviceName, live.Client.Device); device != "" {
 		out["device"] = device
 	}

@@ -97,7 +97,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 			current.BrandingCSS = inst.brandingCSS
 		}
 		return current
-	}, inst.publicViewers, host.ClientIP, host.Origin, host.SurfaceURL, inst.webClient, inst.playbackLAN); err != nil {
+	}, inst.publicViewers, host.ClientIP, host.Origin, host.SurfaceURL, inst.webClient, inst.endpointLAN); err != nil {
 		return nil, err
 	}
 

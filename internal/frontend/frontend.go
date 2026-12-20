@@ -656,6 +656,9 @@ type Host struct {
 	RemoteClientSeen func(address string)
 	// ClientIP resolves the transport peer using the configured trusted proxies.
 	ClientIP func(*http.Request) (netip.Addr, bool)
+	// PlaybackNetwork classifies a resolved source for Plex and MediaBrowser.
+	// Access checks must continue using their existing peer policy.
+	PlaybackNetwork func(netip.Addr) core.PlaybackNetwork
 	// RequestOrigin derives the client-visible scheme, host and optional
 	// X-Forwarded-Prefix from r, honouring forwarding headers only from trusted proxies.
 	RequestOrigin func(*http.Request) (clientnet.RequestOrigin, bool)

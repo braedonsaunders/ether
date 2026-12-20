@@ -96,7 +96,10 @@ func TestBudgetAllocationFairnessAndHeadroom(t *testing.T) {
 
 func TestLANExemptionAndDirectPlayNotForcedToTranscode(t *testing.T) {
 	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	sharedWAN := remoteDirectSession("shared-wan", 100_000)
+	sharedWAN.Client.PlaybackNetwork = core.PlaybackNetworkSharedWAN
 	sessions := []*core.PlaySession{
+		sharedWAN,
 		lanSession("lan-1", 80_000),
 		lanSession("lan-2", 50_000),
 	}
@@ -118,6 +121,11 @@ func TestLANExemptionAndDirectPlayNotForcedToTranscode(t *testing.T) {
 	capKbps, fromBudget := mgr.RemoteCapForNewStream(context.Background(), "lan-new", core.ClientCaps{Remote: false}, true, 0, 50_000)
 	if fromBudget || capKbps != 0 {
 		t.Fatalf("LAN stream must be exempt: cap=%d fromBudget=%v", capKbps, fromBudget)
+	}
+
+	capKbps, fromBudget = mgr.RemoteCapForNewStream(context.Background(), "shared-wan-new", sharedWAN.Client, true, 0, 50_000)
+	if fromBudget || capKbps != 0 {
+		t.Fatalf("shared WAN must be exempt: cap=%d fromBudget=%v", capKbps, fromBudget)
 	}
 
 	// Direct-play-only remote stream (allowTranscoding == false) must never be forced to transcode.

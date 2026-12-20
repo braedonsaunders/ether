@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
@@ -213,6 +214,14 @@ func (s *Server) parse(next http.Handler) http.Handler {
 		cfg := s.cfg()
 		server := cfg.Server
 		pr := parseRequest(r, clientnet.ProxyPrefixes(server.EffectiveTrustedProxyCIDRs()), server.HomeNetworks)
+		if classify := s.getHost().PlaybackNetwork; classify != nil {
+			pr.playbackNetwork = classify(pr.RemoteIP)
+			// A relay marker can only make a playback classification more
+			// conservative. Secure transport and auth still use the old path.
+			if len(r.Header.Values("X-Plex-Relay")) > 0 || len(r.Header.Values("X-Plex-Relayed")) > 0 {
+				pr.playbackNetwork = core.PlaybackNetworkWAN
+			}
+		}
 		showCounts := cfg.Plex.ShowUnwatchedEpisodeCounts
 		pr.hideUnwatchedEpisodeCounts = showCounts != nil && !*showCounts && !requiresEpisodeCounts(pr.Product)
 		pr.wideCardOverlays = s.wideCardOverlaysAvailable()

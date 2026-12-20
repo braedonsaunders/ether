@@ -208,7 +208,7 @@ func (s *Service) StartCatchUp(ctx context.Context, u *core.User, req CatchUpReq
 		ID: info.ID, PlaybackGroup: info.ID, UserID: u.ID, Username: u.Username,
 		ClientID: caps.ClientID, Client: caps, TitleName: info.Title, StartedAt: now, Origin: "Catch-up", Archive: archiveIdentity(info),
 	}
-	if caps.Remote && s.o.RemoteUploadCap != nil {
+	if caps.RemoteBandwidth() && s.o.RemoteUploadCap != nil {
 		if limit, fromBudget := s.o.RemoteUploadCap(ctx, info.ID, caps, true, caps.MaxBitrateKbps, 0); fromBudget && limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 			caps.UploadBudgetCapKbps = limit

@@ -95,12 +95,17 @@ func ownerSessionDetails(p *core.PlaySession) ownerSessionStatus {
 	out := ownerSessionStatus{
 		PlaySession:   p,
 		IP:            p.Client.ClientIP,
-		NetworkReason: clientnet.LocalityReason(p.Client.ClientIP, p.Client.Remote),
+		NetworkReason: clientnet.LocalityReason(p.Client.ClientIP, p.Client.PlaybackSourceRemote()),
 		RatingKey:     p.Key,
 	}
-	if display := frontend.PlayingSourceDisplay(p); display != nil {
+	display := frontend.PlayingSourceDisplay(p)
+	remote := p.Client.PlaybackSourceRemote()
+	if display != nil || remote != p.Client.Remote {
 		view := *p
-		view.PlaybackSource = display
+		if display != nil {
+			view.PlaybackSource = display
+		}
+		view.Client.Remote = remote
 		out.PlaySession = &view
 	}
 	// Direct play and copies carry the source's own bitrate. Delivery speed

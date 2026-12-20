@@ -194,7 +194,7 @@ func (s *Server) liveStatusMetadata(r *http.Request, ps *frontend.PlaySession, i
 		title = c.Device
 	}
 	var remotePublic string
-	if c.Remote {
+	if c.PlaybackSourceRemote() {
 		remotePublic = c.ClientIP
 	}
 	md.Player = &model.Player{
@@ -210,11 +210,11 @@ func (s *Server) liveStatusMetadata(r *http.Request, ps *frontend.PlaySession, i
 		State:               state,
 		Title:               title,
 		Version:             c.Version,
-		Local:               !c.Remote,
+		Local:               !c.PlaybackSourceRemote(),
 		UserID:              accountID,
 	}
 	loc := "lan"
-	if c.Remote {
+	if c.PlaybackSourceRemote() {
 		loc = "wan"
 	}
 	md.Session = &model.Session{ID: ps.ID, Location: loc}

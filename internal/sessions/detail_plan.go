@@ -51,6 +51,7 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 	if req.Intent.ReadChapters && !req.Intent.ExactVersion {
 		if caps, ok := b.rememberedPlayCaps(ctx, viewer.ID, req.Protocol, req.Device.ID); ok && caps.Remote == req.Caps.Remote {
 			caps.ClientIP = req.Caps.ClientIP
+			caps.PlaybackNetwork = req.Caps.PlaybackNetwork
 			req.Caps = caps
 		}
 	}
@@ -88,7 +89,7 @@ func (b *Broker) DetailPlan(ctx context.Context, req frontend.PlanRequest) (fron
 	req.Intent.Estimate = false
 	// Incorporate live bitrate policy into the cache key, so a policy change
 	// cannot reuse a decision produced under a different limit.
-	if req.Caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if req.Caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		if limit := b.deps.RemoteBitrateLimit(); limit > 0 && (req.Caps.MaxBitrateKbps == 0 || limit < req.Caps.MaxBitrateKbps) {
 			req.Caps.MaxBitrateKbps = limit
 		}

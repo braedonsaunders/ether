@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
@@ -56,7 +57,8 @@ type Request struct {
 	hideUnwatchedEpisodeCounts bool
 	wideCardOverlays           bool
 	RemoteIP                   netip.Addr
-	Remote                     bool // not on a private/loopback network
+	Remote                     bool // existing playback access and transport classification
+	playbackNetwork            core.PlaybackNetwork
 	Secure                     bool // TLS directly or https via a trusted proxy
 
 	User *frontend.User

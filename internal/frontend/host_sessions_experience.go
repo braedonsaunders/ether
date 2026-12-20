@@ -1069,6 +1069,7 @@ type PlaybackActivity struct {
 	Device, DeviceName, Model, Vendor, SessionID, RemoteIP string
 	ProfileName                                            string
 	Remote                                                 bool
+	PlaybackNetwork                                        core.PlaybackNetwork
 	Secure                                                 bool
 	Key                                                    core.RatingKey
 	State                                                  string

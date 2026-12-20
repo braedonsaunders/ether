@@ -924,7 +924,7 @@ func decide(info core.MediaInfo, caps core.ClientCaps, opts core.DecideOptions, 
 	}
 
 	remoteCap := 0
-	if caps.Remote {
+	if caps.RemoteBandwidth() {
 		remoteCap = pol.RemoteMaxBitrateKbps
 	}
 	d.BitrateLimit = playbackBitrateLimit(sourceKbps, caps, opts, remoteCap)

@@ -463,3 +463,23 @@ func TestQualityFallbackBitrateSurvivesImplicitRemoteCapRemoval(t *testing.T) {
 		t.Fatalf("fallback lifted an explicit client cap: %+v", answer)
 	}
 }
+
+func TestPlaybackSourceSelectsQualityProfileIndependentlyOfBandwidth(t *testing.T) {
+	q := config.Quality{
+		Profiles:    []core.QualityProfile{{Name: "Home", MaxHeight: 2160}, {Name: "Away", MaxHeight: 1080}},
+		Default:     "Home",
+		DefaultAway: "Away",
+		Rules:       []config.QualityRule{{ID: "away_limit", Where: config.WhereAway, MaxBitrateKbps: 7000}},
+	}
+	shared := core.ClientCaps{Remote: true, PlaybackNetwork: core.PlaybackNetworkSharedWAN}
+	if profile := SelectProfile(q, shared, nil); profile.Name != "Away" {
+		t.Fatalf("shared WAN selected %q instead of Away", profile.Name)
+	}
+	if got := ApplyClientRules(q, shared, nil); got.MaxBitrateKbps != 7000 || got.RemoteBandwidth() || !got.Remote {
+		t.Fatalf("shared WAN dropped an owner rule or changed access: %+v", got)
+	}
+	routedPrivate := core.ClientCaps{PlaybackNetwork: core.PlaybackNetworkWAN}
+	if got := ApplyClientRules(q, routedPrivate, nil); got.MaxBitrateKbps != 7000 || !got.RemoteBandwidth() || got.Remote {
+		t.Fatalf("routed private source did not get away quality with existing access: %+v", got)
+	}
+}

@@ -94,7 +94,7 @@ func (v *versionHandles) versionOffers(ctx context.Context, scope frontend.Versi
 	if err != nil {
 		return nil, nil, err
 	}
-	if caps.Remote && v.broker.deps.RemoteBitrateLimit != nil {
+	if caps.RemoteBandwidth() && v.broker.deps.RemoteBitrateLimit != nil {
 		if limit := v.broker.deps.RemoteBitrateLimit(); limit > 0 && (caps.MaxBitrateKbps == 0 || limit < caps.MaxBitrateKbps) {
 			caps.MaxBitrateKbps = limit
 		}

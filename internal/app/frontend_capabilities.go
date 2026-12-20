@@ -73,6 +73,9 @@ func (s surfaceCapabilities) Build(ctx context.Context, req frontend.CapabilityR
 	}
 	declared = transcode.ApplyForcedOverrides(declared, "", overrides)
 	declared.PreserveEmptyVideoCodecs = s.policy.NativePlaybackCapabilities
+	if s.surface == "jellyfin" || s.surface == "emby" {
+		declared.PlaybackNetwork = s.app.playbackNetwork(ip)
+	}
 	qualityCaps := declared
 	declared = resolver.ApplyClientRules(cfg.Quality, declared, req.Viewer)
 	declared.ClientIP = ip.String()

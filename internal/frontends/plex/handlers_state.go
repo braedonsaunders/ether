@@ -894,9 +894,10 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			title = e.client.Device
 		}
 		var addr, remotePublic string
+		remote := e.client.playbackNetwork.SourceRemote(e.client.Remote)
 		if e.client.RemoteIP.IsValid() {
 			addr = e.client.RemoteIP.Unmap().String()
-			if e.client.Remote {
+			if remote {
 				remotePublic = addr
 			}
 		}
@@ -913,12 +914,12 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 			State:               state,
 			Title:               title,
 			Version:             e.client.Version,
-			Local:               !e.client.Remote,
+			Local:               !remote,
 			Secure:              e.client.Secure,
 			UserID:              sessionUserID,
 		}
 		loc := "lan"
-		if e.client.Remote {
+		if remote {
 			loc = "wan"
 		}
 		md.Session = &model.Session{ID: e.client.SessionID, Location: loc}

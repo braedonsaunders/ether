@@ -171,7 +171,7 @@ func (m *Manager) ReserveNewStream(ctx context.Context, sessionID string, caps c
 }
 
 func (m *Manager) admit(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps, demandKbps int, ttl time.Duration) (int, bool, *Reservation) {
-	if m == nil || !caps.Remote {
+	if m == nil || !caps.RemoteBandwidth() {
 		return existingCapKbps, false, nil
 	}
 	allowTranscoding = allowTranscoding && (m.opts.VideoTranscodingOff == nil || !m.opts.VideoTranscodingOff())
@@ -385,7 +385,7 @@ func (m *Manager) hasActiveRemoteStream() bool {
 		return false
 	}
 	for _, ps := range m.opts.ActiveSessions() {
-		if core.SessionActiveStream(ps) && ps.Client.Remote {
+		if core.SessionActiveStream(ps) && ps.Client.RemoteBandwidth() {
 			return true
 		}
 	}
@@ -608,7 +608,7 @@ func (m *Manager) activeStreams(sessions []*core.PlaySession) []ActiveStream {
 		}
 		out = append(out, ActiveStream{
 			ID:              ps.ID,
-			Remote:          ps.Client.Remote,
+			Remote:          ps.Client.RemoteBandwidth(),
 			Client:          ps.Client,
 			BufferEvents:    bufferEvents,
 			Live:            isLive,
@@ -628,7 +628,7 @@ func (m *Manager) activeStreams(sessions []*core.PlaySession) []ActiveStream {
 
 // EffectiveAdmissionCap is shared by individual and aggregate Activity.
 func (m *Manager) EffectiveAdmissionCap(ps *core.PlaySession, encoderID string) int {
-	if ps == nil || !ps.Client.Remote {
+	if ps == nil || !ps.Client.RemoteBandwidth() {
 		return 0
 	}
 	encoderCap, _ := m.SessionBudgetCap(encoderID)

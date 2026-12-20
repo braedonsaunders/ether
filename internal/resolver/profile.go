@@ -208,11 +208,11 @@ func containsMatches(want string, caps core.ClientCaps) bool {
 func ruleMatches(rule config.QualityRule, facts *clientFacts, user *core.User, target playTarget) bool {
 	switch rule.Where {
 	case config.WhereHome:
-		if facts.caps.Remote {
+		if facts.caps.PlaybackSourceRemote() {
 			return false
 		}
 	case config.WhereAway:
-		if !facts.caps.Remote {
+		if !facts.caps.PlaybackSourceRemote() {
 			return false
 		}
 	}
@@ -281,7 +281,7 @@ func evaluate(q config.Quality, caps core.ClientCaps, user *core.User, target pl
 	if ev.choice.rule >= 0 {
 		return ev
 	}
-	ev.choice = fallbackProfile(q, caps.Remote)
+	ev.choice = fallbackProfile(q, caps.PlaybackSourceRemote())
 	if !target.skipFallbackLimits {
 		source, limits := fallbackLimits(q, ev.choice)
 		if limits.HasLimits() {

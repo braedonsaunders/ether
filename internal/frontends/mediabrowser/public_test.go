@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/conform"
 	"github.com/braedonsaunders/ether/internal/conform/openapi/spectest"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
@@ -229,5 +230,61 @@ func TestSystemInfoPublicHonoursTrustedProxyHeaders(t *testing.T) {
 	r.ServeHTTP(w, spoof)
 	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.LocalAddress != "http://192.168.1.5:8096" {
 		t.Fatalf("untrusted proxy LocalAddress = %q (code %d)", body.LocalAddress, w.Code)
+	}
+}
+
+func TestMediaBrowserEndpointReportsSourceRatherThanBandwidth(t *testing.T) {
+	ownWAN := netip.MustParseAddr("203.0.113.90")
+	t.Cleanup(clientnet.OverrideHostPrefixes([]netip.Prefix{netip.MustParsePrefix("192.168.7.0/24")}))
+	trusted := clientnet.ProxyPrefixes([]string{"172.18.0.2"})
+	for _, protocol := range []frontend.Protocol{"jellyfin", "emby"} {
+		t.Run(string(protocol), func(t *testing.T) {
+			i := &instance{protocol: protocol, host: frontend.Host{
+				ClientIP: func(r *http.Request) (netip.Addr, bool) {
+					ip, _ := clientnet.ClientNet(r, trusted...)
+					return ip, ip.IsValid()
+				},
+				PlaybackNetwork: func(ip netip.Addr) core.PlaybackNetwork {
+					if ip == ownWAN {
+						return core.PlaybackNetworkSharedWAN
+					}
+					if clientnet.PlaybackOnSubnet(ip, nil) {
+						return core.PlaybackNetworkLAN
+					}
+					return core.PlaybackNetworkWAN
+				},
+			}}
+			router := &route.Router{}
+			if err := publicRoutes(router, func() PublicInfo { return PublicInfo{} }, nil, i.host.ClientIP, nil, nil, nil, i.endpointLAN); err != nil {
+				t.Fatal(err)
+			}
+			for _, tc := range []struct {
+				name, peer, forwarded string
+				local, lan            bool
+			}{
+				{"direct", "192.168.7.11:52000", "", false, true},
+				{"private outside subnet", "192.168.8.11:52000", "", false, false},
+				{"loopback", "127.0.0.1:52000", "", true, true},
+				{"trusted LAN", "172.18.0.2:52000", "192.168.7.11", false, true},
+				{"trusted shared WAN", "172.18.0.2:52000", ownWAN.String(), false, false},
+				{"malformed", "172.18.0.2:52000", "unknown", false, false},
+				{"ignored header", "203.0.113.55:52000", "192.168.7.11", false, false},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodGet, "/System/Endpoint", nil)
+					req.RemoteAddr = tc.peer
+					if tc.forwarded != "" {
+						req.Header.Set("X-Forwarded-For", tc.forwarded)
+					}
+					w := httptest.NewRecorder()
+					router.ServeHTTP(w, req)
+					var got map[string]bool
+					if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &got) != nil ||
+						got["IsLocal"] != tc.local || got["IsInNetwork"] != tc.lan {
+						t.Fatalf("endpoint status %d, body %s", w.Code, w.Body.String())
+					}
+				})
+			}
+		})
 	}
 }

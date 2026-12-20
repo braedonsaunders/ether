@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/faillog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
@@ -200,20 +201,21 @@ type sharedEntry struct {
 }
 
 type sharedClient struct {
-	ProfileName     string `json:"profileName,omitempty"`
-	ClientID        string `json:"clientID"`
-	Product         string `json:"product,omitempty"`
-	Version         string `json:"version,omitempty"`
-	Platform        string `json:"platform,omitempty"`
-	PlatformVersion string `json:"platformVersion,omitempty"`
-	Device          string `json:"device,omitempty"`
-	DeviceName      string `json:"deviceName,omitempty"`
-	Model           string `json:"model,omitempty"`
-	Vendor          string `json:"vendor,omitempty"`
-	SessionID       string `json:"sessionID,omitempty"`
-	RemoteIP        string `json:"remoteIP,omitempty"`
-	Remote          bool   `json:"remote,omitempty"`
-	Secure          bool   `json:"secure,omitempty"`
+	ProfileName     string               `json:"profileName,omitempty"`
+	ClientID        string               `json:"clientID"`
+	Product         string               `json:"product,omitempty"`
+	Version         string               `json:"version,omitempty"`
+	Platform        string               `json:"platform,omitempty"`
+	PlatformVersion string               `json:"platformVersion,omitempty"`
+	Device          string               `json:"device,omitempty"`
+	DeviceName      string               `json:"deviceName,omitempty"`
+	Model           string               `json:"model,omitempty"`
+	Vendor          string               `json:"vendor,omitempty"`
+	SessionID       string               `json:"sessionID,omitempty"`
+	RemoteIP        string               `json:"remoteIP,omitempty"`
+	Remote          bool                 `json:"remote,omitempty"`
+	PlaybackNetwork core.PlaybackNetwork `json:"playbackNetwork,omitempty"`
+	Secure          bool                 `json:"secure,omitempty"`
 }
 
 func (s *Server) toShared(e playEntry) sharedEntry {
@@ -223,7 +225,7 @@ func (s *Server) toShared(e playEntry) sharedEntry {
 		Client: sharedClient{ClientID: e.client.ClientID, Product: e.client.Product, Version: e.client.Version,
 			Platform: e.client.Platform, PlatformVersion: e.client.PlatformVersion, Device: e.client.Device,
 			DeviceName: e.client.DeviceName, Model: e.client.Model, Vendor: e.client.Vendor, ProfileName: e.client.ProfileName,
-			SessionID: e.client.SessionID, Remote: e.client.Remote, Secure: e.client.Secure}}
+			SessionID: e.client.SessionID, Remote: e.client.Remote, PlaybackNetwork: e.client.playbackNetwork, Secure: e.client.Secure}}
 	if e.client.RemoteIP.IsValid() {
 		se.Client.RemoteIP = e.client.RemoteIP.String()
 	}
@@ -245,7 +247,7 @@ func (se sharedEntry) entry(node string) playEntry {
 		client: Request{ClientID: se.Client.ClientID, Product: se.Client.Product, Version: se.Client.Version,
 			Platform: se.Client.Platform, PlatformVersion: se.Client.PlatformVersion, Device: se.Client.Device,
 			DeviceName: se.Client.DeviceName, Model: se.Client.Model, Vendor: se.Client.Vendor, ProfileName: se.Client.ProfileName,
-			SessionID: se.Client.SessionID, Remote: se.Client.Remote, Secure: se.Client.Secure}}
+			SessionID: se.Client.SessionID, Remote: se.Client.Remote, playbackNetwork: se.Client.PlaybackNetwork, Secure: se.Client.Secure}}
 	e.client.RemoteIP = parseAddr(se.Client.RemoteIP)
 	return e
 }

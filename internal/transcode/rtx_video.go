@@ -244,7 +244,7 @@ func (m *Manager) enhanceDecision(info core.MediaInfo, caps core.ClientCaps, opt
 		return reject("ineligible", "client H.264 level limit is below the enhanced output")
 	}
 	remote := 0
-	if caps.Remote {
+	if caps.RemoteBandwidth() {
 		remote = cfg.RemoteMaxBitrateKbps
 	}
 	cap := minPositive(opts.MaxBitrateKbps, caps.MaxBitrateKbps, remote)

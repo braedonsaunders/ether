@@ -150,7 +150,7 @@ func (m *Manager) continuousRTXPlanFor(r EncoderRequest, holdingPermit bool) (co
 
 	audioKbps := max(r.Decision.AudioBitrateKbps, 128)
 	remote := 0
-	if r.ClientCaps.Remote {
+	if r.ClientCaps.RemoteBandwidth() {
 		remote = cfg.RemoteMaxBitrateKbps
 	}
 	capKbps := minPositive(r.ClientCaps.MaxBitrateKbps, remote)

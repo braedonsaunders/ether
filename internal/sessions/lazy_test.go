@@ -513,6 +513,11 @@ func TestLazyRenewalRespectsGrantAndDatabase(t *testing.T) {
 }
 
 func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
+	t.Run("stremio", func(t *testing.T) { testLazyStreamLocality(t, "stremio") })
+	t.Run("jellyfin", func(t *testing.T) { testLazyStreamLocality(t, "jellyfin") })
+}
+
+func testLazyStreamLocality(t *testing.T, protocol frontend.Protocol) {
 	restore := clientnet.OverrideHostPrefixes([]netip.Prefix{
 		netip.MustParsePrefix("2001:db8:abcd:1::/64"),
 	})
@@ -527,6 +532,8 @@ func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
 	events := NewEventBus(nil, active)
 	defer events.Close()
 	pb := &fakePlayback{sessions: map[string]*core.PlaySession{}, limit: 3}
+	var allowRemote atomic.Bool
+	allowRemote.Store(true)
 	b, err := NewBroker(BrokerDeps{
 		SurfacePolicy: testSessionPolicy,
 		Events:        events,
@@ -534,7 +541,7 @@ func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
 		Transcoder:    fakeBrokerTranscoder{},
 		Progress:      &fakeProgress{},
 		ActiveViewer:  active,
-		CanPlay:       func(*core.Viewer, bool, time.Time) bool { return true },
+		CanPlay:       func(_ *core.Viewer, remote bool, _ time.Time) bool { return !remote || allowRemote.Load() },
 		BitrateLimit:  func(*core.Viewer) int { return 0 },
 		OnTimeline:    func(*core.Viewer, core.RatingKey, time.Duration, time.Duration, string) {},
 		Lookup: func(context.Context, *core.Viewer, core.Device, core.RatingKey) (*core.Title, error) {
@@ -556,21 +563,34 @@ func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
 		return ip, ip.IsValid()
 	}
 	grants := &fakeLazyGrants{}
-	lazy, err := NewLazyStreams(db, b, "stremio", grants, time.Hour, func(r *http.Request) bool {
+	lazy, err := NewLazyStreams(db, b, protocol, grants, time.Hour, func(r *http.Request) bool {
 		ip, ok := resolveIP(r)
 		return !ok || !clientnet.LAN(ip)
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	lazy.(*lazyStreams).SetClientIP(resolveIP, clientnet.LAN)
+	streams := lazy.(*lazyStreams)
+	streams.SetClientIP(resolveIP, clientnet.LAN)
+	const ownWAN = "203.0.113.88"
+	if protocol == "jellyfin" {
+		streams.SetPlaybackNetwork(func(ip netip.Addr) core.PlaybackNetwork {
+			if ip.String() == ownWAN {
+				return core.PlaybackNetworkSharedWAN
+			}
+			if clientnet.PlaybackOnSubnet(ip, nil) {
+				return core.PlaybackNetworkLAN
+			}
+			return core.PlaybackNetworkWAN
+		})
+	}
 
 	// Issue a stream URL while the client appears remote.
 	req := frontend.PlanRequest{
 		Viewer:   &core.Viewer{ID: 1},
 		Device:   core.Device{ID: "stremio-dev"},
 		Caps:     core.ClientCaps{Remote: true, ClientIP: "203.0.113.10"},
-		Protocol: "stremio",
+		Protocol: protocol,
 		Item:     core.MovieKey(1),
 		Intent:   frontend.PlayIntent{Options: core.DecideOptions{DirectPlay: true}},
 	}
@@ -595,14 +615,26 @@ func TestLazyStreamLocalityFollowsLiveSourceIP(t *testing.T) {
 	// Redeem the same capability from a public IP -> restarts as remote with public ClientIP.
 	rRemote := httptest.NewRequest(http.MethodGet, path, nil)
 	rRemote.RemoteAddr = "172.16.50.5:41001"
-	rRemote.Header.Set("X-Forwarded-For", "203.0.113.88")
+	rRemote.Header.Set("X-Forwarded-For", ownWAN)
+	if protocol == "jellyfin" {
+		allowRemote.Store(false)
+		denied := httptest.NewRecorder()
+		lazy.ServeHTTP(denied, rRemote.Clone(rRemote.Context()))
+		if denied.Code != http.StatusNotFound {
+			t.Fatalf("shared WAN bypassed remote playback restriction: %d", denied.Code)
+		}
+		allowRemote.Store(true)
+	}
 	wRemote := httptest.NewRecorder()
 	lazy.ServeHTTP(wRemote, rRemote)
 	if wRemote.Code != http.StatusOK {
 		t.Fatalf("remote status = %d", wRemote.Code)
 	}
-	if len(pb.Sessions()) != 1 || !pb.Sessions()[0].Client.Remote || pb.Sessions()[0].Client.ClientIP != "203.0.113.88" {
+	if len(pb.Sessions()) != 1 || !pb.Sessions()[0].Client.Remote || pb.Sessions()[0].Client.ClientIP != ownWAN {
 		t.Fatalf("remote redeem kept local or stale IP: %+v", pb.Sessions())
+	}
+	if got := pb.Sessions()[0].Client; !got.PlaybackSourceRemote() || got.RemoteBandwidth() != (protocol == "stremio") {
+		t.Fatalf("unexpected remote source and bandwidth on %s: %+v", protocol, got)
 	}
 }
 

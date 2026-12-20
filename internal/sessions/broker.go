@@ -896,7 +896,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 		}
 		clientCap.ownerKbps = stricterLimit(clientCap.ownerKbps, limit)
 	}
-	if req.Caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if req.Caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		clientCap.ownerKbps = stricterLimit(clientCap.ownerKbps, b.deps.RemoteBitrateLimit())
 	}
 	budgetCapKbps := 0
@@ -906,7 +906,7 @@ func (b *Broker) plan(ctx context.Context, req frontend.PlanRequest, play bool) 
 			uploadReservation.Release()
 		}
 	}()
-	if req.Caps.Remote && !req.Intent.Estimate {
+	if req.Caps.RemoteBandwidth() && !req.Intent.Estimate {
 		allowTC := (req.Channel != "" || req.DirectLive != nil || !b.videoOff(req.Caps)) &&
 			(req.Intent.AllowTranscoding == nil || *req.Intent.AllowTranscoding)
 		existing := stricterLimit(stricterLimit(req.Caps.MaxBitrateKbps, req.Intent.Options.MaxBitrateKbps), clientCap.ownerKbps)
@@ -1714,7 +1714,7 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 	if limit := b.deps.BitrateLimit(v); limit > 0 && (p.request.Caps.MaxBitrateKbps == 0 || p.request.Caps.MaxBitrateKbps > limit) {
 		return frontend.Session{}, core.PlaybackBitrateChanged
 	}
-	if p.request.Caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if p.request.Caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		if limit := b.deps.RemoteBitrateLimit(); limit > 0 && (p.request.Caps.MaxBitrateKbps == 0 || p.request.Caps.MaxBitrateKbps > limit) {
 			return frontend.Session{}, core.PlaybackBitrateChanged
 		}

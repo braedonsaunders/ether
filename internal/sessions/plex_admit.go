@@ -102,7 +102,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 	b.stampViewerTranscoding(req.Viewer, &caps)
 	caps = b.applyRuleLimits(ctx, caps, &opts, req.Viewer, nil)
 	limit := b.deps.BitrateLimit(req.Viewer)
-	if caps.Remote && b.deps.RemoteBitrateLimit != nil {
+	if caps.RemoteBandwidth() && b.deps.RemoteBitrateLimit != nil {
 		if remote := b.deps.RemoteBitrateLimit(); remote > 0 && (limit == 0 || remote < limit) {
 			limit = remote
 		}
@@ -114,7 +114,7 @@ func (b *Broker) planPlexAdmission(ctx context.Context, req frontend.PlanRequest
 			uploadReservation.Release()
 		}
 	}()
-	if caps.Remote {
+	if caps.RemoteBandwidth() {
 		existing := limit
 		if caps.MaxBitrateKbps > 0 && (existing == 0 || caps.MaxBitrateKbps < existing) {
 			existing = caps.MaxBitrateKbps

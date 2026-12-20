@@ -733,7 +733,7 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 		// The upload allocation is an admission-time ceiling. Budget the
 		// peak of the base rather than the source's average bitrate.
 		demand := 0
-		if s.caps.Remote && dec.VideoCopy {
+		if s.caps.RemoteBandwidth() && dec.VideoCopy {
 			demand = transcode.HLSCopyPeakKbps(ps.Info, req.SegmentDuration)
 		}
 		hardCap := b.qualityBitrateCap(ctx, s, viewer, demand)
