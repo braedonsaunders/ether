@@ -237,8 +237,12 @@ func TestRemovalRuleKeepProtection(t *testing.T) {
 				}
 				return
 			}
-			if asks != 1 {
-				t.Fatalf("protection asked %d times, want 1", asks)
+			wantAsks := int32(1)
+			if row.protection == "error" || row.protection == "panic" {
+				wantAsks = 3
+			}
+			if asks != wantAsks {
+				t.Fatalf("protection asked %d times, want %d", asks, wantAsks)
 			}
 			got := r.keep.asked[0]
 			if got.ClaimID != r.claimID || got.ItemID != "T1" || got.InfoHash != testHash || got.CredentialFP == "" || got.ProviderID == "" ||
@@ -480,7 +484,7 @@ func TestKeepProtectionVetoIsTotal(t *testing.T) {
 						cancel()
 					}
 					got := make(chan bool, 1)
-					go func() { got <- a.keepProtects(ctx, id) }()
+					go func() { held, err := a.keepProtects(ctx, id); got <- held || err != nil }()
 					if when == "cancelled during" {
 						if input == "good" {
 							<-entered // the protection is running
@@ -1510,6 +1514,45 @@ func TestAckWaitTakeUpUnseenWithoutProtection(t *testing.T) {
 	waitClosed(t, returned)
 	if sent.Load() != 1 {
 		t.Fatalf("%d sent, want the delete as before", sent.Load())
+	}
+}
+
+func TestKeepProtectionRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+		held     bool
+		state    string
+	}{
+		{"clear", 1, false, "removed"}, {"held", 1, true, "kept"}, {"persistent", 10, false, "kept"}, {"positive", 0, true, "kept"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := store.OpenTest(t)
+			f := &fakeRD{cached: false}
+			srv := httptest.NewServer(f.handler(t))
+			defer srv.Close()
+			firstRun(t, startRun(t, db, f, srv.URL, claimTestNow, nil), true, "removing", "removed")
+			k := &fakeKeep{db: db}
+			hook := func(ctx context.Context, item KeepRemoval) (bool, error) {
+				if _, err := k.protected(ctx, item); err != nil {
+					return false, err
+				}
+				if k.calls.Load() <= tc.failures {
+					return false, errors.New("temporary read failure")
+				}
+				return tc.held, nil
+			}
+			startKeepRun(t, db, srv.URL, claimTestNow.Add(5*time.Second), nil, hook).Close()
+			startKeepRun(t, db, srv.URL, claimTestNow.Add(10*time.Second), nil, k.protected).Close()
+			var state string
+			var due int64
+			if err := db.QueryRow("SELECT remove_state,cleanup_due FROM debrid_claims").Scan(&state, &due); err != nil {
+				t.Fatal(err)
+			}
+			if state != tc.state || due != 0 || len(f.deleted) != boolInt(tc.state == "removed") || len(k.wrong) > 0 || k.calls.Load() != min(tc.failures+1, 3) {
+				t.Fatal(k.calls.Load(), f.deleted, state, due, k.wrong)
+			}
+		})
 	}
 }
 

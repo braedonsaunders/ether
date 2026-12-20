@@ -465,7 +465,24 @@ func (a *claimAttempt) recheck(ctx context.Context, id string, mayRemove func(co
 	if !recorded {
 		return true
 	}
-	return !a.othersCommitted(ctx, id) && !a.adoptionRecorded(ctx, id) && (mayRemove == nil || mayRemove(ctx, id)) && !a.keepProtects(ctx, id)
+	// Retry only an unreadable protection answer, before any delete
+	// leaves. Recheck the other conditions under the same intent.
+	for _, delay := range [...]time.Duration{0, 25 * time.Millisecond, 50 * time.Millisecond} {
+		if delay > 0 && sleep(ctx, delay) != nil {
+			return false
+		}
+		if ctx.Err() != nil || a.isTaken() || a.othersCommitted(ctx, id) || a.adoptionRecorded(ctx, id) || mayRemove != nil && !mayRemove(ctx, id) {
+			return false
+		}
+		held, err := a.keepProtects(ctx, id)
+		if held || err == nil {
+			return !held
+		}
+	}
+	if l := a.scope.svc.log; l != nil {
+		l.Warn("debrid: item kept on the account (Keep protection unreadable)", "provider", a.scope.providerID, "item", id)
+	}
+	return false
 }
 
 // adoptionRecorded reports, from what is committed, that an acquisition on

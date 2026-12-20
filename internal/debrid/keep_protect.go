@@ -64,11 +64,11 @@ func (s *Service) keepProtection() KeepProtected {
 // The protection runs on its own goroutine, so a protection that ignores
 // cancellation never holds the decision (or Close) past ctx. It is asked
 // last in recheck, after the delete's own record committed.
-func (a *claimAttempt) keepProtects(ctx context.Context, id string) bool {
+func (a *claimAttempt) keepProtects(ctx context.Context, id string) (bool, error) {
 	s := a.scope
 	fn := s.svc.keepProtection()
 	if fn == nil {
-		return false
+		return false, nil
 	}
 	// Keep must be able to see the delete (RemovalStarted): a kind it
 	// does not read keeps the item.
@@ -76,7 +76,7 @@ func (a *claimAttempt) keepProtects(ctx context.Context, id string) bool {
 	kind := a.itemKind
 	a.mu.Unlock()
 	if ctx.Err() != nil || id == "" || s.accountFP == "" || s.svc.db == nil || !slices.Contains(removalItemKinds, any(kind)) {
-		return true
+		return true, nil
 	}
 	on, ids, known := s.svc.adoptionScope(s.accountFP, s.providerID)
 	if !known {
@@ -106,13 +106,7 @@ func (a *claimAttempt) keepProtects(ctx context.Context, id string) bool {
 	if ans.err == nil {
 		ans.err = ctx.Err()
 	}
-	if ans.err != nil {
-		if l := s.svc.log; l != nil {
-			l.Warn("debrid: item kept on the account (Keep protection unreadable)", "provider", s.providerID, "item", id, "err", ans.err)
-		}
-		return true
-	}
-	return ans.protected
+	return ans.protected, ans.err
 }
 
 // Adopting an item a removal may be deleting (Keep's side, any node):

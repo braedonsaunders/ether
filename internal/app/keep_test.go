@@ -5,30 +5,18 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 func TestKeepStartup(t *testing.T) {
-	for _, key := range []string{"", "1"} {
-		t.Run("gate="+key, func(t *testing.T) { testKeepStartup(t, key) })
-	}
-}
-
-func testKeepStartup(t *testing.T, key string) {
-	t.Setenv("ETHER_KEEP", key)
 	ctx := t.Context()
 	a, err := New(ctx, Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	on := key == "1"
-	started := false
-	a.startKeep(ctx, func(func()) { started = true })
-	if hooked := a.debrid.KeepProtectionInstalled(); hooked != on || started != on {
-		t.Fatalf("hook installed %v, runner scheduled %v, want both %v", hooked, started, on)
-	}
-	if !on {
-		return
+	if !a.debrid.KeepProtectionInstalled() {
+		t.Fatal("missing Keep protection")
 	}
 	r := a.keepRunner
 	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil {
@@ -49,6 +37,27 @@ func testKeepStartup(t *testing.T, key string) {
 		got, err := a.keepProtected(ctx, debrid.KeepRemoval{ProviderID: "p", ItemID: tc.id, ClaimID: tc.claim})
 		if err != nil || got != tc.want {
 			t.Errorf("%+v: protected=%v, err=%v", tc, got, err)
+		}
+	}
+}
+
+func TestKeepProtectionPendingIndex(t *testing.T) {
+	for _, version := range []int{5, 8} {
+		a := &App{db: store.OpenTest(t)}
+		a.initKeep("")
+		ctx := t.Context()
+		if _, err := a.db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, version); err != nil {
+			t.Fatal(err)
+		}
+		item := debrid.KeepRemoval{ProviderID: "p", ItemID: "item"}
+		if held, err := a.keepProtected(ctx, item); !held && err == nil {
+			t.Errorf("allowed before keep/%d", version)
+		}
+		if _, err := a.db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending' AND version=?`, version); err != nil {
+			t.Fatal(err)
+		}
+		if held, err := a.keepProtected(ctx, item); held || err != nil {
+			t.Errorf("kept after keep/%d: %v", version, err)
 		}
 	}
 }
