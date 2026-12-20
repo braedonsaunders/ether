@@ -368,13 +368,13 @@ func TestAutomaticNearestReleaseKeepsTheEdition(t *testing.T) {
 
 func TestSameEdition(t *testing.T) {
 	const unmarked = "Movie.2010.720p.WEB"
-	for _, label := range []string{"Extended", "Unrated", "Uncut", "Directors.Cut", "Ultimate", "Redux", "Theatrical", "Final.Cut", "Special.Edition", "Remastered"} {
+	for _, label := range []string{"Extended", "Unrated", "Uncut", "Directors.Cut", "Ultimate", "Redux", "IMAX", "Theatrical", "Final.Cut", "Special.Edition", "Remastered"} {
 		t.Run(label, func(t *testing.T) {
 			marked := "Movie.2010." + label + ".1080p.BluRay"
-			if sameEdition(marked, Candidate{Release: unmarked}) || sameEdition(unmarked, Candidate{Release: marked}) {
+			if sameEdition(marked, Candidate{Release: unmarked}, false) || sameEdition(unmarked, Candidate{Release: marked}, false) {
 				t.Fatal("explicit edition matched an unmarked release")
 			}
-			if !sameEdition(marked, Candidate{FileName: "Movie 2010 " + label + " DVDRip.srt"}) {
+			if !sameEdition(marked, Candidate{FileName: "Movie 2010 " + label + " DVDRip.srt"}, false) {
 				t.Fatal("matching editions rejected")
 			}
 		})
@@ -393,11 +393,8 @@ func TestSameEdition(t *testing.T) {
 		{"The.Final.Cut.2010.1080p", "The.Final.Cut.2010.Extended.720p", false},
 		{"Movie.2010.Special.Feature.1080p", "Movie.2010.720p", true},
 		{"Movie.2010.Unrated.1080p", "Movie.2010.Extended.1080p", false},
-		// IMAX opens up the frame without changing the cut.
-		{"Movie.2010.IMAX.2160p.BluRay", "Movie.2010.1080p.WEB", true},
-		{"Movie.2010.IMAX.Extended.2160p", "Movie.2010.1080p.WEB", false},
 	} {
-		if got := sameEdition(tc.release, Candidate{Release: tc.candidate}); got != tc.want {
+		if got := sameEdition(tc.release, Candidate{Release: tc.candidate}, false); got != tc.want {
 			t.Errorf("sameEdition(%q, %q) = %v, want %v", tc.release, tc.candidate, got, tc.want)
 		}
 	}
@@ -418,11 +415,11 @@ func TestAutomaticCandidatePrefersExactRelease(t *testing.T) {
 		{FileID: 5, Language: "en", HashMatch: true},
 	} {
 		candidates[4] = exact
-		if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates); got != &candidates[4] || fallback {
+		if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates, automaticRules{machine: true}); got != &candidates[4] || fallback {
 			t.Fatalf("exact match %+v lost to %+v", exact, got)
 		}
 	}
-	if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates[:4]); got != &candidates[3] || !fallback {
+	if got, fallback := automaticCandidate(release, "en", Preferences{}, candidates[:4], automaticRules{machine: true}); got != &candidates[3] || !fallback {
 		t.Fatalf("wrong fallback: %+v", got)
 	}
 }

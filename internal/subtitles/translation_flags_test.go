@@ -73,7 +73,7 @@ func TestMachineTranslatedFollowsAIRules(t *testing.T) {
 	if cands[0].FileID != 2 {
 		t.Fatalf("rank: %+v", cands)
 	}
-	c, fallback := automaticCandidate("", "en", Preferences{}, []Candidate{{FileID: 1, Language: "en", MachineTranslated: true, HashMatch: true}})
+	c, fallback := automaticCandidate("", "en", Preferences{}, []Candidate{{FileID: 1, Language: "en", MachineTranslated: true, HashMatch: true}}, automaticRules{machine: true})
 	if c == nil || !fallback {
 		t.Fatalf("machine_translated is not in the machine tier: %+v %v", c, fallback)
 	}

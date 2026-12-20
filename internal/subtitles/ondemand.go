@@ -64,7 +64,7 @@ func sidecarStream(index int, lang string, sel selection) core.StreamInfo {
 	return core.StreamInfo{
 		Index: index, Type: "subtitle", Codec: "srt", Language: lang, Forced: sel.Forced,
 		Title: title, External: true, ExternalURL: URLPrefix + sel.ID, ProviderTitle: sel.ProviderTitle,
-		HearingImpaired: hearingImpaired,
+		HearingImpaired: hearingImpaired, MachineTranslated: sel.Machine,
 	}
 }
 

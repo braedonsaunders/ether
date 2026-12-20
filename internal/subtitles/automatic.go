@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/langtag"
@@ -31,6 +32,9 @@ type AutomaticPlayback struct {
 	Preferences                Preferences
 	Streams                    []core.StreamInfo
 	Release                    string
+	// Duration is the playing file's measured running time, zero when the
+	// probe did not measure it. See imaxFits.
+	Duration time.Duration
 }
 
 // NeededAutomaticLanguages is conservative when playback or language evidence is
@@ -127,6 +131,10 @@ type AutomaticTarget struct {
 	Attach  func(context.Context, AutomaticPlayback, core.StreamInfo) error
 	// NoMatch reports an affirmative lookup miss, including one still in backoff.
 	NoMatch func(string)
+	// Translates reports that the viewer's configured translation ("Translate
+	// missing") runs after a miss. A provider's machine translation is then
+	// never chosen or replayed, so that translation of a human subtitle wins.
+	Translates bool
 }
 
 var errAutomaticProviderPaused = errors.New("automatic subtitle provider paused")
@@ -192,7 +200,10 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		sel, found = s.loadSelection(p.Title, lang, p.Release, p.Preferences)
 	}
 	if found && selectionSatisfies(sel, p.Preferences) {
-		return attach(sidecarStream(0, sel.languageOr(lang), sel))
+		if !sel.Machine {
+			return attach(sidecarStream(0, sel.languageOr(lang), sel))
+		}
+		return s.replayMachineSelection(ctx, budget, target, p, lang, hash, size, cacheRelease, sel, attach)
 	}
 	lookupSum := sha256.Sum256([]byte(cacheRelease + "\x00" + prefSig(p.Preferences)))
 	lookupKey := hex.EncodeToString(lookupSum[:16])
@@ -222,7 +233,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		finish("error")
 		return err
 	}
-	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
+	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates, automaticRules{machine: !target.Translates, imax: imaxFits(p)})
 	if fallback {
 		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release, "machine_translated", chosen.Machine())
 	}
@@ -284,23 +295,33 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	return nil
 }
 
+// automaticRules are the playback facts that widen the automatic choice.
+type automaticRules struct {
+	// machine allows a provider's AI or machine translation when no human
+	// translation qualifies. It is off when the viewer's configured
+	// translation runs after a miss.
+	machine bool
+	// imax lets an IMAX release take a subtitle made for a release without
+	// the label; see imaxFits.
+	imax bool
+}
+
 // automaticCandidate walks the ranked list in two tiers. Human translations
 // come first: a hash match, then an exact release, then the first release of
-// the same cut. Only when no human translation qualifies does it repeat that
-// order over AI or machine translations, so a viewer still gets their language
-// instead of nothing. fallback reports any choice other than a human hash or
-// exact-release match.
-func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate) (*Candidate, bool) {
-	if c, fallback := automaticTier(release, lang, prefs, candidates, false); c != nil {
+// the same cut. Only when no human translation qualifies, and rules allow it,
+// does it repeat that order over AI or machine translations. fallback reports
+// any choice other than a human hash or exact-release match.
+func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate, rules automaticRules) (*Candidate, bool) {
+	if c, fallback := automaticTier(release, lang, prefs, candidates, false, rules.imax); c != nil || !rules.machine {
 		return c, fallback
 	}
-	c, _ := automaticTier(release, lang, prefs, candidates, true)
+	c, _ := automaticTier(release, lang, prefs, candidates, true, rules.imax)
 	return c, c != nil
 }
 
 // Search ranks the list by hash, release and language. Keep its first
 // eligible fallback while looking for a matching hash or exact release.
-func automaticTier(release, lang string, prefs Preferences, candidates []Candidate, machine bool) (*Candidate, bool) {
+func automaticTier(release, lang string, prefs Preferences, candidates []Candidate, machine, imax bool) (*Candidate, bool) {
 	var nearest, exact *Candidate
 	clean := cleanReleaseName(release)
 	words := tokens(clean)
@@ -323,7 +344,7 @@ func automaticTier(release, lang string, prefs Preferences, candidates []Candida
 			if exact == nil || c.languageMatch.compare(exact.languageMatch) < 0 {
 				exact = c
 			}
-		} else if nearest == nil && sameEdition(release, *c) {
+		} else if nearest == nil && sameEdition(release, *c, imax) {
 			nearest = c
 		}
 	}
@@ -334,9 +355,7 @@ func automaticTier(release, lang string, prefs Preferences, candidates []Candida
 }
 
 // Match whole labels after normalizing release separators and apostrophes.
-// IMAX is not a cut: IMAX releases keep the theatrical running time and only
-// open up the frame, so a subtitle timed for one fits the other.
-var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|theatrical|final cut|special edition|remastered)\b`)
+var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|imax|theatrical|final cut|special edition|remastered)\b`)
 
 func editions(names ...string) map[string]bool {
 	out := map[string]bool{}
@@ -353,8 +372,33 @@ func editions(names ...string) map[string]bool {
 }
 
 // sameEdition requires matching labels, including when neither side has one.
-func sameEdition(release string, c Candidate) bool {
+// With imax, the playing release's IMAX label may be missing on the subtitle's
+// release; every other label must still match.
+func sameEdition(release string, c Candidate, imax bool) bool {
 	want := editions(release)
 	have := editions(append([]string{c.Release, c.FileName}, c.Releases...)...)
+	if imax && want["imax"] && !have["imax"] {
+		delete(want, "imax")
+	}
 	return maps.Equal(want, have)
+}
+
+// imaxRuntimeTolerance bounds how far the playing file may run from the
+// title's listed runtime. Listed runtimes are whole minutes, so half a minute
+// is rounding and the rest covers the few seconds of logos that differ
+// between releases. An IMAX edition that adds or removes scenes runs minutes
+// longer or shorter, and its subtitles would drift.
+const imaxRuntimeTolerance = time.Minute
+
+// imaxFits reports an IMAX release whose measured running time matches the
+// title's listed runtime. That release differs from the unmarked releases in
+// framing only, so their subtitles keep time. The listed runtime says nothing
+// about an IMAX release a subtitle was made for, so a release without the
+// label never takes an IMAX subtitle this way.
+func imaxFits(p AutomaticPlayback) bool {
+	if p.Title == nil || p.Title.Runtime <= 0 || p.Duration <= 0 || !editions(p.Release)["imax"] {
+		return false
+	}
+	diff := p.Duration - p.Title.Runtime
+	return diff.Abs() <= imaxRuntimeTolerance
 }

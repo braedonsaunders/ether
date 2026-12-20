@@ -105,7 +105,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 				break
 			}
 		}
-		return subtitles.AutomaticPlayback{Title: title, Viewer: start.Access.Viewer.ID, Playing: true, AtStart: atStart, Remembered: remembered, Languages: rules.SubtitleLanguages, UnderstoodAudio: understood, SelectedAudio: audio, Preferences: subtitles.Preferences{Mode: rules.SubtitleMode, Style: rules.SubtitleStyle}, Streams: source.Info.Streams, Release: release}, nil
+		duration := source.Info.Duration
+		if source.Info.DurationEstimated {
+			duration = 0
+		}
+		return subtitles.AutomaticPlayback{Title: title, Viewer: start.Access.Viewer.ID, Playing: true, AtStart: atStart, Remembered: remembered, Languages: rules.SubtitleLanguages, UnderstoodAudio: understood, SelectedAudio: audio, Preferences: subtitles.Preferences{Mode: rules.SubtitleMode, Style: rules.SubtitleStyle}, Streams: source.Info.Streams, Release: release, Duration: duration}, nil
 	}
 	selectionUnavailable := "server_selection_unsupported"
 	var selectTrack func(core.StreamInfo) error
@@ -204,6 +208,9 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		a.log.Info("automatic subtitle attached", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "stream", track.Index, "selection", selection)
 		return nil
 	}}
+	// The viewer's configured translation of a human subtitle ranks above a
+	// provider's machine translation, also at start, before it can run.
+	target.Translates = cfg.Subtitles.TranslateMissing && a.lang != nil
 	var missing []string
 	if lookup && a.subtitles.Enabled() {
 		if translate {

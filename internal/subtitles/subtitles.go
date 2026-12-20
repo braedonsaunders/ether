@@ -1324,8 +1324,11 @@ type selection struct {
 	SDH bool `json:"sdh,omitempty"`
 	// Machine marks an AI or machine translation, named in the track title
 	// so viewers know what they are reading.
-	Machine    bool   `json:"machine,omitempty"`
-	Preference string `json:"preference,omitempty"`
+	Machine bool `json:"machine,omitempty"`
+	// Checked is when a machine-translated automatic pick was last looked
+	// up again for a human subtitle; see machineRecheckDue.
+	Checked    time.Time `json:"checked,omitzero"`
+	Preference string    `json:"preference,omitempty"`
 }
 
 func (sel selection) languageOr(lookup string) string {
