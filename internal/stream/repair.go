@@ -66,13 +66,22 @@ func (e *Engine) segment(ctx context.Context, r *release, pf *postedFile, i int,
 }
 
 func (e *Engine) repairFailedSegment(ctx context.Context, r *release, pf *postedFile, i int, prio core.Priority, fo fetchOpts, err error) (*segData, error) {
-	if !repairErasure(err) || ctx.Err() != nil || r.repairParity(pf) {
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !repairErasure(err) || r.repairParity(pf) {
+		return nil, err
+	}
+	if i == 0 && isMissing(err) && len(r.repairMetadataCandidates()) == 0 {
 		return nil, err
 	}
 	// Dependency fetches are not the article the foreground reader awaits.
 	fo.windowRead = windowRead{}
 	if fixed, ok := e.repairArticle(ctx, r, pf, i, prio, fo); ok {
 		return fixed, nil
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	return nil, err
 }
@@ -357,7 +366,7 @@ func (e *Engine) repairArticle(parent context.Context, r *release, pf *postedFil
 	}
 	success := false
 	defer func() {
-		if !success {
+		if !success && parent.Err() == nil {
 			e.repairFailures.Add(1)
 			if len(s.retryAfter) >= 64 {
 				clear(s.retryAfter)

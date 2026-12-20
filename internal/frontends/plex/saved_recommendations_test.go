@@ -156,8 +156,19 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 		{"Kodi", []string{"X-Plex-Product", "PM4K", "X-Plex-Device", "Kodi"}},
 	} {
 		t.Run(client.name, func(t *testing.T) {
-			if got := readWith(home, client.headers...); !slices.Equal(got, want) {
-				t.Fatalf("rows %q, want console preview order %q", got, want)
+			// Android TV and Fire TV assemble Home from the native Continue
+			// Watching deck plus the promoted rows, so the deck carries the
+			// row and promoted does not repeat it.
+			nativeDeck := slices.Contains([]string{"Android TV", "Google TV", "Fire TV app", "Amazon Fire TV"}, client.name)
+			wantHome := want
+			if nativeDeck {
+				wantHome = want[1:]
+				if got := readWith("/hubs/continueWatching?contentDirectoryID=1,2&pinnedContentDirectoryID=1,2&includeMeta=1&count=12", client.headers...); !slices.Equal(got, want[:1]) {
+					t.Fatalf("native Continue Watching deck rows %q, want %q", got, want[:1])
+				}
+			}
+			if got := readWith(home, client.headers...); !slices.Equal(got, wantHome) {
+				t.Fatalf("rows %q, want console preview order %q", got, wantHome)
 			}
 			checkStyles := func(hubs []model.Hub) {
 				t.Helper()
@@ -189,7 +200,11 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 					}
 				}
 			}
-			checkStyles(readHubs(home, client.headers...)[1:])
+			promoted := readHubs(home, client.headers...)
+			if !nativeDeck {
+				promoted = promoted[1:]
+			}
+			checkStyles(promoted)
 			switch client.name {
 			case "Plex Web", "Android TV", "Google TV", "Amazon Fire TV", "iOS", "Apple TV":
 				for _, query := range []string{
@@ -197,8 +212,8 @@ func TestPlexWebSharedViewerSavedRecommendations(t *testing.T) {
 					"?pinnedContentDirectoryID=&includeMeta=1&count=12",
 					"?contentDirectoryID=&pinnedContentDirectoryID=&includeMeta=1&count=12",
 				} {
-					if got := readWith("/hubs/promoted"+query, client.headers...); !slices.Equal(got, want) {
-						t.Fatalf("Home without pins (%s): rows %q, want %q", query, got, want)
+					if got := readWith("/hubs/promoted"+query, client.headers...); !slices.Equal(got, wantHome) {
+						t.Fatalf("Home without pins (%s): rows %q, want %q", query, got, wantHome)
 					}
 					if got := readWith("/hubs/continueWatching"+query, client.headers...); !slices.Equal(got, want[:1]) {
 						t.Fatalf("Continue Watching without pins (%s): rows %q, want %q", query, got, want[:1])

@@ -26,6 +26,7 @@ func (s *Service) VisitCollectionMemberPages(ctx context.Context, user *core.Use
 	}
 	var rows []*specRow
 	var requested []core.RatingKey
+	var sections []core.MediaType
 	seen := make(map[core.RatingKey]bool)
 	for _, key := range keys {
 		base, section := s.collectionSection(ctx, key)
@@ -37,11 +38,12 @@ func (s *Service) VisitCollectionMemberPages(ctx context.Context, user *core.Use
 		seen[key] = true
 		requested = append(requested, key)
 		rows = append(rows, row)
+		sections = append(sections, section)
 	}
 	if len(rows) == 0 {
 		return nil
 	}
-	served, _, err := s.servedMembersBatch(ctx, rows, user)
+	served, _, err := s.servedSectionMembersBatch(ctx, rows, user, sections)
 	if err != nil {
 		return err
 	}

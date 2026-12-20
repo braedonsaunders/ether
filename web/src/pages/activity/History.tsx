@@ -1,4 +1,3 @@
-import { screenLabel } from "../../lib/screen";
 import { Badge, Button, Select, cn } from "@braedonsaunders/appkit-ui";
 import {
   ArrowDown,
@@ -632,9 +631,6 @@ export function PlayHistory({
                           node: (p.transcodeNodeName || p.transcodeNodeId)!,
                         })}
                       </p>
-                    ) : null}
-                    {p.screen ? (
-                      <span className="block text-xs text-fg-muted">{screenLabel(p.screen)}</span>
                     ) : null}
                   </>
                 );

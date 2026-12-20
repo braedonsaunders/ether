@@ -119,7 +119,7 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
 			}
-			title, err := s.catalog().Get(ctx, e.ParentKey)
+			title, err := s.catalogueOrLocalTitle(ctx, pr, e.ParentKey)
 			if err != nil || !s.visibleOrWatchlistTitle(ctx, pr, title) {
 				writeHTTPError(w, http.StatusNotFound)
 				return
@@ -425,14 +425,23 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 		}
 		armed := s.decisionArmed(pr, 0)
 		var changed bool
+		now := s.now()
+		var becameAway bool
 		e := s.sessions.update(tid, func(e *playEntry) {
 			nextTranscodeID := ""
 			if te, ok := s.activeTranscodeForClient(user.ID, pr.ClientID, pr.SessionID, key, e.transcodeID); ok {
 				nextTranscodeID = te.id
 			}
-			changed = fresh || e.key != key || e.state != state || e.transcodeID != nextTranscodeID
+			prevKey, prevState, prevTranscodeID := e.key, e.state, e.transcodeID
+			// Away as of the previous report: the threshold is crossed by the
+			// passage of time between reports, not by this report itself.
+			wasAway := frontend.PausedSessionAway(e.state, e.lastActionAt, e.updatedAt)
+			acted := frontend.ViewerReportIsAction(e.state, !e.updatedAt.IsZero() && e.key == key, e.offset, state, offset, fresh || e.key != key)
 			if e.key != key {
-				e.startedAt = s.now()
+				e.startedAt = now
+			}
+			if acted || e.lastActionAt.IsZero() {
+				e.lastActionAt = now
 			}
 			e.user = *user
 			e.client = client
@@ -444,9 +453,17 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 			e.duration = duration
 			e.playQueueItemID = pqItem
 			e.transcodeID = nextTranscodeID
-			e.updatedAt = s.now()
+			e.updatedAt = now
+			isAway := frontend.PausedSessionAway(e.state, e.lastActionAt, now)
+			becameAway = !wasAway && isAway
+			changed = fresh || prevKey != key || prevState != state || prevTranscodeID != nextTranscodeID || wasAway != isAway
 		})
-		s.notifyPlaying(e, state)
+		if frontend.PausedSessionAway(e.state, e.lastActionAt, now) || s.isAwaySessionEntry(e, now) {
+			s.releaseAwayPlexTranscodes(e, tids)
+		}
+		if !s.isAwaySessionEntry(e, now) || becameAway {
+			s.notifyPlaying(e, state)
+		}
 		if changed {
 			s.cl.poke() // share starts and state changes now; positions ride the heartbeat
 		}
@@ -525,12 +542,13 @@ func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 			pluginTitle, e = s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, key)
 			known = e == nil && pluginTitle != nil && s.canSeePluginTitle(ctx, pr.User, pluginTitle)
 		} else if s.catalog() != nil {
-			var title *frontend.Title
-			var e error
-			if stored, ok := s.catalog().(frontend.StoredTitleLookup); ok {
-				title, e = stored.StoredTitle(ctx, key)
-			} else {
-				title, e = s.catalog().Get(ctx, key)
+			title, e := s.localMetadataTitle(ctx, pr, key)
+			if e == nil && title == nil {
+				if stored, ok := s.catalog().(frontend.StoredTitleLookup); ok {
+					title, e = stored.StoredTitle(ctx, key)
+				} else {
+					title, e = s.catalog().Get(ctx, key)
+				}
 			}
 			known = e == nil && title != nil && s.titleVisible(ctx, pr.User, title)
 			if known && key.Allocated() {
@@ -622,6 +640,14 @@ func (s *Server) scrobble(w http.ResponseWriter, r *http.Request, watched bool) 
 	if key.Kind() == frontend.KindShow || key.Kind() == frontend.KindSeason || (s.isExpKindKey(key) && title != nil && !s.isSpokenAlbum(ctx, title) && (title.Type == frontend.TypeShow || title.Type == frontend.TypeSeason)) {
 		episodes, err := s.expandKey(noExpandCtx, pr, key)
 		if err != nil {
+			if errors.Is(err, frontend.ErrDetailPending) && errors.Is(err, frontend.ErrNotAvailable) {
+				s.writePendingDetail(w, r, err)
+				return
+			}
+			if key.Kind() == frontend.KindShow && errors.Is(err, frontend.ErrNotFound) {
+				writeHTTPError(w, http.StatusNotFound)
+				return
+			}
 			s.log.Warn("could not load episodes for watch state change", "key", key, "err", err)
 			writeHTTPError(w, http.StatusInternalServerError)
 			return
@@ -747,8 +773,9 @@ func (s *Server) handleSessions(w http.ResponseWriter, r *http.Request) {
 	ctx = frontend.WithWatchOrigin(ctx, frontend.WatchOrigin{SuppressMetadataRefresh: true, Surface: "plex", SessionID: pr.SessionID, ClientID: pr.ClientID})
 	entries := s.sessionEntries(ctx)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].sessionKey < entries[j].sessionKey })
+	now := s.now()
 	entries = slices.DeleteFunc(entries, func(e playEntry) bool {
-		return !e.playingSeen || (!pr.User.IsOwner && e.user.ID != pr.User.ID)
+		return !e.playingSeen || s.isAwaySessionEntry(e, now) || (!pr.User.IsOwner && e.user.ID != pr.User.ID)
 	})
 
 	// Native titles have viewer-independent stored rows. Plugin and virtual
@@ -1054,8 +1081,17 @@ func (s *Server) pauseLimitReached(tid string, key frontend.RatingKey, state str
 	if p, ok := s.pauses[tid]; ok && p.key == key {
 		since = p.since
 	}
-	if ps != nil && ps.ViewerState == "paused" && !ps.PausedAt.IsZero() && ps.PausedAt.Before(since) {
-		since = ps.PausedAt
+	if ps != nil && ps.ViewerState == "paused" {
+		anchor := ps.PausedAt
+		if ps.LastActionAt.After(anchor) {
+			anchor = ps.LastActionAt
+		}
+		if !anchor.IsZero() && anchor.Before(since) {
+			since = anchor
+		}
+		if !ps.LastActionAt.IsZero() && ps.LastActionAt.After(since) {
+			since = ps.LastActionAt
+		}
 	}
 	limit := frontend.EffectivePauseRetention(s.cfg().Server.PausedStreamRetention())
 	if !frontend.PausedPastRetention(since, now, limit) {
@@ -1183,4 +1219,44 @@ func (s *Server) setOwnerTermination(tid, reason string) {
 		s.terms = map[string]termination{}
 	}
 	s.terms[tid] = termination{reason: reason, at: s.now(), ownerKill: true}
+}
+
+func (s *Server) isAwaySessionEntry(e playEntry, now time.Time) bool {
+	if e.state != "paused" {
+		return false
+	}
+	if frontend.PausedSessionAway(e.state, e.lastActionAt, now) {
+		return true
+	}
+	if pb := s.playback(); pb != nil && e.user.ID != 0 && e.client.ClientID != "" && e.key != 0 {
+		if ps, ok := pb.SessionFor(e.user.ID, e.client.ClientID, e.key); ok && ps != nil && ps.Liveness == frontend.SessionLivenessAway {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) releaseAwayPlexTranscodes(e playEntry, extraIDs []string) {
+	tc := s.transcoder()
+	if tc == nil {
+		return
+	}
+	seen := map[string]bool{}
+	release := func(id string) {
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if hs, ok := tc.Session(id); ok && hs != nil {
+			if releaser, ok := hs.(frontend.AwayResourceReleaser); ok {
+				releaser.ReleaseAwayResources()
+			}
+		}
+	}
+	for _, id := range extraIDs {
+		release(id)
+	}
+	if te, ok := s.activeTranscodeForSession(e); ok && te != nil {
+		release(te.id)
+	}
 }

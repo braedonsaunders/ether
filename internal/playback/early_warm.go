@@ -12,6 +12,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/logredact"
+	"github.com/braedonsaunders/ether/internal/transcode"
 )
 
 // Early source warm-up.
@@ -68,6 +69,7 @@ type earlyWarm struct {
 	payloadHash    [sha256.Size]byte
 	cancel         context.CancelFunc
 	done           chan struct{}
+	opened         chan struct{} // closed after a nonempty source opens successfully
 	indexDone      chan struct{}
 	admissionIndex bool
 
@@ -76,6 +78,9 @@ type earlyWarm struct {
 	// Written by the warm-up goroutine before done closes.
 	openDur, probeDur time.Duration
 	ok                bool
+	remoteMP4         *core.MediaInfo
+	remoteName        string
+	remoteSize        int64
 	skipped           bool // the shared probe cache already knows this release
 
 	// Written by the early index task before indexDone closes.
@@ -158,6 +163,7 @@ func (w *earlyWarms) planReady(releaseID string, nzb []byte, planAfter time.Dura
 		payloadHash:    sha256.Sum256(nzb),
 		cancel:         cancel,
 		done:           make(chan struct{}),
+		opened:         make(chan struct{}),
 		indexDone:      make(chan struct{}),
 		admissionIndex: w.admissionIndex && w.started == 0 && !debrid.IsPayload(nzb),
 	}
@@ -187,18 +193,39 @@ func (w *earlyWarms) run(ctx context.Context, ew *earlyWarm, releaseID string, n
 	log.Info("early source warm started", "release_ref", ew.ref,
 		"plan_ms", ew.planAfter.Milliseconds(), "after_plan_ms", time.Since(ew.hooked).Milliseconds())
 	openStarted := time.Now()
-	src, err := w.opener.OpenForProbe(ctx, releaseID, nzb)
+	src, err := w.opener.OpenForProbe(debrid.WithDeferredMP4Tail(ctx), releaseID, nzb)
 	ew.openDur = time.Since(openStarted)
+	if err == nil && src != nil && src.Size() > 0 && ctx.Err() == nil {
+		close(ew.opened)
+	}
 	var info *core.MediaInfo
 	if src != nil {
 		defer src.Close()
 	}
 	if debrid.IsPayload(nzb) {
-		defer close(ew.done)
-		defer closeIndex()
-		if err == nil && src != nil {
-			w.warmIndex(ctx, ew, src, &core.MediaInfo{Container: containerFromName(src.Name())})
-			ew.ok = len(ew.points) > 0
+		if err == nil && src != nil && debrid.IsMP4Name(src.Name()) {
+			probeStarted := time.Now()
+			ew.probeStarted.Store(probeStarted.UnixNano())
+			ew.remoteName, ew.remoteSize = src.Name(), src.Size()
+			ew.remoteMP4, err = w.m.probeRemoteMP4(ctx, src)
+			ew.probeDur = time.Since(probeStarted)
+			ew.ok = err == nil && ew.remoteMP4 != nil
+			close(ew.done)
+			if ew.ok {
+				if len(ew.remoteMP4.Keyframes) > 0 {
+					ew.size, ew.name = ew.remoteSize, ew.remoteName
+					ew.points = indexPointsOf(ew.remoteMP4.Keyframes)
+					ew.pointsSource = ew.remoteMP4.KeyframesSource
+				} else {
+					w.warmIndex(ctx, ew, src, ew.remoteMP4)
+				}
+			}
+		} else {
+			if err == nil && src != nil {
+				w.warmIndex(ctx, ew, src, &core.MediaInfo{Container: containerFromName(src.Name())})
+				ew.ok = len(ew.points) > 0
+			}
+			close(ew.done)
 		}
 		return
 	}
@@ -240,6 +267,44 @@ func (w *earlyWarms) run(ctx context.Context, ew *earlyWarm, releaseID string, n
 		closeIndex()
 	}
 	postWG.Wait()
+}
+
+// probeRemoteMP4 adopts the seek tables from the native probe's moov.
+func (m *Manager) probeRemoteMP4(ctx context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+	var points []IndexPoint
+	var source core.KeyframeIndexSource
+	ctx = transcode.WithMP4MovieBox(ctx, func(moov []byte) {
+		p, kind, err := mp4MoovIndex(moov, src.Size())
+		points, source, _ = normalizeContainerIndex(p, kind, src.Size(), err)
+	})
+	info, err := m.deps.NativeProbe(ctx, src)
+	if err == nil && info != nil && len(points) != 0 {
+		info.Keyframes = keyframesOf(points)
+		info.KeyframesSource = source
+	}
+	return info, err
+}
+
+func (w *earlyWarms) remoteMP4Probe(ctx context.Context, res *core.Resolution, src core.MediaSource) *core.MediaInfo {
+	if w == nil {
+		return nil
+	}
+	w.mu.Lock()
+	ew := w.byID[res.Release.ID]
+	if ew == nil || w.closed || ew.verdict == earlyVerdictFailed || ew.payloadHash != sha256.Sum256(res.NZB) {
+		w.mu.Unlock()
+		return nil
+	}
+	ew.used = true
+	w.mu.Unlock()
+	select {
+	case <-ew.done:
+		if ew.remoteMP4 != nil && ew.remoteSize == src.Size() && ew.remoteName == src.Name() {
+			return new(core.CloneMediaInfo(*ew.remoteMP4))
+		}
+	case <-ctx.Done():
+	}
+	return nil
 }
 
 func (w *earlyWarms) warmIndex(ctx context.Context, ew *earlyWarm, src core.MediaSource, info *core.MediaInfo) {

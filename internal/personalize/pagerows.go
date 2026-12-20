@@ -64,11 +64,19 @@ func (e *Engine) metadataRowAvailable(kind string, typ core.MediaType) bool {
 // pageRows builds the page's derived rows for this viewer. owner holds the
 // placed collections and lists, m the viewer's model rows.
 func (e *Engine) pageRows(ctx context.Context, pl *pagePlan, m *userModel, owner []*candRow, user *core.User, section core.MediaType, scopedLibrary ...core.LibraryID) []*candRow {
-	if pl == nil || len(pl.derived) == 0 {
+	if pl == nil {
 		return nil
 	}
 	var out []*candRow
 	plugin := e.pluginRowsMemo(user)
+	// Scoped Plex Home already supplies the plugin library's own painted
+	// rows. A bare Home or the Designer preview needs their placed picks
+	// from the same candidate producer.
+	if pl.key == core.PageHome && (len(scopedLibrary) == 0 || scopedLibrary[0] == 0) {
+		out = append(out, homePluginFacetPicks(pl, user, func(id core.LibraryID) []core.HomeRow {
+			return plugin(ctx, id)
+		})...)
+	}
 	for _, r := range pl.derived {
 		if r.Status == "off" || r.Gate != "" || r.row == nil {
 			continue
@@ -555,6 +563,43 @@ func (e *Engine) pluginRowsMemo(user *core.User) func(context.Context, core.Libr
 		}
 		return rows
 	}
+}
+
+func homePluginFacetPicks(pl *pagePlan, user *core.User, plugin func(core.LibraryID) []core.HomeRow) []*candRow {
+	var out []*candRow
+	for _, r := range pl.rules {
+		if r.Source != KindPluginFacet || r.Status == "off" || r.Gate != "" || r.row == nil {
+			continue
+		}
+		hubID := r.row.PickedHub
+		if !pluginFacetHub(hubID) {
+			continue
+		}
+		viewID, _, _ := strings.Cut(strings.TrimPrefix(hubID, "plugin:"), ":")
+		id, _ := strconv.ParseInt(viewID, 10, 64)
+		library := core.LibraryID(id)
+		if !user.AllowsLibrary(library) {
+			continue
+		}
+		for _, cand := range plugin(library) {
+			if cand.HubID != hubID || len(cand.Items) == 0 {
+				continue
+			}
+			items := make([]candItem, 0, len(cand.Items))
+			for _, title := range cand.Items {
+				items = append(items, candItem{t: title, base: 1})
+			}
+			base := &pageRowBase{
+				kind: KindPluginFacet, reason: cand.Title, keepOrder: true,
+				source: core.RowSourceOwner,
+			}
+			row := pageCandRow(r, base, items, "", r.RowID, cand.Title)
+			row.hub = &cand.Hub
+			out = append(out, row)
+			break
+		}
+	}
+	return out
 }
 
 // homeShelfRows builds a plugin shelf placed on Home from its library's

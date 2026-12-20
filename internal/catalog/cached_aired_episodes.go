@@ -31,7 +31,7 @@ func (c *Catalog) cachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 	}
 	limit = min(limit, 500)
 	asOf := c.now()
-	where := `t.type='episode' AND t.adult=0 AND t.release_known=1 AND t.released_ts<=?`
+	where := `t.type='episode' AND t.adult=0 AND t.release_known=1 AND t.show_key<>0 AND t.released_ts<=?`
 	args := []any{asOf.Unix()}
 	from := "catalog_titles t"
 	if show != 0 {
@@ -48,6 +48,13 @@ func (c *Catalog) cachedAiredEpisodes(ctx context.Context, show core.RatingKey, 
 		}
 	}
 	query := `SELECT ` + prefixedCols("t") + ` FROM ` + from + ` WHERE ` + where + ` ORDER BY t.released_ts DESC,t.key ASC LIMIT ? OFFSET ?`
+	if show == 0 && store.DialectOf(c.db) == store.Postgres {
+		// Seek and page in the covering index before loading the full titles.
+		query = `SELECT ` + prefixedCols("t") + ` FROM (
+			SELECT t.key,t.released_ts FROM catalog_titles t WHERE ` + where + `
+			ORDER BY t.released_ts DESC,t.key ASC LIMIT ? OFFSET ?
+		) page JOIN catalog_titles t ON t.key=page.key ORDER BY page.released_ts DESC,page.key ASC`
+	}
 	items, err := c.queryTitles(ctx, query, append(append([]any{}, args...), limit, offset)...)
 	if err != nil {
 		return core.Page{}, err

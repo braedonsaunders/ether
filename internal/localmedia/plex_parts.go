@@ -23,20 +23,28 @@ func init() {
 		release_id TEXT NOT NULL
 	);`
 	store.Register(component, 1, schema)
+	store.Register(component, 2, "")
 	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
 		apply := func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, schema); err != nil {
 				return err
 			}
-			if err := installCataloguePartPublication(ctx, tx, dialect); err != nil {
+			// Populate release IDs before installing the per-file trigger.
+			// Publish catalogue matches once for the whole initial import.
+			if err := backfillLocalParts(ctx, tx, dialect); err != nil {
 				return err
 			}
-			return backfillLocalParts(ctx, tx, dialect)
+			return installCataloguePartPublication(ctx, tx, dialect)
+		}
+		upgradeView := func(ctx context.Context, tx *sql.Tx) error {
+			return replaceCataloguePartTargets(ctx, tx, dialect)
 		}
 		if dialect == store.Postgres {
 			store.RegisterPostgresApply(component, 1, apply)
+			store.RegisterPostgresApply(component, 2, upgradeView)
 		} else {
 			store.RegisterSQLiteApply(component, 1, apply)
+			store.RegisterSQLiteApply(component, 2, upgradeView)
 		}
 	}
 	store.RegisterRestore(component, func(ctx context.Context, _ *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
@@ -187,31 +195,45 @@ func publishLocalPartBatch(ctx context.Context, tx *sql.Tx, dialect store.Dialec
 	return nil
 }
 
-// Catalogue IDs can arrive after a file is matched (including IMDb- or
-// TVDB-only matches). Publish from both sides of that join.
-func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+func hasPartCatalogue(ctx context.Context, tx *sql.Tx, dialect store.Dialect) (bool, error) {
 	exists := `SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='catalog_titles')`
 	if dialect == store.Postgres {
 		exists = `SELECT to_regclass('catalog_titles') IS NOT NULL`
 	}
 	var catalog bool
-	if err := tx.QueryRowContext(ctx, exists).Scan(&catalog); err != nil || !catalog {
+	err := tx.QueryRowContext(ctx, exists).Scan(&catalog)
+	return catalog, err
+}
+
+// Replace the view for databases that already installed the original triggers.
+// Both versions expose the same columns to those triggers.
+func replaceCataloguePartTargets(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	catalog, err := hasPartCatalogue(ctx, tx, dialect)
+	if err != nil || !catalog {
 		return err
 	}
-	const identity = `(f.title_key=t.key OR (f.tmdb<>0 AND f.tmdb=t.tmdb_id)
-		OR (f.imdb<>'' AND f.imdb=t.imdb) OR (f.tvdb<>0 AND f.tvdb=t.tvdb))`
-	const candidates = `CREATE VIEW local_file_plex_targets AS
-		SELECT f.id AS file_id, t.key AS rating_key, t.key AS identity_key
-		FROM local_files f JOIN catalog_titles t ON t.type='movie' AND ` + identity + `
-		WHERE f.match_state='matched' AND f.match_kind='movie'
-		UNION ALL
-		SELECT f.id, e.key, t.key
-		FROM local_files f JOIN catalog_titles t ON t.type='show' AND ` + identity + `
-		JOIN local_file_episodes p ON p.file_id=f.id
-		JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key
-			AND e.season=p.season AND e.episode=p.episode
-		WHERE f.match_state='matched' AND f.match_kind='episode';`
-	if _, err := tx.ExecContext(ctx, candidates); err != nil {
+	if dialect == store.Postgres {
+		_, err := tx.ExecContext(ctx, `CREATE OR REPLACE `+cataloguePartTargetsView)
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DROP VIEW IF EXISTS local_file_plex_targets`); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `CREATE `+cataloguePartTargetsView)
+	return err
+}
+
+// Catalogue IDs can arrive after a file is matched (including IMDb- or
+// TVDB-only matches). Publish from both sides of that join.
+func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect store.Dialect) error {
+	catalog, err := hasPartCatalogue(ctx, tx, dialect)
+	if err != nil || !catalog {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE `+cataloguePartTargetsView); err != nil {
+		return err
+	}
+	if err := bulkPublishCatalogueParts(ctx, tx); err != nil {
 		return err
 	}
 	const base = `INSERT INTO plex_release_parts(rating_key,release_id)
@@ -236,7 +258,7 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 			EXECUTE FUNCTION local_plex_parts_from_title();`)
 		return err
 	}
-	_, err := tx.ExecContext(ctx, `
+	_, err = tx.ExecContext(ctx, `
 		CREATE TRIGGER local_plex_parts_file_insert AFTER INSERT ON local_file_plex_releases BEGIN `+fromFile+` END;
 		CREATE TRIGGER local_plex_parts_file_update AFTER UPDATE ON local_file_plex_releases BEGIN `+fromFile+` END;
 		CREATE TRIGGER local_plex_parts_title_insert AFTER INSERT ON catalog_titles BEGIN `+fromTitle+` END;
@@ -244,5 +266,60 @@ func installCataloguePartPublication(ctx context.Context, tx *sql.Tx, dialect st
 			WHEN OLD.tmdb_id<>NEW.tmdb_id OR OLD.imdb<>NEW.imdb OR OLD.tvdb<>NEW.tvdb OR OLD.show_key<>NEW.show_key
 				OR OLD.season<>NEW.season OR OLD.episode<>NEW.episode OR OLD.type<>NEW.type
 			BEGIN `+fromTitle+` END;`)
+	return err
+}
+
+// Separate the identity joins so each branch can use its own indexes.
+const cataloguePartTargetsView = `VIEW local_file_plex_targets AS
+	SELECT f.id AS file_id, t.key AS rating_key, t.key AS identity_key
+	FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.title_key=t.key
+	WHERE f.match_state='matched' AND f.match_kind='movie' AND f.title_key<>0
+	UNION
+	SELECT f.id, t.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.tmdb=t.tmdb_id
+	WHERE f.match_state='matched' AND f.match_kind='movie' AND f.tmdb<>0
+	UNION
+	SELECT f.id, t.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.imdb=t.imdb
+	WHERE f.match_state='matched' AND f.match_kind='movie' AND f.imdb<>''
+	UNION
+	SELECT f.id, t.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='movie' AND f.tvdb=t.tvdb
+	WHERE f.match_state='matched' AND f.match_kind='movie' AND f.tvdb<>0
+	UNION
+	SELECT f.id, e.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.title_key=t.key
+	JOIN local_file_episodes p ON p.file_id=f.id
+	JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+	WHERE f.match_state='matched' AND f.match_kind='episode' AND f.title_key<>0
+	UNION
+	SELECT f.id, e.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.tmdb=t.tmdb_id
+	JOIN local_file_episodes p ON p.file_id=f.id
+	JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+	WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tmdb<>0
+	UNION
+	SELECT f.id, e.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.imdb=t.imdb
+	JOIN local_file_episodes p ON p.file_id=f.id
+	JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+	WHERE f.match_state='matched' AND f.match_kind='episode' AND f.imdb<>''
+	UNION
+	SELECT f.id, e.key, t.key
+	FROM local_files f JOIN catalog_titles t ON t.type='show' AND f.tvdb=t.tvdb
+	JOIN local_file_episodes p ON p.file_id=f.id
+	JOIN catalog_titles e ON e.type='episode' AND e.show_key=t.key AND e.season=p.season AND e.episode=p.episode
+	WHERE f.match_state='matched' AND f.match_kind='episode' AND f.tvdb<>0`
+
+// bulkPublishCatalogueParts publishes existing catalogue matches without
+// firing the per-file trigger once per row during initial setup.
+func bulkPublishCatalogueParts(ctx context.Context, tx *sql.Tx) error {
+	// WHERE TRUE disambiguates the upsert from a join clause in SQLite.
+	const q = `INSERT INTO plex_release_parts(rating_key,release_id)
+		SELECT t.rating_key, r.release_id FROM local_file_plex_targets t
+		JOIN local_file_plex_releases r ON r.file_id=t.file_id
+		WHERE TRUE
+		ON CONFLICT(rating_key,release_id) DO NOTHING`
+	_, err := tx.ExecContext(ctx, q)
 	return err
 }

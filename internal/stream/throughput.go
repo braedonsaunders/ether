@@ -274,7 +274,11 @@ func (s *source) evaluateThroughputAssist(t *playbackThroughput, now time.Time, 
 // includes pending requests, so it cannot tell whether the buffer drained.
 func (s *source) contiguousHotAhead(off, window int64) int64 {
 	var buffered int64
-	for _, pc := range s.plan.layout().pieces(off, window) {
+	lay := s.plan.layout()
+	for _, pc := range lay.pieces(off, window) {
+		if s.plan.uniformRAR && (!s.plan.isVerified(pc.vol) || s.plan.layout() != lay) {
+			break
+		}
 		pf := s.plan.vols[pc.vol]
 		next := pc.off
 		for _, i := range pf.slotsFor(pc.off, pc.n) {

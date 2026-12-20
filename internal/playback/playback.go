@@ -118,10 +118,10 @@ type Deps struct {
 	// DebridFileMeta returns already-fetched debrid file path and size from
 	// memory without any database or API calls.
 	DebridFileMeta func(rel core.Release) (path string, size int64, ok bool)
-	// ExternalMediaInfo returns another server's probe of the file rel stands
-	// for (RemuxDB), from memory. It fills only versions Ether has not
-	// probed, and the facts stay Estimated.
+	// ExternalMediaInfo returns indexed facts for native local files.
 	ExternalMediaInfo func(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool)
+	// RemuxDBMediaInfo supplies display facts for a selected torrent file.
+	RemuxDBMediaInfo func(context.Context, *core.User, *core.Title, core.SelectedReleaseFile) (core.MediaInfo, bool)
 	// ArrPlaybackFacts returns indexed stream facts and whether a recording
 	// is Arr-managed, including when its import has yet to fill in facts.
 	ArrPlaybackFacts func(context.Context, core.Release) (core.MediaInfo, bool)
@@ -305,6 +305,7 @@ func (o *Options) defaults() {
 
 // Manager implements core.Playback.
 type Manager struct {
+	detailBursts      core.DetailBurstTracker
 	deliveryMu        sync.Mutex
 	deliveryHosts     map[string]redirectHost
 	identityLogs      identityRejectionLogs
@@ -332,6 +333,7 @@ type Manager struct {
 	opts                Options
 	log                 *slog.Logger
 	now                 func() time.Time
+	warmProbeTimer      func(time.Duration) (<-chan time.Time, func())
 	resume              *resumeStore
 	resumeSaveMu        sync.Mutex
 	resumeSaves         int
@@ -344,6 +346,7 @@ type Manager struct {
 	analysisBufs         sync.Pool
 	swapLatency          swapLatencyWindow
 	reserveConfigVersion atomic.Uint64
+	warmBytes            atomic.Int64
 	remoteDelivery       atomic.Pointer[func(RemoteDeliveryEvent)]
 	articlePrefix        atomic.Bool // config Usenet.ServeArticlePrefix
 
@@ -374,6 +377,9 @@ type Manager struct {
 	warmFocus      *lru.Cache[warmViewerDevice, warmForegroundFocus]
 	warmPlayProbes map[identity]int
 	warmMisses     map[identity]time.Time // warm-ups that ended without a source (warmMissTTL)
+
+	cancelAvailabilityVerify context.CancelFunc // guarded by mu
+	pendingVersionSwitches   int                // guarded by mu
 
 	abandonedPrepares map[*flight]flightKey
 	cooldownFailures  *lru.Cache[flightKey, *core.PlaybackCooldownError]
@@ -445,6 +451,7 @@ type flightKey struct {
 	deferSupersession bool
 	detail            bool
 	unattended        bool
+	discPrewarm       bool
 	noVideoTranscode  bool
 	clientCopyOnly    bool
 	checkVideoCopy    bool
@@ -465,7 +472,7 @@ func (m *Manager) activeFlightLocked(id identity) *flight {
 		if !id.replacement {
 			match.replacement = false
 		}
-		if match == id && !k.detail && !k.unattended {
+		if match == id && !k.detail && !k.unattended && !k.discPrewarm {
 			return f
 		}
 	}
@@ -729,6 +736,10 @@ func (m *Manager) Close() error {
 	}
 	m.closed = true
 	m.cancel()
+	inputs := make([]*encoderInputScope, 0, len(m.encoderInputs))
+	for _, scope := range m.encoderInputs {
+		inputs = append(inputs, scope)
+	}
 	for f := range m.abandonedPrepares {
 		if f.abandonTimer != nil {
 			f.abandonTimer.Stop()
@@ -750,6 +761,11 @@ func (m *Manager) Close() error {
 	m.mu.Unlock()
 	for _, f := range flights {
 		f.cancel()
+	}
+	// No new inputs can be reserved after closed is set. Revoke existing
+	// inputs outside m.mu because draining removes them from the registry.
+	for _, scope := range inputs {
+		scope.SealInput()
 	}
 	for _, id := range ids {
 		m.Stop(id)
@@ -847,6 +863,9 @@ func (m *Manager) SetDraining(draining bool) {
 	m.mu.Lock()
 	changed := m.draining != draining
 	m.draining = draining
+	if draining && m.cancelAvailabilityVerify != nil {
+		m.cancelAvailabilityVerify()
+	}
 	m.mu.Unlock()
 	if changed {
 		if draining {
@@ -1061,6 +1080,9 @@ func (m *Manager) reserve(ctx context.Context, user *core.User, caps core.Client
 	m.reservations[id] = pending
 	m.pending[user.ID]++
 	m.pendingN++
+	if m.cancelAvailabilityVerify != nil {
+		m.cancelAvailabilityVerify()
+	}
 	m.mu.Unlock()
 	// Yield any background version header probes immediately so playback
 	// preparation never competes for connections or I/O.
@@ -1257,16 +1279,16 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 			variantID := id
 			variantID.variant, variantID.exact = picked, exact
 			if prep := m.byIdent[variantID]; prep != nil && matchesOffer(prep) {
-				stale := !exact && m.preferenceStaleLocked(key, picked, m.now())
+				stale := !exact && m.pickedPreferenceStaleLocked(key, picked, m.now())
 				if fits(prep, picked) || (stale && prep.prefer == picked && fits(prep, "")) {
 					promotedReplaced = m.promotePreparedLocked(id, variantID, prep, caps.Protocol != "plex")
 				}
 			}
 		}
-		if prefer != "" && !exact && m.preferenceStaleLocked(key, prefer, m.now()) {
+		if prefer != "" && !exact && m.pickedPreferenceStaleLocked(key, prefer, m.now()) {
 			entry := m.stalePrefers[stalePreferKey{key, prefer}]
 			latchedPick := prefer
-			retry := stalePreferTTL - m.now().Sub(entry.at)
+			retry := entry.ttl - m.now().Sub(entry.at)
 			// Record after admission, outside m.mu, including when Auto reused
 			// an existing session and never called Resolve.
 			defer func() {
@@ -1361,7 +1383,23 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 				}
 				if play && s.id != reuseID {
 					s.mu.Lock()
-					if s.viewerState == "paused" || s.viewerState == "stopped" || !s.stopAt.IsZero() || s.stoppedBySurface {
+					restarting := s.viewerState == "paused" || s.viewerState == "stopped" || !s.stopAt.IsZero() || s.stoppedBySurface
+					// A paused player with no viewer action for the away
+					// threshold is "away": a re-request (a sleeping laptop's
+					// tab waking and asking for a decision again) continues
+					// this session instead of starting a new play. Keep its
+					// paused state, action clock, and paused source intact;
+					// a real playing timeline or media pull drives any
+					// transition out of it.
+					actionRef := s.lastActionAt
+					if s.pausedAt.After(actionRef) {
+						actionRef = s.pausedAt
+					}
+					away := core.PausedSessionAway(s.viewerState, actionRef, now)
+					if (restarting && !away) || s.preparedOnly || (s.viewerState == "" && !s.claimed) {
+						s.resetStartupDeliveryLocked()
+					}
+					if restarting && !away {
 						// This is a new play, not another step in the old
 						// recovery chain. Proven permanent failures remain
 						// in openFailures and the resolver's bad-source store.
@@ -1441,7 +1479,8 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	// Play must be able to resolve independently if the read found nothing.
 	detail := core.IndexerPurpose(ctx) == core.IndexerPurposeDetail
 	unattended := core.UnattendedIndexerSearch(ctx)
-	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, unattended: unattended, offerID: offerID, offerAudio: offer.AudioLanguage, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), checkVideoCopy: selection.CheckVideoCopy != nil}
+	discPrewarm := core.DiscPrewarm(ctx)
+	fk := flightKey{id: id, reuseID: reuseID, prefer: prefer, exact: exact, deferSupersession: deferSupersession, detail: detail, unattended: unattended, discPrewarm: discPrewarm, offerID: offerID, offerAudio: offer.AudioLanguage, noVideoTranscode: caps.NoVideoTranscode, clientCopyOnly: core.ClientConversionDisabled(ctx), checkVideoCopy: selection.CheckVideoCopy != nil}
 	if fk.noVideoTranscode {
 		fk.copyMaxHeight, fk.copyMaxKbps = caps.MaxHeight, caps.MaxBitrateKbps
 	}
@@ -1501,7 +1540,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 	}
 	if f == nil {
 		parent := context.WithoutCancel(ctx)
-		if detail || unattended || caps.BroadcastBitrateKbps > 0 {
+		if detail || unattended || discPrewarm || caps.BroadcastBitrateKbps > 0 {
 			parent = ctx
 		}
 		wctx, cancel := m.startupContext(parent, caps, !detail && !unattended && !preroll)
@@ -1844,11 +1883,20 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		}
 	} else {
 		m.mu.Lock()
-		err := m.checkVersionSwitchLocked(reuseID, id)
-		m.mu.Unlock()
-		if err != nil {
+		if err := m.checkVersionSwitchLocked(reuseID, id); err != nil {
+			m.mu.Unlock()
 			return nil, err
 		}
+		m.pendingVersionSwitches++
+		if m.cancelAvailabilityVerify != nil {
+			m.cancelAvailabilityVerify()
+		}
+		m.mu.Unlock()
+		defer func() {
+			m.mu.Lock()
+			m.pendingVersionSwitches--
+			m.mu.Unlock()
+		}()
 		m.cancelVersionProbes()
 	}
 	registered := false
@@ -1927,6 +1975,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		}
 	}()
 	s.preparedOnly = deferSupersession
+	s.discPrewarm = core.DiscPrewarm(ctx)
 	s.switchFrom = reuseID
 	s.checkedLocalFiles = !core.SpeculativeIndexerWork(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx)
 	s.prefer = prefer
@@ -2088,19 +2137,21 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		m.Stop(old)
 	}
 	m.reg.poke()
-	m.saveResume(ctx, s, g)
-	if rec, ok := m.deps.Cache.(core.CacheProvenanceRecorder); ok {
-		rec.RecordProvenance(core.CacheProvenance{ReleaseID: g.releaseID(), RatingKey: s.title.Key, File: g.src.Name(), Size: g.src.Size(), Source: releaseLabel(g.res.Release), Indexer: g.res.Release.Indexer, Origin: sourceOrigin(g.src, g.res.Release), Title: cacheTitle(*s.title), Cause: core.CacheCausePlaying, Play: true})
-	} else if c, ok := m.deps.Cache.(core.CachePlayRecorder); ok {
-		c.RecordPlay(g.releaseID(), cacheTitle(*s.title), g.src.Size())
-	}
 	ginfo := g.infoSnapshot()
 	if s.caps.ForcedOverrideApplied {
 		log.Debug("forced device override replaced a runtime declaration", "device", s.caps.Device, "product", s.caps.Product)
 	}
-	log.Debug("playback session started", "release", g.res.Release.Name,
-		"container", ginfo.Container, "size", g.src.Size(), "duration", ginfo.Duration, "estimated", ginfo.Estimated)
-	m.emitEvent("start", s, nil)
+	if !s.discPrewarm {
+		m.saveResume(ctx, s, g)
+		if rec, ok := m.deps.Cache.(core.CacheProvenanceRecorder); ok {
+			rec.RecordProvenance(core.CacheProvenance{ReleaseID: g.releaseID(), RatingKey: s.title.Key, File: g.src.Name(), Size: g.src.Size(), Source: releaseLabel(g.res.Release), Indexer: g.res.Release.Indexer, Origin: sourceOrigin(g.src, g.res.Release), Title: cacheTitle(*s.title), Cause: core.CacheCausePlaying, Play: true})
+		} else if c, ok := m.deps.Cache.(core.CachePlayRecorder); ok {
+			c.RecordPlay(g.releaseID(), cacheTitle(*s.title), g.src.Size())
+		}
+		log.Debug("playback session started", "release", g.res.Release.Name,
+			"container", ginfo.Container, "size", g.src.Size(), "duration", ginfo.Duration, "estimated", ginfo.Estimated)
+		m.emitEvent("start", s, nil)
+	}
 	m.watchStagedHealth(s, g)
 	return s, nil
 }
@@ -2173,6 +2224,7 @@ func (m *Manager) sessionLiveness(s *session, now time.Time) core.SessionLivenes
 		IsHLS:            s.decision == core.DecisionTranscode || s.decision == core.DecisionRemux,
 		ViewerState:      s.viewerState,
 		PausedAt:         s.pausedAt,
+		LastActionAt:     s.lastActionAt,
 		LastProgressAt:   s.lastProgressAt,
 		HasPosition:      !s.viewerAt.IsZero(),
 		ActiveReads:      s.activeReads.Load(),
@@ -2318,7 +2370,15 @@ func (m *Manager) TrackStartupSegment(id string) func() {
 		return func() {}
 	}
 	g := s.current()
-	return func() { s.noteStartupMedia(g, m.now()) }
+	return func() {
+		s.noteStartupMedia(g, m.now())
+		s.warm.mu.Lock()
+		if s.warm.gen == g && s.warm.lo == 0 && len(s.warm.parts) > 0 {
+			s.warm.cancel()
+			s.warm.clearPartsFrom(0)
+		}
+		s.warm.mu.Unlock()
+	}
 }
 
 // Record output at the shared media response boundary. A new decision or a
@@ -2581,6 +2641,9 @@ func (m *Manager) setSurfacePrepared(id string, prepared bool) bool {
 	m.noteVelaReplaySurfaceLocked(s, prepared)
 	m.mu.Unlock()
 	changed := s.preparedOnly != prepared
+	if !prepared && (changed || s.stoppedBySurface || !s.stopAt.IsZero() || s.viewerState == "stopped") {
+		s.resetStartupDeliveryLocked()
+	}
 	s.preparedOnly = prepared
 	if !prepared {
 		s.switchFrom = ""
@@ -2717,6 +2780,27 @@ func (m *Manager) PlayingCopies(key core.RatingKey) []core.PlayingCopy {
 	return copies
 }
 
+// AvailabilityVerifyContext yields checks to the same pending admissions
+// that reserve capacity for new playback. The availability cycle owns the
+// registration until release, and serializes verification on its run mutex.
+func (m *Manager) AvailabilityVerifyContext(ctx context.Context) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	m.mu.Lock()
+	if m.pendingN > 0 || m.pendingVersionSwitches > 0 || m.closed || m.draining {
+		m.mu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	m.cancelAvailabilityVerify = cancel
+	m.mu.Unlock()
+	return ctx, func() {
+		cancel()
+		m.mu.Lock()
+		m.cancelAvailabilityVerify = nil
+		m.mu.Unlock()
+	}
+}
+
 // Sessions returns snapshots of every live session, oldest first.
 func (m *Manager) Sessions() []*core.PlaySession {
 	return m.snapshotSessions(false)
@@ -2746,7 +2830,7 @@ func (m *Manager) ActivitySessions() []*core.PlaySession {
 	var players map[fileKey]struct{}
 	for _, p := range rows {
 		if p.IndependentRead || p.PreparedOnly || p.Client.Product == "" ||
-			(!core.SessionActiveStream(p) && !core.SessionPaused(p)) || !p.MediaDelivered() ||
+			(!core.SessionActiveStream(p) && !core.SessionPaused(p) && !core.SessionAway(p)) || !p.MediaDelivered() ||
 			!(strings.Contains(strings.ToLower(p.Client.Product), "android") || strings.EqualFold(p.Client.Platform, "Android")) {
 			continue
 		}
@@ -2905,7 +2989,9 @@ func (m *Manager) finishSessionStop(s *session, g *generation) {
 	if stopEv, ok := timelineStopEvent(s, m.now()); ok {
 		m.recordTimeline(s, stopEv)
 	}
-	m.emitEvent("stop", s, nil)
+	if !s.discPrewarm {
+		m.emitEvent("stop", s, nil)
+	}
 	if g != nil {
 		g.retire()
 		m.unpinLive(g.releaseID())
@@ -2915,7 +3001,9 @@ func (m *Manager) finishSessionStop(s *session, g *generation) {
 	}
 	m.finishPlayTrials(s, g)
 	m.kickPins()
-	m.log.Debug("playback session ended", "session", id, "key", s.ident.key, "bytes", s.bytes.Load())
+	if !s.discPrewarm {
+		m.log.Debug("playback session ended", "session", id, "key", s.ident.key, "bytes", s.bytes.Load())
+	}
 }
 
 // InputURL is the loopback URL ffmpeg reads the session's current source
@@ -2994,6 +3082,11 @@ func (m *Manager) urlFor(g *generation) string {
 // stream, so the reported decision follows the current delivery. A
 // remux/transcode decision satisfies a pending RequiresRemux.
 func (m *Manager) SetDecision(id string, d core.Decision) {
+	m.SetVelaOpeningDecision(id, d, core.VelaOpeningDecision{})
+}
+
+// SetVelaOpeningDecision also logs the budgets used to admit a Vela opening.
+func (m *Manager) SetVelaOpeningDecision(id string, d core.Decision, opening core.VelaOpeningDecision) {
 	if d.Kind == "" {
 		return
 	}
@@ -3022,6 +3115,11 @@ func (m *Manager) SetDecision(id string, d core.Decision) {
 			m.reg.poke()
 		}
 		s.decision, s.explicit = d.Kind, true
+		if prev := s.deliveryDecision; prev == nil || prev.Kind != d.Kind || prev.VideoCopy != d.VideoCopy ||
+			prev.VideoCodec != d.VideoCodec || prev.MaxHeight != d.MaxHeight || prev.BitrateKbps != d.BitrateKbps ||
+			prev.Container != d.Container {
+			s.outputViewing = outputViewingClock{}
+		}
 		s.deliveryDecision = &d
 		s.decisionReason = d.Reason
 		s.decisionVideoCopy, s.decisionAudioCopy = hasVideo && d.VideoCopy, d.AudioCopy
@@ -3044,11 +3142,15 @@ func (m *Manager) SetDecision(id string, d core.Decision) {
 				"chapters", chapters, "source", chapterSource)
 		}
 		if changed {
+			attrs := []any{"session", s.id, "decision", d.Kind}
 			if hasVideo {
-				m.log.Info("playback delivery decision", "session", s.id, "decision", d.Kind, "videoCopy", d.VideoCopy, "audioCopy", d.AudioCopy, "reason", d.Reason)
-			} else {
-				m.log.Info("playback delivery decision", "session", s.id, "decision", d.Kind, "audioCopy", d.AudioCopy, "reason", d.Reason)
+				attrs = append(attrs, "videoCopy", d.VideoCopy)
 			}
+			attrs = append(attrs, "audioCopy", d.AudioCopy, "reason", d.Reason)
+			if opening.Reason != "" {
+				attrs = append(attrs, "routeKbps", opening.RouteKbps, "openingReason", opening.Reason)
+			}
+			m.log.Info("playback delivery decision", attrs...)
 		}
 		m.noteDecisionTimeline(s, d)
 		m.emitEvent("update", s, nil)
@@ -3113,12 +3215,17 @@ func (m *Manager) Timeline(userID int64, key core.RatingKey, state string) {
 			s.mu.Lock()
 			s.stopAt = now.Add(m.opts.StoppedGrace)
 			s.addonPlay.Cancel()
+			s.lastActionAt = now
 			s.setViewerStateLocked("stopped", now)
 			s.invalidateDirectRetryLocked()
 			s.mu.Unlock()
 		} else if state == "playing" || state == "paused" {
 			s.touchTimeline(now)
 			s.mu.Lock()
+			if s.viewerState != state {
+				s.lastActionAt = now
+				s.awayReleased = false
+			}
 			s.setViewerStateLocked(state, now)
 			if state == "paused" {
 				s.invalidateDirectRetryLocked()
@@ -3201,6 +3308,9 @@ func (m *Manager) expire() {
 	m.mu.Unlock()
 	for _, s := range list {
 		l := m.sessionLiveness(s, now)
+		if !l.Expired && l.State == core.SessionLivenessAway {
+			m.releaseAwaySession(s)
+		}
 		if l.Expired {
 			m.log.Debug("session expired", "session", s.id, "liveness", l.State)
 			m.mu.Lock()
@@ -3217,6 +3327,29 @@ func (m *Manager) expire() {
 			m.finishSessionStop(s, g)
 		}
 	}
+}
+
+func (m *Manager) releaseAwaySession(s *session) {
+	s.mu.Lock()
+	if s.closed || s.awayReleased {
+		s.mu.Unlock()
+		return
+	}
+	s.awayReleased = true
+	s.cancelReadAheadPreparationLocked()
+	s.releaseSourcePausedBuffersLocked()
+	id := s.id
+	s.mu.Unlock()
+	s.reserve.stop()
+	if m.deps.HLSLookup != nil {
+		if hls, ok := m.deps.HLSLookup(id); ok && hls != nil {
+			if releaser, ok := hls.(core.AwayResourceReleaser); ok {
+				releaser.ReleaseAwayResources()
+			}
+		}
+	}
+	m.emitEvent("progress", s, nil)
+	m.reg.poke()
 }
 
 // BackgroundReadMeter snapshots one source generation's byte counter. The

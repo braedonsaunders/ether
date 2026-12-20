@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"net/url"
 	"slices"
 	"sort"
@@ -9,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -187,12 +189,67 @@ func playlistSearchScore(title, query string) float64 {
 	return 0
 }
 
+func (s *Server) homePlaylistCards(ctx context.Context, pr *Request, sec Section, count int) ([]model.Metadata, []frontend.HomePlaylistCard, bool, bool) {
+	reader := s.getHost().HomePlaylists
+	if reader == nil {
+		return nil, nil, false, false
+	}
+	var filter *frontend.Filter
+	if sec.ID > 0 {
+		if scope, scoped := s.sectionBrowseScope(ctx, sec, pr.User, frontend.Filter{Type: sec.Type}); scoped {
+			filter = &scope
+		}
+	}
+	cards, err := reader.HomePlaylistCards(ctx, pr.User.ID, sec.ID, sec.LibraryID, sec.Type, filter, count+1)
+	if errors.Is(err, frontend.ErrUnsupported) {
+		return nil, nil, false, false
+	}
+	if err != nil {
+		responseexpiry.Note(ctx, s.now())
+		s.log.WarnContext(ctx, "read Home playlists", "err", err)
+		return nil, nil, false, true
+	}
+	more := len(cards) > count
+	cards = cards[:min(len(cards), count)]
+	keys := make([]frontend.RatingKey, 0, len(cards))
+	for _, card := range cards {
+		keys = append(keys, card.Playlist.Key)
+	}
+	var states map[frontend.RatingKey]frontend.WatchStatus
+	if s.state() != nil && len(keys) > 0 {
+		states, err = s.state().GetMany(ctx, pr.User.ID, keys)
+		if err != nil {
+			responseexpiry.Note(ctx, s.now())
+			s.log.WarnContext(ctx, "read Home playlist progress", "err", err)
+			return nil, nil, false, true
+		}
+	}
+	items := make([]model.Metadata, 0, len(cards))
+	for _, card := range cards {
+		pl := &card.Playlist
+		typ := "video"
+		if card.Audio || smartAudioSection(pl.SmartURI) != 0 {
+			typ = "audio"
+		}
+		if pl.SmartURI != "" {
+			total, seconds, err := s.smartPlaylistSummary(ctx, pr, pl.SmartURI)
+			if err != nil {
+				responseexpiry.Note(ctx, s.now())
+				s.log.WarnContext(ctx, "read Home smart playlist", "err", err)
+				continue
+			}
+			card.Count, card.Duration = total, seconds*1000
+		}
+		md := s.playlistMetadataFromSummary(ctx, pl, typ, card.Count, card.Duration)
+		st, present := states[pl.Key]
+		applyPlaylistListingWatch(&md, pl, st, present)
+		items = append(items, md)
+	}
+	return items, cards, more, true
+}
+
 func (s *Server) sectionPlaylistsHub(ctx context.Context, pr *Request, section, count int) (model.Hub, bool) {
-	h := readHomeRow(ctx, func(ctx context.Context) model.Hub {
-		h, _ := s.readSectionPlaylistsHub(ctx, pr, section, count)
-		return h
-	})
-	return h, h.Size > 0
+	return s.readSectionPlaylistsHub(ctx, pr, section, count)
 }
 
 func (s *Server) readSectionPlaylistsHub(ctx context.Context, pr *Request, section, count int) (model.Hub, bool) {
@@ -201,30 +258,37 @@ func (s *Server) readSectionPlaylistsHub(ctx context.Context, pr *Request, secti
 	if pr.User == nil || s.playlists() == nil {
 		return h, false
 	}
-	pls, err := s.playlists().List(ctx, pr.User.ID)
-	if err != nil {
-		return h, false
-	}
-	var keys []frontend.RatingKey
-	for i := range pls {
-		if pls[i].UserID == pr.User.ID {
-			keys = append(keys, pls[i].Items...)
+	sec, _ := s.sectionByIDCtx(ctx, section)
+	sec.ID = section
+	if items, _, more, indexed := s.homePlaylistCards(ctx, pr, sec, count); indexed {
+		h.Metadata, h.More = items, more
+	} else {
+		pls, err := s.playlists().List(ctx, pr.User.ID)
+		if err != nil {
+			responseexpiry.Note(ctx, s.now())
+			return h, false
 		}
-	}
-	entrySecs := s.keySections(withPreferredSections(ctx, section), keys)
-	for _, pl := range pls {
-		if pl.UserID != pr.User.ID {
-			continue
+		var keys []frontend.RatingKey
+		for i := range pls {
+			if pls[i].UserID == pr.User.ID {
+				keys = append(keys, pls[i].Items...)
+			}
 		}
-		if !s.playlistInSection(&pl, strconv.Itoa(section), entrySecs) {
-			continue
+		entrySecs := s.keySections(withPreferredSections(ctx, section), keys)
+		for _, pl := range pls {
+			if pl.UserID != pr.User.ID {
+				continue
+			}
+			if !s.playlistInSection(&pl, strconv.Itoa(section), entrySecs) {
+				continue
+			}
+			h.Metadata = append(h.Metadata, s.playlistListingMetadata(ctx, &pl))
 		}
-		h.Metadata = append(h.Metadata, s.playlistListingMetadata(ctx, &pl))
-	}
-	sort.SliceStable(h.Metadata, func(i, j int) bool { return h.Metadata[i].LastViewedAt > h.Metadata[j].LastViewedAt })
-	h.More = len(h.Metadata) > count
-	if h.More {
-		h.Metadata = h.Metadata[:count]
+		sort.SliceStable(h.Metadata, func(i, j int) bool { return h.Metadata[i].LastViewedAt > h.Metadata[j].LastViewedAt })
+		h.More = len(h.Metadata) > count
+		if h.More {
+			h.Metadata = h.Metadata[:count]
+		}
 	}
 	h.Size = len(h.Metadata)
 	hubKeys := make([]string, 0, h.Size)

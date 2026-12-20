@@ -1002,3 +1002,25 @@ func beginDispatchIdentityFirst(t *testing.T, half string) {
 		t.Fatalf("%d rows", rows)
 	}
 }
+
+func TestRouteIndexAfterListening(t *testing.T) {
+	for _, m := range store.MigrationScripts(map[string]int{"keep": 3}) {
+		if m.Component != "keep" || m.Version != 5 {
+			continue
+		}
+		for _, tc := range []struct {
+			name       string
+			statements []string
+			deferred   bool
+		}{
+			{"sqlite", m.Statements, m.IndexOnly},
+			{"postgres", m.Postgres, m.PostgresDeferred},
+		} {
+			if !tc.deferred || len(tc.statements) != 1 || !strings.Contains(tc.statements[0], "CREATE INDEX keep_routes_by_item ") {
+				t.Errorf("%s: want only the deferred route index, got %v (deferred %t)", tc.name, tc.statements, tc.deferred)
+			}
+		}
+		return
+	}
+	t.Fatal("missing keep/5 route index")
+}

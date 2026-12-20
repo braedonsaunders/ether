@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"net/netip"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strconv"
@@ -40,9 +39,6 @@ const (
 	maxTrackedIPsPerViewer    = 32
 	maxTrackedPreviousIPs     = 5
 	maxTrackedSeenDevices     = 4096
-	diskLowPercentThreshold   = 95.0
-	diskLowRecoverPercent     = 90.0
-	diskLowMinFreeBytes       = 512 * 1024 * 1024 // 512 MiB
 )
 
 // systemEventHooks owns stateful instrumentation trackers for the library,
@@ -60,9 +56,10 @@ type systemEventHooks struct {
 	reachMu     sync.Mutex
 	reachStates map[string]string
 
-	diskMu   sync.Mutex
-	diskLow  map[string]bool
-	diskFunc func(string) (int64, int64, error)
+	diskMu        sync.Mutex
+	diskLow       map[string]bool
+	diskProtected map[string]bool
+	diskFunc      func(string) (int64, int64, error)
 
 	dbMu          sync.Mutex
 	dbDown        bool
@@ -95,6 +92,7 @@ func (a *App) ensureSystemEvents() *systemEventHooks {
 		seenDevices:    make(map[string]struct{}),
 		reachStates:    make(map[string]string),
 		diskLow:        make(map[string]bool),
+		diskProtected:  make(map[string]bool),
 		diskFunc:       datafs.Usage,
 		clusterMembers: make(map[string]cluster.Node),
 	}
@@ -109,7 +107,22 @@ func (a *App) ensureSystemEvents() *systemEventHooks {
 // wireSystemEvents connects process-wide callbacks across library, viewer,
 // auth, backup, cluster, and system components onto a.eventBus.
 func (a *App) wireSystemEvents() {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	if a.catalog != nil {
+		a.catalog.SetOnViewerRulesWrite(a.publishViewerPluginShelfAdmission)
+	}
+	if a.users != nil {
+		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
+	}
+	if a.safety != nil {
+		a.safety.SetOnPut(a.onSafetyPolicyUpdated)
+	}
+	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
+		a.pluginsRT.pluginitems.SetOnSyncEvent(a.onPluginItemsSyncEvent)
+	}
+	if a.eventBus == nil {
 		return
 	}
 	a.ensureSystemEvents()
@@ -117,20 +130,11 @@ func (a *App) wireSystemEvents() {
 	a.wireAuditLog()
 	a.wireProblems()
 
-	if a.users != nil {
-		a.users.SetOnViewerEvent(a.onAuthViewerEvent)
-	}
-	if a.safety != nil {
-		a.safety.SetOnPut(a.onSafetyPolicyUpdated)
-	}
 	if a.backups != nil {
 		a.backups.SetOnEvent(a.onBackupEvent)
 	}
 	if a.stats != nil && a.stats.Dashboard() != nil {
 		a.stats.Dashboard().SetOnDeviceRegistered(a.onStatsDeviceRegistered)
-	}
-	if a.pluginsRT != nil && a.pluginsRT.pluginitems != nil {
-		a.pluginsRT.pluginitems.SetOnSyncEvent(a.onPluginItemsSyncEvent)
 	}
 	if a.state != nil {
 		a.closers = append(a.closers, a.state.Subscribe(a.onStateEvent))
@@ -323,7 +327,13 @@ func (a *App) onCatalogSyncEvent(ev catalog.SyncEvent) {
 }
 
 func (a *App) onPluginItemsSyncEvent(ev pluginitems.SyncEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	if ev.Phase == "completed" && ev.LibraryID > 0 {
+		a.publishPluginShelfAdmissionOnSync(context.Background(), core.LibraryID(ev.LibraryID))
+	}
+	if a.eventBus == nil {
 		return
 	}
 	libID := ""
@@ -360,6 +370,9 @@ func (a *App) onPluginItemsSyncEvent(ev pluginitems.SyncEvent) {
 			Trigger:     trigger,
 		}, events.WithSource("pluginitems"))
 	case "completed":
+		if a.personalize != nil && ev.Added+ev.Updated+ev.Removed > 0 {
+			a.personalize.LibraryChanged()
+		}
 		a.publishEvent(events.EventLibrarySyncCompleted, events.LibrarySyncCompletedPayload{
 			LibraryID:   libID,
 			LibraryName: libName,
@@ -579,7 +592,19 @@ func (a *App) onFavoriteEpisodeAired(eps []notify.DetectedEpisode) {
 // --- Viewer & Auth domain emitters ---
 
 func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	switch ev.Kind {
+	case "joined", "access_changed", "share_rules_changed":
+		a.publishViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
+	case "deactivated":
+		a.removeViewerPluginShelfAdmission(context.Background(), ev.ViewerID)
+	case "merged":
+		a.removeViewerPluginShelfAdmission(context.Background(), ev.FromViewerID)
+		a.publishViewerPluginShelfAdmission(context.Background(), ev.IntoViewerID)
+	}
+	if a.eventBus == nil {
 		return
 	}
 	switch ev.Kind {
@@ -641,7 +666,11 @@ func (a *App) onAuthViewerEvent(ev auth.ViewerEvent) {
 }
 
 func (a *App) onSafetyPolicyUpdated(userID int64, p safety.Policy) {
-	if a == nil || a.eventBus == nil {
+	if a == nil {
+		return
+	}
+	a.publishViewerPluginShelfAdmission(context.Background(), userID)
+	if a.eventBus == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1623,81 +1652,6 @@ func (a *App) onBackupEvent(ev backup.BackupEvent) {
 		Destination: ev.Destination,
 		Encrypted:   ev.Encrypted,
 	}, events.WithSource("backup"))
-}
-
-func (a *App) checkDiskSpace() {
-	if a == nil || a.eventBus == nil {
-		return
-	}
-	h := a.ensureSystemEvents()
-	if h == nil || h.diskFunc == nil {
-		return
-	}
-	type volumeCheck struct {
-		name string
-		path string
-	}
-	var checks []volumeCheck
-	if a.opts.DataDir != "" {
-		checks = append(checks, volumeCheck{name: "data", path: a.opts.DataDir})
-	}
-	if a.cfg != nil {
-		cacheDir := a.cfg.Read().EffectiveCache().Dir
-		if cacheDir == "" && a.opts.DataDir != "" {
-			cacheDir = filepath.Join(a.opts.DataDir, "cache")
-		}
-		if cacheDir != "" && cacheDir != a.opts.DataDir {
-			checks = append(checks, volumeCheck{name: "cache", path: cacheDir})
-		}
-	}
-	for _, vc := range checks {
-		total, free, err := h.diskFunc(vc.path)
-		if err != nil || total <= 0 {
-			continue
-		}
-		a.evaluateDiskVolume(vc.name, vc.path, total, free)
-	}
-}
-
-func (a *App) evaluateDiskVolume(volume, path string, totalBytes, freeBytes int64) {
-	if a == nil || a.eventBus == nil || totalBytes <= 0 {
-		return
-	}
-	h := a.ensureSystemEvents()
-	if h == nil {
-		return
-	}
-	if freeBytes < 0 {
-		freeBytes = 0
-	}
-	if freeBytes > totalBytes {
-		freeBytes = totalBytes
-	}
-	percentUsed := float64(totalBytes-freeBytes) / float64(totalBytes) * 100.0
-	isLow := percentUsed >= diskLowPercentThreshold || freeBytes < diskLowMinFreeBytes
-	recovered := percentUsed < diskLowRecoverPercent && freeBytes >= diskLowMinFreeBytes*2
-
-	h.diskMu.Lock()
-	wasLow := h.diskLow[volume]
-	if isLow {
-		h.diskLow[volume] = true
-	} else if recovered {
-		h.diskLow[volume] = false
-	}
-	h.diskMu.Unlock()
-
-	if isLow && !wasLow {
-		a.publishEvent(events.EventSystemDiskLow, events.SystemDiskLowPayload{
-			Volume:      volume,
-			Path:        path,
-			FreeBytes:   freeBytes,
-			TotalBytes:  totalBytes,
-			PercentUsed: percentUsed,
-		}, events.WithSource("disk"))
-		a.observeSystemHealth("disk:"+volume, "degraded", "available disk space below threshold")
-	} else if recovered && wasLow {
-		a.observeSystemHealth("disk:"+volume, "ok", "disk space recovered")
-	}
 }
 
 func (a *App) emitDigestScheduled(period string, windowStart, windowEnd time.Time, totalPlays, uniqueViewers int) {

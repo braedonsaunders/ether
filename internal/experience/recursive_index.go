@@ -352,6 +352,11 @@ func (s *Service) indexedParentEpisodes(ctx context.Context, v *core.User, paren
 		// before paging. Library-wide requests stay on the bounded index.
 		return core.Page{}, false, nil
 	}
+	if core.CompleteEpisodeList(ctx, parent.Key) && parent.ManualType == "" && s.d.StoredEpisodes.ShowReady != nil {
+		if ready, err := s.d.StoredEpisodes.ShowReady(ctx, parent.Key); !ready || err != nil {
+			return core.Page{}, false, err
+		}
+	}
 	if q.Sort == core.SortEpisodeSequence {
 		if s.d.StoredEpisodes.Customized == nil {
 			return core.Page{}, false, nil

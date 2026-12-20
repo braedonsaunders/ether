@@ -245,7 +245,7 @@ func (s *Server) serveItemImage(w http.ResponseWriter, r *http.Request, key fron
 		}
 		pluginTitle = title
 		musicCover = s.isMusicCover(r.Context(), title, element)
-		if musicCover {
+		if musicCover || (element == "art" || element == "background") && s.isMusicCover(r.Context(), title, "thumb") {
 			r = r.WithContext(context.WithValue(r.Context(), musicCoverPhotoKey{}, true))
 		}
 	}
@@ -693,6 +693,19 @@ func (s *Server) handlePersonImage(w http.ResponseWriter, r *http.Request) {
 var personImageRe = regexp.MustCompile(`^/library/metadata/(\d+)/person/(actor|director|writer|producer)/([A-Za-z0-9_-]+)$`)
 
 var metadataImageRe = regexp.MustCompile(`^/library/(?:metadata|collections)/(\d+)/(thumb|art|poster|banner|clearLogo|logo|background|composite|squareArt)(?:/([A-Za-z0-9_-]+))?$`)
+
+func pluginMetadataImagePath(path string) bool {
+	if !strings.HasPrefix(path, "/library/metadata/") {
+		return false
+	}
+	m := metadataImageRe.FindStringSubmatch(path)
+	if m == nil {
+		return false
+	}
+	key, err := frontend.ParseRatingKey(m[1])
+	return err == nil && key.IsPluginKey()
+}
+
 var playlistImageRe = regexp.MustCompile(`^/playlists/(\d+)/(composite|thumb|art|background|poster|squareArt)(?:/([A-Za-z0-9_-]+))?$`)
 var discoveryImageRe = regexp.MustCompile(`^/library/metadata/(\d+)/discoveryPoster/[^/]+$`)
 var partIndexFrameRe = regexp.MustCompile(`^/library/parts/(\d+)/indexes/([^/]+)/(\d+)$`)
@@ -776,7 +789,10 @@ func (s *Server) handlePhotoTranscode(w http.ResponseWriter, r *http.Request) {
 	// viewer; never dial that hostname or use credentials from the nested URL.
 	androidLocal := plexAndroidClient(FromContext(r.Context())) && (u.Scheme == "http" || u.Scheme == "https") &&
 		(metadataImageRe.MatchString(u.Path) || discoveryImageRe.MatchString(u.Path) || personImageRe.MatchString(u.Path) || playlistImageRe.MatchString(u.Path) || liveChannelLogoRe.MatchString(u.Path))
-	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal {
+	// Plexamp and iOS can also keep plugin artwork URLs across connection
+	// changes. Only resolve a recognized plugin key, under the current viewer.
+	pluginLocal := httpURL && u.User == nil && pluginMetadataImagePath(u.Path)
+	if !u.IsAbs() || s.isSelfHost(r, u.Scheme, u.Host) || androidLocal || pluginLocal {
 		path := u.Path
 		if m := liveChannelLogoRe.FindStringSubmatch(path); m != nil {
 			s.serveLiveLogo(w, r, m[1], true)

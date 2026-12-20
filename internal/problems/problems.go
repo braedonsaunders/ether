@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 )
 
@@ -80,7 +81,8 @@ type Affected struct {
 
 // Summary is one row of the Problems list.
 type Summary struct {
-	ID string `json:"id"`
+	Client *diagnostics.ClientCaptureInfo `json:"client,omitempty"`
+	ID     string                         `json:"id"`
 	// Ref is the short reference the console shows ("P-12"). It never
 	// reaches a player.
 	Ref      string `json:"ref,omitempty"`
@@ -248,6 +250,7 @@ type Service struct {
 	mutes        map[string]bool
 	pending      map[string]pendingSignals
 	playFailures map[string]Occurrence
+	sourceHealth map[string]record
 	focus        map[string]focusState
 
 	badge   atomic.Pointer[Badge]

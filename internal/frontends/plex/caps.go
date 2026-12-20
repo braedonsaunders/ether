@@ -881,24 +881,21 @@ func streamingAudioTarget(extra, protocol string) []string {
 	return codecs
 }
 
-// applyDASHAACChannelLimit preserves the stereo AAC output contract of the
-// captured Plex Web and Samsung DASH profiles when they leave channels
-// unspecified. Their codec lists alone do not advertise multichannel AAC.
-func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
+func profileAudioChannelLimit(extra, protocol, codec string) int {
 	channels := 0
-	for _, d := range ParseProfileExtra(pr.ProfileExtra) {
+	for _, d := range ParseProfileExtra(extra) {
 		a := d.Args
 		if d.Verb != "add-limitation" || a["scope"] != "videoAudioCodec" ||
 			!strings.EqualFold(a["type"], "upperBound") || a["name"] != "audio.channels" {
 			continue
 		}
-		if protocol := a["protocol"]; protocol != "" && protocol != "*" && !strings.EqualFold(protocol, frontend.ProtocolDASH) {
+		if target := a["protocol"]; target != "" && target != "*" && !strings.EqualFold(target, protocol) {
 			continue
 		}
 		if context := a["context"]; context != "" && context != "all" && context != "streaming" {
 			continue
 		}
-		if name := a["scopeName"]; name != "" && name != "*" && !slices.Contains(splitList(name), "aac") {
+		if name := a["scopeName"]; name != "" && name != "*" && !slices.Contains(splitList(name), codec) {
 			continue
 		}
 		if n, err := strconv.Atoi(limitationValue(a)); err == nil && n > 0 && n <= 32 &&
@@ -906,7 +903,14 @@ func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
 			channels = n
 		}
 	}
-	if channels > 0 {
+	return channels
+}
+
+// applyDASHAACChannelLimit preserves the stereo AAC output contract of the
+// captured Plex Web and Samsung DASH profiles when they leave channels
+// unspecified. Their codec lists alone do not advertise multichannel AAC.
+func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
+	if channels := profileAudioChannelLimit(pr.ProfileExtra, frontend.ProtocolDASH, "aac"); channels > 0 {
 		c.TranscodeAACMaxChannels = channels
 		return
 	}

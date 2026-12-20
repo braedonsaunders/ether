@@ -150,7 +150,7 @@ func TestPluginPageGate(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newLevelFake()
 			s := newGateService(t, f)
-			page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, tc.q, nil)
+			page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, tc.q)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -175,7 +175,7 @@ func TestPluginPageGate(t *testing.T) {
 				next := tc.q
 				next.Offset += tc.q.Limit
 				before := f.calls
-				if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, next, nil); err != nil {
+				if _, err := s.readPluginLibraryItems(context.Background(), viewer, lib, next); err != nil {
 					t.Fatal(err)
 				}
 				if f.calls-before != 1 {
@@ -188,7 +188,7 @@ func TestPluginPageGate(t *testing.T) {
 	t.Run("artist level still walks and hides the hidden artist", func(t *testing.T) {
 		f := newLevelFake()
 		s := newGateService(t, f)
-		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, frontend.ItemQuery{Limit: 50}, nil)
+		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, frontend.ItemQuery{Limit: 50})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -231,7 +231,7 @@ func TestPluginPageGateWithoutTypeCapability(t *testing.T) {
 	if _, ok := s.pluginBrowseQuery(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200}); ok {
 		t.Fatal("album query without type capability must keep the walk")
 	}
-	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200}, nil)
+	page, err := s.readPluginLibraryItems(context.Background(), &core.User{ID: 5}, lib, frontend.ItemQuery{Level: "album", Limit: 200})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,7 +278,7 @@ func TestMediaBrowserPluginPageKeepsExactProjectedCount(t *testing.T) {
 		s.d.PluginLibraries = libraries
 		s.d.PluginBrowsePolicyEpoch = func(context.Context, *core.User, core.LibraryID) (string, error) { return "policy", nil }
 		q := frontend.ItemQuery{MediaBrowserTypes: true, Level: "album", Sort: sort, Offset: 10, Limit: 25}
-		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil)
+		page, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -291,13 +291,13 @@ func TestMediaBrowserPluginPageKeepsExactProjectedCount(t *testing.T) {
 		}
 		calls := f.calls
 		q.Offset += q.Limit
-		next, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil)
+		next, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
 		if err != nil || next.Total != page.Total || !next.TotalExact || f.calls != calls+1 {
 			t.Fatalf("sort %q: cached total=%d exact=%v calls=%d error=%v", sort, next.Total, next.TotalExact, f.calls-calls, err)
 		}
 		libraries.revision++
 		f.levels["album"] = f.levels["album"][:900]
-		updated, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q, nil)
+		updated, err := s.readPluginLibraryItems(context.Background(), viewer, lib, q)
 		if err != nil || updated.Total != 900 || !updated.TotalExact {
 			t.Fatalf("sort %q: refreshed total=%d exact=%v error=%v", sort, updated.Total, updated.TotalExact, err)
 		}

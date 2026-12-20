@@ -50,8 +50,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           SHA: ${{ github.sha }}
+          # Owner-approved override for one exact commit: set the repository
+          # variable RELEASE_CI_OVERRIDE_SHA to the full release SHA. The
+          # release-publish approval still gates publication.
+          OVERRIDE_SHA: ${{ vars.RELEASE_CI_OVERRIDE_SHA }}
         run: |
           set -eu
+          if [ -n "$OVERRIDE_SHA" ] && [ "$OVERRIDE_SHA" = "$SHA" ]; then
+            echo "::warning::CI requirement overridden by the owner for $SHA"
+            exit 0
+          fi
           run=""
           # A rerun or another branch can be newer than an existing green push.
           run=$(gh run list --repo "$REPO" --workflow ci.yml --commit "$SHA" --event push --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')

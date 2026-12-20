@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
 )
 
 // pluginFixtureLibraryID is the seeded plugin library's id. It is far above
@@ -17,11 +20,6 @@ import (
 // is a normal library everywhere.
 const pluginFixtureLibraryID = 100
 
-// pluginFixturePluginID and pluginFixtureKindKey name the seeded plugin kind.
-// No plugin record is installed: the library is browsable through the console
-// and the plugin item store, which is what the browse bounds measure. A
-// frontend only publishes it once a real plugin installs the same (plugin,
-// kind), which the synthetic fixture deliberately does not do.
 const (
 	pluginFixturePluginID = "community.example.perf"
 	pluginFixtureKindKey  = "clip"
@@ -38,13 +36,43 @@ func pluginFixtureDecl() plugins.MediaKindMeta {
 		Levels:  []plugins.KindLevel{{Key: "clip", Label: "Clip", Playable: true}},
 		Fields: []plugins.KindField{
 			{Key: "genre", Type: "string", Label: "Genre", Indexed: true},
+			{Key: "length", Type: "int", Label: "Length", Indexed: true},
 		},
-		Browse: plugins.KindBrowseDecl{Sorts: []string{"title", "year"}, Facets: []string{"genre"}, Search: true},
+		Browse: plugins.KindBrowseDecl{Sorts: []string{"title", "year", "rating", "released"}, Facets: []string{"length", "genre"}, Search: true},
 		Sync:   plugins.KindSyncDecl{Mode: plugins.KindSyncPull},
 	}
+	decl.Present.Plex = &core.PlexPresentation{Base: "movie"}
 	decl.Present.MediaBrowser = &core.MediaBrowserPresentation{CollectionType: "movies"}
 	decl.Present.Stremio = &core.StremioPresentation{Type: "movie"}
 	return decl
+}
+
+// PublishPluginShelfFixture makes the existing plugin fixture visible to
+// frontends during the scaling gate, without a plugin process or sync call.
+func PublishPluginShelfFixture(ctx context.Context, catalog *adapters.KindCatalog, root string) (core.Library, error) {
+	return catalog.RegisterHostKind(ctx, adapters.HostKind{
+		PluginID: pluginFixturePluginID,
+		Kind:     pluginFixtureDecl(),
+		Root:     func() string { return root },
+		Resolve: func(context.Context, core.KindItem) ([]core.PlayableSource, error) {
+			return nil, core.ErrSourceUnavailable
+		},
+	})
+}
+
+func fixtureShelfRating(i, size int) int {
+	// Place the eligible rating bands at the far end of Added and Title rows.
+	if i >= size-max(1, size/125) {
+		return int(contentrating.Parental)
+	}
+	return int(contentrating.Mature)
+}
+
+func fixtureShelfStudio(i int) string {
+	if i%5 == 0 {
+		return "Fixture restricted cut"
+	}
+	return "Fixture original cut"
 }
 
 // seedPluginLibrary writes one plugin library with n flat, playable items and
@@ -96,9 +124,17 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 	}
 
 	if !live {
+		// Build ordered menu and browse indexes over the completed source set
+		// instead of maintaining each one on every synthetic insert.
+		var reindexItems, resume func() error
+		reindexItems, err = setAsideIndexes(ctx, db, "plugin_items")
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, reindexItems()) }()
 		// Keep every other plugin trigger active. The numeric projection
 		// and its secondary indexes can be built after the source load.
-		resume, err := suspendMatchingTriggers(ctx, db, "name", []string{
+		resume, err = suspendMatchingTriggers(ctx, db, "name", []string{
 			"plugin_facet_number_item_insert", "plugin_facet_number_field_insert",
 		})
 		if err != nil {
@@ -106,7 +142,8 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 		}
 		defer func() { err = errors.Join(err, resume()) }()
 		if !postgresStaging {
-			reindex, err := setAsideIndexes(ctx, db, "plugin_facet_number_member", "plugin_facet_number_count")
+			var reindex func() error
+			reindex, err = setAsideIndexes(ctx, db, "plugin_facet_number_member", "plugin_facet_number_count")
 			if err != nil {
 				return err
 			}
@@ -121,9 +158,11 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 		}
 	}()
 	const columns = `item_ref, seq, plugin_id, kind_key, library_id, external_id,
-		level, title, sort_title, year, rating, playable, added_at, updated_at, seen_at`
+		level, title, sort_title, year, rating, playable, added_at, updated_at, seen_at, released, fields, rating_level, track_order`
 
 	titles := []string{"Field Clip", "Harbour Clip", "Signal Clip", "Winter Clip", "Glass Clip", "Echo Clip", "Stone Clip", "Iron Clip", "Paper Clip", "Ocean Clip"}
+	genres := []string{"Adventure", "Comedy", "Documentary", "Drama", "History", "Mystery", "Science Fiction", "Thriller"}
+	trackOrder := pluginitems.TrackOrderKey(core.KindItem{}, "")
 	for i := 0; i < n; i++ {
 		seq := int64(i + 1)
 		extID := fmt.Sprintf("clip-%07d", i)
@@ -132,8 +171,12 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 		sortTitle := fmt.Sprintf("%s %07d", titles[i%len(titles)], i)
 		year := 1970 + (i % 55)
 		rating := float64((i % 100)) / 10
+		released := now - int64(i%365)*86400
+		if i < n/2 || i >= n-max(1, n/125) && i%2 == 0 {
+			released = 0
+		}
 		if err := g.insert("plugin_items", columns, ref, seq, pluginFixturePluginID, pluginFixtureKindKey, pluginFixtureLibraryID, extID,
-			"clip", title, sortTitle, year, rating, 1, now, now, now); err != nil {
+			"clip", title, sortTitle, year, rating, 1, now, now, now, released, fmt.Sprintf(`{"genre":%q,"studio":%q}`, genres[i%len(genres)], fixtureShelfStudio(i)), fixtureShelfRating(i, n), trackOrder); err != nil {
 			return fmt.Errorf("seed plugin item %d: %w", i, err)
 		}
 	}
@@ -145,6 +188,41 @@ VALUES(?, ?, ?, ?, ?, 1)`,
 		return err
 	}
 	defer tx.Rollback()
+	var buckets strings.Builder
+	buckets.WriteString("CASE ((seq-1)%8)")
+	for i, genre := range genres {
+		fmt.Fprintf(&buckets, " WHEN %d THEN '%s'", i, genre)
+	}
+	buckets.WriteString(" END")
+	genre := buckets.String()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_fields(item_ref,field,v_text,v_fold)
+		SELECT item_ref,'genre',`+genre+`,lower(`+genre+`) FROM plugin_items WHERE library_id=?`, pluginFixtureLibraryID); err != nil {
+		return fmt.Errorf("seed plugin shelf facets: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_fields(item_ref,field,v_int)
+		SELECT item_ref,'length',seq%125+1 FROM plugin_items WHERE library_id=? AND seq>?`,
+		pluginFixtureLibraryID, max(0, n-4000)); err != nil {
+		return fmt.Errorf("seed plugin numeric facet: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_owner_tags(key,tag)
+		SELECT ?+seq,'featured clips' FROM plugin_items WHERE library_id=? AND seq>?
+		ON CONFLICT DO NOTHING`, core.PluginKeyOffset, pluginFixtureLibraryID, n-max(1, n/125)); err != nil {
+		return fmt.Errorf("seed plugin share labels: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO plugin_item_field_tally(library_id,level,field,v_text,v_lower,v_fold,cnt,rep_ref)
+SELECT i.library_id,levels.level,f.field,f.v_text,lower(f.v_text),lower(f.v_text),COUNT(*),MIN(i.item_ref)
+FROM plugin_item_fields f JOIN plugin_items i ON i.item_ref=f.item_ref
+CROSS JOIN (SELECT 'clip' AS level UNION ALL SELECT '') levels
+WHERE i.library_id=?
+GROUP BY i.library_id,levels.level,f.field,f.v_text
+ON CONFLICT DO NOTHING`, pluginFixtureLibraryID); err != nil {
+		return fmt.Errorf("seed plugin shelf facet tallies: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_item_art(item_ref,role,url,width,height)
+		SELECT item_ref,'poster','https://fixture.invalid/field-clip.jpg',400,600 FROM plugin_items WHERE library_id=?`, pluginFixtureLibraryID); err != nil {
+		return fmt.Errorf("seed plugin shelf artwork: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE plugin_items_seq SET next = ? WHERE id = 1`, n+1); err != nil {
 		return err
 	}

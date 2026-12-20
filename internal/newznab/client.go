@@ -2174,7 +2174,7 @@ func (c *Client) Search(ctx context.Context, req core.SearchRequest) ([]core.Rel
 	if req.Category != "" && strings.TrimSpace(req.Title) == "" && (!cfg.UsesBackend() || req.Lookup == nil) {
 		return c.cachedCategoryListing(ctx, cats)
 	}
-	speculative := core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx)
+	speculative := core.SpeculativeIndexerWork(ctx) && !core.CompleteDetailSearch(ctx) || core.IsBackgroundCheck(ctx)
 	cacheOnly := core.CachedIndexerSearch(ctx)
 	if req.Fresh && !cacheOnly {
 		ctx = context.WithValue(ctx, freshSearchKey{}, true)

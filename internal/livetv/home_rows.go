@@ -24,7 +24,10 @@ type homeAiring struct {
 // Membership is rechecked against the current airing and viewer policy.
 func (s *Service) HomeLiveRows(ctx context.Context, u *core.User, now, until time.Time, limit int, kinds ...string) (map[string]HomeLiveRow, error) {
 	limit = min(max(limit, 1), homeChannelLimit)
-	snapshot := s.appAvailabilityFor(ctx, u)
+	snapshot, err := s.homeAvailability(ctx, u)
+	if err != nil {
+		return nil, err
+	}
 	wanted := func(kind string) bool { return len(kinds) == 0 || slices.Contains(kinds, kind) }
 	wantTrending := wanted(core.LiveHomeTrending) || !snapshot.liveHistory && wanted(core.LiveHomeForYou)
 	include := func(kind string) bool {

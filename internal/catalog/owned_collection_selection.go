@@ -18,6 +18,8 @@ type OwnedCollectionSelection struct {
 	base, witness string
 	args          []any
 	scoped        bool
+	now, owner    int64
+	typ           core.MediaType
 }
 
 func (s *OwnedCollectionSelection) order(ctx context.Context) string {
@@ -47,15 +49,21 @@ func newOwnedCollectionSelection(db *sql.DB, now time.Time, owner int64, typ cor
 		SELECT 1 FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
 		WHERE cm.spec_id=s.id AND t.adult=0 AND ` + collectionMemberReleasedSQL + ` LIMIT 1 OFFSET 0
 	)`
-	args := []any{owner, typ, typ, now.Unix(), now.Unix()}
+	args := []any{owner, typ, typ, now.Unix()}
+	if scope == "" {
+		witness = `EXISTS(SELECT 1 FROM collections_release_projection p WHERE p.id=s.id AND p.release_at<=?)`
+	} else {
+		args = append(args, now.Unix())
+	}
 	if scope != "" {
 		witness += ` AND EXISTS (
 			SELECT 1 FROM collections_members cm JOIN catalog_titles t ON t.key=cm.key
 			WHERE cm.spec_id=s.id AND cm.shared=1 AND (` + scope + `) LIMIT 1 OFFSET 0
 		)`
 		args = append(args, scopeArgs...)
+		witness += ")"
 	}
-	return &OwnedCollectionSelection{db: db, base: base, witness: witness + ")", args: args, scoped: scope != ""}
+	return &OwnedCollectionSelection{db: db, base: base, witness: witness, args: args, scoped: scope != "", now: now.Unix(), owner: owner, typ: typ}
 }
 
 func (s *OwnedCollectionSelection) ExceptionIDs(ctx context.Context) ([]int64, error) {
@@ -83,8 +91,27 @@ func (s *OwnedCollectionSelection) Page(ctx context.Context, visibleExceptions [
 	}
 	where += ")"
 	var total int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+where, s.args...).Scan(&total); err != nil {
-		return nil, 0, err
+	if s.scoped {
+		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*)`+where, s.args...).Scan(&total); err != nil {
+			return nil, 0, err
+		}
+	} else {
+		typ, mixed := s.typ, core.MediaType("mixed")
+		if typ == "" {
+			typ, mixed = "*", "*"
+		}
+		// Exception IDs are selected from outside the ordinary witness.
+		// Their serving-time visibility was already established by the caller.
+		err := s.db.QueryRowContext(ctx, `WITH owners(id) AS (SELECT CAST(0 AS BIGINT) UNION SELECT CAST(? AS BIGINT)),
+			types(kind) AS (SELECT CAST(? AS TEXT) UNION SELECT CAST(? AS TEXT))
+			SELECT COALESCE(SUM((SELECT total FROM collections_release_totals r
+			WHERE r.owner_user_id=owners.id AND r.browse_type=types.kind AND r.release_at<=?
+			ORDER BY r.release_at DESC LIMIT 1)),0)
+			FROM owners CROSS JOIN types`, s.owner, typ, mixed, s.now).Scan(&total)
+		if err != nil {
+			return nil, 0, err
+		}
+		total += len(visibleExceptions)
 	}
 	if limit <= 0 || offset >= total {
 		return nil, total, nil

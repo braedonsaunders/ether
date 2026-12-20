@@ -149,7 +149,7 @@ func (c *Catalog) recentShowKeys(ctx context.Context, now int64, exclude []core.
 	// the first episode key at the latest date, as in the original feed.
 	query := `WITH recent AS MATERIALIZED (
  SELECT e.show_key, e.released_ts, e.key FROM catalog_titles e` + c.indexedBy("catalog_titles_episode_release") + `
- WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+ WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.show_key<>0 AND e.released_ts<=?
  AND EXISTS (SELECT 1 FROM catalog_titles s WHERE s.key=e.show_key AND s.browsable=1 AND s.adult=0` + showGate + ` LIMIT 1 OFFSET 0)
  ` + hidden + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT ?
 ), grouped AS (
@@ -229,7 +229,7 @@ func (c *Catalog) LatestGroupedBrowse(ctx context.Context, f core.Filter, limit 
 		args = append(args, f.HiddenEpisodeSeq, f.HiddenEpisodeSeq)
 	}
 	query := `SELECT e.show_key,e.released_ts FROM catalog_titles e` + c.indexedBy("catalog_titles_episode_release") + `
- WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+ WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.show_key<>0 AND e.released_ts<=?
  AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=e.show_key AND ` + strings.Join(conditions, " AND ") + ` LIMIT 1 OFFSET 0)
  AND e.key=(SELECT x.key FROM catalog_titles x` + c.indexedBy("catalog_latest_show_episode") + `
  WHERE x.show_key=e.show_key AND ` + leaf + ` ORDER BY x.released_ts DESC,x.key ASC LIMIT 1)

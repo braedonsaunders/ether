@@ -12,10 +12,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
-// pluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
+// PluginPeopleTitleSearchScore is the relevance score assigned to plugin titles
 // matched via cast member/people search so exact, prefix, and token title matches
 // always rank ahead of cast member-only matches.
-const pluginPeopleTitleSearchScore = 0.60
+const PluginPeopleTitleSearchScore = 0.60
 
 // PluginPersonMatch is one person matched in a plugin library along with their
 // role counts and visible credited titles.
@@ -142,7 +142,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		for _, m := range matches {
 			candidates = append(candidates, m.Titles...)
 		}
-		visible, err := s.filterPluginTitles(ctx, v, mergeRankedSearchTitles(candidates), subQ)
+		visible, err := s.filterPluginTitles(ctx, v, mergeRankedSearchTitles(ctx, candidates), subQ)
 		if err != nil {
 			if ctx.Err() != nil {
 				break
@@ -172,7 +172,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 				if matched {
 					// A full-name match ranks the person's titles like a
 					// catalogue person match: right after exact titles.
-					floor := pluginPeopleTitleSearchScore
+					floor := PluginPeopleTitleSearchScore
 					if strings.Join(peopleFoldedWords(m.Name), " ") == exactFolded {
 						floor = PersonMatchScore
 					}
@@ -185,7 +185,7 @@ func (s *Service) searchPluginPeopleInLibraries(ctx context.Context, v *core.Use
 		}
 	}
 
-	titles = mergeRankedSearchTitles(titles)
+	titles = mergeRankedSearchTitles(ctx, titles)
 	if len(byID) == 0 {
 		return nil, titles, nil
 	}

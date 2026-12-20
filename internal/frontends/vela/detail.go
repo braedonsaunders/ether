@@ -60,6 +60,10 @@ func mediaSummary(d frontend.ItemDetail) object {
 				video = append(video, entry)
 			}
 		case "audio":
+			entry["index"] = s.Index
+			if s.Title != "" {
+				entry["title"] = s.Title
+			}
 			if s.Channels > 0 {
 				entry["channels"] = s.Channels
 			}

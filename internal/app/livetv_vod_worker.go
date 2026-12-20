@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -106,7 +105,6 @@ func (a *App) openPlacedVOD(r *http.Request, provider string) (*http.Response, b
 	if err != nil {
 		return nil, true, err
 	}
-	tr.ResponseHeaderTimeout(20 * time.Second)
 	raw, err := json.Marshal(placedVODMedia{provider, r.URL.String(), core.IndexerPurpose(r.Context())})
 	if err != nil || len(raw) > 16<<10 {
 		return nil, true, core.ErrNotAvailable

@@ -114,6 +114,18 @@ func CacheHintSearchPurpose(ctx context.Context) (ask, charged bool) {
 	return false, false
 }
 
+type completeDetailSearchKey struct{}
+
+// WithCompleteDetailSearch enables the normal query fallbacks for an
+// opted-in title page. Its requests still spend the detail allowance.
+func WithCompleteDetailSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, completeDetailSearchKey{}, true)
+}
+
+func CompleteDetailSearch(ctx context.Context) bool {
+	return ctx.Value(completeDetailSearchKey{}) != nil
+}
+
 type cachedIndexerSearchKey struct{}
 
 // WithCachedIndexerSearch marks detached preparation that only needs already

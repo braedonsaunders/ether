@@ -16,6 +16,9 @@ import {
   Copy,
   Eye,
   EyeOff,
+  Film,
+  Star,
+  Type,
   Lock,
   Plus,
   RotateCcw,
@@ -1100,6 +1103,55 @@ export function PosterInspector({
                 }
               />
             </>
+          ) : null}
+
+          {selectedLayer.kind === "credits" ? (
+            <div className="space-y-3">
+              <p className="text-xs text-muted-foreground">
+                {t(
+                  "Show a badge when movie information lists a scene during or after the credits.",
+                )}
+              </p>
+              <VisualCardGrid<"film" | "star" | "text">
+                label={t("Icon")}
+                columns={3}
+                value={settings.canvas?.creditsIcon || "film"}
+                disabled={disabled}
+                options={(["film", "star", "text"] as const).map((value) => ({
+                  value,
+                  label: value === "film" ? t("Film") : value === "star" ? t("Star") : t("Text"),
+                  preview: value === "film" ? <Film /> : value === "star" ? <Star /> : <Type />,
+                }))}
+                onChange={(creditsIcon) =>
+                  commitPatch({ canvas: { ...settings.canvas, creditsIcon } })
+                }
+              />
+              <SegmentedToggle<Exclude<CanvasTextBackdrop, "">>
+                label={t("Backing")}
+                value={settings.canvas?.creditsBackdrop || "filled"}
+                options={[
+                  { value: "none", label: t("None") },
+                  { value: "frosted", label: t("Frosted") },
+                  { value: "filled", label: t("Filled") },
+                ]}
+                disabled={disabled}
+                onChange={(creditsBackdrop) =>
+                  commitPatch({ canvas: { ...settings.canvas, creditsBackdrop } })
+                }
+              />
+              <SwitchRow
+                id="credits-local"
+                label={t("Also check movies when they play")}
+                checked={settings.creditsLocal ?? false}
+                disabled={disabled}
+                onChange={(creditsLocal) => commitPatch({ creditsLocal })}
+              />
+              <LayerEvidence
+                explanation={explanation}
+                loading={explanationLoading}
+                layerKey="credits"
+              />
+            </div>
           ) : null}
 
           {selectedLayer.kind === "marks" ? (

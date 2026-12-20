@@ -77,6 +77,10 @@ func (s *RowsService) SnapshotRows(ctx context.Context, req frontend.RowRequest,
 }
 
 func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protocol core.Protocol, issue bool) ([]frontend.Row, error) {
+	_, project := frontend.RowSnapshotProjection(ctx)
+	if project != nil {
+		ctx = frontend.WithoutRowSnapshotProjection(ctx)
+	}
 	if req.Viewer == nil || req.Device.ID == "" || protocol == "" || !s.d.Active(ctx, req.Viewer) {
 		return nil, errors.New("experience: invalid row viewer")
 	}
@@ -256,6 +260,12 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 	}
 
+	// Candidate visibility and layout still see the complete selection. Only
+	// delivered rows need their final authorization and presentation pass.
+	if !issue && project != nil {
+		out = project(out)
+	}
+
 	locale := rowtext.Locale(req.Device.Language)
 	for index := range out {
 		// MediaBrowser uses the source title to classify recommendation sections
@@ -312,7 +322,7 @@ func (s *RowsService) rows(ctx context.Context, req frontend.RowRequest, protoco
 		}
 		impression := &core.NeutralImpression{RowID: row.ID, Kind: row.Kind, Title: row.Title, Purpose: row.Purpose, Rank: row.Rank, Situation: situation, Collection: row.Collection, Item: req.Item, Placement: string(req.Placement), ViewID: req.ViewID}
 		for _, entry := range row.Entries {
-			impression.Entries = append(impression.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
+			impression.Entries = append(impression.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist, DetailCollectionMember: entry.DetailCollectionMember})
 			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
 				impression.Items = append(impression.Items, entry.Title.Key)
 			}
@@ -485,7 +495,7 @@ func (s *RowsService) IssueRowReceipts(ctx context.Context, req frontend.RowRequ
 		}
 		imp := &core.NeutralImpression{RowID: row.ID, Kind: row.Kind, Title: row.Title, Purpose: row.Purpose, Rank: row.Rank, Collection: row.Collection, Placement: string(req.Placement), ViewID: req.ViewID, Situation: row.Situation}
 		for _, entry := range row.Entries {
-			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist})
+			imp.Entries = append(imp.Entries, core.NeutralEntryRef{Kind: string(entry.Kind), ID: entryIdentity(entry), Watchlist: entry.Watchlist, DetailCollectionMember: entry.DetailCollectionMember})
 			if entry.Kind == frontend.RowEntryTitle && entry.Title != nil {
 				imp.Items = append(imp.Items, entry.Title.Key)
 			}

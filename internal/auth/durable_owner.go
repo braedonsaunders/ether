@@ -7,6 +7,12 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// OwnerViewerJoin returns the SQL JOIN clause and predicate restricting a
+// foreign viewer_id expression to the owner row in auth_users.
+func (s *Service) OwnerViewerJoin(alias, viewerExpr string) (join, predicate string) {
+	return "JOIN auth_users " + alias + " ON " + alias + ".id=" + viewerExpr, alias + ".is_owner=1"
+}
+
 // DurableOwnerToken authenticates a currently enrolled raw owner credential in
 // one authoritative database read. It deliberately bypasses positive/stale token
 // caches: privileged private operations must observe same-owner credential

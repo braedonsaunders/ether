@@ -71,14 +71,6 @@ func (m *Manager) rememberedSourceSlow(ctx context.Context, key core.RatingKey, 
 	}); ok {
 		return history.PlaybackSourceWasSlow(ctx, key, release)
 	}
-	m.throughputMu.Lock()
-	defer m.throughputMu.Unlock()
-	for i := len(m.throughputSamples) - 1; i >= 0; i-- {
-		sample := m.throughputSamples[i]
-		if sample.key == key && sample.release == release.ID {
-			return m.now().Sub(sample.At) <= 24*time.Hour && sample.SourceReadBps < sample.MediaBps
-		}
-	}
 	return false
 }
 

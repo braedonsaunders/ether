@@ -36,7 +36,7 @@ func Decide(playback core.Playback, transcoder core.Transcoder, r DecisionReques
 	if ps == nil {
 		return core.Decision{}, core.ErrNotFound
 	}
-	r.Options.ScreenMaxHeight = ps.Screen.ReleaseCeiling()
+	r.Options.ScreenMaxHeight = ps.Resolution.ScreenEncodeHeight(r.Caps.Screen)
 	if r.NoVideoTranscode {
 		r.Caps.NoVideoTranscode = true
 	}
@@ -195,9 +195,17 @@ func sourceRequiresRemux(playback core.Playback, ps *core.PlaySession) bool {
 // stale direct read or none at all. A remux or transcode also satisfies
 // a pending RequiresRemux on the playback session. Callers must not hold
 // the broker lock: the playback manager notifies its own subscribers.
-func (b *Broker) recordPlaybackDecision(playID string, dec core.Decision) {
+func (b *Broker) recordPlaybackDecision(playID string, dec core.Decision, opening ...core.VelaOpeningDecision) {
 	if b == nil || playID == "" || dec.Kind == "" {
 		return
+	}
+	if len(opening) > 0 && opening[0].Reason != "" {
+		if rec, ok := b.deps.Playback.(interface {
+			SetVelaOpeningDecision(string, core.Decision, core.VelaOpeningDecision)
+		}); ok {
+			rec.SetVelaOpeningDecision(playID, dec, opening[0])
+			return
+		}
 	}
 	if rec, ok := b.deps.Playback.(core.PlaybackDecisionRecorder); ok {
 		rec.SetDecision(playID, dec)

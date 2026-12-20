@@ -70,9 +70,6 @@ func (m *Manager) sourceCopyRejection(ctx context.Context, info core.MediaInfo, 
 	selection, _ := core.PlaybackSourceDecision(ctx)
 	if !info.Estimated && info.Video() != nil && selection.CheckVideoCopy != nil {
 		ps := &core.PlaySession{Info: info, Resolution: res}
-		if res != nil {
-			ps.Screen = res.Screen
-		}
 		err := selection.CheckVideoCopy(ctx, ps)
 		var noPath *frontend.NoCompatiblePathError
 		if errors.Is(err, core.ErrVideoTranscodingDisabled) || errors.As(err, &noPath) {

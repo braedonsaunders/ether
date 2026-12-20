@@ -220,6 +220,7 @@ export type CollectionBulkResult =
   { id: string; ok: true } | { id: string; ok: false; reason: string };
 
 export const CONFIG_SAVED = "ether:config-saved";
+export const WEB_PLAYER_CHANGED = "ether:web-player-changed";
 export const CONFIG_SAVE_FAILURE = "ether:config-save-failure";
 
 export class ApiError extends Error {
@@ -382,6 +383,12 @@ export async function apiFetch<T>(
   }
   if (/^(PUT|PATCH)$/.test(init.method ?? "") && /^\/config(?:\/|$)/.test(path)) {
     window.dispatchEvent(new Event(CONFIG_SAVED));
+  }
+  if (
+    /^(PUT|PATCH)$/.test(init.method ?? "") &&
+    /^\/frontends\/(?:vela|jellyfin)\/(?:enabled|settings)$/.test(path)
+  ) {
+    window.dispatchEvent(new Event(WEB_PLAYER_CHANGED));
   }
   return data as T;
 }

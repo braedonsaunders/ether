@@ -184,6 +184,7 @@ func (a *App) nodeCaps() cluster.Caps {
 		LiveTVPlacement:        true,
 		Weight:                 cfg.Server.ClusterWeight,
 		EgressIP:               a.egress.get(),
+		WebPlayers:             a.nodeWebPlayers(cfg),
 		AcceptRemoteTranscodes: cfg.Transcode.AcceptRemoteTranscodes && !a.autoPrivateLoopbackBlocked(*cfg),
 	}
 	if cfg.Transcode.VideoTranscodingOff() {

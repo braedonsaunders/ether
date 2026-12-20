@@ -96,8 +96,7 @@ func lateSourceComparable(req core.ResolveRequest, lead, late candidate) bool {
 	if late.identityWeak || late.identityConflict || late.audioUnverified || late.audioKnownWrong ||
 		late.autoVideo > lead.autoVideo || late.sizeFit < lead.sizeFit ||
 		(req.PreferVideoCodec != "" && !strings.EqualFold(late.rel.Info.VideoCodec, req.PreferVideoCodec) &&
-			strings.EqualFold(lead.rel.Info.VideoCodec, req.PreferVideoCodec)) ||
-		screenRank(late, screenCeiling(req)) > screenRank(lead, screenCeiling(req)) {
+			strings.EqualFold(lead.rel.Info.VideoCodec, req.PreferVideoCodec)) {
 		return false
 	}
 	return !compareCandidates(lead, late) ||

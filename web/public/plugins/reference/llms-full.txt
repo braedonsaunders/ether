@@ -15738,13 +15738,24 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 	if err != nil {
 		return ctx, false, err
 	}
-	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		m.CheckIndexerNetwork(u.Hostname()) != nil {
+	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ctx, false, ErrPermissionDenied
 	}
-	blocked := &liveStreamNetworkError{Host: u.Hostname()}
-	if g.revoked("network") {
-		h.noteDenied(ctx, "network")
+	// A DNS root dot does not change the public hostname covered by a
+	// declaration. Keep the original URL for dialing and for private grants.
+	declaredURL := *u
+	hostname := strings.TrimSuffix(u.Hostname(), ".")
+	if hostname != u.Hostname() {
+		if _, ok := safefetch.NormalizeTrustedHost(hostname); !ok {
+			return ctx, false, ErrPermissionDenied
+		}
+		declaredURL.Host = hostname
+		if port := u.Port(); port != "" {
+			declaredURL.Host = net.JoinHostPort(hostname, port)
+		}
+	}
+	blocked := &liveStreamNetworkError{Host: urlHostPortDisplay(&declaredURL)}
+	if g.revoked("network") || m.CheckIndexerNetwork(hostname) != nil {
 		return ctx, false, blocked
 	}
 	ctx = safefetch.WithoutMediaURLPolicy(ctx)
@@ -15760,20 +15771,20 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		return ctx, true, nil
 	}
 	operator := DeclaresOperatorHosts(r.Manifest)
-	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) || g.allowsLocalURL(u) ||
+	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, &declaredURL) || g.allowsLocalURL(u) ||
 		(operator && g.allowsOperatorURL(u)) {
 		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
 	}
 	if u.Scheme == "https" && allowCDN != nil && allowCDN() {
 		return safefetch.WithTrustedHosts(ctx, nil), true, nil
 	}
+	// The stream response carries the denial. Keep the host suggestions in
+	// memory without updating plugin health from a playback fetch.
 	switch {
 	case operator:
 		m.noteBlockedOperatorHost(ctx, pluginID, urlHostPortDisplay(u))
 	case IsLocalNetworkHost(u.Hostname()):
 		m.noteBlockedLocalHost(ctx, pluginID, urlHostPortDisplay(u))
-	default:
-		h.noteDenied(ctx, "network")
 	}
 	return ctx, false, blocked
 }
@@ -19929,7 +19940,7 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			if err := partial.Reserve(span.total); err != nil {
+			if err := partial.Reserve(fetchCtx, span.total); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
 					_ = partial.Discard()
@@ -19939,7 +19950,7 @@ func (h *host) httpFetchToCacheResumable(
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 
-			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial, resp.Body, span.end-cached, buf)
+			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial.Writer(fetchCtx), resp.Body, span.end-cached, buf)
 			totalTransferred += transferred
 			_ = resp.Body.Close()
 			if copyErr != nil {
@@ -20015,14 +20026,14 @@ func (h *host) httpFetchToCacheResumable(
 			return FetchCacheResult{}, err
 		}
 		if expectedTotal > 0 {
-			if err := partial.Reserve(expectedTotal); err != nil {
+			if err := partial.Reserve(fetchCtx, expectedTotal); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 		}
 
 		reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
-		_, copyErr := io.CopyBuffer(partial, reader, buf)
+		_, copyErr := io.CopyBuffer(partial.Writer(fetchCtx), reader, buf)
 		totalTransferred += reader.size
 		_ = resp.Body.Close()
 		if copyErr != nil {
@@ -38307,24 +38318,60 @@ func (m *Manager) SetupBlockers(ctx context.Context, pluginID string) ([]string,
 	if e == nil || e.Contributes.Setup == nil {
 		return nil, nil
 	}
-	state, err := m.SetupState(ctx, pluginID)
+	byStep, err := m.store.setupStatuses(ctx, pluginID)
 	if err != nil {
 		return nil, err
-	}
-	byStep := map[string]SetupStepState{}
-	for _, st := range state {
-		byStep[st.Step] = st
 	}
 	var blocked []string
 	for _, step := range e.Contributes.Setup.Steps {
 		if !step.Required || step.Optional {
 			continue
 		}
-		if st := byStep[step.Key]; st.Status != SetupOK && st.Status != SetupSkipped {
+		if status := byStep[step.Key]; status != SetupOK && status != SetupSkipped {
 			blocked = append(blocked, step.Key)
 		}
 	}
 	return blocked, nil
+}
+``````
+
+## Source: internal/plugins/setup.go#*storage.setupStatuses
+
+``````
+// A publication read may check several kinds and plugins. Share their
+// small setup state in one statement and keep mutation callers on a point read.
+func (s *storage) setupStatuses(ctx context.Context, plugin string) (map[string]string, error) {
+	if !reqmemo.Active(ctx) {
+		states, err := s.setupState(ctx, plugin)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]string, len(states))
+		for _, state := range states {
+			out[state.Step] = state.Status
+		}
+		return out, nil
+	}
+	statuses, err := reqmemo.Snapshot(ctx, fmt.Sprintf("plugin-setup-statuses:%p", s), func() (map[string]map[string]string, error) {
+		rows, err := s.db.QueryContext(ctx, `SELECT plugin,step,status FROM plugins_setup`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make(map[string]map[string]string)
+		for rows.Next() {
+			var plugin, step, status string
+			if err := rows.Scan(&plugin, &step, &status); err != nil {
+				return nil, err
+			}
+			if out[plugin] == nil {
+				out[plugin] = make(map[string]string)
+			}
+			out[plugin][step] = status
+		}
+		return out, rows.Err()
+	})
+	return statuses[plugin], err
 }
 ``````
 

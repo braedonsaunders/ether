@@ -20,7 +20,7 @@ func artworkChoiceContext(ctx context.Context, kind string) context.Context {
 
 func ownerArtworkRequest(r *http.Request, key frontend.RatingKey) frontend.ArtworkRequest {
 	pr := FromContext(r.Context())
-	return frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}}
+	return frontend.ArtworkRequest{Viewer: pr.User, Item: key, Device: frontend.Device{Product: pr.Product, Platform: pr.Platform}, PluginNetwork: key.IsPluginKey()}
 }
 
 func artworkChoiceBase(key frontend.RatingKey, kind string) string {
@@ -55,6 +55,16 @@ func (s *Server) selectOwnerArtwork(w http.ResponseWriter, r *http.Request, req 
 				return
 			}
 			data, contentType, err := art.Read(ctx, req, img, frontend.ArtworkTransform{})
+			if err == nil && req.Item.IsPluginKey() {
+				// Source previews can use a browser format the upload store
+				// does not accept, or have a generic upstream content type.
+				switch contentType = http.DetectContentType(data); contentType {
+				case "image/jpeg", "image/png", "image/webp":
+				default:
+					data, contentType, err = kitimages.RasterVariant(ctx, nil, data, contentType,
+						kitimages.RasterTransform{Fit: true, Normalize: true})
+				}
+			}
 			if err != nil || uploader.Upload(r.Context(), req, kind, data, contentType) != nil {
 				writeHTTPError(w, http.StatusBadRequest)
 				return
@@ -168,7 +178,21 @@ func (s *Server) handleOwnerArtwork(w http.ResponseWriter, r *http.Request) {
 		base := artworkChoiceBase(key, kind)
 		if parsed, err := url.Parse(selectedURL); err == nil && parsed.User == nil {
 			local := parsed.Scheme == "" && parsed.Host == ""
-			if local || (parsed.Scheme == "http" || parsed.Scheme == "https") && strings.EqualFold(parsed.Host, r.Host) {
+			if key.IsPluginKey() && parsed.Path == "/photo/:/transcode" &&
+				(local || (parsed.Scheme == "http" || parsed.Scheme == "https") && s.isSelfHost(r, parsed.Scheme, parsed.Host)) {
+				// The picker can send back the preview's transcode URL.
+				// Resolve its candidate on this item without fetching the URL.
+				inner, err := url.Parse(photoQueryValue(parsed.Query(), "url"))
+				if err == nil && inner.User == nil &&
+					(inner.Scheme == "" && inner.Host == "" || inner.Scheme == "http" || inner.Scheme == "https") {
+					if ref, ok := strings.CutPrefix(inner.Path, base+"/"+artworkChoicePrefix); ok && ref != "" {
+						s.selectOwnerArtwork(w, r, req, kind, artworkChoicePrefix+ref)
+						return
+					}
+				}
+			}
+			if local || (parsed.Scheme == "http" || parsed.Scheme == "https") &&
+				(strings.EqualFold(parsed.Host, r.Host) || key.IsPluginKey() && s.isSelfHost(r, parsed.Scheme, parsed.Host)) {
 				if parsed.Path == base {
 					s.selectOwnerArtwork(w, r, req, kind, "")
 					return

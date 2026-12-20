@@ -113,6 +113,12 @@ export function formatDate(s: unknown): string {
   return d.toLocaleDateString(getLocale(), { dateStyle: "medium" });
 }
 
+export function formatClockTime(s: unknown): string {
+  const d = s instanceof Date ? s : parseTime(s);
+  if (!d) return "—";
+  return d.toLocaleTimeString(getLocale(), { timeStyle: "short" });
+}
+
 /** Go time.Duration values arrive as nanoseconds. */
 export function formatNanos(ns: unknown): string {
   const v = typeof ns === "number" ? ns : Number(ns);

@@ -240,7 +240,7 @@ func TestPlexOnDeckWindowMatchesWholeHistory(t *testing.T) {
 			watch(key)
 		}
 	}
-	if err := c.upsertSummaryChunks(ctx, titles, 0); err != nil {
+	if err := c.upsertSummaryChunks(ctx, titles); err != nil {
 		t.Fatal(err)
 	}
 	const watchColumns = 4

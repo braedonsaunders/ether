@@ -39,7 +39,7 @@ func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
 func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 	copyRetry := core.PlaybackVersionOfferDetails(ctx, req.Prefer).SameTier
 	return channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) ||
-		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases) > 0)
+		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
 }
 
 func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {

@@ -82,6 +82,7 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 	if err != nil || active == nil || active.ID != viewer.ID {
 		return nil, ErrReceipt
 	}
+	ctx = core.WithCatalogViewer(ctx, active)
 	if s.opts.Prefetch != nil {
 		// The titles the subjects and their rows' entries name, plus parent
 		// shows for episodes and seasons so inherited visibility never falls
@@ -229,7 +230,12 @@ func (s *Receipts) issueBatchAttempt(ctx context.Context, viewer *core.User, dev
 	}
 	// A shared receipt must be claimable immediately on another node. The
 	// local capacity-recovery path also needs an exact admission response.
-	tx, err := s.opts.DB.BeginTx(ctx, nil)
+	var txOptions *sql.TxOptions
+	if store.DialectOf(s.opts.DB) == store.Postgres {
+		// The policy fence reads a fresh snapshot after taking its lock.
+		txOptions = &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+	}
+	tx, err := s.opts.DB.BeginTx(ctx, txOptions)
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +262,7 @@ func (s *Receipts) publishReceiptBatch(ctx context.Context, tx *sql.Tx, viewer i
 	// the snapshot that the first write must successfully upgrade.
 	checkEpoch := func() error {
 		var actual int64
-		if e := tx.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&actual); e != nil {
+		if e := tx.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&actual); e != nil {
 			return e
 		}
 		if actual != epoch {

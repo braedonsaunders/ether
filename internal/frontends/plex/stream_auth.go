@@ -70,7 +70,7 @@ func (s *Server) refuseCapability(w http.ResponseWriter, r *http.Request) bool {
 	if !FromContext(r.Context()).Capability {
 		return false
 	}
-	writeHTTPError(w, http.StatusUnauthorized)
+	refusePlexSignIn(w, r)
 	return true
 }
 

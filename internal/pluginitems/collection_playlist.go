@@ -62,6 +62,8 @@ type GrantedPlaylistResult struct {
 	Items      []core.KindItem
 	Positions  []int
 	NextCursor string
+	Total      int
+	TotalExact bool
 }
 
 // GrantedPlaylistOrderedPage seeks the ordered edge index, tests the viewer's
@@ -69,7 +71,7 @@ type GrantedPlaylistResult struct {
 // The reverse index is used to drive sparse grants without descendants.
 func (s *Service) GrantedPlaylistOrderedPage(ctx context.Context, q BrowseQuery, playlist core.ItemRef, grants []PlaylistGrant, cursor string, limit int) (GrantedPlaylistResult, error) {
 	if len(grants) == 0 {
-		return GrantedPlaylistResult{}, nil
+		return GrantedPlaylistResult{TotalExact: true}, nil
 	}
 	limit = min(max(1, limit), MaxBrowseLimit)
 	isPG := store.DialectOf(s.db) == store.Postgres
@@ -189,6 +191,18 @@ func (s *Service) GrantedPlaylistOrderedPage(ctx context.Context, q BrowseQuery,
 		}
 	}
 	queryArgs := append(scopeArgs, args...)
+	out := GrantedPlaylistResult{}
+	exact := core.ExactListingTotal(ctx)
+	if exact {
+		count := "COUNT(*)"
+		if useReverse {
+			count = "COUNT(DISTINCT m.position)"
+		}
+		if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT "+count+" FROM "+from+" WHERE "+scope+" AND "+where, queryArgs...).Scan(&out.Total); err != nil {
+			return GrantedPlaylistResult{}, err
+		}
+		out.TotalExact = true
+	}
 	if cursor != "" {
 		cur, err := decodeBrowseCursor(cursor)
 		if err != nil {
@@ -213,7 +227,7 @@ func (s *Service) GrantedPlaylistOrderedPage(ctx context.Context, q BrowseQuery,
 	}
 	statement := selectWord + "i.item_ref,m.position," + sortExpr + " AS order_value FROM " + from + " WHERE " + scope + " AND " + where +
 		" ORDER BY order_value " + dir + ",m.position " + dir + " LIMIT ?"
-	if ready && !useReverse && col != "updated_at" && q.MaxContentRating != "" {
+	if !exact && ready && !useReverse && col != "updated_at" && q.MaxContentRating != "" {
 		cap := int(contentrating.EnforceLevelOf(q.MaxContentRating))
 		if cap <= 0 {
 			return GrantedPlaylistResult{}, nil
@@ -233,12 +247,16 @@ func (s *Service) GrantedPlaylistOrderedPage(ctx context.Context, q BrowseQuery,
 		queryArgs = params
 	}
 
-	rows, err := s.db.QueryContext(ctx, statement, append(queryArgs, limit+1)...)
+	queryArgs = append(queryArgs, limit+1)
+	if exact {
+		statement += " OFFSET ?"
+		queryArgs = append(queryArgs, max(q.Offset, 0))
+	}
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, statement, queryArgs...)
 	if err != nil {
 		return GrantedPlaylistResult{}, err
 	}
 	var refs []core.ItemRef
-	out := GrantedPlaylistResult{}
 	var anchor browseCursor
 	for rows.Next() {
 		if len(refs) == limit {

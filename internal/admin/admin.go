@@ -162,6 +162,7 @@ type Deps struct {
 	UploadVelaWordmark func(context.Context, io.Reader) (VelaWordmark, error)
 	UploadVelaIcon     func(context.Context, io.Reader) (VelaAppIcon, error)
 	Frontends          FrontendAdmin
+	PeerWebPlayers     func(context.Context) map[string]string
 	FrontendAPIKeys    FrontendAPIKeys
 	FavoritesMirror    FavoritesMirror
 	ViewerReports      ViewerReports
