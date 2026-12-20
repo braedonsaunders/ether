@@ -28,7 +28,8 @@ func (s *Receipts) issueBatchChecked(ctx context.Context, viewer *core.User, dev
 		tokens, err := s.issueBatchAttempt(ctx, viewer, device, protocol, subjects, current, fence)
 		// A bootstrap proof is fixed to the visit. The outer assembly must
 		// restart to observe the new epoch.
-		if !errors.Is(err, viewerpolicy.ErrChanged) || attempt == viewerpolicy.RetryAttempts-1 || ctx.Err() != nil ||
+		// Receipt issuance keeps its original single retry bound.
+		if !errors.Is(err, viewerpolicy.ErrChanged) || attempt == 1 || ctx.Err() != nil ||
 			(viewer != nil && bootstrapProofFor(ctx, viewer.ID) != nil) {
 			return tokens, err
 		}
