@@ -69,6 +69,7 @@ type ObservedItem struct {
 // hash is skipped. Zero values grant no authority: CanShowPresence and
 // CanProveAbsence are false for the zero Observation.
 type Observation struct {
+	refresh          func(context.Context) KeepInventory
 	ProviderID, Kind string
 	// AccountFP is Keep's user fingerprint; CredentialFP the credential
 	// fingerprint a Keep add's receipt names.
@@ -160,53 +161,58 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			return append(out, Observation{Coverage: CoverageFailed, Err: ErrListIncomplete})
 		}
 		listed++
-		o.Absence = policy.absence
-		current := func() bool { return s.entryByID(cfg.ID) == e }
-		o.Current = current
-		read := func(ctx context.Context, fn func(context.Context) error) error {
-			return s.readForKeep(ctx, e, current, fn)
-		}
-		started := false
-		switch {
-		case !current() || core.ExplicitPlay(ctx):
-			o.Err = ErrListIncomplete // refused before the clock is read
-		case clock != nil:
-			o.At, o.Err = clock(ctx)
-		}
-		if o.Err == nil {
-			o.Err = read(ctx, func(ctx context.Context) error {
-				account, err := e.p.Account(ctx)
-				if err != nil {
-					return err
-				}
-				o.AccountFP = account.KeepFingerprint(cfg, nil)
-				if o.AccountFP == "" {
-					return ErrListIncomplete
-				}
-				started = true
-				return o.list(ctx, e.p)
-			})
-		}
-		switch {
-		case o.Err == nil:
-			o.Coverage = CoverageComplete
-		case started && (len(o.Rows) > 0 || errors.Is(o.Err, ErrListIncomplete) || IsListLookupDeferred(o.Err)):
-			o.Coverage = CoveragePartial
-		default:
-			o.Coverage = CoverageFailed
-			o.QueueRead = false
-		}
-		o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
-			err = read(ctx, func(ctx context.Context) error {
-				var err error
-				files, err = keepFiles(ctx, e.p, hash, id)
-				return err
-			})
-			return
-		}
-		out = append(out, o)
+		out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
 	}
 	return out
+}
+
+func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
+	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
+	o.refresh = func(ctx context.Context) KeepInventory { return s.observeKeepAccount(ctx, e, cfg, nil).inventory() }
+	current := func() bool { return s.entryByID(cfg.ID) == e }
+	o.Current = current
+	read := func(ctx context.Context, fn func(context.Context) error) error {
+		return s.readForKeep(ctx, e, current, fn)
+	}
+	started := false
+	switch {
+	case !current() || core.ExplicitPlay(ctx):
+		o.Err = ErrListIncomplete // refused before the clock is read
+	case clock != nil:
+		o.At, o.Err = clock(ctx)
+	}
+	if o.Err == nil {
+		o.Err = read(ctx, func(ctx context.Context) error {
+			account, err := e.p.Account(ctx)
+			if err != nil {
+				return err
+			}
+			o.AccountFP = account.KeepFingerprint(cfg, nil)
+			if o.AccountFP == "" {
+				return ErrListIncomplete
+			}
+			started = true
+			return o.list(ctx, e.p)
+		})
+	}
+	switch {
+	case o.Err == nil:
+		o.Coverage = CoverageComplete
+	case started && (len(o.Rows) > 0 || errors.Is(o.Err, ErrListIncomplete) || IsListLookupDeferred(o.Err)):
+		o.Coverage = CoveragePartial
+	default:
+		o.Coverage = CoverageFailed
+		o.QueueRead = false
+	}
+	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
+		err = read(ctx, func(ctx context.Context) error {
+			var err error
+			files, err = keepFiles(ctx, e.p, hash, id)
+			return err
+		})
+		return
+	}
+	return o
 }
 
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
@@ -234,7 +240,7 @@ const keepQueuedPrefix = "queued:"
 // probe their details), keeps the account-level error for an Unknown row,
 // and spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
-	inv := KeepInventory{ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
+	inv := KeepInventory{Refresh: o.refresh, ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
 	for _, r := range o.Rows {
 		switch r.State {

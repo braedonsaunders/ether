@@ -16,6 +16,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -182,6 +183,9 @@ func TestKeepRefusalsLeavePlayAlone(t *testing.T) {
 }
 
 func TestKeepAdmissionTable(t *testing.T) {
+	if keep.MaxAdds != keepSendCap {
+		t.Fatal("Keep send caps disagree")
+	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}
 	for _, kind := range lifecycleKinds {
 		t.Run(kind, func(t *testing.T) {
@@ -204,7 +208,7 @@ func TestKeepAdmissionTable(t *testing.T) {
 				want error
 			}{
 				{"bad purpose", KeepAdd{Purpose: "play", Release: rel}, nil},
-				{"cap", KeepAdd{Purpose: KeepPurposeRestore, Release: rel, Sends: keepSendCap}, ErrKeepSendCap},
+				{"cap", KeepAdd{Purpose: KeepPurposeRestore, Release: rel, Sends: keep.MaxAdds}, ErrKeepSendCap},
 				{"backup with the setting off", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Backup: true, Hinted: true}, ErrKeepBackupRefused},
 				{"vetoed", KeepAdd{Purpose: KeepPurposeNew, Release: rel, Recheck: func(context.Context) error { return core.ErrNotAvailable }}, core.ErrNotAvailable},
 			} {

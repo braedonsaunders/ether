@@ -17,6 +17,8 @@ import (
 // KeepInventory is positive evidence only. Even an incomplete list can
 // supply a match. An error prevents treating a miss as permission to add.
 type KeepInventory struct {
+	// Refresh repeats just this listing on the original provider entry.
+	Refresh                 func(context.Context) KeepInventory
 	Kind                    string
 	ProviderID, Fingerprint string
 	// CredentialFP is the account's credential fingerprint, as a Keep

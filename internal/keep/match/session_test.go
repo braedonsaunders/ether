@@ -102,8 +102,8 @@ search:
 			source := newznab.New(cfg, nil, newznab.Options{Backend: service.Backend})
 			res := resolver.New(sessionSources{source, lower}, nil, db, config.Defaults(t.TempDir()), resolver.Options{})
 			defer res.Close()
-			s := Sources{Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "one", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower"}}, signedInHash: {{ID: "best"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+			s := Sources{RemovalStarted: noRemoval, Store: st, Vault: v, Search: res.SearchForKeep, Inventories: func(context.Context) []debrid.KeepInventory {
+				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "fp", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "lower"}}, signedInHash: {{ID: "best"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 					return []debrid.KeepFile{file("The.Signal.1999.mkv")}, nil
 				}}}
 			}}

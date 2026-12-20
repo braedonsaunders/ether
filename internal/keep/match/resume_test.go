@@ -31,13 +31,14 @@ func TestRankedResume(t *testing.T) {
 	for _, n := range []int{10, 140} {
 		t.Run(fmt.Sprint(n), func(t *testing.T) {
 			s, j := fixture(t)
+			j = leaseJob(t, s, j)
 			rows := rankedRows(n)
 			var searchErr error
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, searchErr }
 			items := map[string][]debrid.KeepItem{rankedHash(0): {{ID: "queued", Pending: true}}}
 			fail := true
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "fp", Items: items, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+				return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "fp", Items: items, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
 					if id == "five" && fail {
 						fail = false
 						return nil, errors.New("detail unavailable")
@@ -106,10 +107,11 @@ func TestInventoryWaitPriority(t *testing.T) {
 
 func TestReloadPass(t *testing.T) {
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	generation := "old"
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
 		fp := generation
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: fp, Current: func() bool { return fp == generation }, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: fp, Current: func() bool { return fp == generation }, Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
 	}

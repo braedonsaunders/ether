@@ -28,6 +28,7 @@ const (
 	Picked
 	Unverified
 	Exhausted
+	Refused // a remembered refusal, without a send
 )
 
 // Permanent marks a step error that only a change or an owner action can
@@ -202,8 +203,9 @@ func resolve(j keep.Job, e event) keep.Job {
 		// bounds the diagnostic log without pruning evidence of ownership.
 		const historyLimit = 256
 		for _, a := range r.Attempts {
-			if len(j.Attempts) >= historyLimit {
-				break
+			// A refusal spends the candidate even when the note log is full.
+			if len(j.Attempts) >= historyLimit && a.Outcome != "refused" {
+				continue
 			}
 			if last[a.ReleaseID] == a.Outcome {
 				continue
@@ -229,6 +231,7 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.ResumeRelease = r.ResumeRelease
 		}
 	}
+	wasDownloading := j.Outcome == keep.JobDownloading
 	prior := j.Reason
 	j.Status, j.Outcome, j.Reason = keep.JobParked, keep.JobWaiting, ""
 	j.RetryAt, j.WaitUntil = time.Time{}, time.Time{}
@@ -266,9 +269,15 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.Reason = keep.ReasonPicked
 		}
 		j.WaitUntil = e.now.Add(6 * time.Hour)
+	case Refused:
+		j.WaitUntil = e.now
 	case Downloading:
+		if since.IsZero() || !wasDownloading {
+			since = e.now
+		}
+		j.WaitingSince = since
 		j.Outcome = keep.JobDownloading
-		j.WaitUntil = e.now.Add(keep.DownloadRecheck)
+		j.WaitUntil = e.now.Add(keep.FollowDelay(e.now.Sub(since), e.jitter))
 	default:
 		if r.Verdict == AccountUnreadable {
 			j.Reason = keep.ReasonAccountUnreadable
