@@ -30,10 +30,10 @@ CREATE INDEX debrid_claims_queued ON debrid_claims(account_fp, alt_id, item_kind
 // only for the same literal terms.
 const keepRemovingRows = `remove_state='removing' AND removed_at=0`
 
-// keepRemovingQuery reads one page of an installation's removing records
+// keepRemovingQuery reads one page of removing records across installations
 // in claim id order.
 const keepRemovingQuery = `SELECT claim_id, provider_id, provider_kind, account_fp, info_hash, item_kind, item_id, alt_id, remove_started_at, remove_lookup_at FROM debrid_claims
-WHERE ` + keepRemovingRows + ` AND install_id=? AND claim_id>? ORDER BY claim_id LIMIT ?`
+WHERE ` + keepRemovingRows + ` AND claim_id>? ORDER BY claim_id LIMIT ?`
 
 const (
 	// keepRemovingAge is how long after its stamp a removing record may be
@@ -89,7 +89,7 @@ const (
 )
 
 // RecoverKeepRemovals works one page, of at most limit records after the
-// claim id after, of this installation's removing records, for the leader.
+// claim id after, of all installations' removing records, for the leader.
 // clock must be the database clock. A record is decided only once
 // keepRemovingAge has passed since its stamp, and then by one by-id lookup
 // of its own item on its own account: gone settles it removed; present
@@ -109,7 +109,7 @@ func (s *Service) RecoverKeepRemovals(ctx context.Context, clock func(context.Co
 	if err != nil {
 		return page, err
 	}
-	rows, err := s.db.QueryContext(ctx, keepRemovingQuery, s.opts.InstallID, after, limit)
+	rows, err := s.db.QueryContext(ctx, keepRemovingQuery, after, limit)
 	if err != nil {
 		return page, err
 	}
@@ -256,13 +256,14 @@ type KeepClaim struct {
 	QueueID                                                string // TorBox: the queue entry (alt id), its own namespace
 }
 
-var errKeepClaimOther = errors.New("debrid: not this installation's claim for the account and hash named")
+var errKeepClaimOther = errors.New("debrid: claim does not match the dispatch")
 
 // ReadKeepClaim reads claim claimID: ok false, with no error, when there
-// is no such row; an error when the read fails or when the row is not this
-// installation's claim for providerID, credentialFP and hash (any case).
-func (s *Service) ReadKeepClaim(ctx context.Context, claimID, providerID, credentialFP, hash string) (_ KeepClaim, ok bool, _ error) {
-	if s == nil || s.db == nil || s.opts.InstallID == "" || claimID == "" || providerID == "" || credentialFP == "" {
+// is no such row; an error when the read fails or when the row does not match
+// the dispatch's installation, provider, credentials and hash (any case).
+// A match does not authorize removal.
+func (s *Service) ReadKeepClaim(ctx context.Context, claimID, installID, providerID, credentialFP, hash string) (_ KeepClaim, ok bool, _ error) {
+	if s == nil || s.db == nil || strings.TrimSpace(installID) == "" || claimID == "" || providerID == "" || credentialFP == "" {
 		return KeepClaim{}, false, errKeepClaimOther
 	}
 	var c KeepClaim
@@ -274,7 +275,7 @@ FROM debrid_claims WHERE claim_id=?`, claimID).Scan(&c.ClaimID, &c.InstallID, &c
 		return KeepClaim{}, false, nil
 	case err != nil:
 		return KeepClaim{}, false, err
-	case c.InstallID != s.opts.InstallID || c.ProviderID != providerID || c.CredentialFP != credentialFP || !strings.EqualFold(c.InfoHash, hash):
+	case c.InstallID != installID || c.ProviderID != providerID || c.CredentialFP != credentialFP || !strings.EqualFold(c.InfoHash, hash):
 		return KeepClaim{}, false, errKeepClaimOther
 	}
 	return c, true, nil

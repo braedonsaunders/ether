@@ -99,11 +99,12 @@ const (
 type ItemState uint8
 
 const (
-	ItemAbsent   ItemState = iota // nothing with the hash on the account
-	ItemUsable                    // a verified usable holding (whoever made it)
-	ItemTransfer                  // present, downloading or queued
-	ItemSelect                    // present, waiting for its file selection
-	ItemFailed                    // present, failed on the provider
+	ItemAbsent    ItemState = iota // nothing with the hash on the account
+	ItemUsable                     // a verified usable holding (whoever made it)
+	ItemTransfer                   // present, downloading or queued
+	ItemSelect                     // present, waiting for its file selection
+	ItemFailed                     // present, failed on the provider
+	ItemNoAccount                  // ReadLookup only: the configured account changed or was removed
 )
 
 // Reading is one fresh account reading taken for the dispatch.
@@ -274,6 +275,9 @@ func SettleDecision(d Dispatch, r Receipt, c Claim, read Reading) DispatchDecisi
 			w.ReadAt = fromMS(earliest)
 		}
 		return w
+	}
+	if read.State == ReadLookup && read.Item == ItemNoAccount {
+		return DispatchDecision{Action: DispatchClose, Charge: charge}
 	}
 	if read.Item != ItemAbsent && read.ItemID == "" && (read.QueueID == "" || read.Item == ItemUsable || read.Item == ItemSelect) {
 		// Contradictory evidence is never a miss.
