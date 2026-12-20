@@ -11,12 +11,13 @@ import (
 )
 
 func TestAdoptionMigration(t *testing.T) {
+	checkIndexAfterListening(t, 8, "keep_jobs_adopting")
 	for _, name := range []string{"fresh", "upgrade"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			open := ctx
 			if name == "upgrade" {
-				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 5})
+				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 6})
 			}
 			db := must(store.OpenMemory(open))
 			defer db.Close()
@@ -139,9 +140,20 @@ func TestAdoptionProtection(t *testing.T) {
 		t.Error("queued job still protects")
 	}
 	j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "a", clock.db.Add(time.Minute)
-	must(s.UpdateJob(ctx, j))
+	j = must(s.UpdateJob(ctx, j))
 	if must(s.ItemProtected(ctx, ref)) {
 		t.Error("new run inherited protection")
+	}
+	check(t, s.ProtectAdoption(ctx, j, ref, noRemoval))
+	clock.db = j.LeaseUntil.Add(time.Second)
+	if !must(s.ItemProtected(ctx, ref)) || must(s.RequeueExpired(ctx)) != 1 || must(s.ItemProtected(ctx, ref)) {
+		t.Fatal("protection must last until recovery")
+	}
+	j = must(s.Job(ctx, j.ID))
+	j.Status, j.OwnerNode, j.LeaseUntil = JobRunning, "b", clock.db.Add(time.Minute)
+	must(s.UpdateJob(ctx, j))
+	if must(s.ItemProtected(ctx, ref)) {
+		t.Error("another node inherited protection")
 	}
 }
 
