@@ -234,7 +234,7 @@ const keepQueuedPrefix = "queued:"
 // probe their details), keeps the account-level error for an Unknown row,
 // and spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
-	inv := KeepInventory{ProviderID: o.ProviderID, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
+	inv := KeepInventory{ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
 	for _, r := range o.Rows {
 		switch r.State {

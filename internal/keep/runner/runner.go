@@ -1,4 +1,4 @@
-// Package runner drives read-only Keep matching under cluster leadership.
+// Package runner drives Keep jobs under cluster leadership.
 package runner
 
 import (
@@ -17,7 +17,7 @@ import (
 
 type Publication func(context.Context, *keep.Store, keep.Job) error
 
-// Step must honor cancellation. Return local writes in Result.Publish so
+// Step must honor cancellation. Return publication or settlement so
 // the runner can commit them with the decision using the latest lease.
 type Step interface {
 	Run(context.Context, keep.Job) Result
@@ -26,9 +26,9 @@ type Step interface {
 type Runner struct {
 	Store   *keep.Store
 	Cluster cluster.Cluster
-	// NewPass creates a step with shared inventory and search results.
+	// NewPass creates a step with the leader store and shared inventory.
 	// Long passes refresh it independently of SQL page boundaries.
-	NewPass func() Step
+	NewPass func(*keep.Store) Step
 	// Reconcile, when set, settles what interrupted Keep requests left at
 	// the start of each leader turn (see Reconcile); its deadlines join the
 	// runner's. Nil: none.
@@ -183,7 +183,7 @@ func (r Runner) lead(ctx context.Context, wake *signal) {
 		if gen != seen {
 			rows, stored, seen = 0, 0, gen
 		}
-		v := w.turn(ctx, &started, r.NewPass)
+		v := w.turn(ctx, &started, func() Step { return r.NewPass(w.store) })
 		d, err := v.d, v.err
 		failed := err != nil && !v.left // the store or a recovery failed
 		if !failed {

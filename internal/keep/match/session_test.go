@@ -118,7 +118,7 @@ search:
 					return title, nil
 				}
 				c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-				runner.Runner{Store: st, Cluster: c, NewPass: s.NewPass}.Run(walk)
+				runner.Runner{Store: st, Cluster: c, NewPass: s.LeaderPass}.Run(walk)
 				return must(st.Job(ctx, j.ID))
 			}
 			first := run()

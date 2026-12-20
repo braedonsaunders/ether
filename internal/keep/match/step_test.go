@@ -140,7 +140,7 @@ func TestOverlap(t *testing.T) {
 			}}}
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.NewPass}.Run(ctx)
+	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
 	if searches != 1 || lists != 1 || reads != 2 {
 		t.Fatal(searches, lists, reads)

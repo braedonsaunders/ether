@@ -218,9 +218,7 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 		return in
 	}
 	if ev.ClaimFound {
-		c := ev.Claim
-		in.Claim = keep.Claim{State: keep.ClaimState(c.State), Origin: keep.ClaimOrigin(c.Origin), Proof: keep.ClaimProof(c.Proof),
-			KeepLane: c.Lane == "keep-add" || c.Lane == "kept-put-back", ClaimID: c.ClaimID, InstallID: c.InstallID, ItemID: c.ItemID, QueueID: c.QueueID}
+		in.Claim = claimEvidence(ev.Claim)
 	}
 	f := find(d, ev)
 	if f.verdict == present && f.finished {
@@ -408,4 +406,9 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		return found{verdict: missing, at: o.At}
 	}
 	return found{at: o.At}
+}
+
+func claimEvidence(c debrid.KeepClaim) keep.Claim {
+	return keep.Claim{State: keep.ClaimState(c.State), Origin: keep.ClaimOrigin(c.Origin), Proof: keep.ClaimProof(c.Proof),
+		KeepLane: c.Lane == "keep-add" || c.Lane == "kept-put-back", ClaimID: c.ClaimID, InstallID: c.InstallID, ItemID: c.ItemID, QueueID: c.QueueID}
 }

@@ -1,4 +1,4 @@
-// Package match implements a read-only Keep pass. Its only writes are local.
+// Package match matches kept titles and optionally requests one add.
 package match
 
 import (
@@ -21,8 +21,15 @@ import (
 )
 
 // Sources supplies the catalogue, resolver.SearchForKeep and debrid.KeepInventories.
+// When Add is set, supply the installation ID, claim and removal readers,
+// and Download from the inverse of the server's cached-only setting.
 // MemberHealth reads existing evidence for one exact member, never samples articles.
 type Sources struct {
+	Add               func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error)
+	Claim             func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error)
+	RemovalStarted    func(context.Context, string, string) (bool, error)
+	InstallID         string
+	Download          bool
 	Store             *keep.Store
 	Vault             vault.Store
 	Title             func(context.Context, core.RatingKey) (*core.Title, error)
@@ -30,6 +37,12 @@ type Sources struct {
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
 	MemberHealth      func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time)
+}
+
+// LeaderPass uses the runner's fenced store for dispatch and selection.
+func (s Sources) LeaderPass(store *keep.Store) runner.Step {
+	s.Store = store
+	return s.NewPass()
 }
 
 // NewPass returns one sequential step for the runner's five-minute window.
@@ -49,6 +62,7 @@ type request struct {
 type pass struct {
 	Sources
 	loaded                   bool
+	readAt                   time.Time
 	accounts                 []debrid.KeepInventory
 	results                  map[request]decision
 	details                  map[itemKey][]debrid.KeepFile
@@ -81,10 +95,11 @@ func (r Resume) encode() string {
 }
 
 type decision struct {
-	result  runner.Result
-	hold    keep.Hold
-	binding keep.Binding
-	routes  []keep.Route
+	result     runner.Result
+	candidates []core.Release // only for the current job, never cached
+	hold       keep.Hold
+	binding    keep.Binding
+	routes     []keep.Route
 	// private records how the durable torrent record was written. A
 	// decision made as public is stale once the hash is seen private.
 	private bool
@@ -126,7 +141,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 	if core.ExplicitPlay(ctx) {
 		return runner.Result{Err: core.ErrSourceUnavailable}
 	}
-	ctx, stop := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 90*time.Second)
+	stepCtx, stop := context.WithTimeout(ctx, 90*time.Second)
+	// Reads carry the read-only mark. AcquireForKeep supplies its own lane.
+	ctx = core.WithIndexerPurpose(core.WithKeptBackground(stepCtx), core.IndexerPurposeKeep)
 	defer stop()
 	k, err := p.Store.Get(ctx, j.KeepID)
 	if errors.Is(err, keep.ErrNotFound) {
@@ -187,8 +204,11 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 		if !current(p.accounts) {
 			return runner.Result{Verdict: runner.AccountUnreadable}
 		}
+		if p.Add != nil && d.result.Verdict == runner.AwaitingAdd && j.Kind != keep.JobPutBack {
+			return p.execute(stepCtx, j, t, d, now)
+		}
 		// Cache decisions, never raw search responses, account links or payloads.
-		if len(p.results) < 512 && d.result.Err == nil && !d.capped {
+		if d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped {
 			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease) + len(d.hold.Name) + len(d.hold.ReleaseID)
 			for _, r := range d.routes {
 				for _, path := range r.Selection.Paths {
@@ -205,12 +225,14 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 		}
 	}
 	r := d.result
+	if p.Add != nil && len(j.Attempts) != 0 {
+		r.Attempts = filterAttempts(r.Attempts, terminal(j))
+	}
 	if len(d.routes) > 0 {
 		// Bridge the gap between verification and the durable binding. A cached
 		// decision can outlive its first binding, for example after Unkeep.
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
-		rec, err := p.Vault.Get(ctx, vault.Key(d.hold.VaultKey))
-		if err != nil || rec.Key != vault.Key(d.hold.VaultKey) || d.hold.Protocol == core.ProtocolTorrent && (!covers(rec, rec.Key, d.binding) || !p.privacyHolds(ctx, d)) {
+		if !p.verified(ctx, d) {
 			r.Release()
 			delete(p.results, key)
 			resume := d.result.ResumeRelease
@@ -218,6 +240,16 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 				resume = prior.encode() // the share is still spent: keep the count
 			}
 			return runner.Result{Err: vault.ErrPayloadMissing, ResumeRelease: resume}
+		}
+		if p.Add != nil && d.hold.Protocol == core.ProtocolTorrent {
+			r.Settle, r.Err = p.adopt(ctx, j, d)
+			if r.Err != nil {
+				r.Verdict = runner.Retry
+				return r
+			}
+			if r.Settle != nil {
+				return r
+			}
 		}
 		accounts := p.accounts
 		r.Publish = func(ctx context.Context, tx *keep.Store, j keep.Job) error {
@@ -228,6 +260,12 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 		}
 	}
 	return r
+}
+
+func (p *pass) verified(ctx context.Context, d decision) bool {
+	key := vault.Key(d.hold.VaultKey)
+	rec, err := p.Vault.Get(ctx, key)
+	return err == nil && rec != nil && rec.Key == key && (d.hold.Protocol != core.ProtocolTorrent || covers(rec, key, d.binding) && p.privacyHolds(ctx, d))
 }
 
 // privacyHolds rechecks a torrent decision, cached ones included, against
@@ -349,6 +387,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	for i, r := range rows {
 		if r.Protocol == core.ProtocolTorrent && !p.loaded {
 			if p.Inventories != nil {
+				p.readAt = now
 				p.accounts = p.Inventories(ctx)
 			}
 			p.loaded = true
@@ -447,9 +486,13 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		result.ResumeRelease = best.encode()
 	default:
 		result.Verdict = runner.AwaitingAdd
+		if p.Add != nil {
+			d.candidates = rows
+		}
 		result.ResumeRelease = best.encode()
 	}
-	return decision{result: result}
+	d.result = result
+	return d
 }
 
 type itemKey struct{ provider, fp, hash, id string }
@@ -525,12 +568,17 @@ func (p *pass) files(ctx context.Context, a debrid.KeepInventory, hash, id strin
 	return f, err
 }
 
+func torrentHash(hash string) bool {
+	if len(hash) != 40 {
+		return false
+	}
+	_, err := hex.DecodeString(hash)
+	return err == nil
+}
+
 func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *probes, now time.Time) (decision, string, error) {
 	hash := r.TorrentInfoHash()
-	if len(hash) != 40 {
-		return decision{}, "no-hash", nil
-	}
-	if _, err := hex.DecodeString(hash); err != nil {
+	if !torrentHash(hash) {
 		return decision{}, "no-hash", nil
 	}
 	var issue error
@@ -564,30 +612,16 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 				issue = errors.Join(issue, err)
 				continue
 			}
-			if len(files) == 0 {
-				continue
-			}
-			choice, selection, ok := choose(t, r, files)
-			if !ok {
-				continue
-			}
-			if len(d.routes) == 0 {
-				d.binding = keep.Binding{FilePath: choice.Path, FileSize: choice.Size, BoundBy: keep.BoundByMatch}
+			if d.addItem(t, r, a, it.ID, files, now) && len(d.routes) == 1 {
 				payload = files
 			}
-			if choice.Path != d.binding.FilePath || choice.Size != d.binding.FileSize {
-				continue
-			}
-			route := keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: it.ID, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now}
-			d.routes = append(d.routes, route)
 		}
 		if b.exhausted || b.invalid {
 			break
 		}
 	}
 	if len(d.routes) > 0 {
-		r.InfoHash = hash
-		key, private, err := p.descriptor(ctx, r, payload, d.binding)
+		err := p.describe(ctx, &d, r, payload, now)
 		if errors.Is(err, vault.ErrDead) {
 			return decision{}, "not-held", nil
 		}
@@ -599,8 +633,6 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			// ranked candidate bind in its place.
 			return decision{}, "missing", err
 		}
-		d.private = private
-		d.hold = keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolTorrent, ContentKey: hash, Name: r.Name, Size: r.Size, VaultKey: string(key), VerifiedAt: now}
 		return d, "matched", nil
 	}
 	if pending {
@@ -610,4 +642,33 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 		return decision{}, "unreadable", issue
 	}
 	return decision{}, "not-held", nil
+}
+
+func (d *decision) addItem(t *core.Title, r core.Release, a debrid.KeepInventory, id string, files []debrid.KeepFile, now time.Time) bool {
+	if len(files) == 0 {
+		return false
+	}
+	choice, selection, ok := choose(t, r, files)
+	if !ok {
+		return false
+	}
+	if len(d.routes) == 0 {
+		d.binding = keep.Binding{FilePath: choice.Path, FileSize: choice.Size, BoundBy: keep.BoundByMatch}
+	}
+	if choice.Path != d.binding.FilePath || choice.Size != d.binding.FileSize {
+		return false
+	}
+	d.routes = append(d.routes, keep.Route{ProviderID: a.ProviderID, AccountFP: a.Fingerprint, ItemID: id, Origin: keep.OriginMatched, Status: keep.RoutePresent, Selection: selection, SeenAt: now})
+	return true
+}
+
+func (p *pass) describe(ctx context.Context, d *decision, r core.Release, files []debrid.KeepFile, now time.Time) error {
+	r.InfoHash = r.TorrentInfoHash()
+	key, private, err := p.descriptor(ctx, r, files, d.binding)
+	if err != nil {
+		return err
+	}
+	d.private = private
+	d.hold = keep.Hold{ReleaseID: r.ID, Protocol: core.ProtocolTorrent, ContentKey: r.InfoHash, Name: r.Name, Size: r.Size, VaultKey: string(key), VerifiedAt: now}
+	return nil
 }

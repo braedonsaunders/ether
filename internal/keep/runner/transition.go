@@ -15,7 +15,7 @@ const (
 	renewEvery = 30 * time.Second
 )
 
-// Verdict is the result of a read-only matching step.
+// Verdict is the result of a Keep step.
 type Verdict uint8
 
 const (
@@ -27,6 +27,7 @@ const (
 	AccountUnreadable
 	Picked
 	Unverified
+	Exhausted
 )
 
 // Permanent marks a step error that only a change or an owner action can
@@ -234,7 +235,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	since := j.WaitingSince
 	j.WaitingSince = time.Time{}
 	switch r.Verdict {
-	case Matched, Unreleased, Unverified, AwaitingAdd, Picked, Downloading:
+	case Matched, Unreleased, Unverified, AwaitingAdd, Picked, Downloading, Exhausted:
 		// A verdict states what its search covered; a retry keeps the last.
 		j.Coverage = r.Coverage
 	}
@@ -252,6 +253,13 @@ func resolve(j keep.Job, e event) keep.Job {
 		// Passive wait. A successor or fresh evidence must wake this job.
 		j.Reason = keep.ReasonUnverified
 		j.WaitUntil, j.Park = keep.Passive, keep.ParkEvidence
+	case Exhausted:
+		j.Outcome = keep.JobExhausted
+		if j.Adds >= keep.MaxAdds {
+			j.Status = keep.JobFailed
+		} else {
+			j.WaitUntil = e.now.Add(24 * time.Hour)
+		}
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {

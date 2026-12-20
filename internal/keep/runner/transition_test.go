@@ -372,3 +372,13 @@ func TestNoResultIsDueWhenWritten(t *testing.T) {
 		}
 	}
 }
+
+func TestExhausted(t *testing.T) {
+	now := time.Unix(2000000000, 0)
+	for _, adds := range []int{1, keep.MaxAdds} {
+		j := resolve(keep.Job{Adds: adds}, event{now: now, result: Result{Verdict: Exhausted}})
+		if j.Outcome != keep.JobExhausted || adds == keep.MaxAdds && j.Status != keep.JobFailed || adds < keep.MaxAdds && (j.Status != keep.JobParked || !j.WaitUntil.Equal(now.Add(24*time.Hour))) {
+			t.Error(adds, j)
+		}
+	}
+}

@@ -190,6 +190,9 @@ func TestKeepObservationEveryKind(t *testing.T) {
 	var viewed []string
 	for _, inv := range s.KeepInventories(keepReadContext(t.Context())) {
 		viewed = append(viewed, strings.TrimPrefix(inv.ProviderID, "id-"))
+		if inv.Kind != strings.TrimPrefix(inv.ProviderID, "id-") {
+			t.Errorf("missing provider kind for %s", inv.ProviderID)
+		}
 		if inv.Err != nil || inv.Fingerprint == "" {
 			t.Errorf("%s: view %+v", inv.ProviderID, inv)
 		}

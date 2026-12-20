@@ -15,5 +15,5 @@ func RecordWarnings(t *testing.T) func() []string {
 func TurnOnce(ctx context.Context, r Runner, node string) error {
 	w := worker{store: r.Store.AsLeader(node, 0), node: node, rec: r.Reconcile, rs: &reconState{}}
 	started := false
-	return w.turn(ctx, &started, r.NewPass).err
+	return w.turn(ctx, &started, func() Step { return r.NewPass(w.store) }).err
 }

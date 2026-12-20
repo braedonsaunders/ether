@@ -118,6 +118,7 @@ const (
 )
 
 // Route is one provider account holding or serving a hold.
+// Provider aliases with the same AccountFP count as one place holding a file.
 type Route struct {
 	HoldID         int64
 	ProviderID     string

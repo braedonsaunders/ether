@@ -35,7 +35,7 @@ func shareRun(t *testing.T, s *Sources, j keep.Job) (keep.Job, int) {
 		return &episode, nil
 	}
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
-	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.NewPass}.Run(walk)
+	runner.Runner{Store: s.Store, Cluster: c, NewPass: s.LeaderPass}.Run(walk)
 	got = must(s.Store.Job(ctx, j.ID))
 	var r Resume
 	if got.ResumeRelease != "" {
