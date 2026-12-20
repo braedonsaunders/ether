@@ -498,6 +498,20 @@ func TestReconcileUnreadableColumns(t *testing.T) {
 	}
 }
 
+func TestFollowStreak(t *testing.T) {
+	for _, item := range []ItemState{ItemTransfer, ItemSelect} {
+		s, _, clock := newTestStore(t)
+		j, d := openAdd(t, s, clock, 1)
+		must(s.BindSelection(t.Context(), d.ID, "T1", []string{"1"}))
+		asJob(t, s, j, JobParked, d.ReadAt)
+		clock.db = testEpoch.Add(time.Hour)
+		got := must(s.SettleDispatch(t.Context(), leader, Settlement{DispatchID: d.ID, Reading: complete(clock.db, item, "T1")}, park))
+		if !got.ReadAt.Equal(clock.db.Add(Backoff(time.Hour, 0))) {
+			t.Fatal(item, got)
+		}
+	}
+}
+
 func TestReconcileSelectionDue(t *testing.T) {
 	for _, created := range []bool{false, true} {
 		s, _, clock := newTestStore(t)

@@ -42,6 +42,7 @@ func TestChooseNumbering(t *testing.T) {
 
 func TestPickedDetailContinuation(t *testing.T) {
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	ctx := t.Context()
 	j.ResumeRelease = Resume{Version: 1, Source: pack.IndexerID, Release: pack.ID}.encode()
 	j.Reason = keep.ReasonPicked
@@ -50,7 +51,7 @@ func TestPickedDetailContinuation(t *testing.T) {
 		items = append(items, debrid.KeepItem{ID: fmt.Sprint(n)})
 	}
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "p", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
+		return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "f", Items: map[string][]debrid.KeepItem{fixtureHash: items}, Files: func(_ context.Context, _, id string) ([]debrid.KeepFile, error) {
 			if id == fmt.Sprint(maxDetails) {
 				return []debrid.KeepFile{file(member)}, nil
 			}
@@ -77,6 +78,7 @@ func TestEarlierInventoryChanged(t *testing.T) {
 	for _, change := range []string{"rotation", "new item", "pending"} {
 		t.Run(change, func(t *testing.T) {
 			s, j := fixture(t)
+			j = leaseJob(t, s, j)
 			ctx := t.Context()
 			first := pack
 			first.ID = "first"
@@ -84,7 +86,7 @@ func TestEarlierInventoryChanged(t *testing.T) {
 			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
 				return []core.Release{first, pack}, nil
 			}
-			inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
+			inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{}, Files: func(_ context.Context, h, id string) ([]debrid.KeepFile, error) {
 				if h == first.InfoHash {
 					return []debrid.KeepFile{file(member)}, nil
 				}
@@ -185,6 +187,7 @@ func TestUsenetPackRoutes(t *testing.T) {
 // must still detect that an earlier account changed and now has a copy.
 func TestRotatedEarlierPage(t *testing.T) {
 	s, j := fixture(t)
+	j = leaseJob(t, s, j)
 	ctx := t.Context()
 	rows := make([]core.Release, maxCandidates+1)
 	for i := range rows {
@@ -193,7 +196,7 @@ func TestRotatedEarlierPage(t *testing.T) {
 		rows[i].InfoHash = fmt.Sprintf("%040x", i+1)
 	}
 	s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
-	inv := debrid.KeepInventory{ProviderID: "p", Fingerprint: "old", Items: map[string][]debrid.KeepItem{}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+	inv := debrid.KeepInventory{ProviderID: "p", CredentialFP: "cred", Fingerprint: "old", Items: map[string][]debrid.KeepItem{}, Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 		return []debrid.KeepFile{file(member)}, nil
 	}}
 	s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{inv} }

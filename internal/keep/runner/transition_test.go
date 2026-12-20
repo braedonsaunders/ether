@@ -382,3 +382,14 @@ func TestExhausted(t *testing.T) {
 		}
 	}
 }
+
+func TestDownloadStreak(t *testing.T) {
+	now := time.Unix(10000, 0)
+	for _, elapsed := range []time.Duration{0, 10 * time.Minute, time.Hour} {
+		j := keep.Job{Outcome: keep.JobDownloading, WaitingSince: now.Add(-elapsed)}
+		got := resolve(j, event{now: now, result: Result{Verdict: Downloading}})
+		if got.WaitingSince != j.WaitingSince || got.WaitUntil.Sub(now) != max(keep.DownloadRecheck, keep.Backoff(elapsed, 0)) {
+			t.Fatal(elapsed, got)
+		}
+	}
+}

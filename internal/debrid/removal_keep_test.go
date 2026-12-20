@@ -237,8 +237,12 @@ func TestRemovalRuleKeepProtection(t *testing.T) {
 				}
 				return
 			}
-			if asks != 1 {
-				t.Fatalf("protection asked %d times, want 1", asks)
+			wantAsks := int32(1)
+			if row.protection == "error" || row.protection == "panic" {
+				wantAsks = 3
+			}
+			if asks != wantAsks {
+				t.Fatalf("protection asked %d times, want %d", asks, wantAsks)
 			}
 			got := r.keep.asked[0]
 			if got.ClaimID != r.claimID || got.ItemID != "T1" || got.InfoHash != testHash || got.CredentialFP == "" || got.ProviderID == "" ||
@@ -480,7 +484,7 @@ func TestKeepProtectionVetoIsTotal(t *testing.T) {
 						cancel()
 					}
 					got := make(chan bool, 1)
-					go func() { got <- a.keepProtects(ctx, id) }()
+					go func() { held, err := a.keepProtects(ctx, id); got <- held || err != nil }()
 					if when == "cancelled during" {
 						if input == "good" {
 							<-entered // the protection is running
@@ -1513,6 +1517,45 @@ func TestAckWaitTakeUpUnseenWithoutProtection(t *testing.T) {
 	}
 }
 
+func TestKeepProtectionRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+		held     bool
+		state    string
+	}{
+		{"clear", 1, false, "removed"}, {"held", 1, true, "kept"}, {"persistent", 10, false, "kept"}, {"positive", 0, true, "kept"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := store.OpenTest(t)
+			f := &fakeRD{cached: false}
+			srv := httptest.NewServer(f.handler(t))
+			defer srv.Close()
+			firstRun(t, startRun(t, db, f, srv.URL, claimTestNow, nil), true, "removing", "removed")
+			k := &fakeKeep{db: db}
+			hook := func(ctx context.Context, item KeepRemoval) (bool, error) {
+				if _, err := k.protected(ctx, item); err != nil {
+					return false, err
+				}
+				if k.calls.Load() <= tc.failures {
+					return false, errors.New("temporary read failure")
+				}
+				return tc.held, nil
+			}
+			startKeepRun(t, db, srv.URL, claimTestNow.Add(5*time.Second), nil, hook).Close()
+			startKeepRun(t, db, srv.URL, claimTestNow.Add(10*time.Second), nil, k.protected).Close()
+			var state string
+			var due int64
+			if err := db.QueryRow("SELECT remove_state,cleanup_due FROM debrid_claims").Scan(&state, &due); err != nil {
+				t.Fatal(err)
+			}
+			if state != tc.state || due != 0 || len(f.deleted) != boolInt(tc.state == "removed") || len(k.wrong) > 0 || k.calls.Load() != min(tc.failures+1, 3) {
+				t.Fatal(k.calls.Load(), f.deleted, state, due, k.wrong)
+			}
+		})
+	}
+}
+
 // A clear Keep answer preserves TestRemovalRule's base row on every
 // provider. A positive answer can only veto. Compare after cleanup drains.
 func TestKeepRemovalParity(t *testing.T) {
@@ -1542,5 +1585,45 @@ func TestKeepRemovalParity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestKeepRemovalOtherClaim(t *testing.T) {
+	for _, c := range ruleClasses {
+		for _, hooked := range []bool{false, true} {
+			for _, state := range []string{"refused", "sent", "unclear", "acked", "exact"} {
+				t.Run(fmt.Sprintf("%s/hook=%t/%s", c.kind, hooked, state), func(t *testing.T) {
+					got := runRuleRow(t, c.kind, func(e *ruleEnv) {
+						db := e.scope.w.db
+						if hooked {
+							s := &Service{db: db, cfg: removalOn, playTrials: map[leaseKey]*playTrial{}}
+							s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return false, nil })
+							e.scope.svc = s
+						}
+						other := claimTestScope(db, c.kind, true)
+						if state == "exact" {
+							other.hash = strings.Repeat("b", 40)
+						}
+						a := other.begin()
+						a.send(e.ctx)
+						switch state {
+						case "refused":
+							a.fail(core.ErrReleaseRejected)
+						case "unclear":
+							a.fail(ErrTransport)
+						case "acked":
+							a.ack(claimAnswer{itemKind: itemTorrent, itemID: "T2"})
+						case "exact":
+							a.ack(e.ans)
+						}
+						flushClaims(e.t, other.w)
+					})
+					want := c.deletes && (!hooked || state == "refused")
+					if got != boolInt(want) {
+						t.Fatalf("deletes %d, want %t", got, want)
+					}
+				})
+			}
+		}
 	}
 }

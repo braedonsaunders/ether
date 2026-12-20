@@ -15,7 +15,7 @@ import (
 var executionTime = time.Unix(1900000000, 0).UTC()
 
 func leaseJob(t *testing.T, s Sources, j keep.Job) keep.Job {
-	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", executionTime.Add(time.Hour)
+	j.Status, j.OwnerNode, j.LeaseUntil = keep.JobRunning, "node", must(s.Store.DatabaseTime(t.Context())).Add(time.Hour)
 	j.WaitUntil = time.Time{}
 	return must(s.Store.UpdateJob(t.Context(), j))
 }
@@ -32,6 +32,9 @@ func execution(t *testing.T) (Sources, keep.Job) {
 			}
 			return []debrid.KeepFile{file(member)}, nil
 		}}}
+	}
+	s.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+		return debrid.KeepClaim{}, false, nil
 	}
 	s.RemovalStarted = func(context.Context, string, string) (bool, error) { return false, nil }
 	return s, leaseJob(t, s, j)
@@ -87,6 +90,7 @@ func TestExecuteReceipt(t *testing.T) {
 			if tc.name == "no files" {
 				a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return nil, debrid.ErrListIncomplete }
 			}
+			a.Refresh = func(context.Context) debrid.KeepInventory { return a }
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			protected := false
 			s.RemovalStarted = func(ctx context.Context, fp, id string) (bool, error) {
@@ -196,7 +200,7 @@ func TestExecuteChoice(t *testing.T) {
 				wantErr = core.ErrWaitingForSlot
 			case "alias":
 				b.Fingerprint = a.Fingerprint
-				verdict = runner.AwaitingAdd
+				want, wantErr = 2, core.ErrWaitingForSlot
 			case "wait":
 				wantErr = core.ErrWaitingForSlot
 			case "credential":
@@ -427,6 +431,7 @@ func TestExecuteSiblings(t *testing.T) {
 				return []debrid.KeepFile{file(member), file(other)}, nil
 			}
 			sent := 0
+			a.Refresh = func(ctx context.Context) debrid.KeepInventory { return s.Inventories(ctx)[0] }
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
 				if sent != 0 && mode != "open" {
 					a.Items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}
@@ -595,6 +600,120 @@ func TestExecuteFreshChoice(t *testing.T) {
 	}
 	if calls != 2 {
 		t.Fatal(calls)
+	}
+}
+
+func TestExecuteAdmission(t *testing.T) {
+	for _, name := range []string{"marked", "no hash", "budget", "no claim reader", "no protection", "no files", "read only", "expiry unsent", "expiry rejected", "expiry failed"} {
+		t.Run(name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			a := s.Inventories(ctx)[0]
+			calls := 0
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				calls++
+				if name == "marked" {
+					return debrid.KeepReceipt{}, debrid.ErrAddRefused
+				}
+				return debrid.KeepReceipt{}, nil
+			}
+			switch name {
+			case "marked":
+				for range 256 {
+					j.Attempts = append(j.Attempts, keep.Attempt{ReleaseID: "other", Outcome: "not-held"})
+				}
+				j = must(s.Store.UpdateJob(ctx, j))
+			case "no hash":
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+					rs := rankedRows(1)
+					rs[0].InfoHash = ""
+					return rs, nil
+				}
+			case "budget":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+			case "no claim reader":
+				s.Claim = nil
+			case "no protection":
+				s.RemovalStarted = nil
+			case "no files":
+				a.Files = nil
+			case "read only":
+				s.Add = nil
+				a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
+				s.RemovalStarted = func(context.Context, string, string) (bool, error) { return true, nil }
+			case "expiry unsent", "expiry rejected", "expiry failed":
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				defer cancel()
+				s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+					check(t, authorize(ctx, id, q))
+					cancel()
+					return debrid.KeepReceipt{Sent: name != "expiry unsent", Outcome: map[string]debrid.KeepOutcome{"expiry unsent": debrid.KeepUnsent, "expiry rejected": debrid.KeepRejected, "expiry failed": debrid.KeepFailed}[name]}, context.DeadlineExceeded
+				}
+			}
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			r := s.NewPass().Run(ctx, j)
+			switch name {
+			case "marked":
+				next := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
+				next.OwnerNode = j.OwnerNode
+				got := must(s.Store.UpdateJob(ctx, next))
+				if calls != 1 || got.Adds != 0 || !terminal(got)["r000"] || got.WaitUntil.After(executionTime) {
+					t.Fatalf("calls %d, adds %d, spent %v, wait %v", calls, got.Adds, terminal(got), got.WaitUntil)
+				}
+			case "no hash":
+				if r.Verdict != runner.AwaitingAdd || calls != 0 {
+					t.Fatal(r, calls)
+				}
+			case "expiry unsent", "expiry rejected", "expiry failed":
+				got := settle(t, s, j, r)
+				if (got.Adds == 0) != (name == "expiry unsent") || len(must(s.Store.TitleDispatches(t.Context(), j.KeepID, j.TitleKey))) != 0 {
+					t.Fatal(got)
+				}
+			default:
+				if r.Release != nil {
+					defer r.Release()
+				}
+				if calls != 0 || r.Publish != nil || r.Err == nil {
+					t.Fatal(calls, r)
+				}
+			}
+		})
+	}
+}
+
+func TestExecuteRefresh(t *testing.T) {
+	ctx := t.Context()
+	s, j := execution(t)
+	var listed, refreshed, details [3]int
+	s.Inventories = func(context.Context) []debrid.KeepInventory {
+		var out []debrid.KeepInventory
+		for i, id := range []string{"one", "alias", "other"} {
+			listed[i]++
+			a := debrid.KeepInventory{ProviderID: id, Kind: "realdebrid", CredentialFP: id, Fingerprint: "shared", Items: map[string][]debrid.KeepItem{rankedHash(0): {{ID: "existing"}}}}
+			if i == 2 {
+				a.Fingerprint = "other"
+			}
+			a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+				details[i]++
+				return []debrid.KeepFile{file("wrong.mkv")}, nil
+			}
+			a.Refresh = func(context.Context) debrid.KeepInventory { refreshed[i]++; return a }
+			out = append(out, a)
+		}
+		return out
+	}
+	s.Add = func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return debrid.KeepReceipt{Sent: true}, nil
+	}
+	step := s.NewPass()
+	for range 2 {
+		step.Run(ctx, j)
+	}
+	if listed != [3]int{1, 1, 1} || refreshed != [3]int{1, 1, 0} || details != [3]int{2, 2, 1} {
+		t.Fatal(listed, refreshed, details)
 	}
 }
 

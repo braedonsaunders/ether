@@ -2,11 +2,14 @@ package app
 
 import (
 	"context"
+	"errors"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Build the store before debrid so even startup cleanup sees Keep's
@@ -27,12 +30,29 @@ func (a *App) initKeep(installID string) {
 }
 
 func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool, error) {
+	// A negative lookup must not scan all routes or running adoptions
+	// during an online upgrade. Successful migration checks are cached.
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
+	defer cancel()
+	for _, version := range []int{5, 8} {
+		ready, err := store.Applied(ctx, a.db, "keep", version)
+		if err != nil {
+			return false, err
+		}
+		if !ready {
+			return false, errors.New("keep: protection index pending")
+		}
+	}
 	// Removal supplies one ID for either namespace. A collision keeps both.
-	return a.keepRunner.Store.ItemProtected(ctx, keep.ItemRef{
+	held, err := a.keepRunner.Store.ItemProtected(ctx, keep.ItemRef{
 		ClaimID: item.ClaimID, ProviderID: item.ProviderID, CredentialFP: item.CredentialFP,
 		InfoHash: item.InfoHash, ItemID: item.ItemID, QueueID: item.ItemID,
 		OnAccount: item.OnAccount, Configured: item.Configured,
 	})
+	if err == nil {
+		err = ctx.Err()
+	}
+	return held, err
 }
 
 func (a *App) keepReconcile() *runner.Reconcile {
@@ -41,10 +61,4 @@ func (a *App) keepReconcile() *runner.Reconcile {
 		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccounts,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
-}
-
-func (a *App) startKeep(ctx context.Context, start func(func())) {
-	if a.keepRunner.Store != nil {
-		start(func() { a.keepRunner.Run(ctx) })
-	}
 }

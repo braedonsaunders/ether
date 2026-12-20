@@ -43,6 +43,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		return runner.Result{Err: err}
 	}
 	if len(open) != 0 {
+		// BeginDispatch admits at most one open add per title of a keep.
 		o := open[0]
 		if !o.Unreadable && o.JobID == j.ID && (o.State == keep.DispatchPending || o.State == keep.DispatchSelecting) {
 			r.Verdict = runner.Downloading
@@ -50,29 +51,32 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		}
 		return runner.Result{Err: keep.ErrTitleAddOpen}
 	}
+	eligible := false
 	i := slices.IndexFunc(d.candidates, func(rel core.Release) bool {
-		return rel.Protocol == core.ProtocolTorrent && !spent[rel.ID] && torrentHash(rel.TorrentInfoHash())
+		if rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash()) {
+			return false
+		}
+		eligible = true
+		return !spent[rel.ID]
 	})
 	if i < 0 || j.Adds >= keep.MaxAdds {
-		r.Verdict = runner.Exhausted
+		if eligible || j.Adds >= keep.MaxAdds {
+			r.Verdict = runner.Exhausted
+		}
 		return r
 	}
 	rel := d.candidates[i]
 	rel.InfoHash = rel.TorrentInfoHash()
-	// Provider order decides priority. Aliases of one account get one try.
-	seen := make(map[string]bool)
+	// Only a disabled or missing provider lets the next alias try.
 	for _, a := range p.accounts {
-		if seen[a.Fingerprint] {
-			continue
+		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
+			r.Verdict, r.Err = runner.Retry, context.DeadlineExceeded
+			return r
 		}
-		seen[a.Fingerprint] = true
 		receipt, row, err := p.send(ctx, j, a, rel)
 		// A sibling in this walk must see the new item and choose its own file.
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
-			*p = *p.newPass()
-		}
-		if ctx.Err() != nil {
-			return runner.Result{Err: ctx.Err()}
+			p.changed(a.Fingerprint)
 		}
 		r.Verdict, r.Err = runner.Retry, err
 		if row.ID != "" {
@@ -81,6 +85,10 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			return r
 		}
 		switch {
+		case errors.Is(err, debrid.ErrAddRefused):
+			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
+			r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused"})
+			r.Verdict, r.Err = runner.Refused, nil
 		case errors.Is(err, debrid.ErrKeepSendCap), errors.Is(err, keep.ErrSendsSpent):
 			r.Verdict, r.Err = runner.Exhausted, nil
 		case receipt.Outcome == debrid.KeepPending:
@@ -260,6 +268,9 @@ func (p *pass) adopt(ctx context.Context, j keep.Job, d decision) (*keep.Settlem
 		}
 		if pending == nil {
 			continue
+		}
+		if p.Claim == nil {
+			return nil, keep.ErrStale
 		}
 		c, found, err := p.Claim(ctx, pending.ClaimID, pending.InstallID, pending.ProviderID, pending.CredentialFP, pending.ContentKey)
 		if err != nil {
