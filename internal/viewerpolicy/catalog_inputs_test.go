@@ -49,6 +49,25 @@ func TestCatalogRefreshLeavesPolicyEpochAlone(t *testing.T) {
 	if after, _ := viewerpolicy.Read(ctx, db); after != before {
 		t.Fatalf("a refresh with no policy change advanced the epoch %d -> %d", before, after)
 	}
+	// Fetch stamps are never policy inputs on either driver.
+	if _, err := db.ExecContext(ctx, `UPDATE catalog_titles SET fetched_at=fetched_at+1, detail_at=detail_at+1 WHERE key=?`, int64(title.Key)); err != nil {
+		t.Fatal(err)
+	}
+	// Statement triggers fire for statements that changed no row; those must
+	// not advance the epoch either.
+	for _, stmt := range []string{
+		`UPDATE favorites_items SET added_at=added_at WHERE viewer_id=-999`,
+		`DELETE FROM favorites_items WHERE viewer_id=-999`,
+		`UPDATE catalog_titles SET rating=rating WHERE key=-999`,
+		`DELETE FROM catalog_titles WHERE key=-999`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if after, _ := viewerpolicy.Read(ctx, db); after != before {
+		t.Fatalf("a fetch stamp or no-row statement advanced the epoch %d -> %d", before, after)
+	}
 	rerated := refreshed
 	rerated.ContentRating = "R"
 	if err := c.UpsertTitle(ctx, rerated, true); err != nil {
