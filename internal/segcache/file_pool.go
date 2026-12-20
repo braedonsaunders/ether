@@ -53,6 +53,7 @@ func (c *Cache) SetFilePool(files FilePool) {
 	c.mu.Lock()
 	c.files = files
 	c.filesKnown = false
+	c.admissionFailed = false
 	c.publishRoomLocked()
 	c.mu.Unlock()
 	if c.shared != nil || c.indexed.Load() {

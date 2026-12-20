@@ -148,13 +148,13 @@ type Cache struct {
 	// AdmissibleRoom (room.go). room is published under mu from the figures
 	// it reads; fileAccounted (the whole-file bytes the last admission saw,
 	// with what it admitted), filesKnown (it is from the current file pool)
-	// and measureFailed (the last volume or usage measurement failed; the
-	// room alone reads unknown, UsageLimit keeps its inputs) are guarded by
-	// mu.
-	room          atomic.Int64
-	fileAccounted int64
-	filesKnown    bool
-	measureFailed bool
+	// and the two independent measurement failures are guarded by mu. A
+	// failure hides the room without changing UsageLimit.
+	room            atomic.Int64
+	fileAccounted   int64
+	filesKnown      bool
+	admissionFailed bool
+	floorFailed     bool
 
 	protMu     sync.Mutex
 	protFn     func() map[string]bool

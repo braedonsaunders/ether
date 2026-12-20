@@ -1,8 +1,7 @@
 package segcache
 
-// AdmissibleRoom is the number of bytes the cache can take right now without
-// evicting anything: its limit (the budget, or the free-space floor's last
-// measured cap when lower) less the resident segments, the segment writes
+// AdmissibleRoom estimates how many bytes fit below budget eviction and
+// within the measured free-space cap. It deducts resident segments, writes
 // still reserved, the dropped bytes still waiting to be unlinked and, with a
 // file pool attached, the whole-file bytes its last admission saw. It is
 // conservative: eviction candidates earn no credit, and a file removed since
@@ -17,7 +16,8 @@ package segcache
 // good one, with no limit and nothing measured, before the first admission
 // with a file pool attached, with the cache off or closed, and for a cache
 // shared between nodes, whose usage lives in the shared database rather than
-// in this node's memory.
+// in this node's memory. Without an active local fallback a clustered
+// cache therefore gets only ordinary playback depth.
 func (c *Cache) AdmissibleRoom() int64 {
 	if c.shared != nil {
 		if fallback := c.shared.localFallback(); fallback != nil {
@@ -35,7 +35,7 @@ func (c *Cache) publishRoomLocked() {
 
 func (c *Cache) roomLocked() int64 {
 	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
-		(c.files != nil && !c.filesKnown) || c.measureFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
+		(c.files != nil && !c.filesKnown) || c.admissionFailed || c.floorFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
 		return 0 // includes a floor with no measurement yet
 	}
 	limit := usageLimit(c.budget, c.floorCapSnap, c.floorOKSnap)
@@ -45,8 +45,13 @@ func (c *Cache) roomLocked() int64 {
 	if limit < 0 {
 		return 0 // no limit and nothing measured
 	}
+	if c.budget > 0 {
+		limit = min(limit, highWatermark(c.budget)-1)
+	}
 	used := c.used + c.segmentReserved + c.pendingUnlinkBytes
 	if c.files != nil {
+		// Conservative against the segment volume floor when whole files
+		// live on a separate disk. Both still count against the budget.
 		used += c.fileAccounted
 	}
 	return max(0, limit-used)

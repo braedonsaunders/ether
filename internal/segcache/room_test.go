@@ -59,7 +59,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 				t.Fatal(err)
 			}
 			return c
-		}, 750},
+		}, 699},
 		{"no limit and nothing measured", func(t *testing.T) *Cache {
 			c := indexed(t, 0)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
@@ -70,20 +70,20 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 			mustPut(t, c, "a", 1, payload("a", 1, 1, 200))
 			return c
-		}, 700},
+		}, 649},
 		{"replacing a segment counts it once", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 			mustPut(t, c, "a", 0, payload("a", 0, 2, 300))
 			return c
-		}, 700},
+		}, 649},
 		{"eviction candidates earn no credit", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			for i := range 9 {
 				mustPut(t, c, "old", i, payload("old", i, 1, 100))
 			}
 			return c
-		}, 100},
+		}, 49},
 		{"a removed release gives its room back", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 300))
@@ -92,13 +92,13 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 				t.Fatal(err)
 			}
 			return c
-		}, 800},
+		}, 749},
 		{"a lower budget", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 300))
 			c.SetBudget(500)
 			return c
-		}, 200},
+		}, 174},
 		{"floor on but not measured yet", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			c.mu.Lock()
@@ -178,7 +178,20 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 				t.Fatal(err)
 			}
 			return c
-		}, 500},
+		}, 449},
+		{"whole files on a separate volume still count against the floor", func(t *testing.T) *Cache {
+			c := indexed(t, 2000)
+			vol := &fakeVolume{total: 1000}
+			vol.other.Store(450)
+			vol.cache = func() int64 { return 0 }
+			c.SetDiskUsage(vol.usage)
+			c.SetFileDiskUsage(func() (int64, int64, error) { return 2000, 1800, nil })
+			c.SetFilePool(&fixedFilePool{accounted: 200})
+			if err := c.MakeFileRoom(200, 0, 0, nil); err != nil {
+				t.Fatal(err)
+			}
+			return c
+		}, 300},
 		{"cache off", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			c.SetPolicy(Policy{Mode: "off"})
@@ -203,7 +216,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			c.SetFilePool(&fixedFilePool{accounted: 400})
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 			return c
-		}, 500},
+		}, 449},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := tc.setup(t)
@@ -229,15 +242,18 @@ func TestAdmissibleRoomCountsReservationsAndSkipsSharedCaches(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkRoomPublished(t, c, "reserved")
-	if got := c.AdmissibleRoom(); got != 600 {
-		t.Fatalf("room with 300 reserved and 100 in files: %d, want 600", got)
+	if got := c.AdmissibleRoom(); got != 549 {
+		t.Fatalf("room with 300 reserved and 100 in files: %d, want 549", got)
 	}
 	c.endReservation(lease, 300)
 	checkRoomPublished(t, c, "released")
-	if got := c.AdmissibleRoom(); got != 900 {
-		t.Fatalf("room after the reservation ended: %d, want 900", got)
+	if got := c.AdmissibleRoom(); got != 849 {
+		t.Fatalf("room after the reservation ended: %d, want 849", got)
 	}
 
+	if got := (&Cache{shared: &sharedCache{fallback: c}}).AdmissibleRoom(); got != 849 {
+		t.Fatalf("fallback room %d", got)
+	}
 	shared, _ := openSharedT(t, t.TempDir(), 1000, "node-a")
 	mustPut(t, shared, "a", 0, payload("a", 0, 1, 100))
 	if got := shared.AdmissibleRoom(); got != 0 {
@@ -258,8 +274,8 @@ func TestAdmissibleRoomCountsPendingUnlinks(t *testing.T) {
 	c.mu.Unlock()
 	mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 	checkRoomPublished(t, c, "put")
-	if got := c.AdmissibleRoom(); got != 650 {
-		t.Fatalf("room %d, want 650", got)
+	if got := c.AdmissibleRoom(); got != 599 {
+		t.Fatalf("room %d, want 599", got)
 	}
 }
 
@@ -295,6 +311,18 @@ func TestFailedMeasurementLeavesTheUsageLimit(t *testing.T) {
 			}
 			vol.fail.Store(true)
 			tc.fail(t, c)
+			vol.fail.Store(false)
+			measure := func() { c.floorCap(func() (int64, error) { return 100, nil }, true) }
+			admit := func() {
+				if _, err := c.PrepareFileRoom(1); err != nil {
+					t.Fatal(err)
+				}
+			}
+			other, recoverSample := measure, admit
+			if tc.name == "free-space measurement" {
+				other, recoverSample = admit, measure
+			}
+			other()
 			checkRoomPublished(t, c, "failed")
 			if got := c.AdmissibleRoom(); got != 0 {
 				t.Errorf("room after a failed measurement %d, want 0", got)
@@ -302,6 +330,26 @@ func TestFailedMeasurementLeavesTheUsageLimit(t *testing.T) {
 			if got := c.UsageLimit(); got != 500 {
 				t.Errorf("limit after a failed measurement %d, want 500 as before", got)
 			}
+			recoverSample()
+			if got := c.AdmissibleRoom(); got != 400 {
+				t.Errorf("after recovery got %d", got)
+			}
 		})
+	}
+}
+
+func TestAdmissibleRoomStopsBeforeEviction(t *testing.T) {
+	c := openT(t, t.TempDir(), 1000)
+	if err := c.Account(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ used, want int64 }{{900, 49}, {949, 0}, {950, 0}, {951, 0}} {
+		c.mu.Lock()
+		c.segmentReserved = tc.used
+		c.publishRoomLocked()
+		c.mu.Unlock()
+		if got := c.AdmissibleRoom(); got != tc.want || c.UsageLimit() != 1000 {
+			t.Errorf("reserved %d: room %d, want %d, limit %d", tc.used, got, tc.want, c.UsageLimit())
+		}
 	}
 }

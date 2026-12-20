@@ -932,8 +932,8 @@ func TestMediaCacheRoomCountsFileReservations(t *testing.T) {
 	if _, err := ns.Put(ctx, "whole", bytes.NewReader(bytes.Repeat([]byte("w"), 200)), 200); err != nil {
 		t.Fatal(err)
 	}
-	if got := seg.AdmissibleRoom(); got != 800 {
-		t.Fatalf("room with a 200-byte file: %d, want 800", got)
+	if got := seg.AdmissibleRoom(); got != 749 {
+		t.Fatalf("room with a 200-byte file: %d, want 749", got)
 	}
 	p, err := ns.OpenPartial(ctx, "growing")
 	if err != nil {
@@ -943,13 +943,13 @@ func TestMediaCacheRoomCountsFileReservations(t *testing.T) {
 	if err := p.Reserve(ctx, 400); err != nil {
 		t.Fatal(err)
 	}
-	if got := seg.AdmissibleRoom(); got != 400 {
-		t.Fatalf("room with 400 bytes reserved: %d, want 400", got)
+	if got := seg.AdmissibleRoom(); got != 349 {
+		t.Fatalf("room with 400 bytes reserved: %d, want 349", got)
 	}
 	if err := p.Reserve(ctx, 500); err != nil {
 		t.Fatal(err)
 	}
-	if got := seg.AdmissibleRoom(); got != 300 {
-		t.Fatalf("room after the reservation grew to 500: %d, want 300", got)
+	if got := seg.AdmissibleRoom(); got != 249 {
+		t.Fatalf("room after the reservation grew to 500: %d, want 249", got)
 	}
 }

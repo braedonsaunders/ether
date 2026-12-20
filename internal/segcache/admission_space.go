@@ -75,7 +75,7 @@ func (c *Cache) prepareFileRoom(incoming int64, remoteBudget bool) (*Cache, disk
 	}
 	limit, err := c.measureFileRoom(disk, files, separate)
 	c.mu.Lock()
-	c.measureFailed = err != nil
+	c.admissionFailed = err != nil
 	if err == nil && !separate {
 		c.measuredFloor = limit
 	}
