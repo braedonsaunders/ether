@@ -50,6 +50,7 @@ func (s *sharedCache) measureSMB(force bool) (diskLimit, bool, error) {
 	s.smbSpace = smbDiskSample{limit: limit, at: at}
 	c.mu.Lock()
 	c.measuredFloor = limit
+	c.publishRoomLocked()
 	c.mu.Unlock()
 	return limit, true, nil
 }

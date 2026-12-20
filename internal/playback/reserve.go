@@ -282,7 +282,9 @@ func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, posi
 	}
 	if _, encoder := m.backendUse(s, g.src); encoder {
 		setter.SetReadAheadLead(0, 0)
-		return nil
+		// Keep the reserve ready to yield if the encoder leaves and
+		// playback publishes a lead while this range is still running.
+		return setter
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
 	if setter.SetReadAheadLead(from, end-from) && end > from {

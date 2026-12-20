@@ -131,7 +131,8 @@ func (e *goalEngine) Open(ctx context.Context, releaseID string, nzb []byte) (co
 
 type goalFakeSource struct {
 	*fakeSource
-	e *goalEngine
+	e       *goalEngine
+	driving atomic.Bool
 }
 
 func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
@@ -144,9 +145,10 @@ func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
 
 func (s *goalFakeSource) ReleasePausedBuffers() { s.e.note("release") }
 
-func (s *goalFakeSource) DrivingReadAhead() bool { return true }
+func (s *goalFakeSource) DrivingReadAhead() bool { return s.driving.Load() }
 
 func (s *goalFakeSource) SetReadAheadLead(position, n int64) bool {
+	s.driving.Store(n > 0 && !s.e.refuse)
 	if n > 0 {
 		s.e.note("goal")
 	} else {

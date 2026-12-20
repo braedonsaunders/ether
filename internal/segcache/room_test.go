@@ -9,8 +9,12 @@ import (
 // computed afresh from the accounting: a change that did not publish.
 func checkRoomPublished(t *testing.T, c *Cache, step string) {
 	t.Helper()
+	limit := c.UsageLimit()
+	if got := c.PlaybackUsageLimit(); got != limit {
+		t.Fatalf("%s: playback cap %d, usage limit %d", step, got, limit)
+	}
 	c.mu.Lock()
-	want := c.roomLocked()
+	want := c.roomLocked(limit)
 	c.mu.Unlock()
 	if got := c.AdmissibleRoom(); got != want {
 		t.Fatalf("%s: published room %d, accounting says %d", step, got, want)
@@ -63,6 +67,14 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 		{"no limit and nothing measured", func(t *testing.T) *Cache {
 			c := indexed(t, 0)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
+			return c
+		}, 0},
+		{"zero free-space cap", func(t *testing.T) *Cache {
+			c := indexed(t, 1000)
+			c.SetDiskUsage(func() (int64, int64, error) { return 1000, 49, nil })
+			if c.UsageLimit() != 0 {
+				t.Fatal("expected a zero floor cap")
+			}
 			return c
 		}, 0},
 		{"budget less resident segments", func(t *testing.T) *Cache {
@@ -264,6 +276,7 @@ func TestAdmissibleRoomCountsReservationsAndSkipsSharedCaches(t *testing.T) {
 		t.Fatalf("fallback room %d", got)
 	}
 	shared, _ := openSharedT(t, t.TempDir(), 1000, "node-a")
+	checkRoomPublished(t, shared, "shared before first write")
 	mustPut(t, shared, "a", 0, payload("a", 0, 1, 100))
 	if got := shared.AdmissibleRoom(); got != 0 {
 		t.Fatalf("shared cache room %d, want 0 (unknown)", got)

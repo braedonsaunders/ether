@@ -151,6 +151,7 @@ type Cache struct {
 	// and the two independent measurement failures are guarded by mu. A
 	// failure hides the room without changing UsageLimit.
 	room            atomic.Int64
+	playbackLimit   atomic.Int64 // UsageLimit snapshot for progress reports
 	fileAccounted   int64
 	filesKnown      bool
 	admissionFailed bool
@@ -279,6 +280,7 @@ func openLocal(dir string, budget int64, logger *slog.Logger, now func() time.Ti
 	}
 
 	c.expCond = sync.NewCond(&c.expMu)
+	c.publishRoomLocked()
 	c.initEvictWorker(true)
 	go c.writePinsLoop()
 	used, b := c.Usage()
@@ -725,6 +727,10 @@ func (c *Cache) UsageLimit() int64 {
 	c.floorMu.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	return c.usageLimitLocked(floorCap, floorOK)
+}
+
+func (c *Cache) usageLimitLocked(floorCap int64, floorOK bool) int64 {
 	if c.policy.Mode == "off" {
 		return 0
 	}

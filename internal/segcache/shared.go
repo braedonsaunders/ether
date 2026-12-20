@@ -142,6 +142,7 @@ func openShared(dir, root string, budget int64, db *sql.DB, node string, logger 
 	c := &Cache{dir: dir, dataDir: filepath.Join(root, "shared-data"), logger: logger.With("component", "shared-cache"), budget: max(budget, 0), now: time.Now, protectTTL: defaultProtectTTL}
 	s := &sharedCache{db: db, node: node, c: c, active: map[string]map[string]bool{}, root: root, files: localFiles{}, smb: smb}
 	c.shared = s
+	c.publishRoomLocked()
 	if smb != nil {
 		s.files = smb
 	}

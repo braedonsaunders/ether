@@ -64,6 +64,7 @@ func (f *reservePosting) BodyPart(ctx context.Context, id string, _ []string, pr
 type prefixCache struct {
 	*fakeCache
 	parts sync.Map
+	limit int64
 }
 
 func (c *prefixCache) Get(_ string, i int) ([]byte, bool) {
@@ -79,6 +80,8 @@ func (c *prefixCache) Put(_ string, i int, b []byte) error {
 	return nil
 }
 
+func (c *prefixCache) UsageLimit() int64 { return c.limit }
+
 func (c *prefixCache) Has(_ string, i int) bool { _, ok := c.parts.Load(i); return ok }
 
 // The engine takes over the reserve only when it has a playing reader.
@@ -87,7 +90,7 @@ func TestDirectPlayCachedPrefix(t *testing.T) {
 	for _, kind := range []string{"plain", "rar"} {
 		for _, mode := range []string{"batch", "rolling"} {
 			for _, scenario := range []string{
-				"open", "seek", "cached", "paused", "idle", "cold", "handover", "between reports", "drain",
+				"open", "seek", "cached", "paused", "idle", "cold", "zero cap", "handover", "between reports", "drain", "encoder leaves",
 			} {
 				t.Run(kind+"/"+mode+"/"+scenario, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) { checkReservePrefix(t, kind, mode, scenario) })
@@ -109,7 +112,10 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		f.name, f.data = "movie.rar", vols[0]
 	}
 	doc := f.nzb()
-	cache := &prefixCache{fakeCache: newFakeCache()}
+	cache := &prefixCache{fakeCache: newFakeCache(), limit: -1}
+	if scenario == "zero cap" {
+		cache.limit = 0
+	}
 	opts := stream.Options{
 		PlaybackReadAhead: 5 * time.Minute, ReadAheadMin: reservePart, ReadAheadMax: reservePart, PrefetchParallel: 1,
 	}
@@ -134,7 +140,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	if scenario == "cached" {
 		edge = size
 	}
-	if scenario == "cold" {
+	if scenario == "cold" || scenario == "zero cap" {
 		edge = 0
 	}
 	if err := e.Prefetch(t.Context(), "movie", doc, 0, edge); err != nil {
@@ -163,7 +169,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		}
 		synctest.Wait()
 	}
-	if scenario == "cold" {
+	if scenario == "cold" || scenario == "zero cap" {
 		// An uncached read admits the generation. The next read creates
 		// the cursor before the first playing report.
 		read(2 * reservePart)
@@ -174,6 +180,13 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		pos = 16 * time.Second
 		m.maintainReserve(s, pos, "playing")
 		synctest.Wait()
+		if scenario == "zero cap" {
+			// Beta can request the reserve even if retention is limited.
+			if s.reserve.generation != g || !cache.Has("movie", 13) || cache.Has("movie", 24) {
+				t.Fatal("zero cap did not leave the reserve alone to fill")
+			}
+			return
+		}
 		if s.reserve.generation != nil || !cache.Has("movie", 24) {
 			t.Fatal("cold reader did not fill alone")
 		}
@@ -187,7 +200,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		t.Fatal("opening read missed the cache")
 	}
 	switch scenario {
-	case "handover", "between reports", "drain":
+	case "handover", "between reports", "drain", "encoder leaves":
 		f.stall = make(chan struct{})
 		defer s.reserve.stop()
 	case "paused":
@@ -197,6 +210,18 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	}
 	if (scenario != "idle" && scenario != "paused") != m.sessionCountsForLimit(s, time.Now()) {
 		t.Fatal("wrong session liveness")
+	}
+	if scenario == "encoder leaves" {
+		// Hold a reserve article while the encoder vetoes the lead. The
+		// next report can publish a lead, but still has no reader.
+		encoder := &session{id: "encoder", decision: core.DecisionRemux, cur: &generation{src: src}}
+		m.sessions[encoder.id] = encoder
+		m.maintainReserve(s, pos, s.viewerState)
+		synctest.Wait()
+		if !s.reserve.running || len(f.calls) == 0 {
+			t.Fatal("vetoed reserve did not start")
+		}
+		delete(m.sessions, encoder.id)
 	}
 	m.maintainReserve(s, pos, s.viewerState)
 	synctest.Wait()

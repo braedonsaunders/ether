@@ -513,13 +513,17 @@ func (s *source) playAheadBytes() int64 {
 		return 0
 	}
 	want := int64(min(d.Seconds()*float64(rate), playMaxBytes))
-	if l, ok := s.e.cache.(core.SegmentCacheLimit); ok {
-		switch limit := l.UsageLimit(); {
-		case limit == 0:
-			return 0
-		case limit > 0:
-			want = min(want, limit/(playCacheShare*max(1, s.e.activePlayers())))
-		}
+	var limit int64
+	switch cache := s.e.cache.(type) {
+	case interface{ PlaybackUsageLimit() int64 }:
+		limit = cache.PlaybackUsageLimit()
+	case core.SegmentCacheLimit:
+		limit = cache.UsageLimit()
+	default:
+		return want
+	}
+	if limit >= 0 {
+		want = min(want, limit/(playCacheShare*max(1, s.e.activePlayers())))
 	}
 	return want
 }
@@ -652,16 +656,11 @@ type playWindow struct {
 	lead                             *readAheadLead
 }
 
-// DrivingReadAhead uses the planner's reader selection without consulting
-// the cache on a playback report. A covered reader still owns the fill.
+// DrivingReadAhead requires the same positive depth and eligible reader
+// as the planner. A covered reader still owns the fill.
 func (s *source) DrivingReadAhead() bool {
-	if s.playPaused.Load() || s.e.playbackReadAhead() <= 0 || s.playRate.Load() <= 0 {
-		return false
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	lead := s.playLead.Load()
-	return !s.closed && lead != nil && s.playReaderLocked(time.Now(), lead, s.playMinBytes()) != nil
+	w := s.playWindow()
+	return w.c != nil && w.lead != nil
 }
 
 func (s *source) playMinBytes() int64 {

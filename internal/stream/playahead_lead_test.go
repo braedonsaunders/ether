@@ -490,3 +490,36 @@ func TestReadAheadLeadPlayhead(t *testing.T) {
 		}
 	})
 }
+
+type cappedPlayCache struct {
+	roomCache
+	limit int64
+}
+
+func (c *cappedPlayCache) PlaybackUsageLimit() int64 { return c.limit }
+func (*cappedPlayCache) UsageLimit() int64           { panic("read-ahead waited for the cache limit") }
+
+func TestReadAheadLeadDriving(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &cappedPlayCache{}
+		e := playEngine(t, newFakeFetcher(), cache)
+		s, c := coveredSource(e)
+		for _, tc := range []struct {
+			name  string
+			limit int64
+			want  bool
+		}{
+			{"zero measured cap", 0, false},
+			{"cap too small for ordinary depth", 3, false},
+			{"zero extension room", 1 << 30, true},
+			{"unlimited", -1, true},
+		} {
+			cache.limit = tc.limit
+			got := s.DrivingReadAhead()
+			planned := s.playWindow().c == c
+			if got != tc.want || planned != tc.want {
+				t.Errorf("%s: driving %t, planner %t, want %t", tc.name, got, planned, tc.want)
+			}
+		}
+	})
+}

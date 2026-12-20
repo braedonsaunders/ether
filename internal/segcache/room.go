@@ -27,20 +27,29 @@ func (c *Cache) AdmissibleRoom() int64 {
 	return c.room.Load()
 }
 
-// publishRoomLocked recomputes AdmissibleRoom from the accounting. Every
-// change to a figure it reads calls it, under mu.
-func (c *Cache) publishRoomLocked() {
-	c.room.Store(c.roomLocked())
+// PlaybackUsageLimit returns the last published UsageLimit. A progress
+// report must not wait for a disk measurement under floorMu.
+func (c *Cache) PlaybackUsageLimit() int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.PlaybackUsageLimit()
+		}
+	}
+	return c.playbackLimit.Load()
 }
 
-func (c *Cache) roomLocked() int64 {
+// publishRoomLocked publishes both the ordinary cap and extension room
+// under mu whenever their accounting changes.
+func (c *Cache) publishRoomLocked() {
+	limit := c.usageLimitLocked(c.floorCapSnap, c.floorOKSnap)
+	c.playbackLimit.Store(limit)
+	c.room.Store(c.roomLocked(limit))
+}
+
+func (c *Cache) roomLocked(limit int64) int64 {
 	if c.closed || c.passThrough || c.shared != nil || c.policy.Mode == "off" || !c.indexed.Load() ||
 		(c.files != nil && !c.filesKnown) || c.admissionFailed || c.floorFailed || c.floorEnabled && !c.floorOKSnap && !c.measuredFloor.valid {
 		return 0 // includes a floor with no measurement yet
-	}
-	limit := usageLimit(c.budget, c.floorCapSnap, c.floorOKSnap)
-	if c.measuredFloor.valid {
-		limit = usageLimit(c.budget, max(c.measuredFloor.bytes, 0), true)
 	}
 	if limit < 0 {
 		return 0 // no limit and nothing measured
