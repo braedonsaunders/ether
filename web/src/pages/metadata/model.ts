@@ -46,7 +46,7 @@ export const DEFAULT_STATUS_FRAME: StatusFrame = {
 };
 
 export type BuiltinLayerId =
-  "vignette" | "logo" | "network" | "ribbon" | "marks" | "age" | "ratings";
+  "vignette" | "logo" | "network" | "credits" | "ribbon" | "marks" | "age" | "ratings";
 export type CanvasElementKind = "text" | "shape";
 export type CanvasShapeKind = "rectangle" | "rounded" | "ellipse" | "frame" | "line";
 export type CanvasTextBackdrop = "" | "none" | "frosted" | "filled";
@@ -83,6 +83,8 @@ export type CanvasElement = {
 };
 
 export type CanvasDesign = {
+  creditsIcon?: "film" | "star" | "text";
+  creditsBackdrop?: CanvasTextBackdrop;
   networkColor?: NetworkLogoColor;
   networkBackdrop?: CanvasTextBackdrop;
   objects?: Record<string, ObjectPlacement>;
@@ -105,6 +107,7 @@ export type CanvasLayer = {
   naturalY: number;
   naturalWidth: number;
   naturalHeight: number;
+  safeArea?: { x: number; y: number; width: number; height: number };
   sample?: boolean;
   ageShieldFallback?: boolean;
 };
@@ -123,6 +126,7 @@ export type CanvasPreviewResponse = {
 };
 
 export type StyleOverride = {
+  creditsLocal?: boolean;
   statusFrame?: StatusFrame;
   enabled?: boolean;
   status?: boolean;
@@ -192,6 +196,7 @@ export type OverlayCacheStats = {
 };
 
 export type Overlays = {
+  creditsLocal?: boolean;
   statusFrame?: StatusFrame;
   enabled: boolean;
   episodeBadges: boolean;
@@ -248,6 +253,8 @@ function normalizeCanvas(canvas: CanvasDesign | undefined): CanvasDesign | undef
   if (Object.keys(objects).length > 0 || canvas.objects) out.objects = objects;
   if (elements) out.elements = elements;
   if (order) out.order = order;
+  if (canvas.creditsIcon !== undefined) out.creditsIcon = canvas.creditsIcon;
+  if (canvas.creditsBackdrop !== undefined) out.creditsBackdrop = canvas.creditsBackdrop;
   if (canvas.networkColor !== undefined) out.networkColor = canvas.networkColor;
   if (canvas.networkBackdrop !== undefined) out.networkBackdrop = canvas.networkBackdrop;
   if (canvas.text !== undefined) out.text = canvas.text;
@@ -368,6 +375,7 @@ export function inferOverlaysEnabled(s: Overlays): boolean {
   const objects = s.canvas?.objects;
   if (s.statusFrame?.enabled) return true;
   const isHidden = (id: BuiltinLayerId) => Boolean(objects?.[id]?.hidden);
+  if (objects?.credits && !isHidden("credits") && objects.credits.opacity !== 0) return true;
 
   if ((s.vignette === "dark" || s.vignette === "tinted") && !isHidden("vignette")) return true;
   if (objects?.network && !isHidden("network")) return true;
@@ -666,6 +674,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
   const canvas = normalizeCanvas(settings.canvas);
   return {
     enabled: inferOverlaysEnabled(settings),
+    creditsLocal: settings.creditsLocal ?? false,
     statusFrame: settings.statusFrame ?? { ...DEFAULT_STATUS_FRAME, enabled: false },
     status: settings.status,
     quality: settings.quality,
@@ -680,6 +689,7 @@ export function snapshotAsStyleOverride(settings: Overlays): StyleOverride {
     size: settings.size,
     accent: settings.accent,
     ratingStyle: settings.ratingStyle,
+    ...(settings.ratingSources !== null ? { ratingSources: [...settings.ratingSources] } : {}),
     artworkMode: settings.artworkMode,
     logoSize: settings.logoSize,
     vignette: settings.vignette,

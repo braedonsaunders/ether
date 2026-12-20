@@ -107,6 +107,10 @@ func (d *decodeCorruption) trigger() string {
 
 func corruptHardwareDecodeLine(line string) bool {
 	l := strings.ToLower(line)
+	if strings.Contains(l, "error during qsv decoding") &&
+		(strings.Contains(l, "gpu hang") || strings.Contains(l, "mfx_err_gpu_hang") || strings.Contains(l, "(-21)")) {
+		return true
+	}
 	if strings.Contains(l, "could not find ref with poc") ||
 		strings.Contains(l, "error constructing the frame rps") ||
 		strings.Contains(l, "first slice in a frame missing") ||

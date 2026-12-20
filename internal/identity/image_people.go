@@ -30,7 +30,7 @@ func (s *ImageGrantService) authorizePersonGrant(ctx context.Context, viewer *co
 			return core.ErrUnauthorized
 		}
 		var generation int64
-		if err := s.db.QueryRowContext(ctx, `SELECT e.generation FROM viewer_policy_epoch e
+		if err := s.db.QueryRowContext(ctx, `SELECT e.generation FROM viewer_policy_generation e
 			WHERE e.id=1 AND EXISTS (SELECT 1 FROM auth_users WHERE id=? AND active=1)`, viewer.ID).Scan(&generation); err != nil {
 			return err
 		}

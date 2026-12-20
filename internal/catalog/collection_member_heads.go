@@ -24,6 +24,15 @@ type CollectionMemberHead struct {
 // CollectionMemberHeads returns a released prefix and an exact count per collection.
 // In postersOnly mode it seeks the same prefix and returns only poster candidates.
 func (m *Mirror) CollectionMemberHeads(ctx context.Context, ids []int64, limit int, postersOnly bool) (map[int64]CollectionMemberHead, error) {
+	return m.collectionMemberHeads(ctx, ids, limit, postersOnly, !postersOnly)
+}
+
+func (m *Mirror) CollectionMemberPrefix(ctx context.Context, id int64, limit int) ([]core.RatingKey, error) {
+	heads, err := m.collectionMemberHeads(ctx, []int64{id}, limit, false, false)
+	return heads[id].Keys, err
+}
+
+func (m *Mirror) collectionMemberHeads(ctx context.Context, ids []int64, limit int, postersOnly, countMembers bool) (map[int64]CollectionMemberHead, error) {
 	out := make(map[int64]CollectionMemberHead, len(ids))
 	if len(ids) == 0 {
 		return out, nil
@@ -40,7 +49,7 @@ func (m *Mirror) CollectionMemberHeads(ctx context.Context, ids []int64, limit i
 		  AND ` + collectionMemberReleasedSQL
 	count := "0"
 	args := []any{string(encoded)}
-	if !postersOnly {
+	if countMembers {
 		count = "(SELECT COUNT(*)" + eligible + ")"
 		args = append(args, now, now)
 	}

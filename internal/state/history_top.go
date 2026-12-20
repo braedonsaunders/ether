@@ -9,6 +9,12 @@ import (
 )
 
 func init() {
+	const component = "state_history_lifetime_order"
+	store.RegisterAfter(component, "state")
+	store.Register(component, 1, `CREATE INDEX state_history_lifetime_user_order
+		ON state_history_rank(rating_key,lifetime_views DESC,last_lifetime DESC,user_id)
+		WHERE user_id>0 AND lifetime_views>0;`)
+
 	ddl := `
 CREATE TABLE state_history_events(history_id INTEGER NOT NULL,rating_key INTEGER NOT NULL,user_id INTEGER NOT NULL,viewed_at INTEGER NOT NULL,PRIMARY KEY(history_id,rating_key));
 CREATE INDEX state_history_events_item ON state_history_events(rating_key,user_id,viewed_at DESC);

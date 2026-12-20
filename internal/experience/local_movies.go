@@ -13,19 +13,49 @@ func (s *Service) localMovieLibraries(ctx context.Context, v *core.User) ([]core
 	if s.d.LocalMovieTitles == nil {
 		return nil, nil
 	}
-	libs, err := s.readFilterLibraries(ctx, v)
+	var libs []core.Library
+	var err error
+	if s.d.LocalMovieLibraryList != nil {
+		libs, err = s.d.LocalMovieLibraryList(ctx)
+		if err == nil {
+			libs = s.filterPublishedLibraries(ctx, v, libs)
+		}
+	} else {
+		libs, err = s.readFilterLibraries(ctx, v)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var local []core.Library
+	scope, scoped := core.LibraryVisibilityScope(ctx)
 	for _, lib := range libs {
 		sources := lib.BrowseSources()
 		if lib.FolderOnly() && len(sources) == 1 && core.IsLocalCatalogueSource(sources[0]) &&
+			(!scoped || slices.Contains(scope.CatalogueSources, sources[0])) &&
 			searchScopeType(filterMediaType(lib), core.TypeMovie) && !lib.RulesBroken {
 			local = append(local, lib)
 		}
 	}
 	return local, nil
+}
+
+// BindLocalMovieTitles exposes the same read-only admission used by detail and search.
+func BindLocalMovieTitles(d ServiceDeps) func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	return (&Service{d: d}).localMovieTitles
+}
+
+// ReadLocalMovieTitles resolves local movie metadata for an authenticated surface.
+func (s *Service) ReadLocalMovieTitles(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if viewer == nil || s.d.LocalMovieTitles == nil || !slices.ContainsFunc(keys, func(key core.RatingKey) bool {
+		return key.Kind() == core.KindMovie
+	}) {
+		return nil, nil
+	}
+	v, err := s.viewer(ctx, viewer)
+	if err != nil {
+		return nil, err
+	}
+	return s.localMovieTitles(ctx, v, keys)
 }
 
 // localMovieTitles authorizes only the supplied keys against published local
@@ -47,28 +77,52 @@ func (s *Service) localMovieTitles(ctx context.Context, v *core.User, keys []cor
 	if err != nil {
 		return nil, err
 	}
+	resolved := movies
+	var aliases map[core.RatingKey]core.RatingKey
+	if len(libs) != 0 && s.d.ResolveTitleAliases != nil {
+		aliases, err = s.d.ResolveTitleAliases(ctx, movies)
+		if err != nil {
+			return nil, err
+		}
+		if len(aliases) > 0 {
+			resolved = slices.Clone(movies)
+			for i, key := range movies {
+				if canonical := aliases[key]; canonical != 0 {
+					resolved[i] = canonical
+				}
+			}
+		}
+	}
 	out := make(map[core.RatingKey]core.Title)
 	for _, lib := range libs {
-		titles, err := s.readLocalMovies(ctx, v, lib, movies)
+		titles, err := s.readLocalMovies(ctx, v, lib, resolved)
 		if err != nil {
 			return nil, err
 		}
 		maps.Copy(out, titles)
 	}
+	if len(aliases) > 0 {
+		requested := make(map[core.RatingKey]core.Title, len(out))
+		for i, key := range movies {
+			if title, ok := out[resolved[i]]; ok {
+				requested[key] = title
+			}
+		}
+		return requested, nil
+	}
 	return out, nil
 }
 
 func (s *Service) readLocalMovies(ctx context.Context, v *core.User, lib core.Library, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
 	ctx = core.WithCatalogViewer(ctx, v)
 	filter := s.libraryBrowseFilter(ctx, v, lib, core.Filter{Type: core.TypeMovie, MaxContentRating: v.MaxContentRating})
 	filter.Type = core.TypeMovie
-	out := make(map[core.RatingKey]core.Title)
-	for batch := range slices.Chunk(keys, 200) {
-		titles, err := s.d.LocalMovieTitles(ctx, v, filter, batch)
-		if err != nil {
-			return nil, err
-		}
-		maps.Copy(out, titles)
+	out, err := s.d.LocalMovieTitles(ctx, v, filter, keys)
+	if err != nil {
+		return nil, err
 	}
 	if s.d.StepAside != nil && len(out) > 0 {
 		titles := slices.Collect(maps.Values(out))

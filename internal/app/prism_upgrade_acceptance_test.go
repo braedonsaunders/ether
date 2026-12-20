@@ -210,6 +210,7 @@ func TestPrismUpgradeFromDelivered9503(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(users.Close)
 	ownerUser, err := users.Authenticate(ctx, upgradeServerToken)
 	if err != nil || ownerUser.ID != upgradeOwnerID || !ownerUser.IsOwner {
 		t.Fatalf("server token after upgrade: %+v %v", ownerUser, err)

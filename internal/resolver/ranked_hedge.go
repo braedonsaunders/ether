@@ -78,9 +78,35 @@ func (s *Service) healthHedgeDelay(rel core.Release) time.Duration {
 	return defaultHealthHedgeDelay
 }
 
+// sameIPTVQuality keeps IPTV routing within the leading quality and playback band.
+func sameIPTVQuality(a, b candidate) bool {
+	return sameQuality(a, b) && sameStartupRankBand(a, b)
+}
+
+func (s *Service) preferredIPTV(rel core.Release) bool {
+	return rel.IsIPTVVOD() && preferredSource(s.resolverCfg().SourcePreference) == PreferIPTV
+}
+
 func (s *Service) immediateCachedHedge(lead, backup candidate, margin float64) bool {
-	return equivalentHedge(lead, backup, margin) && lead.keys.addonOrder == 0 &&
+	return !s.preferredIPTV(lead.rel) && equivalentHedge(lead, backup, margin) && lead.keys.addonOrder == 0 &&
 		protocolOf(lead.rel) == core.ProtocolTorrent && !s.knownCached(lead.rel) && s.knownCached(backup.rel)
+}
+
+const debridHealthyGrace = time.Second
+
+// A source preference gets a short wait once a usable copy has passed
+// health. Preserve explicit tiers, local priority and add-on ordering.
+func debridHasHealthyUsenetBackup(lead, backup candidate, margin float64) bool {
+	return protocolOf(lead.rel) == core.ProtocolTorrent && protocolOf(backup.rel) == core.ProtocolUsenet &&
+		!lead.rel.OpensOnDemand() && !backup.rel.OpensOnDemand() &&
+		lead.keys.addonOrder == 0 && backup.keys.addonOrder == 0 &&
+		!lead.localFirst && !backup.localFirst &&
+		!backup.fallback && !backup.belowScore && !backup.identityWeak && !backup.identityConflict &&
+		!backup.audioUnverified && backup.langOK && !backup.starved && backup.bandwidth >= 0 &&
+		sameTier(lead, backup) && backup.autoVideo <= lead.autoVideo && backup.rel.Score >= lead.rel.Score-margin &&
+		(!lead.preferredStereo || backup.preferredStereo) &&
+		core.SameReleaseCut(lead.rel.Info, backup.rel.Info) &&
+		releasepolicy.Equivalent(lead.policy, backup.policy) && pluginKeysEqual(lead, backup)
 }
 
 // sameStartupRankBand covers the quality and policy keys that a faster

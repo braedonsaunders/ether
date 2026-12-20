@@ -272,22 +272,47 @@ type storedValue struct {
 	found bool
 }
 
+type viewerRulesSnapshotKey struct{}
+
+// WithStoredViewerRules attaches rows from a single managed-viewer read.
+// Normal rule layering still applies, including absent viewer overrides.
+func WithStoredViewerRules(ctx context.Context, rows map[int64]sql.NullString) context.Context {
+	return context.WithValue(ctx, viewerRulesSnapshotKey{}, rows)
+}
+
 func (s *Service) storedRules(ctx context.Context, generation uint64, user int64) (Rules, bool, error) {
-	row, err := reqmemo.Snapshot(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
-		var v storedValue
-		err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rules FROM trackprefs_rules WHERE user_id=?`, []any{user}, &v.raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return v, nil
-		}
-		v.found = err == nil
-		return v, err
-	})
-	if err != nil || !row.found {
+	read := func() (storedValue, error) {
+		return reqmemo.Snapshot(ctx, s.rulesMemoKey("stored", generation, user), func() (storedValue, error) {
+			var v storedValue
+			err := store.ScanRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rules FROM trackprefs_rules WHERE user_id=?`, []any{user}, &v.raw)
+			if errors.Is(err, sql.ErrNoRows) {
+				return v, nil
+			}
+			v.found = err == nil
+			return v, err
+		})
+	}
+	var row storedValue
+	var err error
+	snapshot, _ := ctx.Value(viewerRulesSnapshotKey{}).(map[int64]sql.NullString)
+	if raw, ok := snapshot[user]; ok {
+		row = storedValue{raw: raw.String, found: raw.Valid}
+	} else {
+		row, err = read()
+	}
+	if err != nil {
 		return Default(), false, err
+	}
+	return decodeStoredRules(row)
+}
+
+func decodeStoredRules(row storedValue) (Rules, bool, error) {
+	if !row.found {
+		return Default(), false, nil
 	}
 	r := Default()
 	r.PlexBoostDialog = "" // Rows written before this setting inherit it.
-	if err = json.Unmarshal([]byte(row.raw), &r); err != nil {
+	if err := json.Unmarshal([]byte(row.raw), &r); err != nil {
 		return r, false, err
 	}
 	if r.AudioLanguages == nil {
@@ -304,6 +329,60 @@ func (s *Service) GetRules(ctx context.Context, user int64) (Rules, error) {
 	generation := s.currentRulesGeneration()
 	s.mu.Unlock()
 	return s.getRules(ctx, generation, user)
+}
+
+// GetRulesMany reads a directory's viewer and household rules together.
+func (s *Service) GetRulesMany(ctx context.Context, users []int64) (map[int64]Rules, error) {
+	out := make(map[int64]Rules, len(users))
+	if len(users) == 0 {
+		return out, nil
+	}
+	targets := append([]int64{0}, users...)
+	encoded, _ := json.Marshal(targets)
+	ids := "SELECT value FROM json_each(?)"
+	if store.DialectOf(s.db) == store.Postgres {
+		ids = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT user_id, rules FROM trackprefs_rules WHERE user_id IN (`+ids+`)`, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	stored := make(map[int64]storedValue)
+	for rows.Next() {
+		var user int64
+		var raw string
+		if err := rows.Scan(&user, &raw); err != nil {
+			return nil, err
+		}
+		stored[user] = storedValue{raw: raw, found: true}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	shared, hasShared, sharedErr := decodeStoredRules(stored[0])
+	for _, user := range users {
+		r := s.fillAccountLayer(ctx, user, Default())
+		if user > 0 {
+			if sharedErr != nil {
+				continue
+			}
+			if hasShared {
+				r = overlayRules(r, shared)
+			}
+			r = s.overlayViewerAudio(ctx, user, r)
+		}
+		own, ok, err := decodeStoredRules(stored[user])
+		if err != nil {
+			continue
+		}
+		if ok {
+			r = overlayRules(r, own)
+		}
+		out[user] = r
+	}
+	return out, nil
 }
 
 // getRules layers the viewer's own rules over the inherited ones, reading
@@ -353,13 +432,18 @@ func (s *Service) inheritedRulesAt(ctx context.Context, generation uint64, user 
 		} else if ok {
 			r = overlayRules(r, shared)
 		}
-		if s.options.ViewerAudioLanguages != nil {
-			if langs := canonicalLanguages(s.options.ViewerAudioLanguages(ctx, user)); len(langs) > 0 {
-				r.AudioLanguages = langs
-			}
-		}
+		r = s.overlayViewerAudio(ctx, user, r)
 	}
 	return r, nil
+}
+
+func (s *Service) overlayViewerAudio(ctx context.Context, user int64, r Rules) Rules {
+	if s.options.ViewerAudioLanguages != nil {
+		if langs := canonicalLanguages(s.options.ViewerAudioLanguages(ctx, user)); len(langs) > 0 {
+			r.AudioLanguages = langs
+		}
+	}
+	return r
 }
 
 func overlayRules(base, over Rules) Rules {

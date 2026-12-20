@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -112,20 +113,24 @@ func TestKeepMovieTitleCheck(t *testing.T) {
 		{name: "play none"},
 		{name: "keep none", keep: true},
 	} {
+		// The bubble's clock moves only when every goroutine waits, so the
+		// budget runs out before the slow answer however loaded the machine.
 		t.Run(tc.name, func(t *testing.T) {
-			s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{MovieTitleConflict: tc.lookup})
-			defer s.Close()
-			ctx := core.WithExplicitPlay(t.Context())
-			if tc.keep {
-				ctx = core.WithKeptBackground(t.Context())
-			}
-			ctx, cov := core.WithSearchCoverage(ctx)
-			title := matrixTitle()
-			check := s.movieTitleCheck(ctx, title, searchRequestFor(title))
-			conflict := check != nil && check(other)
-			if conflict != tc.conflict || cov.MissingEvidence() != tc.gap {
-				t.Fatalf("conflict %t gap %t", conflict, cov.MissingEvidence())
-			}
+			synctest.Test(t, func(t *testing.T) {
+				s := New(&fakeIndexer{}, nil, nil, testCfg(), Options{MovieTitleConflict: tc.lookup})
+				defer s.Close()
+				ctx := core.WithExplicitPlay(t.Context())
+				if tc.keep {
+					ctx = core.WithKeptBackground(t.Context())
+				}
+				ctx, cov := core.WithSearchCoverage(ctx)
+				title := matrixTitle()
+				check := s.movieTitleCheck(ctx, title, searchRequestFor(title))
+				conflict := check != nil && check(other)
+				if conflict != tc.conflict || cov.MissingEvidence() != tc.gap {
+					t.Fatalf("conflict %t gap %t", conflict, cov.MissingEvidence())
+				}
+			})
 		})
 	}
 }

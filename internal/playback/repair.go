@@ -24,6 +24,10 @@ type recoveryState struct {
 var _ core.PlaybackTimeline = (*Manager)(nil)
 
 func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.RatingKey, position time.Duration, state string) {
+	m.PlaybackProgressAction(userID, clientID, key, position, state, false)
+}
+
+func (m *Manager) PlaybackProgressAction(userID int64, clientID string, key core.RatingKey, position time.Duration, state string, userAction bool) {
 	m.mu.Lock()
 	if state == "stopped" {
 		for k, f := range m.flights {
@@ -41,31 +45,43 @@ func (m *Manager) PlaybackProgress(userID int64, clientID string, key core.Ratin
 	m.mu.Unlock()
 	watching := viewingSession(sessions)
 	if state == "stopped" {
-		m.applyPlaybackProgress(sessions, watching, position, state, false, nil)
+		m.applyPlaybackProgressWithAction(sessions, watching, position, state, false, userAction, nil)
 	} else if watching != nil {
 		// An item report has no source identity. Give it to the current
 		// delivery only, so an older release or a plan cannot inherit its lease.
-		m.applyPlaybackProgress([]*session{watching}, watching, position, state, false, nil)
+		m.applyPlaybackProgressWithAction([]*session{watching}, watching, position, state, false, userAction, nil)
 	}
 }
 
 // PlaybackSessionProgress applies a broker report only to its bound source.
 // The item-level fallback is for clients without a session binding.
 func (m *Manager) PlaybackSessionProgress(id string, position time.Duration, state string) {
+	m.PlaybackSessionProgressAction(id, position, state, false)
+}
+
+func (m *Manager) PlaybackSessionProgressAction(id string, position time.Duration, state string, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgress([]*session{s}, s, position, state, false, nil)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, false, userAction, nil)
 	}
 }
 
 // JellyfinSessionProgress preserves the player's explicit start report for
 // the bound source, including when its playhead is still at zero.
 func (m *Manager) JellyfinSessionProgress(id string, position time.Duration, state string, started bool) {
+	m.JellyfinSessionProgressAction(id, position, state, started, false)
+}
+
+func (m *Manager) JellyfinSessionProgressAction(id string, position time.Duration, state string, started bool, userAction bool) {
 	if s := m.lookup(id); s != nil {
-		m.applyPlaybackProgress([]*session{s}, s, position, state, started, nil)
+		m.applyPlaybackProgressWithAction([]*session{s}, s, position, state, started, userAction, nil)
 	}
 }
 
 func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, position time.Duration, state string, started bool, adapter *adapterTimelineReport) {
+	m.applyPlaybackProgressWithAction(sessions, watching, position, state, started, false, adapter)
+}
+
+func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching *session, position time.Duration, state string, started bool, userAction bool, adapter *adapterTimelineReport) {
 	now := m.now()
 	for _, s := range sessions {
 		s.mu.Lock()
@@ -77,11 +93,13 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		prevPausedAt := s.pausedAt
 		prevPos := s.viewerPosition
 		prevProgressAt := s.lastProgressAt
-		stateChanged := s.viewerAt.IsZero() || s.viewerState != state
+		hasPrevPos := !s.viewerAt.IsZero()
+		stateChanged := !hasPrevPos || s.viewerState != state
 		newPos := max(0, position)
 		if s.caps.Protocol == "jellyfin" && state == "stopped" && position == 0 {
 			newPos = prevPos // a bare stop carries no playhead
 		}
+		acted := core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, state, newPos, started || userAction)
 		if adapter != nil {
 			s.adapterReported = true
 			if adapter.deviceName != "" {
@@ -111,6 +129,10 @@ func (m *Manager) applyPlaybackProgress(sessions []*session, watching *session, 
 		s.viewerPosition = newPos
 		s.viewerAt = now
 		s.lastProgressAt = now
+		if acted {
+			s.lastActionAt = now
+			s.awayReleased = false
+		}
 		s.setViewerStateLocked(state, now)
 		if state == "paused" || state == "stopped" {
 			s.invalidateDirectRetryLocked()

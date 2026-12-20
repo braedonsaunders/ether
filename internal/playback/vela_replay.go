@@ -41,6 +41,7 @@ func replayCaps(c core.ClientCaps) core.ClientCaps {
 	c.ExplicitMaxBitrate, c.DefaultRemoteBitrate, c.ExplicitMaxHeight = false, false, false
 	c.MaxHeightSource, c.ClientAttemptID = "", ""
 	c.DeviceMaxHeight, c.DeviceMaxHeightCaptured = 0, false
+	c.Screen = core.ScreenSize{}
 	return c
 }
 

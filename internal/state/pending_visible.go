@@ -50,6 +50,30 @@ func (s *State) PendingWatchRevision(uid int64) uint64 {
 	return seq
 }
 
+// PendingWatchMembershipRevision carries explicit edits that readers can see
+// before SQLite commits them. Timeline writes enter the membership revision
+// when the transaction can compare them with the stored watch state.
+func (s *State) PendingWatchMembershipRevision(uid int64) uint64 {
+	if s.pending == nil {
+		return 0
+	}
+	s.pending.mu.Lock()
+	defer s.pending.mu.Unlock()
+	var revision uint64
+	for key, write := range s.pending.entries {
+		if key.user != uid {
+			continue
+		}
+		for action := &write.progress; action != nil; action = action.before {
+			if action.membershipSeq != 0 {
+				revision = max(revision, action.membershipSeq)
+				break
+			}
+		}
+	}
+	return revision
+}
+
 // WatchWritesIdle signals when the pending SQLite watch queue drains.
 func (s *State) WatchWritesIdle() <-chan struct{} {
 	if s.pending == nil {

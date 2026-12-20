@@ -201,7 +201,7 @@ func TestLeaseRecovery(t *testing.T) {
 	a, b, c := run(1, "a", time.Hour), run(2, "b", time.Hour), run(3, "b", time.Minute)
 	_, err := db.ExecContext(ctx, `UPDATE keep_jobs SET lease_until=1 WHERE id=?`, c.ID)
 	check(t, err)
-	s = NewStore(db, clock.now)
+	s = clock.store(db)
 	foreign := b
 	foreign.OwnerNode = "a"
 	if _, err := s.UpdateJob(ctx, foreign); !errors.Is(err, ErrStale) {
@@ -228,7 +228,7 @@ func TestRestartAtWait(t *testing.T) {
 	j.Status, j.Adds, j.ResumeRelease, j.RetryAt = JobParked, 1, "next", clock.t.Add(time.Minute)
 	j.Attempts = []Attempt{{"first", "failed"}, {"next", "waiting"}}
 	must(s.UpdateJob(ctx, j))
-	s = NewStore(db, clock.now)
+	s = clock.store(db)
 	if len(must(s.DueJobs(ctx, 1))) != 0 {
 		t.Fatal("early retry")
 	}
@@ -271,10 +271,22 @@ func TestOpenStatuses(t *testing.T) {
 	}
 }
 
-func TestDatabaseClock(t *testing.T) {
-	s, db, clock := newTestStore(t)
+// With no test clock the store reads the database's own clock: a smoke
+// test only, with no timing assertion.
+func TestRealDatabaseClock(t *testing.T) {
+	s := NewStore(store.OpenTest(t), nil)
 	ctx := t.Context()
-	now := time.UnixMilli(must(store.ClockMillis(ctx, store.DialectOf(db), db)))
+	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+	must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
+	if d := must(s.NextDeadlines(ctx, time.Time{}, time.Time{})); d.Now.IsZero() || !d.Due {
+		t.Fatalf("deadlines on the database clock: %+v", d)
+	}
+}
+
+func TestDatabaseClock(t *testing.T) {
+	s, _, clock := newTestStore(t)
+	ctx := t.Context()
+	now := clock.db
 	clock.t = now.Add(-24 * time.Hour)
 	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
 	j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Hour)}))

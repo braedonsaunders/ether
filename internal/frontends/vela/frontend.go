@@ -283,6 +283,7 @@ type replay struct {
 	expires time.Time
 }
 type instance struct {
+	detailBursts     frontend.DetailBurstTracker
 	searchTurns      frontend.SearchTurnTable
 	typeAhead        typeAheadState
 	discs            frontend.DiscMenuSessions
@@ -662,6 +663,9 @@ func failWithPolicy(w http.ResponseWriter, policy any, viewer *frontend.Viewer, 
 		problem(w, 409, "source", "version_unavailable")
 	case errors.Is(err, frontend.ErrNotAvailable):
 		problem(w, 409, "source", "not_available")
+	case errors.Is(err, frontend.ErrImageGrantSigning):
+		logFailure(err, requests...)
+		problem(w, http.StatusInternalServerError, "transient", "service_unavailable")
 	case errors.Is(err, frontend.ErrNotFound):
 		problem(w, 404, "not-found", "not_found")
 	case errors.Is(err, frontend.ErrForbidden):
@@ -874,7 +878,7 @@ func (i *instance) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch r.Pattern {
-	case "DELETE /vela/v0/downloads/{job}":
+	case "DELETE /vela/v0/downloads/{job}", "POST /vela/v0/diagnostics":
 		i.mux.ServeHTTP(w, r)
 		return
 	}
@@ -1247,6 +1251,7 @@ func (i *instance) route(method, path string, h http.HandlerFunc) {
 	i.registered = append(i.registered, frontend.Route{Method: method, Pattern: pattern})
 }
 func (i *instance) routes() {
+	i.route("POST", "/diagnostics", i.clientDiagnostics)
 	i.route("GET", "/appearance", i.appearance)
 	i.route("HEAD", "/appearance", i.appearance)
 	i.route("GET", "/appearance/packs/{id}/{version}/{file}", i.servePackAsset)
@@ -1452,6 +1457,11 @@ func (i *instance) capabilitiesForLive(live bool) object {
 	trailerMode := trailerPlaybackMode(settings)
 	trailerEmbed := object{"available": trailerMode == trailerPlaybackClient, "mode": trailerMode}
 	caps := object{"protocolVersion": 0, "revision": revision, "compatibleClientBuilds": object{"minInclusive": "0.1.0", "maxExclusive": "0.4.0"}, "server": object{"id": s.MachineID, "name": s.FriendlyName, "version": cmp.Or(s.EtherVersion, s.Version)}, "features": object{"versions": f(i.versionsAvailable()), "passwordSignIn": f(passwordAvail), "deviceGrant": f(quickAvail && i.host.ViewerPortalURL != nil), "quickConnect": f(quickAvail), "descriptiveSearch": f(descriptive), "unifiedSearch": f(unified), "aiSearch": f(i.aiSearchAvailable()), "proactiveFallback": f(i.proactiveFallbackAvailable()), "liveTV": f(live), "liveEvents": f(i.liveEventsAvailable()), "multiview": object{"available": live && i.multiviewAvailable(), "maxTiles": frontend.MaxMultiviewTiles}, "livePreview": object{"available": live, "mode": i.livePreviewMode()}, "libraryLive": f(i.host.LibraryLive != nil && i.host.Sessions != nil), "extras": f(i.extrasAvailable()), "initialTrackSelection": f(true), "audioFallback": f(i.audioFallbackAvailable()), "sessionTrackChanges": f(trackChanges), "extraPlayback": f(i.extraPlaybackAvailable()), "trailerPreview": f(i.previewAvailable()), "trailerEmbed": trailerEmbed, "themeMusic": f(i.themeAvailable()), "playlists": object{"available": playlists, "maxEntries": frontend.MaxPlaylistEntries}, "removeFromContinue": f(true), "libraryJump": f(true), "favorites": ownerOfferFeature(offersFavorites(settings)), "calendar": ownerOfferFeature(offersCalendar(settings)), "featuredBanner": ownerOfferFeature(offersFeaturedBanner(settings)), "favoritesList": f(favoritesList), "lyrics": object{"available": i.lyricsAvailable(), "words": i.lyricsAvailable(), "romanization": i.lyricsAvailable(), "translation": false}, "playContexts": f(i.playContextsAvailable()), "queuedPlayback": object{"available": true, "handoverSeconds": int(frontend.QueuedHandover.Seconds())}, "continuation": f(i.continuationAvailable()), "libraryExperiences": object{"available": true, "experiences": frontend.LibraryExperiences}, "loudness": object{"available": i.host.Loudness != nil, "album": i.host.Loudness != nil, "fades": i.host.Loudness != nil}, "audioQuality": f(true), "historyRecap": object{"available": i.recapAvailable(), "periods": frontend.RecapPeriods}, "duplicates": f(i.duplicatesAvailable()), "mediaClasses": object{"available": true, "classes": []string{string(frontend.MediaClassVideo), string(frontend.MediaClassMusic), string(frontend.MediaClassAudiobook), string(frontend.MediaClassBook), string(frontend.MediaClassPodcast), string(frontend.MediaClassPhoto)}}, "audioPlayback": f(true), "reading": object{"available": i.readingAvailable(), "formats": readingFormats}, "pluginLevels": object{"available": true, "tabRows": true, "childRoles": true, "expandOnOpen": true}}, "searchSorts": []object{{"id": "relevance", "directions": []string{"asc"}}, {"id": "title", "directions": []string{"asc", "desc"}}, {"id": "released", "directions": []string{"asc", "desc"}}, {"id": "added", "directions": []string{"asc", "desc"}}, {"id": "rating", "directions": []string{"asc", "desc"}}, {"id": "popularity", "directions": []string{"asc", "desc"}}}, "searchKinds": []object{{"id": "movie", "label": "Movies"}, {"id": "show", "label": "Shows"}}, "searchLibraries": true, "skins": []object{{"id": "cinematic", "name": "Cinematic"}}}
+	reportPolicy := i.host.ClientReportPolicy()
+	caps["features"].(object)["clientDiagnostics"] = object{
+		"available": reportPolicy.Available, "maxBytes": reportPolicy.MaxBytes,
+		"minIntervalSeconds": int(reportPolicy.MinInterval.Seconds()),
+	}
 	caps["features"].(object)["audioShaping"] = f(true)
 	caps["features"].(object)["sdrViewport"] = f(true)
 	if _, ok := i.host.Experience.(frontend.TypeAheadSearcher); ok {

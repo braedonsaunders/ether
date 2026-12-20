@@ -287,8 +287,11 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		}
 		return out
 	}
+	// The pass reads the clock somewhere between start and finish: bounds
+	// taken from both hold however long it takes.
 	start := time.Now()
 	got := pass()
+	finish := time.Now()
 	switch {
 	case held && kind == core.KeepCoverageTunnelCondition:
 		// A rule on a condition Keep cannot evaluate refuses every release,
@@ -303,15 +306,16 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		}
 	case share:
 		// A timed wait until the share is free again, not a backoff loop.
-		var reset time.Time
-		if indexerShare {
-			y, m, d := start.UTC().Date()
-			reset = time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
-		} else {
-			reset = start.Add(time.Hour)
+		resetAt := func(now time.Time) time.Time {
+			if indexerShare {
+				y, m, d := now.UTC().Date()
+				return time.Date(y, m, d+1, 0, 0, 0, 0, time.UTC)
+			}
+			return now.Add(time.Hour)
 		}
-		if got.Status != keep.JobParked || got.Reason != "" || got.RetryAt.Before(reset.Add(-time.Minute)) || got.RetryAt.After(reset.Add(6*time.Minute)) || got.Coverage != "" {
-			t.Fatalf("share wait: status %s reason %q retry %v (reset %v) coverage %q", got.Status, got.Reason, got.RetryAt, reset, got.Coverage)
+		first, last := resetAt(start), resetAt(finish)
+		if got.Status != keep.JobParked || got.Reason != "" || got.RetryAt.Before(first.Add(-time.Minute)) || got.RetryAt.After(last.Add(6*time.Minute)) || got.Coverage != "" {
+			t.Fatalf("share wait: status %s reason %q retry %v (reset %v to %v) coverage %q", got.Status, got.Reason, got.RetryAt, first, last, got.Coverage)
 		}
 		var cursor match.Resume
 		if json.Unmarshal([]byte(got.ResumeRelease), &cursor) != nil || cursor.ShareWaits != 1 {
@@ -332,7 +336,7 @@ func runVerdict(t *testing.T, ctx context.Context, db *sql.DB, res *resolver.Ser
 		}
 	default:
 		// Playback-wide limits and outages: an ordinary backoff retry.
-		if got.Status != keep.JobParked || got.Reason != "" || !got.RetryAt.IsZero() || got.WaitUntil.After(start.Add(time.Minute)) || got.Coverage != "" {
+		if got.Status != keep.JobParked || got.Reason != "" || !got.RetryAt.IsZero() || got.WaitUntil.After(finish.Add(time.Minute)) || got.Coverage != "" {
 			t.Fatalf("retry: status %s reason %q retry %v wait %v coverage %q", got.Status, got.Reason, got.RetryAt, got.WaitUntil, got.Coverage)
 		}
 	}

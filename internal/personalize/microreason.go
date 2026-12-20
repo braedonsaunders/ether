@@ -38,8 +38,8 @@ func (e *Engine) MicroReason(ctx context.Context, user *core.User, t *core.Title
 	}
 	now = now.In(e.loc)
 	var ts *Taste
-	if m := e.readyViewerModel(user); m != nil {
-		ts = m.taste
+	if m := e.readyViewerModel(ctx, user); m != nil {
+		ts = e.detailedTaste(ctx, m)
 	}
 	if ts != nil && ts.Confidence >= matchConfidence {
 		fit, why := ts.Fit(t)

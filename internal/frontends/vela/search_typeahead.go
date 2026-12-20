@@ -156,8 +156,7 @@ func (i *instance) typeAheadSearch(w http.ResponseWriter, r *http.Request, v *fr
 	if r.Header.Get("X-Vela-Diagnostics") == "1" {
 		r = r.WithContext(frontend.WithSearchTiming(r.Context()))
 	}
-	readCtx, cancelRead := frontend.SearchBudget(r.Context())
-	defer cancelRead()
+	readCtx := r.Context()
 	var liveRead <-chan object
 	if offset == 0 && iq.SearchView == "" && b.Kind == "" {
 		liveRead = frontend.StartSearchRead(readCtx, func(ctx context.Context) object {

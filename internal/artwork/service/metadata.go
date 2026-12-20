@@ -219,6 +219,13 @@ func (q *MetadataQueue) Preload(ctx context.Context, items []artworkMetadataLook
 			keySource = "SELECT value FROM json_array_elements_text(CAST(? AS JSON))"
 		}
 		rows, err := q.db.QueryContext(loadCtx, `SELECT image_key,width,height,blurhash,thumbhash,used_at FROM artwork_image_metadata WHERE image_key IN (`+keySource+`)`, string(payload))
+		// Keep the batch authoritative for this page even if its read expires.
+		// Retrying each cold key separately turns a busy database into one
+		// timeout per image. A later page can retry the batch.
+		for _, m := range dbMisses {
+			preloaded[m.key] = artworkMetadata{}
+		}
+
 		if err == nil {
 			found := make(map[string]artworkMetadata, len(dbMisses))
 			for rows.Next() {

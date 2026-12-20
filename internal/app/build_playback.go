@@ -133,17 +133,13 @@ func (a *App) buildPlayback(ctx context.Context, cfg config.Config) error {
 		ProbeDeferredLocal: func(ctx context.Context, rel core.Release) (core.MediaInfo, bool) {
 			return a.probeDeferredLocal(ctx, rel, true)
 		},
-		ExternalMediaInfo: func() func(*core.Title, core.Release, string) (core.MediaInfo, bool) {
-			remuxLookup := a.newRemuxDB().Lookup
-			return func(title *core.Title, rel core.Release, filePath string) (core.MediaInfo, bool) {
-				if svc := a.localMediaService(); svc != nil {
-					if info, ok := svc.ReleaseMediaInfo(context.Background(), rel); ok {
-						return info, true
-					}
-				}
-				return remuxLookup(title, rel, filePath)
+		ExternalMediaInfo: func(_ *core.Title, rel core.Release, _ string) (core.MediaInfo, bool) {
+			if svc := a.localMediaService(); svc != nil {
+				return svc.ReleaseMediaInfo(context.Background(), rel)
 			}
-		}(),
+			return core.MediaInfo{}, false
+		},
+		RemuxDBMediaInfo: a.newRemuxDB(),
 		ContentIDOf: func(releaseID string) string {
 			if a.resolver == nil {
 				return ""

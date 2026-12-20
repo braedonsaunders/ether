@@ -10,8 +10,8 @@ import (
 )
 
 func init() {
-	// The PostgreSQL publication queue never holds rows past a commit, and a
-	// SQLite source has no such table, so a live copy must not compare it.
+	// PostgreSQL markers are folded into the exported epoch. SQLite has
+	// no marker table, so a live copy must not compare it.
 	store.RegisterLocalTable("viewer_policy_pending")
 	store.Register("viewer_policy", 12, "SELECT 1;")
 	store.RegisterSQLiteApply("viewer_policy", 12, func(ctx context.Context, tx *sql.Tx) error {
@@ -75,6 +75,51 @@ DROP TRIGGER IF EXISTS viewer_policy_auth_membership_epoch_update ON auth_member
 DROP TRIGGER IF EXISTS viewer_policy_auth_membership_epoch_delete ON auth_membership_epoch;
 `)+pgGuard("auth_users", `DROP TRIGGER IF EXISTS viewer_policy_auth_users_update ON auth_users; `+
 		effectiveUpdate("auth_users", authPolicyColumns+", stream_limit", store.Postgres)))
+}
+
+// Pending markers are visible with the policy change in the same snapshot.
+func init() {
+	store.Register("viewer_policy", 14, `CREATE VIEW viewer_policy_generation AS SELECT id,generation FROM viewer_policy_epoch;`)
+	store.RegisterDialect("viewer_policy", 14, store.Postgres, `
+CREATE VIEW viewer_policy_generation AS
+ SELECT id,generation+(SELECT COUNT(*) FROM viewer_policy_pending) AS generation FROM viewer_policy_epoch;
+
+CREATE OR REPLACE FUNCTION viewer_policy_publish_pending() RETURNS trigger LANGUAGE plpgsql
+SET client_min_messages TO notice AS $f$
+BEGIN
+ -- Policy writers can commit concurrently. A receipt publication takes
+ -- SHARE on this table and therefore fences both markers and direct bumps.
+ LOCK TABLE viewer_policy_epoch IN ROW EXCLUSIVE MODE;
+ RAISE NOTICE USING ERRCODE = 'ET042', MESSAGE = 'Ether viewer policy commit pending';
+ RETURN NULL;
+END $f$;
+`)
+	store.Register("viewer_policy", 15, "")
+	store.RegisterDialect("viewer_policy", 15, store.Postgres, `
+CREATE OR REPLACE FUNCTION viewer_policy_fold_pending(batch_limit INTEGER) RETURNS INTEGER LANGUAGE plpgsql AS $f$
+DECLARE
+ claimed BIGINT[];
+BEGIN
+ SELECT ARRAY(
+  SELECT transaction_id FROM viewer_policy_pending
+  ORDER BY transaction_id LIMIT batch_limit FOR UPDATE SKIP LOCKED
+ ) INTO claimed;
+ IF cardinality(claimed)=0 THEN
+  RETURN 0;
+ END IF;
+ DELETE FROM viewer_policy_pending WHERE transaction_id=ANY(claimed);
+ UPDATE viewer_policy_epoch SET generation=generation+cardinality(claimed) WHERE id=1;
+ RETURN cardinality(claimed);
+END $f$;
+`)
+}
+
+// FoldPendingCommits transfers committed policy markers into the base epoch.
+// Run it in a background autocommit statement, outside policy writers.
+func FoldPendingCommits(ctx context.Context, db *sql.DB, limit int) (int, error) {
+	var count int
+	err := db.QueryRowContext(ctx, `SELECT viewer_policy_fold_pending(?)`, limit).Scan(&count)
+	return count, err
 }
 
 // Only replace the remaining unconditional SQLite UPDATE triggers. The

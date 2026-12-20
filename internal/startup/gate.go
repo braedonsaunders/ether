@@ -22,7 +22,7 @@ const retryAfter = "5"
 
 // Gate is the server's root handler for its whole life. Until Open it
 // serves only the startup status, the console shell and (while a start has
-// failed) the recovery API; everything else gets 503. After Open it passes
+// failed) the recovery API. Other requests get 503. After Open it passes
 // requests to the server, and Close stops doing so and waits for requests
 // in flight, so a restart drains before the server shuts down.
 type Gate struct {

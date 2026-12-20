@@ -78,7 +78,7 @@ func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 	}
 	if rec.origin != originDelegation && rec.origin != originSignedDelegation {
 		s.mu.RUnlock()
-		if err := s.syncPlexCredential(ctx, rec.hash); err != nil {
+		if err := s.syncPlexCredential(ctx); err != nil {
 			return err
 		}
 		s.mu.RLock()

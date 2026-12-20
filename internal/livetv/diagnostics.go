@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -42,6 +43,65 @@ type TuneError struct {
 	RetryAfter     time.Duration
 	cause          error
 	ownerCause     error
+}
+
+func WorkerUnavailable() error {
+	return &TuneError{Code: "live_tv_worker_unavailable", Stage: "placement", cause: core.ErrNotAvailable}
+}
+
+type playbackFailureObservationKey struct{}
+
+// WithPlaybackFailureObservation lets a relay report whether the worker
+// already submitted the terminal failure to Activity History.
+func WithPlaybackFailureObservation(ctx context.Context) (context.Context, func() bool) {
+	var observed atomic.Bool
+	return context.WithValue(ctx, playbackFailureObservationKey{}, &observed), observed.Load
+}
+
+func (s *Service) observePlaybackFailure(ctx context.Context, view *core.PlaySession, problem string) {
+	if s.o.ObserveSession == nil {
+		return
+	}
+	if observed, ok := ctx.Value(playbackFailureObservationKey{}).(*atomic.Bool); ok {
+		observed.Store(true)
+	}
+	s.observeSession(view, true, problem)
+}
+
+// RecordTunePlaybackFailure records a play that could not reach local tune
+// admission. Local and relayed errors use the same history observations.
+func (s *Service) RecordTunePlaybackFailure(ctx context.Context, viewer *core.User, caps core.ClientCaps, channelID, title string, err error) {
+	if viewer == nil || err == nil || errors.Is(err, context.Canceled) ||
+		errors.Is(err, core.ErrPreparing) || errors.Is(err, core.ErrPrepareSlow) {
+		return
+	}
+	if title == "" {
+		title = "Live TV"
+	}
+	id := liveSessionID()
+	view := core.PlaySession{
+		ID: id, PlaybackGroup: id, UserID: viewer.ID, Username: viewer.Username,
+		ClientID: caps.ClientID, Client: caps, TitleName: title, StartedAt: s.clockNow(), Origin: "Live TV",
+	}
+	if channelID != "" {
+		view.LiveChannel = &core.LiveChannel{ID: channelID, Name: title}
+	}
+	s.recordTuneFailure(ctx, &view, err)
+}
+
+func (s *Service) recordTuneFailure(ctx context.Context, view *core.PlaySession, err error) {
+	if view.Client.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+		return
+	}
+	detail := Diagnose("tune", err)
+	problem := detail.Error()
+	if detail.UpstreamStatus >= 300 {
+		view.AttemptOutcome = core.AttemptOutcome{State: core.AttemptFailed, Code: detail.Code,
+			Stage: detail.Stage, Detail: fmt.Sprintf("Provider HTTP %d (%s)", detail.UpstreamStatus, detail.Stage)}
+	}
+	view.ViewerState = ""
+	view.Experience = &core.PlayExperience{Requested: true, RequestedAt: view.StartedAt, StartFailure: problem}
+	s.observePlaybackFailure(ctx, view, problem)
 }
 
 func ownedStartError(code string, err, first error) *TuneError {

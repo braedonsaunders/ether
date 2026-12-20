@@ -29,6 +29,17 @@ CREATE INDEX arr_titles_key ON arr_titles(key);
 	registerArrScanRevisions()
 	registerArrDownloads()
 	registerArrLocalRoots()
+	const reportedRoots = `
+CREATE TABLE arr_reported_roots (
+ connection_id TEXT PRIMARY KEY, arr_url TEXT NOT NULL, kind TEXT NOT NULL,
+ paths TEXT NOT NULL, observed_at BIGINT NOT NULL
+);
+`
+	store.Register("arr_sync", 8, reportedRoots)
+	store.RegisterDialect("arr_sync", 8, store.Postgres, reportedRoots)
+	const nodeRootURL = "ALTER TABLE arr_node_roots ADD COLUMN arr_url TEXT NOT NULL DEFAULT '';"
+	store.Register("arr_sync", 9, nodeRootURL)
+	store.RegisterDialect("arr_sync", 9, store.Postgres, nodeRootURL)
 	for _, dialect := range []store.Dialect{store.SQLite, store.Postgres} {
 		index := `CREATE INDEX arr_titles_folder ON arr_titles(source_id,arr_url,` + ArrTitleFolderSQL(dialect) + `);`
 		var parser, dropTriggers string

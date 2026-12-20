@@ -30,6 +30,13 @@ func (a *App) supportDeps() diagnostics.Deps {
 	started := time.Now()
 	container := containerHint()
 	return diagnostics.Deps{
+		ClientSourceNames: a.clientDiagnosticSourceNames,
+		CheckClientRate:   a.checkClientDiagnosticRate,
+		SaveClientCapture: a.saveClientDiagnostic,
+		LoadClientCapture: a.loadClientDiagnostic,
+		LoadClientArchive: a.loadClientDiagnosticArchive,
+		ClientReceived:    a.logClientDiagnostic,
+
 		Now:                   parityClock(),
 		Version:               a.opts.Version,
 		Commit:                updater.Commit,

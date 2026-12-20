@@ -284,7 +284,13 @@ func (m *Manager) SubscribeInvalidations() func() {
 	unsubscribeSettingsStore := m.deps.Bus.Subscribe(pluginSettingsStoreInvalidation, func([]byte) {
 		m.store.invalidateSettings()
 	})
-	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) { refresh(nil) })
+	// A resync means any number of invalidations may have been missed, so it
+	// must do everything a settings invalidation does, not just refresh:
+	// hosted playback scopes opened under the old settings close too.
+	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) {
+		m.closeHostedPlaybackTCPScopes()
+		refresh(nil)
+	})
 	unsubscribePlugins := m.deps.Bus.Subscribe(pluginRecordsInvalidation, func(payload []byte) {
 		origin, owners, targeted := strings.Cut(string(payload), "\n")
 		if m.busOrigin != "" && origin == m.busOrigin {

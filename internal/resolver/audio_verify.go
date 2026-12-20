@@ -110,7 +110,7 @@ func capUnverifiedAudioCandidates(
 	cands []candidate,
 	results []core.Release,
 	sreq core.SearchRequest,
-	exclude map[string]bool,
+	exclusions core.ReleaseExclusions,
 	policy *releasepolicy.Policy,
 	policyCtx releasepolicy.Context,
 	profile core.QualityProfile,
@@ -118,10 +118,10 @@ func capUnverifiedAudioCandidates(
 	trace *Trace,
 ) ([]candidate, bool) {
 	alreadyProbed := 0
-	if len(exclude) > 0 {
+	if exclusions.IsFailover() {
 		for _, rel := range results {
 			rel = withTarget(rel, sreq)
-			if !exclude[rel.ID] {
+			if exclusions.ID(rel.ID) != core.ReleaseAlreadyTried {
 				continue
 			}
 			if profileLanguageRejection(rel.Info, profile, title) != "" {

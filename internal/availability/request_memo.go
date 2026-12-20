@@ -3,14 +3,17 @@ package availability
 import (
 	"context"
 	"sync"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 type discoveryMemoKey struct{}
 
 type discoveryMemo struct {
-	mu    sync.Mutex
-	ready bool
-	snap  discoverySnapshot
+	mu       sync.Mutex
+	ready    bool
+	snap     discoverySnapshot
+	evidence core.SearchMemo
 }
 
 // WithDiscoveryMemo shares one availability snapshot for the rest of this

@@ -90,6 +90,10 @@ var tierPinnedIndexes = func() map[string]bool {
 		"catalog_episode_show_title_tie_desc":        true,
 		"catalog_episode_title_index":                true,
 		"catalog_season_title_index":                 true,
+		"catalog_season_title_page_asc":              true,
+		"catalog_season_title_page_desc":             true,
+		"catalog_titles_season_key":                  true,
+		"catalog_season_show_key_page":               true,
 		"catalog_episode_number_asc":                 true,
 		"catalog_episode_number_desc":                true,
 		"catalog_season_number_asc":                  true,
@@ -752,6 +756,16 @@ func (c *Catalog) tierSwap(ctx context.Context, p *TierMigration) error {
 		return err
 	}
 	if err := rebuildFacetTally(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM catalog_show_episodes"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO catalog_show_episodes(show_key,known)
+		SELECT show_key,COUNT(*) FROM catalog_titles e WHERE `+episodeRatingsMember("e")+` GROUP BY show_key`); err != nil {
+		return err
+	}
+	if err := rebuildCollectionReleaseAfterTierSwap(ctx, tx); err != nil {
 		return err
 	}
 	tallyTook := time.Since(tallyBegan)

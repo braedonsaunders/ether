@@ -83,20 +83,20 @@ func (s *Service) PublishHiddenSet(ctx context.Context, kind string, keys []core
 		return HiddenPublish{}, fmt.Errorf("availability: unknown hidden kind %q", kind)
 	}
 	input := s.snapshotFor(ctx)
-	return s.publishHiddenMeasured(ctx, kind, hiddenPolicy(kind, input), keys)
+	return s.publishHiddenMeasured(ctx, kind, hiddenPolicy(kind, input), input.gatePolicy, keys)
 }
 
 func (s *Service) publishHidden(ctx context.Context, kind, policy string, keys []core.RatingKey) error {
-	_, err := s.publishHiddenMeasured(ctx, kind, policy, keys)
+	_, err := s.publishHiddenMeasured(ctx, kind, policy, s.currentGatePolicy(), keys)
 	return err
 }
 
-func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy string, keys []core.RatingKey) (HiddenPublish, error) {
+func (s *Service) publishHiddenMeasured(ctx context.Context, kind, policy, gatePolicy string, keys []core.RatingKey) (HiddenPublish, error) {
 	sorted := append([]core.RatingKey(nil), keys...)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i] < sorted[j] })
 	sorted = slices.Compact(sorted)
 	started := time.Now()
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, gatePolicy)
 	if err != nil {
 		return HiddenPublish{}, err
 	}
@@ -237,6 +237,9 @@ func (s *Service) pagingFilterFor(ctx context.Context, f core.Filter, input disc
 		f.GateNow = input.now.Unix()
 		f.GateUpcomingMovies = input.showUpcomingMovies
 		f.GateRev = s.gateRev.Load()
+		if scope := frontend.SectionHubScopeFrom(ctx); scope.SharedGate {
+			f.SharedGateRevision = scope.GateRevision
+		}
 		if movieGate {
 			f.MovieGateCutoff = catalog.MovieEvidenceCutoff(input.now, input.availability.EffectiveMovieEvidenceDays())
 		}

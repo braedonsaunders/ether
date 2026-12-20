@@ -28,6 +28,12 @@ func (e *Engine) DurablePrefetch(ctx context.Context, id string, payload []byte,
 	if err != nil {
 		return err
 	}
+	if off < p.size && n > 0 {
+		end := off + min(n, p.size-off)
+		if p.beforeRARGap(off, end) < end {
+			return core.ErrSourceUnavailable
+		}
+	}
 	for _, pc := range p.fetchPieces(off, n) {
 		pf := p.vols[pc.vol]
 		for _, i := range pf.slotsFor(pc.off, pc.n) {

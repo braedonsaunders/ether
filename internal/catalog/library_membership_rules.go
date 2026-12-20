@@ -71,7 +71,7 @@ func (c *Catalog) QueueLibraryMembershipRefresh(source string) {
 			cache.pending = make(map[string]struct{})
 			cache.pendingMu.Unlock()
 			for source := range pending {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(store.WithBackgroundDB(context.Background()), 30*time.Second)
 				err := c.RefreshLibraryMembership(ctx, source)
 				cancel()
 				if err != nil {

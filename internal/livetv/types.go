@@ -461,6 +461,7 @@ type Options struct {
 	// WorkAllowed gates the local Live TV worker. Shared lineup reads remain
 	// available on the serving node when media processing is placed elsewhere.
 	WorkAllowed     func() bool
+	AdmitWork       func(context.Context) (context.Context, func(), error)
 	PlacedGuide     func(context.Context, string) (PlacedGuideSnapshot, error)
 	PlacedVODSearch func(context.Context, core.SearchRequest, func([]core.Release)) ([]core.Release, error)
 
@@ -500,25 +501,26 @@ type Options struct {
 	GuideProvider   guideprovider.Provider
 	ImageURL        core.ImageURLFunc
 
-	ConfirmAdmission     func(context.Context, *core.User, bool, time.Time) (*core.User, error)
-	CanPlay              func(*core.User, bool, time.Time) bool
-	StreamLimit          func(*core.User) int
-	RemoteUploadCap      func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
-	DB                   *sql.DB
-	Catalog              core.Catalog
-	Collections          core.Collections
-	Playback             core.Playback
-	Transcoder           core.Transcoder
-	HTTPClient           *http.Client
-	LogoHTTP             *http.Client // optional test transport for the logo index; nil uses the guarded client
-	LogoIndexURL         func() string
-	HealthSweepMinutes   func() int // 0 defaults to 15; negative disables
-	TimeshiftMinutes     func() int
-	TimeshiftBudgetBytes func() int64
-	TimeshiftDir         string
-	LatencyProfile       func() string // owner preference; nil means Automatic
-	Stability            func() string // server-wide stability preset; nil or "" is balanced (reserve_policy.go)
-	Now                  func() time.Time
+	ConfirmAdmission      func(context.Context, *core.User, bool, time.Time) (*core.User, error)
+	CanPlay               func(*core.User, bool, time.Time) bool
+	StreamLimit           func(*core.User) int
+	RemoteUploadCap       func(ctx context.Context, sessionID string, caps core.ClientCaps, allowTranscoding bool, existingCapKbps int, demandKbps int) (capKbps int, fromBudget bool)
+	DB                    *sql.DB
+	Catalog               core.Catalog
+	CatchUpTitleAdmission CatchUpTitleAdmission
+	Collections           core.Collections
+	Playback              core.Playback
+	Transcoder            core.Transcoder
+	HTTPClient            *http.Client
+	LogoHTTP              *http.Client // optional test transport for the logo index; nil uses the guarded client
+	LogoIndexURL          func() string
+	HealthSweepMinutes    func() int // 0 defaults to 15; negative disables
+	TimeshiftMinutes      func() int
+	TimeshiftBudgetBytes  func() int64
+	TimeshiftDir          string
+	LatencyProfile        func() string // owner preference; nil means Automatic
+	Stability             func() string // server-wide stability preset; nil or "" is balanced (reserve_policy.go)
+	Now                   func() time.Time
 	// Logger receives credential-safe import, playback and delivery diagnostics.
 	Logger *slog.Logger
 	// Events receives Live TV domain events when non-nil.

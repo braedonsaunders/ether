@@ -23,6 +23,7 @@ type exactVersionCheckKey struct{}
 type speculativeChecksKey struct{}
 type healthAttemptsKey struct{}
 type singleGroupHedgeKey struct{}
+type releaseExclusionsKey struct{}
 
 // One allowance follows the whole resolve through discovery, preparation and
 // ranked validation. Candidate positions cannot enforce this limit because
@@ -74,6 +75,7 @@ func (s *Service) launchValidation(wg *sync.WaitGroup, workCtx context.Context, 
 }
 
 type rankedCandidateDeadlineKey struct{}
+type rankedCandidateConnectWaitKey struct{}
 
 // runValidation starts after the caller has reserved a health check for the lead.
 func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, finalWave bool) validation {
@@ -82,7 +84,9 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 		if end := obfuscatedPlayDeadline(parent, m.rel); !end.IsZero() {
 			now := time.Now()
 			if ordinaryEnd := now.Add(budget); end.After(ordinaryEnd) {
+				waited, _ := core.UsenetConnectWaitTime(parent)
 				parent = context.WithValue(parent, rankedCandidateDeadlineKey{}, ordinaryEnd)
+				parent = context.WithValue(parent, rankedCandidateConnectWaitKey{}, waited)
 				budget = end.Sub(now)
 			}
 		}
@@ -93,6 +97,10 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 		if m.rel.GrantedLocalFile() {
 			timeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 				return core.WithLocalStartupTimeout(ctx, d, nil)
+			}
+		} else if !m.rel.OpensOnDemand() && protocolOf(m.rel) == core.ProtocolUsenet {
+			timeout = func(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+				return core.WithUsenetHealthTimeout(ctx, d, nil)
 			}
 		}
 		checkCtx, cancel := timeout(parent, budget)
@@ -335,7 +343,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Err() != nil {
 				break
 			}
-			if (core.PlexTapPreparation(workCtx) || pastPlayDeadline(workCtx)) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
+			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, v) || hasUnverified(workCtx)) {
 				break
 			}
 			if fb.rel.OpensOnDemand() && !core.OnDemandAllowedAt(workCtx, fb.rel, i) {
@@ -372,7 +380,7 @@ func (s *Service) runValidation(workCtx context.Context, cand candidate, i int, 
 			if workCtx.Value(speculativeHealthKey{}) == nil && (fv.err == nil || permanentFailure(fv.err) || (!fv.healthChecked && permanentGrabFailure(fv.err))) {
 				s.recordFailedValidation(workCtx, fbRel, fv)
 			}
-			if (core.PlexTapPreparation(workCtx) || pastPlayDeadline(workCtx)) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
+			if pastPlayDeadline(workCtx) && (inconclusiveCheck(workCtx, fv) || hasUnverified(workCtx)) {
 				break
 			}
 		}
@@ -515,6 +523,10 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 			}
 		}
 		if end, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok {
+			waited, _ := core.UsenetConnectWaitTime(ctx)
+			if base, ok := ctx.Value(rankedCandidateConnectWaitKey{}).(time.Duration); ok && waited > base {
+				end = end.Add(waited - base)
+			}
 			grabCtx, stop := context.WithDeadline(ctx, end)
 			v = s.grabCandidate(grabCtx, rel).validation
 			stop()
@@ -564,6 +576,12 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 		if !pinned && s.isBadRelease(rel, extraKeys...) {
 			v.err = core.ErrReleaseRejected
 			return v
+		}
+		if !pinned {
+			if ex, _ := ctx.Value(releaseExclusionsKey{}).(core.ReleaseExclusions); ex.MatchesContent(rel) {
+				v.err = core.ErrSourceUnavailable
+				return v
+			}
 		}
 		s.con.mu.Lock()
 		if recent, ok := s.con.recent[rel.ID]; ok {
@@ -621,11 +639,7 @@ func (s *Service) validateOne(ctx context.Context, rel core.Release) (result val
 				}
 			}
 			if !reusedVerdict {
-				minimum := minForegroundHealthCheck
-				if playChecks != nil && !pinned && s.canStartUsenetBeforeFullHealth(ctx, rel) {
-					minimum = max(minUsenetHealthAfterGrab, minimum-v.fetchDuration)
-				}
-				healthCtx, cancelHealth := withHealthDeadline(ctx, minimum, rel.GrantedLocalFile())
+				healthCtx, cancelHealth := withHealthDeadline(ctx, minForegroundHealthCheck, rel.GrantedLocalFile())
 				var evidence *core.ReleaseEvidence
 				healthKeys := s.releaseHealth.KeysForObservation(rel)
 				if s.releaseHealth != nil && protocolOf(rel) == core.ProtocolUsenet && playbackSearch(ctx) && s.releaseHealth.Observing() {
@@ -780,7 +794,12 @@ func (c *candidateChecks) startAfter(ctx context.Context, s *Service, rel core.R
 	} else if !core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) {
 		budget = finalCandidateBudget
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget+delay)
+	var cancel context.CancelFunc
+	if !rel.GrantedLocalFile() && !rel.OpensOnDemand() && protocolOf(rel) == core.ProtocolUsenet {
+		ctx, cancel = core.WithUsenetHealthTimeout(context.WithoutCancel(ctx), budget+delay, nil)
+	} else {
+		ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), budget+delay)
+	}
 	stop := context.AfterFunc(s.bgCtx, cancel)
 	f := &candidateCheck{
 		started: time.Now(), done: make(chan struct{}), cancel: cancel,

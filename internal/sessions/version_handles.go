@@ -194,14 +194,20 @@ func (v *versionHandles) IssueProjectedVersions(_ context.Context, scope fronten
 }
 
 func (v *versionHandles) IssueBatch(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
-	return v.versionHandles(ctx, scope, item, releases, frontend.QuietIdentity(ctx))
+	return v.versionHandles(ctx, scope, item, releases, frontend.QuietIdentity(ctx), false)
 }
 
 func (v *versionHandles) PreviewVersionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
-	return v.versionHandles(ctx, scope, item, releases, true)
+	return v.versionHandles(ctx, scope, item, releases, true, false)
 }
 
-func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string, preview bool) (map[string]string, error) {
+// IssueAvailableVersions uses the current offer set for the whole requested
+// menu. A selector that disappeared does not invalidate its siblings.
+func (v *versionHandles) IssueAvailableVersions(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string) (map[string]string, error) {
+	return v.versionHandles(ctx, scope, item, releases, frontend.QuietIdentity(ctx), true)
+}
+
+func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.VersionScope, item core.RatingKey, releases []string, preview, omitUnavailable bool) (map[string]string, error) {
 	if len(releases) == 0 || len(releases) > 128 {
 		return nil, core.ErrNotAvailable
 	}
@@ -209,14 +215,15 @@ func (v *versionHandles) versionHandles(ctx context.Context, scope frontend.Vers
 	if err != nil {
 		return nil, err
 	}
-	for _, release := range releases {
-		if release == "" || len(release) > 512 || !offered[release] {
-			return nil, core.ErrNotFound
-		}
-	}
 	week := versionWeek(v.broker.deps.Now())
 	out := make(map[string]string, len(releases))
 	for _, release := range releases {
+		if release == "" || len(release) > 512 || !offered[release] {
+			if omitUnavailable {
+				continue
+			}
+			return nil, core.ErrNotFound
+		}
 		out[release] = encodeVersionHandle(v.key, v.protocol, versionClaims{item: item, release: release, week: week})
 	}
 	return out, nil

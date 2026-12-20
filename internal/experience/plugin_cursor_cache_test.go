@@ -124,7 +124,7 @@ func TestDeepPageCursorKeyedByCatalogRevision(t *testing.T) {
 	read := func(offset int) {
 		t.Helper()
 		q := frontend.ItemQuery{Level: "album", Limit: 20, Offset: offset}
-		if _, err := s.readPluginLibraryItems(ctx, viewer, lib, q, nil); err != nil {
+		if _, err := s.readPluginLibraryItems(ctx, viewer, lib, q); err != nil {
 			t.Fatal(err)
 		}
 	}

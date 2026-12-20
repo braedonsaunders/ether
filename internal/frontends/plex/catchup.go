@@ -2,7 +2,6 @@ package plex
 
 import (
 	"cmp"
-	"context"
 	"math"
 	"net/http"
 	"net/url"
@@ -16,6 +15,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
@@ -279,19 +279,11 @@ func (s *Server) catchUpSectionHubs(r *http.Request, sec Section, promotedOnly b
 			continue
 		}
 		row.query.Limit = countParam(r, 12)
-		frontend.SetHomeBuildStage(r.Context(), row.id)
-		type rowResult struct {
-			page frontend.CatchUpPage
-			err  error
-		}
-		result := readHomeRow(r.Context(), func(ctx context.Context) rowResult {
-			page, err := lib.CatchUpItems(ctx, viewer, row.query)
-			return rowResult{page, err}
-		})
-		page, err := result.page, result.err
+		row.query.Home = true
+		page, err := lib.CatchUpItems(r.Context(), viewer, row.query)
 		if err != nil {
 			s.log.Warn("catch-up section hub", "hub", row.id, "err", err)
-			frontend.ReportHomeWorkPending(r.Context())
+			responseexpiry.Note(r.Context(), s.now())
 			continue
 		}
 		if len(page.Items) == 0 {
@@ -309,11 +301,7 @@ func (s *Server) catchUpSectionHubs(r *http.Request, sec Section, promotedOnly b
 			mh.Metadata = append(mh.Metadata, catchUpMetadata(sec, item))
 		}
 		mc.Hub = append(mc.Hub, mh)
-		if frontend.FullHomeBuild(r.Context()) {
-			partial := *mc
-			partial.Hub = slices.Clone(mc.Hub)
-			publishHomeRows(r.Context(), homeBuild{mc: &partial, section: sec.ID})
-		}
+
 	}
 	mc.Size = len(mc.Hub)
 	return mc

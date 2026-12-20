@@ -43,7 +43,7 @@ func isWarmPlay(ctx context.Context) bool {
 func (m *Manager) selectInitial(ctx context.Context, s *session, profile core.QualityProfile, admit func(*generation) error) (selected *generation, err error) {
 	if boundedStartup(ctx, s.caps) && !core.IsBackgroundCheck(ctx) && !core.IsUnattendedSearch(ctx) &&
 		!core.PrerollPreparation(ctx) && core.IndexerPurpose(ctx) != core.IndexerPurposeDetail && !core.IsSpeculative(ctx) {
-		ctx = withPlayHealthDeadline(ctx)
+		ctx = withPlayHealthBudget(ctx)
 	}
 	defer func() {
 		if err == nil || errors.Is(err, core.ErrNoCopyFound) {
@@ -185,7 +185,7 @@ waitForCandidate:
 		entry.playOpenRacers++
 	}
 	var resolution *core.Resolution
-	if entry.opening != nil {
+	if entry.opening != nil && (s.exact || entry.openingPinned || !m.preparedSourceCoolingDownLocked(s.ident.key, s.prefer, entry.opening, m.now())) {
 		snapshot := *entry.opening
 		if snapshot.ProfileIdentity == "" {
 			snapshot.ProfileIdentity = entry.profileKey

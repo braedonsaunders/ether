@@ -18,10 +18,13 @@ type usenetRouting struct {
 	only, fallback, cooloff, preferLocal bool
 	failedPreference, pinStatus          string
 	first                                Trace
+	firstOptimistic                      bool
 	completedAnimePool                   *[]core.Release
 	discoveryDeadline                    time.Time
 	search                               *usenetSearchHandoff
 	rescue                               *rescueAnswer
+	compareQuality                       bool
+	qualityFallback                      *core.Resolution
 }
 
 type usenetSearchHandoff struct {
@@ -100,12 +103,33 @@ func (s *Service) resolve(ctx context.Context, req core.ResolveRequest, profile 
 		route.discoveryDeadline = time.Now().Add(playStartDeadline)
 	}
 	res, err := s.resolvePass(ctx, req, profile, q, dec, route)
+	if route.compareQuality {
+		fallback := *route
+		fallback.fallback, fallback.compareQuality, fallback.qualityFallback = true, false, res
+		upgrade, upgradeErr := s.resolvePass(ctx, req, profile, q, dec, &fallback)
+		if ctx.Err() != nil {
+			if upgrade != nil {
+				upgrade.StagedHealth.Cancel()
+			}
+			return nil, ctx.Err()
+		}
+		return upgrade, upgradeErr
+	}
 	if res != nil || !route.retry(ctx, err) {
 		return res, err
 	}
 	fallback := *route
 	fallback.fallback = true
 	return s.resolvePass(ctx, req, profile, q, dec, &fallback)
+}
+
+func (r *usenetRouting) canCompareQuality(ctx context.Context, res *core.Resolution, profile core.QualityProfile) bool {
+	if r == nil || r.only || r.fallback || res == nil || res.Release.Protocol != core.ProtocolUsenet ||
+		ctx.Err() != nil || !time.Now().Before(r.discoveryDeadline) {
+		return false
+	}
+	height := res.Release.Info.ResolutionTier()
+	return height > 0 && height < profile.MinHeight
 }
 
 func routedReleases(ctx context.Context, releases []core.Release) []core.Release {

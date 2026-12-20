@@ -1,4 +1,3 @@
-import { readScreen, type ScreenSize } from "./screen";
 import { configFieldMessage, configFieldTarget } from "./config-fields";
 import { settingsIndex } from "./settings-index";
 import type { FieldError } from "./types";
@@ -604,6 +603,26 @@ export function catalogHealth(v: unknown, now = new Date()): HealthItem {
   };
 }
 
+function describeRemoteCheck(
+  check: Record<string, unknown> | undefined,
+): Pick<HealthItem, "level" | "summary" | "statusLabel"> | undefined {
+  if (check?.state === "reachable") {
+    if (check.reason === "self_check") {
+      const label = t("Responding");
+      return { level: "ok", summary: label, statusLabel: label };
+    }
+    return { level: "ok", summary: t("Reachable away from home."), statusLabel: t("Reachable") };
+  }
+  if (check?.state === "unreachable") {
+    const label = t("Not reachable away from home.");
+    return { level: "warn", summary: label, statusLabel: label };
+  }
+  if (str(check?.address)) {
+    const label = t("Not confirmed");
+    return { level: "off", summary: label, statusLabel: label };
+  }
+}
+
 export function remoteHealth(v: unknown): HealthItem {
   const base = {
     id: "remote" as const,
@@ -687,10 +706,13 @@ export function remoteHealth(v: unknown): HealthItem {
     };
   if (presenceKnown && presence.connected === false)
     return { ...base, level: "warn", summary: t("plex.tv connection lost"), details };
+  const healthCheck = isPlainObject(v.healthWan) ? v.healthWan : undefined;
+  const health = describeRemoteCheck(healthCheck);
   if (clustered) {
-    const node = isPlainObject(v.nodeWan) ? v.nodeWan : {};
+    const node = healthCheck ?? (isPlainObject(v.nodeWan) ? v.nodeWan : {});
     const checked = parseTime(node.checkedAt);
     if (checked) details.push(t("Last checked {when}", { when: formatDateTime(checked) }));
+    if (health) return { ...base, ...health, details };
     if (node.state === "unreachable")
       return { ...base, level: "warn", summary: t("Not reachable away from home."), details };
     if (!presenceKnown) return { ...base, level: "unknown", summary: t("Not reported"), details };
@@ -728,7 +750,16 @@ export function remoteHealth(v: unknown): HealthItem {
       : v.plexReachable === false
         ? t("plex.tv's last connectivity check reported the server unreachable.")
         : "";
-  if (v.remoteClientReachable === true) {
+  if (health) {
+    if (lastCheck) details.push(lastCheck);
+    return {
+      ...base,
+      ...health,
+      details,
+      note: health.level === "off" && customPublished.length > 0 ? publicationNote : undefined,
+    };
+  }
+  if (!healthCheck && v.remoteClientReachable === true) {
     if (lastCheck) details.push(lastCheck);
     return {
       ...base,
@@ -747,7 +778,7 @@ export function remoteHealth(v: unknown): HealthItem {
       level: "off",
       summary: t("Custom connection published"),
       details,
-      statusLabel: t("Published"),
+      statusLabel: healthCheck ? t("Not confirmed") : t("Published"),
       note: publicationNote,
     };
   }
@@ -757,7 +788,7 @@ export function remoteHealth(v: unknown): HealthItem {
     const clientSeen = parseTime(v.remoteClientLastSeen);
     const plexChecked = parseTime(v.plexReachableCheckedAt);
     const superseded = clientSeen && (!plexChecked || clientSeen > plexChecked);
-    if (v.plexReachable === false && !superseded) {
+    if (!healthCheck && v.plexReachable === false && !superseded) {
       return {
         ...base,
         level: "warn",
@@ -929,10 +960,38 @@ export function transcodeHealth(v: unknown): HealthItem | null {
  * integrity (checked during maintenance, on demand, or after a restore) or, on a cluster, the shared
  * database's reachability. Damage links to Backups to restore. Null until
  * there is something to report.
+ *
+ * While an update finishes in the background the line says how far it is.
+ * It never replaces a line that reports a problem.
  */
 export function databaseHealth(v: unknown, now = new Date()): HealthItem | null {
-  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/database" };
   if (!isPlainObject(v)) return null;
+  const item = databaseState(v, now);
+  const upgrade = isPlainObject(v.upgrade) ? v.upgrade : null;
+  if (!upgrade || (item && item.level !== "ok")) return item;
+  const steps = num(upgrade.steps);
+  const done = Math.min(num(upgrade.done), steps);
+  const counts = { done: formatNumber(done, 0), steps: formatNumber(steps, 0) };
+  return {
+    id: "database",
+    label: t("Database"),
+    href: item?.href ?? "/maintenance/database",
+    level: "ok",
+    statusLabel:
+      steps > 0 ? t("Finishing update · {done} of {steps}", counts) : t("Finishing update"),
+    summary:
+      steps > 0
+        ? t(
+            "Finishing the update in the background: {done} of {steps} steps done. Everything keeps working.",
+            counts,
+          )
+        : t("Finishing the update in the background. Everything keeps working."),
+    details: item ? [item.summary, ...item.details].filter(Boolean) : [],
+  };
+}
+
+function databaseState(v: Record<string, unknown>, now: Date): HealthItem | null {
+  const base = { id: "database" as const, label: t("Database"), href: "/maintenance/database" };
   if (v.clustered === true) {
     const held = num(v.held);
     if (v.state === "degraded")
@@ -1205,7 +1264,6 @@ export interface NowPlaying {
   decision: string;
   decisionReason: string;
   qualityFallback?: string;
-  screen?: ScreenSize;
   /** Whether the current decision copies each stream; a remux with audioCopy false is transcoding only the audio. */
   videoCopy: boolean;
   audioCopy: boolean;
@@ -1217,6 +1275,7 @@ export interface NowPlaying {
   buffered: number;
   speedBps: number;
   startedAt: Date | null;
+  pausedAt?: Date | null;
   durationMs: number;
   /** 0..1 when the server reports a playback position, else null. */
   progress: number | null;
@@ -1247,7 +1306,7 @@ export interface NowPlaying {
   ratingKey: number;
   /** Selected subtitle, e.g. "English SRT" or "English PGS (burned)". */
   subtitle: string;
-  /** Shared server liveness classification: "playing" or "paused". */
+  /** Shared server liveness classification: "playing", "paused", or "away". */
   liveness?: string;
   /** Last client-reported timeline state: "playing", "paused", or "stopped". */
   viewerState?: string;
@@ -1378,7 +1437,6 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(platform ? { platform } : {}),
       decision: str(pick(s, "Decision", "decision")),
       decisionReason: str(pick(s, "decisionReason", "DecisionReason")),
-      screen: readScreen(s.screen),
       qualityFallback: str(pick(s, "qualityFallback", "QualityFallback")),
       videoCopy: pick(s, "decisionVideoCopy", "DecisionVideoCopy") === true,
       audioCopy: pick(s, "decisionAudioCopy", "DecisionAudioCopy") === true,
@@ -1389,6 +1447,7 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       buffered,
       speedBps: num(pick(s, "SpeedBps", "speedBps")),
       startedAt: parseTime(pick(s, "StartedAt", "startedAt")),
+      pausedAt: parseTime(pick(s, "pausedAt", "PausedAt", "lastActionAt", "LastActionAt")),
       durationMs,
       progress,
       releaseId: str(source?.releaseId) || str(pick(release, "id", "ID")) || undefined,
@@ -1427,6 +1486,11 @@ export function normalizeSessions(v: unknown): NowPlaying[] {
       ...(exp ? { startMs, bufferEvents, bufferMs } : {}),
     };
   });
+}
+
+/** True when a paused session has had no viewer action for 10 minutes ("away"). */
+export function isAwaySession(s: Pick<NowPlaying, "liveness">): boolean {
+  return s.liveness === "away";
 }
 
 /** True only when the session is explicitly paused under the shared server liveness rule. */

@@ -31,17 +31,23 @@ func (s *Service) policySQLForViewer(ctx context.Context, libraryID core.Library
 	if err != nil {
 		return "", nil, err
 	}
+	q, args := compiledKindPolicySQL(rec.Decl, policy, store.DialectOf(s.db), hidden, viewerID)
+	return q, args, nil
+}
+
+func compiledKindPolicySQL(decl plugins.MediaKindMeta, policy *libraryfilter.Filter, dialect store.Dialect, hidden bool, viewerID int64) (string, []any) {
+	if policy.Passive() && !hidden {
+		return "1=1", nil
+	}
 	typ := core.TypeMovie
-	if len(rec.Decl.Levels) > 1 {
+	if len(decl.Levels) > 1 {
 		typ = core.TypeShow
 	}
-	policy = policy.ForDialect(store.DialectOf(s.db))
+	policy = policy.ForDialect(dialect)
 	if hidden {
-		q, args := policy.PluginSQLHiddenForViewer(typ, RuleFields(rec.Decl), viewerID)
-		return q, args, nil
+		return policy.PluginSQLHiddenForViewer(typ, RuleFields(decl), viewerID)
 	}
-	q, args := policy.PluginSQLShownForViewer(typ, RuleFields(rec.Decl), viewerID)
-	return q, args, nil
+	return policy.PluginSQLShownForViewer(typ, RuleFields(decl), viewerID)
 }
 
 func (s *Service) appendVisibility(ctx context.Context, where *strings.Builder, args *[]any, lib core.LibraryID, policy *libraryfilter.Filter, hidden bool) error {
@@ -284,8 +290,12 @@ func (s *Service) CompilePolicy(ctx context.Context, lib core.LibraryID, specs [
 	if err != nil {
 		return nil, err
 	}
-	declared := map[string]string{}
-	for _, field := range rec.Decl.Fields {
+	return compileKindPolicy(rec.Decl, specs, fallback)
+}
+
+func compileKindPolicy(decl plugins.MediaKindMeta, specs []core.LibraryExclusion, fallback string) (*libraryfilter.Filter, error) {
+	declared := make(map[string]string, len(decl.Fields))
+	for _, field := range decl.Fields {
 		if field.Indexed || field.Type == "people" {
 			declared[field.Key] = field.Type
 		}
