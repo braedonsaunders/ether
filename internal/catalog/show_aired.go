@@ -248,7 +248,24 @@ func rebuildShowAired(ctx context.Context, tx *sql.Tx) error {
 		// Only the rows that change are written: the aired stage
 		// (tally_unaired.go) restages each series whose row changes.
 		"DELETE FROM catalog_show_aired WHERE NOT EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=catalog_show_aired.key AND t.type='show')",
-		`INSERT INTO catalog_show_aired(key,aired_at) SELECT key,aired_at FROM catalog_show_aired_source WHERE true
+		// Match catalog_show_aired_source with one grouped child pass.
+		// Adult and undated regular children suppress the empty-show
+		// fallback even though they contribute no date to the minimum.
+		`WITH regular_children AS (
+ SELECT show_key, MIN(CASE WHEN adult=0 AND release_known=1 THEN released_ts END) AS first_air
+ FROM catalog_titles
+ WHERE type IN ('season','episode') AND season>0
+ GROUP BY show_key
+ )
+ INSERT INTO catalog_show_aired(key,aired_at)
+ SELECT t.key, CASE
+  WHEN t.manual_type<>'' THEN ` + showAiredAlwaysSQL + `
+  WHEN t.last_air_ts<>0 THEN CASE WHEN c.first_air<t.last_air_ts THEN c.first_air ELSE t.last_air_ts END
+  WHEN t.last_air_ts=0 AND t.leaf_count>0 AND c.show_key IS NULL THEN ` + showAiredAlwaysSQL + `
+  ELSE c.first_air
+ END
+ FROM catalog_titles t LEFT JOIN regular_children c ON c.show_key=t.key
+ WHERE t.type='show'
  ON CONFLICT(key) DO UPDATE SET aired_at=excluded.aired_at WHERE catalog_show_aired.aired_at IS DISTINCT FROM excluded.aired_at`,
 	} {
 		if _, err := tx.ExecContext(ctx, q); err != nil {
