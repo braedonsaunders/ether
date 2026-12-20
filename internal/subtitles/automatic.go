@@ -224,7 +224,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	}
 	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
 	if fallback {
-		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release)
+		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release, "machine_translated", chosen.AITranslated)
 	}
 	if chosen == nil {
 		finish("no_match")
@@ -262,7 +262,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			return err
 		}
 	}
-	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Preference: prefSig(p.Preferences)}
+	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Machine: chosen.AITranslated, Preference: prefSig(p.Preferences)}
 	path := s.indexPath(p.Title, lang, cacheRelease, p.Preferences)
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		finish("error")
@@ -284,9 +284,23 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	return nil
 }
 
+// automaticCandidate walks the ranked list in two tiers. Human translations
+// come first: a hash match, then an exact release, then the first release of
+// the same cut. Only when no human translation qualifies does it repeat that
+// order over AI or machine translations, so a viewer still gets their language
+// instead of nothing. fallback reports any choice other than a human hash or
+// exact-release match.
+func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate) (*Candidate, bool) {
+	if c, fallback := automaticTier(release, lang, prefs, candidates, false); c != nil {
+		return c, fallback
+	}
+	c, _ := automaticTier(release, lang, prefs, candidates, true)
+	return c, c != nil
+}
+
 // Search ranks the list by hash, release and language. Keep its first
 // eligible fallback while looking for a matching hash or exact release.
-func automaticCandidate(release, lang string, prefs Preferences, candidates []Candidate) (*Candidate, bool) {
+func automaticTier(release, lang string, prefs Preferences, candidates []Candidate, machine bool) (*Candidate, bool) {
 	var nearest, exact *Candidate
 	clean := cleanReleaseName(release)
 	words := tokens(clean)
@@ -295,7 +309,7 @@ func automaticCandidate(release, lang string, prefs Preferences, candidates []Ca
 		if c.languageMatch.tier == 0 {
 			c.languageMatch = matchProviderLanguage(searchLanguages(lang), c.Language)
 		}
-		if c.AITranslated || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+		if c.AITranslated != machine || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
 			continue
 		}
 		if c.HashMatch {
@@ -320,7 +334,9 @@ func automaticCandidate(release, lang string, prefs Preferences, candidates []Ca
 }
 
 // Match whole labels after normalizing release separators and apostrophes.
-var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|imax|theatrical|final cut|special edition|remastered)\b`)
+// IMAX is not a cut: IMAX releases keep the theatrical running time and only
+// open up the frame, so a subtitle timed for one fits the other.
+var editionLabel = regexp.MustCompile(`\b(extended|unrated|uncut|director(?:s| s)? cut|ultimate|redux|theatrical|final cut|special edition|remastered)\b`)
 
 func editions(names ...string) map[string]bool {
 	out := map[string]bool{}

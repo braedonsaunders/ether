@@ -336,6 +336,7 @@ type searchResponse struct {
 			Release       string  `json:"release"`
 			HearingImp    bool    `json:"hearing_impaired"`
 			AITranslated  bool    `json:"ai_translated"`
+			Machine       bool    `json:"machine_translated"`
 			ForeignOnly   bool    `json:"foreign_parts_only"`
 			Uploader      struct {
 				Name string `json:"name"`
@@ -487,7 +488,7 @@ func (s *Service) searchWithHashAndSize(ctx context.Context, title *core.Title, 
 			HashMatch: a.HashMatch, FileID: a.Files[0].FileID, FileName: a.Files[0].FileName, Language: a.Language,
 			Release: a.Release, FPS: a.FPS, DownloadCount: a.DownloadCount, Ratings: a.Ratings,
 			Uploader: a.Uploader.Name, UploaderRank: a.Uploader.Rank,
-			HearingImp: a.HearingImp, AITranslated: a.AITranslated, Forced: a.ForeignOnly && !a.HearingImp,
+			HearingImp: a.HearingImp, AITranslated: a.AITranslated || a.Machine, Forced: a.ForeignOnly && !a.HearingImp,
 		})
 	}
 	if len(out) == 0 {
@@ -1312,7 +1313,10 @@ type selection struct {
 	// persisted before this field existed load with SDH=false and keep
 	// serving as non-SDH until re-downloaded — SDH is never invented
 	// from a release name.
-	SDH        bool   `json:"sdh,omitempty"`
+	SDH bool `json:"sdh,omitempty"`
+	// Machine marks an AI or machine translation, named in the track title
+	// so viewers know what they are reading.
+	Machine    bool   `json:"machine,omitempty"`
 	Preference string `json:"preference,omitempty"`
 }
 

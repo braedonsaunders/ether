@@ -368,7 +368,7 @@ func TestAutomaticNearestReleaseKeepsTheEdition(t *testing.T) {
 
 func TestSameEdition(t *testing.T) {
 	const unmarked = "Movie.2010.720p.WEB"
-	for _, label := range []string{"Extended", "Unrated", "Uncut", "Directors.Cut", "Ultimate", "Redux", "IMAX", "Theatrical", "Final.Cut", "Special.Edition", "Remastered"} {
+	for _, label := range []string{"Extended", "Unrated", "Uncut", "Directors.Cut", "Ultimate", "Redux", "Theatrical", "Final.Cut", "Special.Edition", "Remastered"} {
 		t.Run(label, func(t *testing.T) {
 			marked := "Movie.2010." + label + ".1080p.BluRay"
 			if sameEdition(marked, Candidate{Release: unmarked}) || sameEdition(unmarked, Candidate{Release: marked}) {
@@ -393,6 +393,9 @@ func TestSameEdition(t *testing.T) {
 		{"The.Final.Cut.2010.1080p", "The.Final.Cut.2010.Extended.720p", false},
 		{"Movie.2010.Special.Feature.1080p", "Movie.2010.720p", true},
 		{"Movie.2010.Unrated.1080p", "Movie.2010.Extended.1080p", false},
+		// IMAX opens up the frame without changing the cut.
+		{"Movie.2010.IMAX.2160p.BluRay", "Movie.2010.1080p.WEB", true},
+		{"Movie.2010.IMAX.Extended.2160p", "Movie.2010.1080p.WEB", false},
 	} {
 		if got := sameEdition(tc.release, Candidate{Release: tc.candidate}); got != tc.want {
 			t.Errorf("sameEdition(%q, %q) = %v, want %v", tc.release, tc.candidate, got, tc.want)
@@ -405,7 +408,7 @@ func TestAutomaticCandidatePrefersExactRelease(t *testing.T) {
 	candidates := []Candidate{
 		{FileID: 1, Language: "en", AITranslated: true, HashMatch: true},
 		{FileID: 2, Language: "en", AITranslated: true, Release: "Movie.2010.720p"},
-		{FileID: 3, Language: "en", Release: "Movie.2010.IMAX.720p"},
+		{FileID: 3, Language: "en", Release: "Movie.2010.Extended.720p"},
 		{FileID: 4, Language: "en", Release: "Movie.2010.720p"},
 		{FileID: 5, Language: "en", Releases: []string{"Movie.2010.WEB.1080p.srt"}},
 	}

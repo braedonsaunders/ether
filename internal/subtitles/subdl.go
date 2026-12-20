@@ -132,6 +132,7 @@ type subdlResponse struct {
 		LanguageCode string   `json:"language_code"`
 		Releases     []string `json:"releases"`
 		HI           bool     `json:"hi"`
+		AITranslated bool     `json:"ai_translated"`
 		FullSeason   bool     `json:"full_season"`
 	} `json:"subtitles"`
 }
@@ -231,12 +232,13 @@ func (s *Service) searchSubDL(ctx context.Context, title *core.Title, lang, rele
 			release = strings.TrimSuffix(d.Name, ".zip")
 		}
 		out = append(out, Candidate{
-			FileID:     subdlFileID(d.URL),
-			FileName:   strings.TrimSuffix(d.Name, ".zip"),
-			Language:   actual,
-			Release:    release,
-			Releases:   d.Releases,
-			HearingImp: d.HI,
+			FileID:       subdlFileID(d.URL),
+			FileName:     strings.TrimSuffix(d.Name, ".zip"),
+			Language:     actual,
+			Release:      release,
+			Releases:     d.Releases,
+			HearingImp:   d.HI,
+			AITranslated: d.AITranslated,
 			// SubDL has no uploader-rank or download-count signal; the
 			// release-name token overlap and HI penalty in Rank carry
 			// the ordering.

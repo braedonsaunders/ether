@@ -51,6 +51,9 @@ type offer struct {
 
 func sidecarStream(index int, lang string, sel selection) core.StreamInfo {
 	title := sidecarTitle(lang, sel.Release, sel.ProviderTitle)
+	if sel.Machine {
+		title += " (machine translated)"
+	}
 	var hearingImpaired *bool
 	if sel.SDH {
 		hearingImpaired = &sel.SDH
@@ -399,7 +402,7 @@ func (s *Service) DownloadOnDemand(ctx context.Context, title *core.Title, fileI
 	if release == "" {
 		release = o.cand.FileName
 	}
-	sel := selection{ProviderTitle: o.cand.Provider, ID: id, FileID: fileID, Language: o.lang, Release: release, At: s.now().UTC(), Forced: o.cand.Forced, SDH: o.cand.HearingImp}
+	sel := selection{ProviderTitle: o.cand.Provider, ID: id, FileID: fileID, Language: o.lang, Release: release, At: s.now().UTC(), Forced: o.cand.Forced, SDH: o.cand.HearingImp, Machine: o.cand.AITranslated}
 	p := s.manualPath(title.Key, o.lang)
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 		return core.StreamInfo{}, err
