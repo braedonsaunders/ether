@@ -877,7 +877,7 @@ func (s *Service) filterPlaylistMembership(ctx context.Context, v *core.User, ro
 	}
 	return s.allowTitlesWithParents(ctx, v, items, func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 		return parents, nil
-	})
+	}, allowVisibleTitles)
 }
 
 func playlistEntryIDs(pl *core.Playlist) []string {

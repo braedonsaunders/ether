@@ -465,7 +465,7 @@ func (s *Service) visibleCandidates(ctx context.Context, v *core.User, titles []
 		}
 	}
 	if _, scoped := core.LibraryVisibilityScope(ctx); memo == nil || scoped {
-		return s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, titles), v, titles, readParents)
+		return s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, titles), v, titles, readParents, allowVisibleTitles)
 	}
 	decisions := make(map[core.RatingKey]bool, len(titles))
 	var unknown []core.Title
@@ -480,7 +480,7 @@ func (s *Service) visibleCandidates(ctx context.Context, v *core.User, titles []
 	}
 	memo.Mu.Unlock()
 	if len(unknown) > 0 {
-		allowed, err := s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, unknown), v, unknown, readParents)
+		allowed, err := s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, unknown), v, unknown, readParents, allowVisibleTitles)
 		if err != nil {
 			return nil, err
 		}
@@ -1963,24 +1963,60 @@ func (s *Service) preparePageVisibility(ctx context.Context, v *core.User, title
 
 // allowTitles applies library, availability and inherited policy to a page.
 func (s *Service) allowTitles(ctx context.Context, v *core.User, titles []core.Title) ([]core.Title, error) {
-	return s.allowTitlesWithParents(ctx, v, titles, s.d.ParentTitles)
+	return s.allowTitlesWithParents(ctx, v, titles, s.d.ParentTitles, allowVisibleTitles)
 }
 
 type parentTitleReader func(context.Context, []core.RatingKey) (map[core.RatingKey]core.Title, error)
 
-func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titles []core.Title, readParents parentTitleReader) ([]core.Title, error) {
+// titleAllowMode selects the per-title checks allowTitlesWithParents applies.
+// allowPlayableTitles matches playable's checks for a batch of catalogue
+// titles: membership and title/parent policy, without the discovery
+// availability filter, and with plugin and local-personal keys left to the
+// caller's per-key playable check.
+type titleAllowMode uint8
+
+const (
+	allowVisibleTitles titleAllowMode = iota
+	allowPlayableTitles
+)
+
+func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titles []core.Title, readParents parentTitleReader, mode titleAllowMode) ([]core.Title, error) {
 	if s.d.Visibility.SectionFor == nil {
 		return nil, nil
 	}
-	var pluginKeys, personalKeys []core.RatingKey
-	for i := range titles {
-		if titles[i].Key.IsPluginKey() {
-			if s.d.PluginLibraries != nil {
-				pluginKeys = append(pluginKeys, titles[i].Key)
+	if mode == allowPlayableTitles && readParents == nil {
+		cachedMany := s.d.CachedGetMany
+		readParents = func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			if cachedMany != nil {
+				return cachedMany(ctx, keys)
 			}
-		} else if s.IsLocalPersonalKey(titles[i].Key) {
-			if s.d.LocalPersonal != nil {
-				personalKeys = append(personalKeys, titles[i].Key)
+			out := make(map[core.RatingKey]core.Title, len(keys))
+			for _, key := range keys {
+				if s.d.Visibility.GetTitle == nil {
+					break
+				}
+				show, err := s.d.Visibility.GetTitle(ctx, key)
+				if err != nil && !errors.Is(err, core.ErrNotFound) {
+					return nil, err
+				}
+				if err == nil && show != nil {
+					out[key] = *show
+				}
+			}
+			return out, nil
+		}
+	}
+	var pluginKeys, personalKeys []core.RatingKey
+	if mode == allowVisibleTitles {
+		for i := range titles {
+			if titles[i].Key.IsPluginKey() {
+				if s.d.PluginLibraries != nil {
+					pluginKeys = append(pluginKeys, titles[i].Key)
+				}
+			} else if s.IsLocalPersonalKey(titles[i].Key) {
+				if s.d.LocalPersonal != nil {
+					personalKeys = append(personalKeys, titles[i].Key)
+				}
 			}
 		}
 	}
@@ -2049,18 +2085,25 @@ func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titl
 	if err != nil {
 		return nil, err
 	}
+	policyCtx := ctx
+	if mode == allowPlayableTitles {
+		policyCtx = core.WithCatalogViewer(ctx, v)
+	}
 	candidates := make([]core.Title, 0, len(titles))
 	for i := range titles {
 		title := titles[i]
 		if title.Key.IsPluginKey() || s.IsLocalPersonalKey(title.Key) {
 			continue
 		}
-		if !sectionAllowed[title.Key] || !frontend.TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &title) {
+		if !sectionAllowed[title.Key] || !frontend.TitleAllowedContext(policyCtx, s.d.Visibility.Policy, v, &title) {
 			continue
 		}
 		candidates = append(candidates, title)
 	}
-	available := s.d.Visibility.Available(ctx, v, candidates)
+	available := candidates
+	if mode == allowVisibleTitles {
+		available = s.d.Visibility.Available(ctx, v, candidates)
+	}
 	parents := make([]core.RatingKey, 0)
 	seenParent := map[core.RatingKey]bool{}
 	for _, title := range available {
@@ -2102,7 +2145,7 @@ func (s *Service) allowTitlesWithParents(ctx context.Context, v *core.User, titl
 			continue
 		}
 		show, ok := shows[title.ShowKey]
-		if ok && frontend.TitleAllowedContext(ctx, s.d.Visibility.Policy, v, &show) {
+		if ok && frontend.TitleAllowedContext(policyCtx, s.d.Visibility.Policy, v, &show) {
 			tmdbOut[title.Key] = title
 		}
 	}
@@ -2327,7 +2370,7 @@ func (s *Service) PageArtworkTitles(ctx context.Context, viewer *core.Viewer, ke
 			}
 			allowedList = slices.DeleteFunc(loaded, func(title core.Title) bool { return !allowed[title.Key] })
 		} else {
-			allowedList, err = s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, loaded), v, loaded, readParents)
+			allowedList, err = s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, loaded), v, loaded, readParents, allowVisibleTitles)
 		}
 		if err != nil {
 			return nil, err
@@ -3600,7 +3643,7 @@ func (s *Service) userDataAllowedKeys(ctx context.Context, v *core.User, keys []
 					}
 				}
 			}
-			permitted, err := s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, loaded), v, loaded, readParents)
+			permitted, err := s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, loaded), v, loaded, readParents, allowVisibleTitles)
 			if err != nil {
 				return nil, err
 			}
@@ -3999,12 +4042,36 @@ func (s *Service) setPlayed(ctx context.Context, v *core.Viewer, k core.RatingKe
 			return err
 		}
 		keys = nil
+		episodes := make([]core.Title, 0, len(children))
+		catalogue := make([]core.Title, 0, len(children))
 		for _, child := range children {
 			if child.Type != core.TypeEpisode {
 				continue
 			}
-			if _, err = s.playable(ctx, viewer, child.Key); err != nil {
-				return err
+			episodes = append(episodes, child)
+			if !child.Key.IsPluginKey() && !s.IsLocalPersonalKey(child.Key) {
+				catalogue = append(catalogue, child)
+			}
+		}
+		// Authorize every catalogue episode in one batch: fixed query count,
+		// one parent show read, and the same checks as playable. Plugin and
+		// local-personal episodes keep the per-key playable path.
+		permitted, err := s.allowTitlesWithParents(ctx, viewer, catalogue, s.d.ParentTitles, allowPlayableTitles)
+		if err != nil {
+			return err
+		}
+		allowed := make(map[core.RatingKey]bool, len(permitted))
+		for _, title := range permitted {
+			allowed[title.Key] = true
+		}
+		for i := range episodes {
+			child := &episodes[i]
+			if child.Key.IsPluginKey() || s.IsLocalPersonalKey(child.Key) {
+				if _, err = s.playable(ctx, viewer, child.Key); err != nil {
+					return err
+				}
+			} else if !allowed[child.Key] {
+				return core.ErrNotFound
 			}
 			keys = append(keys, child.Key)
 		}

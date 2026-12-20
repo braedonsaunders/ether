@@ -138,7 +138,7 @@ func (s *Service) favoriteRecursivePage(ctx context.Context, v *core.User, libra
 			}
 			candidates = vis.VisibleTitles(ctx, v, candidates)
 		} else {
-			candidates, err = s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, candidates), v, candidates, readParents)
+			candidates, err = s.allowTitlesWithParents(s.preparePageVisibility(ctx, v, candidates), v, candidates, readParents, allowVisibleTitles)
 			if err != nil {
 				return core.Page{}, false, err
 			}
