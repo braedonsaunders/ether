@@ -35,6 +35,27 @@ type socketBudget struct {
 	open   map[socketOwner]int
 	wake   chan struct{}
 	recent []socketClose
+
+	bodyMu   sync.Mutex
+	bodyWake chan struct{}
+}
+
+func (b *socketBudget) bodyCapacityWake() <-chan struct{} {
+	b.bodyMu.Lock()
+	defer b.bodyMu.Unlock()
+	if b.bodyWake == nil {
+		b.bodyWake = make(chan struct{})
+	}
+	return b.bodyWake
+}
+
+func (b *socketBudget) signalBodyCapacity() {
+	b.bodyMu.Lock()
+	if b.bodyWake != nil {
+		close(b.bodyWake)
+		b.bodyWake = nil
+	}
+	b.bodyMu.Unlock()
 }
 
 type socketOwner struct {

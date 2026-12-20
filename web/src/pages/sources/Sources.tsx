@@ -12,6 +12,7 @@ import { HealthStrip } from "./form";
 import { AddonStreamsSection, IndexerList } from "./Indexers";
 import { NewReleaseBudgetSection } from "../libraries/browser/NewReleasesSettings";
 import { ReleaseHealthSection } from "./ReleaseHealthSettings";
+import { TitlePageSettings } from "./TitlePageSettings";
 import { UsenetProviders } from "./Usenet";
 import { ProviderImportDrawer } from "./ProviderImport";
 import { SourceStatistics, StatisticsPeriod } from "./statistics/Statistics";
@@ -154,6 +155,7 @@ export default function Sources() {
       ) : null}
       {top === "indexers" ? (
         <>
+          <TitlePageSettings />
           <IndexerList version={version} addRequest={indexerAdd} />
           <AddonStreamsSection />
           <NewReleaseBudgetSection />

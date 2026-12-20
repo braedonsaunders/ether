@@ -90,6 +90,7 @@ func (a *App) runPublicRole(ctx context.Context) error {
 	a.markPublicReady()
 	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runUpgradeWork(ctx) })
+	background.start(func() { a.serveOnlineWork(ctx) })
 	background.start(func() { a.runDeferredPostgresIndexes(ctx) })
 	listenersOpened()
 	if a.cfg.Get().Server.NodeRoles.Has(config.RoleServer) {

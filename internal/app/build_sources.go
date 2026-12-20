@@ -260,7 +260,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	a.closers = append(a.closers, a.releaseHealth.Close)
 	a.sources.SetUsenetDescriptorCheck(a.releaseHealth.CheckBlocklist)
 	a.cfg.Subscribe(func(c config.Config) { a.releaseHealth.UpdateSubscriptions(c.Usenet.ReleaseHealth) })
-	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{OfflineLocalFile: a.hasOfflineLocalFile, ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), ProviderScope: a.fetcher.Scope, DeadHereKey: a.indexers.DeadHereKey, ForgetRejected: a.indexers.ForgetRejected, EpisodeCrosswalk: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
+	a.resolver = resolver.New(indexer, health, a.db, cfg, resolver.Options{OfflineLocalFile: a.hasOfflineLocalFile, ReleaseHealth: a.releaseHealth, PinVisibilityChanged: a.invalidatePinVisibility, PinsChanged: a.pinUpkeepWake.poke, Vault: a.vault, Events: a.eventBus, Verifier: a.vaultVerifier(), ProviderScope: a.fetcher.Scope, DeadHereKey: a.indexers.DeadHereKey, ForgetRejected: a.indexers.ForgetRejected, EpisodeCrosswalk: func(ctx context.Context, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 		show := req.ArrTitleKey
 		if show.Kind() != core.KindShow && req.IDs.TMDB > 0 {
 			show = core.ShowKey(req.IDs.TMDB)
@@ -322,7 +322,8 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 			return nil, err
 		}
 		return a.episodeorder.SeasonSplits(ctx, show, layout)
-	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver")})
+	}, LocalSeasonSplit: a.catalog.LocalReleaseSeasonSplit, EpisodeIdentity: a.catalog.EpisodeIdentity, BroadcastEpisodes: a.catalog.BroadcastEpisodes, MovieTitleConflict: a.catalog.MovieTitleConflict, SpecialTitles: a.cachedSpecialTitles, Now: parityClock(), PersistSearch: a.observeSearch, Discovered: a.discoveredReleases,
+		SavedVersionCandidates: a.savedVersionCandidates, BeginObservation: a.beginReleaseObservation, Invalidated: a.invalidateRelease, SeriesYearConflict: a.seriesYearConflict, ReleaseTitleIDs: releaseTitleIDs, VerifyTitleIDs: verifyTitleIDs, SeriesNamesake: a.seriesNamesake, AnimeCour: animeCour, AnimeIDs: animeIDs, LibraryProfiles: a.libProfiles, UsenetServing: usenetServing, BeginNZBOpening: beginNZBOpening, Logger: log.With("component", "resolver")})
 	a.resolver.SetSourceSignals(a.debrid)
 	a.closers = append(a.closers, func() {
 		if err := a.resolver.Close(); err != nil {

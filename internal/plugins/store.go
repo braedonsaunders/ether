@@ -481,6 +481,27 @@ func (s *storage) list(ctx context.Context) ([]Record, error) {
 	return out, nil
 }
 
+// LoadSourceUpgradeRecords reads persisted records independently of runtime
+// initialization. A broken saved record does not prevent returning the others.
+func LoadSourceUpgradeRecords(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (_ []Record, unreadable error, err error) {
+	s := storage{db: db, sealer: sealer}
+	rows, err := s.loadInstalled(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	var records []Record
+	var failures []error
+	for _, row := range rows.ordered {
+		r, err := s.finalizeRecord(row)
+		if err != nil {
+			failures = append(failures, fmt.Errorf("read installed add-on %s: %w", row.r.ID, err))
+			continue
+		}
+		records = append(records, r)
+	}
+	return records, errors.Join(failures...), nil
+}
+
 func (s *storage) loadInstalled(ctx context.Context) (installedRows, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+pluginRecordCols+` FROM plugins_installed ORDER BY name,id`)
 	if err != nil {

@@ -28,9 +28,10 @@ type discoverySnapshot struct {
 
 func (s *Service) discoverySnapshot() discoverySnapshot {
 	c := s.cfg()
+	mode := s.feedUpgradeState()
 	var feeds []core.ReleaseFeed
 	if s.d.Feeds != nil {
-		feeds = slices.Clone(s.d.Feeds.FeedSources())
+		feeds = slices.Clone(s.feedsForUpgradeState(mode))
 		for i := range feeds {
 			feeds[i].Categories = slices.Clone(feeds[i].Categories)
 			feeds[i].MediaTypes = slices.Clone(feeds[i].MediaTypes)
@@ -38,10 +39,15 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 	}
 	a := c.Availability
 	a.IndexerIDs = slices.Clone(a.IndexerIDs)
-	policy := s.policyForConfig(c)
+	settings := s.policyForConfig(c, mode)
 	usenet := settingsUsable(c, "")
 	torrent := settingsUsable(c, core.ProtocolTorrent)
 	movieFeed, tvFeed := feedCoverage(feeds)
+	gatePolicy := gatePolicyForUpgrade(settings, usenet, torrent, feeds, a.IndexerIDs, mode)
+	policy := gatePolicy
+	if mode != FeedUpgradeComplete {
+		policy = settings
+	}
 	return discoverySnapshot{
 		showUpcomingMovies: c.Catalog.ShowUpcomingMovies,
 		catalogDigital:     c.Catalog.ReleaseMode == config.ModeDigital,
@@ -50,7 +56,7 @@ func (s *Service) discoverySnapshot() discoverySnapshot {
 		availability:       a,
 		policy:             policy,
 		checkScopes:        releaseCheckScopes(c),
-		gatePolicy:         computeGatePolicy(policy, usenet, torrent, feeds, a.IndexerIDs),
+		gatePolicy:         gatePolicy,
 		sources:            snapshotSources(feeds),
 		usenet:             usenet,
 		torrent:            torrent,

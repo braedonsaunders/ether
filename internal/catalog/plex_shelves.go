@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -39,7 +40,7 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 		limit = 0
 	}
 	offset := max(q.Offset, 0)
-	branchLimit := min(limit+offset, 10000)
+	branchLimit := min(offset, math.MaxInt-limit) + limit
 	if limit == 0 {
 		branchLimit = 0
 	}
@@ -148,26 +149,26 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 )`
 		args = append([]any{uid}, visibleArgs...)
 	} else {
-		// Start from the viewer's history for all three branches. Older,
-		// dated views only qualify if a recent premiere exists for their
-		// entity. Probe the premiere index by entity and date, so unwatched
-		// shows never enter this sort as the library grows.
-		active = `WITH old_entities AS MATERIALIZED (
- SELECT DISTINCT ` + entityOf + ` AS entity FROM state_watch w
- WHERE w.user_id=? AND w.last_viewed_at>0 AND w.last_viewed_at<? AND ` + watchable + `
-), candidates AS MATERIALIZED (
- SELECT ` + entityOf + ` AS entity FROM state_watch w WHERE w.user_id=? AND w.last_viewed_at>0 AND w.last_viewed_at>=? AND ` + watchable + `
- UNION SELECT ` + entityOf + ` FROM state_watch w WHERE w.user_id=? AND w.last_viewed_at<=0 AND ` + watchable + `
- UNION SELECT old.entity FROM old_entities old WHERE EXISTS (
-  SELECT 1 FROM catalog_titles` + c.indexedBy("plex_deck_premieres_by_entity") + ` WHERE (` + deckPremiereEntity + `)=old.entity AND released_ts>=? AND ` + deckPremierePredicate + `
-  LIMIT 1 OFFSET 0
- )
-), mine AS MATERIALIZED (
- SELECT w.*, candidates.entity FROM candidates CROSS JOIN state_watch w WHERE w.user_id=? AND (` + entityOf + `)=candidates.entity AND ` + watchable + `
-), active AS (
- SELECT w.* FROM mine w WHERE ` + visible + `
+		// Drive the window from the viewer's watch index. Each row belongs to
+		// a candidate entity if it or a sibling has an undated/recent view, or
+		// if the entity has a recent premiere. Probe those indexes directly
+		// instead of materializing and sorting the older entity set.
+		sibling := `SELECT 1 FROM state_watch sibling` + c.indexedBy("plex_deck_watch_entity_time") + `
+   WHERE sibling.user_id=? AND (` + store.LegacyWatchEntitySQL("sibling.rating_key") + `)=(` + entityOf + `)
+    AND (sibling.view_offset_ns>0 OR sibling.view_count>0)
+    AND sibling.rating_key>=4000000000000000 AND sibling.rating_key<5000000000000000`
+		active = `WITH active AS (
+ SELECT w.*,` + entityOf + ` AS entity FROM state_watch w
+ WHERE w.user_id=? AND ` + watchable + ` AND (
+  w.last_viewed_at<=0 OR w.last_viewed_at>=?
+  OR EXISTS(SELECT 1 FROM catalog_titles` + c.indexedBy("plex_deck_premieres_by_entity") + `
+   WHERE (` + deckPremiereEntity + `)= (` + entityOf + `) AND released_ts>=? AND ` + deckPremierePredicate + ` LIMIT 1 OFFSET 0)
+  OR (w.rating_key>=4000000000000000 AND (
+   EXISTS(` + sibling + ` AND sibling.last_viewed_at<=0 LIMIT 1 OFFSET 0)
+   OR EXISTS(` + sibling + ` AND sibling.last_viewed_at>=? LIMIT 1 OFFSET 0)))
+ ) AND ` + visible + `
 )`
-		args = append([]any{uid, since.UnixNano(), uid, since.UnixNano(), uid, since.Unix(), uid}, visibleArgs...)
+		args = append([]any{uid, since.UnixNano(), since.Unix(), uid, uid, since.UnixNano()}, visibleArgs...)
 	}
 	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
 	rest := `, ranked AS (

@@ -36,6 +36,14 @@ const (
 // more titles match, so compare against a ceiling independent of library size.
 const searchRowsBound = 1500
 
+// showCollectionsRowsBound caps the TV library's Collections tab. The
+// fixture's one mixed collection holds only plugin clips, so the tab is
+// empty; it once hydrated every clip and its artwork (5,113 + 5,113 rows on
+// the small library, ten times that on the large) before the TV section
+// discarded them. The tab reads its specs, their counts and the viewer, and
+// must not grow with the plugin library or the collection.
+const showCollectionsRowsBound = 1000
+
 type Step struct {
 	Name  string
 	Class string
@@ -128,7 +136,7 @@ func addColdHomeSteps(client *Client) {
 	case "plex-appletv":
 		matches = func(step Step) bool {
 			switch step.Name {
-			case "/hubs/promoted", "/hubs", "/hubs/promoted bare":
+			case "/hubs/promoted", "/hubs", "/hubs/promoted bare", "plugin Home", "plugin Recommended", "plugin collection Recommended":
 				return true
 			}
 			return false
@@ -152,10 +160,36 @@ func addColdHomeSteps(client *Client) {
 				cold.Accept = func(body []byte) bool {
 					var response struct {
 						MediaContainer struct {
-							Hubs []json.RawMessage `json:"Hub"`
+							Hubs []struct {
+								ID   string `json:"hubIdentifier"`
+								Size int    `json:"size"`
+							} `json:"Hub"`
 						}
 					}
-					return json.Unmarshal(body, &response) == nil && len(response.MediaContainer.Hubs) > 0
+					if json.Unmarshal(body, &response) != nil {
+						return false
+					}
+					if strings.HasPrefix(step.Name, "plugin ") {
+						var genre, numericRange bool
+						for _, hub := range response.MediaContainer.Hubs {
+							if !strings.HasPrefix(hub.ID, "plugin:") || hub.Size <= 0 {
+								continue
+							}
+							genre = genre || strings.Contains(hub.ID, ":facet:genre:")
+							numericRange = numericRange || strings.Contains(hub.ID, ":facet:length:") && strings.Contains(hub.ID, "..")
+						}
+						return genre && (step.Name == "plugin collection Recommended" || numericRange)
+					}
+					if step.Name == "/hubs" {
+						for _, hub := range response.MediaContainer.Hubs {
+							if strings.HasPrefix(hub.ID, "home.") && hub.ID != "home.continue" &&
+								hub.ID != "home.upnext" && hub.ID != "home.playlists" {
+								return true
+							}
+						}
+						return false
+					}
+					return len(response.MediaContainer.Hubs) > 0
 				}
 			}
 			steps = append(steps, cold)
@@ -219,6 +253,9 @@ func plexClient(name, product, platform, device string) Client {
 		// The shape production logged for Apple TV and Plex Web's Home.
 		{Name: "/hubs/promoted bare", Class: classHome, Path: "/hubs/promoted?count=12"},
 		{Name: "/library/onDeck", Class: classHome, Path: "/library/onDeck"},
+		{Name: "plugin Home", Class: classHome, Path: "/hubs/promoted?contentDirectoryID={pluginSection}&pinnedContentDirectoryID={pluginSection}&count=12"},
+		{Name: "plugin Recommended", Class: classHome, Path: "/hubs/sections/{pluginSection}?count=12"},
+		{Name: "plugin collection Recommended", Class: classHome, Path: "/hubs/sections/{pluginCollectionSection}?count=12"},
 		{Name: "/hubs/sections/movies", Class: classHome, Path: "/hubs/sections/{movieSection}?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1", Discover: discoverPlexHubMore},
 		{Name: "/hubs/sections/shows", Class: classHome, Path: "/hubs/sections/{showSection}?count=12&includeMeta=1&excludeFields=summary"},
 		{Name: "movies all titleSort p1", Class: classBrowse, Path: "/library/sections/{movieSection}/all?type=1&sort=titleSort&X-Plex-Container-Start=0" + page, Discover: combineDiscover(discoverPlexItem("movieKey", "movie"), discoverPlexItemBatch("movieBatch100", "movie", 100))},
@@ -258,8 +295,9 @@ func discoverPlexSections(vars map[string]string, body []byte) {
 	var c struct {
 		MediaContainer struct {
 			Directory []struct {
-				Key  string `json:"key"`
-				Type string `json:"type"`
+				Key   string `json:"key"`
+				Type  string `json:"type"`
+				Title string `json:"title"`
 			} `json:"Directory"`
 		} `json:"MediaContainer"`
 	}
@@ -267,6 +305,14 @@ func discoverPlexSections(vars map[string]string, body []byte) {
 		return
 	}
 	for _, d := range c.MediaContainer.Directory {
+		switch d.Title {
+		case "Field Clips":
+			setOnce(vars, "pluginSection", d.Key)
+			continue
+		case "Field Clip Collection":
+			setOnce(vars, "pluginCollectionSection", d.Key)
+			continue
+		}
 		switch d.Type {
 		case "movie":
 			setOnce(vars, "movieSection", d.Key)
@@ -810,7 +856,7 @@ func vela() Client {
 			{Name: "library shows rows", Class: classBrowse, Path: "/libraries/{seriesLibrary}/rows?limit=100"},
 			{Name: "library movies collections", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor},
 			{Name: "library movies collections p2", Class: classBrowse, Path: "/libraries/{movieLibrary}/collections?limit=100&cursor={collectionsCursor}"},
-			{Name: "library shows collections", Class: classBrowse, Path: "/libraries/{seriesLibrary}/collections?limit=100"},
+			{Name: "library shows collections", Class: classBrowse, RowsBound: showCollectionsRowsBound, Path: "/libraries/{seriesLibrary}/collections?limit=100"},
 		},
 	}
 }

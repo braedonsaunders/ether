@@ -5,20 +5,14 @@ import (
 	"unsafe"
 
 	"modernc.org/libc"
-	"modernc.org/sqlite"
 	sqlite3 "modernc.org/sqlite/lib"
-	"modernc.org/sqlite/pcache"
 )
 
-var (
-	sqlitePageCache                          = pcache.New()
-	nativePCache, installedPCache            sqlite3.Tsqlite3_pcache_methods2
-	privatePCacheInit, privatePCacheShutdown uintptr
-)
+var nativePCache, privatePCacheMethods sqlite3.Tsqlite3_pcache_methods2
 
 // configureSQLiteRuntime runs before any SQLite connection is opened. A
 // private URI cache alone cannot avoid pcache1's global LRU in builds with
-// SQLITE_ENABLE_MEMORY_MANAGEMENT, so use modernc's per-cache implementation.
+// SQLITE_ENABLE_MEMORY_MANAGEMENT, so install a private LRU for each cache.
 func configureSQLiteRuntime() {
 	tls := libc.NewTLS()
 	defer tls.Close()
@@ -33,17 +27,27 @@ func configureSQLiteRuntime() {
 	// including during statement execution. Initialize its mutexes even
 	// though all page fetches and evictions go through the private cache.
 	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_GETPCACHE2, uintptr(unsafe.Pointer(&nativePCache)))
-	sqlite.MustRegisterPageCache(upgradePageCache{sqlitePageCache})
-	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_GETPCACHE2, uintptr(unsafe.Pointer(&installedPCache)))
-	privatePCacheInit, privatePCacheShutdown = installedPCache.FxInit, installedPCache.FxShutdown
+	privatePCacheMethods = sqlite3.Tsqlite3_pcache_methods2{
+		FiVersion:   1,
+		FxInit:      sqliteCallback(initSQLitePCache),
+		FxShutdown:  sqliteCallback(shutdownSQLitePCache),
+		FxCreate:    sqliteCallback(createSQLitePCache),
+		FxCachesize: sqliteCallback(sizeSQLitePCache),
+		FxPagecount: sqliteCallback(countSQLitePCache),
+		FxFetch:     sqliteCallback(fetchSQLitePCache),
+		FxUnpin:     sqliteCallback(unpinSQLitePCache),
+		FxRekey:     sqliteCallback(rekeySQLitePCache),
+		FxTruncate:  sqliteCallback(truncateSQLitePCache),
+		FxDestroy:   sqliteCallback(destroySQLitePCache),
+		FxShrink:    sqliteCallback(shrinkSQLitePCache),
+	}
+	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_PCACHE2, uintptr(unsafe.Pointer(&privatePCacheMethods)))
+}
 
-	// The pinned modernc driver uses ccgo function pointers. Use the same
-	// function-value representation as its own page-cache trampolines.
-	installedPCache.FxInit = *(*uintptr)(unsafe.Pointer(&struct {
-		f func(*libc.TLS, uintptr) int32
-	}{initSQLitePCache}))
-	installedPCache.FxShutdown = *(*uintptr)(unsafe.Pointer(&struct{ f func(*libc.TLS, uintptr) }{shutdownSQLitePCache}))
-	setSQLiteConfig(tls, args, sqlite3.SQLITE_CONFIG_PCACHE2, uintptr(unsafe.Pointer(&installedPCache)))
+// ccgo takes the function-value pointer of a top-level Go function.
+// Closures and method values cannot be used here.
+func sqliteCallback[F any](fn F) uintptr {
+	return *(*uintptr)(unsafe.Pointer(&struct{ fn F }{fn}))
 }
 
 func setSQLiteConfig(tls *libc.TLS, args uintptr, op int32, values ...any) {
@@ -52,28 +56,14 @@ func setSQLiteConfig(tls *libc.TLS, args uintptr, op int32, values ...any) {
 	}
 }
 
-func initSQLitePCache(tls *libc.TLS, arg uintptr) int32 {
-	if rc := callPCacheInit(tls, nativePCache.FxInit, nativePCache.FpArg); rc != sqlite3.SQLITE_OK {
-		return rc
-	}
-	rc := callPCacheInit(tls, privatePCacheInit, arg)
-	if rc != sqlite3.SQLITE_OK {
-		callPCacheShutdown(tls, nativePCache.FxShutdown, nativePCache.FpArg)
-	}
-	return rc
+func initSQLitePCache(tls *libc.TLS, _ uintptr) int32 {
+	init := *(*func(*libc.TLS, uintptr) int32)(unsafe.Pointer(&struct{ pc uintptr }{nativePCache.FxInit}))
+	return init(tls, nativePCache.FpArg)
 }
 
-func shutdownSQLitePCache(tls *libc.TLS, arg uintptr) {
-	callPCacheShutdown(tls, privatePCacheShutdown, arg)
-	callPCacheShutdown(tls, nativePCache.FxShutdown, nativePCache.FpArg)
-}
-
-func callPCacheInit(tls *libc.TLS, callback, arg uintptr) int32 {
-	return (*(*func(*libc.TLS, uintptr) int32)(unsafe.Pointer(&struct{ pc uintptr }{callback})))(tls, arg)
-}
-
-func callPCacheShutdown(tls *libc.TLS, callback, arg uintptr) {
-	if callback != 0 {
-		(*(*func(*libc.TLS, uintptr))(unsafe.Pointer(&struct{ pc uintptr }{callback})))(tls, arg)
+func shutdownSQLitePCache(tls *libc.TLS, _ uintptr) {
+	if nativePCache.FxShutdown != 0 {
+		shutdown := *(*func(*libc.TLS, uintptr))(unsafe.Pointer(&struct{ pc uintptr }{nativePCache.FxShutdown}))
+		shutdown(tls, nativePCache.FpArg)
 	}
 }

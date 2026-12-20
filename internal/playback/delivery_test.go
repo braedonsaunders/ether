@@ -491,7 +491,7 @@ func TestPendingRedirectEndsWithDeliveryPath(t *testing.T) {
 	t.Parallel()
 	for _, scenario := range []string{"different range", "quarantined host", "failover", "lost original", "conversion"} {
 		t.Run(scenario, func(t *testing.T) {
-			h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second), mkv("B", 100_000, 100*time.Second)}, []string{"A", "B"})
+			h := deliveryHarness(t, []*fakeRelease{mkv("A", 100_000, 100*time.Second), mkv("B", 100_000, 100*time.Second)}, []string{"A", "B"}, withPlaybackDB)
 			if scenario == "lost original" {
 				for i := range h.resolver.candidates {
 					h.resolver.candidates[i].Protocol = core.ProtocolTorrent

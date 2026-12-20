@@ -9,7 +9,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -161,7 +160,7 @@ func rebuildFacetIDs(ctx context.Context, db queryExecer) error {
 func (c *Catalog) nameQueuedFacets(ctx context.Context) (int, error) {
 	named := 0
 	for ctx.Err() == nil {
-		limit := c.holds.facetNames.size(facetNameHold)
+		limit := facetWriteRows
 		n, err := c.nameQueueBatch(ctx, limit)
 		named += n
 		if err != nil || n < limit {
@@ -180,13 +179,7 @@ func (c *Catalog) nameQueueBatch(ctx context.Context, limit int) (named int, err
 	if err != nil {
 		return 0, err
 	}
-	admitted := time.Now()
-	defer func() {
-		_ = tx.Rollback()
-		if err == nil && named > 0 {
-			c.holds.facetNames.observe(facetNameHold, named, time.Since(admitted))
-		}
-	}()
+	defer tx.Rollback()
 	rows, err := tx.QueryContext(ctx, `SELECT seq, kind, value FROM catalog_facet_id_queue ORDER BY seq LIMIT ?`, limit)
 	if err != nil {
 		return 0, err

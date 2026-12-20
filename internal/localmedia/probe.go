@@ -90,6 +90,9 @@ func ParseProbe(raw string) (Probe, bool) {
 	if json.Unmarshal([]byte(raw), &p) != nil || p.Version != ProbeVersion {
 		return Probe{}, false
 	}
+	for i := range p.Info.Streams {
+		p.Info.Streams[i].InferSubtitleHearingImpaired()
+	}
 	return p, true
 }
 

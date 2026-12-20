@@ -979,7 +979,8 @@ func TestFailingStoreEndsTimerless(t *testing.T) {
 		parts []string
 	}{
 		{"store", []string{duePage, deadlinesRead}},
-		{"recovery", []string{"UPDATE keep_jobs SET status='queued'"}},
+		// The recoveries lock the running jobs first, also when none runs.
+		{"recovery", []string{"SELECT id FROM keep_jobs WHERE status='running'"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t)

@@ -77,6 +77,7 @@ import (
 	plexmeta "github.com/braedonsaunders/ether/internal/plexmeta"
 	"github.com/braedonsaunders/ether/internal/plextv"
 	"github.com/braedonsaunders/ether/internal/plexwatch"
+	"github.com/braedonsaunders/ether/internal/pluginitems"
 	"github.com/braedonsaunders/ether/internal/prefetch"
 	"github.com/braedonsaunders/ether/internal/prerolls"
 	"github.com/braedonsaunders/ether/internal/ramcache"
@@ -356,19 +357,21 @@ type App struct {
 	// Debrid: torrent releases stream through owner debrid accounts. The
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
-	debrid              *debrid.Service
-	media               *debrid.Engine  // core.Engine + core.HealthChecker over engine
-	sources             *debrid.Indexer // core.Indexer over indexers
-	resolver            *resolver.Service
-	releaseHealth       *releasehealth.Service
-	guides              *resolver.TrashGuides
-	dictionarry         *resolver.Dictionarry
-	qualitySync         *resolver.QualitySyncer
-	transcoder          *transcode.Manager
-	sourceProber        *transcode.SourceProber
-	trickplay           *trickplay.Owner
-	load                *sysload.Sampler // machine load for the Overview
-	playback            *playback.Manager
+	debrid        *debrid.Service
+	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
+	sources       *debrid.Indexer // core.Indexer over indexers
+	resolver      *resolver.Service
+	releaseHealth *releasehealth.Service
+	guides        *resolver.TrashGuides
+	dictionarry   *resolver.Dictionarry
+	qualitySync   *resolver.QualitySyncer
+	transcoder    *transcode.Manager
+	sourceProber  *transcode.SourceProber
+	trickplay     *trickplay.Owner
+	load          *sysload.Sampler // machine load for the Overview
+	playback      *playback.Manager
+	// pinUpkeepWake wakes the preferred pin upkeep schedule.
+	pinUpkeepWake       pinUpkeepWake
 	uploadBudget        *uploadbudget.Manager
 	tracePlayback       bool // ETHER_TRACE_PLAYBACK, set in buildPlayback
 	prefetch            *prefetch.Prefetcher
@@ -398,6 +401,7 @@ type App struct {
 	notifications      *notify.Service
 	livetv             *livetv.Service
 	liveTVWorker       atomic.Bool
+	liveTVActivityAt   atomic.Int64
 	liveTVRequests     atomic.Pointer[lifecycle.Group]
 	liveTVOwnerHandler http.Handler
 	liveTVOnAirHandler http.Handler
@@ -433,8 +437,13 @@ type App struct {
 	instanceLock       *instanceLock
 	closers            []func()
 	closeOnce          sync.Once
-	stopPrewarm        context.CancelFunc
-	prewarmDone        chan struct{}
+	// lateClosers stops services built on first use after startup.
+	lateClosers       lateClosers
+	fallbackItemsOnce sync.Once
+	fallbackItems     *pluginitems.Service
+	consoleServices   consoleServices
+	stopPrewarm       context.CancelFunc
+	prewarmDone       chan struct{}
 	// tracker reports this start's progress on the startup status page.
 	tracker  *startup.Tracker
 	shutdown *shutdownProgress
@@ -449,6 +458,7 @@ type App struct {
 	// integrity is the database's last integrity check (SQLite).
 	integrity         atomic.Pointer[store.Integrity]
 	integrityChecking atomic.Bool
+	listening         listenLatch // opens when the server listens (listening.go)
 	maintenance       maintenanceControl
 	vaultCompact      func(context.Context) error
 
@@ -502,6 +512,23 @@ func newLogStack(base *slog.Logger, logs *admin.LogBuffer, playLogs *stats.Sessi
 	}))
 }
 
+// serverStoreOptions is how a server opens its database. With background,
+// only the schema is applied before the server listens: backfills, index
+// builds and the copy from before the upgrade finish in serveOnlineWork and
+// runUpgradeWork. Without it (a restore was just applied, or the database is
+// being moved) the open finishes everything itself. The upgrade guardrail
+// test opens its databases with these options.
+func serverStoreOptions(background bool) store.Options {
+	options := store.Options{
+		DeferPlannerStats: true, DeferPostgresIndexes: true,
+		DeferMigrationScan: background, OnlineUpgrade: background,
+	}
+	if background {
+		options.DeferredSQLiteIndex = catalog.ClientSortMigration
+	}
+	return options
+}
+
 // New builds every component. Nothing listens until Run.
 func New(ctx context.Context, opts Options) (_ *App, err error) {
 	if opts.DataDir == "" {
@@ -511,6 +538,10 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		opts.Version = updater.Version
 	}
 	a := &App{opts: opts, badReleaseWake: make(chan struct{}, 1), logs: admin.NewLogBuffer(4000), playLogs: stats.NewSessionLogSink()}
+	if opts.front == nil {
+		// Not started through Serve: nothing will announce a listening moment.
+		a.listening.release()
+	}
 	base := opts.Logger
 	if base == nil {
 		if a.opts.LogLevel == nil {
@@ -686,17 +717,12 @@ func New(ctx context.Context, opts Options) (_ *App, err error) {
 		dbCtx, dbCancel = context.WithTimeout(ctx, 45*time.Second)
 	}
 	backgroundUpgrade := !a.restoreApplied() && (opts.clusterSetup == nil || !opts.clusterSetup.move.opening())
-	deferredIndex := ""
-	if backgroundUpgrade {
-		deferredIndex = catalog.ClientSortMigration
-	}
+	storeOptions := serverStoreOptions(backgroundUpgrade)
+	storeOptions.DataDir, storeOptions.Driver, storeOptions.URL = opts.DataDir, dbCfg.Driver, dbCfg.URL
+	storeOptions.Logger, storeOptions.MigrationGate = a.log.With("component", "store"), gate
+	storeOptions.SnapshotFiles, storeOptions.Progress = snapshotFiles, a.storeProgress
 	databaseOpened := a.startupStep("open database and apply schema updates")
-	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(dbCtx, cfg.Catalog.Language), store.Options{
-		DataDir: opts.DataDir, Driver: dbCfg.Driver, URL: dbCfg.URL,
-		Logger: a.log.With("component", "store"), MigrationGate: gate,
-		SnapshotFiles: snapshotFiles, Progress: a.storeProgress, DeferPlannerStats: true, DeferPostgresIndexes: true,
-		DeferMigrationScan: backgroundUpgrade, DeferredSQLiteIndex: deferredIndex,
-	}, store.RetryOptions{
+	a.db, dialect, err = store.OpenWithRetry(auth.WithAccountLanguage(context.WithValue(dbCtx, arrMigrationDirectory{}, opts.DataDir), cfg.Catalog.Language), storeOptions, store.RetryOptions{
 		MinBackoff: a.opts.DBRetryMin, MaxBackoff: a.opts.DBRetryMax,
 		OnRetry: func(attempt int, wait time.Duration, err error) {
 			if errors.Is(err, store.ErrMigrationDeferred) {
@@ -1066,7 +1092,12 @@ func (a *App) applyConfig(c config.Config) {
 	a.engine.UpdateArticlePrefix(c.Usenet.ServeArticlePrefix)
 	a.debrid.UpdateConfig(c.Debrid)
 	a.resolver.UpdateConfig(sources)
+	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
 	a.catalog.UpdateConfig(c.Catalog)
+	if previousShelfPolicy.DigitalOnly != (c.Catalog.ReleaseMode == config.ModeDigital) ||
+		previousShelfPolicy.AllowUpcoming != c.Catalog.ShowUpcomingMovies {
+		a.republishPluginShelfPolicies(context.Background())
+	}
 	previousCache := a.runningCacheConfig()
 	a.configureCache(c.Cache)
 	c.Cache = a.runningCacheConfig()
@@ -1293,6 +1324,7 @@ func (a *App) Run(ctx context.Context) error {
 	a.markPublicReady()
 	background.start(func() { a.runUpdates(ctx) })
 	background.start(func() { a.runUpgradeWork(ctx) })
+	background.start(func() { a.serveOnlineWork(ctx) })
 	a.catalog.WarmSearch(ctx)
 	defer a.serving.Store(false)
 	uiURL := fmt.Sprintf("http://localhost:%d/ether/", front.activeConsolePort())
@@ -1387,6 +1419,9 @@ func (a *App) Run(ctx context.Context) error {
 	background.start(func() { a.cluster.RunAsLeader(ctx, "favorite episode alerts", a.runFavoriteEpisodeAlerts) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
+	// Any settings change, here or on another node, may switch the preferred
+	// pin upkeep on or end a pass's hold.
+	a.cfg.Subscribe(func(config.Config) { a.pinUpkeepWake.poke() })
 	background.start(func() { a.cluster.RunAsLeader(ctx, "preferred pin upkeep", a.runPinUpkeep) })
 	if a.clustered() {
 		background.start(func() { a.sampleHealth(ctx) })
@@ -1406,7 +1441,6 @@ func (a *App) Run(ctx context.Context) error {
 	arrRoots := &arrReportedRoots{
 		wake:      make(chan struct{}, 1),
 		requested: make(map[string]bool),
-		snapshots: make(map[string]arrReportedRootSnapshot),
 	}
 	a.arrReportedRoots.Store(arrRoots)
 	a.cfg.Subscribe(func(config.Config) { arrRoots.signal() })
@@ -1665,6 +1699,8 @@ func (a *App) Close() {
 				<-a.prewarmDone
 			}
 		})
+
+		a.stopStep("plugin item services", startup.StopWork{Kind: "jobs"}, a.lateClosers.close)
 
 		// The frontend runtime closes its mounts and joins their workers
 		// before the earlier database closer runs.

@@ -416,9 +416,9 @@ func (ob *Outbox[K, V]) loop() {
 	backoff := ob.o.MinBackoff
 	retrying := false
 	var timer *time.Timer
+	var up <-chan struct{}
 	for {
 		var tc <-chan time.Time
-		var up <-chan struct{}
 		if ob.Depth() > 0 {
 			down := ob.avail.Down()
 			if timer == nil {
@@ -430,8 +430,10 @@ func (ob *Outbox[K, V]) loop() {
 			}
 			tc = timer.C
 			if down {
-				up = ob.avail.Up() // another writer saw it come back
+				up = ob.avail.Up()
 			}
+		} else {
+			up = nil
 		}
 		select {
 		case <-ob.stop:
@@ -440,13 +442,24 @@ func (ob *Outbox[K, V]) loop() {
 			}
 			return
 		case <-ob.kick:
-			if ob.avail.Down() || backoff > ob.o.MinBackoff || ob.o.FlushInterval > 0 {
-				continue // keep waiting for the timer or recovery
+			// Hold onto this outage's recovery signal. If recovery arrives
+			// before the next loop observes Down, the closed channel still
+			// wakes the replay instead of leaving it on the retry timer.
+			recovery := ob.avail.Up()
+			select {
+			case <-recovery:
+			default:
+				up = recovery
+				continue
+			}
+			if backoff > ob.o.MinBackoff || ob.o.FlushInterval > 0 {
+				continue
 			}
 		case <-tc:
 			timer = nil
 		case <-up:
 		}
+		up = nil
 		if timer != nil {
 			timer.Stop()
 			timer = nil

@@ -120,6 +120,7 @@ type broadcastInput struct {
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	frames                  chan transcode.RawFrame
+	elastic                 *transcode.RawElastic // nil for a fixed-depth input
 	errs                    chan error
 	activate                chan struct{}
 	activateOnce, closeOnce sync.Once
@@ -185,6 +186,10 @@ func (i *broadcastInput) run(plan broadcastPlan) {
 	}()
 	frameNo := int64(0)
 	for {
+		// Decode ahead only as far as the output's share of the budget allows.
+		if err := i.elastic.Acquire(i.ctx); err != nil {
+			return
+		}
 		frame, err := i.decoder.Next(i.ctx)
 		if err != nil {
 			i.decodedFrames = frameNo
@@ -226,6 +231,15 @@ func (i *broadcastInput) run(plan broadcastPlan) {
 		}
 	}
 }
+
+// took reports that playout took a picture from the input, which may let its
+// decoder work further ahead.
+func (i *broadcastInput) took() {
+	if i != nil {
+		i.elastic.Consumed()
+	}
+}
+
 func (i *broadcastInput) activateNow() {
 	if i != nil {
 		i.activateOnce.Do(func() { close(i.activate) })
@@ -239,6 +253,7 @@ type broadcastPrepared struct {
 }
 type broadcast struct {
 	startupUntil         time.Time
+	share                *transcode.RawShare // this output's share of the raw lookahead budget, while it runs
 	startupTarget        time.Duration
 	lead                 time.Duration // media clock minus production clock
 	bursting, burstReady bool
@@ -402,6 +417,7 @@ func (b *broadcast) start() {
 	if b.startupTarget > 0 {
 		b.startupUntil = time.Now().Add(20 * time.Second)
 	}
+	b.share = transcode.NewRawShare(b.format)
 	b.wg.Add(1)
 	go func() { defer b.wg.Done(); b.run() }()
 }
@@ -599,6 +615,7 @@ func (b *broadcast) attachRendition(ctx context.Context, id string, decision cor
 	b.lastViewer = time.Now()
 	b.wg.Add(2)
 	b.mu.Unlock()
+	r.queue.guarantee(broadcastGuaranteedPictures, rawPictureBytes(b.format))
 	go func() {
 		defer b.wg.Done()
 		defer encoder.Close()
@@ -745,7 +762,7 @@ func (b *broadcast) open(plan broadcastPlan, now time.Time) {
 				err = fmt.Errorf("decoder opener returned no decoder")
 				result.err = err
 			} else {
-				result.input = newBroadcastInput(b.ctx, plan, d, release, b.format)
+				result.input = newSharedBroadcastInput(b.ctx, plan, d, release, b.format, b.share)
 				result.input.logger = b.logger
 				result.input.openedAt = began
 				result.input.outputOrigin = origin
@@ -893,6 +910,8 @@ func (b *broadcast) noteFailure(p broadcastPlan, err error, now time.Time) {
 }
 func (b *broadcast) run() {
 	defer func() {
+		// Leave the budget last: inputs closed below are still members.
+		defer b.share.Close()
 		b.pacer.reset(nil)
 		for _, f := range []*transcode.RawFrame{&b.lastFrame, &b.lastPodFrame, &b.continuationFrame, &b.introFadeFrame, &b.introPending, &b.momentCardPending, &b.momentCardFrame, &b.coldHoldFrame} {
 			f.ReleaseVideo()
@@ -1303,6 +1322,7 @@ func (b *broadcast) step(now time.Time) bool {
 			if !b.intro.fill && b.current != nil {
 				select {
 				case f := <-b.current.frames:
+					b.current.took()
 					f.ReleaseVideo()
 				default:
 				}
@@ -1361,6 +1381,7 @@ func (b *broadcast) step(now time.Time) bool {
 			}
 			select {
 			case f, ok := <-b.current.frames:
+				b.current.took()
 				if b.acceptFrame(&f, ok) {
 					b.burstReady = true
 					frame = f
@@ -1418,14 +1439,12 @@ func (b *broadcast) step(now time.Time) bool {
 			pullOne := func() (transcode.RawFrame, bool) {
 				select {
 				case f, ok := <-b.current.frames:
+					b.current.took()
 					if !b.acceptFrame(&f, ok) {
 						return transcode.RawFrame{}, false
 					}
 					if b.current.policy != nil {
 						f.PolicyTags = []any{b.current.policy}
-					}
-					if source, ok := b.current.decoder.(interface{ Aired(transcode.RawFrame) }); ok {
-						source.Aired(f)
 					}
 					return f, true
 				default:
@@ -1433,6 +1452,15 @@ func (b *broadcast) step(now time.Time) bool {
 				}
 			}
 			if f, pulledNew, got := b.pacer.next(b.current, samples, tempo, pullOne); got {
+				// The pacer pulls pictures ahead of airing them while it
+				// stretches. Only a picture on air counts as aired: a reopen
+				// resumes after the last aired picture, so one still in the
+				// pacer when its input is replaced is decoded again, not lost.
+				if pulledNew {
+					if source, ok := b.current.decoder.(interface{ Aired(transcode.RawFrame) }); ok {
+						source.Aired(f)
+					}
+				}
 				b.burstReady = true
 				frame = f
 				pulledSourceFrame = pulledNew
@@ -1618,6 +1646,7 @@ func (b *broadcast) step(now time.Time) bool {
 		if b.continuation != nil {
 			select {
 			case f, ok := <-b.continuation.frames:
+				b.continuation.took()
 				if b.acceptFrame(&f, ok) {
 					b.continuationFrame.ReleaseVideo()
 					b.continuationFrame = f.RetainVideo()
@@ -1647,6 +1676,7 @@ func (b *broadcast) step(now time.Time) bool {
 		} else {
 			select {
 			case f, ok := <-b.introInput.frames:
+				b.introInput.took()
 				if b.acceptFrame(&f, ok) {
 					if f.GraphicsTransition && !boundary {
 						b.introPending = f
@@ -1686,6 +1716,7 @@ func (b *broadcast) step(now time.Time) bool {
 			} else {
 				select {
 				case f, ok := <-b.momentCard.frames:
+					b.momentCard.took()
 					if b.acceptFrame(&f, ok) {
 						if f.GraphicsTransition && !boundary {
 							b.momentCardPending = f
@@ -1725,6 +1756,7 @@ func (b *broadcast) step(now time.Time) bool {
 		if b.momentCard != nil {
 			select {
 			case f, ok := <-b.momentCard.frames:
+				b.momentCard.took()
 				if b.acceptFrame(&f, ok) {
 					frame.ReleaseVideo()
 					frame = f
@@ -1773,6 +1805,7 @@ func (b *broadcast) step(now time.Time) bool {
 		} else {
 			select {
 			case f, ok := <-b.fallback.frames:
+				b.fallback.took()
 				if b.acceptFrame(&f, ok) {
 					frame = f
 					if introActive {
@@ -1937,7 +1970,7 @@ func (b *broadcast) step(now time.Time) bool {
 		}
 		charge := startupPictures[r.queue]
 		delete(startupPictures, r.queue)
-		changed, repeating, pending := r.queue.pushReserved(frame, cut, slow, charge)
+		changed, repeating, pending := r.queue.pushReserved(frame, cut, slow, charge, b.bursting)
 		if changed {
 			b.logger.Info("broadcast encoder video cadence changed", "rendition", id, "repeating", repeating, "pendingTicks", pending, "tick", b.tick)
 		}
@@ -1954,14 +1987,36 @@ func (b *broadcast) step(now time.Time) bool {
 	return true
 }
 
+// broadcastInputFree is how many decoded pictures an input holds outside the
+// lookahead budget, so it always makes progress.
+const broadcastInputFree = 2
+
 func newBroadcastInput(parent context.Context, plan broadcastPlan, d transcode.Decoder, release func(), format transcode.RawFormat) *broadcastInput {
+	return newSharedBroadcastInput(parent, plan, d, release, format, nil)
+}
+
+// newSharedBroadcastInput sizes a programme's decoded lookahead from its
+// output's share of the budget: the channel holds up to three seconds, but
+// the decoder only works ahead as far as the share allows at each picture.
+// Short graphics inputs keep a small fixed depth.
+func newSharedBroadcastInput(parent context.Context, plan broadcastPlan, d transcode.Decoder, release func(), format transcode.RawFormat, share *transcode.RawShare) *broadcastInput {
 	ctx, cancel := context.WithCancel(parent)
 	capacity := 8
 	if plan.programme {
 		capacity = max(capacity, 3*format.FPSNum/format.FPSDen)
 	}
-	depth, releaseLookahead := transcode.ReserveRawLookahead(format, 2, capacity)
-	input := &broadcastInput{ctx: ctx, cancel: cancel, decoder: d, release: release, plan: plan, frames: make(chan transcode.RawFrame, depth), errs: make(chan error, 1), activate: make(chan struct{}), releaseLookahead: releaseLookahead}
+	var frames chan transcode.RawFrame
+	var elastic *transcode.RawElastic
+	var releaseLookahead func()
+	if plan.programme && share != nil {
+		frames = make(chan transcode.RawFrame, capacity)
+		elastic = share.Elastic(rawPictureBytes(format), broadcastInputFree, capacity, func() int { return len(frames) })
+		releaseLookahead = elastic.Close
+	} else {
+		depth, releaseDepth := transcode.ReserveRawLookahead(format, broadcastInputFree, capacity)
+		frames, releaseLookahead = make(chan transcode.RawFrame, depth), releaseDepth
+	}
+	input := &broadcastInput{ctx: ctx, cancel: cancel, decoder: d, release: release, plan: plan, frames: frames, elastic: elastic, errs: make(chan error, 1), activate: make(chan struct{}), releaseLookahead: releaseLookahead}
 	if decoder, ok := d.(*overlayDecoder); ok {
 		input.source = decoder.source
 		input.policy = decoder.policy
@@ -2024,14 +2079,22 @@ func (b *broadcast) latchMomentInput(plan broadcastPlan, now time.Time) {
 	}
 }
 
+// rawPictureBytes is one raw picture's full size, as the lookahead budget counts it.
+func rawPictureBytes(f transcode.RawFormat) int64 {
+	return int64(f.Width) * int64(f.Height) * 3 / 2
+}
+
 // Reserve before consuming an input tick so speculative production waits for
 // the encoder when the shared picture budget fills. Due ticks keep their usual
-// cadence and audio under encoder pressure.
+// cadence and audio under encoder pressure. Speculative burst pictures pay
+// with optional charges, never with a queue's guaranteed slots, and a due
+// burst tick never takes the last slot (pushReserved), so the burst cannot
+// spend the room the first steady tick after it needs.
 func (b *broadcast) reserveStartupPictures() (map[*broadcastFrameQueue]int64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var reservations map[*broadcastFrameQueue]int64
-	pictureBytes := int64(b.format.Width) * int64(b.format.Height) * 3 / 2
+	pictureBytes := rawPictureBytes(b.format)
 	limit := max(1, b.format.FPSNum/b.format.FPSDen/2)
 	for _, r := range b.renditions {
 		r.queue.mu.Lock()

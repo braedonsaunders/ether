@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"math"
 	"strconv"
@@ -15,6 +16,14 @@ import (
 // either before or after mdat.
 
 const nativeMoovLimit = 48 << 20
+
+type mp4MovieBoxKey struct{}
+
+// WithMP4MovieBox exposes the body of a complete moov read to the playback
+// indexer. Selective metadata reads do not carry all of the seek tables.
+func WithMP4MovieBox(ctx context.Context, observe func([]byte)) context.Context {
+	return context.WithValue(ctx, mp4MovieBoxKey{}, observe)
+}
 
 func isISOBMFF(head []byte) bool {
 	if len(head) < 8 {
@@ -54,7 +63,8 @@ func (s *nativeSource) mp4() (*core.MediaInfo, error) {
 				return nil, incomplete("moov too large")
 			}
 			var moov []byte
-			if size <= int64(s.left) || end <= int64(len(s.head)) {
+			whole := size <= int64(s.left) || end <= int64(len(s.head))
+			if whole {
 				moov, err = s.read(off, int(size))
 			} else {
 				moov, err = s.mp4ProbeBoxes("moov", off+header, end, 0)
@@ -65,6 +75,9 @@ func (s *nativeSource) mp4() (*core.MediaInfo, error) {
 			info, err = mp4Info(moov, s.size)
 			if err != nil {
 				return nil, err
+			}
+			if observe, _ := s.ctx.Value(mp4MovieBoxKey{}).(func([]byte)); whole && observe != nil {
+				observe(moov[header:])
 			}
 			optimized := len(media) == 0
 			info.OptimizedForStreaming = &optimized
@@ -447,6 +460,7 @@ func mp4Track(b []byte, trak mp4Box, movieScale uint32) (core.StreamInfo, bool, 
 		return si, true, nil
 	case "sbtl", "subt", "text":
 		si.Type = "subtitle"
+		si.InferSubtitleHearingImpaired()
 		si.BitrateKbps = 0 // ffprobe reports none for subtitles
 		switch entry.typ {
 		case "tx3g", "text":

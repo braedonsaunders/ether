@@ -640,6 +640,15 @@ func (c *Catalog) removeTierBatch(ctx context.Context, tables map[string]bool, b
 			keys = append(keys, int64(k))
 		}
 	}
+	if store.DialectOf(c.db) == store.Postgres {
+		titleKeys := make([]int64, 0, len(keys))
+		for _, key := range keys {
+			titleKeys = append(titleKeys, key.(int64))
+		}
+		if _, err := store.LockCatalogueShows(ctx, tx, nil, titleKeys); err != nil {
+			return 0, 0, err
+		}
+	}
 	for start := 0; start < len(keys); start += 500 {
 		chunk := keys[start:min(start+500, len(keys))]
 		in := placeholders(len(chunk))

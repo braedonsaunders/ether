@@ -634,13 +634,8 @@ func (s *Service) VersionSourceUnavailable(titleKey core.RatingKey, rel core.Rel
 		s.cfgMu.RLock()
 		hasLocal := s.localCacheHas
 		s.cfgMu.RUnlock()
-		if hasLocal == nil || !hasLocal(rel.ID) {
-			s.route.mu.Lock()
-			signals, ok := s.route.signals.(interface{ KnownUncached(string) bool })
-			s.route.mu.Unlock()
-			if ok && signals.KnownUncached(rel.InfoHash) {
-				return true
-			}
+		if (hasLocal == nil || !hasLocal(rel.ID)) && s.knownUncached(rel.InfoHash) {
+			return true
 		}
 	}
 	key := versionSourceKey(titleKey, rel.ID)

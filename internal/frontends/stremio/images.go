@@ -120,17 +120,6 @@ func (i *instance) artwork(r *http.Request, credential string, viewer *frontend.
 // Stremio's 100 KB poster limit).
 const tmdbPosterBase = "https://image.tmdb.org/t/p/w342"
 
-func directMetadataArtwork(path, tmdbBase string) string {
-	if frontend.ValidArtworkPath(path) {
-		return tmdbBase + path
-	}
-	u, err := url.Parse(path)
-	if err == nil && u.Scheme == "https" && u.Host == "artworks.thetvdb.com" && u.User == nil && u.Path != "" {
-		return u.String()
-	}
-	return ""
-}
-
 // generatedPosterWidth keeps Ether's generated poster at about 11 KB
 // (15 KB as a data URI), under Stremio's recommended 50 KB.
 const generatedPosterWidth = 200
@@ -143,7 +132,7 @@ const generatedPosterWidth = 200
 // experience already returned to this viewer; the generated one is read
 // through the same artwork authorization as every other frontend.
 func (i *instance) directPoster(r *http.Request, viewer *frontend.Viewer, device frontend.Device, title frontend.Title) string {
-	if url := directMetadataArtwork(title.PosterPath, tmdbPosterBase); url != "" {
+	if url := frontend.DirectMetadataArtworkURL(title.PosterPath, tmdbPosterBase); url != "" {
 		return url
 	}
 	if !frontend.NeedsGeneratedPoster(&title) || i.host.Artwork == nil || viewer == nil {
@@ -169,7 +158,7 @@ func (i *instance) directPoster(r *http.Request, viewer *frontend.Viewer, device
 
 // backdropArtwork issues only bounded, already-selected row artwork; it never
 // discovers extras or starts media resolution.
-func (i *instance) backdropArtwork(r *http.Request, credential string, viewer *frontend.Viewer, device frontend.Device, titles []frontend.Title) map[frontend.RatingKey]string {
+func (i *instance) backdropArtwork(r *http.Request, credential string, device frontend.Device, titles []frontend.Title) map[frontend.RatingKey]string {
 	out := map[frontend.RatingKey]string{}
 	if len(titles) == 0 {
 		return out
@@ -178,7 +167,7 @@ func (i *instance) backdropArtwork(r *http.Request, credential string, viewer *f
 	base := i.imageBase(r)
 	if !ok || base == nil {
 		for _, title := range titles {
-			if url := directMetadataArtwork(title.BackdropPath, "https://image.tmdb.org/t/p/w780"); url != "" {
+			if url := frontend.DirectMetadataArtworkURL(title.BackdropPath, "https://image.tmdb.org/t/p/w780"); url != "" {
 				out[title.Key] = url
 			}
 		}

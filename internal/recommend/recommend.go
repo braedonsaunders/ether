@@ -4,12 +4,14 @@ package recommend
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math"
 	"slices"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
@@ -53,13 +55,14 @@ type Options struct {
 	Scorer  core.PersonalScorer
 }
 type Recommender struct {
-	catalog  core.Catalog
-	state    core.State
-	llm      LLMSource
-	log      *slog.Logger
-	scorerMu sync.RWMutex
-	scorer   core.PersonalScorer
-	home     core.Recommender
+	catalog         core.Catalog
+	state           core.State
+	llm             LLMSource
+	log             *slog.Logger
+	scorerMu        sync.RWMutex
+	scorer          core.PersonalScorer
+	home            core.Recommender
+	relatedWarnings sync.Map
 }
 
 var _ core.Recommender = (*Recommender)(nil)
@@ -194,16 +197,45 @@ func makeHub(id, title, hubContext string, typ core.MediaType, items []core.Titl
 	return core.Hub{ID: id, Title: title, Type: typ, Context: hubContext, Style: "shelf", Promoted: true, Items: items}, true
 }
 
-func (r *Recommender) browseFor(ctx context.Context, user *core.User, q core.BrowseQuery) []core.Title {
+// Leave part of the shared enrichment allowance for the remaining shelves
+// and their visibility checks.
+func relatedShelfContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if core.DetailRowSnapshot(ctx) {
+		return context.WithCancel(ctx)
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return context.WithTimeout(ctx, time.Until(deadline)/2)
+	}
+	return context.WithCancel(ctx)
+}
+
+func (r *Recommender) warnRelated(ctx context.Context, source string, err error) {
+	if err != nil {
+		core.ReportIncompleteDetailRows(ctx)
+	}
+	if err == nil || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		return
+	}
+	// Key by code path and error class, never the message, so the set stays
+	// bounded however errors are worded.
+	class := fmt.Sprintf("%T", err)
+	if errors.Is(err, context.DeadlineExceeded) {
+		class = "deadline"
+	}
+	if _, logged := r.relatedWarnings.LoadOrStore([2]string{source, class}, struct{}{}); !logged {
+		r.log.WarnContext(ctx, "recommend: related "+source+" failed", "err", err)
+	}
+}
+
+func (r *Recommender) browseFor(ctx context.Context, user *core.User, q core.BrowseQuery) ([]core.Title, error) {
 	if user != nil && user.MaxContentRating != "" {
 		q.Filter.MaxContentRating = user.MaxContentRating
 	}
 	page, err := r.catalog.Browse(ctx, q)
 	if err != nil {
-		r.log.Debug("recommend: browse failed", "err", err)
-		return nil
+		return nil, err
 	}
-	return page.Items
+	return page.Items, nil
 }
 
 func unwatchedOnly(items []core.Title, statuses map[core.RatingKey]core.WatchStatus) []core.Title {
@@ -269,16 +301,16 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		seen[simKey] = true
 	}
 	var similar, recommendations, extra []core.Title
+	matchCtx, cancelMatches := relatedShelfContext(ctx)
 	if stored, ok := r.catalog.(interface {
 		DetailMatches(context.Context, *core.User, core.RatingKey) ([]core.Title, []core.Title, error)
 	}); ok {
-		similar, recommendations, err = stored.DetailMatches(ctx, user, simKey)
+		similar, recommendations, err = stored.DetailMatches(matchCtx, user, simKey)
 	} else {
-		similar, err = r.catalog.Similar(ctx, simKey, limit)
+		similar, err = r.catalog.Similar(matchCtx, simKey, limit)
 	}
-	if err != nil {
-		r.log.Debug("recommend: related lists failed", "key", simKey, "err", err)
-	}
+	cancelMatches()
+	r.warnRelated(ctx, "lists", err)
 	// Read and admit TMDB memberships before optional AI and credit rows.
 	var collection *core.Hub
 	if title.CollectionID != 0 {
@@ -292,7 +324,10 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 				return stored.DetailCollection(ctx, user, id)
 			}
 		}
-		name, items, err := load(ctx, title.CollectionID)
+		collectionCtx, cancelCollection := relatedShelfContext(ctx)
+		name, items, err := load(collectionCtx, title.CollectionID)
+		cancelCollection()
+		r.warnRelated(ctx, "collection", err)
 		if err == nil && len(items) > 0 {
 			if !slices.ContainsFunc(items, func(item core.Title) bool { return item.Key == key }) {
 				items = append(slices.Clone(items), *title)
@@ -312,7 +347,10 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 	if cached, ok := r.llm.(interface {
 		CachedMoreLikeThis(context.Context, *core.Title, int) ([]core.Title, error)
 	}); ok {
-		extra, err = cached.CachedMoreLikeThis(ctx, title, limit)
+		aiCtx, cancelAI := relatedShelfContext(ctx)
+		extra, err = cached.CachedMoreLikeThis(aiCtx, title, limit)
+		cancelAI()
+		r.warnRelated(ctx, "AI matches", err)
 		if err != nil {
 			extra = nil
 		}
@@ -381,6 +419,7 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 			personIDs = append(personIDs, id)
 		}
 	}
+	creditsCtx, cancelCredits := relatedShelfContext(ctx)
 	if source, ok := r.catalog.(interface {
 		DetailPersonWorks(context.Context, []int64, string, int) (map[int64][]core.Title, error)
 	}); ok {
@@ -388,17 +427,17 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 		if user != nil {
 			maxRating = user.MaxContentRating
 		}
-		read, err := source.DetailPersonWorks(ctx, personIDs, maxRating, limit)
-		if err != nil {
-			r.log.Debug("recommend: related credits failed", "err", err)
-		} else {
-			work = read
-		}
+		read, err := source.DetailPersonWorks(creditsCtx, personIDs, maxRating, limit)
+		r.warnRelated(ctx, "credits", err)
+		work = read
 	} else {
 		for _, id := range personIDs {
-			work[id] = r.browseFor(ctx, user, core.BrowseQuery{Filter: core.Filter{Person: id}, Sort: core.SortPopularity, Desc: true, Limit: limit, NoTotal: true})
+			items, err := r.browseFor(creditsCtx, user, core.BrowseQuery{Filter: core.Filter{Person: id}, Sort: core.SortPopularity, Desc: true, Limit: limit, NoTotal: true})
+			r.warnRelated(ctx, "credits", err)
+			work[id] = items
 		}
 	}
+	cancelCredits()
 	for _, id := range personIDs {
 		collect(work[id])
 	}
@@ -407,7 +446,11 @@ func (r *Recommender) Related(ctx context.Context, user *core.User, key core.Rat
 	}
 	var statuses map[core.RatingKey]core.WatchStatus
 	if r.state != nil && len(keys) > 0 {
-		if batch, err := r.state.GetMany(ctx, userIDOf(user), keys); err == nil {
+		stateCtx, cancelState := relatedShelfContext(ctx)
+		batch, err := r.state.GetMany(stateCtx, userIDOf(user), keys)
+		cancelState()
+		r.warnRelated(ctx, "watch history", err)
+		if err == nil {
 			statuses = batch
 		}
 	}

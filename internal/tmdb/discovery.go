@@ -1,6 +1,7 @@
 package tmdb
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -173,12 +174,17 @@ func (c *Client) seedArtworkVariants(ctx context.Context, mediaPath, includeLang
 	entry := cacheEntry{body: raw, expires: now.Add(c.opts.cacheTTL)}
 	c.mu.Lock()
 	shouldStore := c.generation == cfg.generation
+	if current, ok := c.cache.get(cacheKey); ok && now.Before(current.expires) && bytes.Equal(current.body, raw) {
+		// The parent detail call can itself be a cache hit. Keep the
+		// existing artwork TTL and validator when the payload matches.
+		shouldStore = false
+	}
 	if shouldStore {
 		c.cache.put(cacheKey, entry, now)
 	}
 	c.mu.Unlock()
 	if shouldStore {
-		c.saveDiskResponse(ctx, cacheDigest(sanitized), entry)
+		c.saveDiskResponse(ctx, cacheDigest(sanitized), entry, true)
 	}
 }
 

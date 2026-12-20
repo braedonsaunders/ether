@@ -123,7 +123,7 @@ func (c *Catalog) loadShortChildIndex(ctx context.Context) (shortChildIndex, err
 	}
 	var revision int64
 	readRevision := func(rev *int64) error {
-		return c.db.QueryRowContext(ctx, "SELECT generation FROM viewer_policy_epoch WHERE id=1").Scan(rev)
+		return c.db.QueryRowContext(ctx, "SELECT generation FROM viewer_policy_generation WHERE id=1").Scan(rev)
 	}
 	if err := readRevision(&revision); err != nil {
 		return c.buildShortChildIndex(ctx)

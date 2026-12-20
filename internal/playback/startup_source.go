@@ -34,22 +34,15 @@ var (
 
 type startupAttemptKey struct{}
 type startupProbeOnlyKey struct{}
-type playHealthDeadlineKey struct{}
+type playHealthBudgetKey struct{}
 
-func playHealthDeadline(ctx context.Context) time.Time {
-	deadline, _ := ctx.Value(playHealthDeadlineKey{}).(time.Time)
-	return deadline
+func hasPlayHealthBudget(ctx context.Context) bool {
+	ok, _ := ctx.Value(playHealthBudgetKey{}).(bool)
+	return ok
 }
 
-func withPlayHealthDeadline(ctx context.Context) context.Context {
-	return context.WithValue(ctx, playHealthDeadlineKey{}, time.Now().Add(core.PlayStartBudget))
-}
-
-func renewPlayHealthDeadline(ctx context.Context) context.Context {
-	if deadline := playHealthDeadline(ctx); !deadline.IsZero() && !time.Now().Before(deadline) {
-		return withPlayHealthDeadline(ctx)
-	}
-	return ctx
+func withPlayHealthBudget(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playHealthBudgetKey{}, true)
 }
 
 type startupAttempt struct {
@@ -213,17 +206,4 @@ func (m *Manager) noteSlowStartupSource(s *session, res *core.Resolution, timeou
 		Message: message,
 		Detail:  fmt.Sprintf("%s|%d|%d", timeout.rule, timeout.received, timeout.read),
 	})
-	if releaseID == "" {
-		return
-	}
-	if observer, ok := m.deps.Resolver.(core.PlaybackSourceSpeedObserver); ok {
-		// The current selection already excludes the candidate. Persist the
-		// routing hint without adding a database wait to the next open.
-		release := playbackDeliveryRelease(res, nil)
-		m.mu.Lock()
-		defer m.mu.Unlock()
-		if !m.closed {
-			m.wg.Go(func() { observer.ObserveSlowPlaybackSource(s.ident.key, release) })
-		}
-	}
 }

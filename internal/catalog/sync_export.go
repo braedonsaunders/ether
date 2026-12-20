@@ -379,6 +379,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 			return promoted, err
 		}
 		var promote []any
+		var promoteKeys []core.RatingKey
 		for rows.Next() {
 			var key, releasedTS int64
 			var typ string
@@ -393,6 +394,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 			}
 			if MeetsThreshold(c.config(), t, now) {
 				promote = append(promote, key)
+				promoteKeys = append(promoteKeys, t.Key)
 			}
 		}
 		rows.Close()
@@ -405,7 +407,7 @@ func (c *Catalog) promoteKeys(ctx context.Context, keys []core.RatingKey) (int, 
 		if err := store.WaitWALBudget(ctx, c.db); err != nil {
 			return promoted, err
 		}
-		res, err := store.WorkDB(ctx, c.db).ExecContext(ctx, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
+		res, err := c.execTitleUpdate(ctx, promoteKeys, nil, `UPDATE catalog_titles SET browsable=1, added_at=CASE WHEN added_at=0 THEN ? ELSE added_at END WHERE browsable=0 AND key IN (`+placeholders(len(promote))+`)`,
 			append([]any{now.Unix()}, promote...)...)
 		if err != nil {
 			return promoted, err

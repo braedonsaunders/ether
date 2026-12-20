@@ -105,11 +105,28 @@ func warmMovies(t *testing.T, movies func(time.Time) []core.Hub, at time.Time) {
 // daypart or day, not only after the viewer navigates away and back.
 func TestOwnerCollectionOnFirstSectionLoad(t *testing.T) {
 	t.Run("restart", func(t *testing.T) {
-		_, cols, movies := ownerSectionHarness(t)
-		// The first fetch takes a moment; the first load waits for it.
+		h, cols, movies := ownerSectionHarness(t)
+		warmMovies(t, movies, testNow)
+		if idle := h.e.BackgroundIdle(); idle != nil {
+			select {
+			case <-idle:
+			case <-time.After(5 * time.Second):
+				t.Fatal("owner row did not publish")
+			}
+		}
+		old := h.e
+		old.Close()
+		var err error
+		h.e, err = New(old.opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.e.Close)
+		// A restarted engine must serve the publication even if its source
+		// cannot respond.
 		gate := make(chan struct{})
+		t.Cleanup(func() { close(gate) })
 		cols.setGate(gate)
-		time.AfterFunc(50*time.Millisecond, func() { close(gate) })
 		if hubs := movies(testNow); !hasHub(hubs, "collection.6") {
 			t.Fatalf("first Movies load after a restart lacks the owner collection: %v", hubIDs(hubs))
 		}

@@ -72,17 +72,31 @@ const gateReopenConflict = ` ON CONFLICT(policy,rating_key) DO UPDATE SET
 const gateOpeningConflict = gateReopenConflict + ` OR (availability_gate.source_id='` + searchEvidenceSource + `' AND excluded.source_id<>'` + searchEvidenceSource + `')`
 
 // computeGatePolicy hashes the profile, resolver, provider usability, and feed
-// source generations that govern whether an accepted release opens the gate.
+// source identities that govern whether an accepted release opens the gate.
 // Window lengths, poll budgets, and upcoming-movie flags are applied in SQL at
 // read time so changing them never invalidates existing gate rows.
 func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed, indexerIDs []string) string {
+	return store.AvailabilityPolicyPrefix + hashGatePolicy(store.AvailabilityPolicyPrefix, policy, usenet, torrent, feeds, indexerIDs, false)
+}
+
+func legacyGatePolicy(policy string, usenet, torrent bool, feeds []core.ReleaseFeed, indexerIDs []string) string {
+	return hashGatePolicy("gate-v3:", policy, usenet, torrent, feeds, indexerIDs, true)
+}
+
+func hashGatePolicy(version, policy string, usenet, torrent bool, feeds []core.ReleaseFeed, indexerIDs []string, legacy bool) string {
+	generation := func(f core.ReleaseFeed) string {
+		if legacy {
+			return cmp.Or(f.LegacyGeneration, f.Generation)
+		}
+		return f.Generation
+	}
 	if len(indexerIDs) != 0 {
 		feeds = slices.DeleteFunc(slices.Clone(feeds), func(f core.ReleaseFeed) bool {
 			return !selected(indexerIDs, f.ID)
 		})
 	}
 	h := sha256.New()
-	h.Write([]byte("gate-v3:"))
+	h.Write([]byte(version))
 	h.Write([]byte(policy))
 	if usenet {
 		h.Write([]byte(":u1"))
@@ -99,9 +113,11 @@ func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.Release
 		h.Write([]byte{'|'})
 		h.Write([]byte(f.ID))
 		h.Write([]byte{'='})
-		h.Write([]byte(f.Generation))
-		h.Write([]byte{'/'})
-		h.Write([]byte(f.Protocol))
+		h.Write([]byte(generation(f)))
+		if legacy {
+			h.Write([]byte{'/'})
+			h.Write([]byte(f.Protocol))
+		}
 	} else if len(feeds) > 1 {
 		order := make([]int, len(feeds))
 		for i := range order {
@@ -111,29 +127,72 @@ func computeGatePolicy(policy string, usenet, torrent bool, feeds []core.Release
 			if feeds[order[i]].ID != feeds[order[j]].ID {
 				return feeds[order[i]].ID < feeds[order[j]].ID
 			}
-			return feeds[order[i]].Generation < feeds[order[j]].Generation
+			a, b := feeds[order[i]], feeds[order[j]]
+			return generation(a) < generation(b)
 		})
 		for _, idx := range order {
 			f := feeds[idx]
 			h.Write([]byte{'|'})
 			h.Write([]byte(f.ID))
 			h.Write([]byte{'='})
-			h.Write([]byte(f.Generation))
-			h.Write([]byte{'/'})
-			h.Write([]byte(f.Protocol))
+			h.Write([]byte(generation(f)))
+			if legacy {
+				h.Write([]byte{'/'})
+				h.Write([]byte(f.Protocol))
+			}
 		}
 	}
 	var sum [sha256.Size]byte
 	return hex.EncodeToString(h.Sum(sum[:0]))
 }
 
-func (s *Service) currentGatePolicy() string {
-	policy, cfg, usenet, torrent := s.discoverySnapFull()
-	var feeds []core.ReleaseFeed
-	if s.d.Feeds != nil {
-		feeds = s.d.Feeds.FeedSources()
+func (s *Service) feedUpgradeState() FeedUpgradeState {
+	if s.d.FeedUpgradeState == nil {
+		return FeedUpgradeComplete
 	}
-	return computeGatePolicy(policy, usenet, torrent, feeds, cfg.IndexerIDs)
+	return s.d.FeedUpgradeState()
+}
+
+func (s *Service) feedSources() []core.ReleaseFeed {
+	return s.feedsForUpgradeState(s.feedUpgradeState())
+}
+
+func (s *Service) feedsForUpgradeState(mode FeedUpgradeState) []core.ReleaseFeed {
+	if s.d.Feeds == nil {
+		return nil
+	}
+	if mode != FeedUpgradeComplete {
+		if source, ok := s.d.Feeds.(interface{ FeedSourcesForUpgrade() []core.ReleaseFeed }); ok {
+			feeds := source.FeedSourcesForUpgrade()
+			if mode.WaitingForPeers() {
+				for i := range feeds {
+					feeds[i].Generation = feeds[i].LegacyGeneration
+					if mode == FeedUpgradeWaitingForFirstResultPeers {
+						feeds[i].Generation = feeds[i].FirstResultGeneration
+					}
+				}
+			} else {
+				for i := range feeds {
+					feeds[i].FirstResultGeneration = ""
+				}
+			}
+			return feeds
+		}
+	}
+	return s.d.Feeds.FeedSources()
+}
+
+func gatePolicyForUpgrade(settings string, usenet, torrent bool, feeds []core.ReleaseFeed, ids []string, mode FeedUpgradeState) string {
+	if mode != FeedUpgradeComplete {
+		return legacyGatePolicy(settings, usenet, torrent, feeds, ids)
+	}
+	return computeGatePolicy(settings, usenet, torrent, feeds, ids)
+}
+
+func (s *Service) currentGatePolicy() string {
+	mode := s.feedUpgradeState()
+	policy, cfg, usenet, torrent := s.discoverySnapFull(mode)
+	return gatePolicyForUpgrade(policy, usenet, torrent, s.feedsForUpgradeState(mode), cfg.IndexerIDs, mode)
 }
 
 type gateOpening struct {
@@ -152,7 +211,7 @@ func (s *Service) openGate(ctx context.Context, policy string, key core.RatingKe
 			return err
 		}
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, policy)
 	if err != nil {
 		return err
 	}
@@ -426,7 +485,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	if err := s.recordPlayableEpisodes(ctx, openKeys, input.now); err != nil {
 		return err
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, input.gatePolicy)
 	if err != nil {
 		return err
 	}
@@ -696,7 +755,7 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	if len(toInsert) == 0 && len(toOpen) == 0 && len(homeKeys) == 0 {
 		return
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, input.gatePolicy)
 	if err != nil {
 		return
 	}
@@ -704,7 +763,14 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 	if len(toInsert) > 0 {
 		dedup := make([]observed, 0, len(toInsert))
 		pos := make(map[string]int, len(toInsert))
+		guarded := make(map[string]bool)
 		for _, o := range toInsert {
+			if legacyFeedWrite(o.feed) && !guarded[o.feed.ID] {
+				if err := s.guardLegacyFeedWrite(ctx, tx, o.feed); err != nil {
+					return
+				}
+				guarded[o.feed.ID] = true
+			}
 			okKey := observationKey(o.r.ID, o.t.Key, o.feed.ID)
 			if idx, exists := pos[okKey]; exists {
 				dedup[idx] = o

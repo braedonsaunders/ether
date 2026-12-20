@@ -165,6 +165,10 @@ jobs:
           - os: ubuntu-latest
             shard: app-2-mo
           - os: ubuntu-latest
+            shard: app-upgrade
+          - os: ubuntu-latest
+            shard: app-upgrade-constant
+          - os: ubuntu-latest
             shard: app-p
           - os: ubuntu-latest
             shard: app-p-section-budget
@@ -230,6 +234,8 @@ jobs:
             shard: app-transcode-playback
           - os: windows-latest
             shard: app-migrations
+          - os: windows-latest
+            shard: app-upgrade
           - os: windows-latest
             shard: rest
           - os: windows-latest
@@ -429,7 +435,18 @@ jobs:
               run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[J-L]'
               ;;
             app-2-mo)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[M-O]'
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[M-O]' -skip '^TestOnline'
+              ;;
+            # The upgrade guardrails seed a library at two scales and replay
+            # the upgrade on each. With them, M-O hit the 20m cap in run
+            # 50495855140; they run on their own runner with the same timeout.
+            app-upgrade)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test(Upgrade|Online)' -skip '^TestUpgradeWorkBeforeListeningIsConstant$'
+              ;;
+            # The constant-work guardrail seeds and upgrades two libraries
+            # (803s of the five guardrails' 1190s under -race locally).
+            app-upgrade-constant)
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^TestUpgradeWorkBeforeListeningIsConstant$'
               ;;
             app-p)
               run_ci_check go test -race -timeout 20m ./internal/app -run '^TestP' -skip '^TestPrism|^TestPlexSectionAllQueryBudget$'
@@ -475,7 +492,7 @@ jobs:
               run_ci_check go test -race -timeout 20m ./internal/app -run '^TestS([^A-Ha-h]|$)'
               ;;
             app-3-tz)
-              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[^A-S]'
+              run_ci_check go test -race -timeout 20m ./internal/app -run '^Test[^A-S]' -skip '^TestUpgrade'
               ;;
             # The non-Matroska integration shard took 19m31s in run
             # 49096053303 and hit the 20-minute cap in run 49102723825.
@@ -582,11 +599,18 @@ jobs:
           source scripts/ci/checks.sh
           case "$SHARD" in
             app-transcode-playback)
-              # The migration failure-injection matrix has its own shard below.
-              run_ci_check go test -timeout 25m -skip '^TestPrismUpgradeCandidateMigrationFailures$' ./internal/app/... ./internal/transcode/... ./internal/playback/...
+              # The migration failure-injection matrix and the upgrade
+              # guardrails have their own shards below.
+              run_ci_check go test -timeout 25m -skip '^TestPrismUpgradeCandidateMigrationFailures$|^Test(Upgrade|Online)' ./internal/app/... ./internal/transcode/... ./internal/playback/...
               ;;
             app-migrations)
               run_ci_check go test -timeout 25m ./internal/app -run '^TestPrismUpgradeCandidateMigrationFailures$'
+              ;;
+            app-upgrade)
+              # Production runs on Windows: keep the upgrade guardrails here
+              # too. With them, app-transcode-playback hit its 25m cap in
+              # run 50495855140.
+              run_ci_check go test -timeout 25m ./internal/app -run '^Test(Upgrade|Online)'
               ;;
             rest*)
               # Live TV alone took 399s in run 48564166010, and the

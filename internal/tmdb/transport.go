@@ -175,19 +175,14 @@ func (c *Client) Close() {
 	}
 }
 
-func playbackLookup(ctx context.Context) bool {
-	return core.IsPlaybackDelivery(ctx) || core.ExplicitPlay(ctx) || core.IndexerPurpose(ctx) == core.IndexerPurposePlayback
-}
-
-func (c *Client) saveDiskResponse(ctx context.Context, digest [32]byte, entry cacheEntry) {
-	if c.disk == nil {
+func (c *Client) saveDiskResponse(ctx context.Context, digest [32]byte, entry cacheEntry, seed bool) {
+	// Catalogue jobs consume these responses into the mirror. Letting bulk
+	// walks fill the disk cache also evicts the entries viewers reuse.
+	bulk, _ := ctx.Value(backgroundKey{}).(bool)
+	if c.disk == nil || bulk {
 		return
 	}
-	if playbackLookup(ctx) {
-		c.disk.queuePut(digest, entry)
-		return
-	}
-	c.disk.put(digest, entry)
+	c.disk.queuePut(digest, entry, seed)
 }
 
 func (c *Client) buildURLs(path string, q url.Values, cfg clientSettings) (fullURL, sanitizedURL string) {
@@ -306,12 +301,8 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 		}
 
 		if !cached && c.disk != nil {
-			if de, ok := c.disk.get(digest); ok {
-				if !valid(de.body) {
-					if !playbackLookup(ctx) {
-						c.disk.remove(digest, de.body)
-					}
-				} else if now.Before(de.expires) {
+			if de, ok := c.disk.get(digest); ok && valid(de.body) {
+				if now.Before(de.expires) {
 					c.mu.Lock()
 					if c.generation == cfg.generation && c.cacheEpoch == epoch {
 						c.cache.put(cacheKey, de, now)
@@ -354,7 +345,7 @@ func (c *Client) get(ctx context.Context, path string, q url.Values, validate fu
 		}
 		c.mu.Unlock()
 		if shouldStore {
-			c.saveDiskResponse(ctx, digest, entry)
+			c.saveDiskResponse(ctx, digest, entry, false)
 		}
 		return body, nil
 	})
@@ -570,7 +561,7 @@ func (c *Client) doAttempts(ctx context.Context, path, full, etag string, cfg cl
 				if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 					lastErr = he
 					wait := backoff
-					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), 0); ra > 0 {
+					if ra, _ := retryafter.Parse(resp.Header.Get("Retry-After"), time.Now(), time.Minute); ra > 0 {
 						wait = ra
 					}
 					if attempt < c.opts.maxRetries && !stopped() {
@@ -698,7 +689,7 @@ func (c *Client) getFreshJSON(ctx context.Context, path string, q url.Values, ou
 		}
 		c.mu.Unlock()
 		if shouldStore {
-			c.saveDiskResponse(ctx, cacheDigest(sanitized), entry)
+			c.saveDiskResponse(ctx, cacheDigest(sanitized), entry, false)
 		}
 		return body, nil
 	})

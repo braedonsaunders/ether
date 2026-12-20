@@ -18,6 +18,7 @@ func TestHardwareDecodeCorruption(t *testing.T) {
 		"[h264 @ 0x1] hardware accelerator failed to decode picture",
 		"[hevc @ 0x1] Failed to sync surface 0x7",
 		"[hevc @ 0x1] Failed to issue decode: 1 (operation failed)",
+		"[hevc_qsv @ 0x1] Error during QSV decoding.: GPU Hang (-21)",
 	} {
 		guard := newDecodeCorruption()
 		guard.observe("[dca @ 0x1] Error submitting packet")

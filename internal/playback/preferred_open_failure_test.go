@@ -82,11 +82,11 @@ func selectPreference(h *harness) *openFailurePins {
 // transientOpenError is a provider outage carrying a credential in its text.
 var transientOpenError = fmt.Errorf("debrid unrestrict https://debrid.invalid/link?apikey=SECRET123: %w", core.ErrSourceUnavailable)
 
-func openFailureHarness(t *testing.T, openErr error) (*harness, *openFailurePins) {
+func openFailureHarness(t *testing.T, openErr error, opts ...harnessOpt) (*harness, *openFailurePins) {
 	t.Helper()
 	a := mkv("A", 4<<20, time.Minute)
 	a.OpenErr = openErr
-	h := newHarness(t, []*fakeRelease{a, mkv("B", 6<<20, time.Minute)}, []string{"A", "B"})
+	h := newHarness(t, []*fakeRelease{a, mkv("B", 6<<20, time.Minute)}, []string{"A", "B"}, opts...)
 	return h, selectPreference(h)
 }
 
@@ -144,9 +144,9 @@ func TestPreferredOpenRejectionNotesPin(t *testing.T) {
 
 // deferredHarness offers the preference A, whose runtime mismatch is held
 // back, and B, which matches the title.
-func deferredHarness(t *testing.T, b *fakeRelease) (*harness, *openFailurePins) {
+func deferredHarness(t *testing.T, b *fakeRelease, opts ...harnessOpt) (*harness, *openFailurePins) {
 	t.Helper()
-	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 85*time.Minute), b}, []string{"A", "B"})
+	h := newHarness(t, []*fakeRelease{mkv("A", 100_000, 85*time.Minute), b}, []string{"A", "B"}, opts...)
 	h.catalog.titles[movieKey] = &core.Title{Key: movieKey, Type: core.TypeMovie, Title: "Runner", Year: 2026, Runtime: 98 * time.Minute}
 	h.m.deps.Catalog = &namesakeCatalog{fakeCatalog: h.catalog, namesakes: map[core.RatingKey]bool{movieKey: true}}
 	return h, selectPreference(h)
@@ -336,8 +336,8 @@ func TestPreferredOpenFailureControls(t *testing.T) {
 	t.Run("strict pin", func(t *testing.T) {
 		a := mkv("A", 4<<20, time.Minute)
 		a.OpenErr = transientOpenError
-		h := newHarness(t, []*fakeRelease{a, mkv("B", 6<<20, time.Minute)}, []string{"A", "B"})
-		svc := newRealPins(t, h, movieKey, "A")
+		h := newHarness(t, []*fakeRelease{a, mkv("B", 6<<20, time.Minute)}, []string{"A", "B"}, withPlaybackAndResolverDB)
+		svc := installRealPins(t, h, h.db, movieKey, "A")
 		if _, err := svc.Pin(context.Background(), movieKey, "", core.Release{ID: "A", Name: "Release.A"}, ""); err != nil {
 			t.Fatal(err)
 		}
@@ -348,7 +348,7 @@ func TestPreferredOpenFailureControls(t *testing.T) {
 		}
 	})
 	t.Run("exact pick", func(t *testing.T) {
-		h, pins := openFailureHarness(t, transientOpenError)
+		h, pins := openFailureHarness(t, transientOpenError, withPlaybackDB)
 		if _, err := h.m.PrepareSurface(t.Context(), owner, movieKey, defaultCaps("exact"), "A", true); err == nil {
 			t.Fatal("exact pick of an unreadable release played")
 		}
@@ -357,7 +357,7 @@ func TestPreferredOpenFailureControls(t *testing.T) {
 		}
 	})
 	t.Run("permanent failure", func(t *testing.T) {
-		h, pins := openFailureHarness(t, core.ErrArticleMissing)
+		h, pins := openFailureHarness(t, core.ErrArticleMissing, withPlaybackDB)
 		playsB(t, h, "permanent")
 		if notes := pins.noted(); len(notes) != 0 {
 			t.Fatalf("permanent failure reported: %+v", notes)
@@ -367,7 +367,7 @@ func TestPreferredOpenFailureControls(t *testing.T) {
 		}
 	})
 	t.Run("offline original", func(t *testing.T) {
-		h, pins := openFailureHarness(t, nil)
+		h, pins := openFailureHarness(t, nil, withPlaybackDB)
 		s, profile := openSession(t, h, "offline")
 		s.offlineOriginal = func(info core.MediaInfo) bool { return info.Size != 4<<20 }
 		g, err := h.m.openInitial(t.Context(), s, profile)
@@ -429,7 +429,7 @@ func TestPreferredOpenFailureNotPlay(t *testing.T) {
 		{"background analysis", core.WithBackgroundAnalysis},
 	} {
 		t.Run(tc.name+"/open failure", func(t *testing.T) {
-			h, pins := openFailureHarness(t, transientOpenError)
+			h, pins := openFailureHarness(t, transientOpenError, withPlaybackDB)
 			if _, err := h.m.Prepare(tc.ctx(t.Context()), owner, movieKey, defaultCaps("probe")); err != nil {
 				t.Fatal(err)
 			}
@@ -438,7 +438,7 @@ func TestPreferredOpenFailureNotPlay(t *testing.T) {
 			}
 		})
 		t.Run(tc.name+"/deferred rejection", func(t *testing.T) {
-			h, pins := deferredHarness(t, mkv("B", 100_000, 98*time.Minute))
+			h, pins := deferredHarness(t, mkv("B", 100_000, 98*time.Minute), withPlaybackDB)
 			if _, err := h.m.Prepare(tc.ctx(t.Context()), owner, movieKey, defaultCaps("probe")); err != nil {
 				t.Fatal(err)
 			}

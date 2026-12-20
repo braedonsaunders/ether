@@ -1,4 +1,3 @@
-import type { ScreenSize } from "./screen";
 import { localized, t } from "../i18n";
 import { apiFetch } from "./api";
 import type {
@@ -250,7 +249,6 @@ export interface BlockEntry {
 
 export interface HistoryRecord {
   origin?: ReleaseOrigin;
-  screen?: ScreenSize;
   played?: boolean;
   playbackDevice?: string;
   playbackReason?: string;

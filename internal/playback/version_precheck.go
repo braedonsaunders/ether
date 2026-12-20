@@ -54,7 +54,7 @@ func (m *Manager) PrecheckVersion(ctx context.Context, user *core.User, key core
 	}
 	// A client reading items like a library sync gets no speculative work.
 	// The detail page already counted this title; a repeat does not count.
-	if core.DetailBurst(user.ID, caps.ClientID, key) {
+	if m.DetailBurst(user.ID, caps.ClientID, key) {
 		return false
 	}
 	return m.scheduleVersionPrechecks(user, key, caps, selector, offer, 1)

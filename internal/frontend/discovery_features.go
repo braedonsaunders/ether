@@ -92,6 +92,18 @@ type DiscoveryFeatures struct {
 	CachedRecapFn     func(viewer *core.User, t *core.Title, state core.State, now time.Time) string
 }
 
+// WithArtworkCredits supplies the same credits evidence to selection and render.
+func (d *DiscoveryFeatures) WithArtworkCredits(ctx context.Context, t *core.Title) context.Context {
+	if d != nil {
+		if provider, ok := d.Overlays.(interface {
+			WithArtworkCredits(context.Context, *core.Title) context.Context
+		}); ok {
+			return provider.WithArtworkCredits(ctx, t)
+		}
+	}
+	return ctx
+}
+
 func (d *DiscoveryFeatures) SelectArtwork(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection {
 	if d == nil || d.SelectArtworkFn == nil {
 		return DiscoveryArtworkSelection{Title: t}

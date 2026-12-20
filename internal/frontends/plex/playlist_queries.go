@@ -99,6 +99,11 @@ func playlistLastViewed(pl frontend.Playlist, st frontend.WatchStatus, present b
 
 func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *frontend.Playlist, playlistType string, st frontend.WatchStatus, hasState bool, known map[frontend.RatingKey]frontend.Title) model.Metadata {
 	md := s.playlistMetadataOfType(ctx, pl, playlistType, known)
+	applyPlaylistListingWatch(&md, pl, st, hasState)
+	return md
+}
+
+func applyPlaylistListingWatch(md *model.Metadata, pl *frontend.Playlist, st frontend.WatchStatus, hasState bool) {
 	md.ViewCount = 1
 	md.LastViewedAt = playlistLastViewed(*pl, st, hasState)
 	if playlistHasWatchState(st, hasState) {
@@ -107,7 +112,6 @@ func (s *Server) playlistListingMetadataWithState(ctx context.Context, pl *front
 		md.UserRating = st.UserRating
 		md.LastRatedAt = unixOrZero(st.LastRatedAt)
 	}
-	return md
 }
 
 func parsePlaylistQuery(q url.Values, items bool) (playlistQuery, int) {
@@ -526,10 +530,19 @@ func (s *Server) writeStaticMoviePlaylistPage(w http.ResponseWriter, r *http.Req
 		s.writeErr(w, r, err)
 		return true
 	}
-	rows := s.renderTitles(ctx, pr, page.Items, renderOpts{media: true})
-	if len(rows) != len(page.Items) {
+	// Check whether the fast page is complete before loading presentation
+	// facts. A live visibility change can still require the general reader
+	// to find the correct window, without rendering the rejected page first.
+	ctx = withStoredPolicy(ctx)
+	ctx, candidates, finish := s.prepareOpenableTitles(ctx, s.visibilityCtx(ctx), pr.User, page.Items)
+	if !shelfContainsAll(ctx, page.Items) && len(candidates) > 0 {
+		candidates = s.visibilityCtx(ctx).Available(ctx, pr.User, candidates)
+	}
+	items := finish(candidates)
+	if len(items) != len(page.Items) {
 		return false
 	}
+	rows := s.renderTitles(ctx, pr, items, renderOpts{media: true, membershipChecked: true})
 	if page.Total > 0 && rows == nil {
 		rows = []model.Metadata{}
 	}
@@ -691,10 +704,14 @@ func (s *Server) playlistItemRows(ctx context.Context, pr *Request, pl *frontend
 				continue
 			}
 			br := s.parseBrowse(ctx, sec, typ, pr.User, filterQuery, raw)
-			if br.none {
+			if br.none && br.policyErr == nil {
 				continue
 			}
-			br.q.Filter = s.browseSelection(pr, br)
+			filter, err := s.browseSelection(ctx, pr, br)
+			if err != nil {
+				return playlistRows{}, err
+			}
+			br.q.Filter = filter
 			br.q.SuppressExpand = true
 			br.q.NoTotal = true
 			for chunk := range slices.Chunk(slices.Collect(maps.Keys(keys)), 200) {
@@ -862,16 +879,18 @@ func playlistHasItemFilters(q url.Values) bool {
 
 func (s *Server) smartPlaylistSQLAvailable(pr *Request) bool {
 	c, ok := s.catalog().(frontend.SQLPlaylistBrowseCatalog)
-	_, hasBrowseBlocks := s.policy().(frontend.BrowseBlocksPolicy)
-	needsPostPolicy := s.policy() != nil && !hasBrowseBlocks && s.viewerRestricted(pr.User)
-	return ok && c.BrowsePlaylistInSQL() && !needsPostPolicy
+	return ok && c.BrowsePlaylistInSQL() && (s.policy() == nil || s.listingPolicy() != nil)
 }
 
 func (s *Server) smartPlaylistPage(ctx context.Context, pr *Request, source browseRequest, q url.Values, raw string, query playlistQuery) (frontend.Page, int, error) {
 	if source.invalidSort || source.invalidFilter {
 		return frontend.Page{}, 0, frontend.ErrBadPlaylist
 	}
-	source.q.Filter = s.browseSelection(pr, source)
+	filter, err := s.browseSelection(ctx, pr, source)
+	if err != nil {
+		return frontend.Page{}, 0, err
+	}
+	source.q.Filter = filter
 	if source.sortLastViewed {
 		source.q.SortLastViewed = true
 		source.q.Desc = source.lastViewedDesc
@@ -899,12 +918,22 @@ func (s *Server) smartPlaylistPage(ctx context.Context, pr *Request, source brow
 		if outer.invalidSort || outer.invalidFilter {
 			return frontend.Page{}, 0, frontend.ErrBadPlaylist
 		}
+	} else {
+		outer.q.Filter, outer.none, outer.policyErr = s.plexListingFilter(ctx, pr.User, outer.q.Filter, typ, true)
 	}
 	offset, size := pr.pageOf(query.limit)
-	if outer.none {
+	if outer.none && outer.policyErr == nil {
 		return frontend.Page{}, offset, nil
 	}
-	outer.q.Filter = s.browseSelection(pr, outer)
+	outer.q.Filter, err = s.browseSelection(ctx, pr, outer)
+	if err != nil {
+		return frontend.Page{}, offset, err
+	}
+	if len(outer.q.Filter.CatalogueSources) == 0 {
+		// Projecting playlist membership does not change which library owns
+		// the items. Keep the source when applying availability to the page.
+		outer.q.Filter.CatalogueSources = source.q.Filter.CatalogueSources
+	}
 	outer.q.PlaylistSource = &source.q
 	outer.q.PlaylistSourceLimit = source.limit
 	outer.q.PlaylistLimit = query.limit

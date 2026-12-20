@@ -57,6 +57,7 @@ type detailVariantCacheKey struct {
 	PresentedAudioLanguages []string
 	Prefer                  string
 	Exclude                 []string
+	SetAsideSlow            []string
 	Limit                   int
 	Slots                   bool
 
@@ -81,6 +82,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		PresentedAudioLanguages: req.PresentedAudioLanguages,
 		Prefer:                  req.Prefer,
 		Exclude:                 req.Exclude,
+		SetAsideSlow:            req.SetAsideSlow,
 		Limit:                   limit,
 		Slots:                   slots,
 	}
@@ -134,7 +136,7 @@ type versionRanking struct {
 func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pinID string) ([32]byte, bool) {
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	if videoOff || req.Client.Protocol != "vela" || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) ||
-		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
+		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) != 0 {
 		return [32]byte{}, false
 	}
 	req.Prefer, req.PlayedRelease, req.PlayedSelector, req.PresentedAudioLanguages = "", "", "", nil
@@ -348,6 +350,13 @@ func (s *Service) cacheDetailVariantsAt(key [32]byte, req core.ResolveRequest, v
 	entry.until = now.Add(ttl)
 	entry.searchExpires = searchExpires
 	return versions
+}
+
+// CachedVersionSlotSources returns the concrete sources behind lightweight
+// list slots, using the same cached ranking as the listed menu.
+func (s *Service) CachedVersionSlotSources(ctx context.Context, req core.ResolveRequest, limit int) []core.ReleaseVariant {
+	req = s.withClientDeliveryBudget(req)
+	return s.filterCachedLocalVariants(ctx, req, s.cachedSlotMenu(req, limit))
 }
 
 // cachedSlotMenu reuses a ranked menu on cheap list reads without running

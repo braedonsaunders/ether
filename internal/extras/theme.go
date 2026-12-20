@@ -89,6 +89,15 @@ func (s *Service) observeThemeInputs(inputs themeInputs) {
 // joins one bounded fetch, and show/season opens wait up to themeFirstOpenWait
 // for it. Nothing here scans directories or prefetches unopened shows.
 func (s *Service) Theme(t core.Title, schedule bool) string {
+	return s.theme(t, schedule, true)
+}
+
+// ThemeForDetail starts the same fetch while the response uses the cached theme.
+func (s *Service) ThemeForDetail(t core.Title) string {
+	return s.theme(t, true, false)
+}
+
+func (s *Service) theme(t core.Title, schedule, wait bool) string {
 	if !s.ThemeEnabled() {
 		return ""
 	}
@@ -105,7 +114,7 @@ func (s *Service) Theme(t core.Title, schedule bool) string {
 		f = s.startThemeLocked(inputs, c, cached == ThemeM4A)
 	}
 	s.themeMu.Unlock()
-	if cached != "" {
+	if cached != "" || !wait {
 		return cached
 	}
 	if f == nil || s.themeWait <= 0 {

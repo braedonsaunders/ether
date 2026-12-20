@@ -83,7 +83,7 @@ func (c *Catalog) networkPresenceCandidates(ctx context.Context, plans []network
 	err := c.db.QueryRowContext(ctx,
 		"WITH terms(keyword) AS (VALUES "+marks+") SELECT c.generation,p.generation,EXISTS ("+
 			"SELECT 1 FROM terms t WHERE NOT EXISTS (SELECT 1 FROM network_index_keywords k WHERE k.keyword=t.keyword))"+
-			" FROM network_index_presence_epoch c CROSS JOIN viewer_policy_epoch p WHERE c.id=1 AND p.id=1", terms...).Scan(&catalogue, &policy, &draft)
+			" FROM network_index_presence_epoch c CROSS JOIN viewer_policy_generation p WHERE c.id=1 AND p.id=1", terms...).Scan(&catalogue, &policy, &draft)
 	if err != nil || !draft {
 		return names, err
 	}
