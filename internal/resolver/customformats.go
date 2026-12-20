@@ -382,6 +382,7 @@ func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMe
 			anyOK      bool
 		}
 		groups := map[string]*group{}
+		m := formatMemoMatch{index: fi}
 		for _, spec := range f.specs {
 			g := groups[spec.implementation]
 			if g == nil {
@@ -409,7 +410,6 @@ func (s *FormatScorer) matchFormats(r core.Release, original string) ([]formatMe
 		if !ok {
 			continue
 		}
-		m := formatMemoMatch{index: fi}
 		if (in.Info.Proper || in.Info.Repack) && groups["ReleaseTitleSpecification"] != nil {
 			plain, cached := withoutRevision[f.def.App]
 			if !cached {

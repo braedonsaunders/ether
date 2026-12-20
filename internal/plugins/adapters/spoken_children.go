@@ -11,39 +11,41 @@ import (
 	"github.com/braedonsaunders/ether/internal/pluginitems"
 )
 
-func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]experience.SpokenChildrenPage, error) {
+type spokenLibraryPage struct {
+	lib     core.Library
+	kind    pluginitems.KindRecord
+	parents []core.KindItem
+}
+
+type spokenChildPlan struct {
+	members bool
+	parts   bool
+}
+
+func (c *KindCatalog) spokenChildrenPlan(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]pluginitems.KeyedItem, map[core.LibraryID]*spokenLibraryPage, map[core.ItemRef]spokenChildPlan, []pluginitems.SpokenChildScope, error) {
 	parents, err := c.items.GetByKeysWithoutArt(ctx, keys)
 	if err != nil {
-		return nil, err
+		return nil, nil, nil, nil, err
 	}
-	type libraryPage struct {
-		lib     core.Library
-		kind    pluginitems.KindRecord
-		parents []core.KindItem
-	}
-	byLibrary := make(map[core.LibraryID]*libraryPage)
+	byLibrary := make(map[core.LibraryID]*spokenLibraryPage)
 	for _, parent := range parents {
 		page := byLibrary[parent.LibraryID]
 		if page == nil {
 			lib, err := c.libs.Get(ctx, parent.LibraryID)
 			if err != nil {
-				return nil, err
+				return nil, nil, nil, nil, err
 			}
 			rec, err := c.items.GetKindByLibrary(ctx, parent.LibraryID)
 			if err != nil {
-				return nil, err
+				return nil, nil, nil, nil, err
 			}
-			page = &libraryPage{lib: lib, kind: rec}
+			page = &spokenLibraryPage{lib: lib, kind: rec}
 			byLibrary[parent.LibraryID] = page
 		}
 		page.parents = append(page.parents, parent.Item)
 	}
 
-	type childPlan struct {
-		members bool
-		parts   bool
-	}
-	plans := make(map[core.ItemRef]childPlan, len(parents))
+	plans := make(map[core.ItemRef]spokenChildPlan, len(parents))
 	var scopes []pluginitems.SpokenChildScope
 	for _, page := range byLibrary {
 		refs := make([]core.ItemRef, 0, len(page.parents))
@@ -52,7 +54,7 @@ func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.Rating
 		}
 		visible, err := c.items.FilterVisibleRefs(core.WithExplicitSearch(ctx), page.lib, refs)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, nil, err
 		}
 		page.parents = slices.DeleteFunc(page.parents, func(parent core.KindItem) bool { return !visible[parent.Ref] })
 		if len(page.parents) == 0 {
@@ -60,7 +62,7 @@ func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.Rating
 		}
 		policy, err := c.items.LibraryPolicy(ctx, page.lib)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, nil, err
 		}
 		byLevel := make(map[string]*pluginitems.SpokenChildScope)
 		for _, item := range page.parents {
@@ -80,7 +82,7 @@ func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.Rating
 			}
 			if scope != nil {
 				scope.Parents = append(scope.Parents, item.Ref)
-				plans[item.Ref] = childPlan{scope.Members, scope.Parts}
+				plans[item.Ref] = spokenChildPlan{scope.Members, scope.Parts}
 			}
 		}
 		for _, scope := range byLevel {
@@ -90,6 +92,14 @@ func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.Rating
 		}
 	}
 
+	return parents, byLibrary, plans, scopes, nil
+}
+
+func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]experience.SpokenChildrenPage, error) {
+	parents, byLibrary, plans, scopes, err := c.spokenChildrenPlan(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
 	children, err := c.items.ReadSpokenChildren(ctx, scopes)
 	if err != nil {
 		return nil, err
@@ -169,4 +179,12 @@ func (c *KindCatalog) SpokenChildrenPage(ctx context.Context, keys []core.Rating
 		out[key] = parent
 	}
 	return out, nil
+}
+
+func (c *KindCatalog) SpokenHomeFacts(ctx context.Context, keys, visible []core.RatingKey, viewer int64) (map[core.RatingKey]core.SpokenHomeBook, error) {
+	_, _, _, scopes, err := c.spokenChildrenPlan(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	return c.items.ReadSpokenHomeFacts(ctx, scopes, viewer, visible)
 }

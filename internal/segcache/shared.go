@@ -55,6 +55,10 @@ CREATE INDEX segcache_files_blocked_release ON segcache_files(blocked_release,fi
 	store.Register("segcache_admission", 1, `CREATE TABLE segcache_writes(id TEXT PRIMARY KEY, bytes INTEGER NOT NULL, expires INTEGER NOT NULL);`)
 	store.Register("segcache_admission", 2, `ALTER TABLE segcache_segments ADD COLUMN touched_nanos INTEGER NOT NULL DEFAULT 0;`)
 
+	store.Register("segcache_admission", 3, `
+ALTER TABLE segcache_pool ADD COLUMN disk_removed BIGINT NOT NULL DEFAULT 0;
+`)
+
 	// Evicted bytes whose files are still being unlinked (one row per
 	// eviction pass), so free-space measurements on any node count them as
 	// free. Its own component keeps the segcache numbering independent.
@@ -66,7 +70,10 @@ CREATE INDEX segcache_files_blocked_release ON segcache_files(blocked_release,fi
 const reclaimStale = 10 * 60 // seconds
 
 type sharedCache struct {
-	beforeUnlink func() // tests: runs between an eviction's commit and its unlinks
+	smbSpaceMu            sync.Mutex
+	smbSpace              smbDiskSample
+	localFileBudgetCharge atomic.Int64 // NAS usage sampled before entering the node-local file lock
+	beforeUnlink          func()       // tests: runs between an eviction's commit and its unlinks
 
 	db       *sql.DB
 	node     string
@@ -564,7 +571,7 @@ func (s *sharedCache) removeDamaged(ctx context.Context, id string, seg int, fil
 		if _, err = tx.ExecContext(ctx, `UPDATE segcache_releases SET bytes=bytes-?,segments=segments-1 WHERE release_id=?`, size, id); err != nil {
 			return err
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used-? WHERE id=1`, size)
+		_, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used-?,disk_removed=disk_removed+? WHERE id=1`, size, size)
 		removed = err == nil
 		return err
 	})
@@ -615,10 +622,15 @@ func (s *sharedCache) put(id string, seg int, head, b []byte, lease string) erro
 	if err := writePoolFile(ctx, s.files, path, 0644, func(w io.Writer) error {
 		return writeSegmentParts(w, head, b)
 	}); err != nil {
+		if unlinkErr := s.unlink(file); unlinkErr != nil {
+			lease = "" // Keep charging the reservation until it expires.
+			return errors.Join(err, unlinkErr)
+		}
 		return err
 	}
 	var err error
 	var old string
+	var oldReclaim string
 	var used int64
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if lease != "" {
@@ -646,14 +658,23 @@ func (s *sharedCache) put(id string, seg int, head, b []byte, lease string) erro
 		if _, err = tx.ExecContext(ctx, `INSERT INTO segcache_releases(release_id,bytes,segments,touched) VALUES(?,?,?,?) ON CONFLICT(release_id) DO UPDATE SET bytes=segcache_releases.bytes+excluded.bytes,segments=segcache_releases.segments+excluded.segments,touched=excluded.touched`, id, n-size, count, now.Unix()); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used+? WHERE id=1`, n-size); err != nil {
+		if old != "" && s.smb != nil {
+			oldReclaim = randomName()
+			if _, err := tx.ExecContext(ctx, `INSERT INTO segcache_reclaim(id,node,bytes,at) VALUES(?,?,?,`+s.nowSQL()+`)`, oldReclaim, s.node, size); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=used+?,disk_removed=disk_removed+? WHERE id=1`, n-size, size); err != nil {
 			return err
 		}
 		return tx.QueryRowContext(ctx, `SELECT used FROM segcache_pool WHERE id=1`).Scan(&used)
 	})
 	if err != nil {
+		// The file already exists. Keep its physical charge until expiry
+		// unless the transaction already transferred it to the index.
+		lease = ""
 		return err
-	} // Never unlink on an ambiguous commit; GC resolves it.
+	}
 	lease = "" // transferred to segcache_pool in the transaction above
 	s.c.mu.Lock()
 	if _, live := s.liveSegments[id]; live {
@@ -661,7 +682,12 @@ func (s *sharedCache) put(id string, seg int, head, b []byte, lease string) erro
 	}
 	s.c.mu.Unlock()
 	if old != "" {
-		s.log(s.unlink(old))
+		if err := s.unlink(old); err != nil {
+			s.log(err)
+		} else if oldReclaim != "" {
+			_, err := s.db.ExecContext(ctx, `DELETE FROM segcache_reclaim WHERE id=?`, oldReclaim)
+			s.log(err)
+		}
 	}
 	if s.c.shouldWakeSharedEvict(used) {
 		s.c.signalEvict()
@@ -1038,7 +1064,7 @@ func (s *sharedCache) removeBlocked(id string) error {
 	if err := s.drainBlockedFiles(id); err != nil {
 		return err
 	}
-	if _, _, err := s.evictTarget(id, false, false, -1, time.Time{}, true); err != nil {
+	if _, _, err := s.evictTarget(id, false, false, false, -1, time.Time{}, true); err != nil {
 		return err
 	}
 	ctx, cancel := s.context()
@@ -1106,11 +1132,22 @@ func (s *sharedCache) sweepWatermarked() {
 		}
 	}
 }
+func (s *sharedCache) trimFloor() error {
+	force := true
+	for !s.closed() {
+		more, _, err := s.evictTarget("", false, false, force, -1, time.Time{}, false)
+		if err != nil || !more {
+			return err
+		}
+		force = false
+	}
+	return nil
+}
 func (s *sharedCache) evictWhere(id string, expire bool, watermarked bool) (bool, error) {
-	more, _, err := s.evictTarget(id, expire, watermarked, -1, time.Time{}, false)
+	more, _, err := s.evictTarget(id, expire, watermarked, false, -1, time.Time{}, false)
 	return more, err
 }
-func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int64, cutoff time.Time, blocked bool) (bool, int64, error) {
+func (s *sharedCache) evictTarget(id string, expire, watermarked, forceFloor bool, need int64, cutoff time.Time, blocked bool) (bool, int64, error) {
 	if err := s.checkMount(); err != nil {
 		return false, 0, err
 	}
@@ -1125,8 +1162,8 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 	defer s.c.evictMu.Unlock()
 	var floorCap int64
 	var floorOK bool
-	if need < 0 && !(expire && pooled) {
-		floorCap, floorOK = s.c.floorCap(s.sharedUsed)
+	if need < 0 && s.smb == nil && !(expire && pooled) {
+		floorCap, floorOK = s.c.floorCap(s.sharedUsed, forceFloor)
 	}
 	if !blocked {
 		s.flushPendingTouches()
@@ -1250,7 +1287,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 				return err
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=? WHERE id=1`, used); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE segcache_pool SET used=?,disk_removed=disk_removed+? WHERE id=1`, used, reclaimed); err != nil {
 			return err
 		}
 		if reclaimed > 0 {
@@ -1258,7 +1295,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 			// space yet; floor measurements on any node count it as free.
 			reclaimID = rand.Text()
 			_, err = tx.ExecContext(ctx, `INSERT INTO segcache_reclaim(id,node,bytes,at) VALUES(?,?,?,`+s.nowSQL()+`)`, reclaimID, s.node, reclaimed)
-			if (watermarked || need >= 0) && !within() {
+			if (!expire || watermarked || need >= 0) && !within() {
 				more = true
 			}
 		}
@@ -1276,7 +1313,7 @@ func (s *sharedCache) evictTarget(id string, expire, watermarked bool, need int6
 			unlinkErr = errors.Join(unlinkErr, err)
 		}
 	}
-	if reclaimID != "" {
+	if reclaimID != "" && unlinkErr == nil {
 		ctx, cancel := s.context()
 		_, err := s.db.ExecContext(ctx, `DELETE FROM segcache_reclaim WHERE id=?`, reclaimID)
 		cancel()
@@ -1371,15 +1408,17 @@ func (s *sharedCache) flushPendingTouches() {
 
 func (s *sharedCache) heartbeat() {
 	s.flushPendingTouches()
-	ctxGC, stopGC := s.context()
-	_, gcErr := s.db.ExecContext(ctxGC, `DELETE FROM segcache_writes WHERE expires<=`+s.nowSQL())
-	stopGC()
-	s.log(gcErr)
 	ctx, cancel := s.context()
 	defer cancel()
-	// Reclaim records of a node that died mid-unlink no longer count.
-	_, err := s.db.ExecContext(ctx, `DELETE FROM segcache_reclaim WHERE at <= `+s.nowSQL()+`-?`, reclaimStale)
-	s.log(err)
+	if s.smb != nil {
+		s.log(s.retireSMBAllocations(ctx))
+	} else {
+		_, err := s.db.ExecContext(ctx, `DELETE FROM segcache_writes WHERE expires<=`+s.nowSQL())
+		s.log(err)
+		// Reclaim records of a node that died mid-unlink no longer count.
+		_, err = s.db.ExecContext(ctx, `DELETE FROM segcache_reclaim WHERE at<=`+s.nowSQL()+`-?`, reclaimStale)
+		s.log(err)
+	}
 	s.log(s.renewPins(ctx))
 	// Immutable abandoned allocations are safe to reclaim. Never scan or delete
 	// another node's live temp files, and never recreate an unmounted NAS path.
@@ -1631,4 +1670,42 @@ func (c *Cache) MediaPoolID() string {
 	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:])
+}
+
+func (s *sharedCache) segmentDiskSpace(protected map[string]bool) (space SegmentSpace, err error) {
+	if err = s.checkMount(); err != nil {
+		return space, err
+	}
+	// The write outbox can still hold pins that are active in this process.
+	local := make(map[string]bool, len(protected))
+	for id := range protected {
+		local[id] = true
+	}
+	s.pinMu.Lock()
+	for id := range s.active {
+		local[id] = true
+	}
+	s.pinMu.Unlock()
+	ctx, cancel := s.context()
+	defer cancel()
+	rows, err := s.db.QueryContext(ctx, `SELECT r.release_id,r.bytes,CASE WHEN EXISTS(
+		SELECT 1 FROM segcache_pins p WHERE p.release_id=r.release_id AND (p.expires=0 OR p.expires>`+s.nowSQL()+`)
+	) THEN 1 ELSE 0 END FROM segcache_releases r WHERE r.segments>0`)
+	if err != nil {
+		return space, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var bytes int64
+		var pinned int
+		if err := rows.Scan(&id, &bytes, &pinned); err != nil {
+			return SegmentSpace{}, err
+		}
+		space.Retained += bytes
+		if pinned != 0 || local[id] {
+			space.Protected += bytes
+		}
+	}
+	return space, rows.Err()
 }

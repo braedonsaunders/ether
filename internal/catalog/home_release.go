@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -286,9 +287,7 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 		}
 		id := t.Key.TMDB()
 		key := movieRefreshKey(id)
-		if !c.refreshMissed(key) && c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
-			return c.fetchMovieDetails(ctx, id)
-		}) == nil {
+		if !c.refreshMissed(key) && c.hydrateSearchMovieDetails(ctx, key, id) == nil {
 			if st, err := c.loadByKey(ctx, t.Key); err == nil {
 				score := t.SearchScore
 				*t = st.t
@@ -296,6 +295,50 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 			}
 		}
 		return
+	}
+}
+
+// hydrateSearchMovieDetails refreshes one movie for the exact-search release
+// check. A read wait budget is an allowance for TMDB, so it bounds only the
+// provider response. Once TMDB has answered, the check waits for the title's
+// own commit like any detail refresh: the release gate reads the stored
+// dates, and a slow local commit must not hide a released movie.
+func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id int64) error {
+	budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
+	if !ok {
+		return c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
+			return c.fetchMovieDetails(ctx, id)
+		})
+	}
+	allowance := min(searchRemoteWait, time.Duration(budget.remaining.Load()))
+	if allowance <= 0 {
+		return errHydrating
+	}
+	start := time.Now()
+	answered := make(chan struct{})
+	var once sync.Once
+	done := make(chan error, 1)
+	go func() {
+		// A joined refresh started elsewhere never reports its TMDB answer;
+		// the allowance below then bounds the whole wait.
+		// Reads nested in the refresh keep the caller's provider allowance.
+		done <- c.hydrate(WithReadWaitBudget(ctx, searchRemoteWait), key, searchRemoteWait, func(ctx context.Context) error {
+			ctx = context.WithValue(ctx, waitBudgetKey{}, budget)
+			return c.fetchMovieDetailsThen(ctx, id, func() { once.Do(func() { close(answered) }) })
+		})
+	}()
+	timer := time.NewTimer(allowance)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		budget.remaining.Add(-int64(time.Since(start)))
+		return err
+	case <-answered:
+		budget.remaining.Add(-int64(time.Since(start)))
+		return <-done
+	case <-timer.C:
+		budget.remaining.Add(-int64(allowance))
+		return errHydrating
 	}
 }
 

@@ -140,22 +140,39 @@ func (s surfaceIdentity) ViewerTimes(ctx context.Context, credential string, tar
 	if s.times == nil || target <= 0 {
 		return frontend.ViewerTimes{}, core.ErrUnauthorized
 	}
-	var (
-		viewer *core.Viewer
-		err    error
-	)
+	actor, err := s.viewerTimesActor(ctx, credential)
+	if err != nil {
+		return frontend.ViewerTimes{}, err
+	}
+	return s.times.Get(ctx, actor, target)
+}
+
+func (s surfaceIdentity) ViewerTimesMany(ctx context.Context, credential string, targets []int64) (map[int64]frontend.ViewerTimes, error) {
+	if s.times == nil {
+		return nil, core.ErrUnauthorized
+	}
+	actor, err := s.viewerTimesActor(ctx, credential)
+	if err != nil {
+		return nil, err
+	}
+	return s.times.GetMany(ctx, actor, targets)
+}
+
+func (s surfaceIdentity) viewerTimesActor(ctx context.Context, credential string) (int64, error) {
+	var viewer *core.Viewer
+	var err error
 	if core.IsAPIKeyCredential(credential) {
 		viewer, _, err = s.ResolveAPIKey(frontend.WithQuietIdentity(ctx), credential)
 	} else {
 		viewer, err = s.Resolve(ctx, credential)
 	}
 	if err != nil {
-		return frontend.ViewerTimes{}, err
+		return 0, err
 	}
 	if viewer == nil {
-		return frontend.ViewerTimes{}, core.ErrUnauthorized
+		return 0, core.ErrUnauthorized
 	}
-	return s.times.Get(ctx, viewer.ID, target)
+	return viewer.ID, nil
 }
 
 // ResolveDevice binds validation to the stored surface and device without writes.

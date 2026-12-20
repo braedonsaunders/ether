@@ -234,6 +234,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 }
 
 type instance struct {
+	detailBursts  frontend.DetailBurstTracker
 	protocol      frontend.Protocol
 	life          context.Context
 	cancel        context.CancelFunc

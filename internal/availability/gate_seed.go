@@ -143,7 +143,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 		admitted += len(open)
 		// Gates commit first. A restart between commits only replays one
 		// batch and sees its previously opened gates.
-		if _, err := s.db.ExecContext(ctx, `INSERT INTO availability_gate_seed(policy,cursor_key,scanned,admitted) VALUES(?,?,?,?)
+		if _, err := s.execPolicyWrite(ctx, policy, `INSERT INTO availability_gate_seed(policy,cursor_key,scanned,admitted) VALUES(?,?,?,?)
  ON CONFLICT(policy) DO UPDATE SET cursor_key=excluded.cursor_key,scanned=excluded.scanned,admitted=excluded.admitted`, policy, int64(cursor), scanned, admitted); err != nil {
 			return false, err
 		}
@@ -151,7 +151,7 @@ func (s *Service) seedGatePolicy(ctx context.Context, input discoverySnapshot) (
 			s.log.Info("availability gate seeding progress", "scanned", scanned, "admitted", admitted, "duration", time.Since(start))
 		}
 	}
-	tx, finish, err := store.BeginJoinedTx(ctx, s.db)
+	tx, finish, err := s.beginPolicyWrite(ctx, policy)
 	if err != nil {
 		return false, err
 	}

@@ -145,7 +145,9 @@ func (s *Service) libraryPageCheckpoint(v *core.User, q core.BrowseQuery) string
 		generation = s.d.BrowseGeneration()
 	}
 	cf := q.Filter
-	cf.MovieGateCutoff, cf.ShowGateCutoff, cf.EpisodeGateCutoff, cf.GateNow, cf.GateRev = cf.MovieGateCutoff/60, cf.ShowGateCutoff/60, cf.EpisodeGateCutoff/60, cf.GateNow/60, 0
+	cf.MovieGateCutoff, cf.ShowGateCutoff, cf.EpisodeGateCutoff, cf.GateNow = cf.MovieGateCutoff/60, cf.ShowGateCutoff/60, cf.EpisodeGateCutoff/60, cf.GateNow/60
+	cf.GateRev = 0
+	cf.SharedGateRevision = ""
 	cf.GateSeedCutoff /= 60
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%+v|%s|%v", v.ID, generation, cf, q.Sort, q.Desc)))
 	return "page|" + hex.EncodeToString(sum[:16]) + "|"
@@ -349,6 +351,7 @@ func applyViewerBrowseFilter(filter core.Filter, v *core.User, ex LibraryPageExc
 	filter.GateNow = ex.Availability.GateNow
 	filter.GateUpcomingMovies = ex.Availability.GateUpcomingMovies
 	filter.GateRev = ex.Availability.GateRev
+	filter.SharedGateRevision = ex.Availability.SharedGateRevision
 	filter.GateSeedCutoff = ex.Availability.GateSeedCutoff
 	filter.HiddenMovieSeq = ex.Availability.HiddenMovieSeq
 	filter.HiddenShowSeq = ex.Availability.HiddenShowSeq
@@ -445,11 +448,11 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 	if len(items) == 0 {
 		return true
 	}
-	if !s.pageStateHolds(ctx, v, items, q) {
-		return false
-	}
-	// The viewer's state was checked for the whole page above.
-	q.Watched, q.Favorite, q.Resumable = nil, nil, false
+	// Check the supplied catalogue projections before reading their state.
+	// The state reader can then use the page's authorization instead of
+	// loading the same titles again to authorize the favorites lookup.
+	check := q
+	check.Watched, check.Favorite, check.Resumable = nil, nil, false
 	vis := withoutSectionCheck(s.d.Visibility)
 	kept := items
 	if !availabilityInSQL {
@@ -464,12 +467,12 @@ func (s *Service) indexedPageHolds(ctx context.Context, v *core.User, items []co
 		if !have[title.Key] || !vis.Playable(ctx, v, &title) {
 			return false
 		}
-		ok, err := s.matchesUserQuery(ctx, v, title, q)
+		ok, err := s.matchesUserQuery(ctx, v, title, check)
 		if err != nil || !ok {
 			return false
 		}
 	}
-	return true
+	return s.pageStateHolds(ctx, v, items, q)
 }
 
 func (s *Service) browseWatchStates(ctx context.Context, v *core.User, titles []core.Title) (map[core.RatingKey]core.WatchStatus, error) {
@@ -513,6 +516,18 @@ func (s *Service) pageStateHolds(ctx context.Context, v *core.User, items []core
 		keys := make([]core.RatingKey, len(items))
 		for i := range items {
 			keys[i] = items[i].Key
+		}
+		if facts, ok := s.d.State.(pageUserData); ok {
+			data, err := facts.PageUserData(ctx, v.ID, keys)
+			if err != nil {
+				return false
+			}
+			for _, key := range keys {
+				if data[key].IsFavorite != *q.Favorite {
+					return false
+				}
+			}
+			return true
 		}
 		favorites, err := s.d.IsFavoriteMany(ctx, v, keys)
 		if err != nil {

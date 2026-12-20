@@ -23,6 +23,8 @@ var ErrDetailPending = core.ErrDetailPending
 // It shares identity with the domain error for errors.Is checks.
 var ErrUnauthorized = core.ErrUnauthorized
 
+var ErrPlexSignInRejected = core.ErrPlexSignInRejected
+
 // ErrNotAvailable means the host has no service for this browse feature.
 // It shares identity with the domain error for errors.Is checks.
 var ErrNotAvailable = core.ErrNotAvailable

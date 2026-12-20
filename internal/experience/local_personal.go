@@ -263,6 +263,23 @@ func (s *Service) pageAndFilterPersonal(ctx context.Context, v *core.User, lib c
 	if s.d.LocalPersonal == nil {
 		return core.Page{Items: []core.Title{}, Total: 0, TotalExact: true}, nil
 	}
+	if core.ExactListingTotal(ctx) {
+		// Personal projections have no catalogue metadata beyond their type,
+		// name, identity and runtime. Constant predicates reject a whole kind.
+		check := q
+		check.Level = ""
+		check.Filter.Query, check.Filter.TitleFilters, check.Filter.ExcludeKeys = "", nil, nil
+		check.Filter.MinRuntime, check.Filter.MaxRuntime, check.Filter.ExcludeRuntimes = 0, 0, nil
+		for _, title := range []core.Title{
+			{Type: core.TypeShow, KindLevel: "folder", MBItemType: "Folder", MediaRole: core.MediaRoleCollection, MediaClass: core.MediaClassVideo},
+			{Type: core.TypeMovie, KindLevel: "video", MBItemType: "Video", MediaRole: core.MediaRoleItem, MediaClass: core.MediaClassVideo},
+		} {
+			if !matchesStaticItemQuery(title, check) {
+				q.ExcludedTypes = append(slices.Clone(q.ExcludedTypes), core.MediaType(title.KindLevel))
+			}
+		}
+		return s.d.LocalPersonal.BrowseFolder(ctx, v, lib, folderKey, q)
+	}
 	needsPostFilter := (q.Watched != nil && (!personalPassThroughSort(q.Sort) || q.AdjacentTo != 0 || q.StartAt != 0)) || q.Favorite != nil ||
 		((q.AdjacentTo != 0 || q.StartAt != 0) && !personalPassThroughSort(q.Sort)) ||
 		(!personalPassThroughSort(q.Sort) && q.Sort != core.SortTitle && q.Sort != core.SortAdded) ||

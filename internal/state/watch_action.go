@@ -27,6 +27,7 @@ type progressWrite struct {
 	state            string
 	timelineState    string
 	at               time.Time
+	membershipSeq    uint64
 	before           *progressWrite
 	origin           Origin
 	skipResume       bool

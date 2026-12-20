@@ -29,6 +29,29 @@ const (
 	Unverified
 )
 
+// Permanent marks a step error that only a change or an owner action can
+// clear: a pick whose identity is unusable, a title missing from the
+// catalogue, a keep that is gone. The job then waits passively, with no
+// deadline (keep.ParkPermanent), until a settings or binding change on its
+// title, a rekey of its hold, a successor job, or the runner's next start.
+func Permanent(err error) error {
+	if err == nil {
+		return nil
+	}
+	return permanentError{err}
+}
+
+type permanentError struct{ err error }
+
+func (e permanentError) Error() string { return e.err.Error() }
+func (e permanentError) Unwrap() error { return e.err }
+
+// IsPermanent reports whether err was marked Permanent.
+func IsPermanent(err error) bool {
+	var p permanentError
+	return errors.As(err, &p)
+}
+
 // Result carries only new verdicts. ResumeRelease is opaque to the runner.
 // Publish receives the latest leased revision after any renewals.
 type Result struct {
@@ -77,6 +100,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 	}
 	local := e.node != "" && j.OwnerNode == e.node
 	live := j.LeaseUntil.After(e.now)
+	j.Park = "" // only resolve parks a job
 	if e.action == restart || e.action == recoverExpired {
 		if !running || live && !(local && e.action == restart) {
 			return j, false
@@ -180,7 +204,7 @@ func resolve(j keep.Job, e event) keep.Job {
 	case Unverified:
 		// Passive wait. A successor or fresh evidence must wake this job.
 		j.Reason = keep.ReasonUnverified
-		j.WaitUntil = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
+		j.WaitUntil, j.Park = keep.Passive, keep.ParkEvidence
 	case AwaitingAdd, Picked:
 		j.Reason = keep.ReasonAwaitingAdd
 		if r.Verdict == Picked {
@@ -201,7 +225,12 @@ func resolve(j keep.Job, e event) keep.Job {
 		}
 		j.WaitingSince = since
 		j.RetryAt = core.SourceRetryAt(r.Err)
-		if j.RetryAt.After(e.now) {
+		if IsPermanent(r.Err) {
+			// No timer can fix this: wait for a change instead of retrying.
+			j.RetryAt, j.WaitUntil, j.Park = time.Time{}, keep.Passive, keep.ParkPermanent
+		} else if j.RetryAt.UnixMilli() > e.now.UnixMilli() {
+			// Compared in the stored unit, so the stored deadline is later
+			// than the write.
 			j.WaitUntil = j.RetryAt
 		} else {
 			j.RetryAt = time.Time{}

@@ -51,11 +51,11 @@ func readKindRebuild(ctx context.Context, q queryer, pluginID, kindKey string) (
 	return raw, err
 }
 
-func queueKindRebuild(ctx context.Context, tx *sql.Tx, pluginID, kindKey, decl string) error {
+func (s *Service) queueKindRebuild(ctx context.Context, tx *sql.Tx, pluginID, kindKey, decl string) error {
 	if _, err := tx.ExecContext(ctx, `INSERT INTO plugin_kind_rebuilds(plugin_id, kind_key, decl) VALUES(?, ?, ?) ON CONFLICT(plugin_id, kind_key) DO UPDATE SET decl = excluded.decl`, pluginID, kindKey, decl); err != nil {
 		return err
 	}
-	return commitCatalogueChange(ctx, tx, true)
+	return commitCatalogueChange(ctx, tx, store.DialectOf(s.db), true)
 }
 
 // rebuildKind runs under the sync lock. Each batch takes the kind lock

@@ -1025,6 +1025,10 @@ func (e *Engine) checkProbes(parent context.Context, postedAt time.Time, plan []
 			out.err = parent.Err()
 			return out
 		case ev := <-events:
+			if errors.Is(ev.err, core.ErrBudgetExhausted) {
+				out.err = ev.err
+				return out
+			}
 			if ev.statDone {
 				// Ids never reported are undecided (a provider errored);
 				// they count as decided-with-error, never as missing.

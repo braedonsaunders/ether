@@ -106,11 +106,12 @@ func (f Frontend) Mount(_ context.Context, host frontend.Host) (frontend.Instanc
 }
 
 type instance struct {
-	host    frontend.Host
-	id      string
-	version string
-	authNow func() time.Time
-	router  *route.Router
+	detailBursts frontend.DetailBurstTracker
+	host         frontend.Host
+	id           string
+	version      string
+	authNow      func() time.Time
+	router       *route.Router
 
 	sectionsMu    sync.Mutex
 	sectionsCache map[string]siloSectionPage

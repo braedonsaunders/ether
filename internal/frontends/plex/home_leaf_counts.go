@@ -4,116 +4,80 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 )
 
 type homeLeafOrderKey struct{}
 
-func (s *Server) homeOwnedEpisodes(ctx context.Context, pr *Request, shows []frontend.RatingKey) (map[frontend.RatingKey][]frontend.Title, error) {
-	if reader, ok := s.exp().(frontend.OwnedEpisodePageReader); ok {
-		return reader.OwnedEpisodesPage(ctx, pr.User, shows)
-	}
-	return nil, nil
-}
-
 func (s *Server) applyHomeLeafCounts(ctx context.Context, pr *Request, items []model.Metadata, titles []frontend.Title) bool {
-	reader, ok := s.catalog().(frontend.HomeGroupEpisodeCatalog)
+	reader, ok := s.catalog().(frontend.AiredEpisodeTallyReader)
 	if !ok {
 		return false
 	}
 	order, _ := ctx.Value(homeLeafOrderKey{}).(episodeOrderView)
+	var shows []frontend.RatingKey
 	seen := make(map[frontend.RatingKey]bool)
-	var shows, canonical []frontend.RatingKey
-	var candidates []frontend.Title
 	for _, title := range titles {
 		show := titleShow(&title)
-		if show == 0 || seen[show] {
+		if (title.Type != frontend.TypeShow && title.Type != frontend.TypeSeason) || show == 0 || seen[show] || order.grouped[show] || s.isExpKindKey(title.Key) {
 			continue
 		}
 		seen[show] = true
 		shows = append(shows, show)
 	}
-	owned, err := s.homeOwnedEpisodes(ctx, pr, shows)
-	if err != nil {
-		return true
-	}
-	for _, show := range shows {
-		if episodes, found := owned[show]; found {
-			candidates = append(candidates, episodes...)
-		} else if order.grouped[show] {
-			candidates = append(candidates, order.homeGroups[show].Episodes...)
+	_, owned := ownedLibrarySource(ctx)
+	var canonical map[frontend.RatingKey]frontend.AiredEpisodeTally
+	if len(shows) > 0 {
+		var err error
+		source, owned := ownedLibrarySource(ctx)
+		if scoped, ok := reader.(frontend.OwnedHomeEpisodeTallies); owned && ok {
+			canonical, err = scoped.HomeOwnedEpisodeTallies(ctx, source, pr.User.ID, shows)
 		} else {
-			canonical = append(canonical, show)
+			canonical, err = reader.AiredEpisodeTallies(ctx, pr.User.ID, shows, s.now(), nil)
 		}
-	}
-	if len(canonical) > 0 {
-		episodes, err := reader.HomeGroupEpisodes(ctx, canonical)
 		if err != nil {
+			responseexpiry.Note(ctx, s.now())
+			s.log.WarnContext(ctx, "read Home episode counts", "err", err)
 			return true
 		}
-		for _, show := range canonical {
-			candidates = append(candidates, episodes[show]...)
-		}
-	}
-	// Admission and watch state read the whole episode set, including viewers
-	// with inherited series ratings or discoverability rules.
-	ctx = s.withSeriesRows(ctx, pr.User, candidates)
-	visible := s.visibleTitles(ctx, pr.User, candidates)
-	states := s.stateFor(ctx, pr, visible)
-	type seasonKey struct {
-		show   frontend.RatingKey
-		number int
-	}
-	byShow := make(map[frontend.RatingKey]seasonLeafCount)
-	bySeason := make(map[seasonKey]seasonLeafCount)
-	regularSeasons := make(map[frontend.RatingKey]int)
-	for _, ep := range visible {
-		show := titleShow(&ep)
-		watched := states[ep.Key].ViewCount > 0
-		if ep.Season > 0 {
-			count := byShow[show]
-			count.aired++
-			if watched {
-				count.played++
-			}
-			byShow[show] = count
-		}
-		number := ep.Season
-		if _, found := owned[show]; !found {
-			if pos, ok := order.homeGroups[show].Positions[ep.Key]; ok {
-				number = pos.Season
-			}
-		}
-		key := seasonKey{show, number}
-		count := bySeason[key]
-		if number > 0 && count.aired == 0 {
-			regularSeasons[show]++
-		}
-		count.aired++
-		if watched {
-			count.played++
-		}
-		bySeason[key] = count
 	}
 	byKey := make(map[string]*model.Metadata, len(items))
 	for i := range items {
 		byKey[items[i].RatingKey] = &items[i]
 	}
 	for _, title := range titles {
-		item := byKey[title.Key.String()]
-		if item == nil {
+		md := byKey[title.Key.String()]
+		show := titleShow(&title)
+		var seasons map[int]frontend.EpisodeTally
+		if group, ok := order.homeGroups[show]; ok && order.grouped[show] {
+			seasons = group.Counts
+		} else {
+			seasons = canonical[show].Seasons
+		}
+		if md == nil || len(seasons) == 0 && !owned {
 			continue
 		}
-		show := titleShow(&title)
-		count := byShow[show]
-		if title.Type == frontend.TypeSeason {
-			count = bySeason[seasonKey{show, title.Season}]
+		count := frontend.EpisodeTally{}
+		switch title.Type {
+		case frontend.TypeSeason:
+			count = seasons[title.Season]
+		case frontend.TypeShow:
+			var children int
+			for season, tally := range seasons {
+				if season > 0 {
+					children++
+					count.Aired += tally.Aired
+					count.Played += tally.Played
+				}
+			}
+			if owned {
+				md.ChildCount = model.Ptr(children)
+			}
+		default:
+			continue
 		}
-		if _, found := owned[show]; title.Type == frontend.TypeShow && found {
-			item.LeafCount, item.ViewedLeafCount, item.ChildCount = model.Ptr(count.aired), model.Ptr(count.played), model.Ptr(regularSeasons[show])
-		} else if count.aired > 0 {
-			item.LeafCount, item.ViewedLeafCount = model.Ptr(count.aired), model.Ptr(count.played)
-		}
+		md.LeafCount, md.ViewedLeafCount = model.Ptr(count.Aired), model.Ptr(count.Played)
 	}
 	return true
 }

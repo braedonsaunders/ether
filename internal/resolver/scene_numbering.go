@@ -128,7 +128,7 @@ func (s *Service) searchNumbered(ctx context.Context, req *core.SearchRequest, f
 		results, cached = append(results, novelReleases(results, extra)...), cached && extraCached
 	}
 	if err != nil || ctx.Err() != nil || req.Type != core.TypeEpisode || req.ReleaseNumberingKnown ||
-		core.SpeculativeIndexerWork(ctx) || core.IsBackgroundCheck(ctx) {
+		core.SpeculativeIndexerWork(ctx) && !core.CompleteDetailSearch(ctx) || core.IsBackgroundCheck(ctx) {
 		return results, cached, err
 	}
 	for _, r := range results {

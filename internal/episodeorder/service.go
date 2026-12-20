@@ -620,6 +620,12 @@ type layout struct {
 	positions  map[core.RatingKey]position
 	seasons    []core.Title
 	preference Preference
+	partial    bool
+}
+
+type episodeSnapshot struct {
+	items   []core.Title
+	partial bool
 }
 
 func userID(u *core.User) int64 {
@@ -663,7 +669,7 @@ func (s *Service) layout(ctx context.Context, u *core.User, k core.RatingKey) (*
 	l, _, err := s.layoutWithPref(ctx, u, k, nil)
 	return l, err
 }
-func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey, loadEpisodes func() ([]core.Title, error)) (*layout, Preference, error) {
+func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.RatingKey, loadEpisodes func() (episodeSnapshot, error)) (*layout, Preference, error) {
 	if k.Allocated() || !s.groupsConfigured() {
 		return nil, Preference{Specials: "last"}, nil
 	}
@@ -676,10 +682,9 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	cached, ok := s.cache[cacheKey]
 	generation := s.generation
 	s.mu.Unlock()
-	// A browse may have built a group from a partial episode mirror. An
-	// explicit show page must load the episodes before reusing that layout.
 	local := core.LocalResponse(ctx)
-	if ctx.Value(homeOrderReadKey{}) == nil && ok && time.Now().Before(cached.expires) && (!cached.local || local || !core.ColdDetail(ctx, show)) {
+	if ctx.Value(homeOrderReadKey{}) == nil && ok && cached.value != nil && !cached.value.partial &&
+		time.Now().Before(cached.expires) && (!cached.local || local || !core.ColdDetail(ctx, show)) {
 		st, err := s.overlayShow(ctx, show)
 		if err != nil && store.CatalogueRead(ctx) &&
 			(errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
@@ -712,11 +717,12 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 	if loadEpisodes == nil {
 		loadEpisodes = s.episodeLoader(ctx, show)
 	}
-	eps, e := loadEpisodes()
+	snapshot, e := loadEpisodes()
 	if e != nil {
 		return nil, p, e
 	}
-	out := &layout{positions: map[core.RatingKey]position{}, preference: p}
+	eps := snapshot.items
+	out := &layout{positions: map[core.RatingKey]position{}, preference: p, partial: snapshot.partial}
 	byKey := map[core.RatingKey]core.Title{}
 	byID := map[int64]core.Title{}
 	for _, ep := range eps {
@@ -790,7 +796,7 @@ func (s *Service) layoutWithPref(ctx context.Context, u *core.User, k core.Ratin
 		}
 	}
 	s.mu.Lock()
-	if s.generation == generation && len(out.seasons) != 0 && ctx.Value(homeOrderReadKey{}) == nil {
+	if s.generation == generation && len(out.seasons) != 0 && ctx.Value(homeOrderReadKey{}) == nil && !out.partial {
 		if len(s.cache) > 64 {
 			s.cache = map[string]cachedLayout{}
 		}
@@ -854,12 +860,18 @@ func (s *Service) CachedVirtualSeason(ctx context.Context, u *core.User, k core.
 
 // The cold layout and its caller can share one read. A warm layout only
 // supplies coordinates and season summaries, never cached episode titles.
-func (s *Service) episodeLoader(ctx context.Context, show core.RatingKey) func() ([]core.Title, error) {
-	return sync.OnceValues(func() ([]core.Title, error) {
-		if titles, found := reqmemo.Lookup[[]core.Title](ctx, s.groupEpisodesMemoKey(show)); found {
-			return slices.Clone(titles), nil
+func (s *Service) episodeLoader(ctx context.Context, show core.RatingKey) func() (episodeSnapshot, error) {
+	return sync.OnceValues(func() (episodeSnapshot, error) {
+		if !core.CompleteEpisodeList(ctx, show) && !core.ColdDetail(ctx, show) {
+			if titles, found := reqmemo.Lookup[[]core.Title](ctx, s.groupEpisodesMemoKey(show)); found {
+				// A batch preload supplies stored rows without checking publication.
+				core.ReportPendingEpisodeList(ctx, show)
+				return episodeSnapshot{items: slices.Clone(titles), partial: true}, nil
+			}
 		}
-		return s.catalog.Grandchildren(ctx, show)
+		readCtx, pending := core.TrackEpisodeList(ctx, show)
+		items, err := s.catalog.Grandchildren(readCtx, show)
+		return episodeSnapshot{items: items, partial: pending()}, err
 	})
 }
 
@@ -888,7 +900,7 @@ func (s *Service) Children(ctx context.Context, u *core.User, k core.RatingKey) 
 		return nil, err
 	}
 	var children []core.Title
-	for _, ep := range items {
+	for _, ep := range items.items {
 		if pos, ok := l.positions[ep.Key]; ok && pos.season == k.Season() {
 			children = append(children, ep)
 		}
@@ -953,7 +965,9 @@ func (s *Service) HomeGroups(ctx context.Context, u *core.User, shows []core.Rat
 	}
 	for _, show := range missing {
 		items := episodes[show]
-		l, pref, err := s.layoutWithPref(ctx, u, show, func() ([]core.Title, error) { return items, nil })
+		l, pref, err := s.layoutWithPref(ctx, u, show, func() (episodeSnapshot, error) {
+			return episodeSnapshot{items: items, partial: true}, nil
+		})
 		if err != nil {
 			continue
 		}
@@ -983,7 +997,7 @@ func (s *Service) Grandchildren(ctx context.Context, u *core.User, k core.Rating
 	if err != nil {
 		return nil, err
 	}
-	return orderTitles(pref, items, l.episodePositions()), nil
+	return orderTitles(pref, items.items, l.episodePositions()), nil
 }
 
 // OrderStoredGrandchildren presents only the canonical episodes supplied by the caller.

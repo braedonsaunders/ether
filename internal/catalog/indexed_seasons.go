@@ -1,7 +1,7 @@
 package catalog
 
 import (
-	"context"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -10,28 +10,52 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// CanIndexSeasonFilter reports whether stored season coordinates and SQL text
-// comparisons can reproduce the policy used on projected titles.
-func (c *Catalog) CanIndexSeasonFilter(ctx context.Context, policy *core.IndexedSeasonFilter) (bool, error) {
-	if store.DialectOf(c.db) == store.Postgres {
-		// PostgreSQL LOWER depends on the database collation. Title rules
-		// require Go's Unicode lowercase mapping in every locale.
-		for _, lib := range policy.Libraries {
-			for _, group := range lib.Rules {
-				for _, rule := range group.Rules {
-					if rule.Field == core.RuleFieldSeasonTitle {
-						return false, nil
-					}
-				}
-			}
+// indexedSeasonCoordinates selects the same show override and first matching
+// library default as readShowOrders. The coordinate join is a key lookup
+// inside the count/page predicate and never hydrates a child title.
+func (c *Catalog) indexedSeasonCoordinates(alias string, choices []core.IndexedEpisodeOrderChoice) (string, []any, error) {
+	show := alias + ".show_key"
+	if alias == "e" {
+		show = "COALESCE(NULLIF(e.show_key,0),CASE WHEN e.key>=4000000000000000 AND e.key<5000000000000000 THEN 2000000000000000+(e.key-4000000000000000)/10000000 END)"
+	}
+	options := []string{
+		"SELECT 0 AS priority, 'manual' AS provider, 'aired' AS order_kind, CAST(0 AS BIGINT) AS library_id FROM catalog_titles t WHERE t.key=" + show + " AND t.manual_type='show'",
+		"SELECT 1, provider, order_kind, -1 FROM catalog_episode_order WHERE show_key=" + show,
+	}
+	var args []any
+	for i, choice := range choices {
+		order := choice.Order
+		if order.Source == "" {
+			order = tmdbAired
 		}
+		where, bind, err := c.browseWhereForCandidates(membershipFilter(choice.Membership), true, browseAllTiers, c.config(), c.now().Unix(), false, true)
+		if err != nil {
+			return "", nil, err
+		}
+		options = append(options, fmt.Sprintf("SELECT %d, CAST(? AS TEXT), CAST(? AS TEXT), CAST(? AS BIGINT) FROM catalog_titles t WHERE t.key=%s AND (%s)", i+2, show, where))
+		args = append(args, order.Source, order.Kind, choice.LibraryID)
+		args = append(args, bind...)
 	}
-	if !c.canProjectAlternateOrders() {
-		return true, nil
+	options = append(options, fmt.Sprintf("SELECT %d, 'tmdb', 'aired', 0", len(choices)+2))
+	with := "WITH selected_order AS (SELECT * FROM (" + strings.Join(options, " UNION ALL ") + ") AS orders ORDER BY priority LIMIT 1)," +
+		" projected_order AS (SELECT t.key AS show_key,t.tmdb_id,CASE WHEN o.library_id>=0 AND o.provider='tmdb' AND o.order_kind='aired' AND t.tmdb_id=0 AND t.tvdb>0" +
+		" AND (t.key>=2900000000000000 OR o.library_id=0) THEN 'tvdb' ELSE o.provider END AS provider,o.order_kind" +
+		" FROM selected_order o LEFT JOIN catalog_titles t ON t.key=" + show + "),"
+	layout := "(o.provider<>'tmdb' OR o.order_kind<>'aired' OR o.show_key>=2900000000000000)"
+	byOrder := func(row string) string {
+		return row + ".show_key=o.show_key AND " + row + ".provider=o.provider AND " + row + ".order_kind=o.order_kind"
 	}
-	var hasLayouts bool
-	err := store.ScanRead(ctx, c.metadataReader(ctx), `SELECT EXISTS(SELECT 1 FROM catalog_order_seasons)`, nil, &hasLayouts)
-	return !hasLayouts, err
+	if alias == "s" {
+		return with + " coordinates AS (SELECT COALESCE(m.season,s.season) AS season_number,0 AS episode_number,COALESCE(m.title,s.title) AS season_name" +
+			" FROM projected_order o LEFT JOIN catalog_order_seasons m ON " + byOrder("m") + " AND m.season_key=s.key AND " + layout + ") ", args, nil
+	}
+	return with + " coordinates AS (SELECT COALESCE(m.season,e.season) AS season_number,COALESCE(m.episode,e.episode) AS episode_number,COALESCE(n.title,e.season_title) AS season_name" +
+		" FROM projected_order o LEFT JOIN catalog_order_episodes m ON " + byOrder("m") + " AND m.episode_key=e.key AND " + layout +
+		" LEFT JOIN catalog_order_seasons n ON " + byOrder("n") + " AND n.season=COALESCE(m.season," +
+		// A canonical special that does not occur in the selected provider
+		// order retains season zero and uses that order's special title.
+		"CASE WHEN o.provider<>'tmdb' AND o.tmdb_id>0 AND o.show_key<2900000000000000 AND e.season=0" +
+		" AND e.key>=4000000000000000+o.tmdb_id*10000000 AND e.key<4000000000010000+o.tmdb_id*10000000 THEN 0 END)) ", args, nil
 }
 
 func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeasonFilter) (string, []any, error) {
@@ -42,6 +66,37 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 	number, name := alias+".season", alias+".season_title"
 	if alias == "s" {
 		name = alias + ".title"
+	}
+	var projection string
+	var positionArgs []any
+	wrap := func(predicate string, args []any) (string, []any, error) {
+		var conditions []string
+		if predicate != "" {
+			conditions = append(conditions, predicate)
+		}
+		if policy.SearchNumber != nil {
+			conditions = append(conditions, number+"=?")
+			args = append(args, *policy.SearchNumber)
+		}
+		if policy.RegularOnly && alias == "e" {
+			conditions = append(conditions, number+"<>0")
+		}
+		if len(conditions) == 0 {
+			return "", nil, nil
+		}
+		predicate = strings.Join(conditions, " AND ")
+		if projection != "" {
+			return "(" + projection + "SELECT " + predicate + " FROM coordinates)", append(positionArgs, args...), nil
+		}
+		return predicate, args, nil
+	}
+	if c.canProjectAlternateOrders() {
+		var err error
+		projection, positionArgs, err = c.indexedSeasonCoordinates(alias, policy.OrderChoices)
+		if err != nil {
+			return "", nil, err
+		}
+		number, name = "season_number", "season_name"
 	}
 	// The whitespace set is Go's strings.TrimSpace. Retain a stored name
 	// containing only whitespace as empty, rather than substituting a name.
@@ -55,8 +110,9 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 	folded := "unicode_lower(" + name + ")"
 	specialName := "REPLACE(" + folded + ",'ſ','s')"
 	if dialect == store.Postgres {
-		// Unicode simple case folding for the literal word “Specials”.
-		specialName = "TRANSLATE(" + name + ",'SPECIALſ','specials')"
+		folded = `(ether_search_lower(` + name + `) COLLATE "C")`
+		// Match Go EqualFold's long-s spelling of the literal Specials.
+		specialName = "REPLACE(" + folded + ",'ſ','s')"
 	}
 	special := "(" + number + "=0 OR " + specialName + "='specials'"
 	if alias == "e" {
@@ -66,9 +122,9 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 
 	if len(policy.Libraries) == 0 {
 		if policy.ShowSpecials {
-			return "", nil, nil
+			return wrap("", nil)
 		}
-		return "NOT " + special, nil, nil
+		return wrap("NOT "+special, nil)
 	}
 
 	// The numerically smallest applicable decision wins.
@@ -113,13 +169,16 @@ func (c *Catalog) indexedSeasonCondition(alias string, policy *core.IndexedSeaso
 	// Hide decisions always reject the row. Switches only affect specials.
 	predicate := "(SELECT MIN(decision) FROM (" + strings.Join(decisions, " UNION ALL ") + ") AS season_decisions)"
 	if !switchCanHide {
-		return predicate + "<>" + hideRule, args, nil
+		return wrap(predicate+"<>"+hideRule, args)
 	}
-	return predicate + " NOT IN (" + hideRule + ", CASE WHEN " + special + " THEN " + customOff + " ELSE -1 END, CASE WHEN " + special + " THEN " + defaultOff + " ELSE -1 END)", args, nil
+	return wrap(predicate+" NOT IN ("+hideRule+", CASE WHEN "+special+" THEN "+customOff+" ELSE -1 END, CASE WHEN "+special+" THEN "+defaultOff+" ELSE -1 END)", args)
 }
 
 func indexedSeasonMembershipUncacheable(policy *core.IndexedSeasonFilter) bool {
 	if policy != nil {
+		if len(policy.OrderChoices) > 0 {
+			return true
+		}
 		for _, lib := range policy.Libraries {
 			if lib.Membership != nil {
 				return true

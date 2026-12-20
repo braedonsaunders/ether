@@ -9,6 +9,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -43,6 +44,13 @@ func (a *App) refreshLibraryPolicies(ctx context.Context) error {
 	if a.db != nil {
 		if err := a.publishPolicyConfig(); err != nil && a.log != nil {
 			a.log.Error("libraries: publish policy config", "err", err)
+		}
+	}
+	if a.pluginsRT != nil && a.users != nil {
+		if viewers, err := a.users.Users(ctx); err == nil {
+			for _, viewer := range viewers {
+				a.publishViewerPluginShelfAdmission(ctx, viewer.ID)
+			}
 		}
 	}
 	a.publishDashboard()
@@ -107,8 +115,17 @@ func (a *App) buildCatalogue(ctx context.Context, cfg config.Config) error {
 	if a.catalog, err = catalog.New(a.db, a.tmdb, cfg.Catalog, log.With("component", "catalog"), opts...); err != nil {
 		return fmt.Errorf("catalog: %w", err)
 	}
+	if a.opts.front != nil {
+		// A server refreshes no metadata before it listens; nowListening
+		// lifts the hold. Reads meanwhile are served from what is stored.
+		a.catalog.HoldHydration()
+	}
 
-	a.closers = append(a.closers, a.catalog.FollowTallyChanges(a.clusterNode()))
+	if pg, ok := a.cluster.(*cluster.Postgres); ok {
+		a.closers = append(a.closers, a.catalog.FollowCatalogueChanges(pg, pg.BusConnected))
+	} else if store.DialectOf(a.db) == store.Postgres {
+		a.closers = append(a.closers, a.catalog.FollowCatalogueChanges(nil, nil))
+	}
 	var stopJobs context.CancelFunc
 	a.catalogJobs, stopJobs = context.WithCancel(context.WithoutCancel(ctx))
 	a.closers = append(a.closers, a.shutdownCloser("media catalogue", "catalogue", func() {

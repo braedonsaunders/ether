@@ -598,6 +598,9 @@ func (p streamURLPolicy) authorizeURL(ctx context.Context, u *url.URL) (context.
 		return u.Scheme == "https" && p.allowCDN != nil && p.allowCDN(ctx, u.Hostname())
 	})
 	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return ctx, false, err
+		}
 		var blocked interface{ BlockedHost() string }
 		detail := Diagnose("stream_destination", errStreamDestination)
 		if errors.As(err, &blocked) {

@@ -141,7 +141,7 @@ func (s *Service) evidenceSources(ctx context.Context, movies []core.Title) map[
 	}
 	names := map[string]string{}
 	if s.d.Feeds != nil {
-		for _, f := range s.d.Feeds.FeedSources() {
+		for _, f := range s.feedSources() {
 			names[f.ID] = f.Name
 		}
 	}

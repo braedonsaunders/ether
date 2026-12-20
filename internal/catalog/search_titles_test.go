@@ -445,3 +445,35 @@ func TestSearchLocalBrowseUsesStoredSourceMembership(t *testing.T) {
 		t.Fatalf("local source search = %+v, %v", page, err)
 	}
 }
+
+func TestShortLiteralMigrationRepairsPendingTitles(t *testing.T) {
+	ctx := t.Context()
+	c := newChunkTestCatalog(t)
+	if store.DialectOf(c.db) != store.SQLite {
+		t.Skip("SQLite short literal FTS")
+	}
+	title := core.Title{Key: core.MovieKey(23), Type: core.TypeMovie, Title: "Before"}
+	if err := c.upsert(ctx, title, upsertOpts{}); err != nil {
+		t.Fatal(err)
+	}
+	// Plain SQL uses the pending fallback. The upgrade materializes it
+	// without requiring a catalogue worker or a search request.
+	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_titles SET title='After' WHERE key=?`, int64(title.Key)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `DELETE FROM schema_migrations WHERE component='catalog_short_literal' AND version=4`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx, c.db); err != nil {
+		t.Fatal(err)
+	}
+	var indexed, pending int
+	if err := c.db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM catalog_title_short_fts WHERE catalog_title_short_fts MATCH ?),
+		(SELECT COUNT(*) FROM catalog_title_short_pending)`, literalSearchKey("After")).Scan(&indexed, &pending); err != nil {
+		t.Fatal(err)
+	}
+	if indexed != 1 || pending != 0 {
+		t.Fatalf("indexed=%d pending=%d, want 1 and 0", indexed, pending)
+	}
+}

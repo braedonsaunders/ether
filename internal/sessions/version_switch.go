@@ -148,11 +148,12 @@ func (b *Broker) SwitchVersion(ctx context.Context, a frontend.SessionAccess, se
 	opts := s.versionAdmission.opts
 	opts.AudioStream, opts.SubtitleStream = -1, -1
 	planReq := frontend.PlanRequest{
-		Protocol: s.public.Protocol,
-		Viewer:   viewer,
-		Device:   s.public.Device,
-		Item:     s.public.Item,
-		Caps:     caps,
+		Protocol:          s.public.Protocol,
+		Viewer:            viewer,
+		Device:            s.public.Device,
+		Item:              s.public.Item,
+		Caps:              caps,
+		VelaClientOpening: s.public.Protocol == "vela" && opts.DirectStream,
 		Intent: frontend.PlayIntent{
 			Options:          opts,
 			Position:         position,

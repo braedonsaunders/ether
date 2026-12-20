@@ -2,9 +2,15 @@ package playback
 
 import (
 	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/releasehealth"
 )
 
 // A Plex client keeps the variant Part id of the version it was shown and
@@ -26,16 +32,53 @@ const (
 )
 
 type stalePreference struct {
-	at     time.Time
-	ttl    time.Duration
-	title  *core.Title
-	played string
-	reason string
+	at               time.Time
+	ttl              time.Duration
+	title            *core.Title
+	played           string
+	reason           string
+	release          core.Release
+	transientAttempt bool
 }
 
 type stalePreferKey struct {
 	key     core.RatingKey
 	release string
+}
+
+// staleContentRelease extracts exact payload/content identity keys from res
+// while omitting Name, so SameReleaseContent skips identical NZB/payload
+// mirrors across indexers without blocking an independent healthy repost that
+// shares the same scene release name.
+func staleContentRelease(res *core.Resolution) core.Release {
+	if res == nil {
+		return core.Release{}
+	}
+	rel := core.Release{
+		ID:         res.Release.ID,
+		ContentID:  res.Release.EffectiveContentID(),
+		InfoHash:   res.Release.InfoHash,
+		SourceHash: res.Release.SourceHash,
+		StreamURL:  res.Release.StreamURL,
+		GUID:       res.Release.GUID,
+		Indexer:    res.Release.Indexer,
+	}
+	if len(res.NZB) > 0 {
+		if rel.SourceHash == "" {
+			rel.SourceHash = fmt.Sprintf("%x", sha256.Sum256(res.NZB))
+		}
+		if rel.ContentID == "" {
+			if cid := nzb.ContentID(res.NZB); cid != "" {
+				rel.ContentID = cid
+			}
+		}
+	}
+	return rel
+}
+
+func excludedResolution(exclusions core.ReleaseExclusions, res *core.Resolution) bool {
+	return exclusions.Match(res.Release) != core.ReleaseNotExcluded ||
+		exclusions.HasContent() && exclusions.MatchesContent(staleContentRelease(res))
 }
 
 // preferenceStaleLocked reports a picked concrete release that recently fell
@@ -62,6 +105,19 @@ func (m *Manager) preferenceStaleLocked(key core.RatingKey, release string, now 
 	return true
 }
 
+// pickedPreferenceStaleLocked is preferenceStaleLocked for the prepare latch
+// that converts a viewer's non-exact pick into the automatic choice. Entries
+// recorded from transient attempt failures (an Auto press or a tap prewarm
+// the viewer never picked) must never latch a pick the viewer made: transient
+// memory only steers automatic choices through the exclusion lists. The
+// caller holds m.mu.
+func (m *Manager) pickedPreferenceStaleLocked(key core.RatingKey, release string, now time.Time) bool {
+	if entry, ok := m.stalePrefers[stalePreferKey{key, release}]; ok && entry.transientAttempt && now.Sub(entry.at) < entry.ttl {
+		return false
+	}
+	return m.preferenceStaleLocked(key, release, now)
+}
+
 // isReleaseStale reports whether a concrete release for key is inside the
 // stale-pick window.
 func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {
@@ -73,14 +129,30 @@ func (m *Manager) isReleaseStale(key core.RatingKey, release string) bool {
 	return m.preferenceStaleLocked(key, release, m.now())
 }
 
-// staleReleasesLocked returns concrete release IDs for key that failed within
-// their cooldown so a repeat pick of a menu slot skips them and moves on to the
-// next copy. The caller holds m.mu.
-func (m *Manager) staleReleasesLocked(key core.RatingKey, now time.Time) []string {
-	if len(m.stalePrefers) == 0 {
-		return nil
+// preparedSourceCoolingDownLocked applies the same cooldowns to a warm or
+// saved source as discovery does. A slot selects a tier, not a concrete copy:
+// recovery can cool down one copy without changing the viewer's selected tier.
+func (m *Manager) preparedSourceCoolingDownLocked(key core.RatingKey, selector string, res *core.Resolution, now time.Time) bool {
+	if res == nil || (!isAutoVersionSelector(selector) && !core.IsExplicitVersionSlotSelector(selector)) {
+		return false
 	}
-	var out []string
+	ids, _, rels := m.staleExclusionsLocked(key, selector, "", now)
+	return excludedResolution((core.ResolveRequest{Exclude: ids, ExcludeReleases: rels}).ReleaseExclusions(), res)
+}
+
+func (m *Manager) preparedSourceCoolingDown(key core.RatingKey, selector string, res *core.Resolution) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.preparedSourceCoolingDownLocked(key, selector, res, m.now())
+}
+
+// staleExclusionsLocked returns active cooldown IDs for the selector, the
+// subset from transient startup attempts, and the startup payload identities.
+// The caller holds m.mu.
+func (m *Manager) staleExclusionsLocked(key core.RatingKey, selector, ownerPreference string, now time.Time) (ids, transientIDs []string, releases []core.Release) {
+	if len(m.stalePrefers) == 0 {
+		return nil, nil, nil
+	}
 	for k, entry := range m.stalePrefers {
 		if k.key != key || k.release == "" || core.IsExplicitVersionSlotSelector(k.release) {
 			continue
@@ -96,9 +168,62 @@ func (m *Manager) staleReleasesLocked(key core.RatingKey, now time.Time) []strin
 			}
 			continue
 		}
-		out = append(out, k.release)
+		// In particular, do not send a transient content exclusion for a
+		// picked slot: another ID may turn out to be its exact NZB mirror.
+		if k.release == ownerPreference || k.release == selector ||
+			entry.transientAttempt && !isAutoVersionSelector(selector) {
+			continue
+		}
+		ids = append(ids, k.release)
+		if entry.transientAttempt {
+			transientIDs = append(transientIDs, k.release)
+			if entry.release.ID != "" {
+				releases = append(releases, entry.release)
+			}
+		}
 	}
-	return out
+	return ids, transientIDs, releases
+}
+
+// sourceSelectionExclusions builds one exclusion snapshot for discovery and
+// direct alternate opens. The second snapshot drops only startup memory:
+// already-tried copies, previous slot failures, and a prepared delivery
+// fallback remain excluded.
+func (m *Manager) sourceSelectionExclusions(req core.ResolveRequest, key core.RatingKey, ownerPreference string) (withMemory, withoutTransient core.ResolveRequest, transient bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	req.Exclude = slices.Clone(req.Exclude)
+	for id := range m.openFailures[key] {
+		if id != ownerPreference && !slices.Contains(req.Exclude, id) {
+			req.Exclude = append(req.Exclude, id)
+		}
+	}
+	withoutTransient = req
+	if req.PreferredOnly {
+		return req, withoutTransient, false
+	}
+	ids, transientIDs, content := m.staleExclusionsLocked(key, req.Prefer, ownerPreference, m.now())
+	for _, id := range ids {
+		if slices.Contains(req.Exclude, id) {
+			continue
+		}
+		req.Exclude = append(req.Exclude, id)
+		if slices.Contains(transientIDs, id) {
+			transient = true
+		} else {
+			withoutTransient.Exclude = append(slices.Clip(withoutTransient.Exclude), id)
+		}
+	}
+	req.ExcludeReleases = append(slices.Clone(req.ExcludeReleases), content...)
+	return req, withoutTransient, transient || len(content) > 0
+}
+
+// A cancelable child (such as a race against a warm open) can report Canceled
+// when the underlying startup clock expires. Its cause preserves the event.
+func playbackAttemptTimedOut(ctx context.Context) bool {
+	return errors.Is(ctx.Err(), context.DeadlineExceeded) ||
+		errors.Is(context.Cause(ctx), core.ErrPlaybackSourceTimeout) ||
+		errors.Is(context.Cause(ctx), context.DeadlineExceeded)
 }
 
 // noteStaleRelease records a single concrete release failure for stalePreferTTL
@@ -108,6 +233,10 @@ func (m *Manager) noteStaleRelease(key core.RatingKey, release string, title *co
 }
 
 func (m *Manager) noteStaleReleaseFor(key core.RatingKey, release string, title *core.Title, played, reason string, ttl time.Duration) (stalePreference, bool) {
+	return m.noteStaleReleaseDetails(key, release, core.Release{}, title, played, reason, ttl, false)
+}
+
+func (m *Manager) noteStaleReleaseDetails(key core.RatingKey, release string, content core.Release, title *core.Title, played, reason string, ttl time.Duration, transientAttempt bool) (stalePreference, bool) {
 	if release == "" || core.IsExplicitVersionSlotSelector(release) {
 		return stalePreference{}, false
 	}
@@ -115,8 +244,13 @@ func (m *Manager) noteStaleReleaseFor(key core.RatingKey, release string, title 
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := stalePreferKey{key, release}
-	if old, ok := m.stalePrefers[k]; ok && old.at.Add(old.ttl).After(now.Add(ttl)) {
-		return old, true
+	if old, ok := m.stalePrefers[k]; ok && now.Sub(old.at) < old.ttl {
+		// An Auto timeout must not turn a slot recovery cooldown into a
+		// hint a slot can ignore. A new recovery can supersede an Auto hint.
+		if !old.transientAttempt && transientAttempt ||
+			old.transientAttempt == transientAttempt && old.at.Add(old.ttl).After(now.Add(ttl)) {
+			return old, true
+		}
 	}
 	if m.stalePrefers == nil {
 		m.stalePrefers = map[stalePreferKey]stalePreference{}
@@ -136,9 +270,69 @@ func (m *Manager) noteStaleReleaseFor(key core.RatingKey, release string, title 
 			delete(m.stalePrefers, oldest)
 		}
 	}
-	entry := stalePreference{at: now, ttl: ttl, title: title, played: played, reason: reason}
+	entry := stalePreference{
+		at:               now,
+		ttl:              ttl,
+		title:            title,
+		played:           played,
+		reason:           reason,
+		release:          content,
+		transientAttempt: transientAttempt,
+	}
 	m.stalePrefers[k] = entry
 	return entry, true
+}
+
+func shouldRememberTransientOpenFailure(err error, fromResume bool) bool {
+	if err == nil || permanentSourceFailure(err) {
+		return false
+	}
+	if errors.Is(err, core.ErrPlaybackSourceTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	// A saved source can fail quickly on resume. Try the next candidate
+	// for this play; only an actual timeout should carry to future Auto starts.
+	if fromResume || !core.SourceRetryAt(err).IsZero() {
+		return false
+	}
+	var mismatch *runtimeMismatchError
+	if errors.As(err, &mismatch) || isPlaybackFileFailure(err) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, core.ErrLocalRootOffline) ||
+		errors.Is(err, releasehealth.ErrBlocked) ||
+		errors.Is(err, core.ErrVersionUnavailable) ||
+		errors.Is(err, core.ErrReleaseIdentity) ||
+		errors.Is(err, core.ErrNotCached) ||
+		errors.Is(err, core.ErrStreamLimit) ||
+		errors.Is(err, core.ErrPreparing) ||
+		errors.Is(err, core.ErrDownloadQueued) ||
+		errors.Is(err, core.ErrDownloadLimit) ||
+		errors.Is(err, core.ErrDownloadRefused) ||
+		transientDatabaseOpen(err) {
+		return false
+	}
+	return true
+}
+
+// noteTransientAttemptFailure remembers a candidate whose playback open or
+// probe failed transiently or consumed the attempt until its deadline, using
+// the short in-memory slowSourceTTL cooldown without marking the release bad
+// or writing to the database.
+func (m *Manager) noteTransientAttemptFailure(key core.RatingKey, title *core.Title, res *core.Resolution, err error) {
+	if res == nil || res.Release.ID == "" || core.IsExplicitVersionSlotSelector(res.Release.ID) {
+		return
+	}
+	reason := "playback open timed out"
+	if err != nil {
+		reason = err.Error()
+	}
+	content := staleContentRelease(res)
+	m.noteStaleReleaseDetails(key, res.Release.ID, content, title, "", reason, slowSourceTTL, true)
+	if forgetter, ok := m.deps.Resolver.(interface {
+		ForgetTransientPick(core.RatingKey, core.Release)
+	}); ok {
+		forgetter.ForgetTransientPick(key, content)
+	}
 }
 
 func (m *Manager) notePreferenceStale(ctx context.Context, s *session, played, reason string) {

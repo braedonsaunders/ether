@@ -48,8 +48,8 @@ type pgConnector struct {
 	onClose func() error
 }
 
-func newPGConnector(cfg *pgx.ConnConfig, onClose func() error) *pgConnector {
-	return &pgConnector{inner: stdlib.GetConnector(*cfg), onClose: onClose}
+func newPGConnector(cfg *pgx.ConnConfig, onClose func() error, opts ...stdlib.OptionOpenDB) *pgConnector {
+	return &pgConnector{inner: stdlib.GetConnector(*cfg, opts...), onClose: onClose}
 }
 
 var _ io.Closer = (*pgConnector)(nil)

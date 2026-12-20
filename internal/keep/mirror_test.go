@@ -16,7 +16,7 @@ import (
 func TestMirrorRebuildAfterRestart(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	s := NewStore(db, nil)
+	s := fixedStore(db)
 	film, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Profile: "4K"}, owner)
 	if err != nil {
 		t.Fatal(err)
@@ -87,7 +87,7 @@ func TestMirrorRebuildAfterRestart(t *testing.T) {
 	}
 	// "Restart": a fresh store and mirror over the same rows.
 	var m Mirror
-	if err := m.Rebuild(ctx, NewStore(db, nil)); err != nil {
+	if err := m.Rebuild(ctx, fixedStore(db)); err != nil {
 		t.Fatal(err)
 	}
 	if m.Len() != 4 {
@@ -133,7 +133,7 @@ func TestMirrorRebuildAfterRestart(t *testing.T) {
 func TestMirrorLookupNeedsNoDatabase(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	s := NewStore(db, nil)
+	s := fixedStore(db)
 	k, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner)
 	if err != nil {
 		t.Fatal(err)

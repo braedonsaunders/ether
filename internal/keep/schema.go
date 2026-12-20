@@ -125,4 +125,29 @@ CREATE INDEX keep_jobs_batch ON keep_jobs(batch) WHERE batch<>'';
 	store.Register("keep", 2, `
 ALTER TABLE keep_jobs ADD COLUMN coverage TEXT NOT NULL DEFAULT '';
 `)
+	// due_at is when a queued or waiting job may next be claimed, in
+	// database milliseconds (dueAt). It is NULL for running and finished
+	// jobs and for passive waits, which only a change or an owner action
+	// ends, so the runner's earliest deadline and its due pages are read
+	// from a partial index that never holds history or passive waits.
+	// Running leases have their own indexes for the two recoveries, and
+	// passive waits one for the runner's start. The index holds only work
+	// the runner can act on: every write sets due_at as dueAt says, so only
+	// a queued or timed waiting job has one, and the runner takes a
+	// deadline its claim refuses out of the index (Unblock). Statuses stay
+	// open (no CHECK), so a row a later version writes is handled the same.
+	store.Register("keep", 3, `
+ALTER TABLE keep_jobs ADD COLUMN due_at INTEGER;
+ALTER TABLE keep_jobs ADD COLUMN park TEXT NOT NULL DEFAULT '';
+UPDATE keep_jobs SET due_at=CASE
+ WHEN status='queued' THEN retry_at
+ WHEN status='waiting' AND wait_until<253402214400000 THEN CASE WHEN retry_at>wait_until THEN retry_at ELSE wait_until END
+ END;
+UPDATE keep_jobs SET park='evidence' WHERE status='waiting' AND wait_until>=253402214400000;
+DROP INDEX keep_jobs_due;
+CREATE INDEX keep_jobs_due_at ON keep_jobs(due_at,id) WHERE due_at IS NOT NULL;
+CREATE INDEX keep_jobs_lease ON keep_jobs(lease_until,id) WHERE status='running';
+CREATE INDEX keep_jobs_owner ON keep_jobs(owner_node,id) WHERE status='running';
+CREATE INDEX keep_jobs_parked ON keep_jobs(keep_id,title_key) WHERE park='permanent';
+`)
 }

@@ -222,7 +222,7 @@ type SourceStreamDay struct {
 
 // SourceHistoryFor reads the last `days` UTC days (today included). Every
 // query is bounded by the window: daily tables by their (source, day)
-// keys, plays by the started index.
+// keys, plays by their precomputed UTC hour and source.
 func (s *Service) SourceHistoryFor(ctx context.Context, days int) (SourceHistory, error) {
 	if days < 1 {
 		days = 30
@@ -237,7 +237,8 @@ func (s *Service) SourceHistoryFor(ctx context.Context, days int) (SourceHistory
 		Plays: []SourcePlayDay{}, ProviderDays: []SourceProviderDay{}, IndexerDays: []SourceIndexerDay{}, DebridDays: []SourceDebridDay{}, StreamDays: []SourceStreamDay{}, Hours: []SourcePlayHour{},
 		Lifetime: SourceLifetime{Providers: []SourceProviderTotal{}, Indexers: []SourceIndexerTotal{}, Debrid: []SourceDebridTotal{}}}
 
-	if err := scanRows(ctx, s.db, `SELECT started/86400,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix()}, func(r *sql.Rows) error {
+	if err := scanRows(ctx, s.db, `SELECT day,origin,CAST(SUM(plays) AS BIGINT),CAST(SUM(failovers) AS BIGINT),CAST(SUM(failed) AS BIGINT)
+		FROM stats_source_play_hours WHERE hour>=? GROUP BY day,origin ORDER BY day,origin`, []any{start.Unix() / 3600}, func(r *sql.Rows) error {
 		var d SourcePlayDay
 		var n int64
 		if err := r.Scan(&n, &d.Origin, &d.Plays, &d.Failovers, &d.Failed); err != nil {
@@ -290,7 +291,8 @@ func (s *Service) SourceHistoryFor(ctx context.Context, days int) (SourceHistory
 		return out, err
 	}
 	if days == 1 {
-		if err := scanRows(ctx, s.db, `SELECT (started-?)/3600,CASE WHEN origin='' THEN 'Other' ELSE origin END,COUNT(*),CAST(COALESCE(SUM(failovers),0) AS BIGINT),CAST(COALESCE(SUM(CASE WHEN error<>'' THEN 1 ELSE 0 END),0) AS BIGINT) FROM stats_plays WHERE started>=? AND attempt_ms IS NULL GROUP BY 1,2 ORDER BY 1,2`, []any{start.Unix(), start.Unix()}, func(r *sql.Rows) error {
+		if err := scanRows(ctx, s.db, `SELECT hour-CAST(? AS BIGINT),origin,CAST(SUM(plays) AS BIGINT),CAST(SUM(failovers) AS BIGINT),CAST(SUM(failed) AS BIGINT)
+			FROM stats_source_play_hours WHERE hour>=? AND hour<? GROUP BY hour,origin ORDER BY hour,origin`, []any{start.Unix() / 3600, start.Unix() / 3600, start.Unix()/3600 + 24}, func(r *sql.Rows) error {
 			var d SourcePlayHour
 			if err := r.Scan(&d.Hour, &d.Origin, &d.Plays, &d.Failovers, &d.Failed); err != nil {
 				return err

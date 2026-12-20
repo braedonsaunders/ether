@@ -120,6 +120,12 @@ func (s surfaceTrackPreferences) GetRules(ctx context.Context, user int64) (fron
 	}
 	return s.app.trackprefs.GetRules(ctx, user)
 }
+func (s surfaceTrackPreferences) GetRulesMany(ctx context.Context, users []int64) (map[int64]frontend.PlaybackPreferenceRules, error) {
+	if s.app == nil || s.app.trackprefs == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return s.app.trackprefs.GetRulesMany(ctx, users)
+}
 func (s surfaceTrackPreferences) HasViewerRules(ctx context.Context, user int64) (bool, error) {
 	if s.app == nil || s.app.trackprefs == nil {
 		return false, core.ErrNotAvailable

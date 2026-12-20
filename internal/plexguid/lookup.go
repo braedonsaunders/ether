@@ -152,6 +152,9 @@ func (s *Service) Lookup(ctx context.Context, guid string) (core.RatingKey, erro
 	li := s.localIdentity(ctx, found)
 	if li.year <= 0 && s.o.EnsureTitle != nil {
 		err := s.o.EnsureTitle(ctx, found)
+		if errors.Is(err, core.ErrDetailPending) {
+			return 0, err
+		}
 		if err == nil || errors.Is(err, core.ErrNotFound) {
 			li = s.localIdentity(ctx, found)
 		} else {

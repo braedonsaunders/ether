@@ -74,7 +74,7 @@ func (s *Service) Generation() uint64 {
 	return s.gen.Load()
 }
 
-var ErrForbidden = errors.New("favorites: viewer or subject unavailable")
+var ErrForbidden = fmt.Errorf("favorites: viewer or subject unavailable: %w", core.ErrForbidden)
 
 func New(o Options) (*Service, error) {
 	if o.DB == nil || o.Active == nil || o.Allowed == nil || o.Changed == nil || o.Marked == nil {
@@ -292,8 +292,18 @@ func (s *Service) Has(ctx context.Context, viewer *core.User, subject Subject) (
 	if err := s.authorize(ctx, viewer, subject); err != nil {
 		return false, err
 	}
+	return s.hasMembership(ctx, viewer.ID, subject)
+}
+
+// HasAdmittedTitle reads membership after the caller has authorized this viewer
+// and subject. It is read-only and must not be used for untrusted keys.
+func (s *Service) HasAdmittedTitle(ctx context.Context, viewerID int64, key core.RatingKey) (bool, error) {
+	return s.hasMembership(ctx, viewerID, Subject{Kind: KindTitle, ID: key.String()})
+}
+
+func (s *Service) hasMembership(ctx context.Context, viewerID int64, subject Subject) (bool, error) {
 	var n int
-	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewer.ID, string(subject.Kind), subject.ID).Scan(&n)
+	err := s.o.DB.QueryRowContext(ctx, `SELECT 1 FROM favorites_items WHERE viewer_id=? AND kind=? AND subject_id=?`, viewerID, string(subject.Kind), subject.ID).Scan(&n)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

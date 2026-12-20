@@ -2,12 +2,12 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 const (
@@ -15,19 +15,11 @@ const (
 	arrRootsRefresh = time.Hour
 )
 
-type arrReportedRootSnapshot struct {
-	url   string
-	kind  string
-	paths []string
-}
-
-// Arr reports its own paths even when this node cannot map or read them.
-// Keep these separate from the discovered mappings used for playback.
+// arrReportedRoots wakes the background refresh for edited connections.
 type arrReportedRoots struct {
 	mu        sync.Mutex
 	wake      chan struct{}
 	requested map[string]bool
-	snapshots map[string]arrReportedRootSnapshot
 }
 
 func (c *arrReportedRoots) request(source string) {
@@ -44,11 +36,33 @@ func (c *arrReportedRoots) signal() {
 	}
 }
 
-func (c *arrReportedRoots) snapshot(row config.ArrIntegration) ([]string, bool) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	s, ok := c.snapshots[core.ArrCatalogueSourcePrefix+row.ID]
-	return s.paths, ok && s.url == row.URL && s.kind == row.Kind
+func readArrRootPaths(ctx context.Context, row config.ArrIntegration) ([]string, error) {
+	folders, err := collections.ReadArrRootFolders(ctx, row)
+	if err != nil {
+		return nil, err
+	}
+	paths := make([]string, 0, len(folders))
+	for _, folder := range folders {
+		paths = append(paths, folder.Path)
+	}
+	return paths, nil
+}
+
+// Persist Arr's own paths even if this node cannot read or map them.
+// An earlier fetch can finish after a more recent sync.
+func (a *App) storeArrReportedRoots(ctx context.Context, row config.ArrIntegration, paths []string, started time.Time) error {
+	if current, ok := a.arrConnection(row.ID); !ok || current.URL != row.URL || current.Kind != row.Kind || current.APIKey != row.APIKey {
+		return nil
+	}
+	data, err := json.Marshal(paths)
+	if err != nil {
+		return err
+	}
+	_, err = a.db.ExecContext(ctx, `INSERT INTO arr_reported_roots(connection_id,arr_url,kind,paths,observed_at) VALUES(?,?,?,?,?)
+		ON CONFLICT(connection_id) DO UPDATE SET arr_url=excluded.arr_url,kind=excluded.kind,paths=excluded.paths,observed_at=excluded.observed_at
+		WHERE arr_reported_roots.observed_at <= excluded.observed_at`,
+		row.ID, row.URL, row.Kind, string(data), started.UnixNano())
+	return err
 }
 
 func (a *App) runArrReportedRoots(ctx context.Context, cache *arrReportedRoots) {
@@ -70,9 +84,6 @@ func (a *App) runArrReportedRoots(ctx context.Context, cache *arrReportedRoots) 
 		for source := range attempts {
 			if _, active := connections[source]; !active {
 				delete(attempts, source)
-				cache.mu.Lock()
-				delete(cache.snapshots, source)
-				cache.mu.Unlock()
 			}
 		}
 		for source, row := range connections {
@@ -84,18 +95,18 @@ func (a *App) runArrReportedRoots(ctx context.Context, cache *arrReportedRoots) 
 				last.apiKey == row.APIKey && time.Now().Before(last.next) {
 				continue
 			}
+			started := time.Now()
 			fetchCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-			folders, err := collections.ReadArrRootFolders(fetchCtx, row)
+			paths, err := readArrRootPaths(fetchCtx, row)
+			if err == nil {
+				err = a.storeArrReportedRoots(fetchCtx, row, paths, started)
+				if err != nil && a.log != nil {
+					a.log.Warn("could not save Arr root folders", "connection", row.ID, "err", err)
+				}
+			}
 			cancel()
 			interval := arrRootsRetry
 			if err == nil {
-				paths := make([]string, 0, len(folders))
-				for _, folder := range folders {
-					paths = append(paths, folder.Path)
-				}
-				cache.mu.Lock()
-				cache.snapshots[source] = arrReportedRootSnapshot{url: row.URL, kind: row.Kind, paths: paths}
-				cache.mu.Unlock()
 				interval = arrRootsRefresh
 			}
 			attempts[source] = attempt{url: row.URL, kind: row.Kind, apiKey: row.APIKey, next: time.Now().Add(interval)}

@@ -87,7 +87,8 @@ func (g *Gather) Fail(err error) { g.Res.err = err }
 func (g *Gather) Incomplete() { g.Res.incomplete = true }
 
 // PartialList reports a bounded read that must not replace an existing build.
-func (g *Gather) PartialList(message string) {
+func (g *Gather) PartialList(message string, offset int, reason string, err error) {
+	g.Svc.log.Debug("collections: add-on list read stopped early", "source", g.Src.Kind, "offset", offset, "reason", reason, "err", err)
 	g.Incomplete()
 	g.Res.partialList = message
 	g.Warn("%s", message)
@@ -106,6 +107,10 @@ func (g *Gather) SourceError(format string, args ...any) {
 func (g *Gather) Warn(format string, args ...any) {
 	g.Res.warnings = append(g.Res.warnings, fmt.Sprintf(format, args...))
 }
+
+// AddonListReadTimeout bounds paging so a collection build still has time
+// to match the titles it read and save them.
+const AddonListReadTimeout = 2 * time.Minute
 
 type previewContextKey struct{}
 

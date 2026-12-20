@@ -25,12 +25,23 @@ type sessionLive struct {
 }
 
 func (l sessionLive) Allowed(ctx context.Context, viewer *core.Viewer, id string) error {
+	return l.allowed(ctx, viewer, id, nil)
+}
+
+func (l sessionLive) AllowedForOpen(ctx context.Context, viewer *core.Viewer, id string, caps core.ClientCaps) error {
+	return l.allowed(ctx, viewer, id, &caps)
+}
+
+func (l sessionLive) allowed(ctx context.Context, viewer *core.Viewer, id string, caps *core.ClientCaps) error {
 	if l.app != nil && !l.app.cfg.Read().LiveTV.AppsOffered() {
 		return core.ErrNotAvailable
 	}
 	if l.app.liveTVRemote() {
 		in := liveTVWorkFor(ctx, viewer)
 		in.ID = id
+		if caps != nil {
+			in.Caps, in.recordAdmission = liveTVClientCaps(*caps), true
+		}
 		_, err := callLiveTVWorker[any](ctx, l.app, "allowed-channel", in)
 		return err
 	}
@@ -62,7 +73,7 @@ func (l sessionLive) DirectAllowed(ctx context.Context, viewer *core.Viewer, tar
 func (l sessionLive) TuneDirect(ctx context.Context, viewer *core.Viewer, target *frontend.DirectLiveTarget, caps core.ClientCaps, clientSession string) (string, *core.MediaInfo, error) {
 	if l.app.liveTVRemote() {
 		in := liveTVWorkFor(ctx, viewer)
-		in.Direct, in.Caps, in.Session = target, caps, clientSession
+		in.Direct, in.Caps, in.Session = target, liveTVClientCaps(caps), clientSession
 		out, err := callLiveTVWorker[frontend.LiveTVSessionInfo](ctx, l.app, "tune-direct", in)
 		return out.ID, out.MediaInfo, err
 	}

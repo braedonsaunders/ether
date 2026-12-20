@@ -114,6 +114,7 @@ type DisplayMemberQuery struct {
 	Levels  []string
 	Cursor  string
 	Limit   int
+	Filter  *BrowseQuery
 }
 
 func displayMemberPosition(cursor string) (after, offset int) {
@@ -129,13 +130,28 @@ func displayMemberPosition(cursor string) (after, offset int) {
 
 func (s *Service) ReadDisplayMembers(ctx context.Context, q DisplayMemberQuery) (BrowsePage, int, error) {
 	after, offset := displayMemberPosition(q.Cursor)
+	ctx, done, err := s.beginCatalogueRead(ctx)
+	if err != nil {
+		return BrowsePage{}, offset, err
+	}
+	defer done()
 	limit := q.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 200
 	}
 	where, args := displayMemberPredicate(q.ListRef, q.Levels)
+	if q.Filter != nil {
+		filter := *q.Filter
+		extra, bind, _, empty, err := s.buildBrowsePredicates(ctx, filter, "", "", "idx", "int", false, false, limit, browseTallyInfo{})
+		if err != nil || empty {
+			return BrowsePage{TotalExact: empty}, offset, err
+		}
+		where += " AND (" + extra + ")"
+		args = append(args, bind...)
+		offset += max(filter.Offset, 0)
+	}
 	var page BrowsePage
-	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&page.Total); err != nil {
+	if err := s.catalogueReader(ctx).QueryRowContext(ctx, "SELECT COUNT(*) FROM "+displayMembers+" WHERE "+where, args...).Scan(&page.Total); err != nil {
 		return BrowsePage{}, offset, err
 	}
 	page.TotalExact = true
@@ -143,7 +159,7 @@ func (s *Service) ReadDisplayMembers(ctx context.Context, q DisplayMemberQuery) 
 	if after >= 0 {
 		sqlOffset = 0
 	}
-	rows, err := s.db.QueryContext(ctx, "SELECT "+prefixedItemCols("i.")+", m.position"+displayMemberWindow(where),
+	rows, err := s.catalogueReader(ctx).QueryContext(ctx, "SELECT "+prefixedItemCols("i.")+", m.position"+displayMemberWindow(where),
 		append(args, after, limit+1, sqlOffset)...)
 	if err != nil {
 		return BrowsePage{}, offset, err

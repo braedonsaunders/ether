@@ -12,6 +12,7 @@ package calendar
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -56,6 +57,8 @@ type Options struct {
 	Followed func(context.Context, time.Time) ([]Activity, error)
 	// Watched reports one viewer's watch state for the given titles.
 	Watched func(context.Context, int64, []core.RatingKey) (map[core.RatingKey]core.WatchStatus, error)
+	// WatchedPage reports watched viewer/title pairs for the assembled page.
+	WatchedPage func(context.Context, map[int64][]core.RatingKey) (map[core.RatingKey][]int64, error)
 	// Watchlisted lists every viewer's watchlisted movies and shows.
 	Watchlisted func(context.Context) (map[int64][]core.RatingKey, error)
 	// LookAheads lists the server-wide Look Ahead collections.
@@ -541,7 +544,7 @@ func (s *Service) build(ctx context.Context, q Query, now time.Time) (*Response,
 		entries = entries[:maxEntries]
 		resp.Truncated = true
 	}
-	if err := s.markWatched(ctx, entries, scope); err != nil {
+	if err := s.markWatched(ctx, entries); err != nil {
 		return nil, err
 	}
 	resp.Entries = entries
@@ -790,8 +793,8 @@ func (s *Service) entry(ctx context.Context, e catalog.ScheduleEntry, in *intere
 }
 
 // markWatched records which viewers in scope have watched each entry.
-func (s *Service) markWatched(ctx context.Context, entries []Entry, scope map[int64]*core.User) error {
-	if s.o.Watched == nil || len(entries) == 0 {
+func (s *Service) markWatched(ctx context.Context, entries []Entry) error {
+	if (s.o.Watched == nil && s.o.WatchedPage == nil) || len(entries) == 0 {
 		return nil
 	}
 	byViewer := map[int64][]core.RatingKey{}
@@ -807,25 +810,35 @@ func (s *Service) markWatched(ctx context.Context, entries []Entry, scope map[in
 			byViewer[v] = append(byViewer[v], k)
 		}
 	}
-	ids := make([]int64, 0, len(byViewer))
-	for id := range byViewer {
-		ids = append(ids, id)
-	}
-	sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
-	watched := map[string][]int64{}
-	for _, id := range ids {
-		st, err := s.o.Watched(ctx, id, byViewer[id])
+	var watched map[core.RatingKey][]int64
+	if s.o.WatchedPage != nil {
+		var err error
+		watched, err = s.o.WatchedPage(ctx, byViewer)
 		if err != nil {
 			return err
 		}
-		for k, ws := range st {
-			if ws.ViewCount > 0 {
-				watched[k.String()] = append(watched[k.String()], id)
+	} else {
+		watched = make(map[core.RatingKey][]int64)
+		for id, keys := range byViewer {
+			st, err := s.o.Watched(ctx, id, keys)
+			if err != nil {
+				return err
+			}
+			for k, ws := range st {
+				if ws.ViewCount > 0 {
+					watched[k] = append(watched[k], id)
+				}
 			}
 		}
 	}
+	for _, viewers := range watched {
+		slices.Sort(viewers)
+	}
 	for i := range entries {
-		entries[i].Watched = watched[entries[i].Key]
+		key, err := core.ParseRatingKey(entries[i].Key)
+		if err == nil {
+			entries[i].Watched = watched[key]
+		}
 	}
 	return nil
 }

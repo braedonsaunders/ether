@@ -15,7 +15,7 @@ import (
 )
 
 func init() {
-	store.RegisterAfter("xtream_connections", "sessions")
+	store.RegisterAfter("xtream_connections", "sessions", "auth")
 	store.Register("xtream_connections", 1, `CREATE TABLE sessions_xtream_connections (
  grant_reference TEXT PRIMARY KEY,
  viewer_id INTEGER NOT NULL REFERENCES auth_users(id) ON DELETE CASCADE,

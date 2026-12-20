@@ -197,7 +197,7 @@ func (h *host) downloadCacheRanges(
 	if err := wasm.ChargeUnits(ctx, pending*wasm.FetchManyUnitsPerRequest); err != nil {
 		return 0, err
 	}
-	if err := partial.Reserve(saved.ContentLength); err != nil {
+	if err := partial.Reserve(ctx, saved.ContentLength); err != nil {
 		return 0, err
 	}
 
@@ -265,17 +265,18 @@ func (h *host) downloadCacheRanges(
 }
 
 type cacheRangeWriter struct {
+	ctx     context.Context
 	partial *blobcache.Partial
 	index   int
 }
 
 func (w cacheRangeWriter) Write(b []byte) (int, error) {
-	return w.partial.WriteRange(w.index, b)
+	return w.partial.WriteRange(w.ctx, w.index, b)
 }
 
 func copyFirstCachePart(ctx context.Context, partial *blobcache.Partial, body io.Reader, end int64) (int64, error) {
 	reader := &boundedDataReader{ctx: ctx, r: body, left: end}
-	n, err := io.CopyBuffer(cacheRangeWriter{partial, 0}, io.LimitReader(reader, end), make([]byte, 64<<10))
+	n, err := io.CopyBuffer(cacheRangeWriter{ctx, partial, 0}, io.LimitReader(reader, end), make([]byte, 64<<10))
 	if err == nil && n != end {
 		err = io.ErrUnexpectedEOF
 	}
@@ -286,9 +287,9 @@ func (h *host) fetchCacheRange(
 	ctx context.Context, req FetchRequest, partial *blobcache.Partial, meta blobcache.PartialMeta,
 	index int, start, end int64, opts fetchOptions,
 ) (int64, error) {
-	var writer io.Writer = partial
+	var writer io.Writer = partial.Writer(ctx)
 	if index >= 0 {
-		writer = cacheRangeWriter{partial, index}
+		writer = cacheRangeWriter{ctx, partial, index}
 	}
 	buf := make([]byte, 64<<10)
 	var transferred int64

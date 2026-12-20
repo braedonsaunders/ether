@@ -129,8 +129,10 @@ type Visibility struct {
 	// PrepareTitleChecks batches surface-specific reads without changing
 	// how TitleScope is applied to a child or its parent.
 	PrepareTitleChecks func(context.Context, *core.User, []core.Title) context.Context
-	GetTitle           func(context.Context, core.RatingKey) (*core.Title, error)
-	FilterAvailable    func(context.Context, []core.Title) []core.Title
+	// LocalMovies provides an alternate admission backed by current file membership.
+	LocalMovies     func(context.Context, *core.User, []core.RatingKey) (map[core.RatingKey]core.Title, error)
+	GetTitle        func(context.Context, core.RatingKey) (*core.Title, error)
+	FilterAvailable func(context.Context, []core.Title) []core.Title
 	// JudgedOnFacts returns, for one request, whether FilterAvailable judges
 	// a title on its full facts rather than its row. Nil with FilterAvailable
 	// set means every title may be.
@@ -169,8 +171,11 @@ func (v Visibility) TitleAllowed(viewer *core.User, title *core.Title) bool {
 }
 
 func (v Visibility) TitleAllowedContext(ctx context.Context, viewer *core.User, title *core.Title) bool {
-	ctx, ok := v.titleScope(ctx, viewer, title)
-	return ok && TitleAllowedContext(ctx, v.Policy, viewer, title)
+	scoped, ok := v.titleScope(ctx, viewer, title)
+	if ok && TitleAllowedContext(scoped, v.Policy, viewer, title) {
+		return true
+	}
+	return title != nil && v.LocalMovieAllowed(ctx, viewer, title.Key)
 }
 
 func (v Visibility) titleScope(ctx context.Context, viewer *core.User, title *core.Title) (context.Context, bool) {
@@ -227,6 +232,9 @@ func (v Visibility) VisibleResult(ctx context.Context, viewer *core.User, title 
 
 func (v Visibility) titleVisible(ctx context.Context, viewer *core.User, title *core.Title, checkAvailability bool) (bool, error) {
 	ctx = core.WithCatalogViewer(ctx, viewer)
+	if title != nil && v.LocalMovieAllowed(ctx, viewer, title.Key) {
+		return true, nil
+	}
 	ctx, ok := v.titleScope(ctx, viewer, title)
 	if !ok || !TitleAllowedContext(ctx, v.Policy, viewer, title) {
 		return false, nil
@@ -308,6 +316,37 @@ func (v Visibility) Listed(ctx context.Context, titles []core.Title) []core.Titl
 // Available filters discovery evidence, retaining a viewer's open sources.
 // Callers must separately enforce title policy.
 func (v Visibility) Available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
+	if v.LocalMovies == nil {
+		return v.available(ctx, viewer, titles)
+	}
+	available := v.available(ctx, viewer, slices.Clone(titles))
+	if len(available) == len(titles) {
+		return available
+	}
+	kept := make(map[core.RatingKey]bool, len(available))
+	for _, title := range available {
+		kept[title.Key] = true
+	}
+	var missing []core.RatingKey
+	for _, title := range titles {
+		if !kept[title.Key] && title.Key.Kind() == core.KindMovie {
+			missing = append(missing, title.Key)
+		}
+	}
+	local := v.readLocalMovieAdmission(ctx, viewer, missing)
+	if len(local) == 0 {
+		return available
+	}
+	out := make([]core.Title, 0, len(titles))
+	for _, title := range titles {
+		if _, admitted := local[title.Key]; admitted || kept[title.Key] {
+			out = append(out, title)
+		}
+	}
+	return out
+}
+
+func (v Visibility) available(ctx context.Context, viewer *core.User, titles []core.Title) []core.Title {
 	ctx = core.WithCatalogViewer(ctx, viewer)
 	titles = v.Listed(ctx, titles)
 	if !core.DiscoveryRulesWaived(ctx) {
@@ -449,7 +488,7 @@ func (v Visibility) TitlesAllowedContext(ctx context.Context, viewer *core.User,
 // AdmitTitles also returns the prepared context for subsequent inherited
 // and availability checks on the same title batch.
 func (v Visibility) AdmitTitles(ctx context.Context, viewer *core.User, titles []core.Title) (context.Context, []core.Title) {
-	ctx = v.prepareTitles(ctx, viewer, titles)
+	ctx = v.PrepareTitles(ctx, viewer, titles)
 	out := make([]core.Title, 0, len(titles))
 	for i := range titles {
 		if v.TitleAllowedContext(ctx, viewer, &titles[i]) {
@@ -469,7 +508,7 @@ func (v Visibility) TitlesAllowedByRow(ctx context.Context, viewer *core.User, r
 	if len(candidates) == 0 {
 		return
 	}
-	ctx = v.prepareTitles(ctx, viewer, candidates)
+	ctx = v.PrepareTitles(ctx, viewer, candidates)
 	for i, titles := range rows {
 		allowed := make([]core.Title, 0, len(titles))
 		for _, title := range titles {
@@ -532,6 +571,7 @@ type HomeRevision struct {
 	SectionGateFallback                      uint64
 	MovieHubs, ShowHubs                      SectionHubRevision
 	ScopedSectionHubs, SectionUsesRules      bool
+	SharedSectionGate                        bool
 	Viewer                                   string
 	// ViewerVisibility tracks viewer rules independently of watch state and
 	// personalization. Empty means the source only provides the Viewer stamp.
@@ -540,7 +580,16 @@ type HomeRevision struct {
 	AvailabilityRows string
 	Listing          string
 	Ranking          string
+	Recommendations  uint64
 	Policy           int64
+}
+
+// MembershipStamp is the revision for reusable Home rows and pages.
+func (r HomeRevision) MembershipStamp() string {
+	if r.Listing != "" {
+		return r.Listing
+	}
+	return r.Viewer
 }
 
 // ApplyMetadataDisplay applies a cached Plex metadata overlay's display
@@ -1031,7 +1080,7 @@ type PlaybackActivity struct {
 	Offset, Duration                                       time.Duration
 	PlayQueueItemID                                        int64
 	TranscodeID                                            string
-	StartedAt, UpdatedAt                                   time.Time
+	StartedAt, UpdatedAt, LastActionAt                     time.Time
 }
 
 // StartObservation is the evidence used by stalled-start detection.
@@ -1630,6 +1679,12 @@ func OutputDecision(dec core.Decision, reconsider func() core.Decision) core.Dec
 
 var OutputStopped = core.OutputStopped
 
+// ResumeHLSStart attempts to reuse the output's published seek opening.
+func ResumeHLSStart(output HLSSession) bool {
+	resumable, ok := output.(HLSStartResumer)
+	return ok && resumable.ResumeHLSStart()
+}
+
 type hlsHeaderRecoveryWaiter interface {
 	WaitHLSHeaderRecovery(context.Context) (bool, error)
 }
@@ -1887,52 +1942,59 @@ func (a HomeAssembly[P]) Rows(hubs []core.Hub, includeContinue, promotedOnly, in
 	return out, served
 }
 
-// AssemblePostPlay retains next-up, personal picks and related row ordering.
-// Rendering runs at each original boundary, before fetching the next source.
-func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int,
-	next func() (core.RatingKey, P, bool), picks func(context.Context, PostPlayRow) (P, bool), render func(context.Context, core.Hub) (P, bool)) ([]P, error) {
+// AssemblePostPlay shares a lookup window across next-up, picks, and
+// related rows. Projection gets a fresh window so a cold read can still
+// produce a response. Both phases preserve the established row order.
+// Related rows render as one batch so shelves share their fact reads.
+func AssemblePostPlay[P any](ctx context.Context, selection PostPlaySelection, viewer *core.User, key core.RatingKey, count int, lookupBudget, renderBudget time.Duration,
+	next func(context.Context) (core.RatingKey, P, bool), picks func(context.Context, PostPlayRow) (P, bool), render func(context.Context, []core.Hub) []P) ([]P, error) {
+	lookupCtx, cancelLookup := core.WithDetailEnrichmentBudget(ctx, lookupBudget)
+	defer cancelLookup()
+	var reads sync.WaitGroup
+	var prepareRelated func(map[core.RatingKey]bool) ([]core.Hub, error)
+	if selection != nil {
+		reads.Go(func() {
+			prepareRelated = selection.PrepareRelatedRows(lookupCtx, viewer, count)
+		})
+	}
+
 	var out []P
 	seen := map[core.RatingKey]bool{key: true}
-	if key, row, ok := next(); ok {
-		out = append(out, row)
-		seen[key] = true
+	nextCtx, cancelNext := context.WithTimeout(lookupCtx, renderBudget)
+	nextKey, nextRow, ok := next(nextCtx)
+	if ok && nextCtx.Err() == nil {
+		out = append(out, nextRow)
+		seen[nextKey] = true
 	}
-	// Lookup and projection are separate bounded phases under the request.
-	// A slow lookup can leave useful rows with almost no time to render.
-	lookupCtx, cancelLookup := core.WithDetailEnrichment(ctx)
+	cancelNext()
+	if selection == nil {
+		return out, nil
+	}
 	row := selection.Row(lookupCtx, viewer, count, seen)
+	reads.Wait()
+	related, err := prepareRelated(seen)
 	cancelLookup()
-	if len(row.Items) > 0 && ctx.Err() == nil {
-		renderCtx, cancelRender := core.WithDetailEnrichment(ctx)
+	if ctx.Err() != nil {
+		return out, err
+	}
+
+	renderCtx, cancelRender := core.WithDetailEnrichmentBudget(ctx, renderBudget)
+	defer cancelRender()
+	var relatedRows []P
+	var paints sync.WaitGroup
+	if len(related) > 0 {
+		paints.Go(func() {
+			relatedRows = render(renderCtx, related)
+		})
+	}
+	if len(row.Items) > 0 {
 		projected, ok := picks(renderCtx, row)
 		if ok && renderCtx.Err() == nil {
 			out = append(out, projected)
 		}
-		cancelRender()
 	}
-	if ctx.Err() != nil {
-		return out, nil
-	}
-	lookupCtx, cancelLookup = core.WithDetailEnrichment(ctx)
-	related, err := selection.RelatedRows(lookupCtx, viewer, count, seen)
-	cancelLookup()
-	if err != nil {
-		return out, err
-	}
-	if len(related) == 0 || ctx.Err() != nil {
-		return out, nil
-	}
-	renderCtx, cancelRender := core.WithDetailEnrichment(ctx)
-	defer cancelRender()
-	for _, row := range related {
-		if renderCtx.Err() != nil {
-			break
-		}
-		if projected, ok := render(renderCtx, row); ok && renderCtx.Err() == nil {
-			out = append(out, projected)
-		}
-	}
-	return out, nil
+	paints.Wait()
+	return append(out, relatedRows...), err
 }
 
 // ---------------------------------------------------------------------------
@@ -2043,6 +2105,7 @@ type Continue interface {
 
 // ContinueOptions configures a Continue selector.
 type ContinueOptions struct {
+	IndexedHome         func(context.Context) bool
 	PreloadRatings      func(context.Context, *core.User, []core.Title) context.Context
 	ShowOnDeck          func(context.Context, core.RatingKey) (*core.Title, map[core.RatingKey]core.WatchStatus)
 	PrepareShowOnDeck   func(context.Context, []core.RatingKey)
@@ -2054,6 +2117,8 @@ type ContinueOptions struct {
 	Grandchildren       func(context.Context, core.RatingKey) ([]core.Title, error)
 	NextEpisode         func(context.Context, core.RatingKey) (*core.Title, error)
 	NextEpisodes        func(context.Context, []core.RatingKey) (map[core.RatingKey]*core.Title, error)
+	Listed              func(context.Context, []core.Title) []core.Title
+	PrepareVisibility   func(context.Context, *core.User, []core.Title) context.Context
 	Visible             func(context.Context, *core.User, *core.Title) bool
 	SameDayUnavailable  func(context.Context, *core.Title) bool
 	PrepareAvailability func(context.Context, []core.Title) func(*core.Title) bool
@@ -2129,6 +2194,7 @@ const PlaylistExpandLimit = 500
 
 // PostPlaySelection loads post-play picks and related rows.
 type PostPlaySelection interface {
+	PrepareRelatedRows(context.Context, *core.User, int) func(map[core.RatingKey]bool) ([]core.Hub, error)
 	Row(ctx context.Context, viewer *core.User, count int, seen map[core.RatingKey]bool) PostPlayRow
 	RelatedRows(ctx context.Context, viewer *core.User, count int, seen map[core.RatingKey]bool) ([]core.Hub, error)
 }

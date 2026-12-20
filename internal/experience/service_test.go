@@ -2,11 +2,13 @@ package experience
 
 import (
 	"context"
+	"errors"
+	"testing"
+
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
-	"testing"
 )
 
 type serviceState struct{ core.State }
@@ -76,6 +78,61 @@ func TestServiceEnforcesVisibilityBeforePagination(t *testing.T) {
 	}
 	if _, err := s.Views(ctx, &core.User{ID: 2}); err == nil {
 		t.Fatal("inactive viewer admitted")
+	}
+}
+
+func TestLocalMovieDetailReadsFlagsAfterAdmission(t *testing.T) {
+	ctx := context.Background()
+	movie := core.Title{Key: core.MovieKey(362886), Type: core.TypeMovie}
+	library := core.Library{ID: 9, Source: core.LibraryCatalog, MediaType: core.TypeMovie, Sources: []string{core.FolderSource(3)}}
+	viewer := &core.Viewer{ID: 1, AllowedLibraries: []core.LibraryID{library.ID}}
+	var readErr error
+	flagReads := 0
+	s := &Service{d: ServiceDeps{
+		Active: func(context.Context, int64) (*core.User, error) { return viewer, nil },
+		State:  serviceState{},
+		Get: func(context.Context, *core.User, core.RatingKey) (*core.Title, error) {
+			return nil, core.ErrNotFound
+		},
+		PluginLibraries: &fakePluginLibraries{libs: []core.Library{library}},
+		LibraryPresentation: func(_ core.Presentations, mt core.MediaType) (core.MediaType, string, bool) {
+			return mt, "movies", true
+		},
+		LocalMovieTitles: func(_ context.Context, _ *core.User, filter core.Filter, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			if len(filter.CatalogueSources) != 1 || filter.CatalogueSources[0] != core.LocalCatalogueSource(library.ID) ||
+				len(keys) != 1 || keys[0] != movie.Key {
+				t.Fatalf("wrong local admission filter or keys: %+v %v", filter, keys)
+			}
+			return map[core.RatingKey]core.Title{movie.Key: movie}, nil
+		},
+		AdmittedTitleFlags: func(_ context.Context, viewerID int64, key core.RatingKey) (bool, bool, error) {
+			flagReads++
+			if viewerID != viewer.ID || key != movie.Key {
+				t.Fatalf("wrong viewer or title: %d %v", viewerID, key)
+			}
+			return true, true, readErr
+		},
+		IsFavorite: func(context.Context, *core.User, core.RatingKey) (bool, error) {
+			t.Fatal("detail ran a second favorite policy check")
+			return false, nil
+		},
+		IsWatchlisted: func(_ context.Context, u *core.User, key core.RatingKey) (bool, error) {
+			return u.ID == viewer.ID && key == movie.Key, nil
+		},
+	}}
+	req := frontend.ItemRequest{Viewer: viewer, Key: movie.Key}
+	detail, err := s.Item(ctx, req)
+	if err != nil || detail.Title.Key != movie.Key || detail.UserData.Key != movie.Key ||
+		!detail.UserData.IsFavorite || !detail.UserData.IsNotInterested || !detail.UserData.InWatchlist {
+		t.Fatalf("detail = %+v, error = %v", detail, err)
+	}
+	readErr = errors.New("membership database unavailable")
+	if _, err := s.Item(ctx, req); !errors.Is(err, readErr) {
+		t.Fatalf("detail error = %v, want %v", err, readErr)
+	}
+	viewer.AllowedLibraries = []core.LibraryID{library.ID + 1}
+	if _, err := s.Item(ctx, req); !errors.Is(err, core.ErrNotFound) || flagReads != 2 {
+		t.Fatalf("denied title error = %v, flags read %d times", err, flagReads)
 	}
 }
 
@@ -521,5 +578,34 @@ func TestPersonFacetsAreViewerScopedAndDeduplicated(t *testing.T) {
 	}
 	if _, err = s.ResolveFacet(context.Background(), v, core.Device{}, "1", "person", facetID("person", "99")); err == nil {
 		t.Fatal("hidden person resolved")
+	}
+}
+
+func TestPlaylistSelectionSkipsPendingShowInContainer(t *testing.T) {
+	pending := core.ShowKey(601)
+	ready := core.ShowKey(602)
+	episode := core.EpisodeKey(ready.TMDB(), 1, 1)
+	movie := core.MovieKey(603)
+	selection := PlaylistSelection{
+		Collections: serviceCollections{titles: []core.Title{{Key: pending}, {Key: movie}, {Key: ready}}},
+		Grandchildren: func(ctx context.Context, key core.RatingKey) ([]core.Title, error) {
+			if !core.CompleteEpisodeList(ctx, key) {
+				t.Fatal("show expansion did not request a complete list")
+			}
+			if key == pending {
+				return nil, errors.Join(core.ErrNotAvailable, core.ErrDetailPending)
+			}
+			return []core.Title{{Key: episode, Type: core.TypeEpisode}}, nil
+		},
+	}
+	viewer := &core.User{ID: 1}
+	for _, container := range []core.RatingKey{core.CollectionKey(1), core.SmartKey(1)} {
+		keys, err := selection.Expand(t.Context(), viewer, container)
+		if err != nil || len(keys) != 2 || keys[0] != movie || keys[1] != episode {
+			t.Fatalf("expanding %s returned %v, %v", container, keys, err)
+		}
+	}
+	if _, err := selection.Expand(t.Context(), viewer, pending); !errors.Is(err, core.ErrDetailPending) || !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("explicit pending show expansion returned %v", err)
 	}
 }

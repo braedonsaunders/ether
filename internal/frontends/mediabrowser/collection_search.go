@@ -62,10 +62,13 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 	if limit <= 0 {
 		limit = 50
 	}
+	if q.CountOnly {
+		limit = 0
+	}
 	if !titlesWithBoxSets {
 		return i.searchBoxSets(r, v, term, q, offset, limit)
 	}
-	start, end := paging.Bounds(searchTitleWindow, offset, limit)
+	start, end := paging.Bounds(maxPageOffset+maxPageSize, offset, limit)
 	titleQuery := q
 	titleQuery.Offset, titleQuery.Limit = start, end-start
 	titleQuery.SearchView = collectionView(r)
@@ -73,6 +76,7 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 	if start == end {
 		// Search returns its candidate count alongside a positive limit.
 		titleQuery.Offset, titleQuery.Limit = 0, 1
+		titleQuery.CountOnly = true
 		ctx = frontend.WithSearchSummaryFacts(ctx)
 	}
 	req := frontend.SearchRequest{Term: term, Options: titleQuery}
@@ -90,7 +94,7 @@ func (i *instance) searchPage(r *http.Request, v *frontend.Viewer, term string, 
 		return result, err
 	}
 	result.Page.Items = append(paging.Slice(result.Page.Items, 0, end-start), paging.Slice(collections.Page.Items, 0, collectionEnd-collectionStart)...)
-	result.Page.Total = min(searchTitleWindow, titleTotal+collections.Page.Total)
+	result.Page.Total = titleTotal + collections.Page.Total
 	return result, nil
 }
 

@@ -175,6 +175,9 @@ func (m *Manager) promotePreparedLocked(id, variantID identity, prep *session, r
 	m.byIdent[id] = prep
 	prep.alias, prep.hasAlias = id, true
 	prep.mu.Lock()
+	if prep.preparedOnly {
+		prep.resetStartupDeliveryLocked()
+	}
 	prep.preparedOnly = false
 	prep.switchFrom = ""
 	prep.mu.Unlock()

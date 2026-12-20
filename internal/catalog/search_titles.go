@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/schedule"
 )
 
@@ -110,15 +109,21 @@ func applySearchAffinity(ctx context.Context, items []core.Title) {
 	}
 	known := fn(ctx, keys)
 	for i := range items {
-		if items[i].SearchScore <= 0 {
-			continue
-		}
-		switch known[items[i].Key] {
-		case core.AffinityViewer:
-			items[i].SearchScore += searchAffinityBoost
-		case core.AffinityServer:
-			items[i].SearchScore += searchServerBoost
-		}
+		items[i].SearchScore = searchScoreWithAffinity(items[i].SearchScore, known[items[i].Key])
+	}
+}
+
+func searchScoreWithAffinity(score float64, affinity int) float64 {
+	if score <= 0 {
+		return score
+	}
+	switch affinity {
+	case core.AffinityViewer:
+		return score + searchAffinityBoost
+	case core.AffinityServer:
+		return score + searchServerBoost
+	default:
+		return score
 	}
 }
 
@@ -137,15 +142,10 @@ type searchIndexState struct {
 	building   chan struct{}
 }
 
-// WarmSearch opens the saved, file-backed tail after the listener is ready.
-// On small hosts leave the full catalogue read and heap-backed title build
-// to the first search, which already shares the build and has a SQL fallback.
+// WarmSearch opens the saved, file-backed tail after public readiness.
 func (c *Catalog) WarmSearch(ctx context.Context) {
 	if ctx.Err() == nil {
 		c.startTailLoad()
-		if !hoststat.SmallMemoryHost() {
-			c.requestSearchIndex()
-		}
 	}
 }
 
@@ -769,6 +769,11 @@ func rankTitleHits(q searchQuery, n int, gather func(searchQuery) []indexHit) []
 	if n <= 0 {
 		return nil
 	}
+	hits := rankAllTitleHits(q, gather)
+	return hits[:min(n, len(hits))]
+}
+
+func rankAllTitleHits(q searchQuery, gather func(searchQuery) []indexHit) []indexHit {
 	hits := gather(q)
 	if len(hits) == 0 {
 		if relaxed := q.relax(); relaxed != nil {
@@ -787,7 +792,7 @@ func rankTitleHits(q searchQuery, n int, gather func(searchQuery) []indexHit) []
 		}
 		return a.ix.keys[a.title] < b.ix.keys[b.title]
 	})
-	return hits[:min(n, len(hits))]
+	return hits
 }
 
 // searchFranchiseVotes is how many times the exact title's votes a title
