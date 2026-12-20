@@ -144,6 +144,8 @@ func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
 
 func (s *goalFakeSource) ReleasePausedBuffers() { s.e.note("release") }
 
+func (s *goalFakeSource) DrivingReadAhead() bool { return true }
+
 func (s *goalFakeSource) SetReadAheadLead(position, n int64) bool {
 	if n > 0 {
 		s.e.note("goal")
@@ -469,7 +471,7 @@ func TestDirectPlayLeadWithdrawal(t *testing.T) {
 				g.info.Duration = 0
 				g.mu.Unlock()
 			case "end":
-				if h.m.publishReadAheadLead(s, g, 100*time.Second, 100*time.Second, time.Minute) {
+				if h.m.publishReadAheadLead(s, g, 100*time.Second, 100*time.Second, time.Minute) != nil {
 					t.Error("zero lead suppressed reserve")
 				}
 			}

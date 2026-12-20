@@ -7,6 +7,7 @@ import (
 	"maps"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -59,14 +60,21 @@ type reserveState struct {
 	generation *generation
 	running    bool
 	cancel     context.CancelFunc
+	yield      *atomic.Bool
 }
 
-func (r *reserveState) stop() {
+func (r *reserveState) stop() { r.clear(false) }
+
+func (r *reserveState) clear(handover bool) {
 	r.mu.Lock()
-	if r.cancel != nil {
+	if handover && r.yield != nil {
+		// Let issued articles drain under the original deadline. Pause,
+		// stop and a new reserve can still cancel them.
+		r.yield.Store(true)
+	} else if r.cancel != nil {
 		r.cancel()
+		r.cancel, r.yield = nil, nil
 	}
-	r.cancel = nil
 	r.generation = nil
 	r.running = false
 	r.from, r.until = 0, 0
@@ -128,8 +136,9 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		m.releaseReadAheadLead(s)
 		return
 	}
-	if m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead()) {
-		s.reserve.stop()
+	driver := m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead())
+	if driver != nil && driver.DrivingReadAhead() {
+		s.reserve.clear(true)
 		return
 	}
 	reserve := min(m.swapLatency.target(), cfg.PlaybackReadAhead())
@@ -190,6 +199,12 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		r.cancel()
 	}
 	ctx, cancel := context.WithTimeout(core.WithWarmReadWindow(core.WithReadOrigin(g.ctx, "playback.reserve", "resume"), g.warmReads), deadline)
+	var yielded *atomic.Bool
+	if driver != nil {
+		yielded = new(atomic.Bool)
+		ctx = core.WithPlaybackReserve(ctx, func() bool { return yielded.Load() || driver.DrivingReadAhead() })
+	}
+	r.yield = yielded
 	r.generation = g
 	r.from, r.until = position, until
 	r.running = true
@@ -198,7 +213,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if !g.acquire() {
 		cancel()
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.generation == g && r.until == until && r.yield == yielded {
 			r.running = false
 			r.until = position
 		}
@@ -211,7 +226,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		cancel()
 		g.release()
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.generation == g && r.until == until && r.yield == yielded {
 			r.running = false
 			r.until = position
 		}
@@ -239,7 +254,7 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		m.log.Debug("source reserve finished", "session", s.id, "release", g.releaseID(), "position", position,
 			"bytes", n, "prefetch_ms", time.Since(started).Milliseconds(), "ok", err == nil)
 		r.mu.Lock()
-		if r.generation == g && r.until == until {
+		if r.generation == g && r.until == until && r.yield == yielded {
 			r.running = false
 			if err != nil {
 				r.until = position
@@ -253,24 +268,27 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 // read-ahead takes a lead (the Usenet engine): max(floor, read-ahead) of
 // media, turned into bytes with the time map around the playhead; the source
 // fills it in the background within its share of the room its cache can
-// admit. It reports whether the source took the lead, in which case no
-// reserve runs for it. Nothing here reads or waits on the cache. While a
+// admit. The source can take the lead before it has a reader, for example
+// on a cached opening. Nothing here reads or waits on the cache. While a
 // session on the backend, this one included, is not direct play, the lead
 // is withdrawn and the reserve applies as before.
-func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) bool {
+func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, position, readAhead time.Duration) core.ReadAheadLeadSetter {
 	setter, ok := g.src.(core.ReadAheadLeadSetter)
 	s.mu.Lock()
 	direct := s.decision == core.DecisionDirectPlay // not empty or unknown
 	s.mu.Unlock()
 	if !ok || !direct {
-		return false
+		return nil
 	}
 	if _, encoder := m.backendUse(s, g.src); encoder {
 		setter.SetReadAheadLead(0, 0)
-		return false
+		return nil
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
-	return setter.SetReadAheadLead(from, end-from) && end > from
+	if setter.SetReadAheadLead(from, end-from) && end > from {
+		return setter
+	}
+	return nil
 }
 
 // releaseReadAheadLead withdraws the lead of a session that stopped playing,

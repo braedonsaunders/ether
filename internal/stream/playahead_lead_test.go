@@ -481,6 +481,9 @@ func TestReadAheadLeadPlayhead(t *testing.T) {
 			if tc.n > 0 && len(s.playWake) == 0 {
 				t.Errorf("%s: position change did not wake fill", tc.name)
 			}
+			if got := s.DrivingReadAhead(); got != (tc.want != nil && tc.n > 0) {
+				t.Errorf("%s: driving = %t", tc.name, got)
+			}
 			if got, _, _, _ := s.playTarget(); got != tc.want {
 				t.Errorf("%s: selected %p, want %p", tc.name, got, tc.want)
 			}

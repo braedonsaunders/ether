@@ -1149,6 +1149,10 @@ type rangeOpts struct {
 
 // prefetchRangeN is prefetchRange as o says.
 func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, releaseID string, offset, length int64, o rangeOpts) error {
+	yield := core.PlaybackReserveYield(ctx)
+	if yield != nil && yield() {
+		return context.Canceled
+	}
 	ctx = core.WithUsenetCacheFill(core.WithInterruptiblePrefetch(ctx))
 	if offset < 0 {
 		offset = 0
@@ -1204,6 +1208,12 @@ func (e *Engine) prefetchRangeN(ctx context.Context, rel *release, p *plan, rele
 		}
 		if rctx.Err() != nil {
 			break
+		}
+		// A reader can appear while waiting for a slot, before playback
+		// reports its next position. Only the old reserve yields.
+		if yield != nil && yield() {
+			wg.Wait()
+			return context.Canceled
 		}
 		wg.Add(1)
 		go func(j job) {

@@ -652,23 +652,23 @@ type playWindow struct {
 	lead                             *readAheadLead
 }
 
-func (s *source) playWindow() playWindow {
-	if s.playPaused.Load() {
-		return playWindow{}
+// DrivingReadAhead uses the planner's reader selection without consulting
+// the cache on a playback report. A covered reader still owns the fill.
+func (s *source) DrivingReadAhead() bool {
+	if s.playPaused.Load() || s.e.playbackReadAhead() <= 0 || s.playRate.Load() <= 0 {
+		return false
 	}
-	depth := s.playAheadBytes()
-	if depth <= 0 {
-		return playWindow{}
-	}
-	minConsumed := min(int64(playMinConsumed), max(int64(playMinMedia.Seconds()*float64(s.playRate.Load())), 1))
-	now := time.Now()
-	cutoff, share := s.readAheadShare(now)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
-		return playWindow{}
-	}
 	lead := s.playLead.Load()
+	return !s.closed && lead != nil && s.playReaderLocked(time.Now(), lead, s.playMinBytes()) != nil
+}
+
+func (s *source) playMinBytes() int64 {
+	return min(int64(playMinConsumed), max(int64(playMinMedia.Seconds()*float64(s.playRate.Load())), 1))
+}
+
+func (s *source) playReaderLocked(now time.Time, lead *readAheadLead, minConsumed int64) *cursor {
 	var c, nearest *cursor
 	for _, cur := range s.cursors {
 		if now.Sub(cur.used) >= playIdle {
@@ -687,6 +687,27 @@ func (s *source) playWindow() playWindow {
 	if nearest != nil && (c == nil || nearest.used.After(c.used)) {
 		c = nearest
 	}
+	return c
+}
+
+func (s *source) playWindow() playWindow {
+	if s.playPaused.Load() {
+		return playWindow{}
+	}
+	depth := s.playAheadBytes()
+	if depth <= 0 {
+		return playWindow{}
+	}
+	minConsumed := s.playMinBytes()
+	now := time.Now()
+	cutoff, share := s.readAheadShare(now)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return playWindow{}
+	}
+	lead := s.playLead.Load()
+	c := s.playReaderLocked(now, lead, minConsumed)
 	if c == nil {
 		return playWindow{}
 	}

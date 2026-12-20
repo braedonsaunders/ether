@@ -549,6 +549,11 @@ func (s *usenetObservedSource) SetReadAheadLead(position, n int64) bool {
 	return ok && ls.SetReadAheadLead(position, n)
 }
 
+func (s *usenetObservedSource) DrivingReadAhead() bool {
+	ls, ok := s.MediaSource.(core.ReadAheadLeadSetter)
+	return ok && ls.DrivingReadAhead()
+}
+
 func (s *usenetObservedSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := s.MediaSource.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)

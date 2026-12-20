@@ -189,8 +189,12 @@ type PlaybackRateSetter interface{ SetPlaybackRate(bytesPerSecond int64) }
 
 // ReadAheadLeadSetter accepts the reported playhead byte offset and the
 // number of bytes to fill ahead of the reader. A nonpositive lead withdraws
-// it. Playback keeps its own reserve unless the source takes the lead.
-type ReadAheadLeadSetter interface{ SetReadAheadLead(position, n int64) bool }
+// it. Playback keeps its reserve until the source both accepts the lead
+// and has an eligible reader to drive it.
+type ReadAheadLeadSetter interface {
+	SetReadAheadLead(position, n int64) bool
+	DrivingReadAhead() bool
+}
 
 // PlaybackPosition exposes the optional RequestedPosition capability.
 type PlaybackPosition interface{ RequestedPosition() time.Duration }

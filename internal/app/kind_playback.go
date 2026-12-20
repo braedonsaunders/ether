@@ -419,6 +419,11 @@ func (k *kindMediaSource) SetReadAheadLead(position, n int64) bool {
 	ls, ok := k.inner.(core.ReadAheadLeadSetter)
 	return ok && ls.SetReadAheadLead(position, n)
 }
+func (k *kindMediaSource) DrivingReadAhead() bool {
+	ls, ok := k.inner.(core.ReadAheadLeadSetter)
+	return ok && ls.DrivingReadAhead()
+}
+
 func (k *kindMediaSource) SetDamageHandler(handler func(int64, int64) bool) {
 	if dr, ok := k.inner.(core.DamageReporter); ok {
 		dr.SetDamageHandler(handler)

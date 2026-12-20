@@ -75,6 +75,19 @@ func HasWarmReadWindow(ctx context.Context) bool {
 	return w != nil
 }
 
+type playbackReserveKey struct{}
+
+// WithPlaybackReserve lets a reserve yield between articles without
+// canceling a fetch that play-ahead can share.
+func WithPlaybackReserve(ctx context.Context, yield func() bool) context.Context {
+	return context.WithValue(ctx, playbackReserveKey{}, yield)
+}
+
+func PlaybackReserveYield(ctx context.Context) func() bool {
+	yield, _ := ctx.Value(playbackReserveKey{}).(func() bool)
+	return yield
+}
+
 // WithEncoderWarm marks ranges planned for the next encoder fragment.
 func WithEncoderWarm(ctx context.Context) context.Context {
 	return context.WithValue(ctx, encoderWarmKey{}, true)
