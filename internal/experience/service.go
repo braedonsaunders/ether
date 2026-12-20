@@ -508,6 +508,99 @@ func (s *Service) playable(ctx context.Context, v *core.User, key core.RatingKey
 	}
 	return t, nil
 }
+
+// playableTitles is playable for a batch of catalogue titles: the same
+// section/filter membership and title/parent policy checks, with one set-based
+// membership query per filter library and one parent read for all episodes
+// instead of one query per title. Plugin and local-personal keys are left to
+// the caller's per-title path.
+func (s *Service) playableTitles(ctx context.Context, v *core.User, titles []core.Title, readParents parentTitleReader) (map[core.RatingKey]bool, error) {
+	allowed := make(map[core.RatingKey]bool, len(titles))
+	if len(titles) == 0 {
+		return allowed, nil
+	}
+	vis := withoutSectionCheck(s.d.Visibility)
+	var parentKeys []core.RatingKey
+	seenParent := map[core.RatingKey]bool{}
+	for i := range titles {
+		t := &titles[i]
+		if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && t.ShowKey != 0 && !seenParent[t.ShowKey] {
+			seenParent[t.ShowKey] = true
+			parentKeys = append(parentKeys, t.ShowKey)
+		}
+	}
+	if readParents == nil {
+		// Episodes inherit their show's membership and policy in the same
+		// batch: one parent read for every episode, never one per episode.
+		cachedMany := s.d.CachedGetMany
+		readParents = func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+			if cachedMany != nil {
+				return cachedMany(ctx, keys)
+			}
+			out := make(map[core.RatingKey]core.Title, len(keys))
+			for _, key := range keys {
+				if vis.GetTitle == nil {
+					break
+				}
+				show, err := vis.GetTitle(ctx, key)
+				if err != nil && !errors.Is(err, core.ErrNotFound) {
+					return nil, err
+				}
+				if err == nil && show != nil {
+					out[key] = *show
+				}
+			}
+			return out, nil
+		}
+	}
+	// The show read feeds both library membership and inherited policy, so
+	// fetch it once and reuse it for the rest of the batch.
+	var (
+		shows       = map[core.RatingKey]core.Title{}
+		parentsRead bool
+	)
+	readParentsOnce := func(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
+		if parentsRead {
+			return shows, nil
+		}
+		loaded, err := readParents(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		if loaded != nil {
+			shows = loaded
+		}
+		parentsRead = true
+		return shows, nil
+	}
+	if len(parentKeys) > 0 {
+		if _, err := readParentsOnce(ctx, parentKeys); err != nil {
+			return nil, err
+		}
+	}
+	sectionAllowed, err := s.readSectionOrFilterAllowedBatch(ctx, v, titles, s.d.Visibility.SectionFor, readParentsOnce)
+	if err != nil {
+		return nil, err
+	}
+	policyCtx := core.WithCatalogViewer(ctx, v)
+	for i := range titles {
+		t := &titles[i]
+		if t.Key.IsPluginKey() || s.IsLocalPersonalKey(t.Key) {
+			continue
+		}
+		if !sectionAllowed[t.Key] || !vis.TitleAllowedContext(policyCtx, v, t) {
+			continue
+		}
+		if t.ShowKey != 0 {
+			show, ok := shows[t.ShowKey]
+			if !ok || !vis.TitleAllowedContext(policyCtx, v, &show) {
+				continue
+			}
+		}
+		allowed[t.Key] = true
+	}
+	return allowed, nil
+}
 func (s *Service) item(ctx context.Context, v *core.User, key core.RatingKey) (*core.Title, error) {
 	if key.IsPluginKey() {
 		piv, err := s.pluginItem(core.WithNoContainerExpand(ctx), v, key)
@@ -3308,12 +3401,24 @@ func (s *Service) setPlayed(ctx context.Context, v *core.Viewer, k core.RatingKe
 			return err
 		}
 		keys = nil
+		episodes := make([]core.Title, 0, len(children))
 		for _, child := range children {
-			if child.Type != core.TypeEpisode {
-				continue
+			if child.Type == core.TypeEpisode {
+				episodes = append(episodes, child)
 			}
-			if _, err = s.playable(ctx, viewer, child.Key); err != nil {
-				return err
+		}
+		allowed, err := s.playableTitles(ctx, viewer, episodes, s.d.ParentTitles)
+		if err != nil {
+			return err
+		}
+		for i := range episodes {
+			child := &episodes[i]
+			if child.Key.IsPluginKey() || s.IsLocalPersonalKey(child.Key) {
+				if _, err = s.playable(ctx, viewer, child.Key); err != nil {
+					return err
+				}
+			} else if !allowed[child.Key] {
+				return core.ErrNotFound
 			}
 			keys = append(keys, child.Key)
 		}
