@@ -224,7 +224,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 	}
 	chosen, fallback := automaticCandidate(p.Release, lang, p.Preferences, candidates)
 	if fallback {
-		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release, "machine_translated", chosen.AITranslated)
+		s.log.Info("automatic subtitle nearest release", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "release", chosen.Release, "machine_translated", chosen.Machine())
 	}
 	if chosen == nil {
 		finish("no_match")
@@ -262,7 +262,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 			return err
 		}
 	}
-	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Machine: chosen.AITranslated, Preference: prefSig(p.Preferences)}
+	sel = selection{ProviderTitle: chosen.Provider, ID: id, FileID: chosen.FileID, Language: chosen.languageMatch.actual, LookupLanguage: lang, Release: chosen.Release, At: s.now().UTC(), Forced: chosen.Forced, SDH: chosen.HearingImp, Machine: chosen.Machine(), Preference: prefSig(p.Preferences)}
 	path := s.indexPath(p.Title, lang, cacheRelease, p.Preferences)
 	if err = os.MkdirAll(filepath.Dir(path), 0755); err != nil {
 		finish("error")
@@ -309,7 +309,7 @@ func automaticTier(release, lang string, prefs Preferences, candidates []Candida
 		if c.languageMatch.tier == 0 {
 			c.languageMatch = matchProviderLanguage(searchLanguages(lang), c.Language)
 		}
-		if c.AITranslated != machine || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
+		if c.Machine() != machine || c.languageMatch.tier == 0 || !selectionSatisfies(selection{Forced: c.Forced, SDH: c.HearingImp}, prefs) {
 			continue
 		}
 		if c.HashMatch {

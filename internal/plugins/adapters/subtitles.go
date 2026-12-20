@@ -131,6 +131,7 @@ func (p *subtitleProvider) Search(ctx context.Context, t *core.Title, lang, hash
 			FileName: file, Language: l, Release: strings.TrimSuffix(file, path.Ext(file)),
 			HashMatch: sub.HashMatch || (hash != "" && strings.Contains(strings.ToLower(sub.ID+" "+sub.URL+" "+file), hash)),
 			Provider:  p.name, ProviderID: p.id, PluginID: p.id, PluginSubtitleID: sub.ID, PluginFormat: sub.Format, DownloadURL: sub.URL,
+			AITranslated: sub.AITranslated,
 		})
 	}
 	return out, nil

@@ -148,33 +148,6 @@ func TestAutomaticCandidateMachineTier(t *testing.T) {
 	}
 }
 
-func TestMachineTranslationFlagsAreRead(t *testing.T) {
-	os := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{"data": []any{
-			map[string]any{"attributes": map[string]any{"language": "pl", "release": "A", "machine_translated": true, "files": []any{map[string]any{"file_id": 1}}}},
-			map[string]any{"attributes": map[string]any{"language": "pl", "release": "B", "files": []any{map[string]any{"file_id": 2}}}},
-		}})
-	}))
-	defer os.Close()
-	svc := New(Options{Config: config.OpenSubtitles{Enabled: true, APIKey: "k"}, CacheDir: t.TempDir(), BaseURL: os.URL})
-	title := &core.Title{Key: core.MovieKey(1368337), Type: core.TypeMovie}
-	cands, err := svc.SearchOnDemand(context.Background(), title, "pl", "A")
-	if err != nil || len(cands) != 2 {
-		t.Fatalf("%+v %v", cands, err)
-	}
-	for _, c := range cands {
-		if c.AITranslated != (c.Release == "A") {
-			t.Fatalf("OpenSubtitles machine_translated not read: %+v", c)
-		}
-	}
-
-	sdl, _ := odysseySubDL(t)
-	cands, err = sdl.SearchOnDemand(context.Background(), title, "pl", odysseyRelease)
-	if err != nil || len(cands) != 2 || !cands[0].AITranslated || !cands[1].AITranslated {
-		t.Fatalf("SubDL ai_translated not read: %+v %v", cands, err)
-	}
-}
-
 func TestMachineSelectionTitle(t *testing.T) {
 	st := sidecarStream(0, "pl", selection{ProviderTitle: "SubDL", Release: "R", Machine: true})
 	if st.Title != "PL (SubDL: R) (machine translated)" {

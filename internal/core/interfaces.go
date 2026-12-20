@@ -1290,6 +1290,9 @@ type StreamInfo struct {
 	Width              int     `json:"width,omitempty"`
 	Height             int     `json:"height,omitempty"`
 	FrameRate          float64 `json:"frameRate,omitempty"`
+	// MachineTranslated marks a subtitle its provider reports as AI or
+	// machine translated. Frontends name it in the track label.
+	MachineTranslated bool `json:"machineTranslated,omitempty"`
 	// Optional probe facts are nil/empty when the source did not report them.
 	AverageFrameRate   *float64 `json:"averageFrameRate,omitempty"`
 	ReferenceFrameRate *float64 `json:"referenceFrameRate,omitempty"`

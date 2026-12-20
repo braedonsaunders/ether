@@ -232,12 +232,13 @@ func (s *Service) searchSubDL(ctx context.Context, title *core.Title, lang, rele
 			release = strings.TrimSuffix(d.Name, ".zip")
 		}
 		out = append(out, Candidate{
-			FileID:       subdlFileID(d.URL),
-			FileName:     strings.TrimSuffix(d.Name, ".zip"),
-			Language:     actual,
-			Release:      release,
-			Releases:     d.Releases,
-			HearingImp:   d.HI,
+			FileID:     subdlFileID(d.URL),
+			FileName:   strings.TrimSuffix(d.Name, ".zip"),
+			Language:   actual,
+			Release:    release,
+			Releases:   d.Releases,
+			HearingImp: d.HI,
+			// ai_translated marks SubDL's AI translations.
 			AITranslated: d.AITranslated,
 			// SubDL has no uploader-rank or download-count signal; the
 			// release-name token overlap and HI penalty in Rank carry

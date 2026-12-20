@@ -537,7 +537,7 @@ func (s *Server) handleSubtitleSearch(w http.ResponseWriter, r *http.Request) {
 		if !keepOffer(hi, o.HearingImpaired) || !keepOffer(forced, o.Forced) {
 			continue
 		}
-		display := subtitleDisplayTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Language: o.Language, Forced: o.Forced})
+		display := subtitleDisplayTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Language: o.Language, Forced: o.Forced, MachineTranslated: o.MachineTranslated})
 		id := s.subtitleOffers.add(t.Key, userID, o.ID)
 		transient := 1
 		st := model.Stream{
@@ -553,7 +553,7 @@ func (s *Server) handleSubtitleSearch(w http.ResponseWriter, r *http.Request) {
 			Format:               "srt",
 			Title:                o.Title,
 			DisplayTitle:         display,
-			ExtendedDisplayTitle: extendedTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Title: o.Title, Language: o.Language}, display, "SRT"),
+			ExtendedDisplayTitle: extendedTitle(frontend.StreamInfo{Type: "subtitle", Codec: "srt", Title: o.Title, Language: o.Language, MachineTranslated: o.MachineTranslated}, display, "SRT"),
 			Extra: []model.Attr{
 				model.A("hearingImpaired", o.HearingImpaired),
 				model.A("perfectMatch", o.PerfectMatch),

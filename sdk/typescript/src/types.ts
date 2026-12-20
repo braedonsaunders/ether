@@ -2052,6 +2052,8 @@ export interface SubtitleItem {
   label?: string;
   format?: string;
   hearingImpaired?: boolean;
+  /** The provider reports the file as AI or machine translated. Ether names it in the track label and does not choose it for automatic subtitles. */
+  aiTranslated?: boolean;
 }
 
 export interface SubtitlesRequest {
