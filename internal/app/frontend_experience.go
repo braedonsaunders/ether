@@ -1701,8 +1701,12 @@ func (s *surfaceExperience) cachedRows(ctx context.Context, req frontend.RowRequ
 		if !errors.Is(err, viewerpolicy.ErrChanged) {
 			return rows, err
 		}
-		// Vela owns the complete visit, including heroes and row views.
-		if s.protocol == "vela" || attempt == 2 || ctx.Err() != nil {
+		// Vela retries a fenced rebuild too: finishing a visit on a policy
+		// bump is a transient conflict, not a 503 on the first bump.
+		if attempt == viewerpolicy.RetryAttempts-1 || ctx.Err() != nil {
+			return nil, frontend.ErrRowViewStale
+		}
+		if err := viewerpolicy.RetryDelay(ctx, attempt); err != nil {
 			return nil, frontend.ErrRowViewStale
 		}
 		ctx = frontend.WithFreshRequestMemo(reqmemo.With(ctx))

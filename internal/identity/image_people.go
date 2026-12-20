@@ -21,38 +21,40 @@ func (s *ImageGrantService) authorizePersonGrant(ctx context.Context, viewer *co
 		return core.ErrNotAvailable
 	}
 	started, grantStarted := time.Now(), s.now()
-	epoch, err := viewerpolicy.Read(ctx, s.db)
-	if err != nil {
-		return err
-	}
-	return people.AuthorizePersonImage(ctx, viewer, device, item, image, func(ctx context.Context) error {
-		checked := s.now()
-		if checked.UTC().Before(grantStarted.UTC()) {
-			return core.ErrUnauthorized
-		}
-		tx, err := s.db.BeginTx(ctx, nil)
+	return viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
+		epoch, err := viewerpolicy.Read(ctx, s.db)
 		if err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		if err := viewerpolicy.Fence(ctx, s.db, tx, epoch); err != nil {
-			return err
-		}
-		query := `SELECT 1 FROM auth_users WHERE id=? AND active=1`
-		if store.DialectOf(s.db) == store.Postgres {
-			query += ` FOR SHARE`
-		}
-		var active int
-		if err := tx.QueryRowContext(ctx, query, viewer.ID).Scan(&active); err != nil {
-			return err
-		}
-		if err := tx.Commit(); err != nil {
-			return err
-		}
-		finished, elapsed := s.now(), time.Since(started)
-		if finished.UTC().Before(checked.UTC()) || elapsed < 0 || elapsed > 4*time.Second {
-			return core.ErrUnauthorized
-		}
-		return nil
+		return people.AuthorizePersonImage(ctx, viewer, device, item, image, func(ctx context.Context) error {
+			checked := s.now()
+			if checked.UTC().Before(grantStarted.UTC()) {
+				return core.ErrUnauthorized
+			}
+			tx, err := s.db.BeginTx(ctx, nil)
+			if err != nil {
+				return err
+			}
+			defer tx.Rollback()
+			if err := viewerpolicy.Fence(ctx, s.db, tx, epoch); err != nil {
+				return err
+			}
+			query := `SELECT 1 FROM auth_users WHERE id=? AND active=1`
+			if store.DialectOf(s.db) == store.Postgres {
+				query += ` FOR SHARE`
+			}
+			var active int
+			if err := tx.QueryRowContext(ctx, query, viewer.ID).Scan(&active); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			finished, elapsed := s.now(), time.Since(started)
+			if finished.UTC().Before(checked.UTC()) || elapsed < 0 || elapsed > 4*time.Second {
+				return core.ErrUnauthorized
+			}
+			return nil
+		})
 	})
 }

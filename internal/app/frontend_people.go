@@ -10,47 +10,61 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
+
+// retryPeopleRead rebuilds a people read that observed a policy epoch bump.
+func retryPeopleRead[T any](ctx context.Context, fn func() (T, error)) (T, error) {
+	var out T
+	err := viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
+		var err error
+		out, err = fn()
+		return err
+	})
+	return out, err
+}
 
 func (s *surfaceExperience) personArtwork(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, person frontend.PersonDetail) (frontend.PersonDetail, error) {
 	var result frontend.PersonDetail
-	err := s.Service.WithPersonCredit(ctx, viewer, device, person.ArtworkItem, person.TMDB, func(current *core.User, credit frontend.PersonDetail, title core.Title) error {
-		if credit.ID != person.ID {
-			return core.ErrNotFound
-		}
-		result = credit
-		result.KnownFor = person.KnownFor
-		result.Biography = person.Biography
-		result.Birthday = person.Birthday
-		result.Roles = person.Roles
-		artwork, ok := s.artwork.(frontend.PersonArtwork)
-		if !ok {
-			return nil
-		}
-		images, err := artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}, title)
-		if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, core.ErrNotFound) {
-			return core.ErrNotFound
-		}
-		if err == nil {
-			subject := "tmdb:" + strconv.FormatInt(credit.TMDB, 10)
-			for _, image := range images {
-				if image.Kind == frontend.ImagePerson && image.Subject == subject && image.Path != "" {
-					result.Images = append(result.Images, image)
-					break
-				}
+	err := viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
+		return s.Service.WithPersonCredit(ctx, viewer, device, person.ArtworkItem, person.TMDB, func(current *core.User, credit frontend.PersonDetail, title core.Title) error {
+			if credit.ID != person.ID {
+				return core.ErrNotFound
 			}
-		}
-		if len(result.Images) == 0 && (person.KnownFor == "MusicArtist" || title.MBItemType == "MusicAlbum" || title.MBItemType == "Audio" || title.MBItemType == "MusicArtist") && s.artwork != nil {
-			if art, _, aErr := s.artwork.List(frontend.WithArtworkTitle(ctx, &title), frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}); aErr == nil {
-				for _, image := range art {
-					if image.Kind == frontend.ImagePoster && image.Path != "" {
+			result = credit
+			result.KnownFor = person.KnownFor
+			result.Biography = person.Biography
+			result.Birthday = person.Birthday
+			result.Roles = person.Roles
+			artwork, ok := s.artwork.(frontend.PersonArtwork)
+			if !ok {
+				return nil
+			}
+			images, err := artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}, title)
+			if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, core.ErrNotFound) {
+				return core.ErrNotFound
+			}
+			if err == nil {
+				subject := "tmdb:" + strconv.FormatInt(credit.TMDB, 10)
+				for _, image := range images {
+					if image.Kind == frontend.ImagePerson && image.Subject == subject && image.Path != "" {
 						result.Images = append(result.Images, image)
 						break
 					}
 				}
 			}
-		}
-		return nil
+			if len(result.Images) == 0 && (person.KnownFor == "MusicArtist" || title.MBItemType == "MusicAlbum" || title.MBItemType == "Audio" || title.MBItemType == "MusicArtist") && s.artwork != nil {
+				if art, _, aErr := s.artwork.List(frontend.WithArtworkTitle(ctx, &title), frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}); aErr == nil {
+					for _, image := range art {
+						if image.Kind == frontend.ImagePoster && image.Path != "" {
+							result.Images = append(result.Images, image)
+							break
+						}
+					}
+				}
+			}
+			return nil
+		})
 	})
 	if err != nil {
 		return frontend.PersonDetail{}, err
@@ -90,7 +104,9 @@ func (s *surfaceExperience) AuthorizePersonImage(ctx context.Context, viewer *fr
 func (s *surfaceExperience) People(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, q frontend.PeopleQuery) ([]frontend.PersonDetail, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	people, err := s.Service.People(ctx, viewer, device, q)
+	people, err := retryPeopleRead(ctx, func() ([]frontend.PersonDetail, error) {
+		return s.Service.People(ctx, viewer, device, q)
+	})
 	if err != nil || len(people) == 0 {
 		return people, err
 	}
@@ -101,12 +117,17 @@ func (s *surfaceExperience) People(ctx context.Context, viewer *frontend.Viewer,
 		refs[n] = experience.PersonCreditRef{Item: person.ArtworkItem, TMDB: person.TMDB}
 	}
 	out := make([]frontend.PersonDetail, len(people))
-	skipped, err := s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, credit frontend.PersonDetail, title core.Title) error {
-		if credit.ID != people[n].ID {
-			return core.ErrNotFound
-		}
+	var skipped []bool
+	err = viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
 		var err error
-		out[n], err = s.withPersonImage(ctx, current, device, credit, title)
+		skipped, err = s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, credit frontend.PersonDetail, title core.Title) error {
+			if credit.ID != people[n].ID {
+				return core.ErrNotFound
+			}
+			var err error
+			out[n], err = s.withPersonImage(ctx, current, device, credit, title)
+			return err
+		})
 		return err
 	})
 	if err != nil {
@@ -147,7 +168,9 @@ func (s *surfaceExperience) withPersonImage(ctx context.Context, current *core.U
 func (s *surfaceExperience) Person(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, id string, options frontend.PersonReadOptions) (frontend.PersonDetail, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	person, err := s.Service.Person(ctx, viewer, device, id, options)
+	person, err := retryPeopleRead(ctx, func() (frontend.PersonDetail, error) {
+		return s.Service.Person(ctx, viewer, device, id, options)
+	})
 	if err != nil {
 		return frontend.PersonDetail{}, err
 	}
@@ -162,7 +185,9 @@ func (s *surfaceExperience) Person(ctx context.Context, viewer *frontend.Viewer,
 func (s *surfaceExperience) LibraryFacetPeople(ctx context.Context, viewer *frontend.Viewer, device frontend.Device, viewID, field, order string, page frontend.PageQuery) (frontend.FacetPersonPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
-	res, err := s.Service.LibraryFacetPeople(ctx, viewer, device, viewID, field, order, page)
+	res, err := retryPeopleRead(ctx, func() (frontend.FacetPersonPage, error) {
+		return s.Service.LibraryFacetPeople(ctx, viewer, device, viewID, field, order, page)
+	})
 	if err != nil || len(res.Items) == 0 {
 		return res, err
 	}
@@ -191,39 +216,43 @@ func (s *surfaceExperience) LibraryFacetPeople(ctx context.Context, viewer *fron
 			refs[j] = p.ref
 		}
 		portraits := make(map[core.RatingKey][]frontend.Image, len(chunk))
-		_, cErr := s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, credit frontend.PersonDetail, title core.Title) error {
-			targetIdx := chunk[n].idx
-			if credit.ID != res.Items[targetIdx].Person.ID {
-				return nil
-			}
-			images, listed := portraits[title.Key]
-			if !listed {
-				var lErr error
-				images, lErr = artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}, title)
-				if lErr == nil {
-					portraits[title.Key] = images
+		var cErr error
+		cErr = viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
+			_, err := s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, credit frontend.PersonDetail, title core.Title) error {
+				targetIdx := chunk[n].idx
+				if credit.ID != res.Items[targetIdx].Person.ID {
+					return nil
 				}
-			}
-			subject := "tmdb:" + strconv.FormatInt(credit.TMDB, 10)
-			foundPortrait := false
-			for _, image := range images {
-				if image.Kind == frontend.ImagePerson && image.Subject == subject && image.Path != "" {
-					res.Items[targetIdx].Person.Images = []frontend.Image{image}
-					foundPortrait = true
-					break
+				images, listed := portraits[title.Key]
+				if !listed {
+					var lErr error
+					images, lErr = artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: credit.ArtworkItem}, title)
+					if lErr == nil {
+						portraits[title.Key] = images
+					}
 				}
-			}
-			if !foundPortrait && (title.MBItemType == "MusicAlbum" || title.MBItemType == "Audio" || title.MBItemType == "MusicArtist") && s.artwork != nil {
-				if art, _, aErr := s.artwork.List(frontend.WithArtworkTitle(ctx, &title), frontend.ArtworkRequest{Viewer: current, Device: device, Item: title.Key}); aErr == nil {
-					for _, image := range art {
-						if image.Kind == frontend.ImagePoster && image.Path != "" {
-							res.Items[targetIdx].Person.Images = []frontend.Image{image}
-							break
+				subject := "tmdb:" + strconv.FormatInt(credit.TMDB, 10)
+				foundPortrait := false
+				for _, image := range images {
+					if image.Kind == frontend.ImagePerson && image.Subject == subject && image.Path != "" {
+						res.Items[targetIdx].Person.Images = []frontend.Image{image}
+						foundPortrait = true
+						break
+					}
+				}
+				if !foundPortrait && (title.MBItemType == "MusicAlbum" || title.MBItemType == "Audio" || title.MBItemType == "MusicArtist") && s.artwork != nil {
+					if art, _, aErr := s.artwork.List(frontend.WithArtworkTitle(ctx, &title), frontend.ArtworkRequest{Viewer: current, Device: device, Item: title.Key}); aErr == nil {
+						for _, image := range art {
+							if image.Kind == frontend.ImagePoster && image.Path != "" {
+								res.Items[targetIdx].Person.Images = []frontend.Image{image}
+								break
+							}
 						}
 					}
 				}
-			}
-			return nil
+				return nil
+			})
+			return err
 		})
 		if cErr != nil && !errors.Is(cErr, core.ErrNotAvailable) {
 			return frontend.FacetPersonPage{}, cErr
@@ -251,36 +280,41 @@ func (s *surfaceExperience) AuthorizePersonImages(ctx context.Context, viewer *f
 		}
 		refs[n] = experience.PersonCreditRef{Item: target.Item, TMDB: id}
 	}
-	allowed := make([]bool, len(targets))
 	artwork, ok := s.artwork.(frontend.PersonArtwork)
 	if !ok {
 		return nil, core.ErrNotAvailable
 	}
-	// Every callback for an item receives the same detached title snapshot.
-	// Build its portrait descriptors once, rather than once per credit.
-	portraits := make(map[core.RatingKey][]frontend.Image)
-	_, err := s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, _ frontend.PersonDetail, title core.Title) error {
-		images, listed := portraits[title.Key]
-		var err error
-		if !listed {
-			images, err = artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: targets[n].Item}, title)
-			if err == nil {
-				portraits[title.Key] = images
+	var allowed []bool
+	var err error
+	err = viewerpolicy.Retry(ctx, viewerpolicy.RetryAttempts, func() error {
+		allowed = make([]bool, len(targets))
+		// Every callback for an item receives the same detached title snapshot.
+		// Build its portrait descriptors once, rather than once per credit.
+		portraits := make(map[core.RatingKey][]frontend.Image)
+		_, err := s.Service.WithPersonCredits(ctx, viewer, device, refs, func(n int, current *core.User, _ frontend.PersonDetail, title core.Title) error {
+			images, listed := portraits[title.Key]
+			var err error
+			if !listed {
+				images, err = artwork.PersonImages(ctx, frontend.ArtworkRequest{Viewer: current, Device: device, Item: targets[n].Item}, title)
+				if err == nil {
+					portraits[title.Key] = images
+				}
 			}
-		}
-		if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, core.ErrNotFound) {
+			if errors.Is(err, core.ErrUnauthorized) || errors.Is(err, core.ErrNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			for _, image := range images {
+				if frontend.SameImage(image, targets[n].Image) {
+					allowed[n] = true
+					break
+				}
+			}
 			return nil
-		}
-		if err != nil {
-			return err
-		}
-		for _, image := range images {
-			if frontend.SameImage(image, targets[n].Image) {
-				allowed[n] = true
-				break
-			}
-		}
-		return nil
+		})
+		return err
 	})
 	if err != nil {
 		return nil, err
