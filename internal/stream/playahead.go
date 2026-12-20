@@ -23,12 +23,12 @@ import (
 // capacity without delaying demand reads, first bytes or seeks. Fetched
 // segments go to disk only (never the hot buffer). It is driven by demand
 // reads: a reader that stops reading (pause, session end) stops it within one
-// batch or chunk, and Close cancels it. Ordinary depth across playing sources is at
+// batch or chunk, and Close cancels it. Ordinary depth across sources is at
 // most a quarter of the cache's limit (budget or free-space floor) ahead.
 //
 // For direct play, playback keeps a lead up to date (SetReadAheadLead): the
 // bytes from the playhead to the read-ahead target, sized with the title's
-// time map. Only the part beyond the depth above
+// time map. Only the part beyond ordinary depth
 // is bounded by this source's share of the room the cache can admit without
 // evicting (core.SegmentCacheRoom), split evenly between the playing sources
 // holding a lead. A shorter lead leaves the ordinary depth unchanged.
@@ -289,8 +289,8 @@ func (s *source) playAheadBatch() (again bool, err error) {
 			case <-batchCtx.Done():
 				return
 			case <-t.C:
-				if cur, _, _, ok := s.playTarget(); !ok || cur != c {
-					moved <- ok
+				if cur := s.playWindow().c; cur != c {
+					moved <- cur != nil
 					cancel()
 					return
 				}
@@ -391,8 +391,8 @@ func (s *source) playAheadRun() (again bool, err error) {
 	minChunk := max(1, min(int64(playChunk), int64(playLowWater), s.playAheadBytes()/8))
 	next := from
 	for {
-		cur, pfrom, pto, ok := s.playTarget()
-		if !ok {
+		cur, pfrom, pto, yielding := s.playTarget()
+		if cur == nil {
 			return false, s.ctx.Err()
 		}
 		if cur != c {
@@ -434,7 +434,7 @@ func (s *source) playAheadRun() (again bool, err error) {
 		to := pto
 		if next >= to || (to-next < minChunk && to < s.plan.size) {
 			if busy == 0 {
-				return false, nil
+				return yielding, nil
 			}
 		} else if busy < max(1, min(s.e.prefetchParallel(), s.raLimit()/2)) && pending < s.e.playMaxSpans {
 			chunkCtx, cancel := context.WithCancel(runCtx)
@@ -533,16 +533,31 @@ func (e *Engine) activePlayers() int64 {
 // until the target has moved a low-water mark past the coverage, so a reader
 // does not start a run for every article it consumes.
 func (s *source) playPlan() (c *cursor, from, to int64, ok bool) {
-	c, from, to, ok = s.playTarget()
-	if !ok || to-from < min(playLowWater, s.playAheadBytes()/8) && to < s.plan.size || from >= to {
-		return nil, 0, 0, false
+	for {
+		c, from, to, yielding := s.playTarget()
+		if c != nil && s.playReady(from, to, s.playAheadBytes()) {
+			s.logLeadShortfall(c, to)
+			return c, from, to, true
+		}
+		if !yielding {
+			return nil, 0, 0, false
+		}
+		// A peer can catch up without another demand read waking this loop.
+		select {
+		case <-s.ctx.Done():
+			return nil, 0, 0, false
+		case <-s.playWake:
+		case <-time.After(playReplan):
+		}
 	}
-	s.logLeadShortfall(c, to)
-	return c, from, to, true
+}
+
+func (s *source) playReady(from, to, depth int64) bool {
+	return from < to && (to == s.plan.size || to-from >= min(playLowWater, depth/8))
 }
 
 // logLeadShortfall logs, once per run or batch, a lead the plan stops short
-// of: by the room, or by a gap in a RAR set.
+// of: by the room, a peer filling its depth or a gap in a RAR set.
 func (s *source) logLeadShortfall(c *cursor, to int64) {
 	lead := s.playLead.Load()
 	if lead <= 0 || !debuggate.Enabled(s.ctx, s.e.log) {
@@ -551,7 +566,7 @@ func (s *source) logLeadShortfall(c *cursor, to int64) {
 	s.mu.Lock()
 	next := c.next
 	s.mu.Unlock()
-	if end := min(next+lead, s.plan.size); end > to {
+	if end := next + min(lead, s.plan.size-next); end > to {
 		s.e.log.Debug("playback read-ahead short of the lead",
 			"release_ref", logredact.Fingerprint(s.fo.cacheID),
 			"wantedBytes", end-next, "plannedBytes", max(0, to-next), "shortBytes", end-to)
@@ -561,8 +576,8 @@ func (s *source) logLeadShortfall(c *cursor, to int64) {
 // playWindow snapshots one eligible reader under its own source lock.
 // The ordinary end and the lead both follow the reader, even on a seek.
 type playWindow struct {
-	c                         *cursor
-	from, ordinary, end, held int64
+	c                                *cursor
+	from, ordinary, end, held, depth int64
 }
 
 func (s *source) playWindow() playWindow {
@@ -601,36 +616,47 @@ func (s *source) playWindow() playWindow {
 		end = gap
 		from = min(from, end)
 	}
-	return playWindow{c: c, from: from, ordinary: min(ordinary, end), end: end, held: max(0, c.playNext-ordinary)}
+	return playWindow{c: c, depth: depth, from: from, ordinary: min(ordinary, end), end: end, held: max(0, c.playNext-ordinary)}
 }
 
 // playTarget caps total coverage beyond ordinary depth. A batch finishes
 // before the next starts. The rolling run dispatches only from its frontier
 // up to this same end, even while older chunks hold back playNext.
-func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
+func (s *source) playTarget() (c *cursor, from, to int64, yielding bool) {
 	w := s.playWindow()
-	if w.c == nil {
-		return nil, 0, 0, false
+	r, ok := s.e.cache.(core.SegmentCacheRoom)
+	if !ok || w.end <= w.ordinary {
+		return w.c, w.from, w.ordinary, false
 	}
-	to = w.ordinary
-	if r, ok := s.e.cache.(core.SegmentCacheRoom); ok && w.end > to {
-		if room := r.AdmissibleRoom(); room > 0 {
-			to += min(w.end-to, s.extensionShare(room, w.held))
-		}
+	room := r.AdmissibleRoom()
+	if room <= 0 {
+		return w.c, w.from, w.ordinary, false
 	}
-	return w.c, w.from, to, true
+	share, short := s.extensionShare(room, w.held)
+	to = w.ordinary + min(w.end-w.ordinary, share)
+	if short {
+		return w.c, w.from, w.ordinary, s.playReady(w.from, to, w.depth)
+	}
+	return w.c, w.from, to, false
 }
 
 // Split the room plus coverage already held. A source above its new
 // share keeps those bytes, leaving only the remainder for late arrivals.
-func (s *source) extensionShare(room, held int64) int64 {
+func (s *source) extensionShare(room, held int64) (int64, bool) {
+	short := false
 	pool := room + held
 	claims := []int64{held}
 	cutoff := time.Now().Add(-playIdle).UnixNano()
 	s.e.playSources.Range(func(k, _ any) bool {
 		peer := k.(*source)
-		if peer != s && peer.lastRead.Load() > cutoff && peer.playLead.Load() > 0 {
-			if w := peer.playWindow(); w.c != nil {
+		if peer != s && peer.lastRead.Load() > cutoff {
+			w := peer.playWindow()
+			// Ordinary work takes priority, even without a lead. Use the same
+			// near window, gap and low-water rules as the peer's own loop.
+			if peer.playReady(w.from, w.ordinary, w.depth) {
+				short = true
+			}
+			if w.c != nil && peer.playLead.Load() > 0 {
 				pool += w.held
 				claims = append(claims, w.held)
 			}
@@ -641,9 +667,9 @@ func (s *source) extensionShare(room, held int64) int64 {
 	for n := len(claims); n > 1; n-- {
 		share := pool / int64(n)
 		if claims[n-1] <= share {
-			return share
+			return share, short
 		}
 		pool -= claims[n-1]
 	}
-	return pool
+	return pool, short
 }

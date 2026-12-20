@@ -78,8 +78,8 @@ func testLeadTarget(t *testing.T) {
 			other.playLead.Store(tc.other)
 			e.playSources.Store(other, struct{}{})
 		}
-		got, from, to, ok := src.playTarget()
-		if !ok || got != c || to != tc.want {
+		got, from, to, _ := src.playTarget()
+		if got != c || to != tc.want {
 			t.Errorf("%s: reader %p range [%d,%d), want %p ending at %d", tc.name, got, from, to, c, tc.want)
 		}
 	}
@@ -95,7 +95,7 @@ func TestReadAheadLeadReaderSelection(t *testing.T) {
 		synctest.Wait()
 		src.playLead.Store(20 << 20)
 		c.consumed = 0
-		if _, _, _, ok := src.playTarget(); ok {
+		if got, _, _, _ := src.playTarget(); got != nil {
 			t.Error("cold reader took fill")
 		}
 		c.consumed = playMinConsumed
@@ -159,8 +159,8 @@ func TestReadAheadLeadIdle(t *testing.T) {
 		src.playLead.Store(10 << 20)
 		check := func(want bool) {
 			t.Helper()
-			if _, _, _, ok := src.playTarget(); ok != want {
-				t.Fatalf("target %v, want %v", ok, want)
+			if got, _, _, _ := src.playTarget(); (got != nil) != want {
+				t.Fatalf("target %v, want %v", got != nil, want)
 			}
 		}
 		check(true)
@@ -198,8 +198,8 @@ func TestReadAheadLeadTotalShare(t *testing.T) {
 			base := ac.playNext
 			for _, id := range order {
 				s := []*source{a, b}[id-'0']
-				c, from, to, ok := s.playTarget()
-				if !ok || max(from, to) != base+8<<20 {
+				c, from, to, _ := s.playTarget()
+				if c == nil || max(from, to) != base+8<<20 {
 					t.Fatalf("%s reader %c: target %d past depth, want 8 MiB", order, id, to-base)
 				}
 				n := min(max(0, to-from), 4<<20)
@@ -228,8 +228,8 @@ func TestReadAheadLeadShareChanges(t *testing.T) {
 		base := c.playNext
 		check := func(s *source, want int64) {
 			t.Helper()
-			_, _, to, ok := s.playTarget()
-			if !ok || to != base+want {
+			got, _, to, _ := s.playTarget()
+			if got == nil || to != base+want {
 				t.Fatalf("end %d past depth, want %d", to-base, want)
 			}
 		}
@@ -324,6 +324,90 @@ func TestReadAheadLeadDispatch(t *testing.T) {
 				synctest.Wait()
 				if c.playNext != 14<<20 {
 					t.Errorf("coverage %d, want 14 MiB", c.playNext)
+				}
+			})
+		})
+	}
+}
+
+func TestReadAheadLeadYieldsToDepth(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cache := &roomCache{}
+		cache.room.Store(16 << 20)
+		e := playEngine(t, newFakeFetcher(), cache)
+		a, c := coveredSource(e)
+		b, d := coveredSource(e)
+		base := c.playNext
+		check := func(want int64) {
+			t.Helper()
+			_, _, end, _ := a.playTarget()
+			if end != base+want {
+				t.Errorf("extension %d, want %d", end-base, want)
+			}
+		}
+		c.playNext += 4 << 20
+		check(10 << 20)
+		d.playNext = d.next
+		check(0)
+		b.playLead.Store(0)
+		check(0)
+		c.playNext = c.next
+		check(0)
+		if got, _, to, _ := b.playTarget(); got == nil || to != base {
+			t.Fatal("ordinary work blocked")
+		}
+		c.playNext = base
+		for _, reason := range []string{"paused", "idle", "closed", "below low water", "gap", "caught up"} {
+			b.playPaused.Store(reason == "paused")
+			d.used = time.Now()
+			b.closed = reason == "closed"
+			d.playNext = d.next
+			b.plan.rarGap = reason == "gap"
+			switch reason {
+			case "idle":
+				d.used = d.used.Add(-playIdle)
+			case "below low water":
+				d.playNext = base - playLowWater + 1
+			case "gap":
+				b.plan.lay = &layout{ext: []extent{{inner: d.next, size: 1 << 20}, {}}}
+			case "caught up":
+				d.playNext = base
+			}
+			check(16 << 20)
+		}
+	})
+}
+
+func TestReadAheadLeadResumesAfterPeerFill(t *testing.T) {
+	for _, mode := range []string{"batch", "rolling"} {
+		t.Run(mode, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := newFakeFetcher()
+				cache := &roomCache{}
+				cache.room.Store(16 << 20)
+				e := playEngine(t, f, cache)
+				if mode == "rolling" {
+					e = rollingEngine(t, f, cache)
+				}
+				a := goalSource(t, f, e, "resume.mkv")
+				synctest.Wait()
+				c := goalCursor(t, a)
+				c.playNext = c.next + a.playAheadBytes()
+				base := c.playNext
+				a.playLead.Store(14 << 20)
+				b, d := coveredSource(e)
+				b.playLead.Store(0)
+				d.playNext = 0
+				a.kickPlayAhead()
+				synctest.Wait()
+				if c.playNext != base {
+					t.Errorf("extended before peer fill: %d", c.playNext)
+				}
+				d.playNext = d.next + b.playAheadBytes()
+				time.Sleep(playReplan)
+				synctest.Wait()
+				if c.playNext != c.next+14<<20 {
+					t.Fatal("did not resume")
 				}
 			})
 		})
