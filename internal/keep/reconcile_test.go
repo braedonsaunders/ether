@@ -117,7 +117,7 @@ func TestReconcileBindWithoutPublication(t *testing.T) {
 		switch {
 		case open != tc.open || out.Adopt != tc.adopt || (adds == 1) != tc.charged || routes != 0 || out.Bound:
 			t.Errorf("%s: open=%v adopt=%v adds=%d routes=%d %+v", tc.name, open, out.Adopt, adds, routes, out)
-		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(DownloadRecheck))):
+		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(FollowDelay(at.Sub(d.AuthorizedAt), 0)))):
 			t.Errorf("%s: row %+v", tc.name, row)
 		case tc.inline && (row.State != DispatchAuthorized || row.ItemID != "" || row.Charged || !row.ReadAt.Equal(at.Add(DownloadRecheck))):
 			t.Errorf("%s: inline changed: %+v", tc.name, row)
@@ -199,6 +199,10 @@ func TestReconcileRecoveryFloor(t *testing.T) {
 					switch {
 					case waits && (out.Decision.Action != DispatchWait || !open || row.ItemID != old.ItemID || row.Charged != old.Charged || row.State != old.State || ms(row.ReadAt) < ms(testEpoch.Add(gate))):
 						t.Errorf("%s: early evidence decided: %+v row %+v", name, out.Decision, row)
+					case !waits && !inlineCaller && ev.name == "resume":
+						if out.Decision.Action != DispatchFollow {
+							t.Errorf("%s: recorded selection without creation proof must follow", name)
+						}
 					case !waits && out.Decision.Action != ev.action && !(inlineCaller && ev.name == "adopt" && out.Decision.Action == DispatchWait):
 						t.Errorf("%s: %v, want %v", name, out.Decision.Action, ev.action)
 					}
@@ -458,7 +462,7 @@ func TestReconcileSelectionInterrupted(t *testing.T) {
 // for a selection (an interrupted receipt, or a reading of the item waiting
 // for one), the row is followed read-only, stays open, is charged once and
 // is read again no sooner than a download recheck and the backoff from
-// authorization. With a selection left the same evidence resumes.
+// authorization. A recorded selection alone cannot authorize recovery.
 func TestReconcileSpentSelections(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
@@ -499,6 +503,10 @@ func TestReconcileSpentSelections(t *testing.T) {
 					name := fmt.Sprintf("spent %v, inline %v, receipt %v, round %d", spent, inlineCaller, receipt, round)
 					floor := clock.db.Add(max(DownloadRecheck, Backoff(clock.db.Sub(d.AuthorizedAt), 0.5)))
 					switch {
+					case !spent && !inlineCaller && !receipt:
+						if out.Decision.Action != DispatchFollow || row.State != DispatchPending {
+							t.Errorf("%s: unproved recovery %v %s", name, out.Decision.Action, row.State)
+						}
 					case !spent && (out.Decision.Action != DispatchResume || row.State != DispatchSelecting):
 						t.Errorf("%s: %v %s", name, out.Decision.Action, row.State)
 					case spent && (out.Decision.Action != DispatchFollow || !open || row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || row.ReadAt.Before(floor)):

@@ -482,7 +482,7 @@ func pacedCall[T any](ctx context.Context, p *accountPacer, r apiRequest, add bo
 	}
 	var delay time.Duration
 	r.retryDelay = &delay
-	if !slot.keepAt.IsZero() || keepMutation {
+	if r.dispatched == nil && (!slot.keepAt.IsZero() || keepMutation) {
 		r.dispatched = new(bool)
 	}
 	began := p.clock()

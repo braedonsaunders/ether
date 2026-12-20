@@ -145,8 +145,8 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 // waiting until exactly the row's next reading; a closed row lets it go on
 // at once (the charge is its progress); a release keeps r's verdict. The
 // owner's inline settlement and reconciliation both use it. SettleDispatch
-// makes the job due immediately for adoption or a proved selection
-// after reconciliation.
+// preserves selection waits and makes the job due for adoption or a
+// newly actionable selection after reconciliation.
 func Continuation(r Result) func(keep.Job, keep.Settled, time.Time) (keep.Job, error) {
 	return func(j keep.Job, s keep.Settled, now time.Time) (keep.Job, error) {
 		r.Publish = nil

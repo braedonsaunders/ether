@@ -152,6 +152,9 @@ func (w worker) reconcileRow(ctx context.Context, by keep.Settler, evidence func
 		s, err := w.store.SettleDispatch(ctx, by, in, Continuation(Result{}))
 		switch {
 		case err == nil:
+			if s.SelectionStopped != "" {
+				slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", s.SelectionStopped)
+			}
 			if s.Malformed {
 				notes.malformed = append(notes.malformed, d.ID)
 			}

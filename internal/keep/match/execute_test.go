@@ -770,8 +770,70 @@ func TestExecuteResume(t *testing.T) {
 			}
 			r := s.NewPass().Run(ctx, j)
 			d := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0]
-			if called != (name == "own" || name == "retry") || r.Settle != nil || r.Verdict != runner.Downloading || called && (d.SelectCount != 2 || d.Selected[0] != "new") {
+			if called != (name == "own" || name == "retry") || r.Settle != nil || !called && r.Verdict != runner.Unverified || called && r.Verdict != runner.Downloading || called && (d.SelectCount != 2 || d.Selected[0] != "new") {
 				t.Fatalf("called %v, result %+v, row %+v", called, r, d)
+			}
+		})
+	}
+}
+
+func TestResumeWait(t *testing.T) {
+	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send"} {
+		t.Run(name, func(t *testing.T) {
+			s, j := execution(t)
+			p := s.newPass()
+			a := s.Inventories(t.Context())[0]
+			a.Refresh = func(context.Context) debrid.KeepInventory { return a }
+			other := a
+			other.Fingerprint = "other"
+			p.loaded = true
+			p.accounts = []debrid.KeepInventory{a, other}
+			d := keep.Dispatch{ID: "dispatch", ProviderKind: a.Kind, ProviderID: a.ProviderID, AccountFP: a.Fingerprint, InstallID: s.InstallID, ItemID: "item"}
+			if name == "unsupported" {
+				d.ProviderKind = "torbox"
+			}
+			if name == "malformed" {
+				d.Target = "{"
+			}
+			until := executionTime.Add(time.Hour)
+			p.ResumeSelection = func(_ context.Context, _ string, q debrid.KeepResume) error {
+				*q.Sent = name == "sent" || name == "refused after send"
+				switch name {
+				case "off":
+					return debrid.ErrKeepAddsOff
+				case "cooldown":
+					return &core.SourceCooldownError{Until: until}
+				case "transport":
+					return debrid.ErrTransport
+				case "sent":
+					return nil
+				case "refused after send":
+					return debrid.ErrBlockedFile
+				}
+				t.Fatal("unexpected selection")
+				return nil
+			}
+			r := p.resume(t.Context(), j, d)
+			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send") {
+				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
+			}
+			switch name {
+			case "sent":
+				if r.Verdict != runner.Downloading {
+					t.Fatal(r)
+				}
+			case "malformed":
+				if !runner.IsPermanent(r.Err) {
+					t.Fatal(r)
+				}
+			case "transport", "cooldown":
+				if r.Verdict != runner.Retry || r.Err == nil || name == "cooldown" && !core.SourceRetryAt(r.Err).Equal(until) {
+					t.Fatal(r)
+				}
+			default:
+				if r.Verdict != runner.Unverified {
+					t.Fatal(r)
+				}
 			}
 		})
 	}

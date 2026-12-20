@@ -6,6 +6,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -31,8 +33,9 @@ var (
 
 // ReconcileSources supplies a pass's reads: debrid.Service's
 // ObserveKeepAccounts, LookupKeepItem, ReadKeepClaim, KeepAccountConfigured
-// and the database clock (keep.Store.DatabaseTime).
+// CanResumeKeepSelection and the database clock (keep.Store.DatabaseTime).
 type ReconcileSources struct {
+	CanResume  func(debrid.KeepClaim, string) bool
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(context.Context, func(context.Context) (time.Time, error)) []debrid.Observation
 	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
@@ -147,10 +150,15 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 	return func(ctx context.Context, d keep.Dispatch) (keep.Settlement, error) {
 		ev := a.Evidence(ctx, d)
 		in := Reduce(d, ev)
+		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.CanResume != nil {
+			in.CanResume = s.CanResume(ev.Claim, in.Reading.ItemID)
+		}
 		if in.Reading.State != keep.ReadFailed {
 			return in, nil
 		}
-		return in, ev.Failure()
+		err := ev.Failure()
+		in.RetryAt = core.SourceRetryAt(err)
+		return in, err
 	}
 }
 

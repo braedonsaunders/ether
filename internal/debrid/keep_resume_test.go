@@ -63,7 +63,8 @@ func TestResumeKeepSelection(t *testing.T) {
 				t.Fatal(err)
 			}
 			var allowed []string
-			q := KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: keepEpisode(), SelectCount: n, AuthorizeSelect: func(ctx context.Context, sel KeepSelection) error {
+			var sent bool
+			q := KeepResume{Sent: &sent, ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: keepEpisode(), SelectCount: n, AuthorizeSelect: func(ctx context.Context, sel KeepSelection) error {
 				if tc.name == "veto" {
 					return context.Canceled
 				}
@@ -83,6 +84,9 @@ func TestResumeKeepSelection(t *testing.T) {
 			err := s.ResumeKeepSelection(ctx, "account", q)
 			if tc.name == "off" && !errors.Is(err, ErrKeepAddsOff) || tc.name == "closed" && !errors.Is(err, errKeepClosed) {
 				t.Fatalf("claim checked before admission: %v", err)
+			}
+			if sent != (tc.want != nil) {
+				t.Errorf("selection sent %v, want %v", sent, tc.want != nil)
 			}
 			if (err == nil) != (tc.want != nil) || !slices.Equal(allowed, tc.want) || !slices.Equal(a.selects(), tc.want) || a.f.adds.Load() != 0 {
 				t.Fatalf("allowed %v, selected %v, err %v", allowed, a.selects(), err)

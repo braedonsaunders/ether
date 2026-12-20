@@ -924,3 +924,22 @@ func TestReconcileRemovalsOnly(t *testing.T) {
 		t.Fatalf("row moved without evidence: %+v -> %+v", before, after)
 	}
 }
+
+func TestSelectionStopReportedOnEntry(t *testing.T) {
+	notes := recordWarnings(t)
+	e := newTurnEnv(t)
+	j, d := e.waitingAdd(1)
+	e.fake.answer = func(d keep.Dispatch, now time.Time) (keep.Settlement, error) {
+		return keep.Settlement{Reading: keep.Reading{State: keep.ReadLookup, At: now, Item: keep.ItemSelect, ItemID: "item"}}, nil
+	}
+	for range 2 {
+		e.clock.add(time.Hour)
+		check(t, e.turn().err)
+		if got := must(e.base.Job(t.Context(), j.ID)); got.Park != keep.ParkEvidence || got.Adds != 1 || e.steps[j.ID] != 0 {
+			t.Fatal(got)
+		}
+	}
+	if got := notes.take(); matching(got, d.ID, "creation not confirmed") != 1 {
+		t.Fatal(got)
+	}
+}

@@ -1,10 +1,13 @@
 package match
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"testing"
+	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -86,3 +89,34 @@ func TestReconcilePass(t *testing.T) {
 }
 
 var errAny = errors.New("any error")
+
+func TestSelectionPass(t *testing.T) {
+	for _, name := range []string{"local", "disabled", "unsupported", "missing", "cooldown"} {
+		t.Run(name, func(t *testing.T) {
+			f := &fakeAccounts{answers: map[string]debrid.KeepLookup{"item": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedAwaitSelection}}}
+			until := rcAt.Add(time.Hour)
+			if name == "cooldown" {
+				f.answers["item"] = debrid.KeepLookup{Err: &core.SourceCooldownError{Until: until}}
+			}
+			src := f.sources()
+			src.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+				return debrid.KeepClaim{ItemID: "item"}, name != "missing", nil
+			}
+			src.CanResume = func(c debrid.KeepClaim, id string) bool { return name != "disabled" && c.ItemID == id }
+			d := rcDispatch(func(d *keep.Dispatch) { d.ItemID = "item" })
+			if name == "unsupported" {
+				d.ProviderKind = "torbox"
+			}
+			got, err := src.Pass()(t.Context(), d)
+			if name == "cooldown" {
+				if !got.RetryAt.Equal(until) {
+					t.Fatal(got.RetryAt, err)
+				}
+				return
+			}
+			if err != nil || got.CanResume != (name == "local") {
+				t.Fatal(err, got)
+			}
+		})
+	}
+}

@@ -499,7 +499,7 @@ func TestReconcileUnreadableColumns(t *testing.T) {
 }
 
 func TestFollowStreak(t *testing.T) {
-	for _, item := range []ItemState{ItemTransfer, ItemSelect} {
+	for _, item := range []ItemState{ItemTransfer, ItemSelect, ItemUsable} {
 		s, _, clock := newTestStore(t)
 		j, d := openAdd(t, s, clock, 1)
 		must(s.BindSelection(t.Context(), d.ID, "T1", []string{"1"}))
@@ -520,18 +520,79 @@ func TestReconcileSelectionDue(t *testing.T) {
 		d = must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
 		asJob(t, s, j, JobParked, d.ReadAt)
 		clock.db = d.ReadAt
-		in := Settlement{DispatchID: d.ID, Reading: complete(clock.db, ItemSelect, "T1")}
+		in := Settlement{CanResume: true, DispatchID: d.ID, Reading: complete(clock.db, ItemSelect, "T1")}
 		if created {
 			in.Claim = Claim{ClaimID: d.ClaimID, InstallID: d.InstallID, KeepLane: true, State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, ItemID: "T1"}
 		}
 		out := must(s.SettleDispatch(ctx, leader, in, park))
 		got := must(s.Job(ctx, j.ID))
-		want := out.ReadAt
+		want, action := Passive, DispatchFollow
 		if created {
+			action = DispatchResume
 			want = clock.db
 		}
-		if out.Decision.Action != DispatchResume || out.Decision.Created != created || !out.ReadAt.After(clock.db) || !got.WaitUntil.Equal(want) {
+		if out.Decision.Action != action || out.Decision.Created != created || !out.ReadAt.After(clock.db) || !got.WaitUntil.Equal(want) {
 			t.Errorf("created %v: decision %+v, wait %v, now %v", created, out.Decision, got.WaitUntil, clock.db)
 		}
+	}
+}
+
+func TestSelectionHandoff(t *testing.T) {
+	for _, name := range []string{"blocked", "spent", "parked", "retry", "permanent", "ready", "closed", "enabled"} {
+		t.Run(name, func(t *testing.T) {
+			s, _, clock := newTestStore(t)
+			ctx := t.Context()
+			j, d := openAdd(t, s, clock, 1)
+			d = must(s.BindSelection(ctx, d.ID, "T1", []string{"1"}))
+			if name == "spent" {
+				d = must(s.BindSelection(ctx, d.ID, "T1", []string{"2"}))
+			}
+			j = asJob(t, s, j, JobParked, d.ReadAt)
+			clock.db = d.ReadAt
+			in := Settlement{DispatchID: d.ID, CanResume: name != "blocked" && name != "enabled", Reading: complete(clock.db, ItemSelect, "T1"), Claim: Claim{ClaimID: d.ClaimID, InstallID: d.InstallID, KeepLane: true, State: ClaimAcked, Origin: ClaimOriginCreated, Proof: ClaimProofStrong, ItemID: "T1"}}
+			first := must(s.SettleDispatch(ctx, leader, in, park))
+			j = must(s.Job(ctx, j.ID))
+			if name == "blocked" || name == "spent" || name == "enabled" {
+				if j.Park != ParkEvidence || first.SelectionStopped == "" {
+					t.Fatalf("missing passive wait or reason: %+v %+v", j, first)
+				}
+			} else {
+				j.WaitUntil, j.Park = Passive, ParkEvidence
+				if name == "permanent" {
+					j.Park = ParkPermanent
+				}
+				if name == "retry" {
+					j.Park = ""
+					j.WaitingSince = clock.db
+					j.RetryAt = clock.db.Add(time.Hour)
+					j.WaitUntil = j.RetryAt
+				}
+				j = must(s.UpdateJob(ctx, j))
+			}
+			clock.db = first.ReadAt
+			in.Reading.At = clock.db
+			switch name {
+			case "ready":
+				in.Reading.Item = ItemUsable
+			case "closed":
+				in.Reading.Item = ItemAbsent
+				in.Reading.ItemID = ""
+			case "enabled":
+				in.CanResume = true
+			}
+			second := must(s.SettleDispatch(ctx, leader, in, func(j Job, out Settled, now time.Time) (Job, error) {
+				j.Park = ""
+				j.RetryAt = time.Time{}
+				return park(j, out, now)
+			}))
+			got := must(s.Job(ctx, j.ID))
+			if name == "ready" || name == "closed" || name == "enabled" {
+				if got.Park != "" || got.WaitUntil.After(clock.db) {
+					t.Fatalf("new evidence did not wake job: %+v", got)
+				}
+			} else if got.WaitUntil != j.WaitUntil || got.Park != j.Park || !got.RetryAt.Equal(j.RetryAt) || second.SelectionStopped != "" {
+				t.Fatalf("changed park or repeated reason: %+v %+v", got, second)
+			}
+		})
 	}
 }

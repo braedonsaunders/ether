@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"slices"
 	"time"
 
@@ -157,25 +158,45 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 }
 
 func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
-	r := runner.Result{Verdict: runner.Downloading, Coverage: j.Coverage}
-	if d.InstallID != p.InstallID || d.ProviderKind != config.DebridRealDebrid || d.SelectCount >= keep.MaxSelections {
+	r := runner.Result{Coverage: j.Coverage}
+	stop := func(reason string) runner.Result {
+		slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", reason)
+		if !runner.IsPermanent(r.Err) {
+			r.Verdict = runner.Unverified
+		}
 		return r
+	}
+	switch {
+	case d.InstallID != p.InstallID:
+		return stop("another installation")
+	case d.ProviderKind != config.DebridRealDebrid:
+		return stop("unsupported provider")
+	case d.SelectCount >= keep.MaxSelections:
+		return stop("selections spent")
 	}
 	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, InfoHash: d.ContentKey}
 	if d.Target != "" {
-		rel.Target = &core.ReleaseTarget{}
-		if err := json.Unmarshal([]byte(d.Target), rel.Target); err != nil {
-			return runner.Result{Err: err}
+		if err := json.Unmarshal([]byte(d.Target), &rel.Target); err != nil || rel.Target == nil {
+			r.Err = runner.Permanent(errors.New("keep: invalid stored file target"))
+			return stop("invalid stored file target")
 		}
 	}
-	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{
+	var sent bool
+	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
 		ClaimID: d.ClaimID, CredentialFP: d.CredentialFP, ItemID: d.ItemID, SelectCount: d.SelectCount, Release: rel,
 		AuthorizeSelect: func(ctx context.Context, sel debrid.KeepSelection) error {
 			return p.bindSelection(ctx, j, d.ID, sel)
 		},
 	})
-	// No new add receipt. The next reading confirms the selection.
-	*p = *p.newPass()
+	if sent && p.loaded {
+		p.changed(d.AccountFP)
+	}
+	if reason := debrid.KeepSelectionStop(r.Err); reason != "" {
+		return stop(reason)
+	}
+	if r.Err == nil {
+		r.Verdict = runner.Downloading
+	}
 	return r
 }
 

@@ -49,6 +49,8 @@ type Publication struct {
 // are the owner's, from the request it sent: a reconciliation caller passes
 // none it did not receive itself, and never a reused one.
 type Settlement struct {
+	// CanResume is the local eligibility check for the observed selection.
+	CanResume  bool
 	DispatchID string
 	Receipt    Receipt
 	Claim      Claim
@@ -77,7 +79,9 @@ type Settler struct {
 
 // Settled is what a settlement applied.
 type Settled struct {
-	Decision DispatchDecision
+	// SelectionStopped is set only on entry to an evidence park.
+	SelectionStopped string
+	Decision         DispatchDecision
 	// Charged: this settlement counted the send in the job's adds.
 	Charged bool
 	// Bound: the item became the job's choice.
@@ -224,8 +228,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			return err
 		}
 		// One clock: every write below (row, job, publication) uses at, so
-		// the job's next run is exactly the row's stored read_at, except for
-		// a handoff to the job, which makes it due now.
+		// the job can take a handoff now while the dispatch waits to be read.
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
 		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
@@ -238,6 +241,14 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			// No job wants the item any more: it stays on the account as a
 			// possible match, and the row closes.
 			dec.Action = DispatchClose
+		}
+		// Only a fresh, locally actionable selection can leave a passive
+		// wait. Keep blocked items pending so newly available proof or
+		// permission can make the same item actionable on a later reading.
+		selection := !inline && in.Reading.Item == ItemSelect && (dec.Action == DispatchResume || dec.Action == DispatchFollow)
+		resume := selection && dec.Action == DispatchResume && dec.Created && in.CanResume && !(d.SelectCount > 0 && d.ItemID != dec.ItemID)
+		if selection && !resume {
+			dec.Action = DispatchFollow
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
 		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: ms(d.AuthorizedAt) == 0}
@@ -336,14 +347,28 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if n.Status != JobRunning {
 				n.OwnerNode = j.OwnerNode
 			}
-			resume := !inline && current && dec.Action == DispatchResume && dec.Created
-			if (out.Adopt || resume) && (n.Status == JobParked || n.Status == JobQueued) {
-				// Due now, whatever the continuation chose: the row reads
-				// again only after DownloadRecheck, so the job walk, which
-				// runs after reconciliation, meets the job first.
-				n.Park, n.RetryAt = "", time.Time{}
-				if n.Status == JobParked {
-					n.WaitUntil = at
+			if !inline && current && (n.Status == JobParked || n.Status == JobQueued) {
+				// The continuation normally follows the dispatch deadline. An
+				// unchanged observation must not replace a selection wait.
+				same := d.State == DispatchSelecting && d.ItemID == dec.ItemID
+				retry := j.Outcome == JobWaiting && (!j.WaitingSince.IsZero() || !j.RetryAt.IsZero())
+				waiting := j.Park != "" || retry && d.State == DispatchSelecting
+				switch {
+				case out.Adopt || dec.Action == DispatchClose || resume && !(same && waiting):
+					n.Park, n.RetryAt = "", time.Time{}
+					if n.Status == JobParked {
+						n.WaitUntil = at
+					}
+				case j.Park != "" || waiting && (resume || dec.Action == DispatchWait):
+					n = j
+				case selection:
+					n.Status, n.Outcome, n.Park, n.WaitUntil, n.RetryAt = JobParked, JobWaiting, ParkEvidence, Passive, time.Time{}
+					out.SelectionStopped = "selection unavailable on this installation"
+					if d.SelectCount >= MaxSelections {
+						out.SelectionStopped = "selections spent"
+					} else if !dec.Created {
+						out.SelectionStopped = "creation not confirmed"
+					}
 				}
 			}
 			if _, err := st.updateJob(ctx, n); err != nil {
@@ -431,15 +456,15 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
 	case dec.Action == DispatchBind && !canBind:
 	case dec.Action == DispatchBind && in.Publication == nil && recovery:
-		dec.Action, dec.ReadAt, adopt = DispatchFollow, at.Add(DownloadRecheck), true
+		dec.Action, adopt = DispatchFollow, true
 	case dec.Action == DispatchBind && in.Publication == nil:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
-	case dec.Action == DispatchFollow || dec.Action == DispatchResume:
-		if d.SelectCount >= MaxSelections {
-			dec.Action = DispatchFollow
-		}
+	case dec.Action == DispatchResume && d.SelectCount >= MaxSelections:
+		dec.Action = DispatchFollow
+	}
+	if dec.Action == DispatchFollow || dec.Action == DispatchResume {
 		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter))
 	}
 	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone

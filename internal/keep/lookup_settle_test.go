@@ -85,7 +85,7 @@ func TestSettleLookup(t *testing.T) {
 		{"recorded item, same hash under another id, transfer: followed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "T2", "") }, DispatchFollow, false, "T2", "", false},
 		{"selected item, same hash under another id awaiting selection: followed, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T2", "") }, DispatchFollow, false, "T2", "", true},
 		{"selected item, same hash under another id, usable: adopted, selections spent", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemUsable, "T2", "") }, DispatchFollow, true, "T2", "", true},
-		{"selected item awaiting selection, same id: resumed", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T1", "") }, DispatchResume, false, "T1", "", false},
+		{"recorded selection without creation proof: followed", selected("T1"), func(at time.Time) Reading { return lookup(at, ItemSelect, "T1", "") }, DispatchFollow, false, "T1", "", false},
 		{"recorded item replaced by a queue entry: the row follows the entry", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemTransfer, "", "Q9") }, DispatchFollow, false, "", "Q9", false},
 		{"clean miss: closed", nil, func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},
 		{"recorded item gone: closed", recorded("T1"), func(at time.Time) Reading { return lookup(at, ItemAbsent, "", "") }, DispatchClose, false, "", "", false},

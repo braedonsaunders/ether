@@ -58,7 +58,7 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
 	return &runner.Reconcile{Removals: s.RecoverKeepRemovals, Evidence: match.ReconcileSources{
-		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccounts,
+		CanResume: s.CanResumeKeepSelection, Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccounts,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
 }

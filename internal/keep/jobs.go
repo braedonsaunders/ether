@@ -45,7 +45,7 @@ var Passive = time.Date(9999, 12, 31, 0, 0, 0, 0, time.UTC)
 // Why a passive wait waits. The column is separate from Reason, which
 // carries the pick identity and what the owner sees.
 const (
-	// ParkEvidence waits for health evidence about the chosen release:
+	// ParkEvidence waits for new health or selection evidence:
 	// fresh evidence or a successor job ends it, never a release.
 	ParkEvidence = "evidence"
 	// ParkPermanent follows an error no timer can fix. A settings change
