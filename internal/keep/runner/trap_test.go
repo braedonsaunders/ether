@@ -38,7 +38,7 @@ func (idleStep) Run(context.Context, keep.Job) runner.Result {
 // account behind a transport that answers reads and fails the test on any
 // other request, or on a request outside Keep's background lane: the removing records and the open adds are settled from
 // reads alone (a by-id gone, a by-id present, a hash in the account's
-// list), and nothing that adds, deletes or selects is sent.
+// list and an account removed from configuration), and nothing that adds, deletes or selects is sent.
 func TestReconcileSendsNoMutation(t *testing.T) {
 	reconcileTransport(t, false)
 }
@@ -51,6 +51,7 @@ func TestReconcilePartialRemovalPage(t *testing.T) {
 
 func reconcileTransport(t *testing.T, partial bool) {
 	ctx := t.Context()
+	const successor = "fedcba9876543210fedcba9876543210"
 	const install = "0123456789abcdef0123456789abcdef"
 	hash := func(c string) string { return strings.Repeat(c, 40) }
 	var mu sync.Mutex
@@ -94,7 +95,7 @@ func reconcileTransport(t *testing.T, partial bool) {
 		t.Skip("the refusing trigger is written for SQLite")
 	}
 	cfg := config.Debrid{Providers: []config.DebridProvider{{ID: "rd", Kind: config.DebridRealDebrid, APIKey: "test-key-123", Enabled: true}}}
-	svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: install, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	svc := debrid.NewService(cfg, debrid.Options{DB: db, InstallID: successor, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 		ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: trap}}})
 	t.Cleanup(func() { svc.Close() })
 
@@ -126,12 +127,16 @@ func reconcileTransport(t *testing.T, partial bool) {
 			t.Fatal(err)
 		}
 	}
-	// Three open adds of jobs whose owner's lease ran out.
+	_, err := db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at,
+ item_id, item_kind, origin, proof, outcome, remove_state, cleanup_due) VALUES ('trial', 'rd', ?, ?, ?, ?, 'trial', 'acked', 1, 1, '24', 'torrent', 'created', 'strong', 'not-cached', 'due', 1)`,
+		config.DebridRealDebrid, account.CredentialFP, hash("9"), install)
+	check(t, err)
+	// Four open adds of jobs whose owner's lease ran out.
 	type add struct {
 		item, hash string
 		id         string
 	}
-	adds := []*add{{item: "11", hash: hash("a")}, {item: "12", hash: hash("b")}, {item: "", hash: hash("c")}}
+	adds := []*add{{item: "11", hash: hash("a")}, {item: "12", hash: hash("b")}, {item: "", hash: hash("c")}, {item: "14", hash: hash("f")}}
 	for n, a := range adds {
 		k, err := st.Add(ctx, keep.Keep{TitleKey: core.MovieKey(int64(n + 1))}, keep.Reason{Reason: "owner", Source: "1"})
 		check(t, err)
@@ -142,10 +147,20 @@ func reconcileTransport(t *testing.T, partial bool) {
 			return cur, nil
 		})
 		check(t, err)
-		d, err := st.BeginDispatch(ctx, keep.Dispatch{JobID: j.ID, KeepID: j.KeepID, TitleKey: j.TitleKey, Node: "a", ProviderID: "rd", ProviderKind: config.DebridRealDebrid,
+		provider := "rd"
+		if a.item == "14" {
+			provider = "retired"
+		}
+		d, err := st.BeginDispatch(ctx, keep.Dispatch{JobID: j.ID, KeepID: j.KeepID, TitleKey: j.TitleKey, Node: "a", ProviderID: provider, ProviderKind: config.DebridRealDebrid,
 			AccountFP: account.AccountFP, CredentialFP: account.CredentialFP, ContentKey: a.hash, ReleaseID: "rel", Purpose: "keep-new", ClaimID: fmt.Sprintf("claim-%d", n), InstallID: install})
 		check(t, err)
 		a.id = d.ID
+		if a.item == "12" {
+			_, err = db.ExecContext(ctx, `INSERT INTO debrid_claims (claim_id, provider_id, provider_kind, account_fp, info_hash, install_id, purpose, state, sent_at, acked_at,
+ item_id, item_kind, origin, proof, lane) VALUES (?, 'rd', ?, ?, ?, ?, 'keep-new', 'acked', 1, 1, ?, 'torrent', 'created', 'strong', 'keep-add')`,
+				d.ClaimID, d.ProviderKind, d.CredentialFP, a.hash, install, a.item)
+			check(t, err)
+		}
 		if a.item != "" {
 			if _, err := db.ExecContext(ctx, `UPDATE keep_dispatches SET item_id=? WHERE dispatch_id=?`, a.item, d.ID); err != nil {
 				t.Fatal(err)
@@ -160,14 +175,14 @@ func reconcileTransport(t *testing.T, partial bool) {
 	seen = nil
 	mu.Unlock()
 
-	src := match.ReconcileSources{Observe: svc.ObserveKeepAccounts, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime}
+	src := match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccounts, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime}
 	r := runner.Runner{Store: st, NewPass: func() runner.Step { return idleStep{} },
 		Reconcile: &runner.Reconcile{Removals: svc.RecoverKeepRemovals, Evidence: src.Pass}}
 	if partial {
-		_, err := db.ExecContext(ctx, `CREATE TRIGGER refuse_lookup BEFORE UPDATE OF remove_lookup_at ON debrid_claims BEGIN SELECT RAISE(ABORT, 'refused'); END`)
+		_, err = db.ExecContext(ctx, `CREATE TRIGGER refuse_lookup BEFORE UPDATE OF remove_lookup_at ON debrid_claims BEGIN SELECT RAISE(ABORT, 'refused'); END`)
 		check(t, err)
 		notes := runner.RecordWarnings(t)
-		if err := runner.TurnOnce(ctx, r, "a"); err == nil || !strings.Contains(err.Error(), "refused") {
+		if err := runner.TurnOnce(ctx, r, "b"); err == nil || !strings.Contains(err.Error(), "refused") {
 			t.Fatalf("want refused write, got %v", err)
 		}
 		var state string
@@ -181,7 +196,7 @@ func reconcileTransport(t *testing.T, partial bool) {
 		_, err = db.ExecContext(ctx, `DROP TRIGGER refuse_lookup`)
 		check(t, err)
 	}
-	check(t, runner.TurnOnce(ctx, r, "a"))
+	check(t, runner.TurnOnce(ctx, r, "b"))
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -204,14 +219,19 @@ func reconcileTransport(t *testing.T, partial bool) {
 	if g, l := claim("rm-gone"), claim("rm-left"); g != "removed" || l == "removing" || l == "removed" {
 		t.Fatalf("removing records: gone %q, left %q", g, l)
 	}
+	if state := claim("trial"); state != "due" {
+		t.Fatalf("foreign trial: %q", state)
+	}
 	row := func(id string) (state, item string, err error) {
 		err = db.QueryRowContext(ctx, `SELECT state,item_id FROM keep_dispatches WHERE dispatch_id=?`, id).Scan(&state, &item)
 		return state, item, err
 	}
-	if _, _, err := row(adds[0].id); !errors.Is(err, sql.ErrNoRows) {
-		t.Fatalf("the add whose item is gone: %v, want it closed", err)
+	for _, a := range []*add{adds[0], adds[3]} {
+		if _, _, err := row(a.id); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("add for item %s: %v, want it closed", a.item, err)
+		}
 	}
-	for _, a := range adds[1:] {
+	for _, a := range adds[1:3] {
 		want := a.item
 		if want == "" {
 			want = "13"
