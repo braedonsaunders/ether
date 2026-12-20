@@ -67,7 +67,7 @@ func TestRouteClaimMigration(t *testing.T) {
 			ctx := t.Context()
 			open := ctx
 			if name == "upgrade" {
-				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 4})
+				open = store.WithMigrationCeiling(ctx, map[string]int{"keep": 5})
 			}
 			db := must(store.OpenMemory(open))
 			defer db.Close()

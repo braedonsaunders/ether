@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"maps"
 	"net/http"
 	"slices"
@@ -300,7 +301,7 @@ func (s *ImageGrantService) SignArtworkSet(ctx context.Context, req frontend.Ima
 	}
 	macKey, encBlock, err := s.grantKeys()
 	if err != nil {
-		return nil, core.ErrNotAvailable
+		return nil, fmt.Errorf("%w: %v", frontend.ErrImageGrantSigning, err)
 	}
 	ctx = frontend.WithArtworkRows(ctx)
 	if !req.IncludeVariants {
@@ -410,11 +411,11 @@ func sealTitleBatchItem(macKey []byte, encBlock cipher.Block, surface string, vi
 			claims.Path = calendarImageGrantPrefix + claims.Path
 		}
 		if !validateImageClaims(claims) {
-			return frontend.ImageBatchItem{}, core.ErrNotAvailable
+			return frontend.ImageBatchItem{}, frontend.ErrImageGrantSigning
 		}
 		secret, err := sealImageGrant(macKey, encBlock, surface, claims)
 		if err != nil {
-			return frontend.ImageBatchItem{}, err
+			return frontend.ImageBatchItem{}, fmt.Errorf("%w: %v", frontend.ErrImageGrantSigning, err)
 		}
 		chosen[image.Kind] = true
 		item.Images = append(item.Images, frontend.GrantedImage{Image: image, Secret: secret})

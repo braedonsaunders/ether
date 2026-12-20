@@ -405,9 +405,6 @@ func (b *builder) build(ctx context.Context) (_ *plan, err error) {
 			return p, nil
 		}
 		if ctx.Err() != nil {
-			if IsRejection(err) {
-				return nil, err
-			}
 			return nil, ctx.Err()
 		}
 		if !regrouped && c.kind == nzb.KindRAR && len(c.files) == 1 && errors.Is(err, archive.ErrMissingVolume) {

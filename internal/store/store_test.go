@@ -270,6 +270,17 @@ func TestFileSQLiteKeepsWarmConnections(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { db.Close() })
+	// The store pools a database file's connections itself (sqliteConns), so
+	// they are counted there and not in database/sql's statistics.
+	pool := sqlitePoolOf(db)
+	if pool == nil {
+		t.Fatal("the database file has no connection pool of its own")
+	}
+	counts := func() (idle, open int) {
+		pool.mu.Lock()
+		defer pool.mu.Unlock()
+		return len(pool.idle), pool.live
+	}
 	held := make([]*sql.Conn, 4)
 	for i := range held {
 		c, err := db.Conn(ctx)
@@ -277,15 +288,20 @@ func TestFileSQLiteKeepsWarmConnections(t *testing.T) {
 			t.Fatal(err)
 		}
 		held[i] = c
+		// A checkout takes its SQLite connection at first use.
+		if err := c.PingContext(ctx); err != nil {
+			t.Fatal(err)
+		}
 	}
+	_, opened := counts()
 	for _, c := range held {
 		if err := c.Close(); err != nil {
 			t.Fatal(err)
 		}
 	}
-	stats := db.Stats()
-	if stats.MaxIdleClosed != 0 || stats.Idle < 4 {
-		t.Fatalf("warm pool idle=%d closed=%d", stats.Idle, stats.MaxIdleClosed)
+	idle, open := counts()
+	if open != opened || idle < 4 {
+		t.Fatalf("warm pool idle=%d closed=%d", idle, opened-open)
 	}
 }
 

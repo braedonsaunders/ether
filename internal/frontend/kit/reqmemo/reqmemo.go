@@ -132,6 +132,12 @@ func Snapshot[T any](ctx context.Context, key string, load func() (T, error)) (T
 	return once()
 }
 
+// ForgetSnapshot drops the point read and the coalesced page read for key.
+func ForgetSnapshot(ctx context.Context, key string) {
+	Forget(ctx, key)
+	Forget(ctx, key+":snapshot")
+}
+
 // Forget drops key, for a request that writes what it read.
 func Forget(ctx context.Context, key string) {
 	if m := fromContext(ctx); m != nil {

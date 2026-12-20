@@ -50,6 +50,34 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: Give the SQLite sweep a copy-on-write file system
+        if: inputs.backend == 'sqlite'
+        shell: bash
+        run: |
+          # Before a cold start, a worker whose previous route changed its
+          # database gets a fresh copy of the fixture. With reflinks that copy
+          # is a clone and costs the same at any library size. ext4 has none,
+          # so every reset would copy the whole large database. Keep the
+          # fixtures and the test's temporary files on a sparse XFS image
+          # with reflinks on.
+          set -euo pipefail
+          if ! command -v mkfs.xfs >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq xfsprogs
+          fi
+          base=/mnt
+          if ! sudo test -d "$base"; then base="$RUNNER_TEMP"; fi
+          image="$base/route-sweep-cow.img"
+          avail=$(df --output=avail -B1 "$base" | tail -n 1)
+          sudo truncate -s "$((avail * 9 / 10))" "$image"
+          sudo mkfs.xfs -q -m reflink=1 "$image"
+          mount_point="$RUNNER_TEMP/route-sweep-fixtures"
+          mkdir -p "$mount_point"
+          sudo mount -o loop "$image" "$mount_point"
+          sudo chown "$(id -u):$(id -g)" "$mount_point"
+          mkdir "$mount_point/tmp"
+          printf 'ROUTE_SWEEP_TMPDIR=%s\n' "$mount_point/tmp" >> "$GITHUB_ENV"
+          df -hT "$mount_point"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: ${{ inputs.backend == 'postgres' && 'route-sweep-pg-fixtures' || 'route-sweep-sqlite-fixtures' }}
@@ -107,6 +135,8 @@ jobs:
           export ETHER_ROUTE_SWEEP_REPORT="$RUNNER_TEMP/route-sweep/$REPORT_NAME"
           args=()
           if [ "$MODE" = quick ]; then args+=(-short); fi
+          # Database replicas are cloned next to the fixtures they come from.
+          if [ -n "${ROUTE_SWEEP_TMPDIR:-}" ]; then export TMPDIR="$ROUTE_SWEEP_TMPDIR"; fi
           bash scripts/ci/checks.sh run go test "${args[@]}" ./internal/app -run '^TestRouteScalingSweep$' -count=1 -timeout 55m -v -args -perf-gate="$MODE"
       - name: Remove synthetic credentials from the shard report
         if: always()

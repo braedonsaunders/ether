@@ -125,6 +125,12 @@ type SearchListDetailsCatalog interface {
 	SearchListDetails(context.Context, []Title) ([]Title, error)
 }
 
+// SearchShowCountsCatalog lets one search response complete the aired counts
+// of shows drawn from several catalogue projections in a single read.
+type SearchShowCountsCatalog interface {
+	DeferSearchShowCounts(context.Context) (context.Context, func([]Title) error)
+}
+
 // LocalSearchMembershipCatalog finds indexed title matches in the requested
 // local catalogue sources. Callers must apply viewer and library policy
 // before exposing the titles.

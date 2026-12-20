@@ -218,6 +218,8 @@ export function failedReason(reason: string, outcome?: AttemptOutcome): string {
     return t("The folder or drive holding this file is offline");
   }
   switch (outcome?.code) {
+    case "plex_sign_in_rejected":
+      return t("This device's Plex sign-in wasn't accepted");
     case "indexer_login_rejected":
       return t("{indexer} rejected Ether's login — check its API key in Sources > Indexers", {
         indexer: outcome.subject || t("An indexer"),

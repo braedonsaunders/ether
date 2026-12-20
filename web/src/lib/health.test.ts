@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { usenetProblem } from "./health";
+import { databaseHealth, usenetProblem } from "./health";
 
 describe("usenetProblem timeout classification", () => {
   it("reports TCP dial timeouts as connection timeouts even when wrapped in nntp:", () => {
@@ -15,5 +15,34 @@ describe("usenetProblem timeout classification", () => {
     expect(usenetProblem("backoff", "stat pipeline timed out")).toBe(
       "Provider timed out responding to NNTP commands.",
     );
+  });
+});
+
+describe("databaseHealth while an update finishes in the background", () => {
+  it("says how far the update is on a database with nothing else to report", () => {
+    expect(databaseHealth({ engine: "sqlite", upgrade: { steps: 12, done: 3 } })).toMatchObject({
+      id: "database",
+      level: "ok",
+      statusLabel: "Finishing update · 3 of 12",
+      href: "/maintenance/database",
+    });
+    expect(databaseHealth({ engine: "sqlite", upgrade: { steps: 0, done: 0 } })).toMatchObject({
+      level: "ok",
+      statusLabel: "Finishing update",
+    });
+  });
+
+  it("keeps the line of a database that reports a problem", () => {
+    const damaged = databaseHealth({
+      engine: "sqlite",
+      upgrade: { steps: 12, done: 3 },
+      integrity: { ok: false, checked: new Date().toISOString(), findings: ["page 7"] },
+    });
+    expect(damaged?.level).toBe("error");
+    expect(damaged?.statusLabel).toBeUndefined();
+  });
+
+  it("reports nothing once the update is finished and nothing was checked", () => {
+    expect(databaseHealth({ engine: "sqlite" })).toBeNull();
   });
 });

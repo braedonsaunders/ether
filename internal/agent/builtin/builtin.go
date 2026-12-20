@@ -122,6 +122,10 @@ type ResolverService interface {
 	HistoryEntry(ctx context.Context, id int64) (resolver.HistoryRecord, error)
 	ReleaseHealth(ctx context.Context, releaseID string, titleKey core.RatingKey) (ReleaseHealth, error)
 	LookupRelease(id string) (core.Release, bool)
+	// PinnableRelease finds a complete release among recent search results.
+	// Unlike LookupRelease it has no history fallback: a history entry is a
+	// display stub without protocol or transport fields and cannot be pinned.
+	PinnableRelease(id string) (core.Release, bool)
 	Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error)
 	PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error
 }

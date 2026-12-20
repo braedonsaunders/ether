@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -93,7 +94,7 @@ func detailColdRead(t *testing.T, i *instance, key core.RatingKey, suffix, etag 
 	r.Header.Set("Authorization", "Bearer token")
 	r.Header.Set("X-Vela-Device-Id", "device")
 	r.Header.Set("If-None-Match", etag)
-	// Attach QueryStats so detailColdProvider can detect foreground reads.
+	// Attach request statistics as the frontend middleware does.
 	ctx, _ := store.WithQueryStats(frontend.WithRequestMemo(reqmemo.With(r.Context())))
 	r = r.WithContext(ctx)
 	w := httptest.NewRecorder()
@@ -114,14 +115,13 @@ func detailColdRead(t *testing.T, i *instance, key core.RatingKey, suffix, etag 
 
 type detailColdProvider struct {
 	catalog.TMDB
-	release    chan struct{}
-	foreground atomic.Int64
+	release         chan struct{}
+	showCalls       atomic.Int64
+	lastSeasonCalls atomic.Int64
 }
 
 func (p *detailColdProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVDetails, error) {
-	if store.QueryStatsFrom(ctx) != nil {
-		p.foreground.Add(1)
-	}
+	p.showCalls.Add(1)
 	d := &tmdb.TVDetails{TVShow: tmdb.TVShow{ID: id, Name: "Cold show", FirstAirDate: "2000-01-01"}, NumberOfSeasons: 30, NumberOfEpisodes: 30, Status: "Ended"}
 	for n := 1; n <= 30; n++ {
 		d.Seasons = append(d.Seasons, tmdb.SeasonSummary{SeasonNumber: n, Name: fmt.Sprint("Season ", n), AirDate: "2000-01-01", EpisodeCount: 1})
@@ -129,8 +129,8 @@ func (p *detailColdProvider) TVDetails(ctx context.Context, id int64) (*tmdb.TVD
 	return d, nil
 }
 func (p *detailColdProvider) SeasonDetails(ctx context.Context, id int64, season int) (*tmdb.SeasonDetails, error) {
-	if store.QueryStatsFrom(ctx) != nil {
-		p.foreground.Add(1)
+	if season == 30 {
+		p.lastSeasonCalls.Add(1)
 	} else {
 		select {
 		case <-p.release:
@@ -175,8 +175,8 @@ func TestVelaDetailFillContract(t *testing.T) {
 			if err := json.Unmarshal(out[field], &seasons); err != nil {
 				t.Fatal(err)
 			}
-			if len(seasons) != 30 || p.foreground.Load() != 1 {
-				t.Fatalf("seasons=%d foreground=%d", len(seasons), p.foreground.Load())
+			if len(seasons) != 30 || p.showCalls.Load() != 1 || p.lastSeasonCalls.Load() != 0 {
+				t.Fatalf("seasons=%d show provider calls=%d last season calls=%d", len(seasons), p.showCalls.Load(), p.lastSeasonCalls.Load())
 			}
 			if w.Header().Get("Cache-Control") != "private, no-store" || len(out["pending"]) == 0 {
 				t.Fatalf("missing partial signal: %s %s", w.Header(), w.Body)
@@ -191,18 +191,35 @@ func TestVelaDetailFillContract(t *testing.T) {
 			if len(out["pending"]) != 0 {
 				t.Fatalf("completed season inherited another season fill: %s", out["pending"])
 			}
-			if len(episodes) != 1 || p.foreground.Load() != 2 {
-				t.Fatalf("episodes=%d foreground=%d", len(episodes), p.foreground.Load())
+			if len(episodes) != 1 || p.lastSeasonCalls.Load() != 1 {
+				t.Fatalf("episodes=%d season provider calls=%d", len(episodes), p.lastSeasonCalls.Load())
 			}
 			detailColdRead(t, i, core.SeasonKey(7331, 30), "/children", "")
-			if p.foreground.Load() != 2 {
-				t.Fatal("stored season fetched again")
+			if p.lastSeasonCalls.Load() != 1 || p.showCalls.Load() != 1 {
+				t.Fatalf("repeat season open: show calls=%d season calls=%d", p.showCalls.Load(), p.lastSeasonCalls.Load())
 			}
 		})
 	}
 	t.Run("extras snapshots", func(t *testing.T) {
 		p := &detailColdVideos{release: make(chan struct{}), finished: make(chan struct{})}
-		x := extras.New(extras.Options{Videos: p, Config: func() config.Extras { return config.Extras{Enabled: true, ResolverCommand: "fake"} }, LookPath: func(string) (string, error) { return "/fake", nil }})
+		committing := make(chan struct{})
+		notifyCommit := sync.OnceFunc(func() { close(committing) })
+		x := extras.New(extras.Options{
+			Videos:   p,
+			Config:   func() config.Extras { return config.Extras{Enabled: true, ResolverCommand: "fake"} },
+			LookPath: func(string) (string, error) { return "/fake", nil },
+			ColdWait: -1,
+			Now: func() time.Time {
+				// The list worker reads the clock under its cache lock just
+				// before committing. The next read must acquire that lock.
+				select {
+				case <-p.finished:
+					notifyCommit()
+				default:
+				}
+				return time.Unix(1900000000, 0)
+			},
+		})
 		defer x.Close()
 		title := core.Title{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Movie", IDs: core.IDs{TMDB: 42}}
 		s := detailColdService(t, store.OpenTest(t), experience.ServiceDeps{
@@ -225,22 +242,9 @@ func TestVelaDetailFillContract(t *testing.T) {
 		detailColdRead(t, i, title.Key, "/extras", w.Header().Get("ETag"))
 		close(p.release)
 		select {
-		case <-p.finished:
-		case <-time.After(5 * time.Second):
-			t.Fatal("extras fill did not finish")
-		}
-		// Completion of the provider happens before the cache commit. Wait only
-		// for the public cache to become available, without scheduling more work.
-		deadline := time.Now().Add(5 * time.Second)
-		for {
-			_, out = detailColdRead(t, i, title.Key, "", w.Header().Get("ETag"))
-			if len(out["pending"]) == 0 {
-				break
-			}
-			if time.Now().After(deadline) {
-				t.Fatal("extras cache did not settle")
-			}
-			time.Sleep(time.Millisecond)
+		case <-committing:
+		case <-t.Context().Done():
+			t.Fatal("extras fill did not reach publication")
 		}
 		complete, out := detailColdRead(t, i, title.Key, "", w.Header().Get("ETag"))
 		var clips []json.RawMessage

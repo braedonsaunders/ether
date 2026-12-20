@@ -272,3 +272,17 @@ func (s *Service) FilterVisibleIDs(ctx context.Context, pluginID, kindKey string
 	}
 	return out, nil
 }
+
+// CollectionCardLibraryPolicy compiles the same plugin library visibility
+// predicate used by FilterVisibleRefs for the current item alias i.
+func (s *Service) CollectionCardLibraryPolicy(ctx context.Context, lib core.Library) (string, []any, error) {
+	policy, err := s.LibraryPolicy(ctx, lib)
+	if err != nil {
+		return "", nil, err
+	}
+	if policy.Passive() {
+		return "1=1", nil, nil
+	}
+	hidden, args, err := s.policySQL(ctx, lib.ID, policy)
+	return "NOT (" + hidden + ")", args, err
+}

@@ -36,6 +36,7 @@ func (v testReleaseChoices) LookupReleaseChoice(context.Context, core.RatingKey,
 
 type testReleaseChoicePolicy struct {
 	frontend.ViewerPolicy
+	testListingDefaults
 	block int64
 }
 
@@ -54,7 +55,9 @@ func TestReleaseChoiceEndpointAndPlayback(t *testing.T) {
 	}})
 	f.srv.setTestPolicy(testReleaseChoicePolicy{})
 	detail := "/library/metadata/" + fightClub.Key.String()
-	if w := f.get(t, detail); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Ready to play") || strings.Count(w.Body.String(), "<Media ") != 2 {
+	if w := f.get(t, detail); w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Ready") ||
+		strings.Contains(w.Body.String(), "Ready to play") || strings.Contains(w.Body.String(), "Needs download") ||
+		strings.Count(w.Body.String(), "<Media ") != 2 {
 		t.Fatalf("stock Play Version menu: %d %s", w.Code, w.Body)
 	}
 	path := detail + "/ether/releases"
@@ -91,7 +94,8 @@ func TestReleaseChoiceEndpointAndPlayback(t *testing.T) {
 		t.Fatalf("played %v, want %q", played, release)
 	}
 	f.srv.setTestPolicy(testReleaseChoicePolicy{block: ownerUser.ID})
-	if w := f.get(t, detail); w.Code != http.StatusOK || strings.Contains(w.Body.String(), "Ready to play") || strings.Count(w.Body.String(), "<Media ") != 1 {
+	if w := f.get(t, detail); w.Code != http.StatusOK || strings.Contains(w.Body.String(), " · Ready") ||
+		strings.Contains(w.Body.String(), "Ready to play") || strings.Count(w.Body.String(), "<Media ") != 1 {
 		t.Fatalf("revoked stock release choices: %d %s", w.Code, w.Body)
 	}
 	for _, target := range []string{path, row.PartKey} {
@@ -120,6 +124,40 @@ func TestPlexReleaseChoiceMergeKeepsReadyCopyAndSeparateFiles(t *testing.T) {
 		out[1].Availability != core.VersionCached || out[2].Release.ID != otherFile.Release.ID ||
 		out[3].Release.ID != otherRelease.Release.ID || versions[1].Release.ID != pack.ID {
 		t.Fatalf("unexpected picker projection: %+v", out)
+	}
+
+	// A cached Usenet/vault choice that matches Auto's corroborated release
+	// upgrades Auto in place instead of appending a duplicate non-Auto row.
+	usenetName := "Star.Blazers.2199.S01E01.1080p.WEB-DL.AAC2.0.H.265-GRP.mkv"
+	autoRel := core.Release{
+		ID: "indexer-usenet-1080", Name: usenetName, Size: 322_122_547,
+		Protocol: core.ProtocolUsenet, Info: core.ReleaseInfo{Height: 1080, Source: core.SourceWEBDL},
+	}
+	vaultChoice := core.ReleaseVariant{
+		Label:        "1080p WEB-DL",
+		Availability: core.VersionCached,
+		Release: core.Release{
+			ID: "vault-usenet-1080", Name: usenetName, Size: 322_122_547,
+			Protocol: core.ProtocolUsenet, Info: core.ReleaseInfo{Height: 1080, Source: core.SourceWEBDL},
+		},
+	}
+	fetch720 := core.ReleaseVariant{
+		Label:        "720p WEB-DL",
+		Availability: core.VersionFetch,
+		Release: core.Release{
+			ID: "indexer-usenet-720", Name: "Star.Blazers.2199.S01E01.720p.WEB-DL.AAC2.0.H.264-GRP.mkv", Size: 429_496_730,
+			Protocol: core.ProtocolUsenet, Info: core.ReleaseInfo{Height: 720, Source: core.SourceWEBDL},
+		},
+	}
+	merged := mergePlexReleaseChoices(
+		[]core.ReleaseVariant{{ID: core.KindAutoVersionID, Auto: true, Release: autoRel, Availability: core.VersionFetch}},
+		[]core.ReleaseVariant{vaultChoice, fetch720},
+		&Request{Product: "Plex for Android (Mobile)"},
+		true,
+	)
+	if len(merged) != 2 || !merged[0].Auto || merged[0].Availability != core.VersionCached ||
+		strings.Contains(merged[1].Label, "Needs download") || strings.Contains(merged[1].Label, "Ready") {
+		t.Fatalf("expected Auto upgraded in place and fetch choice without status text, got %+v", merged)
 	}
 }
 

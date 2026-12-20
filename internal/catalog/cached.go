@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -385,6 +386,8 @@ func (c *Catalog) cachedStored(key core.RatingKey, gen uint64, minute int64) (co
 // cannot change which batches this request needs.
 type searchTitleSnapshots struct {
 	mu         sync.Mutex
+	batchMu    sync.Mutex
+	absent     map[core.RatingKey]bool
 	titles     map[core.RatingKey]storedTitle
 	exports    map[exportCacheKey]core.Title
 	now        time.Time
@@ -412,8 +415,34 @@ func (c *Catalog) snapshotTimeAndGeneration(ctx context.Context) (time.Time, uin
 	return c.now(), c.WriteGeneration()
 }
 
+type pageTitleSnapshotsKey struct{}
+
+// WithPageTitleSnapshots shares complete title reads across the stages of a
+// bounded Home or library page. A new catalogue generation gets a new memo.
+func WithPageTitleSnapshots(ctx context.Context) context.Context {
+	return context.WithValue(reqmemo.WithPageSnapshot(ctx), pageTitleSnapshotsKey{}, true)
+}
+
+func pageTitleSnapshotsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(pageTitleSnapshotsKey{}).(bool)
+	return enabled
+}
+
+func (c *Catalog) titleSnapshots(ctx context.Context, gen uint64, minute int64) *searchTitleSnapshots {
+	if !pageTitleSnapshotsEnabled(ctx) {
+		return c.searchSnapshots(ctx)
+	}
+	snapshot, _ := reqmemo.Snapshot(ctx, fmt.Sprintf("catalog:page-titles:%p:%p:%d:%d", c, c.metadataReader(ctx), gen, minute), func() (*searchTitleSnapshots, error) {
+		return &searchTitleSnapshots{
+			titles: make(map[core.RatingKey]storedTitle),
+			absent: make(map[core.RatingKey]bool),
+		}, nil
+	})
+	return snapshot
+}
+
 func (c *Catalog) storedSnapshot(ctx context.Context, key core.RatingKey, gen uint64, minute int64) (storedTitle, bool) {
-	snapshot := c.searchSnapshots(ctx)
+	snapshot := c.titleSnapshots(ctx, gen, minute)
 	if snapshot != nil {
 		snapshot.mu.Lock()
 		st, ok := snapshot.titles[key]
@@ -422,8 +451,13 @@ func (c *Catalog) storedSnapshot(ctx context.Context, key core.RatingKey, gen ui
 			st.t = cloneTitle(st.t)
 			return st, true
 		}
+		if pageTitleSnapshotsEnabled(ctx) {
+			// The response reads its own key sets regardless of what
+			// earlier requests left in the process title cache.
+			return storedTitle{}, false
+		}
 	}
-	// The request snapshot overlays the shared cache: a shared entry from
+	// The search snapshot overlays the shared cache: a shared entry from
 	// the same generation is pinned into the snapshot so later lookups in
 	// this request see it even if the shared cache is invalidated.
 	st, ok := c.cachedStoredEntry(key, gen, minute)
@@ -445,7 +479,16 @@ func (c *Catalog) snapshotTitle(ctx context.Context, key core.RatingKey, gen uin
 }
 
 func (c *Catalog) rememberStoredSnapshot(ctx context.Context, gen uint64, minute int64, items []storedTitle) {
-	if snapshot := c.searchSnapshots(ctx); snapshot != nil {
+	if shows, _ := ctx.Value(searchShowCountsKey{}).(map[core.RatingKey]bool); shows != nil {
+		complete := make([]storedTitle, 0, len(items))
+		for _, item := range items {
+			if !shows[item.t.Key] {
+				complete = append(complete, item)
+			}
+		}
+		items = complete
+	}
+	if snapshot := c.titleSnapshots(ctx, gen, minute); snapshot != nil {
 		snapshot.mu.Lock()
 		defer snapshot.mu.Unlock()
 		for _, st := range items {
@@ -461,7 +504,7 @@ func (c *Catalog) rememberStoredSnapshot(ctx context.Context, gen uint64, minute
 }
 
 func (c *Catalog) rememberTitleSnapshots(ctx context.Context, gen uint64, minute int64, items []core.Title) {
-	if core.SearchMemoFrom(ctx) == nil {
+	if ctx.Value(searchShowCountsKey{}) == nil && c.titleSnapshots(ctx, gen, minute) == nil {
 		c.rememberTitles(gen, minute, items)
 		return
 	}
@@ -562,7 +605,7 @@ func (c *Catalog) putSnapshotLocked(key core.RatingKey, gen uint64, minute int64
 }
 
 // CachedGetMany applies CachedGet's visibility gates to bounded local reads.
-// Missing or hidden titles are omitted. It never refreshes or admits fallbacks.
+// Hidden and missing titles are omitted.
 func (c *Catalog) CachedGetMany(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	return c.cachedProjectedTitles(ctx, keys, nil)
 }
@@ -641,7 +684,7 @@ func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingK
 		return nil, err
 	}
 	for _, item := range items {
-		if visible(&item) {
+		if (item.Type != core.TypeEpisode && item.Type != core.TypeSeason) || visible(&item) {
 			out[item.Key] = item
 		} else {
 			delete(out, item.Key)
@@ -669,6 +712,19 @@ func (c *Catalog) cachedProjectedTitles(ctx context.Context, keys []core.RatingK
 func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reuse bool, visible func(*core.Title) bool) (map[core.RatingKey]core.Title, error) {
 	out := make(map[core.RatingKey]core.Title, len(keys))
 	projected := reuse && c.canProjectAlternateOrders()
+	if reuse && pageTitleSnapshotsEnabled(ctx) {
+		stored, err := c.readStoredBatch(ctx, keys)
+		if err != nil {
+			return nil, err
+		}
+		for key, row := range stored {
+			title := row.t
+			if visible(&title) || projected && (title.Type == core.TypeEpisode || title.Type == core.TypeSeason) {
+				out[key] = title
+			}
+		}
+		return out, nil
+	}
 	gen := c.writeGen.Load()
 	minute := c.minuteBucket()
 	missing := make([]core.RatingKey, 0, len(keys))
@@ -735,7 +791,7 @@ func (c *Catalog) cachedGetMany(ctx context.Context, keys []core.RatingKey, reus
 }
 
 // ResolveShowParents batches fresh mirrored shows and falls back to Get for
-// stale, missing, or non-show keys. Individual Get failures are omitted, as
+// keys that need detail or source resolution. Individual Get failures are omitted, as
 // inherited visibility treats them as inaccessible.
 func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.Title, error) {
 	if scope, ok := core.LibraryVisibilityScope(ctx); ok && localLibrarySource(scope) != "" {
@@ -755,8 +811,29 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 			}
 		}
 	}
+	tmdbReady := c.TMDBConfigured()
+	mirrorOnly := !tmdbReady && len(c.metadataSources.Configured()) == 0
+	defaultSource := c.metadataSourceDefault.Load() != nil
 	localShow := func(key core.RatingKey, st *storedTitle) bool {
-		return key.Kind() == core.KindShow && st != nil && (c.fresh(st) || !c.TMDBConfigured() || (noReadWait(ctx) && !core.ColdDetail(ctx, key)))
+		if key.Kind() != core.KindShow || key.Allocated() || st == nil {
+			return false
+		}
+		if mirrorOnly {
+			return true
+		}
+		if !tmdbReady || defaultSource {
+			return false
+		}
+		if noReadWait(ctx) {
+			return !core.ColdDetail(ctx, key)
+		}
+		return c.showFresh(st)
+	}
+	refreshLocalShow := func(key core.RatingKey) {
+		if tmdbReady && noReadWait(ctx) {
+			c.loadSeasonsLater(ctx, key.TMDB(), nil)
+			c.reportDetailPending(ctx, key)
+		}
 	}
 	var local []core.Title
 	missing := make([]core.RatingKey, 0, len(keys))
@@ -768,13 +845,8 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 		seen[key] = true
 		if st, ok := c.storedSnapshot(ctx, key, gen, minute); ok && st.metaKnown {
 			if localShow(key, &st) {
-				if !c.fresh(&st) && c.TMDBConfigured() && !key.Allocated() && st.t.IDs.TMDB > 0 {
-					c.loadSeasonsLater(ctx, st.t.IDs.TMDB, nil)
-					c.reportDetailPending(ctx, key)
-				}
-				if c.visibleTitle(&st.t) {
-					local = append(local, st.t)
-				}
+				refreshLocalShow(key)
+				local = append(local, st.t)
 				continue
 			}
 		}
@@ -811,15 +883,15 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 		}
 		var warm []core.Title
 		var warmMeta []*storedTitle
+		var unresolved []core.RatingKey
 		for _, key := range part {
 			st := stored[key]
 			if localShow(key, st) {
-				if !c.fresh(st) && c.TMDBConfigured() && !key.Allocated() && st.t.IDs.TMDB > 0 {
-					c.loadSeasonsLater(ctx, st.t.IDs.TMDB, nil)
-					c.reportDetailPending(ctx, key)
-				}
+				refreshLocalShow(key)
 				warm = append(warm, st.t)
 				warmMeta = append(warmMeta, st)
+			} else {
+				unresolved = append(unresolved, key)
 			}
 		}
 		if err := c.hydrateSlice(ctx, warm); err != nil {
@@ -831,29 +903,20 @@ func (c *Catalog) ResolveShowParents(ctx context.Context, keys []core.RatingKey)
 			st := *warmMeta[i]
 			st.t = warm[i]
 			remember = append(remember, st)
-			if c.visibleTitle(&warm[i]) {
-				local = append(local, warm[i])
-			}
+			local = append(local, warm[i])
 		}
 		if deferred, _ := ctx.Value(deferAiredCountsKey{}).(bool); !deferred {
 			c.rememberStoredSnapshot(ctx, gen, minute, remember)
 		}
-		for _, key := range part {
-			st := stored[key]
-			if localShow(key, st) {
-				continue
-			}
-			title, e := c.Get(ctx, key)
-			if e == nil && title != nil && title.Key == key {
-				out[key] = *title
-			}
-		}
+		fallback(unresolved)
 	}
 	if err := c.ProjectEpisodeTitles(ctx, local); err != nil {
 		return nil, err
 	}
 	for _, title := range local {
-		out[title.Key] = title
+		if c.getVisible(ctx, &title) {
+			out[title.Key] = title
+		}
 	}
 	return out, nil
 }

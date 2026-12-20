@@ -501,6 +501,8 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 		return "sent"
 	case in.Receipt.Outcome == ReceiptRejected:
 		return "refused"
+	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
+		return "no-account"
 	case in.Receipt.Outcome == ReceiptFailed || in.Reading.Item == ItemFailed && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
 		return "failed"
 	}

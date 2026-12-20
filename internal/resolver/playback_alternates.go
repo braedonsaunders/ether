@@ -43,6 +43,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	if !betterOnly || preferredHeight >= 720 {
 		libraryReq := req
 		libraryReq.Exclude = nil
+		libraryReq.SetAsideSlow = nil
 		library, _, _, _ = s.libraryCandidates(ctx, libraryReq, search, profile, "", nil, true)
 		viewerCtx := ctx
 		if req.User != nil {
@@ -63,7 +64,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 				if ctx.Err() != nil || len(pool) >= maxPool {
 					return
 				}
-				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) ||
+				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) || slices.Contains(req.SetAsideSlow, r.ID) ||
 					!core.SameReleaseCut(r.Info, primary.Release.Info) ||
 					(include != nil && !include(r)) {
 					continue

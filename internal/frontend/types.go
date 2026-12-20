@@ -98,6 +98,25 @@ type PlaySession = core.PlaySession
 // SessionLivenessStopped identifies a playback session that is no longer reusable.
 const SessionLivenessStopped = core.SessionLivenessStopped
 
+// SessionLivenessAway identifies a paused session with no viewer action for AwaySessionThreshold.
+const SessionLivenessAway = core.SessionLivenessAway
+
+// AwaySessionThreshold is the idle-pause duration after which a session becomes "away".
+const AwaySessionThreshold = core.AwaySessionThreshold
+
+// AwayResourceReleaser stops encoders and releases buffered media for an away session.
+type AwayResourceReleaser = core.AwayResourceReleaser
+
+// PausedSessionAway reports whether a paused session has had no viewer action for AwaySessionThreshold.
+func PausedSessionAway(state string, lastActionAt, now time.Time) bool {
+	return core.PausedSessionAway(state, lastActionAt, now)
+}
+
+// ViewerReportIsAction distinguishes a viewer control action or advancing playhead from a paused heartbeat.
+func ViewerReportIsAction(prevState string, hasPrevPos bool, prevPos time.Duration, newState string, newPos time.Duration, explicitAction bool) bool {
+	return core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, newState, newPos, explicitAction)
+}
+
 // EffectivePauseRetention returns the paused-stream limit under the shared core
 // liveness rule (configured duration, defaulting to 30m, floored at the
 // abandoned-session window).
@@ -304,4 +323,16 @@ func WithMovieResumeCutoff(ctx context.Context, since time.Time) context.Context
 // when filtering an edited row.
 func WithCollectionRowPresentedMovies(ctx context.Context, keys map[RatingKey]bool) context.Context {
 	return core.WithCollectionRowPresentedMovies(ctx, keys)
+}
+
+func WithTitleTrackDetail(ctx context.Context, key RatingKey) context.Context {
+	return core.WithTitleTrackDetail(ctx, key)
+}
+
+func IsTitleTrackDetail(ctx context.Context, key RatingKey) bool {
+	return core.IsTitleTrackDetail(ctx, key)
+}
+
+func WithCachedTitleTracks(ctx context.Context, key RatingKey) context.Context {
+	return core.WithCachedTitleTracks(ctx, key)
 }

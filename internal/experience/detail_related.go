@@ -2,6 +2,7 @@ package experience
 
 import (
 	"context"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -26,7 +27,7 @@ func (s DetailRelated) SourceVisible(ctx context.Context, viewer *core.User, key
 	return err == nil && s.Visibility.Visible(ctx, viewer, title)
 }
 func (s DetailRelated) Rows(ctx context.Context, viewer *core.User, key core.RatingKey, count int) ([]core.Hub, error) {
-	ctx, cancel := core.WithDetailEnrichment(ctx)
+	ctx, cancel := core.WithDetailRowRead(ctx)
 	defer cancel()
 	return s.rows(ctx, viewer, key, count)
 }
@@ -36,7 +37,20 @@ func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.Rat
 		return nil, nil
 	}
 	ctx = core.WithCatalogViewer(ctx, viewer)
-	hubs, err := s.Source.Related(ctx, viewer, key, count)
+	// Keep a separate allowance for authorizing the rows the source did
+	// finish, even if its optional enrichment uses its entire allowance.
+	sourceCtx := ctx
+	cancel := func() {}
+	if deadline, ok := ctx.Deadline(); ok && !core.DetailRowSnapshot(ctx) {
+		sourceCtx, cancel = context.WithDeadline(ctx, deadline.Add(-time.Until(deadline)/4))
+	}
+	fetch := count
+	if core.LiveApp(ctx) == "plex" {
+		// Related rows use the same member window for their preview and See All.
+		fetch = max(count, 200)
+	}
+	hubs, err := s.Source.Related(sourceCtx, viewer, key, fetch)
+	cancel()
 	if ctx.Err() != nil {
 		return nil, nil
 	}
@@ -58,6 +72,11 @@ func (s DetailRelated) rows(ctx context.Context, viewer *core.User, key core.Rat
 			hub.Items, regular = regular[0], regular[1:]
 		}
 		if len(hub.Items) > 0 {
+			if fetch > count && count > 0 {
+				hub.PublishedItems = hub.Items
+				hub.Items = hub.Items[:min(count, len(hub.Items))]
+				hub.More = len(hub.PublishedItems) > len(hub.Items)
+			}
 			out = append(out, hub)
 		}
 	}

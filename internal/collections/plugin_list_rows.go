@@ -2,12 +2,14 @@ package collections
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // Plugin list rows: a plugin list source or Stremio add-on catalogue placed
@@ -193,22 +195,10 @@ func (c *listRows) evictOldestLocked() {
 
 // purgeSpecs deletes the collections matching where, with their members.
 func (s *Service) purgeSpecs(ctx context.Context, where string, args ...any) error {
-	rows, err := s.db.QueryContext(ctx, `SELECT id FROM collections_specs WHERE `+where, args...)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil || len(ids) == 0 {
+	// PostgreSQL runs the statement-level revision triggers even when a
+	// DELETE matches nothing. Avoid the write on a no-op startup cleanup.
+	var exists bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM collections_specs WHERE `+where+`)`, args...).Scan(&exists); err != nil || !exists {
 		return err
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -216,18 +206,45 @@ func (s *Service) purgeSpecs(ctx context.Context, where string, args ...any) err
 		return err
 	}
 	defer tx.Rollback()
+	// Match saveBuildWithRefs: take spec locks before member and index
+	// locks. Delete all matching specs in one statement before clearing
+	// members, so a bulk purge does not alternate between those locks.
+	rows, err := tx.QueryContext(ctx, `DELETE FROM collections_specs WHERE `+where+` RETURNING id`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return err
+	}
+	var changed []core.RatingKey
 	for _, id := range ids {
+		prior, err := readPluginShelfMembers(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		changed = append(changed, changedPluginShelfMembers(prior, nil, nil)...)
 		if err := s.clearStoredMembersTx(ctx, tx, id); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM collections_specs WHERE id=?`, id); err != nil {
-			return err
-		}
+	}
+	if err := store.MaintainPluginShelves(ctx, tx, store.DialectOf(s.db), changed...); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	s.forgetRowMemo(ctx)
+	if len(ids) > 0 {
+		s.forgetRowMemo(ctx)
+	}
 	for _, id := range ids {
 		s.changed(id)
 	}

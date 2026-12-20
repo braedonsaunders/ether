@@ -25,13 +25,43 @@ var dropUpgradeIndexDDL = regexp.MustCompile(`(?i)^DROP INDEX IF EXISTS ([a-z_][
 // These migrations contain only optional query indexes. PostgreSQL never
 // pins them by name, and subsequent schema migrations work without them.
 func deferredPostgresIndexes(m migration) []upgradeIndex {
+	if m.pgTrigram != nil {
+		return []upgradeIndex{*m.pgTrigram}
+	}
 	switch m.component {
-	case "catalog_client_sort", "catalog_scoped_search", "catalog_latest_movie", "catalog_discovery_episode_seek", "state_completed_home_window":
+	case "catalog":
+		if m.version != 109 {
+			return nil
+		}
+	case "catalog_client_sort", "catalog_scoped_search", "catalog_latest_movie", "catalog_discovery_episode_seek",
+		"catalog_order_coordinate_seek", "catalog_person_credit_order", "catalog_search_identity",
+		"state_completed_home_window", "livetv_home_guide_indexes", "state_playlist_home",
+		"plugin_shelf_projection_seek", "plugin_projected_text_seek":
 		if m.version != 1 {
 			return nil
 		}
 	case "catalog_union_added_order", "plugin_library_browse_order":
 		if m.version != 1 && m.version != 2 {
+			return nil
+		}
+	case "keep":
+		if m.version != 5 {
+			return nil
+		}
+	case "localmedia":
+		if m.version != 36 {
+			return nil
+		}
+	case "plugin_shelf_projection_order":
+		if m.version != 1 && m.version != 2 && m.version != 3 {
+			return nil
+		}
+	case "pluginitems":
+		if m.version != 77 && m.version != 80 {
+			return nil
+		}
+	case "catalog_rating_rank_scale":
+		if m.version != 3 {
 			return nil
 		}
 	case "stats":
@@ -45,7 +75,7 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 	default:
 		return nil
 	}
-	if m.pgApply != nil {
+	if m.pgApply != nil || m.pgChunk != nil {
 		return nil
 	}
 	var indexes []upgradeIndex
@@ -79,9 +109,34 @@ func deferredPostgresIndexes(m migration) []upgradeIndex {
 // Only the short final rename transaction records the migration as applied.
 func RunDeferredPostgresIndexes(ctx context.Context, primary *sql.DB, gate MigrationGate, log *slog.Logger) {
 	db := BackgroundDB(primary)
-	for _, m := range pendingFor(ctx) {
+	// An online open leaves out every migration of a chunked component and
+	// of the components registered after it, not only the ones with a
+	// backfill or an index of their own. A plain migration among them (a
+	// trigger change that follows a backfill) is applied here in its turn;
+	// it used to be skipped and was never recorded on an upgraded database.
+	_, chunked := splitPostgresChunkMigrations(pendingFor(ctx))
+	late := make(map[migrationVersion]bool, len(chunked))
+	for _, m := range chunked {
+		late[migrationVersion{m.component, m.version}] = true
+	}
+	deferred := func(m migration) ([]upgradeIndex, bool) {
 		indexes := deferredPostgresIndexes(m)
-		if len(indexes) == 0 {
+		return indexes, len(indexes) != 0 || m.pgChunk != nil || late[migrationVersion{m.component, m.version}]
+	}
+	// One read tells the console how many of them this start has to see
+	// finished (UpgradeProgress). The work does not depend on it.
+	counted := map[migrationVersion]func(){}
+	if recorded, err := recordedMigrations(ctx, db); err == nil {
+		for _, m := range pendingFor(ctx) {
+			key := migrationVersion{m.component, m.version}
+			if _, ok := deferred(m); ok && !recorded[key] {
+				counted[key] = TrackUpgradeWork(primary)
+			}
+		}
+	}
+	for _, m := range pendingFor(ctx) {
+		indexes, ok := deferred(m)
+		if !ok {
 			continue
 		}
 		for ctx.Err() == nil {
@@ -101,7 +156,7 @@ func RunDeferredPostgresIndexes(ctx context.Context, primary *sql.DB, gate Migra
 				}
 			}
 			if err != nil && ctx.Err() == nil {
-				log.Warn("store: deferred PostgreSQL indexes will retry", "component", m.component, "version", m.version, "err", err)
+				log.Warn("store: deferred PostgreSQL migration will retry", "component", m.component, "version", m.version, "err", err)
 			}
 			timer := time.NewTimer(15 * time.Second)
 			select {
@@ -110,6 +165,9 @@ func RunDeferredPostgresIndexes(ctx context.Context, primary *sql.DB, gate Migra
 				return
 			case <-timer.C:
 			}
+		}
+		if recordedNow := counted[migrationVersion{m.component, m.version}]; recordedNow != nil && ctx.Err() == nil {
+			recordedNow()
 		}
 	}
 }
@@ -136,16 +194,44 @@ func finishDeferredPostgresIndexes(ctx context.Context, conn *sql.Conn, gate Mig
 				continue
 			}
 		}
+		if m.pgTrigram != nil {
+			opclass, err := PostgresTrigramClass(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if opclass == "" {
+				continue
+			}
+			index.definition = strings.ReplaceAll(index.definition, "%1$s", opclass)
+		}
 		if err := BuildPostgresIndex(ctx, conn, upgradeIndexName(index.name), index.definition); err != nil {
 			return err
 		}
 		built = append(built, index)
+	}
+	if m.pgChunk != nil {
+		if err := runPostgresMigrationChunks(ctx, conn, m); err != nil {
+			return err
+		}
 	}
 	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if m.pgChunk != nil {
+		if _, err := tx.ExecContext(ctx, "DELETE FROM schema_migration_progress WHERE component=? AND version=?", m.component, m.version); err != nil {
+			return err
+		}
+	} else if len(indexes) == 0 {
+		if m.pgApply != nil {
+			if err := m.pgApply(ctx, tx); err != nil {
+				return err
+			}
+		} else if _, err := tx.ExecContext(ctx, m.sqlFor(Postgres)); err != nil {
+			return err
+		}
+	}
 	for _, index := range built {
 		if index.replace || index.optional {
 			if _, err := tx.ExecContext(ctx, "DROP INDEX IF EXISTS "+index.name); err != nil {

@@ -343,7 +343,7 @@ func (c *Catalog) HydrateEpisodeLayout(ctx context.Context, show core.RatingKey)
 		if err != nil {
 			return EpisodeLayout{}, err
 		}
-		if err := c.loadSeasons(ctx, t.IDs.TMDB, seasons); err != nil {
+		if _, err := c.loadSeasons(ctx, t.IDs.TMDB, seasons); err != nil {
 			return EpisodeLayout{}, err
 		}
 	} else {

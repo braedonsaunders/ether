@@ -49,3 +49,34 @@ func TestBrowseResponseExpiresAtScopedRelease(t *testing.T) {
 	get("3051", 2)
 	get("3051", 2)
 }
+
+func TestPartialHomeFeedSetsNoStoreBeforeSendingBody(t *testing.T) {
+	for _, path := range []string{"/Items/Latest", "/Items/Resume", "/Shows/NextUp"} {
+		t.Run(path, func(t *testing.T) {
+			builds := 0
+			host := frontend.Host{PageFreshness: func() frontend.PageFreshness { return frontend.PageFreshness{} }}
+			handler := newBrowseCache().wrap(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				builds++
+				w.Header().Set("ETag", `"complete"`)
+				_, _ = w.Write([]byte(`{"Items":`))
+				responseexpiry.From(r.Context()).MarkPartial()
+				_, _ = w.Write([]byte(`[]}`))
+			}), host, nil)
+			for range 2 {
+				r := httptest.NewRequest(http.MethodGet, path, nil)
+				r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{viewer: &frontend.Viewer{ID: 1}}))
+				w := httptest.NewRecorder()
+				handler.ServeHTTP(w, r)
+				response := w.Result()
+				response.Body.Close()
+				if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" ||
+					response.Header.Get("ETag") != "" || w.Body.String() != `{"Items":[]}` {
+					t.Fatalf("response = %d %v %s", response.StatusCode, response.Header, w.Body.String())
+				}
+			}
+			if builds != 2 {
+				t.Fatalf("partial feed was cached: %d builds", builds)
+			}
+		})
+	}
+}

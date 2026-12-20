@@ -115,7 +115,7 @@ func (v *surfaceViewerAdmin) CreateLocalViewer(ctx context.Context, username, pa
 	if err != nil {
 		return nil, mapViewerAdminError(err)
 	}
-	if err := v.app.users.RefreshViewers(ctx); err != nil {
+	if err := v.app.users.RefreshViewer(ctx, id); err != nil {
 		return nil, err
 	}
 	return v.GetViewer(ctx, id)

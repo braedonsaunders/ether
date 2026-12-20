@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/viewerpolicy"
 )
 
 // A logical restore must leave exactly the state the source reached through
@@ -30,6 +31,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 		`INSERT INTO catalog_titles(key,type,title,show_key,season,episode,released_ts,adult) VALUES(13,'episode','Hidden',10,1,3,1601200000,1)`,
 		`INSERT INTO catalog_titles(key,type,title,released_ts,browsable,collection_id,collection_name) VALUES(20,'movie','Film',1500000000,1,500,'Galactic Saga')`,
 		`INSERT INTO catalog_titles(key,type,title,released_ts,browsable,collection_id,collection_name) VALUES(21,'movie','Sequel',1550000000,1,500,'Galactic Saga')`,
+		`INSERT INTO state_history(user_id,rating_key,viewed_at,completed) VALUES
+			(7,1000000000000020,1600000000000000000,1),(7,1000000000000020,1600000000000000001,1),
+			(7,4000000100000001,1600000000000000002,1)`,
+		`INSERT INTO collections_specs(id,owner_user_id,spec_json,browse_mode,browse_type,last_built_at,build_hash)
+			VALUES(700,7,'{"name":"Galactic films","mediaType":"movie","refresh":"daily","browseInApps":true}',1,'movie',1,'built')`,
+		`INSERT INTO collections_members(spec_id,pos,key) VALUES(700,0,20),(700,1,21)`,
 		`INSERT INTO catalog_alt_titles(key,title) VALUES(20,'Zeta Alias')`,
 		`INSERT INTO catalog_alt_titles(key,title) VALUES(10,'Alpha Alias')`,
 		`INSERT INTO catalog_studios(key,studio) VALUES(20,'Nebula Pictures')`,
@@ -57,6 +64,17 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 		t.Fatal("logical backup exported a local catalogue stats revision")
 	}
 	want := tableContents(t, src)
+	for _, table := range []string{
+		"state_completed_year_event", "state_completed_year_title", "state_completed_year_count",
+		"collections_release_lock", "collections_release_projection", "collections_release_totals",
+	} {
+		if want[table] == "" {
+			t.Fatalf("fixture did not exercise %s", table)
+		}
+		if bytes.Contains(dump.Bytes(), []byte(`{"table":"`+table+`"`)) {
+			t.Fatalf("logical backup exported the local table %s", table)
+		}
+	}
 	if !strings.Contains(want["catalog_show_episodes"], "10|2") || !strings.Contains(want["catalog_person_names"], "7|Ada Actor|2") {
 		t.Fatalf("fixture did not exercise the derived tables: %q %q", want["catalog_show_episodes"], want["catalog_person_names"])
 	}
@@ -71,6 +89,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				t.Fatal(err)
 			}
 			sqlite := store.DialectOf(dst) == store.SQLite
+			var beforePending int
+			if !sqlite {
+				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&beforePending); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if sqlite {
 				if _, err := dst.ExecContext(ctx, `UPDATE catalog_stats_revision SET revision=42 WHERE id=1`); err != nil {
 					t.Fatal(err)
@@ -78,6 +102,12 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 			}
 			if err := store.ImportLogical(ctx, dst, bytes.NewReader(dump)); err != nil {
 				t.Fatal(err)
+			}
+			if !sqlite {
+				var pending int
+				if err := dst.QueryRowContext(ctx, "SELECT COUNT(*) FROM catalog_commit_pending").Scan(&pending); err != nil || pending != beforePending+1 {
+					t.Fatalf("restore changed queued catalogue commits from %d to %d, want one addition: %v", beforePending, pending, err)
+				}
 			}
 			got := tableContents(t, dst)
 			for table, rows := range want {
@@ -89,7 +119,7 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 				if table == "catalog_facet_ids" || table == "catalog_facet_id_queue" {
 					continue
 				}
-				if table == "catalog_stats_revision" {
+				if table == "catalog_stats_revision" || table == "catalog_commit_revision" || table == "catalog_commit_pending" || table == "viewer_policy_pending" {
 					continue
 				}
 				if table != "viewer_policy_epoch" && table != "livetv_channel_epoch" && table != "vault_search_gen" && got[table] != rows {
@@ -116,15 +146,16 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 					t.Errorf("catalogue stats revision after restore = %q, want 1|43", revision)
 				}
 				// Full-text indexes are not in dumps; the restore rebuilds them.
-				var title, alt, person, studio, franchise, virt int
+				var title, alt, person, studio, franchise, virt, collection int
 				if err := dst.QueryRowContext(ctx, `SELECT
 					(SELECT COUNT(*) FROM catalog_titles_fts WHERE title LIKE '%Second%'),
 					(SELECT COUNT(*) FROM catalog_alt_titles_fts f JOIN catalog_alt_titles a ON a.rowid=f.rowid WHERE catalog_alt_titles_fts MATCH '"Alpha"' AND a.key=10),
 					(SELECT COUNT(*) FROM catalog_person_names_fts WHERE catalog_person_names_fts MATCH 'Ada'),
 					(SELECT COUNT(*) FROM catalog_studio_names_fts f JOIN catalog_studio_names s ON s.rowid=f.rowid WHERE catalog_studio_names_fts MATCH '"Aurora"' AND s.studio='Aurora Studios'),
 					(SELECT COUNT(*) FROM catalog_franchises_fts f JOIN catalog_franchises fr ON fr.collection_id=f.rowid WHERE catalog_franchises_fts MATCH '"Galactic"' AND fr.collection_id=500),
-					(SELECT COUNT(*) FROM livetv_search_virtual_fts f JOIN livetv_search_virtual v ON v.docid=f.rowid WHERE livetv_search_virtual_fts MATCH 'Documentary' AND v.docid=17)`).Scan(&title, &alt, &person, &studio, &franchise, &virt); err != nil || title != 1 || alt != 1 || person != 1 || studio != 1 || franchise != 1 || virt != 1 {
-					t.Errorf("search indexes after restore: title=%d alt=%d person=%d studio=%d franchise=%d virt=%d, %v", title, alt, person, studio, franchise, virt, err)
+					(SELECT COUNT(*) FROM livetv_search_virtual_fts f JOIN livetv_search_virtual v ON v.docid=f.rowid WHERE livetv_search_virtual_fts MATCH 'Documentary' AND v.docid=17),
+					(SELECT COUNT(*) FROM collections_search_ascii WHERE collections_search_ascii MATCH 'Galactic' AND rowid=700)`).Scan(&title, &alt, &person, &studio, &franchise, &virt, &collection); err != nil || title != 1 || alt != 1 || person != 1 || studio != 1 || franchise != 1 || virt != 1 || collection != 1 {
+					t.Errorf("search indexes after restore: title=%d alt=%d person=%d studio=%d franchise=%d virt=%d collection=%d, %v", title, alt, person, studio, franchise, virt, collection, err)
 				}
 				for _, fts := range []string{"catalog_titles_fts", "catalog_alt_titles_fts", "catalog_person_names_fts", "catalog_studio_names_fts", "catalog_franchises_fts"} {
 					if _, err := dst.ExecContext(ctx, `INSERT INTO `+fts+`(`+fts+`) VALUES('integrity-check')`); err != nil {
@@ -153,8 +184,8 @@ func TestLogicalRestoreMatchesRowByRowWrites(t *testing.T) {
 
 func policyEpoch(t *testing.T, db *sql.DB) int64 {
 	t.Helper()
-	var g int64
-	if err := db.QueryRow(`SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&g); err != nil {
+	g, err := viewerpolicy.Read(t.Context(), db)
+	if err != nil {
 		t.Fatal(err)
 	}
 	return g
@@ -171,7 +202,7 @@ var foldedTallies = map[string]string{
 // tableContents renders every non-empty table as sorted "a|b|c" lines.
 func tableContents(t *testing.T, db *sql.DB) map[string]string {
 	t.Helper()
-	query := `SELECT name FROM sqlite_master WHERE type='table' AND sql NOT LIKE 'CREATE VIRTUAL%' AND name NOT LIKE 'sqlite\_%' ESCAPE '\' AND name NOT LIKE '%\_fts\_%' ESCAPE '\'`
+	query := `SELECT name FROM pragma_table_list WHERE schema='main' AND type='table' AND name NOT LIKE 'sqlite\_%' ESCAPE '\'`
 	if store.DialectOf(db) == store.Postgres {
 		query = `SELECT table_name FROM information_schema.tables WHERE table_schema=current_schema() AND table_type='BASE TABLE'`
 	}

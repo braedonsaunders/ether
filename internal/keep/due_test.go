@@ -640,8 +640,6 @@ func testDuePlans(t *testing.T, backlog bool) {
 		// The deadline read as the runner sends it: one statement.
 		{"deadlines", "keep_jobs_due_at&keep_jobs_lease", deadlinesSQL("CAST(? AS BIGINT)"), []any{nowMS, nowMS - 1000, nowMS - 2000}},
 		{"deadlines, no anchors", "keep_jobs_due_at&keep_jobs_lease", deadlinesSQL("CAST(? AS BIGINT)"), []any{nowMS, nil, nil}},
-		{"expired leases", "keep_jobs_lease", requeueSQL + requeueExpired, []any{nowMS, nowMS}},
-		{"own leases", "keep_jobs_owner", requeueSQL + requeueOwn, []any{nowMS, "a"}},
 		// Several parks are locked in ID order (lockIDs): a sort of the
 		// locked set alone, read from its partial index.
 		{"lock at start", "keep_jobs_parked", parkedSQL + order, nil},
@@ -652,6 +650,13 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"release locked", "PRIMARY KEY|keep_jobs_pkey", releaseSQL + " IN (?,?,?)", []any{nowMS, parked[1].ID, parked[2].ID, parked[3].ID}},
 		{"release one", "PRIMARY KEY|keep_jobs_pkey", releaseRekey + " IN (?)", []any{nowMS, parked[1].ID}},
 		{"cancel one", "PRIMARY KEY|keep_jobs_pkey", cancelSQL + " IN (?)", []any{nowMS, parked[1].ID}},
+		// The lease recoveries lock the running jobs they return in ID
+		// order too, read from the partial indexes of running jobs (the
+		// union of a node's own and the expired leases from either), and
+		// then requeue the locked IDs.
+		{"lock own and expired leases", "keep_jobs_lease|keep_jobs_owner", runningSQL + requeueStart + order, []any{"a", nowMS}},
+		{"lock expired leases", "keep_jobs_lease", runningSQL + requeueExpired + order, []any{nowMS}},
+		{"requeue locked", "PRIMARY KEY|keep_jobs_pkey", requeueSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
 	}
 	if pg {
 		plans = append(plans, planRow{"due page, next", "keep_jobs_due_at", dueNextSQL + limit(64), []any{0, 5, 1 << 40}})

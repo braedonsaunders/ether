@@ -418,19 +418,30 @@ func TestSuppressedEngineRowWhenThePageBuildsItsOwn(t *testing.T) {
 	}
 }
 
-func TestUnsavedPluginPageIsCuratedOverItsShelves(t *testing.T) {
+func TestUnsavedPluginPageKeepsPluginRowsInProducerOrder(t *testing.T) {
 	libs := map[core.LibraryID]core.PageLibrary{9: {ID: 9, Name: "Music", Plugin: "Music"}}
 	pl := compilePage(DefaultPage(core.LibraryPage(9, "home")), false, 1, libs)
 	e := &Engine{}
+	const nonPluginHub = "home.trending"
 	rows := []core.HomeRow{
 		pageServedRow("plugin:9:continue", KindContinue, 2),
 		pageServedRow("plugin:9:facet:genre:rock", "plugin", 8),
+		pageServedRow(nonPluginHub, KindTrending, 8),
 		pageServedRow("plugin:9:shelf:new", "plugin", 8),
 		pageServedRow("plugin:9:shelf:charts", "plugin", 8),
 	}
 	got := arrangePage(rows, e.pluginDefaultPlan(pl, rows), 1, hubContext(testNow, core.DeviceTV), 8)
-	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"plugin:9:continue", "plugin:9:shelf:new", "plugin:9:shelf:charts"}) {
-		t.Fatalf("plugin default = %v", ids)
+	if slices.ContainsFunc(got, func(row core.HomeRow) bool { return row.HubID == nonPluginHub }) {
+		t.Fatalf("non-plugin row %q appeared on the plugin page", nonPluginHub)
+	}
+	want := []string{
+		"plugin:9:continue",
+		"plugin:9:facet:genre:rock",
+		"plugin:9:shelf:new",
+		"plugin:9:shelf:charts",
+	}
+	if ids := pageVisibleIDs(got); !slices.Equal(ids, want) {
+		t.Fatalf("plugin page rows = %v, want %v", ids, want)
 	}
 }
 

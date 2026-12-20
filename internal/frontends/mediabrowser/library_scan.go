@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
@@ -22,6 +23,18 @@ func (i *instance) libraryLocations(r *http.Request) map[frontend.LibraryID][]st
 		i.host.Log.Warn("library locations unavailable", "err", err)
 	}
 	return locations
+}
+
+func (i *instance) physicalLibraryPaths(w http.ResponseWriter, r *http.Request) {
+	if _, ok := i.requireAdmin(w, r, false); !ok {
+		return
+	}
+	paths := []string{}
+	for _, roots := range i.libraryLocations(r) {
+		paths = append(paths, roots...)
+	}
+	slices.Sort(paths)
+	jsonReply(w, slices.Compact(paths))
 }
 
 func viewLocations(locations map[frontend.LibraryID][]string, view frontend.View) []string {

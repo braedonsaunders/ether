@@ -283,6 +283,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 const reservedSQL = `SELECT COUNT(*) FROM keep_dispatches WHERE job_id=? AND charged=0`
 
 // dispatchLeader fences an add: epoch 0 passes only while no node leads.
+// On a PostgreSQL cluster each add or settlement briefly locks the
+// leadership row, even when checking that epoch 0 may proceed.
 func dispatchLeader(ctx context.Context, tx *sql.Tx, pool *sql.DB, node string, epoch int64) error {
 	if epoch != 0 {
 		return checkLeader(ctx, tx, pool, node, epoch)

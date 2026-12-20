@@ -86,9 +86,9 @@ func (c *librariesConsole) handleCatalogueSources(w http.ResponseWriter, r *http
 		}
 	}
 	if c.app.catalog != nil {
-		if stats, err := c.app.catalog.Stats(r.Context()); err == nil {
-			out[0].ItemCount = &stats.BrowsableMovies
-			out[1].ItemCount = &stats.BrowsableShows
+		if movies, shows, err := c.app.catalog.BrowsableSourceCounts(r.Context()); err == nil {
+			out[0].ItemCount = &movies
+			out[1].ItemCount = &shows
 		}
 	}
 	picker := r.URL.Query().Get("picker") == "true"

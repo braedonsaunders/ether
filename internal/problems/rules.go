@@ -413,8 +413,8 @@ var rules = map[string]rule{
 	events.EventSystemDiskLow: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
 		vol := cmp.Or(p.str("volume"), p.str("path"), "disk")
 		s := Subject{Kind: "disk", ID: vol, Name: cmp.Or(p.str("volume"), "The server's disk")}
-		o := Occurrence{Type: TypeDiskLow, Subject: s, Detail: p.detail("path", "freeBytes", "totalBytes", "percentUsed"), Facts: map[string]string{"percent": p.str("percentUsed")}}
-		o.Text = fmt.Sprintf("%s is %s%% full", s.Name, cmp.Or(trimFloat(p.str("percentUsed")), "almost"))
+		o := Occurrence{Type: TypeDiskLow, Subject: s, Detail: p.detail("volume", "path", "freeBytes", "totalBytes", "percentUsed", "cacheBlocked"), Facts: map[string]string{"percent": p.str("percentUsed"), "cacheBlocked": strconv.FormatBool(p.str("cacheBlocked") == "true")}}
+		o.Text = problemHeadline(&record{Type: o.Type, Subject: s, Facts: o.Facts}).english
 		return o, true
 	}},
 	events.EventClusterNodeLost: {build: func(ev events.Envelope, p payload) (Occurrence, bool) {
@@ -457,6 +457,9 @@ var rules = map[string]rule{
 			return Occurrence{}, false
 		}
 		comp := cmp.Or(p.str("component"), "server")
+		if strings.HasPrefix(comp, "disk:") {
+			return Occurrence{}, false // The disk detector records the storage problem directly.
+		}
 		s := Subject{Kind: "component", ID: comp, Name: componentName(comp)}
 		o := Occurrence{Type: TypeHealth, Subject: s, Detail: p.detail("component", "fromStatus", "toStatus", "summary"), Facts: map[string]string{"summary": p.str("summary")}}
 		o.Text = fmt.Sprintf("%s is %s", s.Name, cmp.Or(p.str("summary"), to))

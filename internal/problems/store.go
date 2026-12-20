@@ -9,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -172,6 +174,13 @@ func (r *record) summary() Summary {
 		Subject: r.Subject, Occurrences: r.Occurrences, FirstSeen: r.FirstSeen.UTC(), LastSeen: r.LastSeen.UTC(),
 		Affected: Affected{Viewers: len(r.Affected.Viewers), Devices: len(r.Affected.Devices), Plays: r.Affected.Plays},
 	}
+	if report := r.Facts["clientReport"]; r.Type == TypeRecorded && report != "" {
+		out.Client = &diagnostics.ClientCaptureInfo{
+			ReportID: report, Viewer: r.Facts["clientViewer"], Device: r.Facts["clientDevice"],
+			AppVersion: r.Facts["clientVersion"],
+		}
+	}
+
 	h := problemHeadline(r)
 	out.Headline = clip(h.english, 300)
 	out.HeadlineKey, out.HeadlineParams = h.key, h.params
@@ -532,6 +541,8 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		return page, errProblemStatus
 	}
 	where, args = problemSearch(q, where, args)
+	source := s.sourceProblems()
+	matchingSource := filterSourceProblems(source, q, false)
 	// Facets describe the search across all pages, so the filter remains
 	// usable for switching to another area.
 	if q.Cursor == "" {
@@ -539,6 +550,10 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		page.Areas, err = s.listAreas(ctx, where, args)
 		if err != nil {
 			return page, err
+		}
+		if len(filterSourceProblems(source, q, true)) != 0 && !slices.Contains(page.Areas, "plugins") {
+			page.Areas = append(page.Areas, "plugins")
+			slices.Sort(page.Areas)
 		}
 	}
 	where, args = problemFilters(q, where, args)
@@ -550,6 +565,9 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		}
 		where = append(where, "(last_seen,id)<(?,?)")
 		args = append(args, at, id)
+		matchingSource = slices.DeleteFunc(matchingSource, func(r *record) bool {
+			return r.LastSeen.UnixMilli() > at || r.LastSeen.UnixMilli() == at && r.ID >= id
+		})
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY last_seen DESC, id DESC LIMIT ?`, append(args, limit+1)...)
@@ -557,27 +575,43 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		return page, err
 	}
 	defer rows.Close()
-	records := make([]*record, 0, limit)
+	records := make([]*record, 0, limit+1+len(matchingSource))
 	for rows.Next() {
 		r, err := scanRecord(rows)
 		if err != nil {
 			return page, err
-		}
-		if len(records) == limit {
-			last := records[len(records)-1]
-			page.NextCursor = fmt.Sprintf("%d:%s", last.LastSeen.UnixMilli(), last.ID)
-			break
 		}
 		records = append(records, r)
 	}
 	if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 		return page, err
 	}
+	if len(matchingSource) > 0 {
+		records = append(records, matchingSource...)
+		slices.SortFunc(records, func(a, b *record) int {
+			if n := b.LastSeen.Compare(a.LastSeen); n != 0 {
+				return n
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+	}
+	if len(records) > limit {
+		records = records[:limit]
+		last := records[len(records)-1]
+		page.NextCursor = fmt.Sprintf("%d:%s", last.LastSeen.UnixMilli(), last.ID)
+	}
 	s.resolveLibrarySyncSubjects(ctx, records)
 	for _, r := range records {
 		page.Items = append(page.Items, r.summary())
 	}
 	page.Counts, err = s.counts(ctx)
+	for _, r := range source {
+		if r.Status == StatusOpen {
+			page.Counts.Open++
+		} else {
+			page.Counts.Resolved++
+		}
+	}
 	return page, err
 }
 
@@ -706,6 +740,9 @@ func (s *Service) counts(ctx context.Context) (Counts, error) {
 
 // refreshBadge recounts open problems for the top bar (indexed by status).
 func (s *Service) refreshBadge(ctx context.Context) {
+	if s.db == nil {
+		return
+	}
 	var b Badge
 	rows, err := s.db.QueryContext(ctx, `SELECT severity, COUNT(*) FROM problems WHERE status=? GROUP BY severity`, StatusOpen)
 	if err != nil {
@@ -731,6 +768,9 @@ func (s *Service) refreshBadge(ctx context.Context) {
 // prune drops resolved problems past Retention and the oldest resolved ones
 // beyond MaxProblems.
 func (s *Service) prune(ctx context.Context) error {
+	if err := s.pruneClientCaptures(ctx); err != nil {
+		return err
+	}
 	cutoff := s.now().Add(-Retention).UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM problem_playback_attempts WHERE at<?`, cutoff); err != nil {
 		return err

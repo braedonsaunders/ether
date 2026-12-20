@@ -261,7 +261,7 @@ func TestGapFailureAndRestart(t *testing.T) {
 		t.Fatal("restart lost durable cursor")
 	}
 }
-func TestNoProvidersOffAndActiveAreCheap(t *testing.T) {
+func TestVerificationAdmission(t *testing.T) {
 	for _, mode := range []string{"off", "no-provider", "active", "zero"} {
 		t.Run(mode, func(t *testing.T) {
 			x := setup(t)
@@ -280,8 +280,12 @@ func TestNoProvidersOffAndActiveAreCheap(t *testing.T) {
 			if e := x.s.Cycle(t.Context()); e != nil {
 				t.Fatal(e)
 			}
-			if x.v.calls != 0 {
-				t.Fatal("performed forbidden background check")
+			wantChecks := 0
+			if mode == "active" {
+				wantChecks = 1
+			}
+			if x.v.calls != wantChecks {
+				t.Fatalf("verification calls = %d, want %d", x.v.calls, wantChecks)
 			}
 			if mode == "off" && x.f.calls != 0 {
 				t.Fatal("off spent requests")

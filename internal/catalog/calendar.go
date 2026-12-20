@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
@@ -175,13 +177,48 @@ func (c *Catalog) ScheduledMovies(ctx context.Context, keys []core.RatingKey, fr
 // PopularScheduledMovies returns the most popular mirrored movies released
 // in [from, until), most popular first.
 func (c *Catalog) PopularScheduledMovies(ctx context.Context, from, until time.Time, limit int) ([]ScheduleEntry, error) {
-	if !until.After(from) || limit <= 0 {
+	if until.Unix() <= from.Unix() || limit <= 0 {
 		return nil, nil
 	}
-	items, err := c.scheduleRows(ctx, `SELECT `+titleCols+` FROM catalog_titles WHERE type='movie' AND adult=0 AND release_known=1 AND released_ts>=? AND released_ts<? AND popularity>0 ORDER BY popularity DESC, key LIMIT ?`, from.Unix(), until.Unix(), limit)
+	// Seek the top movies from each UTC bucket in the requested window. A
+	// movie below the limit in its own bucket cannot enter the overall top.
+	const secondsPerDay = 86400
+	first, last := from.Unix()/secondsPerDay, (until.Unix()-1)/secondsPerDay
+	buckets := make([]int64, 0, last-first+1)
+	for day := first; day <= last; day++ {
+		buckets = append(buckets, day)
+	}
+	encoded, err := json.Marshal(buckets)
 	if err != nil {
 		return nil, err
 	}
+	window := func(bucket string) string {
+		return ` WHERE type='movie' AND adult=0 AND release_known=1 AND popularity>0
+			AND released_ts/86400=` + bucket + ` AND released_ts>=? AND released_ts<?
+			ORDER BY popularity DESC,key LIMIT ?`
+	}
+	var candidates string
+	if store.DialectOf(c.db) == store.Postgres {
+		candidates = `SELECT p.key,p.popularity FROM json_array_elements_text(CAST(? AS JSON)) d
+			CROSS JOIN LATERAL (SELECT key,popularity FROM catalog_titles` +
+			window("CAST(d.value AS BIGINT)") + `) p`
+	} else {
+		candidates = `SELECT json_extract(p.value,'$[0]'),json_extract(p.value,'$[1]')
+			FROM json_each(?) d CROSS JOIN json_each((
+				SELECT json_group_array(json_array(key,popularity)) FROM (
+					SELECT key,popularity FROM catalog_titles` + c.indexedBy("catalog_calendar_movie_popularity") +
+			window("d.value") + `))) p`
+	}
+	items, err := c.scheduleRows(ctx, `WITH candidates(key,popularity) AS (`+candidates+`),
+		page AS MATERIALIZED (SELECT key FROM candidates ORDER BY popularity DESC,key LIMIT ?)
+		SELECT `+prefixedCols("t")+` FROM page`+c.calendarTitleJoin("page.key"),
+		string(encoded), from.Unix(), until.Unix(), limit, limit)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(items, func(a, b core.Title) int {
+		return cmp.Or(cmp.Compare(b.Popularity, a.Popularity), cmp.Compare(a.Key, b.Key))
+	})
 	return c.scheduleEntries(ctx, items)
 }
 

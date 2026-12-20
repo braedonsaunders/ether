@@ -14,3 +14,15 @@ func ClientCatalogueCount(ctx context.Context) bool {
 	enabled, _ := ctx.Value(clientCatalogueCountKey{}).(bool)
 	return enabled
 }
+
+type exactListingTotalKey struct{}
+
+// WithExactListingTotal requests a full viewer-scoped count for a paged listing.
+func WithExactListingTotal(ctx context.Context) context.Context {
+	return context.WithValue(ctx, exactListingTotalKey{}, true)
+}
+
+func ExactListingTotal(ctx context.Context) bool {
+	exact, _ := ctx.Value(exactListingTotalKey{}).(bool)
+	return exact
+}

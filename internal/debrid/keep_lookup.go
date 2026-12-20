@@ -50,6 +50,20 @@ func IsKeepNotQueued(err error) bool {
 	return errors.Is(err, errKeepNotQueued)
 }
 
+// KeepAccountConfigured checks the dispatch against configuration alone.
+// Unlike entryByID it includes enabled providers that failed to start.
+func (s *Service) KeepAccountConfigured(providerID, kind, credentialFP string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, e := range s.entries {
+		cfg := e.config()
+		if cfg.ID == providerID && cfg.Enabled && cfg.Kind == kind && e.accountFP() == credentialFP {
+			return true
+		}
+	}
+	return false
+}
+
 // LookupKeepItem asks providerID, configured with credentialFP, about item
 // id in namespace kind (a TorBox queue id only in the queue): one request
 // (on Offcloud, whose status names no hash, a status request and then a

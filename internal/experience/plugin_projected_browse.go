@@ -20,6 +20,7 @@ type ProjectedPluginPredicate struct {
 	Where            string
 	Args             []any
 	Oldest, Upcoming time.Time
+	Complete         bool
 }
 
 type projectedPredicateScope struct {
@@ -38,6 +39,25 @@ func PluginProjectedPredicate(ctx context.Context, library core.LibraryID) Proje
 }
 
 func (s *Service) pluginProjectedBrowseContext(ctx context.Context, v *core.User, lib core.Library, q frontend.ItemQuery) context.Context {
+	if core.ExactListingTotal(ctx) && v != nil {
+		sink, canCompile := s.d.PluginLibraries.(interface {
+			CompilePluginListing(context.Context, core.Library, frontend.ItemQuery, libraryfilter.PluginTitlePolicy) (ProjectedPluginPredicate, bool)
+		})
+		provider, known := s.d.Visibility.Policy.(interface {
+			PluginTitleCataloguePolicy(*core.User) libraryfilter.PluginTitlePolicy
+		})
+		if canCompile && known && s.d.PageExclusions != nil {
+			ex := s.d.PageExclusions(ctx, v, s.d.PluginLibraries.RootMediaType(ctx, lib))
+			if ex.Err == nil {
+				policy := provider.PluginTitleCataloguePolicy(v)
+				policy.RatingCap, policy.HiddenKeys, policy.BlockedGenres = v.MaxContentRating, ex.Keys, ex.ExcludeGenres
+				policy.Movie, policy.Show = ex.Movie, ex.Television
+				if rule, ok := sink.CompilePluginListing(ctx, lib, q, policy); ok {
+					return context.WithValue(ctx, pluginProjectedPredicateKey{}, projectedPredicateScope{lib.ID, rule})
+				}
+			}
+		}
+	}
 	source, ok := s.d.PluginLibraries.(interface {
 		ProjectedBrowsePredicate(context.Context, core.Library, frontend.ItemQuery, *libraryfilter.Filter, time.Time, time.Time) (ProjectedPluginPredicate, bool)
 	})

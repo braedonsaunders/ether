@@ -116,7 +116,7 @@ func TestPersonalHomeSaveDefersBehindPlayStart(t *testing.T) {
 	first := []personalShelf{{number: 1, wireID: "first", name: "First"}}
 
 	end := plays.begin()
-	save := i.cachePersonalIdentities("k", 1, cfg, viewer, first)
+	save := i.cachePersonalIdentities("k", personalHomeStamp{policy: 1}, cfg, viewer, first)
 	if save == nil {
 		t.Fatal("no save")
 	}
@@ -144,13 +144,13 @@ func TestPersonalHomeSaveDefersBehindPlayStart(t *testing.T) {
 	}
 
 	end = plays.begin()
-	stale := i.cachePersonalIdentities("k", 1, cfg, viewer, first)
+	stale := i.cachePersonalIdentities("k", personalHomeStamp{policy: 1}, cfg, viewer, first)
 	staleDone := make(chan struct{})
 	go func() {
 		i.savePersonalIdentitiesAfterPlays(context.Background(), stale)
 		close(staleDone)
 	}()
-	i.storePersonalIdentities("k", 2, cfg, viewer, []personalShelf{{number: 2, wireID: "second", name: "Second"}})
+	i.storePersonalIdentities("k", personalHomeStamp{policy: 2}, cfg, viewer, []personalShelf{{number: 2, wireID: "second", name: "Second"}})
 	end()
 	<-staleDone
 	saves := store.saved()

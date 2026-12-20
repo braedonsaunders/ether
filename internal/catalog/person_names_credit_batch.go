@@ -127,4 +127,52 @@ BEGIN
  RETURN NULL;
 END $$;
 `)
+
+	store.Register("catalog_space", 5, "SELECT 1;")
+	store.RegisterDialect("catalog_space", 5, store.Postgres, `
+CREATE OR REPLACE FUNCTION catalog_person_names_credit_insert_batch() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ WITH arrived AS (
+  SELECT person_tmdb, name, row_number() OVER () AS position
+  FROM inserted_credits WHERE person_tmdb>0
+ ), counted AS (
+  SELECT person_tmdb, count(*) AS credits,
+   COALESCE((array_agg(name ORDER BY position DESC) FILTER (WHERE name COLLATE "C"<>''))[1], '') AS name
+  FROM arrived GROUP BY person_tmdb
+ )
+ -- Acquire person locks in ID order and keep count-only writes off the name indexes.
+ INSERT INTO catalog_person_names(person_tmdb, name, credits)
+ SELECT person_tmdb, name, credits FROM counted ORDER BY person_tmdb
+ ON CONFLICT(person_tmdb) DO UPDATE SET credits=catalog_person_names.credits+EXCLUDED.credits;
+
+ -- The transition scan supplies arrival order. Compare names bytewise,
+ -- as the Go fold and SQLite do, and apply only actual renames.
+ WITH arrived AS (
+  SELECT person_tmdb, name, row_number() OVER () AS position
+  FROM inserted_credits WHERE person_tmdb>0 AND name COLLATE "C"<>''
+ ), names AS (
+  SELECT DISTINCT ON (person_tmdb) person_tmdb, name
+  FROM arrived ORDER BY person_tmdb, position DESC
+ )
+ UPDATE catalog_person_names p SET name=n.name
+ FROM names n WHERE p.person_tmdb=n.person_tmdb AND p.name COLLATE "C" IS DISTINCT FROM n.name;
+ RETURN NULL;
+END $$;
+
+CREATE OR REPLACE FUNCTION catalog_person_names_credit_fn() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ IF TG_OP='DELETE' THEN
+  UPDATE catalog_person_names SET credits=credits-1 WHERE person_tmdb=OLD.person_tmdb;
+  DELETE FROM catalog_person_names WHERE person_tmdb=OLD.person_tmdb AND credits<=0;
+ ELSE
+  UPDATE catalog_person_names SET name=NEW.name WHERE person_tmdb=NEW.person_tmdb AND name COLLATE "C" IS DISTINCT FROM NEW.name;
+ END IF;
+ RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS catalog_person_names_credit_rename ON catalog_credits;
+CREATE TRIGGER catalog_person_names_credit_rename AFTER UPDATE OF name ON catalog_credits
+ FOR EACH ROW WHEN (NEW.person_tmdb>0 AND NEW.name COLLATE "C"<>'' AND OLD.name COLLATE "C" IS DISTINCT FROM NEW.name)
+ EXECUTE FUNCTION catalog_person_names_credit_fn();
+`)
 }

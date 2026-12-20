@@ -356,6 +356,12 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 	metadata := rec.Manifest.HasCapability(plugins.CapMetadata)
 	stremioManifest := rec.Manifest.Stremio()
 	foreignStremio := rec.Manifest.SpeaksStremio()
+	readCtx := g.Ctx
+	if !preview {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithTimeout(g.Ctx, collections.AddonListReadTimeout)
+		defer cancel()
+	}
 	var refs []collections.ExternalRef
 	read, total, unidentified := false, 0, 0
 	for _, cat := range k.catalogs(g.Kinds) {
@@ -368,15 +374,16 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 		fetcher := &healthFetcher{inner: k.mgr.Fetcher(rec.ID)}
 		addon := k.mgr.Addon(rec)
 		addon.Fetcher = fetcher
-		result, readErr := addon.ReadCatalog(g.Ctx, cat, extra, limit-total, preview)
+		result, readErr := addon.ReadCatalog(readCtx, cat, extra, limit-total, preview)
 		metas := result.Rows
 		err = readErr
+		rateLimited := false
 		switch result.Stop {
 		case stremio.CatalogPageLimit, stremio.CatalogStalled:
 			if preview {
 				g.Incomplete()
 			} else {
-				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source)
+				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source, result.NextOffset, string(result.Stop), nil)
 			}
 		case stremio.CatalogItemLimit:
 			if preview && limit < buildLimit {
@@ -386,10 +393,10 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 		if err != nil {
 			g.Incomplete()
 			if !preview {
-				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source)
+				g.PartialList(extend.T("Ether could only read part of the add-on list.").Source, result.NextOffset, string(result.Stop), err)
 			}
 			var he *stremio.HTTPError
-			rateLimited := errors.As(err, &he) && he.RateLimited()
+			rateLimited = errors.As(err, &he) && he.RateLimited()
 			if rateLimited && k.bridge != nil {
 				k.bridge.recordRateLimit(rec.ID, he.RetryAfter)
 			}
@@ -397,7 +404,7 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 				g.Fail(fmt.Errorf("plugin list preview timed out: %w", err))
 				return
 			}
-			if !fetcher.recorded {
+			if !fetcher.recorded && readCtx.Err() == nil {
 				k.mgr.RecordFailure(g.Ctx, rec.ID, fmt.Sprintf("catalog %s/%s: %v", cat.Type, cat.ID, err))
 			}
 			// If earlier pages already yielded items, keep them and warn instead
@@ -427,6 +434,9 @@ func (k *listSourceKind) Gather(g *collections.Gather) {
 			} else {
 				unidentified++
 			}
+		}
+		if !preview && (rateLimited || err != nil && readCtx.Err() != nil) {
+			break
 		}
 	}
 	if !read {

@@ -158,8 +158,6 @@ CREATE INDEX keep_jobs_parked ON keep_jobs(keep_id,title_key) WHERE park='perman
 	// due: every open row has one. keep_dispatches_job counts a job's reserved sends.
 	// keep_dispatches_keep finds a keep's open adds from the keep, which a
 	// dispatch row copies and never changes.
-	// keep_routes_by_item finds the routes of a provider item for the
-	// removal gate, which knows the item but not Keep's route key.
 	store.Register("keep", 4, `
 CREATE TABLE keep_dispatches(
  id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,12 +200,16 @@ CREATE INDEX keep_dispatches_item ON keep_dispatches(item_id) WHERE item_id<>'';
 CREATE INDEX keep_dispatches_queue ON keep_dispatches(queue_id) WHERE queue_id<>'';
 CREATE INDEX keep_dispatches_read ON keep_dispatches(read_at,id);
 CREATE INDEX keep_dispatches_keep ON keep_dispatches(keep_id,id);
+`)
+	// The removal gate knows the item but not Keep's route key. Build
+	// its index on existing routes after the server listens.
+	store.Register("keep", 5, `
 CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>'';
 `)
-	store.Register("keep", 5, `ALTER TABLE keep_routes ADD COLUMN claim_id TEXT;`)
+	store.Register("keep", 6, `ALTER TABLE keep_routes ADD COLUMN claim_id TEXT;`)
 	// Exclude empty hashes so this index cannot compete with the lease
 	// and owner indexes for recovery of running jobs.
-	store.Register("keep", 6, `
+	store.Register("keep", 7, `
 ALTER TABLE keep_jobs ADD COLUMN adopting_hash TEXT NOT NULL DEFAULT '';
 CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
 `)

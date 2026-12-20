@@ -38,6 +38,7 @@ export const DEFAULT_LAYER_ORDER: readonly (BuiltinLayerId | CanvasElementKind)[
   "vignette",
   "logo",
   "network",
+  "credits",
   "shape",
   "marks",
   "age",
@@ -50,6 +51,7 @@ const BUILTIN_IDS: readonly BuiltinLayerId[] = [
   "vignette",
   "logo",
   "network",
+  "credits",
   "marks",
   "age",
   "ribbon",
@@ -70,6 +72,8 @@ function builtinLayerName(id: BuiltinLayerId): string {
       return t("Vignette");
     case "logo":
       return t("Clearlogo");
+    case "credits":
+      return t("Credits scene");
     case "network":
       return t("Network");
     case "ribbon":
@@ -105,6 +109,8 @@ function isBuiltinActive(settings: Overlays, id: BuiltinLayerId): boolean {
       return settings.vignette === "dark" || settings.vignette === "tinted";
     case "logo":
       return settings.artworkMode === "textless";
+    case "credits":
+      return Boolean(settings.canvas?.objects?.credits);
     case "network":
       return Boolean(settings.canvas?.objects?.network);
     case "ribbon":
@@ -136,6 +142,8 @@ function cloneCanvas(canvas: CanvasDesign | undefined): CanvasDesign {
     }
   }
   return {
+    ...(canvas?.creditsIcon !== undefined ? { creditsIcon: canvas.creditsIcon } : {}),
+    ...(canvas?.creditsBackdrop !== undefined ? { creditsBackdrop: canvas.creditsBackdrop } : {}),
     ...(canvas?.networkColor !== undefined ? { networkColor: canvas.networkColor } : {}),
     ...(canvas?.networkBackdrop !== undefined ? { networkBackdrop: canvas.networkBackdrop } : {}),
     ...(canvas?.text !== undefined ? { text: canvas.text } : {}),
@@ -160,6 +168,8 @@ function compactCanvas(canvas: CanvasDesign): CanvasDesign | undefined {
   if (hasObjects) out.objects = objects;
   if (hasElements) out.elements = elements;
   if (hasOrder) out.order = order;
+  if (canvas.creditsIcon !== undefined) out.creditsIcon = canvas.creditsIcon;
+  if (canvas.creditsBackdrop !== undefined) out.creditsBackdrop = canvas.creditsBackdrop;
   if (canvas.networkColor !== undefined) out.networkColor = canvas.networkColor;
   if (canvas.networkBackdrop !== undefined) out.networkBackdrop = canvas.networkBackdrop;
   if (canvas.text !== undefined) out.text = canvas.text;
@@ -318,6 +328,10 @@ export function addPosterElement(
   let addedId: string = kind;
 
   switch (kind) {
+    case "credits": {
+      objects.credits = { ...objects.credits, hidden: false };
+      break;
+    }
     case "network": {
       objects.network = { ...objects.network, hidden: false };
       break;
@@ -435,6 +449,9 @@ export function removePosterElement(settings: Overlays, id: string): Overlays {
 
   if (isBuiltinLayerId(id)) {
     switch (id) {
+      case "credits":
+        delete objects.credits;
+        break;
       case "network":
         delete objects.network;
         break;
@@ -550,7 +567,7 @@ export function updateObjectPlacement(
         delete merged[key];
       }
     }
-    if (Object.keys(merged).length === 0 && id !== "age" && id !== "network") {
+    if (Object.keys(merged).length === 0 && id !== "age" && id !== "network" && id !== "credits") {
       delete objects[id];
     } else {
       objects[id] = merged;
@@ -643,7 +660,12 @@ export function resetObjectPlacement(settings: Overlays, id: string): Overlays {
       delete cleaned.x;
       delete cleaned.y;
       delete cleaned.scale;
-      if (Object.keys(cleaned).length === 0 && id !== "age" && id !== "network") {
+      if (
+        Object.keys(cleaned).length === 0 &&
+        id !== "age" &&
+        id !== "network" &&
+        id !== "credits"
+      ) {
         delete objects[id];
       } else {
         objects[id] = cleaned;

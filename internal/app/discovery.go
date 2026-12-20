@@ -74,6 +74,16 @@ func (a *App) buildDiscovery() {
 			}
 			return a.personalize.WatchlistRows(ctx, viewer)
 		},
+		HomeMembership: func(ctx context.Context, id core.LibraryID) (string, []any, error) {
+			if a.libraries == nil || a.catalog == nil {
+				return "", nil, nil
+			}
+			lib, err := a.libraries.Get(ctx, id)
+			if err != nil {
+				return "", nil, err
+			}
+			return a.catalog.HomeMembershipWhere(libraryScopeFilter(lib, core.Filter{}))
+		},
 		HomeScopes: func(ctx context.Context, viewer *core.User, row core.Row) []watchlist.RowScope {
 			if a.personalize == nil {
 				return nil
@@ -178,7 +188,7 @@ func (a *App) buildDiscovery() {
 		deps.Visibility = vis
 		return discoveryLibraryAllowed(experience.BindLibraryTitleScope(vis, deps))(ctx, u, titles)
 	}
-	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerPosterVersionContext: a.orderedOwnerPosterVersion, Allowed: a.safety.Allowed, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
+	a.overlays = overlays.New(a.db, overlays.Options{CacheDir: filepath.Join(a.localCacheRoot(), "overlays"), BackgroundDisk: true, PlaybackBusy: func() bool { return a.transcoder.LocalEncodingCount() > 0 }, Images: a.images, PosterSources: a.posterSources, OwnerPosterVersionContext: a.orderedOwnerPosterVersion, Allowed: a.safety.Allowed, Ratings: a.ratings, CatalogueRatings: a.catalog.TMDBConfigured, CatalogRegion: func() string { return a.cfg.Read().Catalog.Region }, FactsFor: a.overlayFacts, PreparePage: a.prepareOverlayPage, CreditsPage: a.catalog.CreditsPage, ReleaseEvidence: a.posterReleaseEvidence, Variants: a.artworkVariants, PluginBadges: a.overlayPluginBadgeSets, Taste: func(ctx context.Context, u *core.User) []string {
 		p, err := a.personalize.Taste(ctx, u)
 		if err != nil {
 			return nil

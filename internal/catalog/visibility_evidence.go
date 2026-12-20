@@ -75,7 +75,7 @@ func (c *Catalog) PrepareVisibilityEvidence(ctx context.Context, viewer *core.Us
 		var scope string
 		scope, scopeArgs = ownedViewerLibraryScope(viewer)
 		ownedSQL = "(t.adult=0 AND (EXISTS " + c.arrDownloadMatchSQL(scope) +
-			" OR EXISTS " + localLibraryMatchSQL(scope) + "))"
+			" OR " + localLibraryMatchSQL(scope) + "))"
 	}
 	args := []any{ratingKeyJSON(keys)}
 	args = append(args, scopeArgs...)
@@ -97,6 +97,7 @@ func (c *Catalog) PrepareVisibilityEvidence(ctx context.Context, viewer *core.Us
 		return rows.Err()
 	}()
 	if err != nil {
+		core.ReportIncompleteDetailRows(ctx)
 		for _, key := range keys {
 			facts[key] = titleVisibilityEvidence{detailChecked: strict, ownedChecked: owned, releaseChecked: digital}
 		}

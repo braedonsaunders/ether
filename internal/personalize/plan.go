@@ -372,7 +372,8 @@ func (pl *pagePlan) matchBase(row core.HomeRow) *rule {
 		}
 		return nil
 	}
-	if r := pl.picked[core.RowPlacementHub(row.HubID)]; r != nil && r.Source == row.Kind {
+	if r := pl.picked[core.RowPlacementHub(row.HubID)]; r != nil &&
+		(r.Source == row.Kind || r.Source == KindPluginFacet && pluginFacetHub(row.HubID)) {
 		return r
 	}
 	src, param := sourceOf(row.HubID, row.Kind)
@@ -423,6 +424,66 @@ func (pl *pagePlan) libraryIndex(row *core.Row, lib core.LibraryID) int {
 
 func (pl *pagePlan) onlyFixed() bool {
 	return pl != nil && pl.page.OnlyFixed != nil && *pl.page.OnlyFixed
+}
+
+// Native and stored catalogue rows have their own read paths.
+func (pl *pagePlan) needsRecommendationModel(viewer int64, hc core.HubContext, directLibraryRating bool) bool {
+	if !pl.saved {
+		return true
+	}
+	for _, row := range pl.rules {
+		if !row.active(viewer, hc) || isPreparedHomeTitleSource(row.Source) ||
+			strings.HasPrefix(row.Source, "plugin:") {
+			continue
+		}
+		switch row.Source {
+		case SourceCollection, SourceShelf, core.RowSourceSeasonal, KindContinue,
+			KindRecentlyAdded, KindWatchlist, KindLibraryPlaylists, KindLive, KindCountry,
+			KindNewlyAvailMovies, KindNewlyAvailEpisodes:
+			continue
+		case KindUpNext:
+			if hc.SectionID == 0 || hc.HomeScoped {
+				continue
+			}
+		case KindTopRated:
+			if directLibraryRating || row.Derived {
+				continue
+			}
+		case KindTrending, KindPopular, KindAiringToday, KindNewReleases, KindUpcoming:
+			// Parameterized catalogue rows have a bounded list fallback.
+			if row.Derived {
+				continue
+			}
+		}
+		return true
+	}
+	return false
+}
+
+// usesSharedChart reports whether assembling the page can consult the
+// shared Top 10 Today chart from the generic model.
+func (pl *pagePlan) usesSharedChart(viewer int64, hc core.HubContext, section core.MediaType) bool {
+	if pl == nil || !pl.saved {
+		return true
+	}
+	if pl.canFillSuggestion(core.HomeRow{HubID: sectionPrefix(section) + ".top10.today", Kind: KindTop10Today}, viewer, hc) {
+		return true
+	}
+	collID := etherRowCollectionID(KindTop10Today)
+	for _, r := range pl.rules {
+		if !r.active(viewer, hc) {
+			continue
+		}
+		if r.Source == KindTop10Today {
+			return true
+		}
+		if r.row != nil && r.row.Source.ReferencesCollection(func(id string) bool {
+			return id == collID || strings.HasPrefix(id, collID+"--")
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 // skipHome reports whether a library page keeps Home's titles off it.
