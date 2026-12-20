@@ -1391,6 +1391,28 @@ export default function Cache() {
                       }
                     />
                     <SettingsRow
+                      setting="follow-shows-for"
+                      title={<label htmlFor="follow-days">{t("Follow shows for")}</label>}
+                      description={t(
+                        "Shows watched within this window keep their next episodes on the shelf, and a new episode of one starts a preload pass.",
+                      )}
+                      control={
+                        <span className="flex items-center gap-2">
+                          <NumberInput
+                            id="follow-days"
+                            aria-label={t("Follow shows for")}
+                            className="w-28"
+                            min={1}
+                            max={365}
+                            disabled={!shelfEnabled}
+                            value={draft.preloadFollowDays || 7}
+                            onChange={(n) => patch({ preloadFollowDays: n })}
+                          />
+                          <span className="text-sm text-fg-muted">{t("days")}</span>
+                        </span>
+                      }
+                    />
+                    <SettingsRow
                       setting="maximum-preloaded-titles"
                       title={
                         <label htmlFor="preload-count">

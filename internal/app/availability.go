@@ -42,7 +42,12 @@ func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeStat
 			return a.indexers.Search(core.WithCachedIndexerSearch(ctx), req)
 		}, Active: func() bool { return len(a.playback.Sessions()) > 0 },
 		VerifyContext: a.playback.AvailabilityVerifyContext,
-		Seal:          func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
+		EpisodesPlayable: func(ctx context.Context, keys []core.RatingKey) {
+			if a.cachefill != nil {
+				a.cachefill.WakeForEpisodes(ctx, keys)
+			}
+		},
+		Seal: func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {
 			b, e := a.cfg.Unseal("availability-release", raw)
 			return string(b), e

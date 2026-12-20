@@ -241,6 +241,7 @@ func (s *Service) openGate(ctx context.Context, policy string, key core.RatingKe
 	}
 	if rows > 0 {
 		s.gateChanged()
+		s.episodesPlayable(key)
 	}
 	return nil
 }
@@ -261,6 +262,35 @@ func (s *Service) saveVerifiedRelease(ctx context.Context, f core.ReleaseFeed, t
 		return true, err
 	}
 	return true, s.publishConsoleEvidence(ctx, t.Key, r, f.ID, policy, consoleVerified)
+}
+
+// episodesPlayable reports the episodes among keys that just became playable.
+func (s *Service) episodesPlayable(keys ...core.RatingKey) {
+	if s.d.EpisodesPlayable == nil {
+		return
+	}
+	var eps []core.RatingKey
+	for _, k := range keys {
+		if k.Kind() == core.KindEpisode {
+			eps = append(eps, k)
+		}
+	}
+	if len(eps) == 0 {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		s.d.EpisodesPlayable(ctx, eps)
+	}()
+}
+
+func openingKeys(ops []gateOpening) []core.RatingKey {
+	keys := make([]core.RatingKey, 0, len(ops))
+	for _, op := range ops {
+		keys = append(keys, op.key)
+	}
+	return keys
 }
 
 func (s *Service) gateChanged() {
@@ -502,6 +532,7 @@ func (s *Service) reopenRetainedGates(ctx context.Context, titles map[core.Ratin
 	}
 	if added > 0 {
 		s.gateChanged()
+		s.episodesPlayable(openKeys...)
 	}
 	return nil
 }
@@ -836,6 +867,9 @@ func (s *Service) matchRetainedAndOpenGate(ctx context.Context, titles map[core.
 		if c, ok := s.d.Catalog.(interface{ ConsoleGateChanged() }); ok {
 			c.ConsoleGateChanged()
 		}
+	}
+	if gateAdded > 0 {
+		s.episodesPlayable(openingKeys(toOpen)...)
 	}
 }
 

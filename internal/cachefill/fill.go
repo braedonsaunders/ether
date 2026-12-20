@@ -137,6 +137,9 @@ type Manager struct {
 	settings       string
 	catalogueAfter map[core.MediaType]core.RatingKey
 	intentPass     bool
+	// following holds the shows the last household selection planned
+	// (guarded by mu); a new episode of one of them wakes a shelf pass.
+	following map[core.RatingKey]bool
 	// failed holds titles waiting out failureBackoff (guarded by mu).
 	failed         map[core.RatingKey]failure
 	prefixFailures map[core.RatingKey]failure
@@ -210,6 +213,7 @@ type manifest struct {
 	Failures             map[core.RatingKey]retryState     `json:"failures,omitempty"`
 	PrefixFailures       map[core.RatingKey]retryState     `json:"prefixFailures,omitempty"`
 	Receipts             []warmReceipt                     `json:"watchlistReceipts,omitempty"`
+	Following            []core.RatingKey                  `json:"following,omitempty"`
 }
 
 type retryState struct {
@@ -358,6 +362,44 @@ func (m *Manager) Wake() {
 		m.cancel()
 	}
 	m.mu.Unlock()
+	select {
+	case m.wake <- struct{}{}:
+	default:
+	}
+}
+
+// WakeForEpisodes schedules a shelf pass when a newly playable episode
+// belongs to a show the household shelf follows. Unlike Wake it leaves a
+// running fill alone: the pass starts once the current one finishes.
+func (m *Manager) WakeForEpisodes(ctx context.Context, keys []core.RatingKey) {
+	if m == nil || len(keys) == 0 || !enabled(m.deps.Config()) {
+		return
+	}
+	m.mu.Lock()
+	following := len(m.following) > 0
+	m.mu.Unlock()
+	if !following {
+		return
+	}
+	hit := false
+	for _, k := range keys {
+		if k.Kind() != core.KindEpisode {
+			continue
+		}
+		show := m.episodePosition(ctx, k).show
+		m.mu.Lock()
+		hit = show != 0 && m.following[show]
+		m.mu.Unlock()
+		if hit {
+			break
+		}
+	}
+	if !hit {
+		return
+	}
+	if m.deps.Shared != nil {
+		m.deps.Shared.wake(true)
+	}
 	select {
 	case m.wake <- struct{}{}:
 	default:
@@ -536,6 +578,7 @@ func (m *Manager) save() error {
 		Items: items, Paused: st.Paused, Settings: m.settings,
 		Failures: retryStates(m.failed), PrefixFailures: retryStates(m.prefixFailures),
 		Receipts: slices.Clone(m.receipts), CatalogueAfter: maps.Clone(m.catalogueAfter),
+		Following: slices.Sorted(maps.Keys(m.following)),
 	}
 	m.mu.Unlock()
 	b, err := json.Marshal(doc)
@@ -816,6 +859,11 @@ func (m *Manager) pass(ctx context.Context) (passErr error) {
 			pageLimit = m.cataloguePageLimit(cfg, limit, shelf)
 		}
 		plan, err = m.selectCandidates(ctx, cfg, pageLimit, intents...)
+		if err == nil {
+			m.mu.Lock()
+			m.following = maps.Clone(plan.Shows)
+			m.mu.Unlock()
+		}
 	}
 	ackErr = errors.Join(ackErr, plan.CompletionError)
 	if err != nil {
@@ -1180,6 +1228,10 @@ func (m *Manager) initialize(b []byte, st Status) error {
 	}
 	m.settings = doc.Settings
 	m.catalogueAfter = doc.CatalogueAfter
+	m.following = make(map[core.RatingKey]bool, len(doc.Following))
+	for _, k := range doc.Following {
+		m.following[k] = true
+	}
 	// Older shelf manifests stored the config JSON directly.
 	if strings.HasPrefix(doc.Settings, "{") {
 		m.settings = fmt.Sprintf("%x", sha256.Sum256([]byte(doc.Settings)))

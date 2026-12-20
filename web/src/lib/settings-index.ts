@@ -194,6 +194,7 @@ function builtInIndex(): SettingHit[] {
       cachePreloading,
       [
         ["household-history-window", t("Household history window")],
+        ["follow-shows-for", t("Follow shows for")],
         ["maximum-preloaded-titles", t("Maximum preloaded titles")],
         ["preload-speed", t("Preload speed")],
         ["keep-disk-space-free", t("Keep disk space free")],

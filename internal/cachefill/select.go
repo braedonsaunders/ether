@@ -67,6 +67,16 @@ type signals struct {
 func contentAllowed(c config.Cache, k core.RatingKey) bool {
 	return k.Kind() == core.KindMovie && c.PreloadContent != "tv" || k.Kind() == core.KindEpisode && c.PreloadContent != "movies"
 }
+
+// followDays is how recently a show must have been watched to keep its
+// next episodes on the shelf.
+func followDays(c config.Cache) int {
+	if c.PreloadFollowDays > 0 {
+		return c.PreloadFollowDays
+	}
+	return 7
+}
+
 func rootKey(k core.RatingKey) core.RatingKey {
 	if k.Kind() == core.KindEpisode && !k.Allocated() {
 		return core.ShowKey(k.TMDB())
@@ -307,7 +317,7 @@ func (m *Manager) selectCandidates(ctx context.Context, cfg config.Cache, pageLi
 		return selectionPlan{}, err
 	}
 	now := m.deps.Now()
-	activeSince := now.Add(-7 * 24 * time.Hour)
+	activeSince := now.Add(-time.Duration(followDays(cfg)) * 24 * time.Hour)
 	order := core.SortPopularity
 	if cfg.PreloadSource == "recent" {
 		order = core.SortReleased

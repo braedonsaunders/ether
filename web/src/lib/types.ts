@@ -594,6 +594,7 @@ export interface EtherConfig {
     preloadHouseholdScope?: string;
     preloadEpisodesAhead?: number;
     preloadHistoryDays?: number;
+    preloadFollowDays?: number;
     mode?: string;
     retentionDays?: number;
     replayBoostHours?: number;
