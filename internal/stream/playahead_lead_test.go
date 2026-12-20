@@ -3,14 +3,13 @@ package stream
 import (
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/segcache"
 )
 
 // roomCache reports a set admissible room.
 type roomCache struct {
-	*segcache.Cache
+	memSegmentCache
 	room atomic.Int64
 }
 
@@ -45,8 +44,11 @@ func goalCursor(t *testing.T, src *source) *cursor {
 // the room, split evenly between the playing sources holding a lead, so
 // unknown or no room keeps the depth.
 func TestReadAheadLeadTarget(t *testing.T) {
+	synctest.Test(t, testLeadTarget)
+}
+func testLeadTarget(t *testing.T) {
 	f := newFakeFetcher()
-	cache := &roomCache{Cache: openCache(t, 1<<30)}
+	cache := &roomCache{}
 	e := playEngine(t, f, cache)
 	src := goalSource(t, f, e, "lead.mkv")
 	c := goalCursor(t, src)
@@ -72,7 +74,7 @@ func TestReadAheadLeadTarget(t *testing.T) {
 		{"a lead short of the depth caps it", today - c.next - 1, 64 << 20, -1, func(int64) int64 { return today - 1 }},
 		{"a lead past the end of the file", 100 << 20, 1 << 30, -1, func(int64) int64 { return playSize }},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
+		func() {
 			src.playLead.Store(tc.lead)
 			cache.room.Store(tc.room)
 			e.playSources.Delete(other)
@@ -91,9 +93,9 @@ func TestReadAheadLeadTarget(t *testing.T) {
 				t.Fatalf("target %v for reader %p, want one for %p", ok, got, c)
 			}
 			if want := tc.want(from); to != want {
-				t.Fatalf("target end %d, want %d (from %d, depth end %d)", to, want, from, today)
+				t.Fatalf("%s: target end %d, want %d (from %d, depth end %d)", tc.name, to, want, from, today)
 			}
-		})
+		}()
 	}
 }
 
@@ -101,7 +103,7 @@ func TestReadAheadLeadTarget(t *testing.T) {
 // other readers need.
 func TestReadAheadLeadNeedsNoMinimumConsumption(t *testing.T) {
 	f := newFakeFetcher()
-	e := playEngine(t, f, &roomCache{Cache: openCache(t, 1<<30)})
+	e := playEngine(t, f, &roomCache{})
 	src := goalSource(t, f, e, "start.mkv")
 	c := goalCursor(t, src)
 	src.mu.Lock()
@@ -149,4 +151,28 @@ func TestSetReadAheadLead(t *testing.T) {
 	if openSource(t, bare, "bare", doc).(*source).SetReadAheadLead(10 << 20) {
 		t.Fatal("a source without a cache took the lead")
 	}
+}
+
+func TestReadAheadLeadIdle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFakeFetcher()
+		src := goalSource(t, f, playEngine(t, f, &roomCache{}), "idle.mkv")
+		c := goalCursor(t, src)
+		src.playLead.Store(10 << 20)
+		check := func(want bool) {
+			t.Helper()
+			if _, _, _, ok := src.playTarget(); ok != want {
+				t.Fatalf("target %v, want %v", ok, want)
+			}
+		}
+		check(true)
+		time.Sleep(playIdle - time.Nanosecond)
+		check(true)
+		time.Sleep(time.Nanosecond)
+		check(false)
+		time.Sleep(time.Second)
+		check(false)
+		c.used = time.Now()
+		check(true)
+	})
 }
