@@ -42,6 +42,29 @@ func status(t *testing.T, h http.Handler) Status {
 	return s
 }
 
+func TestStoppingStatusTimesTheStop(t *testing.T) {
+	g, now := newGate(t)
+	started := *now
+	*now = now.Add(7 * time.Hour)
+	stopping := *now
+	g.Close(context.Background())
+	g.Tracker.SetStopWork(StopWork{Kind: "plays"})
+	*now = now.Add(3 * time.Second)
+	// The second listener can close later without resetting the clock.
+	g.Close(context.Background())
+	s := status(t, g)
+	if !s.Started.Equal(started) || s.StoppingStarted == nil ||
+		!s.StoppingStarted.Equal(stopping) || s.Elapsed != 3 ||
+		s.StopWork == nil || s.StopWork.Kind != "plays" {
+		t.Fatalf("stopping status = %+v", s)
+	}
+	g.Tracker.Begin()
+	s = status(t, g)
+	if !s.Started.Equal(*now) || s.StoppingStarted != nil || s.StopWork != nil || s.Elapsed != 0 {
+		t.Fatalf("new startup status = %+v", s)
+	}
+}
+
 func TestGateBeforeReadyServesOnlyStatusAndShell(t *testing.T) {
 	g, _ := newGate(t)
 	if s := status(t, g); s.Phase != PhaseStarting || s.Ready || s.Version != "1.2.3" {

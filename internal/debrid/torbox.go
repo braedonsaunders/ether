@@ -53,6 +53,7 @@ type torBox struct {
 	opts               ProviderOptions
 	mediaOrigin        string
 	defaultMediaClient bool
+	mediaBudget        torBoxMediaBudget
 	// edgeApproval, when set (tests), aliases fixture hosts as CDN edges of
 	// each other; production approval runs without it.
 	edgeApproval func(raw, candidate string) bool
@@ -560,7 +561,7 @@ func (t *tbTorrent) createdProof(answered time.Time, held bool) (origin, proof s
 	return originUnknown, proofNone, evidence
 }
 
-func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
 	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
@@ -677,7 +678,10 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, er
 	}
 	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, created, id, p.Remove) }
 	var t *tbTorrent
-	var err error
+	defer func() {
+		ready := t != nil && (t.DownloadPresent || t.DownloadFinished)
+		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
+	}()
 	proved := !added
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 		if t, err = p.torrent(ctx, id); err != nil {

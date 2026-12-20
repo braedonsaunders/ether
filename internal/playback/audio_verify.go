@@ -101,14 +101,15 @@ func audioLanguageEvidenceFor(rel core.Release, info core.MediaInfo, wanted []st
 		}
 		return core.AudioUnknown
 	}
-	langs := append(slices.Clone(rel.Info.Languages), releaseparse.Parse(rel.Name).Languages...)
+	parsed := releaseparse.Parse(rel.Name)
+	langs := append(slices.Clone(rel.Info.Languages), parsed.Languages...)
 	if slices.ContainsFunc(langs, matches) {
 		return core.AudioNamed
 	}
 	if slices.Contains(langs, releaseparse.LanguageDual) || slices.Contains(langs, releaseparse.LanguageMulti) {
 		return core.AudioMultilingual
 	}
-	if len(langs) == 0 && original != "" && matches(original) {
+	if len(langs) == 0 && !rel.Info.Dubbed && !parsed.Dubbed && original != "" && matches(original) {
 		src := releaseparse.LanguageName(rel.SourceLanguage)
 		if src == "" || src == releaseparse.LanguageMulti || src == releaseparse.LanguageDual ||
 			releaseparse.LanguageMatch(src, original) != releaseparse.LanguageNoMatch {

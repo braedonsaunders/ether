@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/handles/capability"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // receiptPruneBatches bounds one shard visit. The app visits each shard once
@@ -23,6 +24,11 @@ const receiptPruneBatches = 40
 func PruneReceiptShard(ctx context.Context, db *sql.DB, now time.Time, shard int64) (int64, error) {
 	if db == nil || now.UnixMilli() <= 0 || shard < 0 || shard >= capability.HeaderShardCount {
 		return 0, errors.New("experience: invalid receipt maintenance scope")
+	}
+	if shard == 0 {
+		if _, err := store.PruneBatched(ctx, db, `DELETE FROM experience_receipt_token_claims WHERE (digest,action) IN (SELECT digest,action FROM experience_receipt_token_claims WHERE expires<=? ORDER BY expires LIMIT ?)`, now.Unix()); err != nil {
+			return 0, err
+		}
 	}
 	cutoff := now.UnixMilli()
 	var hasExpired bool

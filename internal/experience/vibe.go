@@ -12,7 +12,8 @@ type VibeSearch struct {
 	Source     VibeSource
 	Visibility Visibility
 	// Unrestricted is a trusted host policy capability; nil fails closed.
-	Unrestricted func(*core.User) bool
+	Unrestricted    func(*core.User) bool
+	PrefetchParents func(context.Context, []core.RatingKey)
 }
 
 func (s VibeSearch) Find(ctx context.Context, viewer *core.User, query string) (*core.Collection, []core.Title, bool, error) {
@@ -46,12 +47,8 @@ func (s VibeSearch) filterItems(ctx context.Context, viewer *core.User, items []
 		}
 		return filtered
 	}
-	for i := range items {
-		if s.Visibility.Visible(ctx, viewer, &items[i]) {
-			filtered = append(filtered, items[i])
-		}
-	}
-	return filtered
+	search := Search{Visibility: s.Visibility, PrefetchParents: s.PrefetchParents}
+	return search.visibleCandidates(ctx, viewer, items, nil)
 }
 
 type VibeSource = frontend.VibeSource

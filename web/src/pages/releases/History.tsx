@@ -1,4 +1,3 @@
-import { readScreen, screenLabel } from "../../lib/screen";
 import {
   Badge,
   Button,
@@ -92,7 +91,6 @@ function normalizeTrace(raw: Record<string, unknown>, i: number): ResolverTrace 
     titleKey: String(raw.titleKey ?? i),
     titleName: String(raw.titleName ?? t("Trace {n}", { n: i + 1 })),
     profile: String(raw.profile ?? ""),
-    screen: readScreen(raw.screen ?? nested.screen ?? limits.screen ?? nestedLimits.screen),
     profileMaxHeight: configuredCeiling(
       raw.profileMaxHeight ??
         nested.profileMaxHeight ??
@@ -127,6 +125,8 @@ function normalizeTrace(raw: Record<string, unknown>, i: number): ResolverTrace 
         score: Number(c.score ?? 0),
         rejected: Boolean(c.rejected),
         reason: typeof c.reason === "string" ? c.reason : undefined,
+        cacheBlock: typeof c.cacheBlock === "string" ? c.cacheBlock : undefined,
+        cachePromoted: c.cachePromoted === true,
         healthChecked: Boolean(c.healthChecked),
         healthy: Boolean(c.healthy),
         fetchDuration: Number(c.fetchDuration ?? 0),
@@ -272,7 +272,6 @@ export function HistoryTab() {
         ...raw,
         chooser: raw.chooser ?? open.chooser,
         chosenVersion: raw.chosenVersion ?? open.chosenVersion,
-        screen: raw.screen ?? detail.data.screen,
         profileMaxHeight: raw.profileMaxHeight ?? detail.data.profileMaxHeight,
         clientMaxHeight: raw.clientMaxHeight ?? detail.data.clientMaxHeight,
         effectiveMaxHeight: raw.effectiveMaxHeight ?? detail.data.effectiveMaxHeight,
@@ -354,9 +353,6 @@ export function HistoryTab() {
                       h.profile ? (
                         <div className="flex flex-wrap items-center gap-1.5 text-xs">
                           {h.profile ? <Badge variant="secondary">{h.profile}</Badge> : null}
-                          {h.screen ? (
-                            <Badge variant="outline">{screenLabel(h.screen)}</Badge>
-                          ) : null}
                           {capped ? (
                             <Badge variant="outline">
                               {t("→ {resolution}", { resolution: heightLabel(capped) })}
@@ -458,9 +454,6 @@ export function HistoryTab() {
                       return (
                         <span className="flex flex-wrap items-center gap-1">
                           <Badge variant="secondary">{h.profile}</Badge>
-                          {h.screen ? (
-                            <Badge variant="outline">{screenLabel(h.screen)}</Badge>
-                          ) : null}
                           {capped ? (
                             <Badge
                               variant="outline"
@@ -674,6 +667,46 @@ function configuredProfileResolution(trace: ResolverTrace) {
   );
 }
 
+function cacheBlockLabel(block?: string): string | undefined {
+  switch (block) {
+    case "title":
+      return t("Title");
+    case "audioLanguage":
+      return t("Audio language");
+    case "score":
+      return t("Minimum score");
+    case "quality":
+      return t("Quality");
+    case "profile":
+      return t("Quality profile");
+    case "height":
+      return t("Resolution");
+    case "edition":
+      return t("Version");
+    case "device":
+      return t("Device");
+    case "source":
+      return t("Source");
+    case "bitrate":
+      return t("Bitrate");
+    case "tracks":
+      return t("Audio and subtitles");
+    case "access":
+      return t("Access");
+    case "subtitles":
+      return t("Subtitles");
+  }
+}
+
+function CacheBlock({ code }: { code?: string }) {
+  const reason = cacheBlockLabel(code);
+  return reason ? (
+    <span className="block text-xs text-fg-muted">
+      {t("Skipped the cached copy because of {reason}.", { reason })}
+    </span>
+  ) : null;
+}
+
 /** Every candidate of one decision and why it won or lost. */
 export function TraceDetail({
   trace,
@@ -689,7 +722,11 @@ export function TraceDetail({
   playbackReason?: string;
 }) {
   const isPhone = useMediaQuery("(max-width: 767px)");
-  const reason = playbackReason || trace.playbackReason;
+  const cacheFitReason = "Reused the copy already playing/cached — fits your profile";
+  const reason =
+    trace.playbackReason === cacheFitReason
+      ? cacheFitReason
+      : playbackReason || trace.playbackReason;
   const reasonText =
     reason === "Higher-ranked releases did not pass their playback checks."
       ? t("Higher-ranked releases did not pass their playback checks.")
@@ -697,7 +734,9 @@ export function TraceDetail({
         ? t("Higher-ranked releases did not become ready in time.")
         : reason === "Ether reused this release because it passed an earlier playback check."
           ? t("Ether reused this release because it passed an earlier playback check.")
-          : reason && releaseReasonLabel(reason);
+          : reason === cacheFitReason
+            ? t("Reused a saved or already playing copy that fits your profile.")
+            : reason && releaseReasonLabel(reason);
   const ceilings = resolutionCeilings(trace);
   const rawError = trace.err || error;
   const summaryError = decisionErrorSummary(rawError);
@@ -731,6 +770,10 @@ export function TraceDetail({
         </details>
       ) : null}
       {reasonText ? <p className="text-sm text-fg-muted">{reasonText}</p> : null}
+      {trace.winner &&
+      trace.candidates?.some((c) => c.releaseId === trace.winner && c.cachePromoted) ? (
+        <p className="text-sm text-fg-muted">{t("Reused the copy already cached.")}</p>
+      ) : null}
       {ceilings ? <p className="text-sm text-fg-muted">{ceilings}</p> : null}
       {trace.downgrade ? (
         <p className="text-sm text-fg-muted">{qualityFallback(trace.downgrade)}</p>
@@ -747,6 +790,11 @@ export function TraceDetail({
           })}
         </p>
       ) : null}
+      {played && trace.discovery?.some((d) => d.path === "rescue-skipped") ? (
+        <p className="text-sm text-fg-muted">
+          {t("Skipped extra search because a copy was ready")}
+        </p>
+      ) : null}
       {!played && !trace.pluginKind ? (
         <div className="text-sm text-fg-muted">
           {!trace.scheduledChannel ? (
@@ -755,6 +803,9 @@ export function TraceDetail({
               {trace.discovery?.length
                 ? trace.discovery
                     .map((d) => {
+                      if (d.path === "rescue-skipped") {
+                        return t("Skipped extra search because a copy was ready");
+                      }
                       const releases = tn(d.count, "{count} release", "{count} releases");
                       const label = discoveryLabel(d.path);
                       return d.rescue
@@ -780,7 +831,6 @@ export function TraceDetail({
                     : t("unlimited"),
                 })
               : t("unknown")}
-            {trace.screen ? ` · ${screenLabel(trace.screen)}` : ""}
           </p>
           {trace.limits?.broadcastBitrateKbps &&
           trace.limits.broadcastBitrateKbps !== trace.limits.clientMaxBitrateKbps ? (
@@ -869,6 +919,7 @@ export function TraceDetail({
               {c.reason ? (
                 <p className="text-xs text-fg-muted">{releaseReasonLabel(c.reason)}</p>
               ) : null}
+              {c.releaseId !== trace.winner ? <CacheBlock code={c.cacheBlock} /> : null}
               {c.compatibilityReason ? (
                 <p className="text-[11px] text-fg-subtle">{c.compatibilityReason}</p>
               ) : null}
@@ -943,6 +994,7 @@ export function TraceDetail({
                       {releaseReasonLabel(c.reason)}
                     </span>
                   ) : null}
+                  {c.releaseId !== trace.winner ? <CacheBlock code={c.cacheBlock} /> : null}
                   {c.compatibilityReason ? (
                     <span className="mt-1 block text-[11px] text-fg-subtle">
                       {c.compatibilityReason}

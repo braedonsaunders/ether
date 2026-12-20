@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -16,6 +17,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/dburl"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"golang.org/x/sync/semaphore"
 )
 
 // TestPostgresEnv names the environment variable that points package tests
@@ -61,6 +64,66 @@ func OpenMemory(ctx context.Context) (*sql.DB, error) {
 	return db, nil
 }
 
+// OpenMemoryFixture limits fresh PostgreSQL fixture DDL to the selected
+// components and their connected migration dependencies. Including both
+// directions keeps triggers and foreign keys installed by other components
+// on tables in the fixture. SQLite continues to copy its full migrated image.
+func OpenMemoryFixture(ctx context.Context, selectComponent func(string) bool) (*sql.DB, error) {
+	rawURL := os.Getenv(TestPostgresEnv)
+	if rawURL == "" {
+		return OpenMemory(ctx)
+	}
+	steps := registered()
+	registeredComponents := make(map[string]bool)
+	selected := make(map[string]bool)
+	var queue []string
+	for _, m := range steps {
+		if registeredComponents[m.component] {
+			continue
+		}
+		registeredComponents[m.component] = true
+		if selectComponent(m.component) {
+			selected[m.component] = true
+			queue = append(queue, m.component)
+		}
+	}
+	if len(queue) == 0 {
+		return nil, errors.New("store: no migrations selected for test fixture")
+	}
+
+	neighbors := make(map[string][]string)
+	regMu.Lock()
+	for component, requirements := range dependencies {
+		if !registeredComponents[component] {
+			continue
+		}
+		for requirement := range requirements {
+			if registeredComponents[requirement] {
+				neighbors[component] = append(neighbors[component], requirement)
+				neighbors[requirement] = append(neighbors[requirement], component)
+			}
+		}
+	}
+	regMu.Unlock()
+	for i := 0; i < len(queue); i++ {
+		for _, component := range neighbors[queue[i]] {
+			if !selected[component] {
+				selected[component] = true
+				queue = append(queue, component)
+			}
+		}
+	}
+
+	ceiling := make(map[string]int)
+	for component := range registeredComponents {
+		if !selected[component] {
+			// Component versions start at 1.
+			ceiling[component] = 0
+		}
+	}
+	return OpenTestPostgres(WithMigrationCeiling(ctx, ceiling), rawURL)
+}
+
 // TB is the part of testing.TB that OpenTest uses.
 type TB interface {
 	Helper()
@@ -76,7 +139,11 @@ func OpenTest(t TB) *sql.DB {
 	if err != nil {
 		t.Fatalf("store: open test database: %v", err)
 	}
-	t.Cleanup(func() { db.Close() })
+	t.Cleanup(func() {
+		if err := db.Close(); err != nil {
+			slog.Default().Warn("close test database", "err", err)
+		}
+	})
 	return db
 }
 
@@ -113,55 +180,47 @@ END $$;`
 	}
 	conf.RuntimeParams["search_path"] = schema
 	conf.RuntimeParams["application_name"] = "ether-test"
+	commits := &postgresCatalogueCommitObserver{}
+	var db *sql.DB
 	drop := func() error {
-		dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		release, err := acquireSchemaWork(dctx, schemaDrops)
-		if err != nil {
-			return err
-		}
-		defer release()
-		return adminExec(dctx, cfg, `SET lock_timeout = '5s'; DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
+		postgresCatalogueCommitObservers.Delete(db)
+		return dropTestSchema(context.Background(), cfg, schema)
 	}
-	db := sql.OpenDB(newPGConnector(conf, drop))
+	db = sql.OpenDB(newPGConnector(conf, drop, stdlib.OptionBeforeConnect(commits.configure)))
 	// Keep the footprint small: tests that never Close their DB must not
 	// exhaust the server's connections, so idle ones are reaped quickly.
 	db.SetMaxOpenConns(4)
 	db.SetMaxIdleConns(2)
 	db.SetConnMaxIdleTime(2 * time.Second)
-	release, err := acquireSchemaWork(ctx, schemaMigrations)
-	if err != nil {
-		db.Close()
-		return nil, err
+	if err := schemaWork.Acquire(ctx, 1); err != nil {
+		return nil, errors.Join(err, db.Close())
 	}
 	err = preparePostgres(ctx, db, slog.New(slog.NewTextHandler(io.Discard, nil)), nil, nil)
-	release()
+	schemaWork.Release(1)
 	if err != nil {
-		db.Close()
-		return nil, err
+		return nil, errors.Join(err, db.Close())
 	}
+	postgresCatalogueCommitObservers.Store(db, commits)
 	return db, nil
 }
 
-// A test schema holds about two thousand relations, indexes and types, and
-// DROP SCHEMA ... CASCADE locks all of them in one transaction. The server's
-// shared lock table (max_locks_per_transaction × max_connections, 6400 slots
-// by default) runs out when parallel tests drop and migrate schemas together:
-// "out of shared memory" (SQLSTATE 53200). Drops take about 0.1 s, so they
-// run one at a time; migrations hold far fewer locks and only lose parallelism
-// beyond four.
-var (
-	schemaDrops      = make(chan struct{}, 1)
-	schemaMigrations = make(chan struct{}, 4)
-)
+// Fresh migrations hold their DDL locks until commit, and DROP SCHEMA CASCADE
+// locks the entire fixture. Budget both against the same shared lock table:
+// allow two migrations or one exclusive drop in this test process.
+const schemaMigrationSlots = 2
 
-func acquireSchemaWork(ctx context.Context, slots chan struct{}) (func(), error) {
-	select {
-	case slots <- struct{}{}:
-		return func() { <-slots }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+var schemaWork = semaphore.NewWeighted(schemaMigrationSlots)
+
+func dropTestSchema(ctx context.Context, cfg *pgx.ConnConfig, schema string) error {
+	// Queue outside the DDL timeout so a burst of test cleanups still drops
+	// every schema. A queued drop also stops new migrations from barging in.
+	if err := schemaWork.Acquire(ctx, schemaMigrationSlots); err != nil {
+		return err
 	}
+	defer schemaWork.Release(schemaMigrationSlots)
+	dctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return adminExec(dctx, cfg, `SET lock_timeout = '5s'; DROP SCHEMA IF EXISTS `+pgx.Identifier{schema}.Sanitize()+` CASCADE`)
 }
 
 func adminExec(ctx context.Context, cfg *pgx.ConnConfig, sql string) error {
@@ -202,6 +261,8 @@ func sweepTestSchemas(ctx context.Context, cfg *pgx.ConnConfig) {
 	}
 	rows.Close()
 	for _, name := range stale {
-		_, _ = conn.Exec(ctx, `SET lock_timeout = '2s'; DROP SCHEMA IF EXISTS `+pgx.Identifier{name}.Sanitize()+` CASCADE`)
+		if err := dropTestSchema(ctx, cfg, name); err != nil {
+			slog.Default().Warn("drop stale test schema", "schema", name, "err", err)
+		}
 	}
 }

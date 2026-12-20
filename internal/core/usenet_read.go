@@ -59,3 +59,15 @@ func UsenetWindowHead(ctx context.Context) func() bool {
 	ready, _ := ctx.Value(usenetWindowHeadKey{}).(func() bool)
 	return ready
 }
+
+type independentUsenetLiveKey struct{}
+
+// WithIndependentUsenetLive gives a demand hedge its own live BODY instead
+// of joining the speculative transfer that already used its share window.
+func WithIndependentUsenetLive(ctx context.Context) context.Context {
+	return context.WithValue(ctx, independentUsenetLiveKey{}, true)
+}
+
+func IndependentUsenetLive(ctx context.Context) bool {
+	return ctx.Value(independentUsenetLiveKey{}) == true
+}

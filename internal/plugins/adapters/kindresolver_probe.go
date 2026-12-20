@@ -401,7 +401,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 		HTTP:                r.http,
 		OpenRelease: func(octx context.Context, hint core.ReleaseHint) (core.MediaSource, error) {
 			hint.CachedOnly = true
-			return r.openReleaseWithCategory(octx, hint, 0)
+			return r.openReleaseWithCategory(withPluginReleaseConsumer(octx, pluginID), hint, 0)
 		},
 		OpenReleaseSource: func(octx context.Context, s core.PlayableSource) (core.MediaSource, error) {
 			if s.Release != nil {
@@ -409,7 +409,7 @@ func (r *KindResolver) ProbeMedia(ctx context.Context, pluginID string, src core
 				rc.CachedOnly = true
 				s.Release = &rc
 			}
-			return r.openReleaseForSourceWithCategory(octx, s, "", 0, secretFn)
+			return r.openReleaseForSourceWithCategory(withPluginReleaseConsumer(octx, pluginID), s, "", 0, secretFn)
 		},
 		Secret:           secretFn,
 		AllowHost:        allowHost,

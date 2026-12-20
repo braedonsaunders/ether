@@ -281,3 +281,8 @@ func (g *CatalogueReadGate) WatchIndexBuild(cancel context.CancelFunc) func() {
 	}
 	return func() { g.interruptIndex.CompareAndSwap(&cancel, nil) }
 }
+
+// LegacyWatchEntitySQL groups native encoded episodes by their series.
+func LegacyWatchEntitySQL(key string) string {
+	return "CASE WHEN " + key + ">=4000000000000000 AND " + key + "<5000000000000000 THEN 2000000000000000+(" + key + "-4000000000000000)/10000000 ELSE " + key + " END"
+}

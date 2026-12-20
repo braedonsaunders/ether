@@ -111,7 +111,7 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, offset, length i
 	}
 	end := offset + min(length, f.size-offset)
 	maxRun, _, _ := f.e.tuning()
-	maxRun = min(maxRun, max(1, int64(defaultMaxRunBytes)/f.e.block))
+	maxRun = f.backgroundRun(maxRun)
 	for idx := offset / f.e.block; idx*f.e.block < end; idx++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -120,7 +120,7 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, offset, length i
 			continue
 		}
 		blocks := (end-1)/f.e.block - idx + 1
-		data, err := f.block(ctx, idx, fetchPrefetch, min(maxRun, blocks), ctx, nil)
+		data, err := f.prefetchBlock(ctx, idx, min(maxRun, blocks))
 		if err != nil {
 			return err
 		}

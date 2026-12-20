@@ -163,7 +163,13 @@ func (p *premiumize) Acquire(ctx context.Context, req AcquireRequest) (*Acquired
 	}
 	hit, known := cached[strings.ToLower(req.InfoHash)]
 	if req.reconcileTransfer && !hit {
-		return nil, errKeepUnconfirmed
+		// A send withdrawn during the cache check hands the claim back: the
+		// request goes on under its own cached-only setting.
+		o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner)
+		if o == nil || !o.handedBack(ctx) {
+			return nil, errKeepUnconfirmed
+		}
+		req.reconcileTransfer, req.CachedOnly = false, req.cachedOnlyBefore
 	}
 	if !known && req.CachedOnly {
 		return nil, ErrTransient

@@ -44,6 +44,8 @@ export interface StartupStatus {
   started: string;
   since: string;
   elapsedSeconds: number;
+  stoppingStarted?: string;
+  stopWork?: { kind: string };
   attempt?: number;
   retryAt?: string;
   database?: { kind: "sqlite" | "postgres"; host?: string };

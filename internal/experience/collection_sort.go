@@ -16,10 +16,13 @@ type sortedCollectionSource interface {
 
 func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery, scope core.Filter) (core.Collection, core.Page, bool, error) {
 	source, ok := s.d.Collections.(sortedCollectionSource)
-	if !ok || q.Sort == "" && !q.Desc || q.StartAt != 0 || q.AdjacentTo != 0 || q.Limit <= 0 ||
+	if !ok || q.Sort == "" && !q.Desc && !q.MediaBrowserTypes || q.StartAt != 0 || q.AdjacentTo != 0 || q.Limit <= 0 ||
 		q.FilterByProviderIDs || q.Watched != nil || q.Favorite != nil || q.Resumable || q.Level != "" || q.Role != "" || q.Season != nil ||
 		len(q.ExcludedTypes) != 0 || len(q.UnservedTypes) != 0 || q.RegularEpisodesOnly || !reflect.ValueOf(q.Filter).IsZero() {
 		return core.Collection{}, core.Page{}, false, nil
+	}
+	if q.MediaBrowserTypes && key.Kind() == core.KindCollection && q.Sort == "" && !q.Desc {
+		return s.indexedFranchiseMembers(ctx, v, key, q)
 	}
 	var typ core.MediaType
 	switch len(q.Types) {
@@ -43,7 +46,7 @@ func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key c
 	}
 	scope.CatalogViewerID = v.ID
 	col, page, handled, err := source.SortedCollectionPage(ctx, v, key, core.BrowseQuery{
-		Filter: scope, SortViewerID: v.ID, SortTerms: terms, Offset: max(q.Offset, 0), Limit: q.Limit,
+		Filter: scope, SortViewerID: v.ID, SortTerms: terms, Desc: q.Desc, Offset: max(q.Offset, 0), Limit: q.Limit,
 	})
 	if !handled || err != nil {
 		return col, page, handled, err
@@ -51,12 +54,52 @@ func (s *Service) indexedCollectionSort(ctx context.Context, v *core.User, key c
 	if !s.d.Visibility.CollectionAllowed(v, &col) {
 		return col, core.Page{}, true, core.ErrNotFound
 	}
+	before := len(page.Items)
 	if col.Upcoming {
 		page.Items = s.d.Visibility.UpcomingItems(ctx, v, page.Items, s.d.Now)
 	} else {
 		page.Items, err = s.allowTitles(ctx, v, page.Items)
 	}
+	if err == nil && len(page.Items) != before && q.MediaBrowserTypes && q.Sort == "" && !q.Desc {
+		return core.Collection{}, core.Page{}, false, nil
+	}
 	return col, page, true, err
+}
+
+func (s *Service) indexedFranchiseMembers(ctx context.Context, v *core.User, key core.RatingKey, q frontend.ItemQuery) (core.Collection, core.Page, bool, error) {
+	source, ok := s.d.Franchises.(interface {
+		FranchiseItemPage(context.Context, int64, []core.Filter, int, int) (core.Page, error)
+	})
+	if !ok || len(q.Types) > 1 || len(q.Types) == 1 && q.Types[0] != core.TypeMovie {
+		return core.Collection{}, core.Page{}, false, nil
+	}
+	filter, extra, allowed, fits, err := s.franchiseScope(ctx, v, nil)
+	if err != nil || !allowed || !fits {
+		return core.Collection{}, core.Page{}, false, err
+	}
+	filters := []core.Filter{filter}
+	if len(extra) != 0 {
+		filters = filters[:0]
+		for _, lib := range extra {
+			filters = append(filters, s.libraryBrowseFilter(ctx, v, lib, filter))
+		}
+	}
+	col, err := s.readCollection(ctx, v, key, false, false)
+	if err != nil {
+		// Some clients open a provider collection outside the published
+		// franchise list. Its existing lookup carries the provider fallback.
+		return core.Collection{}, core.Page{}, false, nil
+	}
+	page, err := source.FranchiseItemPage(ctx, key.TMDB(), filters, max(q.Offset, 0), q.Limit)
+	if err != nil {
+		return col, core.Page{}, true, err
+	}
+	items, err := s.allowTitles(ctx, v, page.Items)
+	if err != nil || len(items) != len(page.Items) {
+		return core.Collection{}, core.Page{}, false, err
+	}
+	page.Items = items
+	return col, page, true, nil
 }
 
 // SortedCollectionItems is used by Plex, which also needs the collection

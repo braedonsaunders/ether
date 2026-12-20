@@ -110,6 +110,7 @@ func (h *Handler) collectionRoutes(mux *route.Mux, api func(string, http.Handler
 	api("GET /api/catalog/tags", h.handleCatalogTagList)
 	api("POST /api/catalog/tags/bulk", h.handleCatalogBulkTags)
 	api("GET /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
+	api("HEAD /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("PUT /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("DELETE /api/catalog/title/{key}/library", h.handleCatalogTitleLibrary)
 	api("POST /api/catalog/title/{key}/schedule", h.handleCatalogTitleSchedule)
@@ -549,7 +550,7 @@ func (h *Handler) handleSavedCollectionBuild(w http.ResponseWriter, r *http.Requ
 	out := struct {
 		Items       []TitleCard `json:"items"`
 		LastBuiltAt *time.Time  `json:"lastBuiltAt,omitempty"`
-	}{Items: cardsFor(items)}
+	}{Items: h.cardsFor(r, items)}
 	if !at.IsZero() {
 		out.LastBuiltAt = &at
 	}
@@ -586,9 +587,9 @@ func (h *Handler) handlePreviewCollection(w http.ResponseWriter, r *http.Request
 	if took == 0 {
 		took = time.Since(started).Milliseconds()
 	}
-	out := previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: cardsFor(p.Items), Warnings: warnings, TookMs: took}
+	out := previewResponse{Total: p.Total, MatchedTotal: p.MatchedTotal, PopularityRange: p.PopularityRange, Items: h.cardsFor(r, p.Items), Warnings: warnings, TookMs: took}
 	if p.BuildItems != nil {
-		cards := cardsFor(p.BuildItems)
+		cards := h.cardsFor(r, p.BuildItems)
 		out.BuildItems = &cards
 	}
 	writeJSON(w, http.StatusOK, out)

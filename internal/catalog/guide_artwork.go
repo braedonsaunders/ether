@@ -49,17 +49,19 @@ func (c *Catalog) GuideArtwork(ctx context.Context, title string, year int, kind
 func guideArtworkQuery(d store.Dialect, kind core.MediaType, title string, year int) (string, []any) {
 	const selectArtwork = "SELECT poster, backdrop, adult FROM catalog_titles WHERE "
 	yearFilter := ""
+	unfoldedYearFilter := ""
 	args := []any{kind, title}
 	if year > 0 {
 		yearFilter = " AND year=?"
+		unfoldedYearFilter = " AND +year=?"
 		args = append(args, year)
 	}
 	if d == store.SQLite && !store.IsASCII(title) {
 		// Folded and not-yet-backfilled rows are disjoint. Give each arm
-		// its own lookup so the type index cannot drive both predicates.
+		// its own lookup so the type or year index cannot drive the unfolded arm.
 		return selectArtwork + "type=? AND title_fold=?" + yearFilter +
 				" UNION ALL " + selectArtwork + "+type=? AND title_fold IS NULL AND title GLOB '" +
-				store.SQLiteNonASCIIGlob + "' AND unicode_lower(title)=?" + yearFilter + " LIMIT 2",
+				store.SQLiteNonASCIIGlob + "' AND unicode_lower(title)=?" + unfoldedYearFilter + " LIMIT 2",
 			append(args, args...)
 	}
 	return selectArtwork + "type=? AND LOWER(title)=?" + yearFilter + " LIMIT 2", args

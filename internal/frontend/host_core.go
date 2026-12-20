@@ -2,9 +2,11 @@ package frontend
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/partids"
 )
 
 // Core host ports and values stay owned by core. Protocol adapters reach
@@ -30,6 +32,11 @@ type HomeLayoutSource = core.HomeLayoutSource
 type HomeCollectionSource = core.HomeCollectionSource
 type HubItemSource = core.HubItemSource
 type ImpressionSink = core.ImpressionSink
+
+// HomeImpressionSink records delivered home rows through a dedicated recorder.
+type HomeImpressionSink interface {
+	RecordHomeImpressions(*Viewer, HubContext, []Hub)
+}
 type NeutralHomeLayoutSource = core.NeutralHomeLayoutSource
 
 // PlaybackFailureReporter records a terminal refusal before there is a session.
@@ -67,6 +74,18 @@ type HLSLadderSession = core.HLSLadderSession
 type HLSPlaylistToucher = core.HLSPlaylistToucher
 type HLSRequest = core.HLSRequest
 type HLSSession = core.HLSSession
+
+// HLSStartResumer is an HLS output that can reuse a published seek opening.
+// ResumeHLSStart wakes a paused encoder when needed and reports whether the
+// opening can be reused.
+type HLSStartResumer interface {
+	ResumeHLSStart() bool
+}
+
+// HLSMediaGenerationSource identifies the presentation already sent to a client.
+type HLSMediaGenerationSource interface {
+	HLSMediaGeneration() string
+}
 
 // TranscodeActivityToucher renews a transcode session's idle deadline.
 type TranscodeActivityToucher interface {
@@ -129,6 +148,7 @@ var (
 	ErrPolicyUnconfirmed      = core.ErrPolicyUnconfirmed
 	ErrPrepareSlow            = core.ErrPrepareSlow
 	ErrPreparing              = core.ErrPreparing
+	ErrImageGrantSigning      = errors.New("could not sign artwork")
 	ErrVersionUnavailable     = core.ErrVersionUnavailable
 	ErrJobsBusy               = core.ErrJobsBusy
 	ErrReleaseIdentity        = core.ErrReleaseIdentity
@@ -313,6 +333,24 @@ func WithoutLocalResponse(ctx context.Context) context.Context {
 	return core.WithoutLocalResponse(ctx)
 }
 
+// IsStoredVersionPartID checks Plex's catalogue slot and stored release ranges.
+func IsStoredVersionPartID(id int64) bool {
+	return core.IsConfiguredVersionPartID(id) || partids.IsReleasePart(id)
+}
+
+// ReleaseChoicePrefix identifies a selector bound to a specific release.
+const ReleaseChoicePrefix = partids.ReleaseChoicePrefix
+
+// VaultPack returns the release binding for an episode's choice of a Vault pack.
+func VaultPack(release Release) string {
+	return partids.VaultPack(release)
+}
+
+// IsVaultPack reports whether id identifies a Vault pack binding.
+func IsVaultPack(id string) bool {
+	return partids.IsVaultPack(id)
+}
+
 // IsAutoVersionSelector reports whether selector denotes the Auto slot (empty
 // or an encoded {"k":"auto"} configured selector).
 func IsAutoVersionSelector(selector string) bool {
@@ -338,6 +376,13 @@ var ExactVersionRelease = core.ExactVersionRelease
 // configured version slot (as opposed to Auto or a legacy concrete release ID).
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return core.IsExplicitVersionSlotSelector(selector)
+}
+
+// IsSameQualityAlternative reports whether selector denotes a configured
+// fallback copy without a named resolution tier.
+func IsSameQualityAlternative(selector string) bool {
+	slot, ok := core.ParseVersionSlotSelector(selector)
+	return ok && slot.Kind == "alternative"
 }
 
 const (
@@ -384,9 +429,29 @@ func ExplicitPlay(ctx context.Context) bool {
 	return core.ExplicitPlay(ctx)
 }
 
+// WithClientRead marks a client read that should serve stored metadata during refresh.
+func WithClientRead(ctx context.Context) context.Context {
+	return core.WithClientRead(ctx)
+}
+
 // WithColdDetail identifies the single title page allowed a minimum cold fill.
 func WithColdDetail(ctx context.Context, key RatingKey) context.Context {
 	return core.WithColdDetail(ctx, key)
+}
+
+// WithColdPublicationWait caps the time a direct open can wait for publication.
+func WithColdPublicationWait(ctx context.Context, wait time.Duration) context.Context {
+	return core.WithColdPublicationWait(ctx, wait)
+}
+
+// WithPublicationWaitScope lets a request yield admission while publication runs.
+func WithPublicationWaitScope(ctx context.Context, scope func(func() error) error) context.Context {
+	return core.WithPublicationWaitScope(ctx, scope)
+}
+
+// DuringPublicationWait runs wait through the request's publication wait scope.
+func DuringPublicationWait(ctx context.Context, wait func() error) error {
+	return core.DuringPublicationWait(ctx, wait)
 }
 
 // ColdDetail reports whether key is the exact page allowed a cold fill.
@@ -430,6 +495,10 @@ func WithCompleteEpisodeList(ctx context.Context, show RatingKey) context.Contex
 
 func CompleteEpisodeList(ctx context.Context, show RatingKey) bool {
 	return core.CompleteEpisodeList(ctx, show)
+}
+
+func WithPendingEpisodeList(ctx context.Context, show RatingKey) (context.Context, func() bool) {
+	return core.WithPendingEpisodeList(ctx, show)
 }
 
 // IsFireTV reports whether a product or device identifies Amazon Fire TV.
@@ -484,4 +553,9 @@ const DescriptiveSearchBudget = core.DescriptiveSearchBudget
 // WithPlaybackRequestTime records when the frontend received the play request.
 func WithPlaybackRequestTime(ctx context.Context, at time.Time) context.Context {
 	return core.WithPlaybackRequestTime(ctx, at)
+}
+
+// WithExactListingTotal requires the listing's viewer-scoped count.
+func WithExactListingTotal(ctx context.Context) context.Context {
+	return core.WithExactListingTotal(ctx)
 }

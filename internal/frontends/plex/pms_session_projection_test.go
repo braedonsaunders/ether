@@ -88,7 +88,7 @@ func TestPMSSessionProjectionNestedTypes(t *testing.T) {
 }
 
 // PMS lets a player open start without a decision: start decides for itself.
-// A start for a delivery its player has stopped stays refused; a new
+// A start for a delivery its player has stopped ends quietly; a new
 // session= value, or a fresh decision, plays again.
 func TestPMSStartDecidesImplicitlyButNotAfterStop(t *testing.T) {
 	f := newFixture()
@@ -102,8 +102,8 @@ func TestPMSStartDecidesImplicitlyButNotAfterStop(t *testing.T) {
 		t.Fatal("another player's start was refused for want of a decision")
 	}
 	f.get(t, "/:/timeline?ratingKey=1000000000000550&state=stopped&time=1000&duration=10000&session=arm", "X-Plex-Session-Identifier", "first")
-	if got := f.get(t, start, "X-Plex-Session-Identifier", "first"); got.Code != 400 {
-		t.Fatalf("stopped delivery reopened: %d", got.Code)
+	if got := f.get(t, start, "X-Plex-Session-Identifier", "first"); got.Code != 200 || !strings.Contains(got.Body.String(), "#EXT-X-ENDLIST") {
+		t.Fatalf("stopped delivery did not end quietly: %d %s", got.Code, got.Body.String())
 	}
 	if got := f.get(t, strings.Replace(start, "session=arm", "session=arm2", 1), "X-Plex-Session-Identifier", "first"); got.Code != 200 {
 		t.Fatalf("new delivery after stop: %d %s", got.Code, got.Body.String())

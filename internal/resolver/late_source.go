@@ -43,18 +43,29 @@ func (s *Service) replaceWithLateCached(ctx context.Context, req core.ResolveReq
 	if autoVersion(req.Prefer) {
 		ranked = acceptableVariantAudio(clearIdentityVariants(ranked))
 	}
+	audio := core.PlaybackAudioSearch(ctx)
 	favorRequestedSource(ranked, req.Client)
 	prioritizeOwnerTracksAt(ranked, declaredHeight(req.Client))
 	for i, c := range ranked {
 		if !lateSourceComparable(req, lead, c) || !s.lateSourceKnownCached(ctx, c.rel) {
 			continue
 		}
-		v := s.runValidation(checkCtx, c, 0, true)
+		if audio != nil && (!c.langOK || c.audioEvidence < core.AudioUnknown ||
+			audio.PrefersVerifiedAudio() && c.audioEvidence != core.AudioConfirmed ||
+			audio.RejectsProbedAudio(c.rel)) {
+			continue
+		}
+		check := c
+		if audio != nil {
+			// Only validate the copy that passed the audio gates.
+			check.fallbacks = nil
+		}
+		v := s.runValidation(checkCtx, check, 0, true)
 		if v.rel.ID != "" {
 			c.rel = v.rel
 		}
 		_ = s.applyFallbackValidations(ctx, trace, []fallbackValidation{{rel: c.rel, trace: c.trace, val: v}})
-		if checkCtx.Err() != nil || !v.healthy || v.err != nil {
+		if checkCtx.Err() != nil || !v.healthy || v.err != nil || audio.RejectsProbedAudio(c.rel) {
 			return nil, true
 		}
 		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {
@@ -85,8 +96,7 @@ func lateSourceComparable(req core.ResolveRequest, lead, late candidate) bool {
 	if late.identityWeak || late.identityConflict || late.audioUnverified || late.audioKnownWrong ||
 		late.autoVideo > lead.autoVideo || late.sizeFit < lead.sizeFit ||
 		(req.PreferVideoCodec != "" && !strings.EqualFold(late.rel.Info.VideoCodec, req.PreferVideoCodec) &&
-			strings.EqualFold(lead.rel.Info.VideoCodec, req.PreferVideoCodec)) ||
-		screenRank(late, screenCeiling(req)) > screenRank(lead, screenCeiling(req)) {
+			strings.EqualFold(lead.rel.Info.VideoCodec, req.PreferVideoCodec)) {
 		return false
 	}
 	return !compareCandidates(lead, late) ||

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/stream"
 )
@@ -224,7 +226,17 @@ func (s *Service) runHealthCheck(ctx context.Context, releaseID string, payload 
 		return check(ctx)
 	}
 	key := playbackHealthKey{releaseID, sha256.Sum256(payload), core.IsOwnerPinnedRelease(ctx, releaseID), generation}
-	return s.healthFlights.Do(ctx, key, check)
+	ran := false
+	ok, err := s.healthFlights.Do(ctx, key, func(ctx context.Context) (bool, error) {
+		ran = true
+		return check(ctx)
+	})
+	if !ran && core.HasObfuscatedHealthBudget(ctx) && err == context.DeadlineExceeded && ctx.Err() == err {
+		// An overlapping check may still be planning this payload. This
+		// waiter has no layout verdict to justify an unverified fallback.
+		err = errors.Join(core.ErrSourceLayoutUnknown, err)
+	}
+	return ok, err
 }
 
 // VerifyPlaybackResolution admits payloads acquired outside normal ranked
@@ -235,15 +247,20 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		return nil
 	}
 	id := res.Release.ID
+	rel := res.Release
+	usenet := protocolOf(rel) == core.ProtocolUsenet
 	if s.ExecutableRelease(res.Release) {
 		return core.ErrNotMediaFile
 	}
-	bad := s.isBadRelease(res.Release) || s.recentlyFailedRelease(res.Release)
+	if usenet && rel.ContentID == "" {
+		rel.ContentID = nzb.ContentID(res.NZB)
+	}
+	bad := s.isBadRelease(rel) || s.recentlyFailedRelease(rel)
 	if !core.IsOwnerPinnedRelease(ctx, id) {
 		if bad {
 			return core.ErrArticleMissing
 		}
-		if err := s.checkReleaseChoice(ctx, res.Release, res.NZB); err != nil {
+		if err := s.checkReleaseChoice(ctx, rel, res.NZB); err != nil {
 			return err
 		}
 	}
@@ -256,18 +273,34 @@ func (s *Service) VerifyPlaybackResolution(ctx context.Context, res *core.Resolu
 		return err
 	}
 	keys := []string{exactPlaybackHealthKey(id, res.NZB)}
+	if usenet && core.ReleaseEvidenceFrom(ctx) == nil {
+		ctx, _ = core.WithReleaseEvidence(ctx)
+	}
 	started := time.Now()
 	ok, cached, err := s.checkHealthCachedKeys(ctx, id, keys, res.NZB)
 	if err != nil {
-		if !cached && protocolOf(res.Release) == core.ProtocolUsenet && errors.Is(err, core.ErrArticleMissing) {
+		missing := errors.Is(err, core.ErrArticleMissing)
+		confirmedAbsent := errors.Is(err, core.ErrSampledArticlesAbsent)
+		if !cached && usenet && missing {
 			core.ReportMissingUsenetCheck(ctx, id, time.Since(started))
 		}
-		if protocolOf(res.Release) == core.ProtocolUsenet && ctx.Err() == nil &&
+		if usenet && (ctx.Err() == nil || confirmedAbsent) &&
 			!core.IsSpeculative(ctx) && !core.IsBackgroundCheck(ctx) && !core.IsBackgroundAnalysis(ctx) &&
 			!core.IsOwnerPinnedRelease(ctx, id) && ctx.Value(speculativeHealthKey{}) == nil &&
-			(errors.Is(err, stream.ErrIncomplete) || errors.Is(err, core.ErrArticleMissing) || errors.Is(err, core.ErrNotMediaFile)) {
-			s.recordUsenetVerdict(res.Release, res.NZB, false, err.Error())
-			s.recordFailedValidation(ctx, res.Release, validation{err: err, healthChecked: true})
+			(errors.Is(err, stream.ErrIncomplete) || missing || errors.Is(err, core.ErrNotMediaFile)) {
+			var extraKeys []string
+			if confirmedAbsent && id != "" {
+				rel, extraKeys = s.learnReleaseContent(ctx, res.Title, rel, res.NZB)
+			}
+			s.recordUsenetVerdict(rel, res.NZB, false, err.Error())
+			s.recordFailedValidation(ctx, rel, validation{err: err, healthChecked: true, extraContentKeys: extraKeys})
+			if confirmedAbsent && id != "" {
+				// The existing bookkeeping queue detaches the write from
+				// the check deadline and lets playback try its next copy.
+				s.persistWrite(ctx, func(ctx context.Context) error {
+					return s.MarkBad(ctx, id, err.Error())
+				})
+			}
 		}
 		return err
 	}
@@ -463,79 +496,10 @@ func (s *Service) verifiedAmongAt(ctx context.Context, ids []string, now time.Ti
 
 	slices.Sort(missing)
 	missing = slices.Compact(missing)
-	for start := 0; start < len(missing); start += 500 {
-		batch := missing[start:min(start+500, len(missing))]
-		args := make([]any, 0, 2*len(batch))
-		values := make([]string, 0, len(batch))
-		for _, id := range batch {
-			values = append(values, "(CAST(? AS TEXT), CAST(? AS TEXT))")
-			args = append(args, id, verificationScope(id))
-		}
-		rows, err := s.db.QueryContext(ctx, `
-WITH wanted(id, scope) AS (VALUES `+strings.Join(values, ",")+`)
-SELECT wanted.id, COALESCE(g.generation, 0), v.checked_at
-FROM wanted
-LEFT JOIN resolver_verification_generation g ON g.scope=wanted.scope
-LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 AND v.generation=COALESCE(g.generation, 0)`, args...)
-		if err != nil {
-			core.NoteKeepEvidenceGap(ctx)
-			continue
-		}
-		type record struct {
-			id         string
-			generation int64
-			unix       sql.NullInt64
-		}
-		found := make([]record, 0, len(batch))
-		for rows.Next() {
-			var r record
-			if err = rows.Scan(&r.id, &r.generation, &r.unix); err != nil {
-				break
-			}
-			found = append(found, r)
-		}
-		if closeErr := rows.Close(); err != nil || closeErr != nil || rows.Err() != nil || ctx.Err() != nil {
-			core.NoteKeepEvidenceGap(ctx)
-			continue
-		}
-		s.mu.Lock()
-		if epoch != s.verificationEpoch {
-			core.NoteKeepEvidenceGap(ctx)
-			s.mu.Unlock()
-			return nil
-		}
-		for _, r := range found {
-			scope := verificationScope(r.id)
-			current := s.verificationScopes[scope]
-			if current != nil && current.durable > r.generation {
-				continue
-			}
-			current = s.rememberVerificationScopeLocked(scope, r.generation)
-			entry := s.verified[r.id]
-			if entry.scope != current {
-				entry = verificationEntry{scope: current}
-			}
-			if r.unix.Valid {
-				at := time.Unix(r.unix.Int64, 0)
-				if classifyVerification(now, at, window) != verificationFuture &&
-					(at.After(entry.at) || classifyVerification(now, entry.at, window) == verificationFuture) {
-					entry.at = at
-				}
-			}
-			if classifyVerification(now, entry.at, window) == verificationFresh {
-				out[r.id] = entry.at
-				hits[r.id] = current
-			}
-			if classifyVerification(now, entry.at, s.healthTTL) == verificationFresh {
-				entry.miss = time.Time{}
-			} else {
-				entry.miss = now
-			}
-			s.boundVerifiedLocked(now)
-			s.verified[r.id] = entry
-		}
-		s.mu.Unlock()
+	if !s.loadVerificationMisses(ctx, missing, now, window, epoch, out, hits) {
+		core.NoteKeepEvidenceGap(ctx)
 	}
+
 	s.mu.RLock()
 	for id, generation := range hits {
 		if s.verificationScopes[verificationScope(id)] != generation {
@@ -544,6 +508,88 @@ LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 A
 	}
 	s.mu.RUnlock()
 	return out
+}
+
+// loadVerificationMisses reads all missing release IDs and revocation scopes
+// in one statement, independent of the number of cards sharing the lookup.
+// It reports false when the read failed or raced a revocation; the caller
+// records the evidence gap.
+func (s *Service) loadVerificationMisses(ctx context.Context, missing []string, now time.Time, window time.Duration, epoch uint64, out map[string]time.Time, hits map[string]*verificationGeneration) bool {
+	pairs := make([][2]string, len(missing))
+	for i, id := range missing {
+		pairs[i] = [2]string{id, verificationScope(id)}
+	}
+	encoded, err := json.Marshal(pairs)
+	if err != nil {
+		return false
+	}
+	source := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		source = `SELECT value->>0,value->>1 FROM json_array_elements(CAST(? AS JSON))`
+	}
+	rows, err := s.db.QueryContext(ctx, `
+WITH wanted(id, scope) AS (`+source+`)
+SELECT wanted.id, COALESCE(g.generation, 0), v.checked_at
+FROM wanted
+LEFT JOIN resolver_verification_generation g ON g.scope=wanted.scope
+LEFT JOIN resolver_verified v ON v.release_id=wanted.id AND v.sample_version=1 AND v.generation=COALESCE(g.generation, 0)`, string(encoded))
+	if err != nil {
+		return false
+	}
+	type record struct {
+		id         string
+		generation int64
+		unix       sql.NullInt64
+	}
+	found := make([]record, 0, len(missing))
+	for rows.Next() {
+		var r record
+		if err = rows.Scan(&r.id, &r.generation, &r.unix); err != nil {
+			break
+		}
+		found = append(found, r)
+	}
+	if closeErr := rows.Close(); err != nil || closeErr != nil || rows.Err() != nil || ctx.Err() != nil {
+		return false
+	}
+	s.mu.Lock()
+	if epoch != s.verificationEpoch {
+		s.mu.Unlock()
+		clear(out)
+		return false
+	}
+	for _, r := range found {
+		scope := verificationScope(r.id)
+		current := s.verificationScopes[scope]
+		if current != nil && current.durable > r.generation {
+			continue
+		}
+		current = s.rememberVerificationScopeLocked(scope, r.generation)
+		entry := s.verified[r.id]
+		if entry.scope != current {
+			entry = verificationEntry{scope: current}
+		}
+		if r.unix.Valid {
+			at := time.Unix(r.unix.Int64, 0)
+			if classifyVerification(now, at, window) != verificationFuture &&
+				(at.After(entry.at) || classifyVerification(now, entry.at, window) == verificationFuture) {
+				entry.at = at
+			}
+		}
+		if classifyVerification(now, entry.at, window) == verificationFresh {
+			out[r.id] = entry.at
+			hits[r.id] = current
+		}
+		if classifyVerification(now, entry.at, s.healthTTL) == verificationFresh {
+			entry.miss = time.Time{}
+		} else {
+			entry.miss = now
+		}
+		s.boundVerifiedLocked(now)
+		s.verified[r.id] = entry
+	}
+	s.mu.Unlock()
+	return true
 }
 
 // dropVerificationScopeLocked also drops every exact payload verdict under

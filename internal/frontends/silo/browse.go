@@ -65,12 +65,10 @@ func titleDTO(t frontend.Title, state frontend.WatchStatus) map[string]any {
 
 func (i *instance) titleDTO(r *http.Request, t frontend.Title, state frontend.WatchStatus) map[string]any {
 	out := titleDTO(t, state)
-	summary, _ := i.host.ReleaseSummary(r.Context(), t, time.Now(), r.Header.Get("Accept-Language"))
+	summary, _ := i.host.ReleaseSummary(r.Context(), t, i.host.BrowseClock(), r.Header.Get("Accept-Language"))
 	out["overview"] = summary
 	return out
 }
-
-const liveChannelFileBit int64 = 1 << 30
 
 const liveCardCap = 4096
 
@@ -82,21 +80,35 @@ type liveChannelCardMeta struct {
 
 func isLiveChannelFileID(fileID string) bool {
 	n, err := ids.ParseDecimal(fileID)
-	return err == nil && n > liveChannelFileBit && n <= 1<<31-1
+	return err == nil && n > compactSplit && n <= 1<<31-1
 }
 
-func (i *instance) liveChannelFileID(ctx context.Context, channelGUID string) (string, error) {
+func (i *instance) liveChannelFileID(ctx context.Context, channelGUID, channelID string) (string, error) {
 	if _, err := ids.ParseGUID(ids.Channel, channelGUID); err != nil {
 		return "", err
 	}
-	n, err := i.host.IDs.Compact(ctx, "silo", "live-channel", channelGUID)
+	if wire, err := i.legacyWireID(ctx, "live-channel", channelGUID); wire != "" || err != nil {
+		return wire, err
+	}
+	// Channel publication already assigns a unique numeric identity for the
+	// Xtream lineup. Reuse that existing identity in Silo's live file range.
+	published, err := i.host.IDs.LookupCompactBatch(ctx, "xtream", "channel", []string{channelID})
 	if err != nil {
 		return "", err
 	}
-	if n <= 0 || int64(n) >= liveChannelFileBit {
-		return "", errors.New("silo: live channel ID capacity exhausted")
+	id := int64(published[channelID])
+	if id <= 0 || id > (1<<31)-1-derivedStart {
+		return "", ids.ErrInvalid
 	}
-	return strconv.FormatInt(liveChannelFileBit+int64(n), 10), nil
+	wire := derivedStart + id
+	legacy, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(wire-compactSplit))
+	if err == nil && legacy != channelGUID {
+		return "", ids.ErrInvalid
+	}
+	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
+		return "", err
+	}
+	return ids.Decimal(wire), nil
 }
 
 func (i *instance) rememberLiveCard(channelGUID string, meta liveChannelCardMeta) {
@@ -465,17 +477,29 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			section.trim(limit)
 		}
 	}
-	var pageTitles []frontend.Title
-	for _, section := range projected {
-		pageTitles = append(pageTitles, rowTitles(section.row)...)
-	}
-	pageKeys := make([]frontend.RatingKey, 0, len(pageTitles))
+	var pageTitles, collectionTitles []frontend.Title
 	seenKey := map[frontend.RatingKey]bool{}
-	for _, title := range pageTitles {
-		if !seenKey[title.Key] {
-			seenKey[title.Key] = true
-			pageKeys = append(pageKeys, title.Key)
+	for _, section := range projected {
+		if section.collection {
+			for _, entry := range section.row.Entries {
+				if c := entry.Collection; entry.Kind == frontend.RowEntryCollection && c != nil && !seenKey[c.Key] {
+					seenKey[c.Key] = true
+					collectionTitles = append(collectionTitles, frontend.Title{Key: c.Key, Type: "boxset"})
+				}
+			}
+			continue
 		}
+		for _, title := range rowTitles(section.row) {
+			if !seenKey[title.Key] {
+				seenKey[title.Key] = true
+				pageTitles = append(pageTitles, title)
+			}
+		}
+	}
+	r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), pageTitles, i.host.BrowseClock()))
+	pageKeys := make([]frontend.RatingKey, 0, len(pageTitles))
+	for _, title := range pageTitles {
+		pageKeys = append(pageKeys, title.Key)
 	}
 	if len(pageKeys) > 0 {
 		if states, e := i.host.Experience.UserData(r.Context(), v, pageKeys); e != nil {
@@ -486,12 +510,13 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(context.WithValue(r.Context(), sectionPrepKey{}, sectionPrep{states: states, artwork: artwork, overlays: overlays, batched: batched}))
 		}
 	}
+	collectionArt := i.sectionArtwork(r.WithContext(frontend.WithCollectionCardArtwork(r.Context())), v, credential, collectionTitles)
 	sections := make([]any, 0, len(projected))
 	var impressions []frontend.NeutralImpression
 	for _, projectedSection := range projected {
 		row := projectedSection.row
 		if projectedSection.collection {
-			if section := i.collectionSection(r, v, credential, row, views); section != nil {
+			if section := i.collectionSection(r, row, views, collectionArt); section != nil {
 				for key, value := range projectedSection.metadata {
 					if key != "item_limit" {
 						section[key] = value
@@ -743,7 +768,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 		http.Error(w, "Unavailable", 503)
 		return
 	}
-	fileID, err := i.liveChannelFileID(r.Context(), channelGUID)
+	fileID, err := i.liveChannelFileID(r.Context(), channelGUID, ch.ID)
 	if err != nil {
 		notFound(w)
 		return
@@ -894,6 +919,7 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 }
 
 func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
+	w.Header().Add("Vary", "X-Silo-Source-Offers")
 	v, credential, err := i.viewer(r)
 	if err != nil || v == nil {
 		http.Error(w, "Unauthorized", 401)
@@ -1056,7 +1082,7 @@ func (i *instance) detail(w http.ResponseWriter, r *http.Request) {
 	out["versions"] = []any{}
 	if (d.Title.Type == "movie" || d.Title.Type == "episode") && i.host.Sessions != nil && i.host.Capabilities != nil {
 		dev := device(r)
-		frontend.RefillDetailSearch(i.host.Editions, v.ID, dev.ID, d.Title)
+		frontend.RefillDetailSearch(i.host.Editions, i.host.DetailBursts(&i.detailBursts), v.ID, dev.ID, d.Title)
 		capability, e := i.host.Capabilities.Build(i.identityContext(r), frontend.CapabilityRequest{Viewer: v, Device: caps.DeviceInfo{Protocol: "silo", ClientID: dev.ID, Product: dev.Client, Platform: dev.Platform, Version: dev.Version, DeviceName: dev.DeviceName}, UserAgent: r.UserAgent()})
 		if warmer, ok := i.host.Sessions.(frontend.DetailWarmer); ok && e == nil {
 			// The broker warms with this device's last declared play caps,

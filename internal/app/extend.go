@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"net/http"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/agent/tools"
+	"github.com/braedonsaunders/ether/internal/availability"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/extend"
@@ -24,7 +27,7 @@ type extendRuntime struct {
 // buildExtensibility constructs the registry, registers every built-in
 // descriptor and tool, then builds the console stream, the plugin host and
 // the agent, in that order: each later part may use the earlier ones.
-func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
+func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) error {
 	step := a.startupStep("extension descriptors and tools")
 	a.extendRT = &extendRuntime{registry: extend.New(), tools: tools.NewCatalogue()}
 	a.optionalStartup(ctx, "extension-registry", "Add-on settings", a.registerBuiltinDescriptors(a.extendRT.registry))
@@ -44,6 +47,25 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
 			}
 		})
 	}
+	var upgradeState atomic.Uint32
+	var lastUnreadableWarning time.Time
+	if !a.opts.fixtureDisableAvailability {
+		// Installed add-ons join the runtime indexer list after the plugin
+		// manager starts. Include them before publishing availability.
+		a.reapplyAddonIndexers()
+		state, err := a.upgradeAvailabilityFeeds(ctx, &lastUnreadableWarning)
+		if err != nil {
+			if !a.watchesAvailabilityUpgrade() || ctx.Err() != nil {
+				step()
+				return fmt.Errorf("availability upgrade: %w", err)
+			}
+			a.log.Warn("Could not start the availability upgrade; will retry", "error", err)
+		}
+		upgradeState.Store(uint32(state))
+	}
+	a.optionalStartup(ctx, "availability", "Availability checks", a.buildAvailability(func() availability.FeedUpgradeState {
+		return availability.FeedUpgradeState(upgradeState.Load())
+	}))
 	step()
 	step = a.startupStep("assistant transcript upgrade")
 	_, err = a.migrateAssistantTranscripts(ctx)
@@ -60,6 +82,44 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
 		stopMigration()
 		migration.Wait()
 	})
+	if a.watchesAvailabilityUpgrade() && availability.FeedUpgradeState(upgradeState.Load()) != availability.FeedUpgradeComplete {
+		migration.start(func() {
+			retryInterval := func(state availability.FeedUpgradeState) time.Duration {
+				if state == availability.FeedUpgradePolicyPending {
+					return availabilityUpgradeBackoff
+				}
+				return time.Second
+			}
+			ticker := time.NewTicker(retryInterval(availability.FeedUpgradeState(upgradeState.Load())))
+			defer ticker.Stop()
+			var lastWarning time.Time
+			for {
+				select {
+				case <-migrationCtx.Done():
+					return
+				case <-ticker.C:
+					state, err := a.upgradeAvailabilityFeeds(migrationCtx, &lastUnreadableWarning)
+					if err != nil {
+						if migrationCtx.Err() == nil && time.Since(lastWarning) >= availabilityUpgradeBackoff {
+							a.log.Warn("Could not finish the availability upgrade; will retry", "error", err)
+							lastWarning = time.Now()
+						}
+						continue
+					}
+					previous := upgradeState.Swap(uint32(state))
+					if previous != uint32(state) {
+						if a.availability != nil {
+							a.availability.InvalidateTitleMatches()
+						}
+						ticker.Reset(retryInterval(state))
+					}
+					if state == availability.FeedUpgradeComplete {
+						return
+					}
+				}
+			}
+		})
+	}
 	migration.start(func() {
 		if err := a.favorites.BackfillRoles(migrationCtx); err != nil && migrationCtx.Err() == nil {
 			a.log.Warn("Could not fill favorite roles", "error", err)
@@ -73,6 +133,11 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
 			a.reapplyAddonIndexers()
 		}
 	})
+	if a.pluginsRT != nil && a.pluginsRT.cat != nil {
+		err := a.pluginsRT.cat.RegisterTools(a.extendRT.tools)
+		a.optionalStartup(ctx, "marketplace-tools", "Marketplace tools", err)
+	}
+
 	if a.pluginsRT != nil && a.pluginsRT.studio != nil {
 		err := studio.RegisterTools(a.extendRT.tools, studio.ToolDeps{Studio: a.pluginsRT.studio, Registry: a.extendRT.registry, TextResolver: a.pluginTextResolver(), Manager: a.pluginsRT.mgr})
 		a.optionalStartup(ctx, "studio-tools", "Studio tools", err)
@@ -80,6 +145,7 @@ func (a *App) buildExtensibility(ctx context.Context, cfg config.Config) {
 	a.agentRT, err = a.buildAgent(ctx, cfg)
 	a.optionalStartup(ctx, "assistant", "Ask Ether", err)
 	step()
+	return nil
 }
 
 // extensibilityHandlers mounts owner API subtrees (under /ether/api/).

@@ -2,11 +2,88 @@ package playback
 
 import (
 	"context"
+	"io"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestPausedOpenAtResumeDoesNotFailOnClose(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		reports    []string
+		bytes      int64
+		media      bool
+		pausedOpen bool
+		failure    string
+	}{
+		{name: "paused tab", bytes: 34 << 20, pausedOpen: true, reports: []string{"buffering", "paused", "paused", "stopped"}},
+		{name: "buffering without picture", bytes: 1024, reports: []string{"buffering"}, failure: core.AppStoppedWaiting},
+		{name: "stopped after delivery without a playing report", bytes: 30 << 20, media: true, reports: []string{"buffering", "stopped"}},
+		{name: "stopped after a large header read", bytes: 5 << 20, reports: []string{"buffering", "stopped"}, failure: core.AppStoppedWaiting},
+		{name: "resume then stall", reports: []string{"paused", "buffering", "stopped"}, failure: core.AppStoppedWaiting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 100_000, time.Hour)}, []string{"A"})
+			ps := h.prepare(owner, movieKey, "plex-web")
+			s := h.m.lookup(ps.ID)
+			h.m.NotePlayRequest(ps.ID, h.clock.Now())
+			s.mediaBytes.Store(tc.bytes)
+			if tc.media {
+				s.noteStartupMedia(s.current(), h.clock.Now())
+			}
+			for _, state := range tc.reports {
+				h.clock.Advance(time.Second)
+				h.m.PlaybackSessionProgress(ps.ID, 44*time.Minute, state)
+			}
+			h.m.Stop(ps.ID)
+			exp := s.snapshot(h.clock.Now()).Experience
+			if exp == nil || exp.Pictured || exp.PausedOpen != tc.pausedOpen || exp.StartFailure != tc.failure {
+				t.Fatalf("experience %+v, want no picture and failure %q", exp, tc.failure)
+			}
+		})
+	}
+}
+
+func TestStartupDeliveryUsesWrittenSourceOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		start, length       int64
+		pictured, delivered bool
+	}{
+		{name: "large opening header", length: 128 << 10},
+		{name: "tail index", start: 240 << 10, length: 16 << 10},
+		{name: "first media byte", start: 128<<10 - 1, length: 2, delivered: true},
+		{name: "short playback with a picture", length: 1024, pictured: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t, []*fakeRelease{mkv("A", 256<<10, time.Hour)}, []string{"A"})
+			ps := h.prepare(owner, movieKey, "plex-web")
+			s := h.m.lookup(ps.ID)
+			g := s.current()
+			g.mu.Lock()
+			g.info.StartupMedia = core.MediaByteSpan{Start: 128 << 10, End: 240 << 10}
+			g.info.Estimated = false
+			g.mu.Unlock()
+
+			h.m.NotePlayRequest(ps.ID, h.clock.Now())
+			if err := h.m.streamClientRange(t.Context(), io.Discard, s, g, tc.start, tc.length, false, false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if tc.pictured {
+				h.m.PlaybackSessionProgress(ps.ID, time.Second, "playing")
+			}
+			h.m.NotePlayerFailure(ps.ID)
+			snap := s.snapshot(h.clock.Now())
+			if snap.StartupMediaDelivered() != tc.delivered || snap.Experience == nil ||
+				snap.Experience.Pictured != tc.pictured ||
+				(snap.Experience.StartFailure != "") != (!tc.delivered && !tc.pictured) {
+				t.Fatalf("startup delivery %v, experience %+v", snap.StartupMediaDelivered(), snap.Experience)
+			}
+		})
+	}
+}
 
 // TestExperienceAccountsStartAndBufferingFromTimelines pins the start-time
 // and buffering accounting Activity › Experience reports: Plex from its

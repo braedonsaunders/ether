@@ -13,6 +13,8 @@ type DiscoveryArtworkSelection struct {
 	Enabled                                     bool
 	BackdropPath                                string
 	BackdropPinned                              bool
+	ReleaseFrame                                bool
+	ReleaseLabel                                string
 	PosterVersion, BackdropVersion, LogoVersion string
 }
 
@@ -88,6 +90,18 @@ type DiscoveryFeatures struct {
 	PrepareArtworkFn  func(ctx context.Context, viewer *core.User, t *core.Title, lang string) (*core.Title, string, error)
 	RenderArtworkFn   func(ctx context.Context, viewer *core.User, t *core.Title, kind, lang string, width int) ([]byte, string, error)
 	CachedRecapFn     func(viewer *core.User, t *core.Title, state core.State, now time.Time) string
+}
+
+// WithArtworkCredits supplies the same credits evidence to selection and render.
+func (d *DiscoveryFeatures) WithArtworkCredits(ctx context.Context, t *core.Title) context.Context {
+	if d != nil {
+		if provider, ok := d.Overlays.(interface {
+			WithArtworkCredits(context.Context, *core.Title) context.Context
+		}); ok {
+			return provider.WithArtworkCredits(ctx, t)
+		}
+	}
+	return ctx
 }
 
 func (d *DiscoveryFeatures) SelectArtwork(ctx context.Context, viewer *core.User, t *core.Title, lang string) DiscoveryArtworkSelection {

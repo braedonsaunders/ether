@@ -1,6 +1,7 @@
 package problems
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -8,10 +9,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -121,6 +124,12 @@ UPDATE problem_counts SET
  open_count=(SELECT COUNT(*) FROM problems WHERE status='open'),
  resolved_count=(SELECT COUNT(*) FROM problems WHERE status<>'open') WHERE id=1;
 `)
+	store.Register("problems", 7, `
+CREATE INDEX problems_type_listing ON problems(status, type, last_seen, id);
+CREATE INDEX problems_severity_listing ON problems(status, severity, last_seen, id);
+CREATE INDEX problems_area_listing ON problems(status, `+areaExpression+`, last_seen, id);
+CREATE INDEX problems_resolved_area_listing ON problems(`+areaExpression+`, last_seen, id) WHERE status IN ('resolved','muted');
+`)
 }
 
 // ErrNotFound is returned for an unknown problem id.
@@ -165,6 +174,13 @@ func (r *record) summary() Summary {
 		Subject: r.Subject, Occurrences: r.Occurrences, FirstSeen: r.FirstSeen.UTC(), LastSeen: r.LastSeen.UTC(),
 		Affected: Affected{Viewers: len(r.Affected.Viewers), Devices: len(r.Affected.Devices), Plays: r.Affected.Plays},
 	}
+	if report := r.Facts["clientReport"]; r.Type == TypeRecorded && report != "" {
+		out.Client = &diagnostics.ClientCaptureInfo{
+			ReportID: report, Viewer: r.Facts["clientViewer"], Device: r.Facts["clientDevice"],
+			AppVersion: r.Facts["clientVersion"],
+		}
+	}
+
 	h := problemHeadline(r)
 	out.Headline = clip(h.english, 300)
 	out.HeadlineKey, out.HeadlineParams = h.key, h.params
@@ -173,6 +189,44 @@ func (r *record) summary() Summary {
 		out.ResolvedAt = &at
 	}
 	return out
+}
+
+// resolveLibrarySyncSubject repairs older library sync labels for display.
+// Call it after closing query rows because the resolver can read the library store.
+func (s *Service) resolveLibrarySyncSubject(ctx context.Context, r *record) {
+	if r.Type != TypeLibrarySync || r.Subject.Kind != "library" || !strings.HasPrefix(strings.TrimSpace(r.Subject.Name), "$t:") {
+		return
+	}
+	name := ""
+	if resolve := s.opts.ResolveLibrarySyncName; resolve != nil {
+		name = resolve(ctx, r.Subject.ID, r.Subject.Name)
+	}
+	r.Subject.Name = cmp.Or(name, "A library")
+}
+
+func (s *Service) resolveLibrarySyncSubjects(ctx context.Context, records []*record) {
+	resolve := s.opts.ResolveLibrarySyncNames
+	if resolve == nil {
+		for _, r := range records {
+			s.resolveLibrarySyncSubject(ctx, r)
+		}
+		return
+	}
+	var subjects []Subject
+	for _, r := range records {
+		if r.Type == TypeLibrarySync && r.Subject.Kind == "library" && strings.HasPrefix(strings.TrimSpace(r.Subject.Name), "$t:") {
+			subjects = append(subjects, r.Subject)
+		}
+	}
+	if len(subjects) == 0 {
+		return
+	}
+	names := resolve(ctx, subjects)
+	for _, r := range records {
+		if r.Type == TypeLibrarySync && r.Subject.Kind == "library" && strings.HasPrefix(strings.TrimSpace(r.Subject.Name), "$t:") {
+			r.Subject.Name = cmp.Or(names[r.Subject.ID][r.Subject.Name], "A library")
+		}
+	}
 }
 
 const recordColumns = `id,ref,came_back,type,subject_kind,subject_id,subject_name,severity,status,headline,occurrences,first_seen,last_seen,resolved_at,resolved_by,affected,facts,log_lines`
@@ -404,14 +458,22 @@ func (s *Service) related(ctx context.Context, id string) ([]Summary, error) {
 		return nil, err
 	}
 	defer found.Close()
+	var records []*record
 	for found.Next() {
 		r, err := scanRecord(found)
 		if err != nil {
 			return nil, err
 		}
+		records = append(records, r)
+	}
+	if err := errors.Join(found.Close(), found.Err()); err != nil {
+		return nil, err
+	}
+	s.resolveLibrarySyncSubjects(ctx, records)
+	for _, r := range records {
 		out = append(out, r.summary())
 	}
-	return out, found.Err()
+	return out, nil
 }
 
 // The first part of the problem type determines its console area. Keep the
@@ -479,6 +541,8 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		return page, errProblemStatus
 	}
 	where, args = problemSearch(q, where, args)
+	source := s.sourceProblems()
+	matchingSource := filterSourceProblems(source, q, false)
 	// Facets describe the search across all pages, so the filter remains
 	// usable for switching to another area.
 	if q.Cursor == "" {
@@ -486,6 +550,10 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		page.Areas, err = s.listAreas(ctx, where, args)
 		if err != nil {
 			return page, err
+		}
+		if len(filterSourceProblems(source, q, true)) != 0 && !slices.Contains(page.Areas, "plugins") {
+			page.Areas = append(page.Areas, "plugins")
+			slices.Sort(page.Areas)
 		}
 	}
 	where, args = problemFilters(q, where, args)
@@ -495,8 +563,11 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		if !ok || err != nil {
 			return page, errProblemCursor
 		}
-		where = append(where, "(last_seen<? OR (last_seen=? AND id<?))")
-		args = append(args, at, at, id)
+		where = append(where, "(last_seen,id)<(?,?)")
+		args = append(args, at, id)
+		matchingSource = slices.DeleteFunc(matchingSource, func(r *record) bool {
+			return r.LastSeen.UnixMilli() > at || r.LastSeen.UnixMilli() == at && r.ID >= id
+		})
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT `+recordColumns+` FROM problems WHERE `+strings.Join(where, " AND ")+
 		` ORDER BY last_seen DESC, id DESC LIMIT ?`, append(args, limit+1)...)
@@ -504,22 +575,43 @@ func (s *Service) List(ctx context.Context, q Query) (Page, error) {
 		return page, err
 	}
 	defer rows.Close()
+	records := make([]*record, 0, limit+1+len(matchingSource))
 	for rows.Next() {
 		r, err := scanRecord(rows)
 		if err != nil {
 			return page, err
 		}
-		if len(page.Items) == limit {
-			last := page.Items[len(page.Items)-1]
-			page.NextCursor = fmt.Sprintf("%d:%s", last.LastSeen.UnixMilli(), last.ID)
-			break
-		}
-		page.Items = append(page.Items, r.summary())
+		records = append(records, r)
 	}
 	if err := errors.Join(rows.Close(), rows.Err()); err != nil {
 		return page, err
 	}
+	if len(matchingSource) > 0 {
+		records = append(records, matchingSource...)
+		slices.SortFunc(records, func(a, b *record) int {
+			if n := b.LastSeen.Compare(a.LastSeen); n != 0 {
+				return n
+			}
+			return strings.Compare(b.ID, a.ID)
+		})
+	}
+	if len(records) > limit {
+		records = records[:limit]
+		last := records[len(records)-1]
+		page.NextCursor = fmt.Sprintf("%d:%s", last.LastSeen.UnixMilli(), last.ID)
+	}
+	s.resolveLibrarySyncSubjects(ctx, records)
+	for _, r := range records {
+		page.Items = append(page.Items, r.summary())
+	}
 	page.Counts, err = s.counts(ctx)
+	for _, r := range source {
+		if r.Status == StatusOpen {
+			page.Counts.Open++
+		} else {
+			page.Counts.Resolved++
+		}
+	}
 	return page, err
 }
 
@@ -648,6 +740,9 @@ func (s *Service) counts(ctx context.Context) (Counts, error) {
 
 // refreshBadge recounts open problems for the top bar (indexed by status).
 func (s *Service) refreshBadge(ctx context.Context) {
+	if s.db == nil {
+		return
+	}
 	var b Badge
 	rows, err := s.db.QueryContext(ctx, `SELECT severity, COUNT(*) FROM problems WHERE status=? GROUP BY severity`, StatusOpen)
 	if err != nil {
@@ -673,6 +768,9 @@ func (s *Service) refreshBadge(ctx context.Context) {
 // prune drops resolved problems past Retention and the oldest resolved ones
 // beyond MaxProblems.
 func (s *Service) prune(ctx context.Context) error {
+	if err := s.pruneClientCaptures(ctx); err != nil {
+		return err
+	}
 	cutoff := s.now().Add(-Retention).UnixMilli()
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM problem_playback_attempts WHERE at<?`, cutoff); err != nil {
 		return err

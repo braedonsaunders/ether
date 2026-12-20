@@ -551,6 +551,9 @@ func (c *Client) resolveTorrentCached(ctx context.Context, r core.Release) (out 
 	if err := ctx.Err(); err != nil {
 		return r, false, err
 	}
+	if core.WarmingUsesKnownSources(ctx) {
+		return r, false, core.ErrForegroundOnly
+	}
 	started := time.Now()
 	out, reserved, err := c.resolveTorrent(ctx, r)
 	if err == nil && out.InfoHash != "" {

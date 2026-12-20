@@ -284,6 +284,10 @@ func (s *Service) handleApproval(w http.ResponseWriter, r *http.Request) {
 	out := map[string]any{
 		"approvalId": appr.ID, "status": appr.Status, "decisionNote": appr.DecisionNote, "result": appr.Result,
 	}
+	if appr.ConsoleInviteURL != "" {
+		w.Header().Set("Cache-Control", "no-store")
+		out["inviteUrl"] = appr.ConsoleInviteURL
+	}
 	status := http.StatusOK
 	if (appr.Status == "approved" || appr.Status == "rejected") && appr.Input["editorChannel"] == nil && s.claimApprovalFollowup(appr) {
 		status = http.StatusAccepted

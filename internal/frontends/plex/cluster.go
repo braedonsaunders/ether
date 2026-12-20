@@ -196,6 +196,7 @@ type sharedEntry struct {
 	Transcode    *model.TranscodeSess `json:"transcode,omitempty"`
 	StartedAt    time.Time            `json:"startedAt"`
 	UpdatedAt    time.Time            `json:"updatedAt"`
+	LastActionAt time.Time            `json:"lastActionAt,omitzero"`
 }
 
 type sharedClient struct {
@@ -218,7 +219,7 @@ type sharedClient struct {
 func (s *Server) toShared(e playEntry) sharedEntry {
 	se := sharedEntry{ID: e.id, SessionKey: e.sessionKey, DecisionSeen: e.decisionSeen, PlayingSeen: e.playingSeen, User: e.user, Key: e.key, State: e.state,
 		OffsetMS: e.offset.Milliseconds(), DurationMS: e.duration.Milliseconds(), PQItemID: e.playQueueItemID,
-		TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt,
+		TranscodeID: e.transcodeID, StartedAt: e.startedAt, UpdatedAt: e.updatedAt, LastActionAt: e.lastActionAt,
 		Client: sharedClient{ClientID: e.client.ClientID, Product: e.client.Product, Version: e.client.Version,
 			Platform: e.client.Platform, PlatformVersion: e.client.PlatformVersion, Device: e.client.Device,
 			DeviceName: e.client.DeviceName, Model: e.client.Model, Vendor: e.client.Vendor, ProfileName: e.client.ProfileName,
@@ -239,7 +240,7 @@ func (s *Server) toShared(e playEntry) sharedEntry {
 func (se sharedEntry) entry(node string) playEntry {
 	e := playEntry{id: se.ID, sessionKey: se.SessionKey, decisionSeen: se.DecisionSeen, playingSeen: se.PlayingSeen, user: se.User, key: se.Key, state: se.State,
 		offset: time.Duration(se.OffsetMS) * time.Millisecond, duration: time.Duration(se.DurationMS) * time.Millisecond,
-		playQueueItemID: se.PQItemID, transcodeID: se.TranscodeID, startedAt: se.StartedAt, updatedAt: se.UpdatedAt,
+		playQueueItemID: se.PQItemID, transcodeID: se.TranscodeID, startedAt: se.StartedAt, updatedAt: se.UpdatedAt, lastActionAt: se.LastActionAt,
 		node: node, remoteTS: se.Transcode,
 		client: Request{ClientID: se.Client.ClientID, Product: se.Client.Product, Version: se.Client.Version,
 			Platform: se.Client.Platform, PlatformVersion: se.Client.PlatformVersion, Device: se.Client.Device,

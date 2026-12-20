@@ -1,15 +1,14 @@
 import { ConsoleImage } from "../../components/ConsoleImage";
-import { CopyButton } from "../../components/CopyButton";
-import { Drawer } from "../../components/Drawer";
-import { useEffect, useId, useState } from "react";
 import {
-  Badge,
-  Button,
-  Input,
-  Label,
-  SettingsSection,
-  buttonVariants,
-} from "@braedonsaunders/appkit-ui";
+  ConnectionField,
+  ConnectionQR,
+  PairingCodeField,
+  PairingRequests,
+  useConnectApps,
+} from "../../components/AdapterPairing";
+import { Drawer } from "../../components/Drawer";
+import { useState } from "react";
+import { Badge, Button, SettingsSection, buttonVariants } from "@braedonsaunders/appkit-ui";
 import { ChevronRight } from "lucide-react";
 import {
   PlexMark,
@@ -21,17 +20,6 @@ import {
 } from "../../components/integration-brands";
 import { StremioMark } from "../sources/marks";
 import { t } from "../../i18n";
-
-type AdapterMeta = {
-  name: string;
-  logo?: string;
-  auth?: string;
-  protocolHint?: string;
-  pairing?: boolean;
-  pending?: { code: string; deviceName: string; client: string; expiresAt: string }[];
-};
-
-type PairingCode = { code: string; expiresAt: string };
 
 type Connection = {
   surface: string;
@@ -70,75 +58,12 @@ function ConnectAppsSession({
   token: string;
   manageLogins?: boolean;
 }) {
-  const [apps, setApps] = useState<string[]>([]);
-  const [adapters, setAdapters] = useState<Record<string, AdapterMeta>>({});
+  const { apps, adapters, error: loadError, refreshApps } = useConnectApps(base, token);
   const [selectedApp, setSelectedApp] = useState<string>();
   const [connection, setConnection] = useState<Connection>();
 
-  const [loadError, setLoadError] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [refreshKey, setRefreshKey] = useState(0);
-  useEffect(() => {
-    let active = true;
-    let refresh: number | undefined;
-    function load(background = false) {
-      void fetch(`/ether/api${base}/apps`, { headers: { Authorization: `Bearer ${token}` } })
-        .then((response) =>
-          response.ok
-            ? (response.json() as Promise<{
-                apps: string[];
-                adapters?: Record<string, AdapterMeta>;
-              }>)
-            : Promise.reject(),
-        )
-        .then((result) => {
-          if (!active) return;
-          setLoadError("");
-          setApps(Array.isArray(result.apps) ? result.apps : []);
-          const next =
-            result.adapters && typeof result.adapters === "object" ? result.adapters : {};
-          setAdapters(next);
-          if (Object.values(next).some((adapter) => adapter.pairing)) {
-            refresh = window.setTimeout(() => load(true), 10000);
-          }
-        })
-        .catch(() => {
-          if (!active) return;
-          if (background) refresh = window.setTimeout(() => load(true), 10000);
-          else setLoadError(t("The request could not be completed. Try again."));
-        });
-    }
-    load();
-    return () => {
-      active = false;
-      window.clearTimeout(refresh);
-    };
-  }, [base, token, refreshKey]);
-  async function decide(surface: string, code: string, action: "approve" | "deny") {
-    setBusy(true);
-    setError("");
-    try {
-      const response = await fetch(
-        `/ether/api${base}/apps/${encodeURIComponent(surface)}?pairing=${action}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${token}`,
-            "Content-Type": "application/json",
-            "X-Ether-Request": "1",
-          },
-          body: JSON.stringify({ code }),
-        },
-      );
-      if (!response.ok) throw new Error();
-    } catch {
-      setError(t("The request could not be completed. Try again."));
-    } finally {
-      setRefreshKey((current) => current + 1);
-      setBusy(false);
-    }
-  }
   function appName(id: string): string {
     if (id === "xtream") return t("IPTV apps (Xtream)");
     if (names[id]) return names[id];
@@ -342,46 +267,17 @@ function ConnectAppsSession({
                 { app: appName(selectedApp) },
               )}
             </p>
-            {activePending.length > 0 ? (
-              <div className="divide-y divide-border border-y border-border">
-                {activePending.map(({ code, deviceName, client }) => (
-                  <div
-                    key={code}
-                    className="flex flex-wrap items-center justify-between gap-3 py-3"
-                  >
-                    <div className="min-w-0 break-words text-sm text-fg-muted">
-                      <div>
-                        {t("Waiting for approval")}
-                        {": "}
-                        {deviceName || client || t("Unknown device")}
-                      </div>
-                      <div>
-                        {t("Code")}
-                        {": "}
-                        <span className="font-mono text-fg">{code}</span>
-                      </div>
-                    </div>
-                    <div className="flex gap-2">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onClick={() => void decide(selectedApp, code, "deny")}
-                      >
-                        {t("Deny")}
-                      </Button>
-                      <Button
-                        size="sm"
-                        disabled={busy}
-                        onClick={() => void decide(selectedApp, code, "approve")}
-                      >
-                        {t("Approve")}
-                      </Button>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            ) : null}
+            {adapters[selectedApp]?.pairing && (
+              <PairingRequests
+                key={selectedApp}
+                base={base}
+                surface={selectedApp}
+                token={token}
+                pending={activePending}
+                refreshApps={refreshApps}
+                disabled={busy}
+              />
+            )}
             {error ? (
               <p role="alert" className="text-sm text-danger">
                 {error}
@@ -391,91 +287,5 @@ function ConnectAppsSession({
         ) : null}
       </Drawer>
     </>
-  );
-}
-
-function ConnectionQR({ src }: { src: string }) {
-  const [visible, setVisible] = useState(false);
-  return (
-    <div hidden={!visible} className="rounded-xl border border-border bg-white p-4">
-      <img
-        src={src}
-        alt={t("QR code for the server address")}
-        width={192}
-        height={192}
-        className="mx-auto block max-w-full"
-        onLoad={(event) => setVisible(event.currentTarget.naturalWidth > 1)}
-        onError={() => setVisible(false)}
-      />
-    </div>
-  );
-}
-
-function PairingCodeField({
-  base,
-  surface,
-  token,
-}: {
-  base: string;
-  surface: string;
-  token: string;
-}) {
-  const [pairingCode, setPairingCode] = useState<PairingCode>();
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  useEffect(() => {
-    if (!pairingCode) return;
-    const timer = window.setTimeout(
-      () => setPairingCode(undefined),
-      Math.max(0, Date.parse(pairingCode.expiresAt) - Date.now()),
-    );
-    return () => window.clearTimeout(timer);
-  }, [pairingCode]);
-  async function create() {
-    setError("");
-    setBusy(true);
-    try {
-      const response = await fetch(
-        `/ether/api${base}/apps/${encodeURIComponent(surface)}?pairing=code`,
-        { method: "POST", headers: { Authorization: `Bearer ${token}`, "X-Ether-Request": "1" } },
-      );
-      if (!response.ok) throw new Error();
-      setPairingCode((await response.json()) as PairingCode);
-    } catch {
-      setError(t("The request could not be completed. Try again."));
-    } finally {
-      setBusy(false);
-    }
-  }
-  return (
-    <div className="space-y-2">
-      {pairingCode ? (
-        <ConnectionField label={t("One-time code")} value={pairingCode.code} />
-      ) : (
-        <Button variant="outline" disabled={busy} onClick={() => void create()}>
-          {t("Create one-time code")}
-        </Button>
-      )}
-      {error && <p role="alert">{error}</p>}
-    </div>
-  );
-}
-
-function ConnectionField({ label, value }: { label: string; value: string }) {
-  const id = useId();
-  return (
-    <div className="min-w-0 space-y-2">
-      <Label htmlFor={id}>{label}</Label>
-      <div className="flex min-w-0 items-center gap-2">
-        <Input
-          id={id}
-          readOnly
-          value={value}
-          className="min-w-0 flex-1 font-mono text-sm"
-          onFocus={(event) => event.currentTarget.select()}
-        />
-        <CopyButton label={`${t("Copy")}: ${label}`} value={value} />
-      </div>
-    </div>
   );
 }

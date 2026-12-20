@@ -42,9 +42,8 @@ func copyRelayHeaders(w http.ResponseWriter, response *http.Response, unavailabl
 	}
 	// Pacing describes this transfer, so it is forwarded here without adding
 	// it to the representation headers retained for immutable segment replay.
-	if response.Header.Get(core.EncoderPacedHeader) == "1" &&
-		(response.StatusCode == http.StatusOK || response.StatusCode == http.StatusPartialContent) {
-		w.Header().Set(core.EncoderPacedHeader, "1")
+	if paced := response.Header.Get(core.EncoderPacedHeader); paced == "0" || paced == "1" {
+		w.Header().Set(core.EncoderPacedHeader, paced)
 	}
 	return true
 }

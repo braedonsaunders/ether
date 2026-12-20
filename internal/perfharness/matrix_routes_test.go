@@ -43,3 +43,28 @@ func TestMatrixRouteRespectsPlexPathConstraints(t *testing.T) {
 		}
 	}
 }
+
+func TestSweepConsoleExactRootAliases(t *testing.T) {
+	const root = "/ether/api/database"
+	runner := &Runner{http: &http.Client{}}
+	runner.SetMatrixRoutes(addSweepConsoleRootAliases(MatrixRoutes{"console": {
+		{Method: "*", Pattern: root},
+		{Method: "*", Pattern: root + "/"},
+		{Method: http.MethodGet, Pattern: root + "/{$}"},
+		{Method: http.MethodHead, Pattern: root + "/{$}"},
+	}}))
+	for _, method := range []string{http.MethodGet, http.MethodHead} {
+		for path, pattern := range map[string]string{root: root, root + "/": root + "/{$}"} {
+			if got, want := runner.matrixRoute("console", method, path), method+" "+pattern; got != want {
+				t.Errorf("%s %s matched %q, want %q", method, path, got, want)
+			}
+			key := MatrixRouteKey{Surface: "console", Method: method, Pattern: pattern}
+			if !sweepRegistrationMatches(key, "GET /api/database/{$}") {
+				t.Errorf("%s %s rejected the serving GET registration", method, path)
+			}
+		}
+		if got := runner.matrixRoute("console", method, root+"/unregistered"); got != "" {
+			t.Errorf("%s matched an unregistered descendant as %q", method, got)
+		}
+	}
+}

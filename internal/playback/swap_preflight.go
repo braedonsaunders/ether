@@ -35,7 +35,7 @@ func (m *Manager) probedNeedsVideoTranscode(info core.MediaInfo, caps core.Clien
 		return core.Decision{}, false
 	}
 	if len(caps.VideoCodecs) == 0 && len(caps.Containers) == 0 && caps.MaxHeight == 0 &&
-		caps.MaxBitrateKbps == 0 && len(caps.VideoMaxHeights) == 0 &&
+		caps.MaxBitrateKbps == 0 && len(caps.VideoMaxHeights) == 0 && len(caps.VideoMaxBitrates) == 0 &&
 		caps.Product == "" && caps.Platform == "" && caps.Protocol == "" && !caps.ExplicitNoHDR {
 		return core.Decision{}, false
 	}
@@ -70,9 +70,6 @@ func (m *Manager) sourceCopyRejection(ctx context.Context, info core.MediaInfo, 
 	selection, _ := core.PlaybackSourceDecision(ctx)
 	if !info.Estimated && info.Video() != nil && selection.CheckVideoCopy != nil {
 		ps := &core.PlaySession{Info: info, Resolution: res}
-		if res != nil {
-			ps.Screen = res.Screen
-		}
 		err := selection.CheckVideoCopy(ctx, ps)
 		var noPath *frontend.NoCompatiblePathError
 		if errors.Is(err, core.ErrVideoTranscodingDisabled) || errors.As(err, &noPath) {

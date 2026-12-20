@@ -99,7 +99,6 @@ func SetupStatus(cfg config.Config) (steps []SetupStep, complete bool) {
 func (h *Handler) setupStatus(r *http.Request) ([]SetupStep, bool) {
 	cfg := h.deps.Config.Read()
 	steps, complete := SetupStatus(cfg)
-	local := h.deps.LocalOwnerConfigured != nil && h.deps.LocalOwnerConfigured(r.Context())
 	// Account setup is wired to the main listener frontend.
 	accountOff := cfg.Frontends != nil && !cfg.Frontends[accountSetupID].Enabled
 	for i := range steps {
@@ -109,7 +108,13 @@ func (h *Handler) setupStatus(r *http.Request) ([]SetupStep, bool) {
 		if cfg.Plex.SetupOwnerRetained {
 			steps[i].Complete = true
 			steps[i].Detail = "signed in"
-		} else if accountOff {
+			continue
+		}
+		if !accountOff && steps[i].Complete {
+			continue
+		}
+		local := h.deps.LocalOwnerConfigured != nil && h.deps.LocalOwnerConfigured(r.Context())
+		if accountOff {
 			steps[i].Title = "Create local owner"
 			steps[i].Complete = local
 			if local {
@@ -117,7 +122,7 @@ func (h *Handler) setupStatus(r *http.Request) ([]SetupStep, bool) {
 			} else {
 				steps[i].Detail = "not created"
 			}
-		} else if local && !steps[i].Complete {
+		} else if local {
 			steps[i].Complete = true
 			steps[i].Detail = "connect Plex later"
 		}

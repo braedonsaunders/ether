@@ -93,6 +93,13 @@ type RankedWindowConfig[R any] struct {
 	// ImmediateOvertake, when non-nil and returning true, allows a ready
 	// candidate other to overtake an in-flight lead without waiting for Grace.
 	ImmediateOvertake func(lead, other int) bool
+	// BackupDeadline gives a ready candidate its own overtake deadline.
+	// A nonzero deadline replaces the usual pairwise grace and holds.
+	// leadLaunched is the actual window launch, before AdjustStart.
+	BackupDeadline func(lead, other int, r R, leadLaunched, readyAt time.Time) time.Time
+	// HoldOvertake keeps a ready backup behind an unresolved lead. The
+	// coordinator reconsiders the backup when another result arrives.
+	HoldOvertake func(lead, other int) bool
 	// FirstReady ends the window as soon as a designated candidate succeeds.
 	FirstReady func(i int) bool
 	// PreferHigherReady keeps the highest-ranked healthy backup ahead of
@@ -183,6 +190,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 	workCtx, cancelWork := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	results := make(chan rankedItem[R], limit)
+	launchedAt := make([]time.Time, limit)
 	startedAt := make([]time.Time, limit)
 	graceFrom := make([]time.Time, limit)
 	readyAt := make([]time.Time, limit)
@@ -230,6 +238,7 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 		next++
 		inflight++
 		now := time.Now()
+		launchedAt[i] = now
 		if cfg.AdjustStart != nil {
 			now = cfg.AdjustStart(i, now)
 		}
@@ -441,7 +450,22 @@ func RunRankedWindow[R any](ctx context.Context, cfg RankedWindowConfig[R]) Rank
 			if r == nil || !cfg.Succeeded(*r) {
 				continue
 			}
+			var deadline time.Time
+			if cfg.BackupDeadline != nil {
+				deadline = cfg.BackupDeadline(lead, k, *r, launchedAt[lead], readyAt[k])
+			}
 			switch {
+			case !deadline.IsZero():
+				left := time.Until(deadline)
+				if left <= 0 {
+					winner = k
+					return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r, LeadAge: graceAge,
+						Waited: time.Since(readyAt[k]), Capped: true}
+				}
+				if wait < 0 || left < wait {
+					wait = left
+				}
+			case cfg.HoldOvertake != nil && cfg.HoldOvertake(lead, k):
 			case cfg.ImmediateOvertake != nil && cfg.ImmediateOvertake(lead, k):
 				winner = k
 				return RankedWindowOutcome[R]{Winner: k, Lead: lead, Result: *r, LeadAge: graceAge, Waited: time.Since(readyAt[k]), Immediate: true}
@@ -538,6 +562,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 	}
 	width, wideWidth := 2, 4
 	cold := coldPlay(ctx)
+	boundDebrid := cold && !s.resolverCfg().SourceAlwaysFirst
 	if cold {
 		width = coldPlayCheckWidth(s.resolverCfg().HealthRace)
 		wideWidth = width
@@ -603,10 +628,41 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			return equivalentHedge(cands[lead], cands[other], margin)
 		},
 		ImmediateOvertake: func(lead, other int) bool {
+			if s.preferredIPTV(cands[lead].rel) {
+				return false
+			}
 			if cold {
 				return equivalentHedge(cands[lead], cands[other], margin) && earlyEquivalent(cands[lead], cands[other])
 			}
 			return s.immediateCachedHedge(cands[lead], cands[other], margin)
+		},
+		BackupDeadline: func(lead, other int, v validation, leadLaunched, readyAt time.Time) time.Time {
+			if !boundDebrid || !(v.healthChecked || v.healthCached) {
+				return time.Time{}
+			}
+			backup := cands[other]
+			if v.promoted != nil {
+				backup = *v.promoted
+			}
+			if !debridHasHealthyUsenetBackup(cands[lead], backup, margin) {
+				return time.Time{}
+			}
+			if check := cands[other].prepared; check != nil && v.promoted == nil {
+				select {
+				case <-check.done:
+					if check.result.healthy && check.result.err == nil && !check.finished.IsZero() {
+						readyAt = check.finished
+					}
+				default:
+				}
+			}
+			if leadLaunched.After(readyAt) {
+				readyAt = leadLaunched
+			}
+			return readyAt.Add(debridHealthyGrace)
+		},
+		HoldOvertake: func(lead, other int) bool {
+			return holdForObfuscatedLead(ctx, cands[lead], cands[other])
 		},
 		SpendsGrab: func(i int) bool {
 			return (!cold || cands[i].prepared == nil) && spendsGrab(cands[i].rel)
@@ -698,6 +754,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 			}
 			ct := &tr.Candidates[cands[i].trace]
 			ct.Attempted = true
+			ct.grabAttempted = v.grabAttempted
 			ct.FetchDuration = v.fetchDuration
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth
@@ -756,7 +813,7 @@ func (s *Service) validateRanked(ctx context.Context, cands []candidate, tr *Tra
 		v := outcome.Result
 		if v.index != outcome.Lead {
 			ct := &tr.Candidates[cands[v.index].trace]
-			ct.Route = strings.TrimPrefix(strings.TrimSpace(ct.Route+"; healthy equivalent after preferred source exceeded grace"), "; ")
+			ct.Route = strings.TrimPrefix(strings.TrimSpace(ct.Route+"; healthy equivalent backup after preferred source exceeded grace"), "; ")
 			tr.Candidates[cands[outcome.Lead].trace].Attempted = true
 		}
 		if v.healthChecked && !v.healthCached && v.stagedHealth == nil {

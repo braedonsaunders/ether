@@ -529,9 +529,10 @@ type SourceQuery struct {
 	Query string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names.
 	// When set with an empty Query, indexer_search requests recent releases.
-	Category    string `json:"category,omitempty"`
-	MediaKind   string `json:"mediaKind,omitempty"`
-	CategoryKey string `json:"-"`
+	Category      string `json:"category,omitempty"`
+	MediaKind     string `json:"mediaKind,omitempty"`
+	CategoryKey   string `json:"-"`
+	SourceLibrary string `json:"-"`
 	// Lookup, on an indexer_search with a Category, adds a typed lookup
 	// (e.g. {type: "album", fields: {artist, title}}) for plugin sources that
 	// declared it. Every other indexer searches Query alone.
@@ -668,6 +669,9 @@ type IndexerSearchStatus struct {
 	// SourcePartial is set on an answered entry whose source said its answer
 	// is partial ("incomplete": true). Host-side only, never sent to plugins.
 	SourcePartial bool `json:"-"`
+	// NonTorrentOnly reports a nonempty answer containing only HTTP or Usenet rows.
+	// Set before filtering and deduplication so it describes the source itself.
+	NonTorrentOnly bool `json:"-"`
 	// TorrentSource marks a source capable of returning torrent or debrid releases.
 	// Host-side only, populated in the enabled source directory.
 	TorrentSource bool `json:"-"`

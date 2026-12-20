@@ -157,10 +157,17 @@ func TestKeepSentHash(t *testing.T) {
 			svc := makeService("first")
 			top := rel("leader", "The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TOP", 4000)
 			top.InfoHash, top.Protocol, top.NZBURL = hashTop, core.ProtocolTorrent, ""
-			leader, stop := context.WithCancel(core.WithKeepAdd(ctx))
+			leader, stop := context.WithCancel(ctx)
 			defer stop()
+			if err := svc.SetKeepAdds(true, config.DebridRealDebrid); err != nil {
+				t.Fatal(err)
+			}
 			done := make(chan error, 1)
-			go func() { _, err := svc.Acquire(leader, top); done <- err }()
+			go func() {
+				_, err := svc.AcquireForKeep(leader, "rd", debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: top,
+					Authorize: func(context.Context, debrid.KeepDispatch) error { return nil }, AuthorizeSelect: func(context.Context, debrid.KeepSelection) error { return nil }})
+				done <- err
+			}()
 			select {
 			case <-committed:
 			case err := <-done:

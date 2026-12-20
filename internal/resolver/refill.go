@@ -78,7 +78,9 @@ func (s *Service) startSearchRefill(title *core.Title, req core.SearchRequest, p
 		}
 	}
 	entry, cached := s.searchEntryFor(req)
-	if cached && (play && !entry.incomplete || !play && !entry.emptyFromSharedSearch()) {
+	// An incomplete answer cannot fill the version menu, so it must not
+	// block the detail refill that would complete it.
+	if cached && (play && !entry.incomplete || !play && entry.completeForVersionSlots()) {
 		return nil
 	}
 	if s.refills == nil {

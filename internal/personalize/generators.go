@@ -117,10 +117,13 @@ func (b *builder) genContinue() []*candRow {
 	if b.generic || b.e.state == nil {
 		return nil
 	}
-	items := b.e.continueItems(b.ctx, &b.user, 50)
+	return []*candRow{continueRow(b.e.continueItems(b.ctx, &b.user, 50))}
+}
+
+func continueRow(items []candItem) *candRow {
 	r := newRow(KindContinue, "continue", "Continue Watching", "Titles you're part-way through, most recent first.", items)
 	r.keepOrder, r.minItems = true, 0
-	return []*candRow{r}
+	return r
 }
 
 // continueItems lists in-progress titles, most recent first.

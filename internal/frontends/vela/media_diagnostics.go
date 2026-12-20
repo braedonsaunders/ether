@@ -51,6 +51,7 @@ func (i *instance) serveObservedMedia(w http.ResponseWriter, r *http.Request) {
 		i.host.Sessions.ServeMedia(w, r)
 		return
 	}
+	r = r.WithContext(frontend.WithVelaMediaReplacement(r.Context(), s.publishMediaReplacement))
 	done := s.beginMediaRead()
 	defer done()
 	// Diagnostics are best effort. Media must never queue behind plan work.
@@ -149,4 +150,48 @@ func (s *playSession) retainDiagnostics() {
 	}
 	s.diagnostics = nil
 	s.observedRecords = nil
+}
+
+// publishMediaReplacement keeps the selected quality and the last reported
+// playhead in the plan a native player reloads after original_lost.
+func (s *playSession) publishMediaReplacement(generation, mediaPath string, origin time.Duration, fixedRung string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if generation == "" || generation == s.mediaReplacement || s.commandActive || !s.ended.IsZero() {
+		return
+	}
+	paths, _ := s.plan["paths"].([]object)
+	path := selectedPlaybackPath(s.plan, paths)
+	if path == nil || path["transport"] != "hls" {
+		return
+	}
+	if fixedRung != "" && s.rungFor(path) != fixedRung {
+		for _, candidate := range paths {
+			if s.rungFor(candidate) == fixedRung {
+				path = candidate
+				s.plan["selectedPathId"] = path["id"]
+				break
+			}
+		}
+	}
+	if strings.HasSuffix(mediaPath, "/master.m3u8") {
+		if fixedRung != "" {
+			mediaPath = fixedQualityURL(mediaPath, fixedRung)
+		} else {
+			current, _ := path["url"].(string)
+			_, query, _ := strings.Cut(current, "?")
+			params, _ := url.ParseQuery(query)
+			if maxBitrate := params.Get("maxBitrate"); maxBitrate != "" {
+				mediaPath += "?maxBitrate=" + url.QueryEscape(maxBitrate)
+			}
+		}
+		path["url"], path["readiness"] = mediaPath, "ready"
+	}
+	path["timelineOriginSeconds"] = origin.Seconds()
+	s.mediaReplacement = generation
+	s.retainDiagnostics()
+	s.source++
+	s.seek++
+	s.resetTrickplayForSourceLocked()
+	s.publish("plan")
 }

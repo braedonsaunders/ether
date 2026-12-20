@@ -73,9 +73,10 @@ type NeutralImpression struct {
 
 // NeutralEntryRef identifies one delivered entry in a stable namespace.
 type NeutralEntryRef struct {
-	Kind, ID  string
-	Badge     string `json:"badge,omitempty"`
-	Watchlist bool   `json:"watchlist,omitempty"`
+	Kind, ID               string
+	Badge                  string `json:"badge,omitempty"`
+	Watchlist              bool   `json:"watchlist,omitempty"`
+	DetailCollectionMember bool   `json:"detailCollectionMember,omitempty"`
 }
 
 // NeutralImpressionSink records a validated server-issued row snapshot.

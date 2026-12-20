@@ -18,13 +18,16 @@ import (
 // dashState is what a DASH session adds to Session: its representations
 // and their current init segments. Guarded by Session.mu.
 type dashState struct {
-	pms      bool // Plex TV manifest shape and buffer requirements
-	reps     []dashRep
-	initURL  string
-	mediaURL string
-	inits    []string // per track: current init segment file in the session dir
-	codecs   []string // per track: codecs read from that init segment
-	mpd      []byte   // cached once every track's codecs are known
+	pms    bool // Plex TV manifest shape and buffer requirements
+	played bool // client has reported playing at least once
+	// joinAudio writes each audio segment as one fragment. Set at creation.
+	joinAudio bool
+	reps      []dashRep
+	initURL   string
+	mediaURL  string
+	inits     []string // per track: current init segment file in the session dir
+	codecs    []string // per track: codecs read from that init segment
+	mpd       []byte   // cached once every track's codecs are known
 }
 
 func newDASHState(reps []dashRep, urls DASHURLs, sessionID string) *dashState {
@@ -502,9 +505,11 @@ func (s *Session) collectDASH(r *run, exited bool) {
 			continue
 		}
 		file := filepath.Join(dr.dir, fmt.Sprintf("seg-%d-%05d.m4s", sp.t, sp.out.n))
-		if err := writeSegmentFile(file, dr.tracks[sp.mt].init, sp.out.chunks); err != nil {
-			s.log.Warn("assemble DASH segment", "segment", sp.out.n, "rep", sp.t, "err", err)
-			continue
+		if err := s.writeDASHSegment(file, dr.tracks[sp.mt], sp.out.chunks); err != nil {
+			// The slotter already advanced. An assembly failure must enter
+			// run recovery instead of leaving a permanent hole in the MPD.
+			s.failDASHRun(r, fmt.Errorf("assemble DASH segment %d rep %d: %w", sp.out.n, sp.t, err))
+			return
 		}
 		sp.file = file
 		for _, c := range sp.out.chunks {
@@ -721,13 +726,30 @@ func (s *Session) failDASHRun(r *run, err error) {
 	p.Stop()
 }
 
-// writeSegmentFile writes a self-initializing segment to path.
-func writeSegmentFile(path string, init []byte, chunks []fmp4Chunk) error {
+// writeDASHSegment writes a track's self-initializing segment to path, with
+// audio joined into one fragment when the player needs that. Audio that
+// cannot be joined keeps its fragments.
+func (s *Session) writeDASHSegment(path string, tr *dashTrack, chunks []fmp4Chunk) error {
+	if s.dash.joinAudio && tr.info.Handler == "soun" && (len(chunks) > 1 || (len(chunks) == 1 && len(chunks[0].parts) > 2)) {
+		header, media, err := joinFragments(chunks, tr.info)
+		if err == nil {
+			return writeSegmentFile(path, func(w io.Writer) error { return writeJoinedSegment(w, tr.init, header, media) })
+		}
+		if !errors.Is(err, errNotJoinable) {
+			return err
+		}
+		s.log.Debug("audio segment keeps its fragments", "segment", filepath.Base(path), "err", err)
+	}
+	return writeSegmentFile(path, func(w io.Writer) error { return writeSegment(w, tr.init, chunks) })
+}
+
+// writeSegmentFile creates path with what write produces, or not at all.
+func writeSegmentFile(path string, write func(io.Writer) error) error {
 	f, err := os.Create(path)
 	if err != nil {
 		return err
 	}
-	if err := writeSegment(f, init, chunks); err != nil {
+	if err := write(f); err != nil {
 		f.Close()
 		_ = os.Remove(path)
 		return err

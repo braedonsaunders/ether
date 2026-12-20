@@ -68,11 +68,11 @@ func posterSourceLabel(source core.MetadataSource) (string, string) {
 	}
 }
 
-func (a *App) orderedOwnerPosterVersion(t *core.Title) string {
+func (a *App) orderedOwnerPosterVersion(ctx context.Context, t *core.Title) string {
 	if (t.Type != core.TypeMovie && t.Type != core.TypeShow) || a.artwork == nil || !slices.Contains(a.cfg.Read().Posters.Order, "owner") {
 		return ""
 	}
-	return a.artwork.OwnerArtworkVersion(t, frontend.ImagePoster)
+	return a.artwork.OwnerArtworkVersionContext(ctx, t, frontend.ImagePoster)
 }
 
 func (a *App) readRegisteredPoster(ctx context.Context, id string, t *core.Title, fallback string, width int) ([]byte, string, error) {

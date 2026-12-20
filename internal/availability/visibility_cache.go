@@ -9,6 +9,8 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 )
 
 type visibilityEntry struct {
@@ -53,13 +55,38 @@ func (s *Service) FilterDiscoveryAtRevision(ctx context.Context, items []core.Ti
 }
 
 func (s *Service) filterDiscoverySnapshot(ctx context.Context, items []core.Title, input discoverySnapshot) []core.Title {
+	scope := frontend.SectionHubScopeFrom(ctx)
+	if scope.SharedGate {
+		return s.filterDiscoverySnapshotAtRevision(ctx, items, input, scope.GateRevision)
+	}
 	return s.filterDiscoverySnapshotAtRevision(ctx, items, input, "")
 }
 
 func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items []core.Title, input discoverySnapshot, gateRevision string) []core.Title {
+	evidence := publishedEvidenceScope{gateRevision: gateRevision}
+	if s.hasGateTable && core.PublishedAvailability(ctx) {
+		if _, ok := s.d.Catalog.(publishedEvidenceReader); ok {
+			search := core.SearchMemoFrom(ctx)
+			evidence.memo = search
+			page := reqmemo.PageSnapshot(ctx)
+			if page || evidence.memo == nil {
+				if discovery, ok := discoveryMemoFrom(ctx); ok {
+					evidence.memo = &discovery.evidence
+				}
+			}
+			if evidence.memo != nil && (search != nil || page) {
+				// Search and bounded row responses share raw evidence across
+				// projections. An observation can invalidate it independently
+				// of a published gate revision.
+				evidence.visibilityGeneration = s.VisibilityGeneration()
+				ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
+				return s.filterDiscovery(ctx, items, input)
+			}
+		}
+	}
 	now := input.now
 	allowed := map[core.RatingKey]bool{}
-	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), input.tvFeed, input.catalogDigital, gateRevision)
+	policy := fmt.Sprintf("%s:%s:%+v:%t:%t:%t:%t:%t:%s", input.gatePolicy, input.policy, input.availability, core.PublishedAvailability(ctx), frontend.QuietIdentity(ctx), input.tvFeed, input.catalogDigital, frontend.CalendarArtwork(ctx), gateRevision)
 	noTVFeed := input.usesReleaseDate(core.TypeEpisode)
 	keys := make(map[core.RatingKey]visibilityKey)
 	var candidates []int
@@ -92,6 +119,11 @@ func (s *Service) filterDiscoverySnapshotAtRevision(ctx context.Context, items [
 	}
 	s.visibilityMu.Unlock()
 	if len(misses) > 0 {
+		if evidence.memo != nil {
+			// A cached decision and its evidence must use the same generation.
+			evidence.visibilityGeneration = revision
+			ctx = context.WithValue(ctx, publishedEvidenceMemoKey{}, evidence)
+		}
 		pending := make([]core.Title, len(misses))
 		for j, i := range misses {
 			pending[j] = items[i]
@@ -177,6 +209,16 @@ func (s *Service) FilterDiscoveryCurrent(ctx context.Context, items []core.Title
 func (s *Service) JudgedOnFacts(ctx context.Context) func(core.Title) bool {
 	snap := s.snapshotFor(ctx)
 	return func(t core.Title) bool {
+		if s.hasGateTable && core.PublishedAvailability(ctx) {
+			if t.Type != core.TypeShow {
+				return false
+			}
+			if _, ok := s.d.Catalog.(interface {
+				PublishedDiscoveryShows(context.Context, []core.RatingKey, core.Filter) (map[core.RatingKey]bool, error)
+			}); ok {
+				return false
+			}
+		}
 		// Digital-mode movies use indexed home-date evidence exclusively.
 		// Their genres, names and credits cannot affect this decision. Old
 		// read-only schemas still run the legacy release matcher.

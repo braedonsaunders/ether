@@ -502,8 +502,8 @@ func (m *Manager) step(ctx context.Context) {
 	defer func() { m.notifyStatusChanged(prev) }()
 	now := m.opts.Now().Round(0)
 	m.confirmIfHealthy(now)
-	m.announce()
 	m.coordinate(ctx)
+	m.announce()
 	cfg := m.opts.Config()
 	feedKey := clientKey(cfg)
 	now, active := m.samplePlayback()
@@ -568,7 +568,6 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 		m.mu.Unlock()
 		return
 	}
-	m.confirmed = true
 	p := m.opts.Boot.Confirming
 	// A newer release may already be staged (checks run while confirming);
 	// it must survive the cleanup of the confirmed update's download.
@@ -577,6 +576,7 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 
 	if err := removeIfExists(PendingPath(m.opts.Dir)); err != nil {
 		m.log.Warn("updater: remove update marker", "err", err)
+		return // Retry on the next step so the marker cannot count another start after confirmation.
 	}
 	target := p.Target
 	if target == "" {
@@ -596,6 +596,7 @@ func (m *Manager) confirmIfHealthy(now time.Time) {
 		m.log.Warn("updater: record the finished update", "err", err)
 	}
 	m.mu.Lock()
+	m.confirmed = true
 	if m.failed != nil && !Newer(m.failed.Version, m.opts.CurrentVersion) {
 		m.failed = nil
 	}
@@ -942,6 +943,8 @@ func (m *Manager) restartStateLocked(now time.Time, cfg config.Updates, upd *Upd
 		return StateWaitingWindow
 	case !m.confirmed:
 		return StateWaitingIdle
+	case m.releasePending || m.reportFailed != "":
+		return StateStaged
 	case !force && (m.opts.Coordinator == nil || early) && !quiet:
 		return StateWaitingIdle
 	case now.Before(m.applyAfter):
@@ -1078,9 +1081,9 @@ func (m *Manager) coordinate(ctx context.Context) {
 	}
 	switch {
 	case confirming:
-		// Keep the lease while the new version proves itself, so no other
-		// node restarts meanwhile.
-		ok, holder, err := c.AcquireUpdate(ctx, m.opts.CurrentVersion)
+		// Keep the lease for the original release tag while the new version
+		// proves itself. The running build can omit the tag's v prefix.
+		ok, holder, err := c.AcquireUpdate(ctx, m.opts.Boot.Confirming.To)
 		if err != nil {
 			m.log.Debug("updater: renew cluster update lease while confirming", "err", err)
 		} else if !ok {

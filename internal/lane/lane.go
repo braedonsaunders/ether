@@ -26,10 +26,12 @@ const (
 	Ask                        // an owner's console search, release check or Test button
 	Background                 // nobody is playing or about to play
 	BackgroundKept             // background work for a kept title: reads only (no producer yet)
+	KeepAdd                    // an admitted Keep add for a kept title (no producer yet)
+	KeptPutBack                // an admitted Keep add putting back a lost kept item (no producer yet)
 	numLanes
 )
 
-var laneNames = [numLanes]string{"play", "prepare", "ask", "background", "background-kept"}
+var laneNames = [numLanes]string{"play", "prepare", "ask", "background", "background-kept", "keep-add", "kept-put-back"}
 
 func (l Lane) String() string { return nameOf(laneNames[:], l) }
 
@@ -56,10 +58,12 @@ const (
 	MarkPromoted                          // a warm-up a Play took over (census only)
 	MarkKeepAdd                           // core.WithKeepAdd: an owner's Keep press (no producer yet)
 	MarkKeptBackground                    // core.WithKeptBackground (no producer yet)
+	MarkKeepAdmitted                      // a Keep add the debrid admission let through (no producer yet)
+	MarkKeepRestore                       // the admitted Keep add puts back a lost kept item
 	numMarks            = iota
 )
 
-var markNames = [numMarks]string{"background-check", "analysis", "next-episode", "unattended", "speculative", "explicit-play", "health-check", "stream-check", "no-streams", "promoted", "keep-add", "kept-background"}
+var markNames = [numMarks]string{"background-check", "analysis", "next-episode", "unattended", "speculative", "explicit-play", "health-check", "stream-check", "no-streams", "promoted", "keep-add", "kept-background", "keep-admitted", "keep-restore"}
 
 // Purpose is the indexer purpose tag (core.IndexerPurpose) as a small value.
 type Purpose uint8
@@ -123,6 +127,8 @@ type Read struct {
 	Granted bool
 	// CachedOnly is a search the site restricted to cached answers.
 	CachedOnly bool
+	// KnownSourcesOnly means the indexer request cannot spend hits or grabs.
+	KnownSourcesOnly bool
 }
 
 // Of reads ctx's core markers. Package-private markers (a debrid analysis
@@ -172,8 +178,9 @@ func Of(ctx context.Context) Read {
 
 // FromMarks derives the lane. The first matching rule wins:
 //
-//  1. explicit playback with either keep mark is play, otherwise
-//     kept-background work is background-kept;
+//  1. explicit playback with either keep mark is play, otherwise an
+//     admitted Keep add is keep-add (kept-put-back when it restores),
+//     otherwise kept-background work is background-kept;
 //  2. a background check or analysis is background;
 //  3. a feed or availability purpose is background;
 //  4. speculative keep work is prepare, otherwise a keep add is ask
@@ -189,6 +196,10 @@ func FromMarks(m Marks, p Purpose) Read {
 	switch {
 	case m&MarkExplicitPlay != 0 && m&(MarkKeepAdd|MarkKeptBackground) != 0:
 		r.Lane, r.Marked = Play, true
+	case m&MarkKeepAdmitted != 0 && m&MarkKeepRestore != 0:
+		r.Lane = KeptPutBack
+	case m&MarkKeepAdmitted != 0:
+		r.Lane = KeepAdd
 	case m&MarkKeptBackground != 0:
 		r.Lane = BackgroundKept
 	case m&(MarkBackgroundCheck|MarkAnalysis) != 0, p == PurposeFeed, p == PurposeAvailability:

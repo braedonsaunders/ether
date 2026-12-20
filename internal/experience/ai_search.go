@@ -59,6 +59,20 @@ func (s *Service) AISearchVisible(ctx context.Context, v *core.Viewer, keys []co
 
 // DescriptiveSearch reads/schedules the shared job and returns immediately.
 func (s *Service) DescriptiveSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery) (frontend.SearchPage, error) {
+	readCtx := ctx
+	titlePage, confident, err := s.search(core.WithLocalResponse(readCtx), v, d, query, q, true)
+	if err != nil {
+		return frontend.SearchPage{}, err
+	}
+	if confident {
+		titlePage.Descriptive = &frontend.DescriptiveSearchStatus{State: frontend.DescriptiveReady}
+		titlePage.Pending = false
+		return titlePage, nil
+	}
+	return s.readDescriptiveSearch(readCtx, v, d, query, q)
+}
+
+func (s *Service) readDescriptiveSearch(ctx context.Context, v *core.Viewer, d core.Device, query string, q frontend.ItemQuery) (frontend.SearchPage, error) {
 	if core.SearchClientFrom(ctx) == "" {
 		ctx = core.WithSearchClient(ctx, d.ID)
 	}
@@ -137,15 +151,9 @@ func (s *Service) describeSearch(ctx context.Context, v *core.Viewer, d core.Dev
 			return frontend.SearchPage{}, err
 		}
 	}
-	var items []core.Title
-	for _, title := range allowed {
-		match, e := s.matchesUserQuery(ctx, viewer, title, q)
-		if e != nil {
-			return frontend.SearchPage{}, e
-		}
-		if match {
-			items = append(items, title)
-		}
+	items, err := s.filterTitleCandidates(ctx, viewer, allowed, q)
+	if err != nil {
+		return frontend.SearchPage{}, err
 	}
 	if err := s.sortTitles(ctx, items, q); err != nil {
 		return frontend.SearchPage{}, err

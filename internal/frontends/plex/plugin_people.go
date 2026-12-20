@@ -7,7 +7,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
@@ -60,18 +59,6 @@ func (s *Server) pluginSearchSections(ctx context.Context, user *frontend.User, 
 // returning both direct title/field hits and all titles of matched cast
 // with title-first SearchScore values.
 func (s *Server) searchPluginTitles(ctx context.Context, pr *Request, query string, sectionID, limit int) []frontend.Title {
-	if frontend.SearchPendingFrom(ctx) != nil {
-		return s.readPluginSearchTitles(ctx, pr, query, sectionID, limit)
-	}
-	ctx, pending := frontend.WithSearchPending(ctx)
-	items := s.readPluginSearchTitles(ctx, pr, query, sectionID, limit)
-	if len(items) == 0 && pending.WaitLive(ctx, time.Second) && ctx.Err() == nil {
-		return s.readPluginSearchTitles(ctx, pr, query, sectionID, limit)
-	}
-	return items
-}
-
-func (s *Server) readPluginSearchTitles(ctx context.Context, pr *Request, query string, sectionID, limit int) []frontend.Title {
 	query = strings.TrimSpace(query)
 	if query == "" || s.exp() == nil || pr == nil {
 		return nil
@@ -85,14 +72,18 @@ func (s *Server) readPluginSearchTitles(ctx context.Context, pr *Request, query 
 	}
 	seen := make(map[frontend.RatingKey]int)
 	var out []frontend.Title
+	pages := make([]<-chan frontend.Page, 0, len(secs))
 	for _, sec := range secs {
-		page, err := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
-			Filter: frontend.Filter{Query: query},
-			Limit:  limit,
-		})
-		if err != nil {
-			continue
-		}
+		pages = append(pages, frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.Page {
+			page, _ := s.exp().LibraryItems(ctx, pr.User, plexDevice(pr), sec.IDString(), frontend.ItemQuery{
+				Filter: frontend.Filter{Query: query},
+				Limit:  limit,
+			})
+			return page
+		}))
+	}
+	for _, result := range pages {
+		page := frontend.ReadSearchResult(ctx, result)
 		for _, t := range page.Items {
 			if !t.Key.IsPluginKey() || !s.canSeePluginTitle(ctx, pr.User, &t) {
 				continue
@@ -537,6 +528,7 @@ func (s *Server) isMusicCover(ctx context.Context, t *frontend.Title, element st
 func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t *frontend.Title, element string, width int) {
 	pr := FromContext(r.Context())
 	key := t.Key
+	normalize := r.Context().Value(musicCoverPhotoKey{}) == true
 	if art := s.getHost().Artwork; art != nil {
 		req := frontend.ArtworkRequest{
 			Viewer:        pr.User,
@@ -546,14 +538,22 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t 
 		}
 		if images, _, err := art.List(r.Context(), req); err == nil {
 			tr := frontend.ArtworkTransform{Width: width}
+			if normalize {
+				tr.Width = min(width, 4000)
+			}
 			for _, kind := range pluginArtworkKinds(t.Type, element) {
 				for _, img := range images {
 					if img.Kind != kind || img.Path == "" {
 						continue
 					}
 					if data, ct, err := art.Read(r.Context(), req, img, tr); err == nil && len(data) > 0 {
-						s.writePluginImageBytes(w, r, data, ct)
-						return
+						if !normalize {
+							s.writePluginImageBytes(w, r, data, ct)
+							return
+						}
+						if s.tryWritePluginImageBytes(w, r, data, ct) {
+							return
+						}
 					}
 				}
 			}
@@ -570,12 +570,7 @@ func (s *Server) servePluginItemImage(w http.ResponseWriter, r *http.Request, t 
 		return
 	}
 	if strings.HasPrefix(rawURL, "https://") || strings.HasPrefix(rawURL, "http://") {
-		if s.channelLogos == nil {
-			w.Header().Set("Cache-Control", "private, no-store")
-			writeHTTPError(w, http.StatusBadGateway)
-			return
-		}
-		data, ct, err := s.channelLogos.GetUntrustedURL(r.Context(), rawURL)
+		data, ct, err := s.readPluginImageURL(r.Context(), t.ItemRef.Plugin(), rawURL)
 		if err != nil || len(data) == 0 {
 			w.Header().Set("Cache-Control", "private, no-store")
 			writeHTTPError(w, http.StatusBadGateway)
@@ -629,7 +624,7 @@ func pluginTitleElementPath(t *frontend.Title, element string) string {
 
 // servePluginPersonImage serves an http(s) cast member portrait for a plugin
 // item, resizing when /photo/:/transcode supplies width or height.
-func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, personID int64, imagePath string, width int) {
+func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, key frontend.RatingKey, personID int64, pluginID, imagePath string, width int) {
 	pr := FromContext(r.Context())
 	wantSubject := ""
 	if personID > 0 {
@@ -655,11 +650,7 @@ func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, 
 			}
 		}
 	}
-	if s.channelLogos == nil {
-		writeHTTPError(w, http.StatusBadGateway)
-		return
-	}
-	data, ct, err := s.channelLogos.GetUntrustedURL(r.Context(), imagePath)
+	data, ct, err := s.readPluginImageURL(r.Context(), pluginID, imagePath)
 	if err != nil || len(data) == 0 {
 		writeHTTPError(w, http.StatusBadGateway)
 		return
@@ -667,14 +658,30 @@ func (s *Server) servePluginPersonImage(w http.ResponseWriter, r *http.Request, 
 	s.writePluginImageBytes(w, r, data, ct)
 }
 
+func (s *Server) readPluginImageURL(ctx context.Context, pluginID, path string) ([]byte, string, error) {
+	if scoped, ok := s.getHost().Artwork.(frontend.ProjectedPluginArtworkReader); ok && pluginID != "" {
+		return scoped.ReadProjectedPluginArtwork(ctx, pluginID, path)
+	}
+	if s.channelLogos == nil {
+		return nil, "", frontend.ErrNotAvailable
+	}
+	return s.channelLogos.GetUntrustedURL(ctx, path)
+}
+
 func (s *Server) writePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) {
-	out, outCT, err := s.transformPhoto(r, data, ct)
-	if err != nil {
+	if !s.tryWritePluginImageBytes(w, r, data, ct) {
 		writeHTTPError(w, http.StatusBadGateway)
-		return
+	}
+}
+
+func (s *Server) tryWritePluginImageBytes(w http.ResponseWriter, r *http.Request, data []byte, ct string) bool {
+	out, outCT, err := s.transformPhoto(r, data, ct)
+	if err != nil || len(out) == 0 {
+		return false
 	}
 	h := w.Header()
 	h.Add("Vary", "X-Plex-Product")
 	h.Add("Vary", "X-Plex-Token")
 	writeArtworkBytes(w, r, out, outCT, kitimages.Revalidate)
+	return true
 }

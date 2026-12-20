@@ -70,6 +70,10 @@ func Check(ctx context.Context, pkg *Package) (rep Report) {
 
 	stringsByLocale := checkPackageFiles(ctx, &rep, man, pkg.Files)
 	checkMediaKinds(&rep, man)
+	if search := man.SourceSearch(); search != nil && !search.Background {
+		rep.addWarn("source-search", "ether.contributes.source.search.background",
+			"Set this to true to allow scheduled and warm-up searches if your source has no search quota or manages its own.")
+	}
 
 	// 5. Runtime checks (hosted WASM/JS/TS or remote with local entry).
 	if man.Ether.Runtime.Kind == "hosted" {

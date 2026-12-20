@@ -39,7 +39,7 @@ func reachesVaultCutoff(c candidate, p core.QualityProfile) bool {
 func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 	copyRetry := core.PlaybackVersionOfferDetails(ctx, req.Prefer).SameTier
 	return channelAvailabilityCheck(ctx) || core.SpeculativeIndexerWork(ctx) || core.IsSpeculative(ctx) ||
-		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases) > 0)
+		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
 }
 
 func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
@@ -212,6 +212,7 @@ func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 	if s.verifier == nil {
 		return core.ErrNotAvailable
 	}
+	before, locked := s.checkScope() // the provider set this check speaks for
 	ctx, cancel := context.WithTimeout(ctx, playStartDeadline)
 	defer cancel()
 	r, err := s.vault.Get(ctx, key)
@@ -226,9 +227,17 @@ func (s *Service) verifyVault(ctx context.Context, key vault.Key) error {
 	if !healthy {
 		health = vault.HealthDead
 	}
+	scope, current := s.landedScope(before, locked)
 	// Playback can queue this write. Keep an older result from replacing a
 	// verdict stored while verification or bookkeeping was in flight.
 	s.persistWrite(ctx, func(ctx context.Context) error {
+		if writer, ok := s.vault.(vault.HealthScope); ok {
+			if !current {
+				return nil // the providers changed during the check
+			}
+			_, err := writer.MarkCheckedHealthIfUnchanged(ctx, e, health, scope)
+			return err
+		}
 		if writer, ok := s.vault.(vault.ObservedHealthWriter); ok {
 			_, err := writer.MarkHealthIfUnchanged(ctx, e, health)
 			return err
@@ -323,4 +332,24 @@ func (s *Service) markKept(ctx context.Context, page []HistoryRecord) {
 	for i, pos := range positions {
 		page[pos].Kept = kept[i]
 	}
+}
+
+// checkScope snapshots the provider set before an article check.
+func (s *Service) checkScope() (string, bool) {
+	if s.providerScope == nil {
+		return "", false
+	}
+	return s.providerScope()
+}
+
+// landedScope is the scope a check's result is stored with. current is
+// false, and nothing may be stored, when the set changed meanwhile or a
+// provider was locked out before or after the check: it proves nothing
+// about the set.
+func (s *Service) landedScope(before string, lockedBefore bool) (scope string, current bool) {
+	after, lockedAfter := s.checkScope()
+	if after != before || lockedBefore || lockedAfter {
+		return "", false
+	}
+	return before, true
 }

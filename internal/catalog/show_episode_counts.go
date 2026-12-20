@@ -2,7 +2,9 @@ package catalog
 
 import (
 	"context"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -68,10 +70,16 @@ END;`
 // restriction admits), less those not yet aired. ok is false when the filter
 // also constrains the episodes otherwise; the caller counts those directly.
 func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter) (int, bool, error) {
-	if f.IndexedSeasons != nil || ownedLibrarySource(f) || f.EpisodeShowKey != 0 {
+	if f.IndexedSeasons != nil || ownedLibrarySource(f) || f.EpisodeSeasonKey != 0 {
 		return 0, false, nil
 	}
 	show, childExclude := splitStoredFilter(f, core.KindEpisode)
+	// Count held shows as excluded, then add any episodes that the active
+	// sessions explicitly admit. The stored tally does not carry session IDs.
+	show.StepAsideSessionKeys = nil
+	if f.EpisodeShowKey != 0 {
+		show.IncludeKeys = []core.RatingKey{f.EpisodeShowKey}
+	}
 	if !c.histogramVisible(f.ChildVisibility) {
 		return 0, false, nil
 	}
@@ -84,6 +92,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	rest := f
 	clearGateFields(&rest)
 	rest.HiddenEpisodeSeq, rest.AvailabilityKeepKeys = 0, nil
+	rest.StepAsideProtocol, rest.StepAsideSessionKeys = "", nil
 	if conds, _ := c.childFilterConds("e", rest, nil); len(conds) > 0 {
 		return 0, false, nil
 	}
@@ -104,12 +113,26 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	}
 	// Evaluate the histogram and its corrections in one statement. Each
 	// term sees the same committed catalogue and availability snapshot.
-	known := `SELECT COALESCE(SUM(a.known),0) FROM catalog_titles t JOIN catalog_show_episodes a ON a.show_key=t.key WHERE ` + where
+	sum := func(table, alias, predicate string) string {
+		from := table + " " + alias + c.episodeCountShowJoin(alias)
+		if f.EpisodeShowKey != 0 {
+			// Seek the requested series' tally before checking its parent policy.
+			key := strconv.FormatInt(int64(f.EpisodeShowKey), 10)
+			predicate = alias + ".show_key=" + key + " AND " + predicate
+		}
+		return "SELECT COALESCE(SUM(" + alias + ".known),0) FROM " + from + " WHERE " + predicate
+	}
+	known := sum("catalog_show_episodes", "a", where)
 	bind := append([]any(nil), args...)
 	if len(vis) > 0 {
 		hist, histArgs := c.childVisibilityCondsOn(f.ChildVisibility, childCols{rating: "h.content_rating", rank: "h.rating_rank", collection: "h.collection_name"})
-		known = `SELECT COALESCE(SUM(h.known),0) FROM catalog_titles t JOIN catalog_show_episode_ratings h ON h.show_key=t.key WHERE ` + strings.Join(hist, " AND ") + ` AND ` + where
+		known = sum("catalog_show_episode_ratings", "h", strings.Join(hist, " AND ")+" AND "+where)
 		bind = append(histArgs, args...)
+	}
+	if len(vis) == 0 && f.Group == nil {
+		if query, args, ok := c.episodeLibraryKnown(show, where, args); ok {
+			known, bind = query, args
+		}
 	}
 	query := "SELECT (" + known + ")"
 	subtract := func(sql string, args ...any) {
@@ -131,8 +154,25 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	episodes := `EXISTS(SELECT 1 FROM catalog_titles t WHERE ` + probeCond + ` LIMIT 1 OFFSET 0)`
 	// Unaired episodes are few; catalog_titles_episode_release reads only them.
 	const stored = ` AND e.type='episode' AND e.adult=0 AND e.show_key<>0 AND `
-	subtract(`SELECT COUNT(*) FROM catalog_titles e
-		WHERE e.release_known=1 AND e.released_ts>?`+stored+episodes,
+	releaseIndex := "catalog_titles_episode_release"
+	releaseWhere := " WHERE e.release_known=1 AND e.released_ts>?"
+	if f.EpisodeShowKey != 0 {
+		releaseIndex = "catalog_latest_show_episode"
+		releaseWhere += " AND e.show_key=" + strconv.FormatInt(int64(f.EpisodeShowKey), 10)
+	}
+	releaseCountPrefix := "SELECT COUNT(*) FROM catalog_titles e" + c.indexedBy(releaseIndex) + releaseWhere
+	releaseCount := func(after int64) string {
+		query := releaseCountPrefix
+		if store.DialectOf(c.db) == store.Postgres {
+			// A generic plan cannot estimate how few episodes fall after an
+			// unknown cutoff. Expose a day-aligned lower bound to the planner
+			// while the parameter still enforces the exact cutoff.
+			dayStart := time.Unix(after, 0).UTC().Truncate(24 * time.Hour).Unix()
+			query += " AND e.released_ts>=" + strconv.FormatInt(min(dayStart, after), 10)
+		}
+		return query
+	}
+	subtract(releaseCount(now)+stored+episodes,
 		append([]any{now}, episodeArgs...)...)
 	if len(childExclude) > 0 {
 		membership, vals := c.keyMembership("e.key", false, childExclude)
@@ -164,8 +204,7 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 	if gate != "" {
 		vals := []any{f.EpisodeGateCutoff, min(gateNowTS(f, now), now)}
 		vals = append(vals, gateArgs...)
-		q := `SELECT COUNT(*) FROM catalog_titles e
-		WHERE e.release_known=1 AND e.released_ts>? AND e.released_ts<=?
+		q := releaseCount(f.EpisodeGateCutoff) + ` AND e.released_ts<=?
 		AND NOT ` + c.orPlaybackPin("e", gate) + stored + episodes
 		vals = append(vals, episodeArgs...)
 		if len(childExclude) > 0 {
@@ -196,9 +235,29 @@ func (c *Catalog) countStoredEpisodesBySeries(ctx context.Context, f core.Filter
 		}
 		subtract(q, vals...)
 	}
+	if f.StepAsideProtocol != "" && len(f.StepAsideSessionKeys) > 0 {
+		where, args, err := c.storedEpisodesProbeWhere(f)
+		if err != nil {
+			return 0, false, err
+		}
+		member, keys := c.keyMembership("e.key", false, f.StepAsideSessionKeys)
+		query += ` + (SELECT COUNT(*) FROM catalog_titles e WHERE ` + member + ` AND ` + where +
+			` AND EXISTS (SELECT 1 FROM media_server_hidden msh WHERE msh.protocol=? AND msh.key=e.show_key))`
+		bind = append(bind, keys...)
+		bind = append(bind, args...)
+		bind = append(bind, f.StepAsideProtocol)
+	}
+
 	var total int
 	if err := store.ScanRead(ctx, c.sqliteCatalogueReader(ctx), query, bind, &total); err != nil {
 		return 0, false, err
 	}
 	return max(total, 0), true, nil
+}
+
+func (c *Catalog) episodeCountShowJoin(tally string) string {
+	if store.DialectOf(c.db) == store.Postgres {
+		return " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE key=" + tally + ".show_key LIMIT 1) t"
+	}
+	return " CROSS JOIN catalog_titles t NOT INDEXED ON t.key=" + tally + ".show_key"
 }

@@ -89,6 +89,13 @@ func (s *Service) Prune(ctx context.Context) (int64, error) {
 	if err != nil {
 		return total, err
 	}
+	n, err = store.PruneBatched(ctx, s.db,
+		`DELETE FROM debrid_keep_admission WHERE expires_at<? AND account IN (SELECT account FROM debrid_keep_admission WHERE expires_at<? ORDER BY expires_at LIMIT ?)`,
+		now.Add(-pruneMargin).Unix(), now.Add(-pruneMargin).Unix())
+	total += n
+	if err != nil {
+		return total, err
+	}
 	// Verification reads already ignore expired answers. Reclaim them
 	// and enforce the cache's count limit on maintenance, outside adds.
 	n, err = store.PruneBatched(ctx, s.db,

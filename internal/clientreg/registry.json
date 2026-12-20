@@ -1637,6 +1637,18 @@
       }
     },
     {
+      "id": "plex-appletv-dv81-fmp4",
+      "role": "quirk",
+      "notes": "Plex 2026.22.0 fixed its profile 8 startup regression on tvOS.",
+      "quirks": ["plex-appletv-dv81-fmp4"],
+      "match": {
+        "all": [
+          {"field": "product", "op": "equals", "value": "Plex for Apple TV"},
+          {"field": "version", "op": "semverAtLeast", "value": "2026.22.0"}
+        ]
+      }
+    },
+    {
       "id": "plex-ios-hdr10-base",
       "role": "quirk",
       "quirks": ["plex-ios-hdr10-base"],

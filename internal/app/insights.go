@@ -21,11 +21,11 @@ func (a *App) buildInsights() {
 		return (ownerPlayback{Playback: a.playback, app: a}).Session(id)
 	}
 	nodeNames := &clusterNodeNameCache{}
-	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), NodeName: func(nodeID string) string { return nodeNames.lookup(a, nodeID) }, Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: func() []*core.PlaySession {
-		if a.livetv == nil {
-			return nil
+	a.stats = stats.New(a.db, stats.Options{AsyncObservations: true, DeliveredVOD: a.personalize.ObserveDeliveredPlay, NodeID: a.clusterNodeID(), NodeName: func(nodeID string) string { return nodeNames.lookup(a, nodeID) }, Now: parityClock(), Availability: a.dbAvail, Playback: a.playback, Session: ownerSession, LocalityReason: a.playbackLocalityReason, LiveSessions: a.placedViewingSessions, OwnsLiveSamples: a.liveTVWorkAllowed, HasRemotePlaybackOwner: func(ctx context.Context, user int64, client string, key core.RatingKey, protocol core.Protocol) (bool, error) {
+		if a.frontends == nil || a.frontends.broker == nil {
+			return false, core.ErrNotAvailable
 		}
-		return a.livetv.ViewingSessions()
+		return a.frontends.broker.HasRemotePlaybackOwner(ctx, user, client, key, protocol)
 	}, SessionExists: func(id string) bool { _, ok := ownerSession(id); return ok }, Providers: a.fetcher.Stats, Indexers: a.indexers.Remaining, Logger: a.log.With("component", "stats"), StopSession: a.stopOwnerSession, MessageSession: a.consoleMessageSession, MetadataType: func(key core.RatingKey) int {
 		if a.catalog == nil {
 			return 0

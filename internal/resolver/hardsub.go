@@ -283,7 +283,7 @@ func nearRelease(a, b core.Release) bool {
 	return ag != "" && strings.EqualFold(ag, bg) && a.Size > 0 && b.Size > 0 && a.Size/(64<<20) == b.Size/(64<<20)
 }
 func (s *Service) rejectedFor(key core.RatingKey, r core.Release) bool {
-	return s.rankRejection(rankEnv{}, key, r) != ""
+	return s.rankRejection(context.Background(), rankEnv{}, key, r) != ""
 }
 
 // releaseRejection returns the stored record, preferring explicit rejections
@@ -324,10 +324,10 @@ func (s *Service) loadRejections(ctx context.Context) {
 }
 
 // TitleReleaseRejected also protects warmed, resumed and alternate sources.
-func (s *Service) TitleReleaseRejected(_ context.Context, key core.RatingKey, r core.Release) bool {
+func (s *Service) TitleReleaseRejected(ctx context.Context, key core.RatingKey, r core.Release) bool {
 	// Rejections are loaded on startup and refreshed by cluster invalidation.
 	// Every candidate for this title consults the same in-memory records.
-	return s.rejectedFor(key, r)
+	return s.rankRejection(ctx, rankEnv{}, key, r) != ""
 }
 func (s *Service) forgetRejection(ctx context.Context, id string) error {
 	if s.db != nil {

@@ -23,6 +23,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/debrid"
 )
 
 const pinReason = "preloaded"
@@ -1017,7 +1018,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 			req = auto
 		}
 	}
-	// Nobody waits on a preload: fallback queries go one at a time.
+	// Preloading can validate an NZB saved in the vault.
 	res, err := m.deps.Resolver.Resolve(core.WithSpeculativeGrabs(core.WithUnattendedSearch(resolveCtx)), req)
 	cancel()
 	if err != nil {
@@ -1079,6 +1080,10 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 	m.state("filling", "Fetching complete source at background priority")
 	overheadLimit := max(reservation, m.deps.Cache.ReleaseBytes(it.ReleaseID))
 	slots := make(map[int]core.DurableSlot)
+	step := chunkBytes
+	if debrid.IsPayload(res.NZB) {
+		step = 128 << 20
+	}
 	for off := int64(0); off < size; {
 		if err := ctx.Err(); err != nil {
 			return sourceFailure{"read", err}
@@ -1086,7 +1091,7 @@ func (m *Manager) fill(ctx context.Context, owner *core.User, title *core.Title,
 		if err := m.allowed(); err != nil {
 			return pauseError{err}
 		}
-		n := min(chunkBytes, size-off)
+		n := min(step, size-off)
 		started := time.Now()
 		reported := false
 		fetchCtx := core.WithReadOrigin(core.WithUnattendedSearch(ctx), "cachefill", "shelf fill")

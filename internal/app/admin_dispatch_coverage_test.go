@@ -96,6 +96,8 @@ var adminDispatchHandlers = map[string]string{
 	"* /api/plugins/{id}/pairings":                           "remote.(*Pairing).serveNotFound",
 	"DELETE /api/plugins/{id}/pairings/{hash}":               "remote.(*Pairing).serveRevoke",
 	"* /api/plugins/{id}/pairings/{rest...}":                 "remote.(*Pairing).serveNotFound",
+	"GET /api/plugins/{id}/indexer-activity":                 "app.(*App).servePluginIndexerActivity",
+	"HEAD /api/plugins/{id}/indexer-activity":                "app.(*App).servePluginIndexerActivity",
 	"GET /api/plugins/{id}/live-events":                      "app.(*App).servePluginLiveEvents",
 	"POST /api/plugins/{id}/live-events":                     "app.(*App).servePluginLiveEvents",
 	"* /api/plugins/{id}/live-events":                        "app.(*App).servePluginLiveEvents",

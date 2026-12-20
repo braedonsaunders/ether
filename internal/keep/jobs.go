@@ -579,13 +579,9 @@ func (s *Store) RequeueAt(ctx context.Context, node string) (int, time.Time, err
 	}
 	var at time.Time
 	n, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		own, _, err := st.requeue(ctx, requeueOwn, node)
-		if err != nil {
-			return 0, err
-		}
-		expired, t, err := st.requeue(ctx, requeueExpired, nil)
+		n, t, err := st.requeue(ctx, node)
 		at = t
-		return own + expired, err
+		return n, err
 	})
 	return n, at, err
 }
@@ -602,7 +598,7 @@ func (s *Store) RequeueExpired(ctx context.Context) (int, error) {
 func (s *Store) RequeueExpiredAt(ctx context.Context) (int, time.Time, error) {
 	var at time.Time
 	n, err := s.fenced(ctx, func(st *Store) (int64, error) {
-		n, t, err := st.requeue(ctx, requeueExpired, nil)
+		n, t, err := st.requeue(ctx, "")
 		at = t
 		return n, err
 	})
@@ -823,31 +819,37 @@ func changedRows(res sql.Result, err error) (int64, error) {
 	return res.RowsAffected()
 }
 
-// requeueSQL returns running jobs to the queue; one of the requeue*
-// predicates, each served by its own partial index (keep_jobs_owner,
-// keep_jobs_lease), picks which. A queued job is due at its retry deadline,
-// as dueAt says.
+// The lease recoveries lock the running jobs they return to the queue in
+// ascending ID order (lockIDs): a node's own jobs at its restart together
+// with every expired lease, or the expired leases alone, read from the
+// partial indexes of running jobs (keep_jobs_owner, keep_jobs_lease). The
+// update then changes the locked IDs only. A queued job is due at its retry
+// deadline, as dueAt says.
 const (
-	requeueSQL     = `UPDATE keep_jobs SET status='queued',due_at=retry_at,owner_node='',lease_until=0,revision=revision+1,updated_at=? WHERE status='running' AND `
-	requeueOwn     = `owner_node=?`
+	runningSQL     = `SELECT id FROM keep_jobs WHERE status='running' AND `
+	requeueStart   = `(owner_node=? OR lease_until<=?)`
 	requeueExpired = `lease_until<=?`
+	requeueSQL     = `UPDATE keep_jobs SET status='queued',due_at=retry_at,owner_node='',lease_until=0,revision=revision+1,updated_at=? WHERE status='running' AND id`
 )
 
-func (s *Store) requeue(ctx context.Context, which string, node any) (int64, time.Time, error) {
+// requeue returns node's own running jobs and every expired lease to the
+// queue, or the expired leases alone when node is empty, and the database
+// time it compared leases with.
+func (s *Store) requeue(ctx context.Context, node string) (int64, time.Time, error) {
 	at, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return 0, at, err
 	}
-	now := ms(at)
-	arg := node
-	if arg == nil {
-		arg = now
+	var ids []int64
+	if node != "" {
+		ids, err = s.lockIDs(ctx, runningSQL+requeueStart, node, ms(at))
+	} else {
+		ids, err = s.lockIDs(ctx, runningSQL+requeueExpired, ms(at))
 	}
-	res, err := s.db.ExecContext(ctx, requeueSQL+which, now, arg)
 	if err != nil {
 		return 0, at, err
 	}
-	n, err := res.RowsAffected()
+	n, err := s.byIDs(ctx, requeueSQL, ids)
 	return n, at, err
 }
 

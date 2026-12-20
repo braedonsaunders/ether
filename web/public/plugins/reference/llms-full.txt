@@ -264,7 +264,27 @@ Use optional `ether.contributes.setup.intro` and `ether.contributes.setup.closin
 
 ## Device pairing in guided setup
 
-Add a step like this to `ether.contributes.setup.steps`:
+For a frontend adapter that uses Ether-issued codes, add this step to
+`ether.contributes.setup.steps`:
+
+```json
+{
+  "key": "connect-device",
+  "title": "Connect a device",
+  "required": true,
+  "pairing": { "adapter": "reader" }
+}
+```
+
+Use the key of a frontend adapter declared by the same plugin with
+`pairingPaths`. Ether defaults to the owner and lets them choose another viewer,
+approve or deny a device request, or create a one-time code using the adapter's
+`pairingCodeLength`. The QR code contains the adapter's server address. The
+step completes once Ether sees an active grant from pairing on that adapter
+for the selected viewer. The adapter uses its existing pairing handlers and
+needs no setup pairing provider.
+
+If your plugin issues its own codes, add a step like this instead:
 
 ```json
 {
@@ -2070,6 +2090,97 @@ every other add-on keeps refusing scoped searches:
 A `pluginRelease` handed back by a caller is honoured only for an enabled
 plugin that declares `source.search`.
 
+Set `ether.contributes.source.search.background` to `true` if the source has
+no search quota or manages its own. This lets scheduled and warm-up category
+searches call `GET /ether/search`. The route receives the search purpose,
+such as `warmup` for a scheduled job or `availability` for an availability
+check. The plugin's search limits, Ether's request spacing and the caller's
+budget still apply. Ether keeps new background answers separate in the search
+cache so a plugin can give a shorter answer in the background.
+
+If the field is omitted or set to `false`, Ether skips the plugin on a
+background cache miss and reports “Background searches don't call source
+plugins.” Explicit cache-only searches still use cached answers.
+
+#### A library that offers its own copies
+
+An audiobook plugin can keep its catalogue, resolver and archive source in
+one package. Add `stream_source` to the capabilities you already declare
+and keep the catalogue and resolver. Give the audiobook kind the same search
+category as the source. These are the relevant manifest fields to merge with
+your existing library, levels, runtime and network permissions:
+
+```json
+{
+  "ether": {
+    "kind": "content",
+    "capabilities": ["catalog_provider", "kind_resolver", "stream_source"],
+    "permissions": { "sources": "search" },
+    "contributes": {
+      "mediaKinds": [{ "key": "audiobooks", "searchCategories": [7000] }],
+      "source": {
+        "class": "direct",
+        "scope": "own",
+        "search": { "categories": [7000], "lookups": ["audiobook"] }
+      }
+    }
+  }
+}
+```
+
+From the kind's resolver, ask Ether to find copies for that item. Pass
+`mediaKind` in place of `category` so Ether can include the library's own
+source. Keep the result's candidate intact when returning it for playback.
+
+```ts
+plugin.onResolve("audiobooks", {
+  async resolve({ item }, ctx) {
+    const candidates = await ctx.ether?.kinds.resolveSources({
+      kind: "indexer_search",
+      mediaKind: "audiobooks",
+      query: item.title,
+      lookup: { type: "audiobook", fields: { id: item.id } },
+      firstResults: true,
+    });
+    const copy = candidates?.find((candidate) => candidate.pluginRelease);
+    if (!copy?.pluginRelease) return { sources: [] };
+    return {
+      sources: [{
+        id: copy.pluginRelease.id,
+        pattern: "release",
+        mime: "audio/mp4",
+        release: { candidate: copy, fileIndex: 0 },
+      }],
+    };
+  },
+});
+```
+
+Implement `sourceSearch` to read the archive directly. Match the supplied ID
+when present and the title for shared queries. If an audio file exists, return
+one lazy stream with `ether: {lazy: true, id, releaseName}`. Have
+`releaseFiles` list its audio file and `openStream` return its Range URL.
+Keep these GET handlers read-only. The resolver consumes search, while the
+source handler answers it. A source can also request `permissions.sources`
+for its other handlers, such as a scheduled job. Ether rejects a search
+started from a source callback. Ask for NZBs only through the vault-backed
+host operations.
+
+In Go, set `MediaKindMeta.SearchCategories`, `SourceMeta.Scope` and
+`SourceMeta.Search` on the manifest. Set `SourceQuery.MediaKind` and
+`FirstResults` on the resolver's `ResolveSourcesWithResult` call.
+
+`own` keeps this source within searches for its own library. `shared` also
+offers the source to other matching searches and is the default for existing
+packages. The owner can change scope and turn roles on or off in the installed
+plugin drawer. Deployments can set
+`ETHER_PLUGIN_COMMUNITY_DOT_EXAMPLE_DOT_AUDIOBOOKS_SOURCE_SCOPE=own` or
+`ETHER_PLUGIN_COMMUNITY_DOT_EXAMPLE_DOT_AUDIOBOOKS_ROLES_OFF=stream_source,library_search`.
+Use a comma-separated list of role IDs. An empty list keeps every role on.
+Environment settings take precedence over saved settings. The MCP
+`plugins_list` result includes the current settings, and `plugin_roles_set`
+and `plugin_source_scope_set` propose changes for owner approval.
+
 #### Supply an NZB from a category search
 
 Give the result a name in `ether.releaseName` and choose one way to supply its NZB:
@@ -3013,7 +3124,7 @@ const extracted = await ctx.ether.archive!.extract(cached.blob, xmlMembers[0]!.i
 // {ref: "blob:<sha256>", size, sha1, md5, crc32} streamed directly into the library cache
 ```
 
-`http.fetchToCache({url, headers?, keepHeadersOnRedirect?, libraryKey, name, timeoutMs?, resume?, connections?})` performs a GET, streams
+`http.fetchToCache({url, headers?, keepHeadersOnRedirect?, libraryKey, name, timeoutMs?, resume?, connections?, member?})` performs a GET, streams
 up to the owner download ceiling (8 GiB by default), subject to the media budget and any library limit, into the plugin's library namespace, and returns
 `{blob, size, crc32, md5, sha1, status}`. SHA-256 is the blob reference.
 Digests cover the stored response bytes in one pass. Compare the digest with
@@ -3041,6 +3152,38 @@ from a different URL need the same strong ETag and total length as the probe. Wi
 `resume: true`, retries continue each range's saved progress.
 Incompatible range responses fall back to a single download. The operation
 runs synchronously within the calling plugin invocation. Cache eviction still applies to returned refs.
+
+A single explicit HTTP byte range also supports parallel downloads and resume
+when the server returns a verifiable range with a known total length. For
+example, set `headers: { Range: "bytes=100000000-119999999" }` and `connections: 4`
+to divide that span into smaller requests. Parallel downloads use parts of at
+least about 4 MiB. The cached blob contains the bytes of the requested span.
+
+From a job, schedule, or background call, pass `member` to download one file
+from a remote ZIP, including ZIP64:
+
+```typescript
+const cached = await ctx.ether.http.fetchToCache!({
+  url: archiveUrl,
+  libraryKey: "software-cache",
+  name: "manual.pdf",
+  member: "docs/manual.pdf",
+  connections: 4,
+  resume: true,
+});
+```
+
+Use the exact, case-sensitive path stored in the ZIP. Ether fetches the
+directory and local header by range, then downloads the selected member's
+compressed bytes. It supports stored and deflated files, verifies their
+uncompressed size and CRC-32, and returns the usual result with status
+`206` and digests for the extracted file. Omit `Range` and `If-Range` when
+setting `member`. The server must support byte ranges and provide a strong
+ETag or a Last-Modified date that qualifies as a strong HTTP validator.
+Ether uses `If-Range` against the resource that supplied the validator and
+fails the call if it can no longer verify the archive. Existing network,
+download, archive, disk, and cache limits apply. While a deflated member is
+being extracted, the compressed download and the output both use cache space.
 
 The per-call byte ceiling `readBytes` for `cache.read`, `archive.open`, and `archive.read`
 scales with the plugin's granted memory: `readBytes = clamp(memoryBytes / 4, 8 MiB, 512 MiB)`
@@ -3736,6 +3879,13 @@ MCP clients can use `viewer_directory_find`, `viewer_directory_link` and
 approval. Links use the active provider configuration whether it comes from
 the console or the environment.
 
+Full owner API tokens can also add a viewer with `POST /api/users/local` or
+`POST /api/users/invite`, and pause or resume access with
+`POST /api/users/{id}/pause` or `POST /api/users/{id}/resume`. The corresponding
+MCP tools are `viewer_create`, `viewer_deactivate` and `viewer_reactivate`.
+All three require full MCP access and owner approval in the console. The
+owner sees the invite link once in the console after approving an MCP invite.
+
 The `signInProviders` key in `config.json` accepts the same list as
 `ETHER_SIGN_IN_PROVIDERS`. An environment override makes the settings
 read-only in the console. For example:
@@ -3897,6 +4047,8 @@ const OfficialCataloguePublicKey = "vy26IJ+BfNVKqj9jHhrSszio24Jab76fC2L33cfBEm8=
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `marketplaces` | `[]Marketplace` | may be omitted (see validation for conditions) |  |
+| `showAdultContent` | `bool` | may be omitted (see validation for conditions) |  |
 | `runtimeLimits` | `PluginRuntimeLimits` | may be omitted (see validation for conditions) |  |
 | `runtimeOverrides` | `map[string]PluginRuntimeLimits` | may be omitted (see validation for conditions) |  |
 | `indexUrl` | `string` | may be omitted (see validation for conditions) | IndexURL is the URL of index.json (with a sibling index.json.sig). Empty means the official marketplace. |
@@ -3910,6 +4062,8 @@ const OfficialCataloguePublicKey = "vy26IJ+BfNVKqj9jHhrSszio24Jab76fC2L33cfBEm8=
 // IndexURL Ether reads the official marketplace; an owner who runs their
 // own catalogue sets both IndexURL and the PublicKey that signs it.
 type Plugins struct {
+	Marketplaces     []Marketplace                  `json:"marketplaces,omitzero"`
+	ShowAdultContent bool                           `json:"showAdultContent,omitempty"`
 	RuntimeLimits    PluginRuntimeLimits            `json:"runtimeLimits,omitempty"`
 	RuntimeOverrides map[string]PluginRuntimeLimits `json:"runtimeOverrides,omitempty"`
 	// IndexURL is the URL of index.json (with a sibling index.json.sig).
@@ -3931,6 +4085,117 @@ func (p Plugins) Catalogue() (indexURL, publicKey string) {
 		return url, strings.TrimSpace(p.PublicKey)
 	}
 	return OfficialCatalogueURL, OfficialCataloguePublicKey
+}
+``````
+
+## Source: internal/config/plugins.go#Marketplace.fields.md
+
+| Field | Go type | Wire presence | Description |
+|---|---|---|---|
+| `indexUrl` | `string` | emitted (validation may require a value) |  |
+| `publicKey` | `string` | emitted (validation may require a value) |  |
+
+
+## Source: internal/config/plugins.go#Marketplace
+
+``````
+// Marketplace is an index and the key trusted to sign it.
+type Marketplace struct {
+	IndexURL  string `json:"indexUrl"`
+	PublicKey string `json:"publicKey"`
+}
+``````
+
+## Source: internal/config/plugins.go#OfficialMarketplace
+
+``````
+func OfficialMarketplace() Marketplace {
+	return Marketplace{IndexURL: OfficialCatalogueURL, PublicKey: OfficialCataloguePublicKey}
+}
+``````
+
+## Source: internal/config/plugins.go#Plugins.MarketplaceList
+
+``````
+func (p Plugins) MarketplaceList() []Marketplace {
+	if p.Marketplaces != nil {
+		return p.Marketplaces
+	}
+	indexURL, key := p.Catalogue()
+	return []Marketplace{{IndexURL: indexURL, PublicKey: key}}
+}
+``````
+
+## Source: internal/config/plugins.go#ParseMarketplace
+
+``````
+// ParseMarketplace accepts a link with a key fragment or a URL and key.
+func ParseMarketplace(link, key string) (Marketplace, error) {
+	u, err := url.Parse(strings.TrimSpace(link))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "https" && u.Scheme != "http") ||
+		u.User != nil || path.Base(u.Path) != "index.json" {
+		return Marketplace{}, errors.New("Enter a marketplace link that ends in index.json.")
+	}
+	key = strings.TrimSpace(key)
+	if u.Fragment != "" {
+		fragmentKey, ok := strings.CutPrefix(u.Fragment, "key=")
+		if !ok || key != "" {
+			return Marketplace{}, errors.New("Enter the signing key in the link or in the signing key field.")
+		}
+		key = fragmentKey
+		u.Fragment, u.RawFragment = "", ""
+	}
+	indexURL := u.String()
+	officialURL := indexURL == OfficialCatalogueURL
+	if officialURL && key == "" {
+		return OfficialMarketplace(), nil
+	}
+	canonical, err := MarketplacePublicKey(key)
+	if err != nil {
+		return Marketplace{}, err
+	}
+	if officialURL != (canonical == OfficialCataloguePublicKey) {
+		return Marketplace{}, errors.New("The official signing key only works with the official marketplace.")
+	}
+	return Marketplace{IndexURL: indexURL, PublicKey: canonical}, nil
+}
+``````
+
+## Source: internal/config/plugins.go#MarketplacePublicKey
+
+``````
+func MarketplacePublicKey(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if b, err := hex.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+		return base64.StdEncoding.EncodeToString(b), nil
+	}
+	for _, encoding := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
+		if b, err := encoding.DecodeString(raw); err == nil && len(b) == ed25519.PublicKeySize {
+			return base64.StdEncoding.EncodeToString(b), nil
+		}
+	}
+	return "", errors.New("Enter a valid marketplace signing key.")
+}
+``````
+
+## Source: internal/config/plugins.go#NormalizeMarketplaces
+
+``````
+func NormalizeMarketplaces(list []Marketplace) ([]Marketplace, error) {
+	out := make([]Marketplace, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, entry := range list {
+		market, err := ParseMarketplace(entry.IndexURL, entry.PublicKey)
+		if err != nil {
+			return nil, err
+		}
+		if seen[market.IndexURL] {
+			return nil, errors.New("This marketplace is already in the list.")
+		}
+		seen[market.IndexURL] = true
+		out = append(out, market)
+	}
+	return out, nil
 }
 ``````
 
@@ -4833,9 +5098,10 @@ type SourceQuery struct {
 	Query string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names.
 	// When set with an empty Query, indexer_search requests recent releases.
-	Category    string `json:"category,omitempty"`
-	MediaKind   string `json:"mediaKind,omitempty"`
-	CategoryKey string `json:"-"`
+	Category      string `json:"category,omitempty"`
+	MediaKind     string `json:"mediaKind,omitempty"`
+	CategoryKey   string `json:"-"`
+	SourceLibrary string `json:"-"`
 	// Lookup, on an indexer_search with a Category, adds a typed lookup
 	// (e.g. {type: "album", fields: {artist, title}}) for plugin sources that
 	// declared it. Every other indexer searches Query alone.
@@ -5013,6 +5279,9 @@ type IndexerSearchStatus struct {
 	// SourcePartial is set on an answered entry whose source said its answer
 	// is partial ("incomplete": true). Host-side only, never sent to plugins.
 	SourcePartial bool `json:"-"`
+	// NonTorrentOnly reports a nonempty answer containing only HTTP or Usenet rows.
+	// Set before filtering and deduplication so it describes the source itself.
+	NonTorrentOnly bool `json:"-"`
 	// TorrentSource marks a source capable of returning torrent or debrid releases.
 	// Host-side only, populated in the enabled source directory.
 	TorrentSource bool `json:"-"`
@@ -7296,7 +7565,7 @@ func (r *ExpandJobRunner) call(ctx context.Context, req Request) (Response, erro
 	done := make(chan result, 1)
 	go func() {
 		runtime.LockOSThread()
-		lowerJobPriority()
+		hoststat.LowerWorkerPriority()
 		response, err := r.m.Call(WithBackgroundCall(ctx), r.pluginID, req)
 		done <- result{response, err}
 	}()
@@ -7948,7 +8217,7 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			finished := make(chan result)
 			go func() {
 				runtime.LockOSThread()
-				lowerJobPriority()
+				hoststat.LowerWorkerPriority()
 				response, err := m.Call(callCtx, pluginID, req)
 				finished <- result{response, err}
 			}()
@@ -8427,6 +8696,7 @@ var ReservedCapabilities = map[Capability]bool{
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `adult` | `bool` | may be omitted (see validation for conditions) |  |
 | `id` | `string` | emitted (validation may require a value) |  |
 | `version` | `string` | emitted (validation may require a value) |  |
 | `minEther` | `string` | may be omitted (see validation for conditions) |  |
@@ -8452,6 +8722,7 @@ var ReservedCapabilities = map[Capability]bool{
 // add-on. Every Stremio rule (resources, ids, catalogs, extras) is the
 // library's, reached through Stremio().
 type Manifest struct {
+	Adult         bool                  `json:"adult,omitempty"`
 	ID            string                `json:"id"`
 	Version       string                `json:"version"`
 	MinEther      string                `json:"minEther,omitempty"`
@@ -8468,7 +8739,17 @@ type Manifest struct {
 	Ether         *EtherBlock           `json:"ether,omitempty"`
 	// rolesOff are capabilities the owner switched off on the installed
 	// record (Record.RolesOff); EffectiveEther leaves them out.
-	rolesOff []Capability
+	rolesOff    []Capability
+	sourceScope string
+}
+``````
+
+## Source: internal/plugins/contract.go#Manifest.MarketplaceAdult
+
+``````
+// MarketplaceAdult also recognizes the existing Stremio manifest flag.
+func (m Manifest) MarketplaceAdult() bool {
+	return m.Adult || m.BehaviorHints.Adult
 }
 ``````
 
@@ -9040,6 +9321,7 @@ type PosterBadgeSetMeta struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `scope` | `string` | may be omitted (see validation for conditions) | Scope controls where Ether offers this source. Empty means shared. |
 | `class` | `string` | emitted (validation may require a value) | debrid\|usenet\|indexer\|direct |
 | `abilities` | `[]string` | may be omitted (see validation for conditions) |  |
 | `limits` | `json.RawMessage` | may be omitted (see validation for conditions) |  |
@@ -9053,6 +9335,8 @@ type PosterBadgeSetMeta struct {
 ``````
 // SourceMeta is mandatory for stream_source.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string          `json:"scope,omitempty"`
 	Class     string          `json:"class"` // debrid|usenet|indexer|direct
 	Abilities []string        `json:"abilities,omitempty"`
 	Limits    json.RawMessage `json:"limits,omitempty"`
@@ -9112,6 +9396,7 @@ type FileCoverageResponse struct {
 |---|---|---|---|
 | `categories` | `[]int` | emitted (validation may require a value) |  |
 | `lookups` | `[]string` | may be omitted (see validation for conditions) |  |
+| `background` | `bool` | may be omitted (see validation for conditions) | Background allows live category searches during unattended work. |
 
 
 ## Source: internal/plugins/contract.go#SourceSearchMeta
@@ -9125,6 +9410,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background allows live category searches during unattended work.
+	Background bool `json:"background,omitempty"`
 }
 ``````
 
@@ -10959,17 +11246,19 @@ type SetupStep struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
-| `start` | `string` | emitted (validation may require a value) | POST returns a SetupPairingChallenge. |
-| `poll` | `string` | emitted (validation may require a value) | POST returns a SetupPairingResult. |
+| `adapter` | `string` | may be omitted (see validation for conditions) | Key of this plugin's frontend adapter with pairingPaths. |
+| `start` | `string` | may be omitted (see validation for conditions) | POST returns a SetupPairingChallenge. |
+| `poll` | `string` | may be omitted (see validation for conditions) | POST returns a SetupPairingResult. |
 
 
 ## Source: internal/plugins/contract.go#SetupPairing
 
 ``````
-// SetupPairing declares the two plugin routes for a device pairing step.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"` // POST returns a SetupPairingChallenge.
-	Poll  string `json:"poll"`  // POST returns a SetupPairingResult.
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 ``````
 
@@ -11005,6 +11294,8 @@ type Request struct {
 	Query    map[string]string `json:"query,omitempty"`
 	// SearchPurpose is Ether-owned metadata for hosted source searches.
 	SearchPurpose string `json:"-"`
+	// SourceConsumer marks a remote call that needs an authenticated source callback.
+	SourceConsumer bool `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's
@@ -12056,15 +12347,16 @@ type ClientCaps struct {
 ``````
 // CatalogueArtifact is a resolved version from the signed plugin catalogue (WS12).
 type CatalogueArtifact struct {
-	MinEther     string
-	ID           string
-	Version      string
-	URL          string
-	SHA256       string
-	Icon         string
-	Kind         Kind
-	Permissions  Permissions
-	Capabilities []Capability
+	MarketplaceID string
+	MinEther      string
+	ID            string
+	Version       string
+	URL           string
+	SHA256        string
+	Icon          string
+	Kind          Kind
+	Permissions   Permissions
+	Capabilities  []Capability
 }
 ``````
 
@@ -12551,8 +12843,8 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 	}
 	if m.deps.Tools != nil {
 		var ts []tools.Tool
-		if r.Enabled && r.Manifest.Ether != nil {
-			for _, tl := range r.Manifest.Ether.Contributes.Tools {
+		if r.Enabled {
+			for _, tl := range r.Manifest.EffectiveEther().Contributes.Tools {
 				ts = append(ts, m.pluginTool(r, tl))
 			}
 		}
@@ -15446,13 +15738,24 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 	if err != nil {
 		return ctx, false, err
 	}
-	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		m.CheckIndexerNetwork(u.Hostname()) != nil {
+	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ctx, false, ErrPermissionDenied
 	}
-	blocked := &liveStreamNetworkError{Host: u.Hostname()}
-	if g.revoked("network") {
-		h.noteDenied(ctx, "network")
+	// A DNS root dot does not change the public hostname covered by a
+	// declaration. Keep the original URL for dialing and for private grants.
+	declaredURL := *u
+	hostname := strings.TrimSuffix(u.Hostname(), ".")
+	if hostname != u.Hostname() {
+		if _, ok := safefetch.NormalizeTrustedHost(hostname); !ok {
+			return ctx, false, ErrPermissionDenied
+		}
+		declaredURL.Host = hostname
+		if port := u.Port(); port != "" {
+			declaredURL.Host = net.JoinHostPort(hostname, port)
+		}
+	}
+	blocked := &liveStreamNetworkError{Host: urlHostPortDisplay(&declaredURL)}
+	if g.revoked("network") || m.CheckIndexerNetwork(hostname) != nil {
 		return ctx, false, blocked
 	}
 	ctx = safefetch.WithoutMediaURLPolicy(ctx)
@@ -15468,20 +15771,20 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		return ctx, true, nil
 	}
 	operator := DeclaresOperatorHosts(r.Manifest)
-	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) || g.allowsLocalURL(u) ||
+	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, &declaredURL) || g.allowsLocalURL(u) ||
 		(operator && g.allowsOperatorURL(u)) {
 		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
 	}
 	if u.Scheme == "https" && allowCDN != nil && allowCDN() {
 		return safefetch.WithTrustedHosts(ctx, nil), true, nil
 	}
+	// The stream response carries the denial. Keep the host suggestions in
+	// memory without updating plugin health from a playback fetch.
 	switch {
 	case operator:
 		m.noteBlockedOperatorHost(ctx, pluginID, urlHostPortDisplay(u))
 	case IsLocalNetworkHost(u.Hostname()):
 		m.noteBlockedLocalHost(ctx, pluginID, urlHostPortDisplay(u))
-	default:
-		h.noteDenied(ctx, "network")
 	}
 	return ctx, false, blocked
 }
@@ -15576,6 +15879,9 @@ type fetchOptions struct {
 	applyHostLimit          bool
 	client                  *http.Client
 	redirectHeaderOrigin    *url.URL
+	// Host-generated If-Range belongs to the resource that supplied it.
+	rangeValidator string
+	rangeSource    string
 }
 ``````
 
@@ -15729,6 +16035,15 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	for k, v := range req.Headers {
 		hr.Header.Set(k, v)
 	}
+	applyRangeValidator := func(target *http.Request) {
+		if opts.rangeValidator == "" {
+			return
+		}
+		target.Header.Del("If-Range")
+		if fetchCacheURLSource(target.URL) == opts.rangeSource {
+			target.Header.Set("If-Range", opts.rangeValidator)
+		}
+	}
 	// Recheck the current grant before every redirect, as well as the SSRF
 	// guard's own redirect policy. A redirect is another network request.
 	// Credentials and caller-supplied headers follow redirects only within the
@@ -15780,6 +16095,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		// headers using the original origin. Keep the wire headers intact.
 		redirectHeaders.Apply(hr.Clone(ctx))
 	}
+	applyRangeValidator(hr)
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
@@ -15810,6 +16126,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 			return err
 		}
 		redirectHeaders.Apply(next)
+		applyRangeValidator(next)
 		current, grants, err := h.record(next.Context())
 		if err != nil {
 			return err
@@ -17096,7 +17413,7 @@ func (m *Manager) AISearchGranted(ctx context.Context, pluginID string) bool {
 	if m == nil || m.store == nil || pluginID == "" {
 		return false
 	}
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil || !r.Enabled {
 		return false
 	}
@@ -18852,6 +19169,7 @@ type ArchiveReadResult struct {
 |---|---|---|---|
 | `libraryKey` | `string` | emitted (validation may require a value) |  |
 | `name` | `string` | emitted (validation may require a value) |  |
+| `member` | `string` | may be omitted (see validation for conditions) |  |
 | `resume` | `bool` | may be omitted (see validation for conditions) | Resume continues a partial cached download with Range: bytes=<cached>- when the server supports ranges and ETag / Last-Modified validators match. |
 | `connections` | `int` | may be omitted (see validation for conditions) | Connections requests 1 to 6 parallel ranges in jobs and background calls. Defaults to 1 and shares the host's per-origin limit of 6. |
 
@@ -18863,6 +19181,7 @@ type FetchCacheRequest struct {
 	FetchRequest
 	LibraryKey string `json:"libraryKey"`
 	Name       string `json:"name"`
+	Member     string `json:"member,omitempty"`
 	// Resume continues a partial cached download with Range: bytes=<cached>-
 	// when the server supports ranges and ETag / Last-Modified validators match.
 	Resume bool `json:"resume,omitempty"`
@@ -19229,12 +19548,25 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 	fetchCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	fetchLimit := h.DataLimits(ctx).FetchBytes
+	limits := h.DataLimits(ctx)
+	fetchLimit := limits.FetchBytes
 	cacheQuota := h.m.kindBackends().libraryLimit(h.plugin, req.LibraryKey, decl.Cache)
-	maxBytes := min(fetchLimit, cacheQuota)
 
 	connections := h.fetchCacheConnections(ctx, req)
+	if req.Member != "" {
+		if !h.allowsLongFetchToCache(ctx) {
+			return FetchCacheResult{}, fmt.Errorf("%w: ZIP member downloads require a job or background call", ErrPermissionDenied)
+		}
+		if fetchCacheHeader(req.Headers, "Range") != "" || fetchCacheHeader(req.Headers, "If-Range") != "" {
+			return FetchCacheResult{}, fmt.Errorf("plugins: a ZIP member download manages its own byte ranges")
+		}
+		result, err := h.fetchCacheZIPMember(fetchCtx, req, limits, cacheQuota, connections)
+		return result, wrapFetchCacheError(fetchCtx, req.URL, err)
+	}
 	if req.Resume || connections > 1 {
+		if rawRange := fetchCacheHeader(req.Headers, "Range"); rawRange != "" {
+			return h.fetchCacheExplicitRange(fetchCtx, req, rawRange, connections, fetchLimit, cacheQuota)
+		}
 		if openPartial := h.m.kindBackends().CachePartial; openPartial != nil {
 			return h.httpFetchToCacheResumable(ctx, fetchCtx, req, connections, fetchLimit, cacheQuota, openPartial)
 		}
@@ -19245,6 +19577,15 @@ func (h *host) HTTPFetchToCache(ctx context.Context, req FetchCacheRequest) (Fet
 		return FetchCacheResult{}, err
 	}
 	defer resp.Body.Close()
+	return h.storeFetchCacheResponse(fetchCtx, req, resp, fetchLimit, cacheQuota)
+}
+``````
+
+## Source: internal/plugins/host_data.go#*host.storeFetchCacheResponse
+
+``````
+func (h *host) storeFetchCacheResponse(fetchCtx context.Context, req FetchCacheRequest, resp *http.Response, fetchLimit, cacheQuota int64) (FetchCacheResult, error) {
+	maxBytes := min(fetchLimit, cacheQuota)
 	if !fetchCacheBodyStatus(resp.StatusCode) {
 		return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache HTTP %d", resp.StatusCode)
 	}
@@ -19466,12 +19807,6 @@ func (h *host) httpFetchToCacheResumable(
 	fetchLimit, cacheQuota int64,
 	openPartial func(ctx context.Context, pluginID, libraryKey, key string) (*blobcache.Partial, error),
 ) (FetchCacheResult, error) {
-	for k := range req.Headers {
-		if strings.EqualFold(k, "Range") {
-			return FetchCacheResult{}, fmt.Errorf("plugins: fetchToCache resume cannot be combined with an explicit Range header")
-		}
-	}
-
 	maxBytes := min(fetchLimit, cacheQuota)
 	partialKey := req.URL + "\x00" + req.Name
 	if !req.Resume {
@@ -19605,7 +19940,7 @@ func (h *host) httpFetchToCacheResumable(
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, err
 			}
-			if err := partial.Reserve(span.total); err != nil {
+			if err := partial.Reserve(fetchCtx, span.total); err != nil {
 				_ = resp.Body.Close()
 				if errors.Is(err, blobcache.ErrTooLarge) && !errors.Is(err, blobcache.ErrQuotaFull) {
 					_ = partial.Discard()
@@ -19615,7 +19950,7 @@ func (h *host) httpFetchToCacheResumable(
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 
-			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial, resp.Body, span.end-cached, buf)
+			transferred, copyErr := copyFetchCacheRange(fetchCtx, partial.Writer(fetchCtx), resp.Body, span.end-cached, buf)
 			totalTransferred += transferred
 			_ = resp.Body.Close()
 			if copyErr != nil {
@@ -19691,14 +20026,14 @@ func (h *host) httpFetchToCacheResumable(
 			return FetchCacheResult{}, err
 		}
 		if expectedTotal > 0 {
-			if err := partial.Reserve(expectedTotal); err != nil {
+			if err := partial.Reserve(fetchCtx, expectedTotal); err != nil {
 				_ = resp.Body.Close()
 				return FetchCacheResult{}, wrapFetchCacheError(fetchCtx, req.URL, err)
 			}
 		}
 
 		reader := &boundedDataReader{ctx: fetchCtx, r: resp.Body, left: maxBytes}
-		_, copyErr := io.CopyBuffer(partial, reader, buf)
+		_, copyErr := io.CopyBuffer(partial.Writer(fetchCtx), reader, buf)
 		totalTransferred += reader.size
 		_ = resp.Body.Close()
 		if copyErr != nil {
@@ -20033,8 +20368,6 @@ func (r *zipDirectoryReader) ReadAt(p []byte, off int64) (int, error) {
 
 ``````
 func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (*zip.Reader, error) {
-	directoryCap := archiveDirectoryCap(limits)
-
 	size, err := rc.Seek(0, io.SeekEnd)
 	if err != nil {
 		return nil, err
@@ -20042,14 +20375,28 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 	if size < 22 || size > limits.FetchBytes {
 		return nil, fmt.Errorf("plugins: ZIP size outside limit")
 	}
-	tailSize := min(size, int64(65557))
+	reader := &zipDirectoryReader{source: ra}
+	z, err := parseDataZIPDirectory(reader, limits, size, min(size, 65557))
+	if err != nil {
+		return nil, err
+	}
+	return z, validateDataZIPMembers(z, size, limits)
+}
+``````
+
+## Source: internal/plugins/host_data.go#parseDataZIPDirectory
+
+``````
+// parseDataZIPDirectory reads only the end records and central directory.
+// The source stays available to zip.File for later local-header reads.
+func parseDataZIPDirectory(reader *zipDirectoryReader, limits RuntimeLimits, size, tailSize int64) (*zip.Reader, error) {
+	directoryCap := archiveDirectoryCap(limits)
 	tail := make([]byte, tailSize)
-	if _, err := ra.ReadAt(tail, size-tailSize); err != nil {
+	if _, err := reader.source.ReadAt(tail, size-tailSize); err != nil {
 		return nil, err
 	}
 	// Inspect classic/ZIP64 EOCD before zip.NewReader allocates the directory.
 	// Split archives are refused; counts and bytes use owner ceilings.
-	reader := &zipDirectoryReader{source: ra}
 	var comment string
 	for i := len(tail) - 22; i >= 0; i-- {
 		if binary.LittleEndian.Uint32(tail[i:]) != 0x06054b50 || i+22+int(binary.LittleEndian.Uint16(tail[i+20:])) != len(tail) {
@@ -20064,12 +20411,14 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		if binary.LittleEndian.Uint16(e[4:]) != 0 || binary.LittleEndian.Uint16(e[6:]) != 0 || uint64(binary.LittleEndian.Uint16(e[8:])) != count {
 			return nil, fmt.Errorf("plugins: split ZIP archives are unsupported")
 		}
-		if count == 65535 || directory == 0xffffffff || offset == 0xffffffff {
+		// Some writers include ZIP64 records even when the classic
+		// fields fit. The gap before EOCD can only contain those records.
+		if count == 65535 || directory == 0xffffffff || offset == 0xffffffff || offset+directory < uint64(directoryEnd) {
 			locator := make([]byte, 20)
 			if directoryEnd < 20 {
 				return nil, fmt.Errorf("plugins: invalid ZIP64 locator")
 			}
-			if _, err := ra.ReadAt(locator, directoryEnd-20); err != nil {
+			if _, err := reader.source.ReadAt(locator, directoryEnd-20); err != nil {
 				return nil, err
 			}
 			if binary.LittleEndian.Uint32(locator) != 0x07064b50 || binary.LittleEndian.Uint32(locator[4:]) != 0 || binary.LittleEndian.Uint32(locator[16:]) != 1 {
@@ -20080,7 +20429,7 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 				return nil, fmt.Errorf("plugins: invalid ZIP64 directory offset")
 			}
 			record := make([]byte, 56)
-			if _, err := ra.ReadAt(record, int64(recordAt)); err != nil {
+			if _, err := reader.source.ReadAt(record, int64(recordAt)); err != nil {
 				return nil, err
 			}
 			recordLength := binary.LittleEndian.Uint64(record[4:])
@@ -20099,7 +20448,7 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 			return nil, fmt.Errorf("plugins: ZIP directory exceeds owner limits or has unsupported layout")
 		}
 		raw := make([]byte, int(directory), int(directory)+len(zip64End)+22)
-		if _, err := ra.ReadAt(raw, int64(offset)); err != nil {
+		if _, err := reader.source.ReadAt(raw, int64(offset)); err != nil {
 			return nil, err
 		}
 		pos := 0
@@ -20122,6 +20471,11 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 		raw = append(raw, zip64End...)
 		raw = append(raw, e[:20]...)
 		raw = append(raw, 0, 0)
+		if len(zip64End) != 0 {
+			// Tell archive/zip to consult the ZIP64 end records even
+			// when the original classic values were not sentinels.
+			binary.LittleEndian.PutUint16(raw[len(raw)-12:], 0xffff)
+		}
 		reader.directory, reader.offset = raw, int64(offset)
 		break
 	}
@@ -20139,28 +20493,37 @@ func parseDataZIP(rc io.ReadSeeker, ra *archiveIOBudget, limits RuntimeLimits) (
 	if len(z.File) > limits.ArchiveMembers {
 		return nil, fmt.Errorf("plugins: ZIP has too many members")
 	}
+	return z, nil
+}
+``````
+
+## Source: internal/plugins/host_data.go#validateDataZIPMembers
+
+``````
+func validateDataZIPMembers(z *zip.Reader, size int64, limits RuntimeLimits) error {
+	directoryCap := archiveDirectoryCap(limits)
 	var total uint64
 	names := 0
 	for _, f := range z.File {
 		names += len(f.Name)
 		if int64(names) > directoryCap {
-			return nil, fmt.Errorf("plugins: ZIP member names exceed directory grant")
+			return fmt.Errorf("plugins: ZIP member names exceed directory grant")
 		}
 		if !f.FileInfo().IsDir() && !f.Mode().IsRegular() {
-			return nil, fmt.Errorf("plugins: unsupported ZIP member type")
+			return fmt.Errorf("plugins: unsupported ZIP member type")
 		}
 		if f.Flags&1 != 0 || (f.Method != zip.Store && f.Method != zip.Deflate) {
-			return nil, fmt.Errorf("plugins: encrypted or unsupported ZIP member")
+			return fmt.Errorf("plugins: encrypted or unsupported ZIP member")
 		}
 		if f.CompressedSize64 > uint64(size) || f.UncompressedSize64 > uint64(limits.ArchiveMemberBytes) || (f.UncompressedSize64 > 0 && (f.CompressedSize64 == 0 || (f.CompressedSize64 <= ^uint64(0)/maxArchiveRatio && f.UncompressedSize64 > f.CompressedSize64*maxArchiveRatio))) {
-			return nil, fmt.Errorf("plugins: ZIP member exceeds size or compression-ratio limit")
+			return fmt.Errorf("plugins: ZIP member exceeds size or compression-ratio limit")
 		}
 		if f.UncompressedSize64 > uint64(limits.ArchiveExpandedBytes)-total {
-			return nil, fmt.Errorf("plugins: ZIP expanded size exceeds limit")
+			return fmt.Errorf("plugins: ZIP expanded size exceeds limit")
 		}
 		total += f.UncompressedSize64
 	}
-	return z, nil
+	return nil
 }
 ``````
 
@@ -20238,6 +20601,7 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect"`
 			LibraryKey            string            `json:"libraryKey"`
 			Name                  string            `json:"name"`
+			Member                string            `json:"member"`
 			Resume                bool              `json:"resume"`
 			Connections           int               `json:"connections"`
 		}
@@ -20266,6 +20630,7 @@ func CallDataHost(ctx context.Context, h Host, name string, raw json.RawMessage)
 			},
 			LibraryKey:  req.LibraryKey,
 			Name:        req.Name,
+			Member:      req.Member,
 			Resume:      req.Resume,
 			Connections: req.Connections,
 		})
@@ -23115,9 +23480,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	}
 	man := r.Manifest
 	man.Ether = man.EffectiveEther()
-	if !man.HasCapability(CapKindResolver) {
-		h.noteDenied(ctx, string(CapKindResolver))
-		return core.SourceResolveResult{}, fmt.Errorf("%w: %s", ErrPermissionDenied, CapKindResolver)
+	if !man.HasCapability(CapKindResolver) && !man.HasCapability(CapStreamSource) {
+		h.noteDenied(ctx, "sources")
+		return core.SourceResolveResult{}, fmt.Errorf("%w: sources", ErrPermissionDenied)
 	}
 	if q.TimeoutMS < 0 && (q.Kind == "indexer_search" || q.Kind == "release_files" || q.Kind == "usenet_check") {
 		return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
@@ -23128,6 +23493,15 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 	need := "search"
 	switch q.Kind {
 	case "indexer_search":
+		path, _, _ := strings.Cut(callPathFromContext(ctx), "?")
+		if SourceCallbackPath(path) {
+			return core.SourceResolveResult{}, ErrPermissionDenied
+		}
+		// A remote package that provides and consumes sources must attach
+		// its active call token, so its source callback cannot re-enter search.
+		if man.RuntimeKind() == "remote" && man.HasCapability(CapStreamSource) && path == "" {
+			return core.SourceResolveResult{}, ErrPermissionDenied
+		}
 		if q.MediaKind != "" {
 			i := slices.IndexFunc(man.Ether.Contributes.MediaKinds, func(k MediaKindMeta) bool { return k.Key == q.MediaKind })
 			if i < 0 || len(man.Ether.Contributes.MediaKinds[i].SearchCategories) == 0 || q.Category != "" {
@@ -23140,6 +23514,9 @@ func (h *host) ResolveSourcesWithResult(ctx context.Context, q core.SourceQuery)
 			}
 			q.Category = strings.Join(categories, ",")
 			q.CategoryKey = r.ID + ":" + q.MediaKind
+			if man.Ether.Contributes.MediaKinds[i].HasLibrary() {
+				q.SourceLibrary = r.ID
+			}
 		}
 		if strings.TrimSpace(q.Query) == "" && strings.TrimSpace(q.Category) == "" {
 			return core.SourceResolveResult{}, &ValidationError{Fields: []FieldError{{
@@ -25626,6 +26003,7 @@ func HostedRuntimeFactory(eng *wasm.Engine) RuntimeFactory {
 		host := hostBridge{h: inst.Host}
 		lim := HotLimits(inst.Manifest)
 		lim.Stremio = inst.Manifest.SpeaksStremio()
+		lim.IsolateSourceSearch = inst.Manifest.Ether.Kind == KindContent && inst.Manifest.SourceSearch() != nil
 		if inst.RuntimeLimits != nil {
 			l := inst.RuntimeLimits
 			lim.MemoryBytes = l.MemoryBytes
@@ -26760,6 +27138,10 @@ func Check(ctx context.Context, pkg *Package) (rep Report) {
 
 	stringsByLocale := checkPackageFiles(ctx, &rep, man, pkg.Files)
 	checkMediaKinds(&rep, man)
+	if search := man.SourceSearch(); search != nil && !search.Background {
+		rep.addWarn("source-search", "ether.contributes.source.search.background",
+			"Set this to true to allow scheduled and warm-up searches if your source has no search quota or manages its own.")
+	}
 
 	// 5. Runtime checks (hosted WASM/JS/TS or remote with local entry).
 	if man.Ether.Runtime.Kind == "hosted" {
@@ -31432,7 +31814,7 @@ func LintCopy(s string, max int) string {
 ``````
 // capabilityKinds is the SPEC §5.1.3 table. A nil set means any kind.
 var capabilityKinds = map[Capability]map[Kind]bool{
-	CapStreamSource:    {KindSource: true},
+	CapStreamSource:    {KindSource: true, KindContent: true},
 	CapOnAirContent:    {KindExtension: true},
 	CapLiveTVPack:      {KindExtension: true},
 	CapDebridProvider:  {KindSource: true},
@@ -31683,8 +32065,8 @@ func (m Manifest) Validate() error {
 		}
 	}
 	validatePermissions(e.Permissions, add)
-	if normLevel(e.Permissions.Sources) != "none" && !m.HasCapability(CapKindResolver) {
-		add("ether.permissions.sources", "needs the kind_resolver capability")
+	if normLevel(e.Permissions.Sources) != "none" && !m.HasCapability(CapKindResolver) && !m.HasCapability(CapStreamSource) {
+		add("ether.permissions.sources", "needs kind_resolver or stream_source")
 	}
 	validateSettings(e.Settings, add)
 	if search := e.Search; search != nil {
@@ -32198,6 +32580,13 @@ func validateContributes(m Manifest, add func(string, string)) {
 			add("ether.contributes.source", "is required for stream_source")
 		} else if !map[string]bool{"debrid": true, "usenet": true, "indexer": true, "direct": true}[c.Source.Class] {
 			add("ether.contributes.source.class", "must be debrid, usenet, indexer or direct")
+		}
+	}
+	if c.Source != nil && c.Source.Scope != "" {
+		if !m.HasCapability(CapStreamSource) {
+			add("ether.contributes.source.scope", "needs the stream_source capability")
+		} else if c.Source.Scope != "shared" && (c.Source.Scope != "own" || !m.AllowsOwnSource()) {
+			add("ether.contributes.source.scope", "use shared, or own for a content plugin with a library and source search")
 		}
 	}
 	if c.Source != nil && c.Source.Search != nil {
@@ -35031,6 +35420,15 @@ func isSourceCallerBoundRoute(path string) bool {
 }
 ``````
 
+## Source: internal/plugins/pending.go#SourceCallbackPath
+
+``````
+// SourceCallbackPath identifies a source route that must not re-enter indexer search.
+func SourceCallbackPath(path string) bool {
+	return isSourceCallerBoundRoute(path) || strings.HasPrefix(path, "/stream/")
+}
+``````
+
 ## Source: internal/plugins/pending.go#isPendingResolverRoute
 
 ``````
@@ -36908,7 +37306,7 @@ func (h *host) HTTPHash(ctx context.Context, req HashRequest) (HashResult, error
 		}
 		// Waiting plugins consume a goroutine, never a dedicated OS thread.
 		runtime.LockOSThread()
-		lowerJobPriority()
+		hoststat.LowerWorkerPriority()
 		w.err = h.computeRemoteHash(workCtx, workerReq, key, e)
 		w.ended = m.now()
 		close(w.done)
@@ -37198,7 +37596,7 @@ func (m *Manager) MaxPluginItems(id string) int {
 	}
 	c := m.runtimeCeilings(id)
 	if m.store != nil && id != "" {
-		if rec, err := m.store.record(context.Background(), id); err == nil {
+		if rec, err := m.store.cachedRecord(context.Background(), id); err == nil {
 			return m.grantedMaxItems(rec.Manifest, c)
 		}
 	}
@@ -37464,7 +37862,7 @@ func withCallRecord(ctx context.Context, h Host) context.Context {
 	if !ok {
 		return ctx
 	}
-	rec, err := ph.m.store.record(ctx, ph.plugin)
+	rec, err := ph.m.store.cachedRecord(ctx, ph.plugin)
 	if err != nil {
 		return ctx
 	}
@@ -37479,7 +37877,7 @@ func (h *host) callRecord(ctx context.Context) (Record, error) {
 	if cached, ok := ctx.Value(callRecordKey{}).(cachedCallRecord); ok && cached.m == h.m && cached.plugin == h.plugin {
 		return cached.rec, nil
 	}
-	return h.m.store.record(ctx, h.plugin)
+	return h.m.store.cachedRecord(ctx, h.plugin)
 }
 ``````
 
@@ -37769,11 +38167,22 @@ func validateSetup(e *EtherBlock, add func(string, string), label func(string, s
 			add(base+".appToken", "must name a frontend adapter that uses an app sign-in")
 		}
 		if s.Pairing != nil {
-			if !validSetupPairingRoute(s.Key, s.Pairing.Start) {
-				add(base+".pairing.start", "must be a route under /ether/v1/setup/<step>/")
-			}
-			if !validSetupPairingRoute(s.Key, s.Pairing.Poll) || s.Pairing.Poll == s.Pairing.Start {
-				add(base+".pairing.poll", "must be a different route under /ether/v1/setup/<step>/")
+			if s.Pairing.Adapter != "" {
+				if s.Pairing.Start != "" || s.Pairing.Poll != "" {
+					add(base+".pairing", "choose an adapter or plugin pairing routes")
+				}
+				if !slices.ContainsFunc(e.Contributes.FrontendAdapters, func(adapter FrontendAdapterMeta) bool {
+					return adapter.Key == s.Pairing.Adapter && adapter.SupportsPairing()
+				}) {
+					add(base+".pairing.adapter", "must name this plugin's frontend adapter with pairingPaths")
+				}
+			} else {
+				if !validSetupPairingRoute(s.Key, s.Pairing.Start) {
+					add(base+".pairing.start", "must be a route under /ether/v1/setup/<step>/")
+				}
+				if !validSetupPairingRoute(s.Key, s.Pairing.Poll) || s.Pairing.Poll == s.Pairing.Start {
+					add(base+".pairing.poll", "must be a different route under /ether/v1/setup/<step>/")
+				}
 			}
 			if s.Test != "" || s.WaitFor || s.Action != "" || s.Grant != "" || s.AppToken != "" || s.Link != "" {
 				add(base+".pairing", "cannot be combined with a test, waitFor, action, grant, appToken, or link")
@@ -37909,24 +38318,60 @@ func (m *Manager) SetupBlockers(ctx context.Context, pluginID string) ([]string,
 	if e == nil || e.Contributes.Setup == nil {
 		return nil, nil
 	}
-	state, err := m.SetupState(ctx, pluginID)
+	byStep, err := m.store.setupStatuses(ctx, pluginID)
 	if err != nil {
 		return nil, err
-	}
-	byStep := map[string]SetupStepState{}
-	for _, st := range state {
-		byStep[st.Step] = st
 	}
 	var blocked []string
 	for _, step := range e.Contributes.Setup.Steps {
 		if !step.Required || step.Optional {
 			continue
 		}
-		if st := byStep[step.Key]; st.Status != SetupOK && st.Status != SetupSkipped {
+		if status := byStep[step.Key]; status != SetupOK && status != SetupSkipped {
 			blocked = append(blocked, step.Key)
 		}
 	}
 	return blocked, nil
+}
+``````
+
+## Source: internal/plugins/setup.go#*storage.setupStatuses
+
+``````
+// A publication read may check several kinds and plugins. Share their
+// small setup state in one statement and keep mutation callers on a point read.
+func (s *storage) setupStatuses(ctx context.Context, plugin string) (map[string]string, error) {
+	if !reqmemo.Active(ctx) {
+		states, err := s.setupState(ctx, plugin)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]string, len(states))
+		for _, state := range states {
+			out[state.Step] = state.Status
+		}
+		return out, nil
+	}
+	statuses, err := reqmemo.Snapshot(ctx, fmt.Sprintf("plugin-setup-statuses:%p", s), func() (map[string]map[string]string, error) {
+		rows, err := s.db.QueryContext(ctx, `SELECT plugin,step,status FROM plugins_setup`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make(map[string]map[string]string)
+		for rows.Next() {
+			var plugin, step, status string
+			if err := rows.Scan(&plugin, &step, &status); err != nil {
+				return nil, err
+			}
+			if out[plugin] == nil {
+				out[plugin] = make(map[string]string)
+			}
+			out[plugin][step] = status
+		}
+		return out, rows.Err()
+	})
+	return statuses[plugin], err
 }
 ``````
 
@@ -38285,7 +38730,7 @@ func (m *Manager) setupPairingStep(ctx context.Context, plugin, key string) (Rec
 		return Record{}, SetupStep{}, err
 	}
 	step, ok := setupStepOf(record, key)
-	if !ok || step.Pairing == nil || !record.Enabled || m.store.sealer == nil {
+	if !ok || step.Pairing == nil || step.Pairing.Adapter != "" || !record.Enabled || m.store.sealer == nil {
 		return Record{}, SetupStep{}, fmt.Errorf("%w: device pairing is unavailable", ErrUnavailable)
 	}
 	return record, step, nil
@@ -38407,6 +38852,32 @@ func (m *Manager) callSetupPairing(ctx context.Context, plugin, locale, path str
 		return fmt.Errorf("invalid pairing reply")
 	}
 	return nil
+}
+``````
+
+## Source: internal/plugins/setup_pairing.go#*Manager.CompleteAdapterSetupPairing
+
+``````
+// CompleteAdapterSetupPairing records success only for a live pairing grant
+// on the surface declared by the installed step.
+func (m *Manager) CompleteAdapterSetupPairing(ctx context.Context, plugin, key string, viewerID int64) (bool, error) {
+	record, err := m.Get(ctx, plugin)
+	if err != nil {
+		return false, err
+	}
+	step, ok := setupStepOf(record, key)
+	if !ok || step.Pairing == nil || step.Pairing.Adapter == "" || !record.Enabled {
+		return false, ErrUnavailable
+	}
+	surface := "plugin:" + record.ID + ":" + step.Pairing.Adapter
+	paired, err := identity.HasAdapterPairing(ctx, m.store.db, surface, viewerID, m.store.now())
+	if err != nil || !paired {
+		return false, err
+	}
+	if err := m.recordSetupResult(ctx, record, key, SetupOK, ""); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 ``````
 
@@ -38740,7 +39211,7 @@ func viewspecRenderTool(deps ToolDeps) tools.Tool {
 				if route == "" {
 					return tools.Result{}, tools.Userf("Page %q was not found on plugin %q.", pageKey, pluginID)
 				}
-				resp, err := deps.Manager.Call(ctx, pluginID, plugins.Request{
+				resp, err := deps.Manager.Call(plugins.WithDeferredCallRecords(ctx), pluginID, plugins.Request{
 					PluginID: pluginID,
 					Method:   "GET",
 					Path:     route,
@@ -40633,6 +41104,12 @@ func OptionalCallPath(path string) bool {
 const CacheHintSearchDeadline = 2 * time.Second
 ``````
 
+## Source: internal/plugins/wasm/background.go#sourceSearchDeadline
+
+``````
+const sourceSearchDeadline = 10 * time.Second
+``````
+
 ## Source: internal/plugins/wasm/background.go#IsSourceSearchPath
 
 ``````
@@ -40801,12 +41278,15 @@ func DeadlineFor(path string) time.Duration {
 		// health effect (OptionalCallPath). A search-time ask may take up
 		// to CacheHintSearchDeadline (Request.CacheHintSearch).
 		return 500 * time.Millisecond
-	case strings.HasPrefix(p, "/ether/open"), strings.HasPrefix(p, "/stream/"):
+	case strings.HasPrefix(p, "/ether/open"):
 		return 3 * time.Second
+	case strings.HasPrefix(p, "/stream/"):
+		// Stream lookups can search providers live within the caller's deadline.
+		return sourceSearchDeadline
 	case IsSourceSearchPath(p):
 		// A category search, file listing or NZB retrieval may ask the plugin's tracker
 		// or engine live; the caller's search deadline still bounds it.
-		return 10 * time.Second
+		return sourceSearchDeadline
 	case strings.HasPrefix(p, "/ether/tool"):
 		return 15 * time.Second
 	case strings.HasPrefix(p, "/ether/job"):
@@ -42992,12 +43472,13 @@ func ChargeUnits(ctx context.Context, units int64) error {
 ``````
 // Limits bound one plugin. Zero fields take the defaults in normalize.
 type Limits struct {
-	MemoryBytes uint64        // per instance; default 32 MiB, max wasm32 4 GiB
-	Deadline    time.Duration // per handle call; default 30s
-	UnitBudget  int64         // per handle call; default UnitsForDeadline(Deadline)
-	Stremio     bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
-	Busy        func() bool   // background work yields while playback or host load is high
-	PoolSize    int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
+	MemoryBytes         uint64        // per instance; default 32 MiB, max wasm32 4 GiB
+	Deadline            time.Duration // per handle call; default 30s
+	UnitBudget          int64         // per handle call; default UnitsForDeadline(Deadline)
+	IsolateSourceSearch bool          // Give a library plugin its own source search lane.
+	Stremio             bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
+	Busy                func() bool   // background work yields while playback or host load is high
+	PoolSize            int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
 	// Hot-path budgets. A manifest may lower these, never raise them:
 	// normalize clamps to the defaults below.
 	RankPerCandidate time.Duration // default (and max) 2ms
@@ -44235,6 +44716,8 @@ type Plugin struct {
 	caps             caps
 	svc              *pool
 	keepSvc, keepHot *pool
+	sourceSvc        *pool
+	sourceVersion    uint64 // Owned by the single source search lease.
 	keepSettings     func(context.Context, bool) (Request, error)
 	keepAccept       func(Response) error
 	settingsVersion  atomic.Uint64
@@ -44269,6 +44752,12 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 		p.keepVersion = 0
 		return makeSvc(ctx)
 	})
+	if p.lim.IsolateSourceSearch {
+		p.sourceSvc = newPool(1, func(ctx context.Context) (instance, error) {
+			p.sourceVersion = 0
+			return makeSvc(ctx)
+		})
+	}
 	p.keepHot = newWarmPool(1, makeHot)
 	p.keepHot.retry = keepHotRetry
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
@@ -44304,15 +44793,15 @@ func (p *Plugin) SettingsCommitted() {
 }
 ``````
 
-## Source: internal/plugins/wasm/wasm.go#*Plugin.configureKeep
+## Source: internal/plugins/wasm/wasm.go#*Plugin.configureIsolated
 
 ``````
-func (p *Plugin) configureKeep(ctx context.Context, in instance) error {
+func (p *Plugin) configureIsolated(ctx context.Context, in instance, current *uint64) error {
 	version := p.settingsVersion.Load()
-	if p.keepSettings == nil || version == p.keepVersion {
+	if p.keepSettings == nil || version == *current {
 		return nil
 	}
-	req, err := p.keepSettings(ctx, p.keepVersion > 0)
+	req, err := p.keepSettings(ctx, *current > 0)
 	if err != nil {
 		return err
 	}
@@ -44338,7 +44827,7 @@ func (p *Plugin) configureKeep(ctx context.Context, in instance) error {
 			return err
 		}
 	}
-	p.keepVersion = version
+	*current = version
 	return nil
 }
 ``````
@@ -44453,6 +44942,9 @@ func (p *Plugin) Close() error {
 		p.keepSvc.close()
 		p.keepHot.close()
 	}
+	if p.sourceSvc != nil {
+		p.sourceSvc.close()
+	}
 	if p.svc != nil {
 		p.svc.close()
 	}
@@ -44512,8 +45004,11 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
 	keep := core.KeepWork(ctx)
 	svc := p.svc
+	var configVersion *uint64
 	if keep {
-		svc = p.keepSvc
+		svc, configVersion = p.keepSvc, &p.keepVersion
+	} else if p.sourceSvc != nil && IsSourceSearchPath(req.Path) {
+		svc, configVersion = p.sourceSvc, &p.sourceVersion
 	}
 	start := time.Now()
 	out = Outcome{Status: StatusOK}
@@ -44676,8 +45171,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		}
 		svc.putLease(in, leaseID, healthy)
 	}()
-	if keep {
-		if err := p.configureKeep(callCtx, in); err != nil {
+	if configVersion != nil {
+		if err := p.configureIsolated(callCtx, in, configVersion); err != nil {
 			out.Status = StatusError
 			return Response{}, out, err
 		}
@@ -44724,6 +45219,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 
 | Field | Type | Required in parent | Constraints and defaults |
 |---|---|---|---|
+| `adult` | `boolean` | false | {} |
 | `background` | `string` | false | {} |
 | `catalogs` | `array` | false | {} |
 | `catalogs[].id` | `string` | true | {} |
@@ -45073,9 +45569,10 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.setup.closing` | `string` | false | {"description":"Markdown shown after all steps pass or are skipped. Supports $t: strings.","maxLength":300} |
 | `ether.contributes.setup.intro` | `string` | false | {"description":"Markdown shown before the steps. Supports $t: strings.","maxLength":300} |
 | `ether.contributes.setup.steps` | `array` | true | {"minItems":1} |
-| `ether.contributes.setup.steps[].pairing` | `object` | false | {"additionalProperties":false,"description":"Shows a code and QR code and polls until the device pairs. Both routes belong to this setup step.","required":["start","poll"]} |
-| `ether.contributes.setup.steps[].pairing.poll` | `string` | true | {"pattern":"^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
-| `ether.contributes.setup.steps[].pairing.start` | `string` | true | {"pattern":"^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
+| `ether.contributes.setup.steps[].pairing` | `object` | false | {"additionalProperties":false,"description":"Use Ether pairing for a frontend adapter with pairingPaths, or declare both plugin-issued routes.","oneOf":[{"not":{"anyOf":[{"required":["start"]},{"required":["poll"]}]},"required":["adapter"]},{"not":{"required":["adapter"]},"required":["start","poll"]}]} |
+| `ether.contributes.setup.steps[].pairing.adapter` | `string` | false | {"pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
+| `ether.contributes.setup.steps[].pairing.poll` | `string` | false | {"pattern":"^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
+| `ether.contributes.setup.steps[].pairing.start` | `string` | false | {"pattern":"^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
 | `ether.contributes.slots` | `array` | false | {} |
 | `ether.contributes.slots[].action` | `string` | false | {"pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"} |
 | `ether.contributes.slots[].key` | `string` | true | {} |
@@ -45086,7 +45583,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.contributes.source.abilities` | `array` | false | {} |
 | `ether.contributes.source.class` | `any` | true | {"enum":["debrid","usenet","indexer","direct"]} |
 | `ether.contributes.source.fileCoverage` | `boolean` | false | {"description":"Opt a hosted stream_source with folders read permission in to POST /ether/source/file-coverage. Ether sends {root, paths} with up to 32 slash-relative paths, including directories. Return {covered} with the exact requested paths already matched by the plugin. Ether keeps entries visible if the callback fails."} |
+| `ether.contributes.source.scope` | `any` | false | {"default":"shared","description":"Offer the source to its own library or to shared searches. Own scope requires a content plugin with a source search.","enum":["own","shared"]} |
 | `ether.contributes.source.search` | `object` | false | {"additionalProperties":false,"description":"Opt a stream_source plugin in to category searches (GET /ether/search). Ether routes an indexer_search with a category only to source plugins that declared one of the requested Newznab categories; a top category (3000) covers its subcategories (3010, 3040). Answers use the stream route's shape: lazy releases are listed on GET /ether/files/{id} and opened on GET /ether/open/{id}?file=\u0026fileIndex=; the bytes stream as a Range source on the plugin's permissions.network hosts.","required":["categories"]} |
+| `ether.contributes.source.search.background` | `boolean` | false | {"default":false,"description":"Let Ether send scheduled and warm-up category searches. The plugin's search limits and Ether's request spacing still apply."} |
 | `ether.contributes.source.search.categories` | `array` | true | {"maxItems":16,"minItems":1,"uniqueItems":true} |
 | `ether.contributes.source.search.lookups` | `array` | false | {"description":"Typed lookups the plugin answers (for example album or book); a caller's lookup fields reach the plugin as lookup.\u003cfield\u003e query parameters.","maxItems":8,"uniqueItems":true} |
 | `ether.contributes.source.season` | `boolean` | false | {"description":"Set when the plugin can answer a whole season in one lookup: asked for the stream route of a season's first episode with the season hint and no episode hint, it returns every release of that season, single episodes and packs. The console's Pin a release for every episode then asks it once per season and fills every episode row from that answer instead of asking per episode. Play still asks per episode. Leave it unset when a season lookup returns only packs."} |
@@ -45113,7 +45612,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 | `ether.permissions.media` | `any` | false | {"description":"Probe container metadata ({durationSec, container, width, height, sizeBytes}) for a PlayableSource via media.probe from jobs, actions, background sync, and other non-viewer routes (\"probe\"). Reuses Ether's durable release_probes cache, is rate-limited per plugin, and is bounded at 10 s per probe. Every viewer or client request path is refused.","enum":["none","probe"]} |
 | `ether.permissions.network` | `array` | false | {} |
 | `ether.permissions.secrets` | `array` | false | {} |
-| `ether.permissions.sources` | `any` | false | {"description":"Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver capability.","enum":["none","search","search+check","acquire","acquire+check"]} |
+| `ether.permissions.sources` | `any` | false | {"description":"Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver or stream_source capability.","enum":["none","search","search+check","acquire","acquire+check"]} |
 | `ether.permissions.storage` | `any` | false | {"description":"Keep up to 1 GiB of durable blobs per plugin. Durable blobs are removed by cache.delete or plugin uninstall.","enum":["none","durable"]} |
 | `ether.permissions.tcp` | `object` | false | {"additionalProperties":false,"required":["destinations"]} |
 | `ether.permissions.tcp.caSetting` | `string` | false | {} |
@@ -45163,6 +45662,9 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "A Stremio add-on manifest plus the ether block. This schema mirrors the rules enforced by internal/plugins Manifest.Validate; the Go validator is authoritative.",
   "properties": {
+    "adult": {
+      "type": "boolean"
+    },
     "background": {
       "type": "string"
     },
@@ -47339,8 +47841,16 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                     "properties": {
                       "pairing": {
                         "additionalProperties": false,
-                        "description": "Shows a code and QR code and polls until the device pairs. Both routes belong to this setup step.",
+                        "description": "Use Ether pairing for a frontend adapter with pairingPaths, or declare both plugin-issued routes.",
+                        "oneOf": [
+                          { "required": ["adapter"], "not": { "anyOf": [{ "required": ["start"] }, { "required": ["poll"] }] } },
+                          { "required": ["start", "poll"], "not": { "required": ["adapter"] } }
+                        ],
                         "properties": {
+                          "adapter": {
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+                            "type": "string"
+                          },
                           "poll": {
                             "pattern": "^/ether/v1/setup/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}/[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
                             "type": "string"
@@ -47350,10 +47860,6 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                             "type": "string"
                           }
                         },
-                        "required": [
-                          "start",
-                          "poll"
-                        ],
                         "type": "object"
                       }
                     },
@@ -47454,10 +47960,20 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
                   "type": "boolean"
                 },
                 "limits": true,
+                "scope": {
+                  "description": "Offer the source to its own library or to shared searches. Own scope requires a content plugin with a source search.",
+                  "enum": ["own", "shared"],
+                  "default": "shared"
+                },
                 "search": {
                   "additionalProperties": false,
                   "description": "Opt a stream_source plugin in to category searches (GET /ether/search). Ether routes an indexer_search with a category only to source plugins that declared one of the requested Newznab categories; a top category (3000) covers its subcategories (3010, 3040). Answers use the stream route's shape: lazy releases are listed on GET /ether/files/{id} and opened on GET /ether/open/{id}?file=\u0026fileIndex=; the bytes stream as a Range source on the plugin's permissions.network hosts.",
                   "properties": {
+                    "background": {
+                      "default": false,
+                      "description": "Let Ether send scheduled and warm-up category searches. The plugin's search limits and Ether's request spacing still apply.",
+                      "type": "boolean"
+                    },
                     "categories": {
                       "items": {
                         "maximum": 8999,
@@ -47638,7 +48154,7 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
               "type": "array"
             },
             "sources": {
-              "description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver capability.",
+              "description": "Ask Ether to search indexers and inspect or acquire debrid/Usenet releases via sources.resolve (\"search\", \"search+check\", \"acquire\", or \"acquire+check\"). The \"+check\" variants also permit background usenet_check calls in jobs and schedules within the owner's per-plugin daily allowance. Requires the kind_resolver or stream_source capability.",
               "enum": [
                 "none",
                 "search",
@@ -48760,6 +49276,17 @@ For a service declared in `ether.contributes.integrations`, choose
 playable media. Playback source cards appear under Integrations → Library
 sources. Use the plugin's normal playback handlers to provide the media.
 
+An audiobook library can also provide playable copies in the same package.
+Keep `catalog_provider` and `kind_resolver`, add `stream_source`, and declare
+`contributes.source.search` with the library's `searchCategories`. Set
+`contributes.source.scope` to `own` for that library, or `shared` to offer it
+to matching searches across Ether. In the resolver, call `indexer_search`
+with `mediaKind` set to the library's kind key and `firstResults: true`.
+In `sourceSearch`, read the archive and return a lazy release. Let
+`releaseFiles` list the file and `openStream` serve it. Keep the source
+handlers read-only and use the vault for NZBs. See the
+[worked audiobook example](../docs/plugin-kinds.md#a-library-that-offers-its-own-copies).
+
 ## Files
 
 ```text
@@ -49042,7 +49569,7 @@ credentials, endpoint URLs, or raw upstream error bodies ever reach the plugin.
 
 ## Indexer search controls, streaming, and listing (`sources.resolve`)
 
-With `kind_resolver` and `permissions.sources: "search"` (or `"acquire"`, plus
+With `kind_resolver` or `stream_source` and `permissions.sources: "search"` (or `"acquire"`, plus
 `"+check"` — `"search+check"` / `"acquire+check"` — to allow background
 `usenet_check` in jobs and schedules), `sources.resolve` (use
 `resolveSourcesWithResult` / `ResolveSourcesWithResult` /
@@ -49296,6 +49823,13 @@ To serve Music or Books searches too, declare
 the host the opened URL lives on in `permissions.network`. See
 "Source plugins that answer category searches" in docs/plugin-kinds.md.
 
+If your source has no search quota or manages its own, add `background: true`
+inside `ether.contributes.source.search` to allow scheduled and warm-up
+category searches. Read the request's `purpose` (for example `warmup` from
+a scheduled job) if you want to limit the work for that search. The plugin's
+search limits and Ether's request spacing still apply. The field defaults to
+`false`, and `ether plugin check` points category search authors to it.
+
 For Usenet releases, a category search can supply `ether.nzbXml` (inline XML),
 `ether.nzb` (an ID served by `sourceNZB` / `SourceNZB` / `source_nzb`), or
 `ether.nzbRef` (a permanent reference from `nzb_request`). Give the result an
@@ -49520,6 +50054,19 @@ to request parallel ranges, sharing the host's limit of 6 per origin. The
 server must advertise byte ranges, a known length, and a strong validator.
 Ranges served from a different URL need the same strong ETag and total
 length as the probe. Use `resume: true` to continue each range's saved progress.
+
+A single explicit `headers.Range` such as `bytes=100000000-119999999`
+can also be split across connections and resumed. To fetch one file from
+a remote ZIP (including ZIP64), use
+`ether.http.fetchToCache({url,libraryKey,name,member:"path/in/archive.pdf",connections:4,resume:true})`
+in a job, schedule, or background call. Use the exact member path and omit
+`Range` and `If-Range`. The origin must support byte ranges and provide a
+strong ETag or Last-Modified validator. Ether downloads the directory,
+the selected file's local header, and its packed bytes, then verifies size
+and CRC-32 and returns the stored or deflated member as an ordinary cache
+blob with status `206`. Both the packed and decoded bytes use cache space
+during deflate extraction.
+
 Hosted code can catch `e.code === "timeout"`. Remote SDK fetches use their local
 request context/timeout.
 
@@ -49752,6 +50299,9 @@ action is one of `frontend.quickConnect.initiate(device)`,
 request. Use the existing Quick Connect form to approve the code shown by
 the client, or create a one-time code in Connect apps for the client to
 exchange. Both issue the same adapter-scoped credential as Connect apps.
+In guided setup, declare `"pairing": {"adapter": "<adapter key>"}` on a step
+to show the same controls inline. The step passes after the chosen viewer's
+device redeems a pairing code on that adapter.
 See [the example](examples/frontend-pairing/README.md) and
 [pairing sign-in](../docs/plugin-kinds.md#pairing-sign-in).
 
@@ -67227,6 +67777,7 @@ type ArchiveReadResult struct {
 | `keepHeadersOnRedirect` | `[]string` | may be omitted (see validation for conditions) |  |
 | `libraryKey` | `string` | emitted (validation may require a value) |  |
 | `name` | `string` | emitted (validation may require a value) |  |
+| `member` | `string` | may be omitted (see validation for conditions) | Member selects one stored or deflated file by its exact ZIP path. Use from a job, schedule or background call and omit Range and If-Range. |
 | `resume` | `bool` | may be omitted (see validation for conditions) |  |
 | `connections` | `int` | may be omitted (see validation for conditions) |  |
 
@@ -67252,8 +67803,11 @@ type FetchCacheRequest struct {
 	KeepHeadersOnRedirect []string          `json:"keepHeadersOnRedirect,omitempty"`
 	LibraryKey            string            `json:"libraryKey"`
 	Name                  string            `json:"name"`
-	Resume                bool              `json:"resume,omitempty"`
-	Connections           int               `json:"connections,omitempty"`
+	// Member selects one stored or deflated file by its exact ZIP path.
+	// Use from a job, schedule or background call and omit Range and If-Range.
+	Member      string `json:"member,omitempty"`
+	Resume      bool   `json:"resume,omitempty"`
+	Connections int    `json:"connections,omitempty"`
 }
 ``````
 
@@ -70243,6 +70797,7 @@ type KindChangesRequest struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `mediaKind` | `string` | may be omitted (see validation for conditions) | MediaKind names the caller's kind to use its declared search categories. Use it in place of Category to include the library's own source. |
 | `kind` | `string` | emitted (validation may require a value) | indexer_search\|indexer_search_results\|indexer_search_cancel\|indexers\|debrid\|debrid_check\|debrid_acquire\|release_files\|usenet_check\|nzb_request |
 | `query` | `string` | may be omitted (see validation for conditions) |  |
 | `category` | `string` | may be omitted (see validation for conditions) | Category accepts comma-separated Newznab IDs or standard family names; when set with an empty Query, indexer_search requests recent releases. Source plugins that declared the category answer it too. |
@@ -70278,8 +70833,11 @@ type KindChangesRequest struct {
 ``````
 // SourceQuery asks Ether to find sources (Host.ResolveSources).
 type SourceQuery struct {
-	Kind  string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
-	Query string `json:"query,omitempty"`
+	// MediaKind names the caller's kind to use its declared search categories.
+	// Use it in place of Category to include the library's own source.
+	MediaKind string `json:"mediaKind,omitempty"`
+	Kind      string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
+	Query     string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names;
 	// when set with an empty Query, indexer_search requests recent releases.
 	// Source plugins that declared the category answer it too.
@@ -77891,6 +78449,7 @@ const (
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `adult` | `bool` | may be omitted (see validation for conditions) |  |
 | `id` | `string` | emitted (validation may require a value) |  |
 | `version` | `string` | emitted (validation may require a value) |  |
 | `name` | `string` | emitted (validation may require a value) |  |
@@ -77910,6 +78469,7 @@ const (
 ``````
 // Manifest is the EPP/1 manifest document served at GET /manifest.json.
 type Manifest struct {
+	Adult         bool                 `json:"adult,omitempty"`
 	ID            string               `json:"id"`
 	Version       string               `json:"version"`
 	Name          string               `json:"name"`
@@ -78855,6 +79415,7 @@ type Presentations struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `searchCategories` | `[]int` | may be omitted (see validation for conditions) | SearchCategories are the default indexer categories for this library. |
 | `key` | `string` | emitted (validation may require a value) |  |
 | `label` | `string` | emitted (validation may require a value) |  |
 | `media` | `string` | may be omitted (see validation for conditions) | video\|music\|audiobook\|book\|podcast\|photo |
@@ -78876,18 +79437,20 @@ type Presentations struct {
 ``````
 // MediaKindMeta declares one content kind; each kind becomes its own library.
 type MediaKindMeta struct {
-	Key     string          `json:"key"`
-	Label   string          `json:"label"`
-	Media   string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
-	Library KindLibraryDecl `json:"library"`
-	Levels  []KindLevel     `json:"levels"`
-	Fields  []KindField     `json:"fields,omitempty"`
-	Art     []KindArt       `json:"art,omitempty"`
-	Present Presentations   `json:"present,omitempty"`
-	Browse  KindBrowseDecl  `json:"browse"`
-	Sync    KindSyncDecl    `json:"sync"`
-	Cache   *KindCacheDecl  `json:"cache,omitempty"`
-	Match   *KindMatchDecl  `json:"match,omitempty"`
+	// SearchCategories are the default indexer categories for this library.
+	SearchCategories []int           `json:"searchCategories,omitempty"`
+	Key              string          `json:"key"`
+	Label            string          `json:"label"`
+	Media            string          `json:"media,omitempty"` // video|music|audiobook|book|podcast|photo
+	Library          KindLibraryDecl `json:"library"`
+	Levels           []KindLevel     `json:"levels"`
+	Fields           []KindField     `json:"fields,omitempty"`
+	Art              []KindArt       `json:"art,omitempty"`
+	Present          Presentations   `json:"present,omitempty"`
+	Browse           KindBrowseDecl  `json:"browse"`
+	Sync             KindSyncDecl    `json:"sync"`
+	Cache            *KindCacheDecl  `json:"cache,omitempty"`
+	Match            *KindMatchDecl  `json:"match,omitempty"`
 	// Lyrics: the provider implements LyricsProvider (POST /ether/v1/kinds/{kind}/lyrics).
 	Lyrics bool `json:"lyrics,omitempty"`
 	// Related: the provider implements RelatedProvider (POST /ether/v1/kinds/{kind}/related).
@@ -79604,17 +80167,19 @@ type SetupStep struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
-| `start` | `string` | emitted (validation may require a value) |  |
-| `poll` | `string` | emitted (validation may require a value) |  |
+| `adapter` | `string` | may be omitted (see validation for conditions) | Key of this plugin's frontend adapter with pairingPaths. |
+| `start` | `string` | may be omitted (see validation for conditions) | POST returns a SetupPairingChallenge. |
+| `poll` | `string` | may be omitted (see validation for conditions) | POST returns a SetupPairingResult. |
 
 
 ## Source: sdk/go/types.go#SetupPairing
 
 ``````
-// SetupPairing declares two distinct plugin routes under /ether/v1/setup/<step>/.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"`
-	Poll  string `json:"poll"`
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 ``````
 
@@ -79622,6 +80187,7 @@ type SetupPairing struct {
 
 | Field | Go type | Wire presence | Description |
 |---|---|---|---|
+| `scope` | `string` | may be omitted (see validation for conditions) | Scope controls where Ether offers this source. Empty means shared. |
 | `class` | `string` | emitted (validation may require a value) |  |
 | `abilities` | `[]string` | may be omitted (see validation for conditions) |  |
 | `limits` | `map[string]any` | may be omitted (see validation for conditions) |  |
@@ -79635,6 +80201,8 @@ type SetupPairing struct {
 ``````
 // SourceMeta describes a stream source contribution.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string         `json:"scope,omitempty"`
 	Class     string         `json:"class"`
 	Abilities []string       `json:"abilities,omitempty"`
 	Limits    map[string]any `json:"limits,omitempty"`
@@ -79693,6 +80261,7 @@ type FileCoverageResponse struct {
 |---|---|---|---|
 | `categories` | `[]int` | emitted (validation may require a value) |  |
 | `lookups` | `[]string` | may be omitted (see validation for conditions) |  |
+| `background` | `bool` | may be omitted (see validation for conditions) | Background lets Ether send scheduled and warm-up category searches. |
 
 
 ## Source: sdk/go/types.go#SourceSearchMeta
@@ -79705,6 +80274,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background lets Ether send scheduled and warm-up category searches.
+	Background bool `json:"background,omitempty"`
 }
 ``````
 
@@ -82687,6 +83258,12 @@ class SetupPairing(TypedDict):
     poll: str
 
 
+class AdapterSetupPairing(TypedDict):
+    """Key of this plugin's frontend adapter with pairingPaths."""
+
+    adapter: str
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -82705,7 +83282,7 @@ class SetupStep(_SetupStepRequired, total=False):
     optional: bool
     grant: Literal["folders"]
     appToken: str
-    pairing: SetupPairing
+    pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
 
@@ -88265,7 +88842,27 @@ restart the sidecar after a disconnection.
 
 ## Device pairing in guided setup
 
-Add a step like this to `ether.contributes.setup.steps`:
+For a frontend adapter that uses Ether-issued codes, add this step to
+`ether.contributes.setup.steps`:
+
+```json
+{
+  "key": "connect-device",
+  "title": "Connect a device",
+  "required": true,
+  "pairing": { "adapter": "reader" }
+}
+```
+
+Use the key of a frontend adapter declared by the same plugin with
+`pairingPaths`. Ether defaults to the owner and lets them choose another viewer,
+approve or deny a device request, or create a one-time code using the adapter's
+`pairingCodeLength`. The QR code contains the adapter's server address. The
+step completes once Ether sees an active grant from pairing on that adapter
+for the selected viewer. The adapter uses its existing pairing handlers and
+needs no setup pairing provider.
+
+If your plugin issues its own codes, add a step like this instead:
 
 ```json
 {
@@ -88640,9 +89237,11 @@ export interface FetchCacheRequest {
   keepHeadersOnRedirect?: string[];
   libraryKey: string;
   name: string;
+  /** Exact path of one stored or deflated file in a remote ZIP, including ZIP64. For jobs, schedules, and background calls. Requires byte ranges and a strong ETag or Last-Modified date. Omit Range and If-Range when using member. */
+  member?: string;
   /** Continue an incomplete download, including per-range progress, when the server supports ranges and validators still match. */
   resume?: boolean;
-  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. */
+  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. Supports one explicit HTTP byte range. */
   connections?: number;
 }
 export interface FetchCacheResult { blob: string; size: number; crc32: string; md5: string; sha1: string; status: number }
@@ -94363,6 +94962,8 @@ export interface SettingsSchema {
 }
 
 export interface SourceMeta {
+  /** Where Ether offers the source. Defaults to shared. */
+  scope?: "own" | "shared";
   class: "debrid" | "usenet" | "indexer" | "direct";
   abilities?: string[];
   limits?: Record<string, unknown>;
@@ -94389,6 +94990,8 @@ export interface FileCoverageResponse {
 export interface SourceSearchMeta {
   categories: number[];
   lookups?: string[];
+  /** Lets Ether send scheduled and warm-up category searches. Defaults to false. */
+  background?: boolean;
 }
 
 export interface ChannelsMeta {
@@ -95218,15 +95821,23 @@ export interface SetupStep {
   optional?: boolean;
   grant?: "folders";
   appToken?: string;
-  pairing?: SetupPairing;
+  pairing?: SetupPairing | AdapterSetupPairing;
   link?: string;
   linkLabel?: string;
 }
 
 /** Two distinct plugin routes under /ether/v1/setup/<step>/. */
 export interface SetupPairing {
+  adapter?: never;
   start: string;
   poll: string;
+}
+
+/** Key of this plugin's frontend adapter with pairingPaths. */
+export interface AdapterSetupPairing {
+  adapter: string;
+  start?: never;
+  poll?: never;
 }
 
 export interface SetupMeta {
@@ -95366,7 +95977,7 @@ export interface NZBIdentity {
 }
 
 export interface SourceQuery {
-  /** Caller-owned media kind whose search categories Ether should use. */
+  /** Caller-owned media kind whose search categories Ether should use. Use it instead of category to include the library’s own source. */
   mediaKind?: string;
   kind:
     | "indexer_search"
@@ -95872,6 +96483,7 @@ export interface EtherManifestBlock {
 }
 
 export interface Manifest {
+  adult?: boolean;
   id: string;
   version: string;
   minEther?: string;

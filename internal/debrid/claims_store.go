@@ -37,13 +37,13 @@ import (
 // measured). That is not a wall-clock bound when the filesystem itself
 // stalls, or when another process holds the database's lock, where the
 // claim statement waits in SQLite's busy handler until its deadline (any
-// base writer waits there too). No removal reads the rows in this release. A later rule that removes on the
-// strength of a claim may act only on a row that committed; a row that was
-// lost (dropped, refused by the database, out of time, abandoned at
-// shutdown) means its item can never be removed by that rule: a leftover,
+// base writer waits there too). The removal rule reads the rows: it
+// removes on the strength of a claim only when its row committed; a row
+// that was lost (dropped, refused by the database, out of time, abandoned
+// at shutdown) means its item is never removed by the rule: a leftover,
 // never a wrongful removal.
 //
-// What a later rule may rely on. It must require a committed, explicit
+// What the rule relies on. It requires a committed, explicit
 // outcome that makes the item eligible, never an acknowledgement alone:
 // an ack that committed can stay without its settlement when the queue
 // later drops both the settlement and the "unclear" update that marks a
@@ -159,6 +159,10 @@ const (
 	// claimQueueLimit bounds the writer's queue. Past it a statement is
 	// dropped and counted; the add it belongs to goes out all the same.
 	claimQueueLimit = 4096
+	// claimExtraLimit bounds, apart from claimQueueLimit, the statements of
+	// creation records added later (claimScope.beginExtra): they never take
+	// a place the claims and removals counted in claimQueueLimit could use.
+	claimExtraLimit = 512
 	// claimWriteTimeout bounds one statement once it holds the store's
 	// write gate (it never waits for the gate: see run), so a claim
 	// statement keeps any other writer, Play's Real-Debrid add pacing
@@ -187,14 +191,15 @@ const (
 	// claimPruneBatch is how many old claims one retention statement
 	// deletes: small enough to finish well inside claimWriteTimeout.
 	claimPruneBatch = 100
-	// claimDrainWait bounds the whole drain at shutdown.
-	claimDrainWait = 5 * time.Second
 	// claimCleanupWindow is how long after the answer a trial the add made
 	// may still be finished.
 	claimCleanupWindow = 30 * time.Second
 	// claimRetention is how long finished claims are kept.
 	claimRetention = 90 * 24 * time.Hour
 )
+
+// claimDrainWait bounds the whole drain at shutdown; a test may shorten it.
+var claimDrainWait = 5 * time.Second
 
 func newClaimID() string {
 	var b [16]byte
@@ -224,13 +229,15 @@ type claimWriter struct {
 
 	mu      sync.Mutex
 	queue   []claimOp
+	extra   int // statements in queue with extra set
 	running bool
 	closed  bool
 	wg      sync.WaitGroup
 
 	// beforeWrite, when set by a test, runs before each statement: an
 	// explicit point to stall the writer (until ctx ends, at the latest).
-	// False drops the statement, as a crash would lose it.
+	// False drops the statement, as a crash would lose it. ctx carries the
+	// statement's kind (claimOpKindKey).
 	beforeWrite func(ctx context.Context) bool
 	// onEnqueue, when set by a test, runs after a statement is queued.
 	onEnqueue func()
@@ -238,6 +245,9 @@ type claimWriter struct {
 	// least claimPostgresWriteTimeout on PostgreSQL.
 	timeout time.Duration
 }
+
+// claimOpKindKey carries a statement's kind to beforeWrite.
+type claimOpKindKey struct{}
 
 // claimStatementTimeout is the SQLite statement deadline newClaimWriter gives
 // a writer: claimWriteTimeout. Tests that count rows raise it, so that a slow
@@ -266,6 +276,8 @@ type claimOp struct {
 	// rows, when set, hears how many rows a statement that succeeded
 	// changed, on the writer's goroutine. It must not block.
 	rows func(int64)
+	// extra: a creation record's statement, counted in claimExtraLimit.
+	extra bool
 }
 
 func newClaimWriter(db *sql.DB, log *slog.Logger) *claimWriter {
@@ -281,7 +293,11 @@ func newClaimWriter(db *sql.DB, log *slog.Logger) *claimWriter {
 // the error, and the drop is counted by kind.
 func (w *claimWriter) enqueue(op claimOp) bool {
 	w.mu.Lock()
-	if w.closed || len(w.queue) >= claimQueueLimit {
+	full := len(w.queue)-w.extra >= claimQueueLimit
+	if op.extra {
+		full = w.extra >= claimExtraLimit
+	}
+	if w.closed || full {
 		err := errClaimDropped
 		if w.closed {
 			err = errClaimAbandoned
@@ -296,6 +312,9 @@ func (w *claimWriter) enqueue(op claimOp) bool {
 		return false
 	}
 	w.queue = append(w.queue, op)
+	if op.extra {
+		w.extra++
+	}
 	if !w.running {
 		w.running = true
 		w.wg.Add(1)
@@ -330,6 +349,9 @@ func (w *claimWriter) run() {
 		op := w.queue[0]
 		w.queue[0] = claimOp{}
 		w.queue = w.queue[1:]
+		if op.extra {
+			w.extra--
+		}
 		hook := w.beforeWrite
 		w.mu.Unlock()
 		if w.ctx.Err() != nil {
@@ -342,7 +364,7 @@ func (w *claimWriter) run() {
 		if op.gate != nil {
 			op.gate(&op)
 		}
-		write := hook == nil || hook(w.ctx)
+		write := hook == nil || hook(context.WithValue(w.ctx, claimOpKindKey{}, op.kind))
 		var err error
 		if !write {
 			err = errClaimDropped
@@ -459,7 +481,7 @@ func (w *claimWriter) close(ctx context.Context) {
 		// returns then, even if it has not.
 		w.mu.Lock()
 		left := w.queue
-		w.queue = nil
+		w.queue, w.extra = nil, 0
 		w.mu.Unlock()
 		for _, op := range left {
 			claimsAbandoned.Add(1)

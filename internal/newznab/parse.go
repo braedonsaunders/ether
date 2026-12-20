@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 )
 
@@ -110,8 +111,46 @@ func (r *rawItem) addSize(value string) {
 	}
 }
 
+// maxGUIDAttr bounds a release identifier kept by bareGUID.
+const maxGUIDAttr = 256
+
+// plainGUIDBytes is bareGUID's cheap part: 1 to maxGUIDAttr ASCII letters,
+// digits and "-._~". Links, paths (plain or percent-encoded), key=value
+// credentials, spaces and control characters fail it.
+func plainGUIDBytes(guid string) bool {
+	if guid == "" || len(guid) > maxGUIDAttr {
+		return false
+	}
+	for i := range len(guid) {
+		c := guid[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '.' || c == '_' || c == '~') {
+			return false
+		}
+	}
+	return true
+}
+
+// bareGUID returns guid when it is a bare release identifier, the id an
+// indexer answers t=get&id= for: plainGUIDBytes, then nothing a log redactor
+// would mask (a signed token, for one). Anything else gives "".
+func bareGUID(guid string) string {
+	guid = strings.TrimSpace(guid)
+	if !plainGUIDBytes(guid) || logredact.String(guid) != guid {
+		return ""
+	}
+	return guid
+}
+
 func (r rawItem) toRelease(indexer string) core.Release {
 	name := strings.TrimSpace(r.title)
+	// The refetch id is the guid attribute when it is bare, with or without
+	// a <guid> element; else the item's own <guid> element when it is bare;
+	// else none. An unsafe attribute with no <guid> element gives none, even
+	// though the fallback below still copies it into GUID.
+	refetch := bareGUID(r.guidAttr)
+	if refetch == "" && r.guid != "" {
+		refetch = bareGUID(r.guid)
+	}
 	if r.guid == "" {
 		r.guid = r.guidAttr
 	}
@@ -132,7 +171,7 @@ func (r rawItem) toRelease(indexer string) core.Release {
 		pub = usenetDate
 	}
 	rel := core.Release{
-		GUID: r.guid, Indexer: indexer, Name: name, NZBURL: nzbURL,
+		GUID: r.guid, GUIDAttr: refetch, Indexer: indexer, Name: name, NZBURL: nzbURL,
 		Size: r.size, EnclosureLength: length, PubDate: pub, UsenetDate: usenetDate, Poster: strings.TrimSpace(r.poster),
 		Grabs: r.grabs, Password: r.password, Category: r.category,
 		IndexerSubtitles: r.subs,

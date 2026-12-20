@@ -12,7 +12,9 @@ import {
   Bookmark,
   Check,
   ChevronDown,
+  Download,
   Eye,
+  Film,
   Folder,
   Frame,
   Globe,
@@ -32,6 +34,7 @@ import {
   Tv,
   Type,
   Undo2,
+  Upload,
   X,
   ZoomIn,
   ZoomOut,
@@ -74,6 +77,7 @@ import {
   normalizeOverlays,
   resolveRuleSettings,
   snapshotAsStyleOverride,
+  type AgeStylePreviews,
   type ArtworkExplanation,
   type BuiltinLayerId,
   type CanvasElementKind,
@@ -100,6 +104,12 @@ import {
 import { PresetsPopover } from "./studio/PresetsPopover";
 import { PosterEditorCanvas } from "./studio/PosterEditorCanvas";
 import { PosterInspector } from "./studio/PosterInspector";
+import {
+  DesignImportDrawer,
+  downloadStudioDesign,
+  importStudioDraft,
+  type DesignImportFormat,
+} from "./studio/DesignTransfer";
 import { PosterSubjectPicker } from "./studio/PosterSubjectPicker";
 import type { AddElementOptions, LiveLayerTransform, PluginBadgeSetItem } from "./studio/types";
 
@@ -123,6 +133,8 @@ function displayLanguage(locale: string, code: string) {
 
 function layerIcon(kind: BuiltinLayerId | CanvasElementKind) {
   switch (kind) {
+    case "credits":
+      return Film;
     case "vignette":
       return Sparkles;
     case "logo":
@@ -130,6 +142,7 @@ function layerIcon(kind: BuiltinLayerId | CanvasElementKind) {
       return Type;
     case "ribbon":
       return Bookmark;
+    case "network":
     case "marks":
       return Tv;
     case "age":
@@ -162,7 +175,15 @@ function layerSubtitle(
     case "marks":
       return settings.qualityStyle.replace(/_/g, " ");
     case "age":
-      return settings.ageStyle;
+      if (settings.ageRatingFormat === "badge") return t("Official mark");
+      switch (settings.ageStyle) {
+        case "pill":
+          return t("Pill");
+        case "minimal":
+          return t("Minimal");
+        default:
+          return t("Shield");
+      }
     case "ratings":
       return settings.ratingLayout.replace(/_/g, " ");
     case "text":
@@ -389,6 +410,10 @@ export function ArtworkSettings() {
   const [leftTab, setLeftTab] = useState<LeftRailTab>("add");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [measuredLayers, setMeasuredLayers] = useState<CanvasLayer[]>([]);
+  const [ageStylePreviews, setAgeStylePreviews] = useState<{
+    key: string;
+    previews?: AgeStylePreviews;
+  }>();
   const [liveTransform, setLiveTransform] = useState<LiveLayerTransform | null>(null);
   const [zoom, setZoom] = useState(1);
   const [safeGuides, setSafeGuides] = useState(false);
@@ -396,13 +421,20 @@ export function ArtworkSettings() {
 
   // Drawers (records & rare actions)
   const [pinDrawerOpen, setPinDrawerOpen] = useState(false);
+  const [importFormat, setImportFormat] = useState<DesignImportFormat | null>(null);
   const [pinning, setPinning] = useState<TitleCard | null>(null);
   const [folderDrawerOpen, setFolderDrawerOpen] = useState(false);
   const [ruleDrawerOpen, setRuleDrawerOpen] = useState(false);
   const [editingRule, setEditingRule] = useState<StyleRule | null>(null);
 
   const history = useStudioHistory<Overlays>(draft ?? EMPTY_OVERLAYS, (next) => setDraft(next), {
-    enabled: Boolean(draft) && !saving && !pinDrawerOpen && !folderDrawerOpen && !ruleDrawerOpen,
+    enabled:
+      Boolean(draft) &&
+      !saving &&
+      !pinDrawerOpen &&
+      !folderDrawerOpen &&
+      !ruleDrawerOpen &&
+      !importFormat,
   });
 
   // Use the same catalogue and image pipeline as the Collection Studio.
@@ -664,6 +696,7 @@ export function ArtworkSettings() {
     const normalized = withInferredEnabled(next);
     if (JSON.stringify(normalized) === JSON.stringify(draft)) return;
     history.commit(normalized);
+    return normalized;
   };
   const allPresets = [...customPresets, ...STUDIO_PRESETS];
   const overlaysActive = inferOverlaysEnabled(draft);
@@ -1031,6 +1064,27 @@ export function ArtworkSettings() {
       icon: Eye,
       disabled: saving,
       onSelect: toggleOverlays,
+    },
+    { key: "sep-transfer", separator: true as const },
+    {
+      key: "import-kometa",
+      label: t("Import from Kometa…"),
+      icon: Upload,
+      disabled: saving,
+      onSelect: () => setImportFormat("kometa"),
+    },
+    {
+      key: "import-ether",
+      label: t("Import Ether preset…"),
+      icon: Upload,
+      disabled: saving,
+      onSelect: () => setImportFormat("ether"),
+    },
+    {
+      key: "export-ether",
+      label: t("Export current design"),
+      icon: Download,
+      onSelect: () => downloadStudioDesign(draft, draftLookName || t("Poster design")),
     },
     { key: "sep-actions", separator: true as const },
     {
@@ -1517,6 +1571,7 @@ export function ArtworkSettings() {
                   {title ? (
                     mode === "single" ? (
                       <PosterEditorCanvas
+                        key={title.key}
                         title={title}
                         settings={draft}
                         effectiveSettings={effectiveDraft}
@@ -1535,7 +1590,10 @@ export function ArtworkSettings() {
                         onZoomChange={setZoom}
                         safeGuides={safeGuides}
                         disabled={saving}
-                        onLayersMeasured={setMeasuredLayers}
+                        onLayersMeasured={(layers, previews) => {
+                          setMeasuredLayers(layers);
+                          setAgeStylePreviews({ key: title.key, previews });
+                        }}
                       />
                     ) : (
                       <div className="metadata-studio-stage-wrap app-scroll flex min-h-0 flex-1 flex-col overflow-y-auto">
@@ -1661,6 +1719,9 @@ export function ArtworkSettings() {
                   settings={draft}
                   selectedId={effectiveSelectedId}
                   measuredLayers={measuredLayers}
+                  ageStylePreviews={
+                    ageStylePreviews?.key === title?.key ? ageStylePreviews?.previews : undefined
+                  }
                   liveTransform={liveTransform}
                   explanation={explanationData}
                   explanationLoading={explanation.loading}
@@ -1689,6 +1750,23 @@ export function ArtworkSettings() {
           </>
         }
       />
+
+      {importFormat ? (
+        <DesignImportDrawer
+          format={importFormat}
+          onClose={() => setImportFormat(null)}
+          onApply={(result) => {
+            const applied = commitDraft(importStudioDraft(draft, importFormat, result));
+            if (applied) {
+              toast.success(t("Design added"), {
+                action: { label: t("Undo"), onClick: () => history.undoIfCurrent(applied) },
+              });
+            }
+            setSelectedId(null);
+            setImportFormat(null);
+          }}
+        />
+      ) : null}
 
       <StyleRuleDrawer
         open={ruleDrawerOpen}

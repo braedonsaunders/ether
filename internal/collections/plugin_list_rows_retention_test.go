@@ -20,6 +20,7 @@ type scriptedPluginListKind struct {
 	label      string
 	titles     []core.Title
 	incomplete bool
+	partial    bool
 	err        error
 }
 
@@ -39,12 +40,15 @@ func (k *scriptedPluginListKind) Validate(_ *ValidationError, _ string, _ core.C
 func (k *scriptedPluginListKind) Gather(g *Gather) {
 	k.mu.Lock()
 	titles := slices.Clone(k.titles)
-	inc := k.incomplete
+	inc, partial := k.incomplete, k.partial
 	err := k.err
 	k.mu.Unlock()
 	if err != nil {
 		g.Fail(err)
 		return
+	}
+	if partial {
+		g.PartialList("partial fixture", len(titles), "failed", nil)
 	}
 	if inc {
 		g.Incomplete()

@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -80,6 +81,8 @@ func (c *Catalog) recentAir(ctx context.Context, typ core.MediaType, exclude []c
 }
 
 func init() {
+	store.RegisterAfter("catalog_latest_show_episode", "catalog")
+	store.Register("catalog_latest_show_episode", 1, `CREATE INDEX catalog_latest_show_episode ON catalog_titles(show_key,released_ts DESC,key ASC) WHERE type='episode' AND adult=0 AND release_known=1;`)
 	store.Register("catalog_latest_movie", 1, `CREATE INDEX catalog_titles_latest_movie ON catalog_titles(released_ts DESC,key ASC) WHERE type='movie' AND browsable=1 AND adult=0 AND release_known=1;`)
 }
 
@@ -146,7 +149,7 @@ func (c *Catalog) recentShowKeys(ctx context.Context, now int64, exclude []core.
 	// the first episode key at the latest date, as in the original feed.
 	query := `WITH recent AS MATERIALIZED (
  SELECT e.show_key, e.released_ts, e.key FROM catalog_titles e` + c.indexedBy("catalog_titles_episode_release") + `
- WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.released_ts<=?
+ WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.show_key<>0 AND e.released_ts<=?
  AND EXISTS (SELECT 1 FROM catalog_titles s WHERE s.key=e.show_key AND s.browsable=1 AND s.adult=0` + showGate + ` LIMIT 1 OFFSET 0)
  ` + hidden + ` ORDER BY e.released_ts DESC, e.key ASC LIMIT ?
 ), grouped AS (
@@ -195,4 +198,62 @@ func scanAirKeys(rows interface {
 		return nil, nil, err
 	}
 	return keys, added, nil
+}
+
+// LatestGroupedBrowse selects the newest eligible episode of each visible
+// show before applying the response limit. Both the global order and the
+// per-show latest-episode seek use release indexes.
+func (c *Catalog) LatestGroupedBrowse(ctx context.Context, f core.Filter, limit int) ([]core.Title, error) {
+	now := c.now().Unix()
+	f.KnownAddedDate = false // An aired episode is the date source for this feed.
+	conditions, rootArgs, err := c.browseConditions(f, true, browseAllTiers, c.config(), now, false, f.IncludeKeys != nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	conditions = append(conditions, "t.browsable=1 AND t.adult=0")
+	if gate, gateArgs := c.showGateSQL("t", f, now); gate != "" {
+		conditions = append(conditions, gate)
+		rootArgs = append(rootArgs, gateArgs...)
+	}
+	rules, ruleArgs := c.browseViewerRules(f)
+	conditions = append(conditions, rules...)
+	rootArgs = append(rootArgs, ruleArgs...)
+	leaf := "x.type='episode' AND x.adult=0 AND x.release_known=1 AND x.released_ts<=?"
+	args := []any{now}
+	if gate, gateArgs := episodeGateSQL("x", f, now); gate != "" {
+		leaf += " AND " + gate
+		args = append(args, gateArgs...)
+	}
+	if f.HiddenEpisodeSeq != 0 {
+		leaf += " AND NOT EXISTS (SELECT 1 FROM availability_hidden ah WHERE ah.kind='episode' AND ah.from_seq<=? AND ah.to_seq>? AND ah.rating_key=x.key)"
+		args = append(args, f.HiddenEpisodeSeq, f.HiddenEpisodeSeq)
+	}
+	query := `SELECT e.show_key,e.released_ts FROM catalog_titles e` + c.indexedBy("catalog_titles_episode_release") + `
+ WHERE e.type='episode' AND e.adult=0 AND e.release_known=1 AND e.show_key<>0 AND e.released_ts<=?
+ AND EXISTS (SELECT 1 FROM catalog_titles t WHERE t.key=e.show_key AND ` + strings.Join(conditions, " AND ") + ` LIMIT 1 OFFSET 0)
+ AND e.key=(SELECT x.key FROM catalog_titles x` + c.indexedBy("catalog_latest_show_episode") + `
+ WHERE x.show_key=e.show_key AND ` + leaf + ` ORDER BY x.released_ts DESC,x.key ASC LIMIT 1)
+ ORDER BY e.released_ts DESC,e.key ASC LIMIT ?`
+	bind := append(append(append([]any{now}, rootArgs...), args...), limit)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), query, bind...)
+	if err != nil {
+		return nil, err
+	}
+	keys, dates, err := scanAirKeys(rows)
+	rows.Close()
+	if err != nil || len(keys) == 0 {
+		return nil, err
+	}
+	titles, err := c.CachedGetMany(ctx, keys)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Title, 0, len(keys))
+	for i, key := range keys {
+		if title, ok := titles[key]; ok {
+			title.AddedAt = time.Unix(dates[i], 0).UTC()
+			out = append(out, title)
+		}
+	}
+	return out, nil
 }

@@ -112,7 +112,15 @@ func Current() Policy {
 // is never read.
 func Use(o config.Outbound, log *slog.Logger) {
 	proxyDNSLogger.Store(log)
-	Set(PolicyFrom(o))
+	p := PolicyFrom(o)
+	Set(p)
+	if log != nil && p.Enabled {
+		for _, cap := range outboundCategories {
+			if p.routes(cap) {
+				logProxyCategory(log, cap, p.Proxy != nil)
+			}
+		}
+	}
 	noteEnv(o.Enabled, log)
 }
 

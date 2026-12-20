@@ -224,6 +224,7 @@ export type CacheSnapshot = {
   used: number;
   budget: number;
   memory?: { requestedBytes: number; limitBytes: number; usedBytes: number };
+  posters?: { bytes: number; count: number };
   directory: string;
   protectedBytes: number;
   releases: Release[];
@@ -341,6 +342,31 @@ function ArtworkClearMenu({
   );
 }
 
+async function loadCacheSnapshot(path: string, signal: AbortSignal): Promise<CacheSnapshot> {
+  const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  try {
+    while (true) {
+      try {
+        return await apiFetch<CacheSnapshot>(path, { signal: requestSignal });
+      } catch (error) {
+        if (!(error instanceof ApiError) || error.code !== "cache_snapshot_pending") throw error;
+        // A cold server is building its first snapshot. Keep the entire load
+        // within the same deadline, including any retries.
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 1_000));
+        requestSignal.throwIfAborted();
+      }
+    }
+  } catch (error) {
+    if (error instanceof ApiError) {
+      if (error.status === 401 || error.status === 403) throw error;
+      const detail = (error.body as { error?: string | { message?: unknown } } | null)?.error;
+      const message = typeof detail === "string" ? detail : detail?.message;
+      if (typeof message === "string" && message.trim()) throw new Error(message);
+    }
+    throw new Error(t("Could not load cache information."));
+  }
+}
+
 export default function Cache() {
   const { boot, health } = useApp();
   const persistent = boot.capabilities?.["cache.persistent"] !== false;
@@ -373,8 +399,9 @@ export default function Cache() {
   const explorer = tab === "explorer";
   const artwork = useArtworkStorage(tab === "artwork");
   const live = useAsync(
-    (signal) => apiFetch<CacheSnapshot>(explorer ? "/cache/?files=1" : "/cache/", { signal }),
-    [explorer],
+    (signal) => loadCacheSnapshot(explorer ? "/cache/?files=1" : "/cache/", signal),
+    [],
+    explorer ? "files" : "summary",
   );
   const discovery = useDiscoverySettings();
 
@@ -580,6 +607,9 @@ export default function Cache() {
     );
 
   const snap = live.data;
+  const preloadStatusTab = tab === "preloading" && !showPreloadSettings;
+  const showSnapshotError = tab === "overview" || explorer || preloadStatusTab;
+  const snapshotLoading = !snap && !live.error;
   const storage = health.find((h) => h.id === "storage");
   const used = snap?.used ?? 0;
   const saved = config.data!.cache;
@@ -806,9 +836,13 @@ export default function Cache() {
               <ErrorPanel error={error} messageAsTitle={cacheConflict} />
             </div>
           ) : null}
-          {live.error ? (
+          {showSnapshotError && live.error ? (
             <div className="shrink-0 px-4 pt-3">
-              <ErrorPanel error={live.error} onRetry={() => void live.reload()} />
+              <ErrorPanel
+                error={live.error}
+                messageAsTitle={!(live.error instanceof ApiError)}
+                onRetry={live.reloadIfIdle}
+              />
             </div>
           ) : null}
           {tab === "overview" ? (
@@ -841,19 +875,25 @@ export default function Cache() {
               />
             </div>
           ) : tab === "explorer" ? (
-            <div className={cn(pageGutters, "flex flex-1 flex-col py-4 sm:py-6 lg:min-h-0")}>
-              <CacheExplorer
-                snapshot={snap ? { ...snap, policy: snap.policy ?? saved } : undefined}
-                policyName={activePolicyName}
-                busy={busy !== null}
-                onPin={(releaseId, pinned) => void action("pin", { releaseId, pinned })}
-                onClearFile={(libraryKey, ref, name) => {
-                  if (window.confirm(t("Clear {name}?", { name })))
-                    void action("clear-file", { libraryKey, ref });
-                }}
-                onClear={(id, title, block) => clearRelease(id, title, block)}
-              />
-            </div>
+            snap ? (
+              <div className={cn(pageGutters, "flex flex-1 flex-col py-4 sm:py-6 lg:min-h-0")}>
+                <CacheExplorer
+                  snapshot={{ ...snap, policy: snap.policy ?? saved }}
+                  policyName={activePolicyName}
+                  busy={busy !== null}
+                  onPin={(releaseId, pinned) => void action("pin", { releaseId, pinned })}
+                  onClearFile={(libraryKey, ref, name) => {
+                    if (window.confirm(t("Clear {name}?", { name })))
+                      void action("clear-file", { libraryKey, ref });
+                  }}
+                  onClear={(id, title, block) => clearRelease(id, title, block)}
+                />
+              </div>
+            ) : snapshotLoading ? (
+              <div className="grid flex-1 place-items-center">
+                <Spinner label={t("Loading cache")} />
+              </div>
+            ) : null
           ) : tab === "library" ? (
             <div className={cn(pageGutters, "py-4 sm:py-6")}>
               <CacheLibrary
@@ -1455,7 +1495,12 @@ export default function Cache() {
                   </MoreOptions>
                 </SettingsSection>
               </div>
-              {preloadSection === "activity" ? (
+              {preloadStatusTab && snapshotLoading && (
+                <div className="grid place-items-center py-8">
+                  <Spinner label={t("Loading cache")} />
+                </div>
+              )}
+              {preloadSection === "activity" && snap ? (
                 <section className="rounded-xl border border-border bg-surface">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
                     <div>
@@ -1585,7 +1630,7 @@ export default function Cache() {
                   </div>
                 </section>
               ) : null}
-              {preloadSection === "selection" ? (
+              {preloadSection === "selection" && snap ? (
                 <section className="rounded-xl border border-border bg-surface">
                   <div className="flex items-start justify-between gap-3 border-b border-border px-5 py-4">
                     <div>

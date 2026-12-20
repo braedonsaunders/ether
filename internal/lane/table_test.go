@@ -10,30 +10,30 @@ import (
 // action (and per class for add). A cell changed in table.go must be
 // changed here too, so every policy change shows up twice in the diff.
 const wantTable = `
-add/add-only          yes           when-live        no   no            no
-add/cache-checked     yes           when-live        yes  no            no
-add/no-item           yes           when-live        yes  no            no
-add/stream-provision  yes           when-live        yes  no            no
-add/plugin            yes           when-live        yes  no            no
-add/indexer           no            no               no   no            no
-cached-acquire        yes           yes              yes  yes           yes
-download              yes           yes              yes  no            no
-list-read             yes           when-live        yes  no            no
-shared-list-read      no            no               no   when-budgeted when-budgeted
-list-warm             when-playback-tag when-detail when-playback-tag no no
-wait                  waits         yields           waits-keep-yields yields yields
-on-demand             unless-no-streams when-stream-grant unless-no-streams when-stream-grant when-stream-grant
-play-hints            when-explicit no               no   no            no
-search-hints          when-hint-tag when-hint-tag    when-hint-tag when-hint-tag when-hint-tag
-season-packs          yes           no               yes  no            no
-share                 share-by-tag  share-by-tag     share-by-tag share-by-tag share-by-tag
-grab-share            share-by-tag  share-by-tag     share-by-tag share-by-tag share-by-tag
-ceiling               no            yes              no   yes           yes
-pace                  waits         yields           waits-keep-yields yields yields
-live-search           unless-cached unless-cached    unless-cached unless-cached unless-cached
-rescue                unless-cached no               unless-cached no            no
-grab                  yes           when-granted     yes  when-granted  no
-burst                 yes           when-detail      yes  no            no
+add/add-only          yes           when-live        no   no            no  when-granted when-granted
+add/cache-checked     yes           when-live        yes  no            no  when-granted when-granted
+add/no-item           yes           when-live        yes  no            no  when-granted when-granted
+add/stream-provision  yes           when-live        yes  no            no  when-granted when-granted
+add/plugin            yes           when-live        yes  no            no  when-granted when-granted
+add/indexer           no            no               no   no            no  no no
+cached-acquire        yes           yes              yes  yes           yes  yes yes
+download              yes           yes              yes  no            no  yes yes
+list-read             yes           when-live        yes  no            no  yes yes
+shared-list-read      no            no               no   when-budgeted when-budgeted  no no
+list-warm             when-playback-tag when-detail when-playback-tag no no  no no
+wait                  waits         yields           waits-keep-yields yields yields  yields yields
+on-demand             unless-no-streams when-stream-grant unless-no-streams when-stream-grant when-stream-grant  no no
+play-hints            when-explicit no               no   no            no  no no
+search-hints          when-hint-tag when-hint-tag    when-hint-tag when-hint-tag when-hint-tag  no no
+season-packs          yes           no               yes  no            no  no no
+share                 share-by-tag  share-by-tag     share-by-tag share-by-tag share-by-tag  share-none share-none
+grab-share            share-by-tag  share-by-tag     share-by-tag share-by-tag share-by-tag  share-none share-none
+ceiling               no            yes              no   yes           yes  no no
+pace                  waits         yields           waits-keep-yields yields yields  yields yields
+live-search           unless-cached unless-cached    unless-cached unless-cached unless-cached  no no
+rescue                unless-cached no               unless-cached no            no  no no
+grab                  yes           when-granted     yes  when-granted  no  no no
+burst                 yes           when-detail      yes  no            no  no no
 `
 
 func TestTableMatchesWrittenTable(t *testing.T) {
@@ -196,9 +196,10 @@ func TestDecideResolvesConditionalCells(t *testing.T) {
 		{prepare.WithLive(true, true), Add, Yes},
 		{prepare.WithLive(true, false), Add, No},
 		{FromMarks(0, PurposeDetail), Share, ShareDetail},
-		{FromMarks(MarkSpeculative, PurposeWarmup), Share, ShareWarm},
-		{FromMarks(MarkUnattended, PurposeDetail), Share, ShareWarm},
-		{FromMarks(0, PurposeWarmup), Share, ShareNone},
+		{Read{Lane: Prepare, Purpose: PurposeWarmup, Marks: MarkSpeculative, KnownSourcesOnly: true}, Share, ShareNone},
+		{Read{Lane: Background, Purpose: PurposeDetail, Marks: MarkUnattended, KnownSourcesOnly: true}, GrabShare, ShareNone},
+		{Read{Lane: Play, Purpose: PurposeWarmup, KnownSourcesOnly: true}, Share, ShareNone},
+		{FromMarks(MarkPromoted, PurposeWarmup), Share, ShareNone},
 		{FromMarks(0, PurposeAvailability), Share, ShareNone},
 		{FromMarks(0, PurposeAvailability), GrabShare, ShareWarm},
 		{FromMarks(0, PurposeDetail), ListWarm, Yes},
@@ -231,5 +232,43 @@ func TestLookupOutOfRange(t *testing.T) {
 	}
 	if fmt.Sprint(numLanes, numActions, numClasses, numCells) == "" {
 		t.Fatal("unreachable")
+	}
+}
+
+// TestKeepAdmittedCells pins the two admitted Keep lanes: they add only with
+// the admission's grant, yield to anyone playing, never ask an indexer or
+// a cache-hint source, and an explicit Play stays play.
+func TestKeepAdmittedCells(t *testing.T) {
+	for p := range numPurposes {
+		for _, restore := range []bool{false, true} {
+			m, want := MarkKeepAdd|MarkKeepAdmitted, KeepAdd
+			if restore {
+				m, want = m|MarkKeepRestore, KeptPutBack
+			}
+			r := FromMarks(m, p)
+			if r.Lane != want || FromMarks(m|MarkExplicitPlay, p).Lane != Play {
+				t.Fatalf("marks %b purpose %s: lane %s, want %s", m, p, r.Lane, want)
+			}
+			for c := range numClasses {
+				granted := r
+				granted.Granted = true
+				if got := Decide(r, Add, c); got != No {
+					t.Errorf("%s add on %s without the grant: %s", want, c, got)
+				}
+				if got, w := Decide(granted, Add, c), Bool(c != Indexer); got != w {
+					t.Errorf("%s add on %s with the grant: %s, want %s", want, c, got, w)
+				}
+				for _, a := range []Action{Wait, Pace} {
+					if got := Decide(granted, a, c); got != Yields {
+						t.Errorf("%s %s: %s, want yields", want, a, got)
+					}
+				}
+				for _, a := range []Action{PlayHints, SearchHints, SharedListRead, ListWarm, OnDemand, LiveSearch, Rescue, Grab, Burst, SeasonPacks, Ceiling} {
+					if got := Decide(granted, a, c); got != No {
+						t.Errorf("%s %s on %s: %s, want no", want, a, c, got)
+					}
+				}
+			}
+		}
 	}
 }

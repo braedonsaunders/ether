@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -43,6 +44,20 @@ func TestCacheSnapshotExplainsReleasesAndOwnerPin(t *testing.T) {
 		t.Fatalf("pin %d %s", w.Code, w.Body)
 	}
 	w := call("GET", "/ether/api/cache/", "", "")
+	if w.Code == http.StatusServiceUnavailable {
+		a.cacheSnapshots.mu.Lock()
+		done := a.cacheSnapshots.summary.refreshDone
+		a.cacheSnapshots.mu.Unlock()
+		// A nil channel means the refresh is no longer running.
+		if done != nil {
+			select {
+			case <-done:
+			case <-t.Context().Done():
+				t.Fatal(t.Context().Err())
+			}
+		}
+		w = call("GET", "/ether/api/cache/", "", "")
+	}
 	if w.Code != 200 {
 		t.Fatalf("snapshot %d %s", w.Code, w.Body)
 	}
@@ -76,7 +91,7 @@ func TestCacheSnapshotExplainsReleasesAndOwnerPin(t *testing.T) {
 		for _, c := range r.Reason.Causes {
 			codes[c.Code] = true
 		}
-		if !codes[core.CacheCausePlaying] || !codes[core.CacheCauseOwnerPin] {
+		if !codes[core.CacheCausePlayed] || !codes[core.CacheCauseOwnerPin] || codes[core.CacheCausePlaying] || codes[core.CacheCausePaused] {
 			t.Fatalf("causes = %+v", r.Reason.Causes)
 		}
 		if r.Reason.Retention.Kind != "pinned" || len(r.Reason.Retention.Pins) == 0 {

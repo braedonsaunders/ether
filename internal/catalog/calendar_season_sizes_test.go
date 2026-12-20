@@ -51,7 +51,7 @@ func TestCalendarSeasonSizesSeekOnlyRequestedSeasons(t *testing.T) {
 	}
 
 	if store.DialectOf(c.db) == store.SQLite {
-		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.seasonSizesQuery("(?,?,?,?,?,?)"),
+		rows, err := c.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+c.seasonSizesQuery("VALUES (?,?,?,?,?,?)"),
 			canonical, canonicalSeason, 1, "tmdb", "aired", 0)
 		if err != nil {
 			t.Fatal(err)

@@ -17,8 +17,8 @@ type requestRowFacts struct {
 }
 
 // LoadRowFacts is a bounded read at row assembly, never a visibility predicate.
-// Warm canonical titles reuse the catalogue cache. One cold batch reads release,
-// home-release and mandatory safety facts together with indexed key lookups.
+// Canonical titles read for the response supply those facts. For other keys,
+// one batch reads release, home-release and mandatory safety facts together.
 // Missing remote summaries remain in memory until background mirroring succeeds.
 func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.Title {
 	if len(titles) == 0 {
@@ -38,7 +38,7 @@ func (c *Catalog) LoadRowFacts(ctx context.Context, titles []core.Title) []core.
 			continue
 		}
 		seen[t.Key] = true
-		if cached, ok := c.cachedStored(t.Key, gen, minute); ok {
+		if cached, ok := c.snapshotTitle(ctx, t.Key, gen, minute); ok {
 			facts[t.Key] = cached
 		} else if fact, ok := memo.byKey[t.Key]; !ok {
 			need = append(need, t)

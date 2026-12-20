@@ -73,10 +73,15 @@ func init() {
 // policy triggers suspended, so this is the restore's single policy write.
 func restoreEpoch(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 	var before int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(generation),0) FROM viewer_policy_epoch`).Scan(&before); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(generation),0) FROM viewer_policy_generation`).Scan(&before); err != nil {
 		return nil, err
 	}
 	return func(ctx context.Context, tx *sql.Tx) error {
+		if store.RestoreDialect(ctx) == store.Postgres {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM viewer_policy_pending`); err != nil {
+				return err
+			}
+		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO viewer_policy_epoch(id,generation) VALUES(1,?)
 			ON CONFLICT(id) DO UPDATE SET generation=CASE WHEN viewer_policy_epoch.generation>=excluded.generation THEN viewer_policy_epoch.generation+1 ELSE excluded.generation END`, before+1)
 		return err
@@ -85,7 +90,7 @@ func restoreEpoch(ctx context.Context, tx *sql.Tx) (func(context.Context, *sql.T
 
 func Read(ctx context.Context, db *sql.DB) (int64, error) {
 	var generation int64
-	err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&generation)
+	err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&generation)
 	return generation, err
 }
 
@@ -106,7 +111,7 @@ func CheckReadSnapshot(ctx context.Context, db *sql.DB, epoch, version int64, cl
 	var generation, currentVersion int64
 	err := db.QueryRowContext(ctx, `SELECT generation,
 		COALESCE((SELECT version FROM clusterconfig_shared WHERE id=1),0)
-		FROM viewer_policy_epoch WHERE id=1`).Scan(&generation, &currentVersion)
+		FROM viewer_policy_generation WHERE id=1`).Scan(&generation, &currentVersion)
 	if err != nil {
 		return err
 	}
@@ -116,17 +121,18 @@ func CheckReadSnapshot(ctx context.Context, db *sql.DB, epoch, version int64, cl
 	return nil
 }
 
-// Fence locks the epoch for authority publication until commit. Plain reads
-// validate a statement snapshot instead. PostgreSQL policy writes publish to
-// this same row just before commit. SQLite explicitly obtains the write lock even on connections that
-// use deferred transactions; it must not rely on a particular DSN.
+// Fence holds policy publication until the authority transaction commits.
+// PostgreSQL callers use READ COMMITTED so the query after locking sees any
+// writer that committed while the lock was being acquired.
 func Fence(ctx context.Context, db *sql.DB, tx *sql.Tx, expected int64) error {
 	query := `SELECT generation FROM viewer_policy_epoch WHERE id=1`
 	if store.DialectOf(db) == store.Postgres {
-		// Deferred publication will advance this transaction's epoch at
-		// commit. It cannot certify the old epoch for its own policy writes.
-		query = `SELECT CASE WHEN current_setting('ether.viewer_policy_advanced', true) = 'on'
-			THEN generation+1 ELSE generation END FROM viewer_policy_epoch WHERE id=1 FOR SHARE`
+		if _, err := tx.ExecContext(ctx, `LOCK TABLE viewer_policy_epoch IN SHARE MODE`); err != nil {
+			return err
+		}
+		// A transaction that changed policy cannot certify an earlier epoch.
+		// Its own pending marker is included in the generation it reads.
+		query = `SELECT generation FROM viewer_policy_generation WHERE id=1`
 	} else {
 		res, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation WHERE id=1`)
 		if err != nil {

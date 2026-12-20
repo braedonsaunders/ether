@@ -128,6 +128,15 @@ func (s surface) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	return s.broker.StartStream(ctx, a, id, r)
 }
 
+func (s surface) VelaDirectOpeningFits(ctx context.Context, a frontend.SessionAccess, id string, hint *frontend.VelaABRHint) (bool, frontend.VelaOpeningDecision) {
+	if a.Protocol == s.protocol && s.protocol == "vela" {
+		if admission, ok := s.broker.(frontend.VelaDirectOpeningAdmitter); ok {
+			return admission.VelaDirectOpeningFits(ctx, a, id, hint)
+		}
+	}
+	return false, frontend.VelaOpeningDecision{}
+}
+
 // SwitchVersion forwards a version switch on this surface's own session to
 // the broker; without it every app's quality menu answered
 // feature_unavailable.

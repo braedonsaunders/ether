@@ -68,6 +68,19 @@ func (f Frontend) StopCompanion() {
 	}
 }
 
+// PreservePlaybackForShutdown keeps restart bindings when the process unmounts Plex.
+func (f Frontend) PreservePlaybackForShutdown() {
+	srv := f.Server
+	if srv == nil && f.state != nil {
+		f.state.mu.Lock()
+		srv = f.state.server
+		f.state.mu.Unlock()
+	}
+	if srv != nil {
+		srv.restartHLS.preserve.Store(true)
+	}
+}
+
 // Shutdown closes any retained server and prevents future mounts on this frontend.
 func (f Frontend) Shutdown(context.Context) error {
 	if f.state == nil {
@@ -322,4 +335,17 @@ func settingsSchema() frontend.SettingsSchema {
 		{Key: "port", Kind: "port", Min: frontend.Int(1), Max: frontend.Int(65535)},
 		{Key: "viewerId", Kind: "viewer"},
 	}}}}
+}
+
+func (i *plexInstance) BackgroundSignals() []<-chan struct{} {
+	if i.server == nil {
+		return nil
+	}
+	return i.server.backgroundSignals()
+}
+
+func (i *plexInstance) NotifyDetailMedia(key frontend.RatingKey, kind frontend.MediaType, title string, viewerID int64) {
+	if i != nil && i.server != nil && viewerID > 0 {
+		i.server.notifyDetailMedia(key, kind, title, viewerID)
+	}
 }

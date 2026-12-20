@@ -271,6 +271,13 @@ func IsExternalTitleSearch(query string) bool {
 	return parseSearchTitleID(query).external()
 }
 
+// IsStoredTitleIDSearch identifies direct title lookups with a bounded
+// provider result. Person IDs identify a separate filmography query.
+func IsStoredTitleIDSearch(query string) bool {
+	id := parseSearchTitleID(query)
+	return !id.person() && (id.valid() || id.rejectedLink)
+}
+
 // IsPersonIDSearch reports whether the query names a person by provider ID.
 func IsPersonIDSearch(query string) bool {
 	return parseSearchTitleID(query).person()

@@ -77,7 +77,9 @@ func (w *backgroundWrites) activityTouches(db *sql.DB) *viewerActivity {
 	defer w.mu.Unlock()
 	if w.activity == nil && !w.closed {
 		w.activity = newViewerActivity(db)
-		w.queues = append(w.queues, w.activity.touches.Close)
+		if w.activity.touches != nil {
+			w.queues = append(w.queues, w.activity.touches.Close)
+		}
 	}
 	return w.activity
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/transcode"
 )
@@ -220,9 +222,10 @@ func TestStagedHealthGateBehavior(t *testing.T) {
 
 	newCase := func(t *testing.T, dec core.Decision, caps core.ClientCaps, started bool) (*Manager, *session, *generation, *core.StagedHealth) {
 		t.Helper()
-		h := newHarness(t, nil, nil, func(h *harness, _ *Options) {
-			h.testTranscode = &fixedDecisionTranscoder{fakeTranscoder: h.tr, decision: dec}
-		})
+		m := &Manager{
+			cfg:  config.Defaults(""),
+			deps: Deps{Transcoder: &fixedDecisionTranscoder{decision: dec}},
+		}
 		check := &core.StagedHealth{}
 		if started {
 			check.MarkStarted()
@@ -232,7 +235,7 @@ func TestStagedHealthGateBehavior(t *testing.T) {
 			res:  &core.Resolution{StagedHealth: check},
 			info: mediaInfo,
 		}
-		return h.m, s, g, check
+		return m, s, g, check
 	}
 
 	t.Run("hls remux returns immediately while stage 2 is pending", func(t *testing.T) {
@@ -287,82 +290,91 @@ func TestStagedHealthGateBehavior(t *testing.T) {
 	})
 
 	t.Run("direct play waits for stage 2 verdict", func(t *testing.T) {
-		m, s, g, check := newCase(t,
-			core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, Container: "mkv"},
-			defaultCaps("infuse"), true)
+		synctest.Test(t, func(t *testing.T) {
+			m, s, g, check := newCase(t,
+				core.Decision{Kind: core.DecisionDirectPlay, VideoCopy: true, Container: "mkv"},
+				defaultCaps("infuse"), true)
 
-		ctx := core.AllowStagedHealth(context.Background())
-		done := make(chan error, 1)
-		go func() { done <- m.stagedHealthGate(ctx, s, g) }()
+			ctx := core.AllowStagedHealth(context.Background())
+			done := make(chan error, 1)
+			go func() { done <- m.stagedHealthGate(ctx, s, g) }()
 
-		select {
-		case err := <-done:
-			t.Fatalf("DirectPlay did not wait for Stage 2 (returned %v early)", err)
-		case <-time.After(40 * time.Millisecond):
-		}
-
-		check.Finish(core.StagedHealthResult{Err: core.ErrArticleMissing})
-		select {
-		case err := <-done:
-			if !errors.Is(err, core.ErrArticleMissing) {
-				t.Fatalf("stagedHealthGate = %v, want ErrArticleMissing", err)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("DirectPlay did not wait for Stage 2 (returned %v early)", err)
+			default:
 			}
-		case <-time.After(time.Second):
-			t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
-		}
+
+			check.Finish(core.StagedHealthResult{Err: core.ErrArticleMissing})
+			select {
+			case err := <-done:
+				if !errors.Is(err, core.ErrArticleMissing) {
+					t.Fatalf("stagedHealthGate = %v, want ErrArticleMissing", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
+			}
+		})
 	})
 
 	t.Run("progressive http remux waits for stage 2 verdict", func(t *testing.T) {
-		m, s, g, check := newCase(t,
-			core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerMatroska},
-			defaultCaps("plex-mac"), true)
+		synctest.Test(t, func(t *testing.T) {
+			m, s, g, check := newCase(t,
+				core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerMatroska},
+				defaultCaps("plex-mac"), true)
 
-		ctx := core.AllowStagedHealth(core.WithSourceDecision(context.Background(), core.SourceDecision{
-			Options: core.DecideOptions{Protocol: core.ProtocolHTTP, DirectStream: true},
-		}))
-		done := make(chan error, 1)
-		go func() { done <- m.stagedHealthGate(ctx, s, g) }()
+			ctx := core.AllowStagedHealth(core.WithSourceDecision(context.Background(), core.SourceDecision{
+				Options: core.DecideOptions{Protocol: core.ProtocolHTTP, DirectStream: true},
+			}))
+			done := make(chan error, 1)
+			go func() { done <- m.stagedHealthGate(ctx, s, g) }()
 
-		select {
-		case err := <-done:
-			t.Fatalf("progressive HTTP remux did not wait for Stage 2 (returned %v early)", err)
-		case <-time.After(40 * time.Millisecond):
-		}
-
-		check.Finish(core.StagedHealthResult{})
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("stagedHealthGate = %v, want nil", err)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("progressive HTTP remux did not wait for Stage 2 (returned %v early)", err)
+			default:
 			}
-		case <-time.After(time.Second):
-			t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
-		}
+
+			check.Finish(core.StagedHealthResult{})
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("stagedHealthGate = %v, want nil", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
+			}
+		})
 	})
 
 	t.Run("hls remux without AllowStagedHealth still waits", func(t *testing.T) {
-		m, s, g, check := newCase(t,
-			core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerFMP4},
-			defaultCaps("appletv"), true)
+		synctest.Test(t, func(t *testing.T) {
+			m, s, g, check := newCase(t,
+				core.Decision{Kind: core.DecisionRemux, VideoCopy: true, Container: transcode.ContainerFMP4},
+				defaultCaps("appletv"), true)
 
-		done := make(chan error, 1)
-		go func() { done <- m.stagedHealthGate(context.Background(), s, g) }()
+			done := make(chan error, 1)
+			go func() { done <- m.stagedHealthGate(context.Background(), s, g) }()
 
-		select {
-		case err := <-done:
-			t.Fatalf("stagedHealthGate did not wait when AllowStagedHealth absent (returned %v)", err)
-		case <-time.After(40 * time.Millisecond):
-		}
-
-		check.Finish(core.StagedHealthResult{})
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatalf("stagedHealthGate = %v, want nil", err)
+			synctest.Wait()
+			select {
+			case err := <-done:
+				t.Fatalf("stagedHealthGate did not wait when AllowStagedHealth absent (returned %v)", err)
+			default:
 			}
-		case <-time.After(time.Second):
-			t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
-		}
+
+			check.Finish(core.StagedHealthResult{})
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("stagedHealthGate = %v, want nil", err)
+				}
+			case <-time.After(time.Second):
+				t.Fatal("stagedHealthGate did not unblock after Stage 2 finished")
+			}
+		})
 	})
 
 	t.Run("unstarted staged health returns nil immediately", func(t *testing.T) {

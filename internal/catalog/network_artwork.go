@@ -45,6 +45,13 @@ func (c *Catalog) NetworkArtworkByID(ctx context.Context, id int) (path string, 
 	return
 }
 
+func posterBrand(id int, name, path string) *core.PosterBrand {
+	if !core.ValidArtworkPath(path) || !(strings.HasSuffix(path, ".png") || strings.HasSuffix(path, ".svg")) {
+		path = ""
+	}
+	return &core.PosterBrand{ID: id, Name: name, LogoPath: path}
+}
+
 func (c *Catalog) rememberNetworkArtwork(ctx context.Context, networks []tmdb.Network) {
 	if c.db == nil || len(networks) == 0 {
 		return

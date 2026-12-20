@@ -2,9 +2,9 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"log/slog"
 	"net"
 	"net/http"
@@ -24,6 +24,7 @@ import (
 	experiencepkg "github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/authhdr"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontends/plex"
@@ -63,6 +64,7 @@ type frontendRuntime struct {
 	pollLimiter    *identity.LoginLimiter
 	stateUnsub     func()
 	artworkWait    func()
+	authReader     *sql.DB
 	ctx            context.Context
 	cancel         context.CancelFunc
 	mu             sync.Mutex
@@ -132,6 +134,14 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.broker, err = a.newSessionBroker(r.events)
 	if err != nil {
 		return nil, err
+	}
+	if a.sqliteMonitor != nil {
+		reader, err := store.OpenSQLiteReader(filepath.Join(a.opts.DataDir, "ether.db"), 4)
+		if err != nil {
+			return nil, fmt.Errorf("open credential reader: %w", err)
+		}
+		r.authReader = reader
+		grants.SetAuthenticationReader(reader)
 	}
 	r.stateUnsub = subscribeSessionState(a.state, r.events, func(err error) { a.log.Warn("user data event publication failed", "err", err) })
 	compact, err := compactids.New(a.db)
@@ -325,8 +335,8 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			}
 		}
 		lazy, lazyErr := sessions.NewLazyStreams(a.db, r.broker, id, grants, time.Hour, func(req *http.Request) bool { ip, ok := a.frontendClientIP(req); return !ok || !a.playbackLAN(ip) })
-		if id == "stremio" && lazyErr == nil {
-			lazyErr = sessions.EnableLazyDirectTickets(lazy, a.cfg.DerivedKey("ether-lazy-direct-ticket-v1"))
+		if (id == "stremio" || id == "m3u" || id == "xtream") && lazyErr == nil {
+			lazyErr = sessions.EnableStatelessLazyLinks(lazy, a.cfg.DerivedKey("ether-lazy-direct-ticket-v1"))
 			if lazyErr != nil {
 				lazy = nil
 			}
@@ -461,13 +471,18 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 				return a.mountVelaPreparedDownloads(ctx, preparedDownloads, hostConfig, now)
 			}
 		}
+		var clientDiagnostics frontend.ClientDiagnostics
+		if a.support != nil {
+			clientDiagnostics = frontendClientDiagnostics{recorder: a.support}
+		}
 		titleNames := &frontend.TitleNameSearch{Matcher: catalog.TitleNameMatcher, Ranker: catalog.RankTitleNames}
-		return frontend.Host{TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
+		viewerPolicy := surfaceViewerPolicy{app: a, stepAside: a.newStepAsideFor(core.Protocol(id))}
+		return frontend.Host{ReportHomeSourceFailure: a.reportHomeSourceFailure, HomePlaylists: frontendHomePlaylists{app: a}, TitleNames: titleNames, NewPreparedDownloads: newPreparedDownloads, ViewerReports: frontendViewerReports{viewerReports{a}}, AwaitingDigitalRelease: a.awaitingDigitalRelease, AwaitingDigitalReleases: a.availability.AwaitingDigitalReleases, ClientLaunch: clientLaunch, Support: a.support, ClientDiagnostics: clientDiagnostics, ProfileRowPages: a.personalize, IDs: ids.Codecs{Allocator: compact}, DirectProxy: egress.ProxyFunc(egress.CapExtras), MetadataHTTP: metadataHTTP, Experience: experience, TitleDetails: surfaceTitleDetails{app: a}, ReleaseCalendar: a.viewerReleaseCalendar(experience), EpisodeAlerts: a.frontendEpisodeAlerts, KindStreams: kindStreams, OfflineDownloads: sessions.NewOfflineDownloadSourcesForKind(r.broker.Playback(), a.kindSourceFunc(), a.isKindPlaybackKey), Loudness: a.frontendLoudness(), SkipMarkers: a.frontendSkipMarkers(), LastPlayedSource: surfaceLastPlayedSource{experience: experience, state: a.state, broker: r.broker}, VersionHandles: versionHandles, SourceOffers: sourceOffers, Editions: surfaceEditions{app: a, surface: string(id)}, LibraryScanner: a, TitleRefresh: a.appTitleRefresher(), TitleMatch: a, VirtualPaths: surfaceVirtualPaths{background: &a.background, experience: experience, index: &pathIndex{}, stamp: func(v *core.Viewer) string {
 			if v == nil || a.catalog == nil || a.cfg == nil {
 				return ""
 			}
 			return fmt.Sprintf("%v|%d|%s|%v", pageFreshness().VirtualPathGeneration(), v.ID, v.MaxContentRating, v.AllowedLibraries)
-		}, enabled: func() bool { _, ok := r.registry.Instance("webdav"); return ok }, base: func(ctx context.Context, req *http.Request) (string, error) { return r.surfaceURL(ctx, "webdav", req) }}, ViewerCapabilities: a.viewerCapabilities(local, experience), ViewerPolicy: surfaceViewerPolicy{app: a, stepAside: a.newStepAsideFor(core.Protocol(id))}, ViewerAdmin: viewerAdmin, ImageGrants: imageGrants, Artwork: artwork, ExtraStreams: extraPlay, Themes: a.extras, ThemeTitle: func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.Title, error) {
+		}, enabled: func() bool { _, ok := r.registry.Instance("webdav"); return ok }, base: func(ctx context.Context, req *http.Request) (string, error) { return r.surfaceURL(ctx, "webdav", req) }}, ViewerCapabilities: a.viewerCapabilities(local, experience), ViewerPolicy: viewerPolicy, ViewerAdmin: viewerAdmin, ImageGrants: imageGrants, Artwork: artwork, ExtraStreams: extraPlay, Themes: a.extras, ThemeTitle: func(ctx context.Context, viewer *core.Viewer, key core.RatingKey) (*core.Title, error) {
 			return a.themeTitle(core.WithLiveApp(ctx, string(id)), viewer, key)
 		}, Cinema: cinema, Prerolls: prerollIntros, Subtitles: subtitleCatalog, Preferences: surfacePreferences{Preferences: identity.NewPreferences(a.db, id), app: a}, TrackPreferences: surfaceTrackPreferences{app: a}, LiveTV: surfaceLiveTV{app: a, surface: string(id), channelArtwork: channelArtwork, programmeArtwork: programmeArtwork, artwork: artwork, guideArtwork: guideArtwork}, LibraryLive: surfaceLibraryLive{app: a, surface: string(id)}, LiveEvents: surfaceLiveEvents{app: a}, LiveEventLink: surfaceLiveEventLink{app: a}, Screens: surfaceScreens{app: a, surface: string(id)}, Sessions: scorecardSessions(a, sessions.BindSurface(r.broker, id, sessionPolicy(id))), LazyStreams: lazy, LANStreams: lanStreams, Capabilities: surfaceCapabilities{app: a, surface: id, policy: frontendHostPolicy(id)}, Identity: surfaceIdentity{app: a, policy: frontendHostPolicy(id), settings: settings, hostConfig: hostConfig, surface: id, users: a.users, resolver: resolver, local: local, grants: grants, apiKeys: apiKeys, quick: quick, login: login, poll: poll, times: times}, Events: sessions.BindEvents(r.events, id), WatchRefresh: watchRefresh, HomeInvalidation: homeInvalidation, ConnectionKey: a.cfg.DerivedKey("ether-silo-playback-connection-v1"), Tickets: tickets, WatchParty: parties, Images: frontendImages{source: a.images}, RemoteUploadCap: a.remoteUploadCap, Log: a.log.With("frontend", id), LogEnabled: func(ctx context.Context, level slog.Level) bool {
 			if a.baseLog != nil {
@@ -499,7 +514,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 			return a.catalog.NextBrowseBoundary(ctx, now, a.cfg.Read().Availability, hasPluginItems, revision)
 		}, ObserveLineupBuild: func(ctx context.Context, build func(context.Context) error) error {
 			return a.perf.observeLineupBuild(ctx, build)
-		}, PageFreshness: pageFreshness, CollectionRevision: func(ctx context.Context) (string, error) {
+		}, PageFreshness: pageFreshness, RecommendationRevision: a.recommendationRevision, CollectionRevision: func(ctx context.Context) (string, error) {
 			if a.collections == nil {
 				return "", nil
 			}
@@ -518,6 +533,7 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 		}, TitleEditor: a, AudioOrder: trackprefs.AudioOrder, PickAudio: experiencepkg.PickAudio, PersonalHomes: a.personalHomeDisk(), CacheDir: a.frontendCacheDir(id), ClientsDir: a.frontendClientsDir(), ClientsDirReadOnly: a.clientsDirReadOnly()}
 	})
 	r.control = newFrontendControl(r.registry, a.cfg)
+	r.control.listeners.ephemeralPorts = a.opts.fixtureEphemeralFrontendPorts
 	r.control.db = a.db
 	r.control.plexViewer = a.users.PolicyUser
 	r.control.portChanged = func() {
@@ -527,6 +543,9 @@ func newFrontendRuntime(a *App, cfg config.Config) (*frontendRuntime, error) {
 	r.control.listeners.perf = a.perf
 	r.control.listeners.databaseOutage = a.dbOutage
 	r.control.listeners.catalogueAdmission = a.catalogueAdmission
+	if a.clustered() && a.catalog != nil {
+		r.control.listeners.prepareCatalogue = a.catalog.PrepareCatalogueRequest
+	}
 	r.control.listeners.catalogueBulkReserve = a.catalogueBulkReserve
 	r.control.listeners.sqliteBulkAdmission = a.sqliteBulkAdmission
 	r.control.listeners.sqliteBulkRender = a.sqliteBulkRender
@@ -871,24 +890,43 @@ func (r *frontendRuntime) close() {
 	}
 	r.closed = true
 	r.mu.Unlock()
+	if r.app != nil && r.app.stats != nil {
+		r.app.stats.BeginShutdown()
+	}
+	r.plex.PreservePlaybackForShutdown()
 	r.stop()
 	if r.cancel != nil {
 		r.cancel()
 	}
+	// Keep the joins ahead of database close even if a frontend ignores
+	// cancellation. The executable shutdown watchdog bounds each stage.
+	stop := func(_ string, _ string, fn func()) func() { return fn }
+	if r.app != nil {
+		stop = r.app.shutdownCloser
+	}
 	if r.control != nil && r.control.listeners != nil {
-		_ = r.control.listeners.close(context.Background())
+		stop("frontend listeners and mount workers", "clients", func() {
+			_ = r.control.listeners.close(context.Background())
+		})()
 	}
 	if r.stateUnsub != nil {
 		r.stateUnsub()
 	}
 	if r.broker != nil {
-		r.broker.Close(context.Background())
+		stop("playback broker and sessions", "plays", func() {
+			r.broker.Close(context.Background())
+		})()
 	}
 	if r.artworkWait != nil {
-		r.artworkWait()
+		stop("frontend artwork workers", "clients", r.artworkWait)()
 	}
 	if r.registry != nil {
-		_ = r.registry.Shutdown(context.Background())
+		stop("frontend protocol workers", "clients", func() {
+			_ = r.registry.Shutdown(context.Background())
+		})()
+	}
+	if r.authReader != nil {
+		_ = r.authReader.Close()
 	}
 	if r.app != nil {
 		r.app.closePlexAccountServices()
@@ -1036,6 +1074,7 @@ func (a *App) browseFreshness() frontend.PageFreshness {
 	}
 	if a.personalize != nil {
 		f.Layout = a.personalize.LayoutVersion()
+		f.LayoutSettings = a.personalize.HomeLayoutSettingsVersion()
 	}
 	if a.libraries != nil {
 		f.Libraries = a.libraries.Generation()

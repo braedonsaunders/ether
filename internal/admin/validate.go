@@ -625,10 +625,8 @@ func (v *validator) checkResolver(cfg config.Config) {
 	if cfg.Resolver.HealthSamples < 0 {
 		v.add("resolver.healthSamples", "must be >= 0")
 	}
-	switch cfg.Resolver.SourcePreference {
-	case "", "auto", "usenet", "debrid":
-	default:
-		v.add("resolver.sourcePreference", `must be "auto", "usenet" or "debrid"`)
+	if !config.ValidSourcePreference(cfg.Resolver.SourcePreference) {
+		v.add("resolver.sourcePreference", `must be "auto", "usenet", "debrid" or "iptv"`)
 	}
 	if cfg.Resolver.SourceAlwaysFirst && cfg.Resolver.SourcePreference != "usenet" && cfg.Resolver.SourcePreference != "debrid" {
 		v.add("resolver.sourceAlwaysFirst", `needs sourcePreference "usenet" or "debrid"`)

@@ -280,14 +280,14 @@ func TestRemovalDecisions(t *testing.T) {
 		{config.DebridRealDebrid, reasonUncachedTrial, originCreated, proofStrong, true, true, ""},
 		{config.DebridAllDebrid, reasonUncachedTrial, originCreated, proofPartial, true, true, ""},
 		{config.DebridTorBox, reasonUncachedTrial, originCreated, proofPartial, true, true, ""},
-		{config.DebridTorrin, reasonUncachedTrial, "", "", true, false, ""},
-		{config.DebridDebridLink, reasonUncachedTrial, originUnknown, proofNone, true, false, ""},
-		{config.DebridOffcloud, reasonUncachedTrial, originUnknown, proofNone, true, false, ""},
-		{"plugin:example", reasonUncachedTrial, originUnknown, proofNone, true, false, ""},
-		{config.DebridTorBox, reasonQueuedTrial, originUnknown, proofPartial, true, false, ""},
-		{config.DebridRealDebrid, reasonFailedTrial, originCreated, proofStrong, true, false, ""},
-		{config.DebridRealDebrid, reasonBlockedLink, "", "", true, false, ""},
-		{config.DebridRealDebrid, reasonReadyLoser, "", "", true, false, ""},
+		{config.DebridTorrin, reasonUncachedTrial, originCreated, proofStrong, true, true, ""},
+		{config.DebridDebridLink, reasonUncachedTrial, originUnknown, proofNone, false, false, ""},
+		{config.DebridOffcloud, reasonUncachedTrial, originUnknown, proofNone, false, false, ""},
+		{"plugin:example", reasonUncachedTrial, originUnknown, proofNone, false, false, ""},
+		{config.DebridTorBox, reasonQueuedTrial, originUnknown, proofPartial, false, false, ""},
+		{config.DebridRealDebrid, reasonFailedTrial, originCreated, proofStrong, false, false, ""},
+		{config.DebridRealDebrid, reasonBlockedLink, "", "", false, false, ""},
+		{config.DebridRealDebrid, reasonReadyLoser, "", "", false, false, ""},
 		{config.DebridRealDebrid, reasonUncachedTrial, originCreated, proofStrong, false, false, vetoConfig},
 		{config.DebridTorBox, reasonQueuedTrial, originUnknown, proofPartial, false, false, vetoInUse},
 		{config.DebridRealDebrid, reasonBlockedLink, "", "", false, false, vetoInUse},
@@ -308,8 +308,12 @@ func TestRemovalDecisions(t *testing.T) {
 				a.ack(ans)
 				flushClaims(t, scope.w)
 			}
+			veto := tc.veto
+			if veto == "" && !tc.today {
+				veto = vetoRule // the rule keeps it after the existing checks
+			}
 			match := func(k ClaimShadowKey) bool {
-				return k.Kind == shadowKind(tc.kind) && k.Reason == string(tc.reason) && k.Veto == tc.veto && k.Would() == tc.shadow && (k.Today == todayRemoved) == tc.today
+				return k.Kind == shadowKind(tc.kind) && k.Reason == string(tc.reason) && k.Veto == veto && k.Would() == tc.shadow && (k.Today == todayRemoved) == tc.today
 			}
 			before := shadowCountWhere(match)
 			calls := 0
@@ -351,27 +355,25 @@ func TestRemovalDecisions(t *testing.T) {
 }
 
 // Exercise all combinations of recorded add sequences, inline vetoes and
-// subsequent trial dispositions. The request lists are from before routing.
+// subsequent trial dispositions. The request lists are from before routing;
+// under the removal rule they lose only the deletes it no longer makes
+// (ruleTrace), and a ready loser is never deleted.
 func TestRemovalSequences(t *testing.T) {
 	ctx := t.Context()
 	for _, tc := range baseCases() {
 		t.Run(tc.name, func(t *testing.T) {
 			for _, enabled := range []bool{false, true} {
 				for _, allowed := range []bool{false, true} {
-					scope := claimTestScope(nil, strings.Split(tc.name, "/")[0], true)
-					got, acq, err := runBase(t, tc, ctx, func(r *AcquireRequest) {
+					scope := claimTestScope(store.OpenTest(t), strings.Split(tc.name, "/")[0], true)
+					log, _, acq, err := runBaseLog(t, tc, ctx, func(r *AcquireRequest) {
 						r.claims = scope
 						r.RemoveUncached = enabled
 						r.MayRemove = func(context.Context, string) bool { return allowed }
 					})
 					scope.settle(acq, err)
-					want := tc.requests
-					if !enabled || !allowed {
-						switch want[len(want)-1] {
-						case "POST /v4/magnet/delete id=555", "DELETE /torrents/delete/T1", "POST /cloud/remove", "POST /queued/controlqueued":
-							want = want[:len(want)-1]
-						}
-					}
+					settleRemovals(t, scope)
+					got := log.snapshot()
+					want := ruleTrace(tc.requests, tc.ruleKeeps || !enabled || !allowed, true)
 					if acq != nil && tc.name == config.DebridRealDebrid {
 						var log requestLog
 						srv := httptest.NewServer(log.wrap((&fakeRD{}).handler(t)))
@@ -386,9 +388,6 @@ func TestRemovalSequences(t *testing.T) {
 						}
 						trial.finish(ctx, winner)
 						got = append(got, log.snapshot()...)
-						if enabled && allowed {
-							want = append(slices.Clone(want), "DELETE /torrents/delete/T1")
-						}
 					}
 					if !slices.Equal(got, want) {
 						t.Errorf("enabled %v allowed %v: %q, want %q", enabled, allowed, got, want)
@@ -399,12 +398,12 @@ func TestRemovalSequences(t *testing.T) {
 	}
 }
 
-// Sharing discovered after the add changes only the shadow. The existing
-// active-use veto still decides whether the request goes out.
+// Possible sharing discovered after the add keeps the item: the removal
+// rule counts unknown or possible sharing as shared.
 func TestRemovalSharedTrial(t *testing.T) {
 	db := store.OpenTest(t)
 	ctx := t.Context()
-	svc := &Service{playTrials: map[leaseKey]*playTrial{}}
+	svc := &Service{cfg: removalOn, playTrials: map[leaseKey]*playTrial{}}
 	scope := claimTestScope(db, config.DebridRealDebrid, true)
 	scope.svc = svc
 	svc.playTrials[leaseKey{scope.providerID, "T1"}] = &playTrial{reused: true}
@@ -412,11 +411,11 @@ func TestRemovalSharedTrial(t *testing.T) {
 	a.send(ctx)
 	a.ack(claimAnswer{itemID: "T1", itemKind: itemTorrent, origin: originCreated, proof: proofStrong})
 	flushClaims(t, scope.w)
-	key := ClaimShadowKey{Kind: scope.kind, Reason: string(reasonUncachedTrial), Why: "sharing possible", Committed: true, Today: todayRemoved}
+	key := ClaimShadowKey{Kind: scope.kind, Reason: string(reasonUncachedTrial), Why: "sharing possible", Committed: true, Veto: vetoRule, Today: todayKept}
 	before := shadowCount(key)
 	r := AcquireRequest{claims: scope, RemoveUncached: true}
-	if !r.cleanupAdded(ctx, reasonUncachedTrial, true, "T1", func(context.Context, string) error { return nil }) || shadowCount(key)-before != 1 {
-		t.Fatal("expected a delete today and a shared item retained in shadow")
+	if r.cleanupAdded(ctx, reasonUncachedTrial, true, "T1", func(context.Context, string) error { t.Error("deleted"); return nil }) || shadowCount(key)-before != 1 {
+		t.Fatal("expected a shared item retained")
 	}
 	flushClaims(t, scope.w)
 }
@@ -453,8 +452,8 @@ func TestRemovalReporting(t *testing.T) {
 	r := AcquireRequest{RemoveUncached: true}
 	unknown := func(k ClaimShadowKey) bool { return k.Kind == "unknown" }
 	before := shadowCountWhere(unknown)
-	if !r.cleanupAdded(ctx, reasonUncachedTrial, true, "T1", remove) || shadowCountWhere(unknown) != before {
-		t.Error("unscoped cleanup should delete without reporting")
+	if r.cleanupAdded(ctx, reasonUncachedTrial, true, "T1", remove) || shadowCountWhere(unknown) != before {
+		t.Error("unscoped cleanup should keep the item without reporting")
 	}
 
 	scope := claimTestScope(store.OpenTest(t), config.DebridRealDebrid, true)
@@ -606,7 +605,7 @@ func TestRemovalSharingSample(t *testing.T) {
 
 	t.Run("pending ack", func(t *testing.T) {
 		scope := claimTestScope(db, config.DebridRealDebrid, true)
-		svc := &Service{playTrials: map[leaseKey]*playTrial{{scope.providerID, "T1"}: {reused: true}}}
+		svc := &Service{cfg: removalOn, playTrials: map[leaseKey]*playTrial{{scope.providerID, "T1"}: {reused: true}}}
 		scope.svc = svc
 		a := scope.begin()
 		a.send(ctx)

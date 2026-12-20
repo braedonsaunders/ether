@@ -152,6 +152,39 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 		locks[path] = lock
 		return nil
 	}
+	const titleSearchEnv = "ETHER_SEARCH_ALL_ON_TITLE_OPEN"
+	if raw, set := os.LookupEnv(titleSearchEnv); set {
+		value, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("%s: expected true or false", titleSearchEnv)
+		}
+		if err := add("resolver.searchAllOnTitleOpen", titleSearchEnv, value); err != nil {
+			return nil, err
+		}
+	}
+	if raw, set := os.LookupEnv("ETHER_PLUGIN_MARKETPLACES"); set {
+		var list []Marketplace
+		if err := json.Unmarshal([]byte(raw), &list); err != nil || list == nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_MARKETPLACES: expected a JSON list of marketplaces")
+		}
+		list, err := NormalizeMarketplaces(list)
+		if err != nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_MARKETPLACES: %w", err)
+		}
+		if err := add("plugins.marketplaces", "ETHER_PLUGIN_MARKETPLACES", list); err != nil {
+			return nil, err
+		}
+	}
+	if raw, set := os.LookupEnv("ETHER_PLUGIN_SHOW_ADULT_CONTENT"); set {
+		value, err := strconv.ParseBool(strings.TrimSpace(raw))
+		if err != nil {
+			return nil, fmt.Errorf("ETHER_PLUGIN_SHOW_ADULT_CONTENT: expected true or false")
+		}
+		if err := add("plugins.showAdultContent", "ETHER_PLUGIN_SHOW_ADULT_CONTENT", value); err != nil {
+			return nil, err
+		}
+	}
+
 	if files, set, _ := EnvSpikeLocalFiles(); set {
 		// An invalid optional override locks an empty list. Startup reports
 		// the parse error and keeps the normal library active.
@@ -361,6 +394,19 @@ func integrationEnvironmentLocks() (map[string]settingLock, error) {
 			return nil, fmt.Errorf("%s_FILE: couldn't read the password file", nasPasswordEnv)
 		}
 		if err := add("cache.password", nasPasswordEnv+"_FILE", strings.TrimRight(string(data), "\r\n")); err != nil {
+			return nil, err
+		}
+	}
+	const sourcePreferenceEnv = "ETHER_SOURCE_PREFERENCE"
+	if value := strings.ToLower(strings.TrimSpace(os.Getenv(sourcePreferenceEnv))); value != "" {
+		source, always := strings.CutSuffix(value, "-always")
+		if !ValidSourcePreference(source) || always && source != "usenet" && source != "debrid" {
+			return nil, fmt.Errorf("%s: expected auto, usenet, debrid, iptv, usenet-always or debrid-always", sourcePreferenceEnv)
+		}
+		if err := add("resolver.sourcePreference", sourcePreferenceEnv, source); err != nil {
+			return nil, err
+		}
+		if err := add("resolver.sourceAlwaysFirst", sourcePreferenceEnv, always); err != nil {
 			return nil, err
 		}
 	}

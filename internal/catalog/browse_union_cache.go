@@ -84,7 +84,7 @@ func (c *Catalog) titleUnionRevision(ctx context.Context, plan titleUnionPlan) (
 	for i := range revisions {
 		dest[i] = &revisions[i]
 	}
-	if err := c.db.QueryRowContext(ctx, "SELECT "+strings.Join(values, ",")+" FROM viewer_policy_epoch WHERE id=1", args...).Scan(dest...); err != nil {
+	if err := c.db.QueryRowContext(ctx, "SELECT "+strings.Join(values, ",")+" FROM viewer_policy_generation WHERE id=1", args...).Scan(dest...); err != nil {
 		// Partial binaries may omit one of the durable revision sources.
 		return titleUnionStamp{}, false
 	}

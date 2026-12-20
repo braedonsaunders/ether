@@ -239,6 +239,7 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 	if end > 0 {
 		end = min(end, max(written, start+progressiveProbeAhead))
 	}
+	paced := !done && (!ranged || end == 0 || end > written)
 	cursor := start
 	p.readers[&cursor] = struct{}{}
 	p.mu.Unlock()
@@ -288,6 +289,7 @@ func (s *httpSession) serveProgressiveMux(w http.ResponseWriter, r *http.Request
 		return true
 	}
 
+	core.SetMediaPaced(w, paced)
 	h := w.Header()
 	h.Set("ETag", p.etag)
 	h.Set("Accept-Ranges", "none")

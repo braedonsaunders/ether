@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
@@ -49,75 +50,100 @@ type stackResult struct {
 }
 
 func (s *Service) stackManifests(ctx context.Context, files []int64) (map[int64]stackResult, error) {
-	const selection = `SELECT p.file_id, p.ord, p.relpath, owner.relpath,
+	return readStackManifests(ctx, store.CatalogueReader(ctx, s.db), store.DialectOf(s.db), files, s.nodeID, true)
+}
+
+// Publication uses inventory versions even when the root is offline. The
+// serving query still validates availability on the node that will open it.
+func readStackManifests(ctx context.Context, q store.Querier, dialect store.Dialect, files []int64, nodeID string, online bool) (map[int64]stackResult, error) {
+	out := map[int64]stackResult{}
+	if len(files) == 0 {
+		return out, nil
+	}
+	encoded, _ := json.Marshal(files)
+	keys := `SELECT DISTINCT value FROM json_each(?)`
+	owners := `CROSS JOIN local_file_parts p ON p.file_id=requested.id
+		CROSS JOIN local_files owner ON owner.id=p.file_id
+		CROSS JOIN local_roots r ON r.id=owner.root_id`
+	if dialect == store.Postgres {
+		keys = `SELECT DISTINCT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+		owners = `CROSS JOIN LATERAL (SELECT * FROM local_file_parts WHERE file_id=requested.id OFFSET 0) p
+			CROSS JOIN LATERAL (SELECT * FROM local_files WHERE id=p.file_id OFFSET 0) owner
+			CROSS JOIN LATERAL (SELECT * FROM local_roots WHERE id=owner.root_id OFFSET 0) r`
+	}
+	selection := `WITH requested(id) AS (` + keys + `)
+		SELECT p.file_id, p.ord, p.relpath, owner.relpath,
 		f.id, f.disk_relpath, f.kind, f.size, f.mtime, f.key_volume, f.key_index, COALESCE(f.probe,''),
 		COALESCE(f.identity_mtime,f.mtime), COALESCE(f.identity_volume,f.key_volume), COALESCE(f.identity_index,f.key_index)
-		FROM local_file_parts p JOIN local_files owner ON owner.id=p.file_id
-        JOIN local_roots r ON r.id=owner.root_id` + RootNodeJoinSQL + `
-		LEFT JOIN local_files f ON f.root_id=owner.root_id AND f.relpath=p.relpath
-			AND ` + RootOnlineSQL + `<>0 AND f.missing_since=0 AND f.unreadable=0`
-	out := map[int64]stackResult{}
-	for chunk := range store.Chunks(files, 500) {
-		args := make([]any, 0, len(chunk)+1)
-		args = append(args, s.nodeID)
-		for _, id := range chunk {
-			args = append(args, id)
-		}
-		rows, err := s.db.QueryContext(ctx, selection+` WHERE p.file_id IN (`+store.Placeholders(len(chunk))+`) ORDER BY p.file_id, p.ord`, args...)
-		if err != nil {
+		FROM requested ` + owners
+	args := []any{string(encoded)}
+	if online {
+		selection += RootNodeJoinSQL
+		args = append(args, nodeID)
+	}
+	member := `f.root_id=owner.root_id AND f.relpath=p.relpath`
+	if online {
+		member += ` AND ` + RootOnlineSQL + `<>0 AND f.missing_since=0 AND f.unreadable=0`
+	}
+	if dialect == store.Postgres {
+		selection += ` LEFT JOIN LATERAL (SELECT f.* FROM local_files f WHERE ` + member + ` OFFSET 0) f ON TRUE`
+	} else {
+		selection += ` LEFT JOIN local_files f ON ` + member
+	}
+	rows, err := store.QueryRead(ctx, q, selection+` ORDER BY p.file_id, p.ord`, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var fileID int64
+		var m stackMember
+		var ord int
+		var owner string
+		var id, kind, size, mtime, volume, index, identityMT, identityVolume, identityIndex sql.NullInt64
+		var diskPath sql.NullString
+		if err := rows.Scan(&fileID, &ord, &m.relPath, &owner, &id, &diskPath, &kind, &size, &mtime, &volume, &index, &m.probe, &identityMT, &identityVolume, &identityIndex); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		for rows.Next() {
-			var fileID int64
-			var m stackMember
-			var ord int
-			var owner string
-			var id, kind, size, mtime, volume, index, identityMT, identityVolume, identityIndex sql.NullInt64
-			var diskPath sql.NullString
-			if err := rows.Scan(&fileID, &ord, &m.relPath, &owner, &id, &diskPath, &kind, &size, &mtime, &volume, &index, &m.probe, &identityMT, &identityVolume, &identityIndex); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			result := out[fileID]
-			if result.err != nil {
-				continue
-			}
-			manifest := &result.manifest
-			key, number, ok := identify.StackPart(m.relPath)
-			ownerKey, _, _ := identify.StackPart(owner)
-			if !id.Valid || Kind(kind.Int64) != KindVideo || size.Int64 <= 0 || size.Int64 > math.MaxInt64-manifest.size ||
-				!ok || key != ownerKey || ord != len(manifest.members) || number != ord+1 || (ord == 0 && id.Int64 != fileID) {
-				out[fileID] = stackResult{err: core.ErrNotAvailable}
-				continue
-			}
-			m.id, m.kind = id.Int64, Kind(kind.Int64)
-			m.diskPath = diskPath.String
-			if m.diskPath == "" {
-				m.diskPath = m.relPath
-			}
-			m.diskPath, err = validateDiskRelPath(m.diskPath)
-			if err != nil {
-				out[fileID] = stackResult{err: core.ErrNotAvailable}
-				continue
-			}
-			m.version = scan.FileVersion{
-				Size: size.Int64, ModTime: nanoOrZero(mtime.Int64),
-				Key: scan.FileKey{Volume: uint64(volume.Int64), Index: uint64(index.Int64)},
-			}
-			m.identityVersion = scan.FileVersion{
-				Size: size.Int64, ModTime: nanoOrZero(identityMT.Int64),
-				Key: scan.FileKey{Volume: uint64(identityVolume.Int64), Index: uint64(identityIndex.Int64)},
-			}
-			manifest.size += m.version.Size
-			m.end = manifest.size
-			manifest.members = append(manifest.members, m)
-			out[fileID] = result
+		result := out[fileID]
+		if result.err != nil {
+			continue
 		}
-		err = rows.Err()
-		rows.Close()
+		manifest := &result.manifest
+		key, number, ok := identify.StackPart(m.relPath)
+		ownerKey, _, _ := identify.StackPart(owner)
+		if !id.Valid || Kind(kind.Int64) != KindVideo || size.Int64 <= 0 || size.Int64 > math.MaxInt64-manifest.size ||
+			!ok || key != ownerKey || ord != len(manifest.members) || number != ord+1 || (ord == 0 && id.Int64 != fileID) {
+			out[fileID] = stackResult{err: core.ErrNotAvailable}
+			continue
+		}
+		m.id, m.kind = id.Int64, Kind(kind.Int64)
+		m.diskPath = diskPath.String
+		if m.diskPath == "" {
+			m.diskPath = m.relPath
+		}
+		m.diskPath, err = validateDiskRelPath(m.diskPath)
 		if err != nil {
-			return nil, err
+			out[fileID] = stackResult{err: core.ErrNotAvailable}
+			continue
 		}
+		m.version = scan.FileVersion{
+			Size: size.Int64, ModTime: nanoOrZero(mtime.Int64),
+			Key: scan.FileKey{Volume: uint64(volume.Int64), Index: uint64(index.Int64)},
+		}
+		m.identityVersion = scan.FileVersion{
+			Size: size.Int64, ModTime: nanoOrZero(identityMT.Int64),
+			Key: scan.FileKey{Volume: uint64(identityVolume.Int64), Index: uint64(identityIndex.Int64)},
+		}
+		manifest.size += m.version.Size
+		m.end = manifest.size
+		manifest.members = append(manifest.members, m)
+		out[fileID] = result
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }

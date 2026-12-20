@@ -579,15 +579,16 @@ func (h *Handler) ownerIdentityManagement(w http.ResponseWriter, r *http.Request
 		writeError(w, 400, "invalid", "invalid viewer")
 		return
 	}
+	read := r.Method == http.MethodGet || r.Method == http.MethodHead
 	switch {
-	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/identities"):
+	case read && strings.HasSuffix(r.URL.Path, "/identities"):
 		items, e := h.deps.LocalIdentity.Links(r.Context(), id)
 		if e != nil {
 			writeError(w, 500, "unavailable", "unavailable")
 			return
 		}
 		writeJSON(w, 200, map[string]any{"identities": items})
-	case r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/devices"):
+	case read && strings.HasSuffix(r.URL.Path, "/devices"):
 		items, e := h.deps.IdentityGrants.List(r.Context(), id)
 		if e != nil {
 			writeError(w, 500, "unavailable", "unavailable")
@@ -706,18 +707,39 @@ func (h *Handler) handlePlexLinkPoll(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]bool{"done": true})
 }
 
+// CreateLocalViewerRequest is shared by the owner API and approved MCP calls.
+type CreateLocalViewerRequest struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Name     string `json:"name,omitempty"`
+	identity.ViewerSettings
+}
+
+type CreateInviteViewerRequest struct {
+	Display string `json:"display"`
+	identity.ViewerSettings
+}
+
+func (b CreateLocalViewerRequest) Validate() bool {
+	return (b.Name == "" || validProfileName(strings.TrimSpace(b.Name))) && b.ViewerSettings.Valid()
+}
+
 func (h *Handler) handleCreateLocalViewer(w http.ResponseWriter, r *http.Request) {
 	access, _ := RequestAccess(r.Context())
 	if !access.Owner || h.deps.LocalIdentity == nil || h.deps.RefreshViewers == nil {
 		writeError(w, 403, "forbidden", "owner required")
 		return
 	}
-	var body localLogin
-	if decodeJSON(r, &body) != nil {
-		writeError(w, 400, "invalid", "invalid request")
+	var body CreateLocalViewerRequest
+	if decodeJSON(r, &body) != nil || !body.Validate() {
+		writeError(w, 400, "invalid", "invalid viewer settings")
 		return
 	}
-	id, err := h.deps.LocalIdentity.CreateViewer(r.Context(), body.Username, body.Password)
+	name := strings.TrimSpace(body.Name)
+	if name == "" {
+		name = body.Username
+	}
+	id, err := h.deps.LocalIdentity.CreateNamedViewer(r.Context(), body.Username, name, body.Password, body.ViewerSettings)
 	switch {
 	case errors.Is(err, identity.ErrPasswordTooShort), errors.Is(err, identity.ErrInvalidUsername), errors.Is(err, identity.ErrUsernameExists):
 		writePasswordError(w, err, "could not create viewer")
@@ -735,14 +757,12 @@ func (h *Handler) handleCreateInviteViewer(w http.ResponseWriter, r *http.Reques
 		writeError(w, 403, "forbidden", "owner required")
 		return
 	}
-	var body struct {
-		Display string `json:"display"`
-	}
-	if decodeJSON(r, &body) != nil {
-		writeError(w, 400, "invalid", "invalid request")
+	var body CreateInviteViewerRequest
+	if decodeJSON(r, &body) != nil || !body.ViewerSettings.Valid() {
+		writeError(w, 400, "invalid", "invalid viewer settings")
 		return
 	}
-	id, secret, err := h.deps.Invites.CreateViewerForRequest(r.Context(), body.Display, r.Header.Get("Idempotency-Key"))
+	id, secret, err := h.deps.Invites.CreateViewerWithSettings(r.Context(), body.Display, r.Header.Get("Idempotency-Key"), body.ViewerSettings)
 	switch {
 	case errors.Is(err, identity.ErrInvalidInviteRequest):
 		writeError(w, 400, "invalid", "could not create viewer")
@@ -752,6 +772,7 @@ func (h *Handler) handleCreateInviteViewer(w http.ResponseWriter, r *http.Reques
 		writeError(w, 500, "unavailable", "could not create viewer")
 	default:
 		h.refreshAfterViewerCreation(r.Context(), id)
+		w.Header().Set("Cache-Control", "no-store")
 		writeJSON(w, 201, map[string]any{"id": id, "url": h.inviteURL(secret)})
 	}
 }

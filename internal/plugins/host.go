@@ -399,13 +399,24 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 	if err != nil {
 		return ctx, false, err
 	}
-	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
-		m.CheckIndexerNetwork(u.Hostname()) != nil {
+	if u == nil || u.User != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return ctx, false, ErrPermissionDenied
 	}
-	blocked := &liveStreamNetworkError{Host: u.Hostname()}
-	if g.revoked("network") {
-		h.noteDenied(ctx, "network")
+	// A DNS root dot does not change the public hostname covered by a
+	// declaration. Keep the original URL for dialing and for private grants.
+	declaredURL := *u
+	hostname := strings.TrimSuffix(u.Hostname(), ".")
+	if hostname != u.Hostname() {
+		if _, ok := safefetch.NormalizeTrustedHost(hostname); !ok {
+			return ctx, false, ErrPermissionDenied
+		}
+		declaredURL.Host = hostname
+		if port := u.Port(); port != "" {
+			declaredURL.Host = net.JoinHostPort(hostname, port)
+		}
+	}
+	blocked := &liveStreamNetworkError{Host: urlHostPortDisplay(&declaredURL)}
+	if g.revoked("network") || m.CheckIndexerNetwork(hostname) != nil {
 		return ctx, false, blocked
 	}
 	ctx = safefetch.WithoutMediaURLPolicy(ctx)
@@ -421,20 +432,20 @@ func (m *Manager) AuthorizeLivePlaybackURL(ctx context.Context, pluginID string,
 		return ctx, true, nil
 	}
 	operator := DeclaresOperatorHosts(r.Manifest)
-	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, u) || g.allowsLocalURL(u) ||
+	if networkAllowedURL(r.Manifest.Ether.Permissions.Network, &declaredURL) || g.allowsLocalURL(u) ||
 		(operator && g.allowsOperatorURL(u)) {
 		return safefetch.WithTrustedHosts(ctx, trustedFetchHosts(r.Manifest, g)), true, nil
 	}
 	if u.Scheme == "https" && allowCDN != nil && allowCDN() {
 		return safefetch.WithTrustedHosts(ctx, nil), true, nil
 	}
+	// The stream response carries the denial. Keep the host suggestions in
+	// memory without updating plugin health from a playback fetch.
 	switch {
 	case operator:
 		m.noteBlockedOperatorHost(ctx, pluginID, urlHostPortDisplay(u))
 	case IsLocalNetworkHost(u.Hostname()):
 		m.noteBlockedLocalHost(ctx, pluginID, urlHostPortDisplay(u))
-	default:
-		h.noteDenied(ctx, "network")
 	}
 	return ctx, false, blocked
 }
@@ -507,6 +518,9 @@ type fetchOptions struct {
 	applyHostLimit          bool
 	client                  *http.Client
 	redirectHeaderOrigin    *url.URL
+	// Host-generated If-Range belongs to the resource that supplied it.
+	rangeValidator string
+	rangeSource    string
 }
 
 func validateKeepHeadersOnRedirect(man Manifest, g Grants, raw []string) ([]safefetch.RedirectHeaderPattern, error) {
@@ -636,6 +650,15 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 	for k, v := range req.Headers {
 		hr.Header.Set(k, v)
 	}
+	applyRangeValidator := func(target *http.Request) {
+		if opts.rangeValidator == "" {
+			return
+		}
+		target.Header.Del("If-Range")
+		if fetchCacheURLSource(target.URL) == opts.rangeSource {
+			target.Header.Set("If-Range", opts.rangeValidator)
+		}
+	}
 	// Recheck the current grant before every redirect, as well as the SSRF
 	// guard's own redirect policy. A redirect is another network request.
 	// Credentials and caller-supplied headers follow redirects only within the
@@ -687,6 +710,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 		// headers using the original origin. Keep the wire headers intact.
 		redirectHeaders.Apply(hr.Clone(ctx))
 	}
+	applyRangeValidator(hr)
 	previousRedirect := client.CheckRedirect
 	release := func() {}
 	acquire := func(ctx context.Context, target *url.URL) error {
@@ -717,6 +741,7 @@ func (h *host) openFetchWithOptions(ctx context.Context, req FetchRequest, opts 
 			return err
 		}
 		redirectHeaders.Apply(next)
+		applyRangeValidator(next)
 		current, grants, err := h.record(next.Context())
 		if err != nil {
 			return err

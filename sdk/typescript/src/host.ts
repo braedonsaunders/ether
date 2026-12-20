@@ -153,9 +153,11 @@ export interface FetchCacheRequest {
   keepHeadersOnRedirect?: string[];
   libraryKey: string;
   name: string;
+  /** Exact path of one stored or deflated file in a remote ZIP, including ZIP64. For jobs, schedules, and background calls. Requires byte ranges and a strong ETag or Last-Modified date. Omit Range and If-Range when using member. */
+  member?: string;
   /** Continue an incomplete download, including per-range progress, when the server supports ranges and validators still match. */
   resume?: boolean;
-  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. */
+  /** Defaults to 1. Jobs, schedules, and background calls can request 1–6 concurrent byte ranges, sharing the host's limit of 6 per origin. Supports one explicit HTTP byte range. */
   connections?: number;
 }
 export interface FetchCacheResult { blob: string; size: number; crc32: string; md5: string; sha1: string; status: number }

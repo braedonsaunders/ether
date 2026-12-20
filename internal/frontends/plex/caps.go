@@ -55,6 +55,7 @@ func (pr *Request) ClientCapsWith(remoteMaxKbps int, overrides []frontend.Client
 		Model:                      pr.Model,
 		ClientID:                   pr.ClientID,
 		Version:                    pr.Version,
+		DV81FMP4HLS:                frontend.HasQuirk(pr.Product, pr.Platform, pr.Device, pr.Model, pr.Version, "plex-appletv-dv81-fmp4"),
 		MaxHeight:                  b.maxHeight,
 		MaxHeightSource:            baseMaxHeightSource(pr, b),
 		HDR10:                      b.hdr10,
@@ -180,7 +181,8 @@ func baseMaxHeightSource(pr *Request, b baseCaps) string {
 
 func formatLimitationSource(scope, scopeName, name, val string) string {
 	sn := strings.TrimSpace(scopeName)
-	if sn != "" && sn != "*" {
+	// Preserve an explicit wildcard so the source records the codec scope the client sent.
+	if sn != "" {
 		return "X-Plex-Client-Profile-Extra add-limitation(scope=" + scope + ", scopeName=" + sn + ", " + name + "=" + val + ")"
 	}
 	return "X-Plex-Client-Profile-Extra add-limitation(scope=" + scope + ", " + name + "=" + val + ")"
@@ -477,6 +479,8 @@ func applyProfileExtra(c *frontend.ClientCaps, extra string, decoders []string) 
 	var wildH, wildW heightBound
 	codecH := map[string]heightBound{}
 	codecW := map[string]heightBound{}
+	wildBitrate := 0
+	codecBitrate := map[string]int{}
 	levelSource := ""
 	colorTrcDenied := false
 	androidHDR := false
@@ -573,6 +577,18 @@ func applyProfileExtra(c *frontend.ClientCaps, extra string, decoders []string) 
 								codecW[codec] = updateHeightBound(codecW[codec], h, src, repl)
 							}
 						}
+					case "video.bitrate":
+						if rawSN == "" || rawSN == "*" {
+							if repl || wildBitrate == 0 || n < wildBitrate {
+								wildBitrate = n
+							}
+						} else {
+							for _, codec := range splitList(rawSN) {
+								if repl || codecBitrate[codec] == 0 || n < codecBitrate[codec] {
+									codecBitrate[codec] = n
+								}
+							}
+						}
 					case "video.bitDepth":
 						if rawSN == "" || rawSN == "*" {
 							if repl || wildcardBitDepth == 0 || n < wildcardBitDepth {
@@ -647,30 +663,100 @@ func applyProfileExtra(c *frontend.ClientCaps, extra string, decoders []string) 
 			}
 		}
 	case len(codecBound) > 0:
-		for _, b := range codecBound {
-			if b.height > chosen.height {
-				chosen = b
+		if len(c.VideoCodecs) == 0 {
+			for _, b := range codecBound {
+				if b.height > chosen.height {
+					chosen = b
+				}
+			}
+		} else if height := decoderCeiling(*c); height > 0 {
+			// A client can bound one decoder (such as 1080p H.264) while
+			// keeping 4K support for other codecs. Only a bound covering
+			// every decoder lowers the client-wide MaxHeight.
+			chosen = heightBound{height: height, source: "Plex decoder resolution or level"}
+			for _, codec := range c.VideoCodecs {
+				if b, ok := codecBound[codec]; ok && b.height == height && b.source != "" {
+					chosen.source = b.source
+					break
+				}
 			}
 		}
 	}
 	if android {
 		applyAndroidDecoderCeiling(c, decoders, effectiveAxisBound(wildH, wildW), codecBound)
-	} else if plexAndroidTVProduct(c.Product) {
-		// A TV can declare 1080p for H.264 while retaining its registry
-		// support for 4K HEVC. The codec-specific bounds are already stored
-		// in VideoMaxHeights. Only a bound on every decoder limits the TV.
-		if height := decoderCeiling(*c); wild.height > 0 && (height == 0 || wild.height < height) {
-			chosen = wild
-		} else if height > 0 {
-			chosen = heightBound{height: height, source: "Plex decoder resolution or level"}
-		} else {
-			chosen = heightBound{}
-		}
 	}
 	if !android && chosen.height > 0 && (c.MaxHeight == 0 || chosen.height < c.MaxHeight) {
 		c.MaxHeight = chosen.height
 		c.ExplicitMaxHeight = true
 		c.MaxHeightSource = chosen.source
+	}
+	for codec, kbps := range codecBitrate {
+		if kbps > 0 {
+			if c.VideoMaxBitrates == nil {
+				c.VideoMaxBitrates = map[string]int{}
+			}
+			if old := c.VideoMaxBitrates[codec]; old == 0 || kbps < old {
+				c.VideoMaxBitrates[codec] = kbps
+			}
+		}
+	}
+	chosenBitrate := 0
+	switch {
+	case wildBitrate > 0:
+		if len(c.VideoCodecs) == 0 {
+			chosenBitrate = wildBitrate
+		} else {
+			for _, codec := range c.VideoCodecs {
+				b := wildBitrate
+				if cb := codecBitrate[codec]; cb > 0 {
+					b = cb
+				}
+				if b > chosenBitrate {
+					chosenBitrate = b
+				}
+			}
+			if chosenBitrate > wildBitrate {
+				for _, codec := range c.VideoCodecs {
+					if _, ok := codecBitrate[codec]; !ok {
+						if c.VideoMaxBitrates == nil {
+							c.VideoMaxBitrates = map[string]int{}
+						}
+						if old := c.VideoMaxBitrates[codec]; old == 0 || wildBitrate < old {
+							c.VideoMaxBitrates[codec] = wildBitrate
+						}
+					}
+				}
+			}
+		}
+	case len(codecBitrate) > 0:
+		if len(c.VideoCodecs) == 0 {
+			for _, kbps := range codecBitrate {
+				if kbps > chosenBitrate {
+					chosenBitrate = kbps
+				}
+			}
+		} else {
+			allBounded := true
+			for _, codec := range c.VideoCodecs {
+				b := c.VideoMaxBitrates[codec]
+				if b <= 0 {
+					allBounded = false
+					break
+				}
+				if b > chosenBitrate {
+					chosenBitrate = b
+				}
+			}
+			if !allBounded {
+				chosenBitrate = 0
+			}
+		}
+	}
+	if chosenBitrate > 0 {
+		c.DefaultRemoteBitrate = false
+		if c.MaxBitrateKbps == 0 || chosenBitrate < c.MaxBitrateKbps {
+			c.MaxBitrateKbps = chosenBitrate
+		}
 	}
 	if !android && levelSource != "" {
 		if ceiling := decoderCeiling(*c); ceiling > 0 && (c.MaxHeight == 0 || ceiling < c.MaxHeight) {
@@ -795,24 +881,21 @@ func streamingAudioTarget(extra, protocol string) []string {
 	return codecs
 }
 
-// applyDASHAACChannelLimit preserves the stereo AAC output contract of the
-// captured Plex Web and Samsung DASH profiles when they leave channels
-// unspecified. Their codec lists alone do not advertise multichannel AAC.
-func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
+func profileAudioChannelLimit(extra, protocol, codec string) int {
 	channels := 0
-	for _, d := range ParseProfileExtra(pr.ProfileExtra) {
+	for _, d := range ParseProfileExtra(extra) {
 		a := d.Args
 		if d.Verb != "add-limitation" || a["scope"] != "videoAudioCodec" ||
 			!strings.EqualFold(a["type"], "upperBound") || a["name"] != "audio.channels" {
 			continue
 		}
-		if protocol := a["protocol"]; protocol != "" && protocol != "*" && !strings.EqualFold(protocol, frontend.ProtocolDASH) {
+		if target := a["protocol"]; target != "" && target != "*" && !strings.EqualFold(target, protocol) {
 			continue
 		}
 		if context := a["context"]; context != "" && context != "all" && context != "streaming" {
 			continue
 		}
-		if name := a["scopeName"]; name != "" && name != "*" && !slices.Contains(splitList(name), "aac") {
+		if name := a["scopeName"]; name != "" && name != "*" && !slices.Contains(splitList(name), codec) {
 			continue
 		}
 		if n, err := strconv.Atoi(limitationValue(a)); err == nil && n > 0 && n <= 32 &&
@@ -820,7 +903,14 @@ func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
 			channels = n
 		}
 	}
-	if channels > 0 {
+	return channels
+}
+
+// applyDASHAACChannelLimit preserves the stereo AAC output contract of the
+// captured Plex Web and Samsung DASH profiles when they leave channels
+// unspecified. Their codec lists alone do not advertise multichannel AAC.
+func applyDASHAACChannelLimit(pr *Request, c *frontend.ClientCaps) {
+	if channels := profileAudioChannelLimit(pr.ProfileExtra, frontend.ProtocolDASH, "aac"); channels > 0 {
 		c.TranscodeAACMaxChannels = channels
 		return
 	}
@@ -958,34 +1048,29 @@ func applyLimitation(c *frontend.ClientCaps, a map[string]string) string {
 	n, numErr := strconv.Atoi(val)
 	switch {
 	case scope == "videoCodec" && name == "video.level" && typ == "upperBound" && numErr == nil && n > 0:
-		sn := normalizeCodec(a["scopeName"])
-		if sn != "" && sn != "*" {
+		var source string
+		for _, sn := range splitList(a["scopeName"]) {
+			lvl := n
 			if clientcaps.AndroidMobile(*c) {
-				n = androidDecoderLevel(sn, n)
+				lvl = androidDecoderLevel(sn, lvl)
 			}
 			if c.VideoLevels == nil {
 				c.VideoLevels = map[string]int{}
 			}
-			if old := c.VideoLevels[sn]; old == 0 || n < old {
-				c.VideoLevels[sn] = n
+			if old := c.VideoLevels[sn]; old == 0 || lvl < old {
+				c.VideoLevels[sn] = lvl
 			}
-			if sn == "h264" {
-				if h := clientcaps.DecoderLevelHeight("h264", n); h > 0 {
-					if c.VideoMaxHeights == nil {
-						c.VideoMaxHeights = map[string]int{}
-					}
-					if old := c.VideoMaxHeights["h264"]; old == 0 || h < old {
-						c.VideoMaxHeights["h264"] = h
-					}
-					return formatLimitationSource(scope, a["scopeName"], name, val)
+			if h := clientcaps.DecoderLevelHeight(sn, lvl); h > 0 {
+				if c.VideoMaxHeights == nil {
+					c.VideoMaxHeights = map[string]int{}
 				}
+				if old := c.VideoMaxHeights[sn]; old == 0 || h < old {
+					c.VideoMaxHeights[sn] = h
+				}
+				source = formatLimitationSource(scope, a["scopeName"], name, val)
 			}
 		}
-	case scope == "videoCodec" && name == "video.bitrate" && typ == "upperBound" && numErr == nil && n > 0:
-		c.DefaultRemoteBitrate = false
-		if c.MaxBitrateKbps == 0 || n < c.MaxBitrateKbps {
-			c.MaxBitrateKbps = n
-		}
+		return source
 	case scope == "videoCodec" && strings.EqualFold(name, "video.DOVIProfile"):
 		profiles := strings.FieldsFunc(val, func(c rune) bool { return c == ',' || c == '|' })
 		if strings.EqualFold(typ, "match") && slices.ContainsFunc(profiles, func(value string) bool { return strings.TrimSpace(value) == "8.1" }) &&
@@ -996,6 +1081,7 @@ func applyLimitation(c *frontend.ClientCaps, a map[string]string) string {
 		}
 		if strings.EqualFold(typ, "notMatch") {
 			if val == "8.1" || val == "8" || val == "*" || val == "" {
+				c.DV81Unsupported = true
 				c.DV81Declared = false
 			}
 			if val == "*" || val == "" {
@@ -1311,15 +1397,24 @@ func parseResolutionHeight(s string) int {
 	if s == "" {
 		return 0
 	}
-	if i := strings.IndexAny(s, "x:X"); i >= 0 {
-		w, err1 := strconv.Atoi(s[:i])
-		h, err2 := strconv.Atoi(s[i+1:])
-		if err1 != nil || err2 != nil {
-			return 0
-		}
-		// Portrait requests (e.g. 1080x1920) still mean 1080p.
-		return min(w, h)
+	if strings.ContainsAny(s, "x:X") {
+		_, h, _ := parseResolutionDimensions(s)
+		return h
 	}
 	n, _ := strconv.Atoi(strings.TrimSuffix(strings.ToLower(s), "p"))
 	return n
+}
+
+func parseResolutionDimensions(s string) (width, height int, ok bool) {
+	i := strings.IndexAny(s, "x:X")
+	if i < 0 {
+		return 0, 0, false
+	}
+	w, werr := strconv.Atoi(s[:i])
+	h, herr := strconv.Atoi(s[i+1:])
+	if werr != nil || herr != nil || w <= 0 || h <= 0 {
+		return 0, 0, false
+	}
+	// A portrait display declaration still describes a landscape quality tier.
+	return max(w, h), min(w, h), true
 }

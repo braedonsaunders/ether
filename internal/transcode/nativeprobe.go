@@ -58,6 +58,7 @@ const (
 	mkvTrackType      = 0x83
 	mkvFlagDefault    = 0x88
 	mkvFlagForced     = 0x55aa
+	mkvFlagSDH        = 0x55ab
 	mkvDefaultDur     = 0x23e383
 	mkvName           = 0x536e
 	mkvLanguage       = 0x22b59c
@@ -108,6 +109,7 @@ const (
 	mkvTagName        = 0x45a3
 	mkvTagString      = 0x4487
 	mkvTrackUID       = 0x73c5
+	mkvCues           = 0x1c53bb6b
 	mkvCluster        = 0x1f43b675
 )
 
@@ -378,6 +380,7 @@ type mkvTrack struct {
 	hasLanguage bool
 	flagDefault bool
 	forced      bool
+	flagSDH     *bool
 	defaultDur  uint64
 	width       uint64
 	height      uint64
@@ -434,7 +437,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 	}
 
 	var info, tracks, chapters []byte
-	var clusterStart, clusterEnd int64
+	var clusterOffset, clusterStart, clusterEnd int64
 	targets := map[uint64]int64{}
 	load := func(start, stop int64) ([]byte, error) {
 		if stop-start > nativeElementLimit {
@@ -451,7 +454,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 			return nil, err
 		}
 		if id == mkvCluster {
-			clusterStart, clusterEnd = start, stop
+			clusterOffset, clusterStart, clusterEnd = off, start, stop
 			break
 		}
 		switch id {
@@ -563,7 +566,7 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 							break
 						}
 						if id == mkvCluster {
-							clusterStart, clusterEnd = start, stop
+							clusterOffset, clusterStart, clusterEnd = off, start, stop
 							break
 						}
 						off = stop
@@ -607,6 +610,33 @@ func (s *nativeSource) matroska(tracksOnly bool) (*core.MediaInfo, error) {
 				chapters, _ = load(start, stop)
 			}
 		}
+	}
+	// If the header walk stopped early, use the first Cluster's SeekHead
+	// entry when present. Bound media by the first indexed trailing element.
+	if clusterOffset == 0 {
+		clusterOffset = targets[mkvCluster]
+	}
+	if clusterOffset > 0 {
+		var mediaEnd int64
+		for _, id := range []uint64{mkvCues, mkvSeekHead, mkvChapters, mkvTags, mkvTracks, mkvInfo} {
+			if off := targets[id]; off > clusterOffset && (mediaEnd == 0 || off < mediaEnd) {
+				mediaEnd = off
+			}
+		}
+		// With no known tail boundary, use just the observed first Cluster.
+		if mediaEnd == 0 {
+			if clusterEnd < segEnd {
+				mediaEnd = clusterEnd
+			} else if clusterStart > clusterOffset && clusterStart <= int64(len(s.head)) {
+				// A Cluster can end exactly at EOF. Use its cached header to
+				// distinguish a known size from an unknown-size Cluster.
+				size, width, ok := mkvVint(s.head[clusterOffset+4:clusterStart], false)
+				if ok && size != uint64(1)<<uint(7*width)-1 {
+					mediaEnd = clusterEnd
+				}
+			}
+		}
+		m.StartupMedia = core.MediaByteSpan{Start: clusterOffset, End: mediaEnd}
 	}
 	m.Chapters = mkvChaptersOf(chapters, m.Duration)
 	_, indexedChapters := targets[mkvChapters]
@@ -1078,6 +1108,8 @@ func mkvTracksOf(b []byte) ([]mkvTrack, error) {
 				t.flagDefault = mkvUint(f.body) != 0
 			case mkvFlagForced:
 				t.forced = mkvUint(f.body) != 0
+			case mkvFlagSDH:
+				t.flagSDH = new(mkvUint(f.body) != 0)
 			case mkvDefaultDur:
 				t.defaultDur = mkvUint(f.body)
 			case mkvName:
@@ -1245,7 +1277,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if t.kind == mkvTrackKindMetadata {
 		return core.StreamInfo{}, true, nil
 	}
-	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced}
+	si := core.StreamInfo{Index: index, Title: t.name, Default: t.flagDefault, Forced: t.forced, HearingImpaired: t.flagSDH}
 	if t.number > 0 && t.number <= math.MaxInt32 {
 		si.ContainerTrackID = int(t.number)
 	}
@@ -1281,6 +1313,7 @@ func (t mkvTrack) stream(index int) (core.StreamInfo, bool, error) {
 	if err != nil {
 		return core.StreamInfo{}, false, err
 	}
+	si.InferSubtitleHearingImpaired()
 	return si, true, nil
 }
 

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/yenc"
 )
 
@@ -44,7 +45,8 @@ type DialOptions struct {
 	Password string
 	// TLSConfig is the base TLS configuration (e.g. custom roots in tests).
 	// ServerName defaults to Host.
-	TLSConfig *tls.Config
+	TLSConfig   *tls.Config
+	tlsSessions tls.ClientSessionCache
 	// Timeout bounds dial, TLS handshake, greeting and authentication.
 	Timeout time.Duration
 	// CommandTimeout bounds each command including reading its response.
@@ -61,31 +63,43 @@ type DialOptions struct {
 	OnStatus func(string)
 	// OnCommand receives a protocol command before it is sent. AUTHINFO
 	// credentials are redacted so trace logging cannot expose them.
-	OnCommand    func(string)
-	traceEnabled func() bool
+	OnCommand          func(string)
+	traceEnabled       func() bool
+	bodyResponseWindow func() time.Duration
 }
 
 // Conn is one NNTP client connection. It is not safe for concurrent use;
 // the pool hands each connection to one request at a time.
 type Conn struct {
-	nc              net.Conn
-	paced           *idleReadConn
-	r               *bufio.Reader
-	w               *bufio.Writer
-	commandTimeout  time.Duration
-	statIdleTimeout time.Duration
-	onPhase         func(string, time.Duration)
-	onStatus        func(string)
-	onCommand       func(string)
-	traceEnabled    func() bool
+	nc                 net.Conn
+	paced              *idleReadConn
+	r                  *bufio.Reader
+	bodyInput          bodyDrainReader
+	bodyResponseWindow func() time.Duration
+	lastBodyReply      time.Time
+	w                  *bufio.Writer
+	commandTimeout     time.Duration
+	statIdleTimeout    time.Duration
+	onPhase            func(string, time.Duration)
+	onStatus           func(string)
+	onCommand          func(string)
+	traceEnabled       func() bool
 
 	recoveryProbe uint64 // pool-owned half-open breaker lease: the probe ID, 0 when none
 	prefetchYield *context.CancelCauseFunc
-	bodyStarted   bool // current command or pipeline reply accepted BODY (222)
-	broken        bool
-	inBody        bool
-	group         string
-	remoteIP      netip.Addr
+	// bodyStarted records that the current command or pipeline reply
+	// accepted BODY (222). It is owned solely by the goroutine driving
+	// this connection and is read only by that goroutine (after the BODY
+	// call returns) to classify failures. The interrupt goroutine in
+	// beginInterrupt must never read it: drain eligibility comes from
+	// bodyInput.bodyActive, which the owner sets under bodyInput.mu in
+	// start() after the 222 reply, giving the interrupting side a
+	// happens-before edge from the BODY start.
+	bodyStarted bool
+	broken      bool
+	inBody      bool
+	group       string
+	remoteIP    netip.Addr
 
 	used time.Time // last time a command completed
 	// idleSince is when the pool last got the connection back from a
@@ -186,8 +200,7 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	defer cancel()
 	dial := o.DialContext
 	if dial == nil {
-		d := &net.Dialer{KeepAlive: 30 * time.Second}
-		dial = d.DialContext
+		dial = egress.Dial
 	}
 	// The address planner behind DialContext may already have tried IPv4
 	// addresses during the "tcp" dial; remember them so the fallback does
@@ -230,6 +243,9 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		if cfg.ServerName == "" {
 			cfg.ServerName = o.Host
 		}
+		if o.tlsSessions != nil {
+			cfg.ClientSessionCache = o.tlsSessions
+		}
 		tc := tls.Client(nc, cfg)
 		phaseStart = time.Now()
 		err := tc.HandshakeContext(dctx)
@@ -260,7 +276,6 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 	c := &Conn{
 		nc:              nc,
 		paced:           paced,
-		r:               bufio.NewReaderSize(nc, readBufferSize),
 		w:               bufio.NewWriterSize(nc, 4096),
 		commandTimeout:  o.CommandTimeout,
 		statIdleTimeout: statIdle,
@@ -274,6 +289,15 @@ func Dial(ctx context.Context, o DialOptions) (*Conn, error) {
 		wire:     wire,
 		wireConn: wireConn,
 	}
+	if o.IdleReadTimeout == 0 {
+		c.bodyResponseWindow = o.bodyResponseWindow
+		if c.bodyResponseWindow == nil {
+			c.bodyResponseWindow = func() time.Duration { return DefaultIdleReadTimeout }
+		}
+	}
+	c.bodyInput.Reader = nc
+	c.bodyInput.conn = c
+	c.r = bufio.NewReaderSize(&c.bodyInput, readBufferSize)
 	if err := c.handshake(dctx, o.Username, o.Password); err != nil {
 		c.Close()
 		return nil, err
@@ -347,30 +371,66 @@ func (c *Conn) auth(ctx context.Context, user, pass string) error {
 // broken on I/O failure and reports ctx.Err() in place of the I/O error the
 // interruption caused.
 func (c *Conn) begin(ctx context.Context, timeout time.Duration) (func(error) error, error) {
+	return c.beginInterrupt(ctx, timeout, false, nil)
+}
+
+func (c *Conn) beginInterrupt(ctx context.Context, timeout time.Duration, bufferedReply bool, drain func() bool) (func(error) error, error) {
 	if c.broken {
 		return nil, ErrConnBroken
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	dl := time.Now().Add(timeout)
+	cmdDeadline := time.Now().Add(timeout)
+	dl := cmdDeadline
 	fromCtx := false
-	if d, ok := ctx.Deadline(); ok && d.Before(dl) {
+	// Drainable BODY commands react to ctx expiry through AfterFunc so an
+	// already-progressing small article can finish draining rather than lose a
+	// netpoll race against ctx.Deadline() on the raw socket.
+	if d, ok := ctx.Deadline(); ok && d.Before(dl) && (drain == nil || ctx.Done() == nil) {
 		dl, fromCtx = d, true
 	}
 	if err := c.nc.SetDeadline(dl); err != nil {
 		c.broken = true
-		return nil, err
+		// A peer may close after sending the final pipelined reply.
+		// A read can still consume bytes already buffered on our side.
+		if !bufferedReply || c.r.Buffered() == 0 || !(errors.Is(err, io.ErrClosedPipe) || errors.Is(err, net.ErrClosed)) {
+			return nil, err
+		}
 	}
-	stop := context.AfterFunc(ctx, func() { _ = c.nc.SetDeadline(aLongTimeAgo) })
+	finished := make(chan struct{})
+	if drain != nil {
+		c.bodyInput.setResume(func(until time.Time) error {
+			if ctx.Err() != nil {
+				<-finished
+			}
+			return c.nc.SetDeadline(minDeadline(cmdDeadline, until))
+		})
+	}
+	stop := context.AfterFunc(ctx, func() {
+		// Interrupt blocked reads immediately unless an active yEnc BODY is
+		// within its bounded drain budget, in which case arm its drain
+		// deadline so high-RTT sockets stay reusable after attempt cancel.
+		interruptAt := aLongTimeAgo
+		if drain != nil && drain() {
+			if until, ok := c.bodyInput.interruptDeadline(time.Now()); ok {
+				interruptAt = minDeadline(cmdDeadline, until)
+			}
+		}
+		_ = c.nc.SetDeadline(interruptAt)
+		close(finished)
+	})
 	return func(err error) error {
+		c.bodyInput.setResume(nil)
 		if !stop() {
-			// The watcher fired: I/O may have been cut mid-response.
-			c.broken = true
-			return ctx.Err()
+			<-finished
+			if err != nil || drain == nil || !drain() {
+				c.broken = true
+				return ctx.Err()
+			}
 		}
 		if err != nil {
-			if isNetworkError(err) || errors.Is(err, bufio.ErrBufferFull) {
+			if isNetworkError(err) || errors.Is(err, bufio.ErrBufferFull) || isBodyDrainError(err) {
 				c.broken = true
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -434,8 +494,35 @@ func (c *Conn) roundTrip(line string) (int, string, error) {
 	if err := c.w.Flush(); err != nil {
 		return 0, "", err
 	}
-	code, msg, err := c.readStatus()
+	readStatus := c.readStatus
+	if strings.HasPrefix(line, "BODY ") {
+		readStatus = c.readBodyStatus
+	}
+	code, msg, err := readStatus()
 	c.lastRTT = time.Since(start)
+	return code, msg, err
+}
+
+// readBodyStatus gives the status phase an absolute response window. The
+// next read goes back to the usual renewable body inactivity deadline.
+func (c *Conn) readBodyStatus() (int, string, error) {
+	if c.bodyResponseWindow == nil {
+		return c.readStatus()
+	}
+	window := c.bodyResponseWindow()
+	start := time.Now()
+	c.paced.setResponseDeadline(start.Add(window))
+	defer c.paced.setResponseDeadline(time.Time{})
+	code, msg, err := c.readStatus()
+	// A miss is a complete reply. A 222 proves completion only once
+	// BodyReader reaches the multiline terminator.
+	if err == nil && (code == 430 || code == 423 || code == 451) {
+		c.lastBodyReply = time.Now()
+	}
+	if errors.Is(err, errBodyResponseTimeout) && !c.lastBodyReply.IsZero() &&
+		start.Sub(c.lastBodyReply) <= window {
+		err = fmt.Errorf("nntp: slow response after a recent BODY reply: %w", err)
+	}
 	return code, msg, err
 }
 
@@ -663,6 +750,10 @@ func (c *Conn) RemoteIP() netip.Addr { return c.remoteIP }
 // reader must be closed (which drains any unread remainder) before the
 // connection is used again.
 func (c *Conn) Body(ctx context.Context, messageID string) (*BodyReader, error) {
+	return c.body(ctx, messageID, nil, nil)
+}
+
+func (c *Conn) body(ctx context.Context, messageID string, abandoned, canDrain func() bool) (*BodyReader, error) {
 	id, err := normalizeMessageID(messageID)
 	if err != nil {
 		return nil, err
@@ -671,7 +762,11 @@ func (c *Conn) Body(ctx context.Context, messageID string) (*BodyReader, error) 
 		return nil, errors.New("nntp: BODY while a body is being read")
 	}
 	c.bodyStarted = false
-	end, err := c.begin(ctx, c.commandTimeout)
+	var drain func() bool
+	if abandoned != nil {
+		drain = func() bool { return c.bodyInput.bodyActive() && (canDrain == nil || canDrain()) }
+	}
+	end, err := c.beginInterrupt(ctx, c.commandTimeout, false, drain)
 	if err != nil {
 		return nil, err
 	}
@@ -689,6 +784,7 @@ func (c *Conn) Body(ctx context.Context, messageID string) (*BodyReader, error) 
 		return nil, &ProtocolError{Cmd: "BODY", Code: code, Msg: msg}
 	}
 	c.bodyStarted = true
+	c.bodyInput.start(c.r.Buffered(), abandoned, canDrain)
 	c.inBody = true
 	return &BodyReader{c: c, end: end}, nil
 }
@@ -697,11 +793,15 @@ func (c *Conn) Body(ctx context.Context, messageID string) (*BodyReader, error) 
 // connection buffer. Decoding problems wrap ErrCorrupt; the connection stays
 // usable after them because the body is drained to its terminator.
 func (c *Conn) BodyDecode(ctx context.Context, messageID string, opt *yenc.DecodeOptions) (*yenc.Part, error) {
+	return c.bodyDecode(ctx, messageID, opt, func() bool { return ctx.Err() != nil }, nil)
+}
+
+func (c *Conn) bodyDecode(ctx context.Context, messageID string, opt *yenc.DecodeOptions, abandoned, canDrain func() bool) (*yenc.Part, error) {
 	if p := core.SourceProgressFrom(ctx); p != nil && p.Received != nil {
 		c.wireConn.onRead = p.Received
 		defer func() { c.wireConn.onRead = nil }()
 	}
-	br, err := c.Body(ctx, messageID)
+	br, err := c.body(ctx, messageID, abandoned, canDrain)
 	if err != nil {
 		return nil, err
 	}
@@ -713,6 +813,9 @@ func (c *Conn) BodyDecode(ctx context.Context, messageID string, opt *yenc.Decod
 	}
 	if cerr != nil {
 		return nil, cerr
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if derr != nil {
 		return part, fmt.Errorf("%w: %s: %w", ErrCorrupt, messageID, derr)
@@ -771,6 +874,7 @@ func (b *BodyReader) readBodyLine(wire bool) ([]byte, error) {
 		b.finish(err)
 		return nil, b.ioErr
 	}
+	b.c.bodyInput.observeLine(line)
 	if line[0] == '.' {
 		if len(line) == 3 && line[1] == '\r' || len(line) == 2 {
 			b.finish(nil)
@@ -792,8 +896,14 @@ func (b *BodyReader) finish(err error) {
 	}
 	b.done = true
 	b.c.inBody = false
-	if e := b.end(err); e != nil {
+	e := b.end(err)
+	b.c.bodyInput.clear()
+	if e != nil {
 		b.ioErr = fmt.Errorf("nntp: BODY: %w", e)
+	} else if err == nil && !b.c.broken {
+		// A nil finish on a closed socket can also mean a header probe
+		// deliberately left the remainder unread.
+		b.c.lastBodyReply = time.Now()
 	}
 }
 

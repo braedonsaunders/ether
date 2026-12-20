@@ -40,7 +40,27 @@ func (m *Mirror) TitleSearchKeys(ctx context.Context, query string) (map[core.Ra
 	d := store.DialectOf(m.db)
 	folded := d == store.Postgres && !store.IsASCII(query) && postgresTitleFoldReady(ctx, m.db)
 	predicate, args := titleMatchForDialect(d, "t.", query, folded)
-	rows, err := m.db.QueryContext(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args...)
+	return m.readTitleSearchKeys(ctx, "SELECT t.key FROM catalog_titles t WHERE "+predicate, args)
+}
+
+// MatchTitleSearchKeys matches title text and alternate titles among the
+// supplied keys without building a catalogue-wide search result.
+func (m *Mirror) MatchTitleSearchKeys(ctx context.Context, query string, keys []core.RatingKey) (map[core.RatingKey]bool, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	d := store.DialectOf(m.db)
+	folded := d == store.Postgres && !store.IsASCII(query) && postgresTitleFoldReady(ctx, m.db)
+	predicate, args := titleMatchRow(d, "t.", query, folded)
+	statement := "SELECT t.key FROM json_each(?) keys CROSS JOIN catalog_titles t ON t.key=keys.value WHERE " + predicate
+	if d == store.Postgres {
+		statement = "SELECT hit.key FROM " + pgKeySource + " CROSS JOIN LATERAL (SELECT t.key FROM catalog_titles t WHERE t.key=keys.key AND " + predicate + " OFFSET 0) hit"
+	}
+	return m.readTitleSearchKeys(ctx, statement, append([]any{ratingKeyJSON(keys)}, args...))
+}
+
+func (m *Mirror) readTitleSearchKeys(ctx context.Context, statement string, args []any) (map[core.RatingKey]bool, error) {
+	rows, err := m.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, err
 	}

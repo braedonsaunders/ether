@@ -272,7 +272,7 @@ func (s *Service) startVersionPrecheck(title *core.Title, rel core.Release) bool
 	s.bgWG.Add(1)
 	s.bgMu.Unlock()
 	ctx := core.WithIndexerPurpose(core.WithSpeculativeGrabs(core.WithUnattendedSearch(s.bgCtx)), core.IndexerPurposeWarmup)
-	ctx = context.WithValue(ctx, observationTitleKey{}, title)
+	ctx = context.WithValue(core.WithFetchTitle(ctx, title), observationTitleKey{}, title)
 	ctx = context.WithValue(ctx, speculativeHealthKey{}, true)
 	var owner candidateChecks // the table owns it; cancelled on expiry, eviction or Close
 	check := owner.start(ctx, s, rel)

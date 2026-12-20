@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -102,6 +103,17 @@ WHERE NOT EXISTS (SELECT 1 FROM resolver_bad b WHERE b.release_id=r.release_id A
 		}
 	}
 	return nil
+}
+
+func (s *Service) hasRuntimeReprobe(ctx context.Context, key core.RatingKey) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, r := range s.rejections[key] {
+		if r.RuntimeRejection != "" && core.CanReprobeRuntime(ctx, key, r) {
+			return true
+		}
+	}
+	return false
 }
 
 type runtimeAllowanceKey struct {
@@ -209,11 +221,12 @@ func (s *Service) RejectRuntimeRelease(ctx context.Context, t *core.Title, rel c
 	}
 	candidate := CandidateTrace{
 		origin:    rel.Origin,
+		src:       sourceOf(rel),
 		ReleaseID: rel.ID, Name: rel.Name, Indexer: rel.Indexer, IndexerID: rel.IndexerID,
 		Size: rel.Size, Attempted: true, Rejected: true, Reason: rel.RuntimeRejection,
 	}
 	trace := Trace{
-		At: s.now(), TitleKey: t.Key, TitleName: consoleTitleName(t),
+		At: s.now(), TitleKey: t.Key, ShowKey: t.EpisodeShowKey(), TitleName: consoleTitleName(t),
 		Candidates: []CandidateTrace{candidate},
 	}
 	trace.Outcome = resolveAttemptOutcome("playback", t, trace, core.ErrReleaseRejected)
@@ -221,4 +234,84 @@ func (s *Service) RejectRuntimeRelease(ctx context.Context, t *core.Title, rel c
 	recordCandidateOutcomes(&trace)
 	s.queueHistory(trace, nil)
 	return nil
+}
+
+// ClearConsensusRuntimeRejections removes only this title's runtime verdicts
+// whose measured cut agrees with the accepted runtime. Owner choices remain
+// in their separate tables, and explicit rejections are never deleted here.
+func (s *Service) ClearConsensusRuntimeRejections(ctx context.Context, key core.RatingKey, agrees func(time.Duration) bool) error {
+	s.rejectionWriteMu.Lock()
+	defer s.rejectionWriteMu.Unlock()
+
+	pin, pinned := s.PinFor(key)
+	clearVerdict := func(r core.Release) bool {
+		actual, expected := r.RejectedRuntime()
+		// Legacy records only identify unambiguous short cuts. A longer
+		// legacy verdict could be an episode with the wrong broadcast slot.
+		return actual > 0 && (r.RuntimeRejectionDuration > 0 || actual < expected) &&
+			agrees(actual) && (!pinned || !nearRelease(pin.Release, r))
+	}
+	if s.db != nil {
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		rows, err := tx.QueryContext(ctx, `SELECT release_id,release_json FROM resolver_rejected WHERE rating_key=?`, key)
+		if err != nil {
+			return err
+		}
+		type verdict struct{ id, raw string }
+		var rejected []verdict
+		for rows.Next() {
+			var v verdict
+			if err := rows.Scan(&v.id, &v.raw); err != nil {
+				rows.Close()
+				return err
+			}
+			var rel core.Release
+			if json.Unmarshal([]byte(v.raw), &rel) == nil && clearVerdict(rel) {
+				rejected = append(rejected, v)
+			}
+		}
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return err
+		}
+		if len(rejected) == 0 {
+			return nil
+		}
+		for _, v := range rejected {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM resolver_rejected WHERE rating_key=? AND release_id=? AND release_json=?`, key, v.id, v.raw); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		s.loadRejectionsFor(ctx, key)
+	} else {
+		s.mu.Lock()
+		changed := false
+		kept := s.rejections[key][:0]
+		for _, rel := range s.rejections[key] {
+			if clearVerdict(rel) {
+				changed = true
+			} else {
+				kept = append(kept, rel)
+			}
+		}
+		if changed {
+			s.rejections[key] = kept
+		}
+		s.mu.Unlock()
+		if !changed {
+			return nil
+		}
+	}
+	s.invalidateVersionPrechecks(key)
+	s.notify("rejections:" + key.String())
+	return s.forgetAvailability(ctx, key)
 }

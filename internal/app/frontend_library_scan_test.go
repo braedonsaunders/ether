@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/collections"
@@ -86,6 +88,39 @@ func TestMediaBrowserLibraryPathsFromStoredRoots(t *testing.T) {
 		t.Fatalf("locations: %v, %v", locations, err)
 	}
 
+	ref, err := json.Marshal(arr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ruleLib, err := a.libraries.Create(ctx, "TV by rule", core.TypeShow, []core.LibraryExclusion{{
+		Action: "show", MediaType: "show", Match: "all",
+		Rules: []core.CollectionRule{{Field: core.RuleFieldLibrary, Op: "is", Value: ref}},
+	}}, "hide", core.Presentations{}, libraries.WithCatalogueSources([]string{string(core.MetadataManual)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inverseRuleLib, err := a.libraries.Create(ctx, "TV by exclusion", core.TypeShow, []core.LibraryExclusion{{
+		Action: "hide", MediaType: "show", Match: "all",
+		Rules: []core.CollectionRule{{Field: core.RuleFieldLibrary, Op: "isNot", Value: ref}},
+	}}, "show", core.Presentations{}, libraries.WithCatalogueSources([]string{string(core.MetadataManual)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.storeArrReportedRoots(ctx, row, []string{`D:\TV`, `D:\New TV`, "relative"}, time.Unix(2, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.storeArrReportedRoots(ctx, row, []string{`D:\More TV`}, time.Unix(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	locations, err = a.Locations(ctx)
+	wantArr = []string{dir, `D:\TV`, `D:\New TV`}
+	slices.Sort(wantArr)
+	if err != nil || !slices.Equal(locations[arr.ID], wantArr) || !slices.Equal(locations[ruleLib.ID], wantArr) ||
+		!slices.Equal(locations[inverseRuleLib.ID], wantArr) || !slices.Equal(locations[tmdb.ID], wantArr) ||
+		len(locations[core.LibraryMovies]) != 0 {
+		t.Fatalf("locations after root refresh: %v, %v", locations, err)
+	}
+
 	paths, err := a.ItemPaths(ctx, []core.RatingKey{arrKey, localKey, core.MovieKey(1)})
 	if err != nil || len(paths) != 2 || paths[arrKey] != `D:\TV\Arr Show` || paths[localKey] != filepath.Join(dir, "Local Show") {
 		t.Fatalf("paths: %v, %v", paths, err)
@@ -108,6 +143,86 @@ func TestMediaBrowserLibraryPathsFromStoredRoots(t *testing.T) {
 		got, err := a.updatedArrIDs(ctx, source, row.URL, mappings, []string{path})
 		if err != nil || !slices.Equal(got, []int{1}) {
 			t.Fatalf("target %q resolved to %v, %v", path, got, err)
+		}
+	}
+}
+
+func TestMediaBrowserStoredArrRootsFollowConnectionURL(t *testing.T) {
+	a := arrRootsTestApp(t)
+	ctx := context.Background()
+	row := config.ArrIntegration{
+		ID: "moved", Kind: "sonarr", Name: "Sonarr", URL: "http://old.test", APIKey: "fixture",
+		ArrSyncSettings: config.ArrSyncSettings{RootFolder: "/configured"},
+	}
+	save := func() {
+		t.Helper()
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.ArrIntegrations = []config.ArrIntegration{row}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	save()
+	source := core.ArrCatalogueSourcePrefix + row.ID
+	if err := a.storeArrLocalRoots(ctx, row, ArrRootDiscovery{
+		ConnectionID: row.ID,
+		Mappings:     []ArrPathMapping{{ArrRoot: "/remote", EtherRoot: t.TempDir()}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.storeArrReportedRoots(ctx, row, []string{"/remote", "/reported"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	roots, err := a.storedArrLibraryRoots(ctx, a.activeArrSources())
+	if err != nil || !slices.Contains(roots[source], "/remote") || !slices.Contains(roots[source], "/reported") ||
+		len(a.arrPathMappings(ctx, row)) != 1 {
+		t.Fatalf("old connection roots are missing: %v, %v", roots, err)
+	}
+	row.URL = "http://new.test"
+	save()
+	roots, err = a.storedArrLibraryRoots(ctx, a.activeArrSources())
+	if err != nil || !slices.Equal(roots[source], []string{"/configured", "", "", ""}) || len(a.arrPathMappings(ctx, row)) != 0 {
+		t.Fatalf("roots after changing connection URL: %v, %v", roots, err)
+	}
+}
+
+func TestMediaBrowserLibraryPathsKeepArrConnectionsSeparate(t *testing.T) {
+	a := arrRootsTestApp(t)
+	ctx := context.Background()
+	radarr := config.ArrIntegration{ID: "movies", Kind: "radarr", Name: "Radarr", URL: "http://radarr.test", APIKey: "fixture"}
+	sonarr := config.ArrIntegration{ID: "series", Kind: "sonarr", Name: "Sonarr", URL: "http://sonarr.test", APIKey: "fixture"}
+	if err := a.cfg.Update(func(c *config.Config) error {
+		c.ArrIntegrations = []config.ArrIntegration{radarr, sonarr}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wantPaths := map[core.LibraryID][]string{}
+	for _, tc := range []struct {
+		connection config.ArrIntegration
+		paths      []string
+	}{
+		{radarr, []string{"/movies"}},
+		{sonarr, []string{"/anime", "/tv"}},
+	} {
+		lib, err := a.libraries.Create(ctx, tc.connection.Name, core.MediaType(tc.connection.MediaType()), nil, "", core.Presentations{},
+			libraries.WithCatalogueSources([]string{core.ArrCatalogueSourcePrefix + tc.connection.ID}))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.storeArrReportedRoots(ctx, tc.connection, tc.paths, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		wantPaths[lib.ID] = tc.paths
+	}
+	locations, err := a.Locations(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range wantPaths {
+		if !slices.Equal(locations[id], want) {
+			t.Errorf("library %d: got %v, want %v", id, locations[id], want)
 		}
 	}
 }

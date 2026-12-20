@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -77,6 +78,13 @@ func (c *Catalog) RecordConsoleReleaseEvidence(ctx context.Context, key core.Rat
 		return err
 	}
 	defer finish()
+	if err := store.GuardAvailabilityPolicyWrite(ctx, c.db, tx, policy); err != nil {
+		if errors.Is(err, store.ErrAvailabilityPolicyChanged) {
+			return nil
+		}
+		return err
+	}
+
 	hdr, dv, atmos := 0, 0, 0
 	if r.Info.HDR10 {
 		hdr = 1

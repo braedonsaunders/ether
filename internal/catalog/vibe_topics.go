@@ -71,6 +71,11 @@ func (c *Catalog) browseIndexHint(f core.Filter) string {
 		return hint
 	}
 	if store.DialectOf(c.db) != store.Postgres {
+		for _, credit := range f.Credits {
+			if !credit.Exclude && len(credit.People) == 1 && len(credit.Names) == 0 {
+				return " NOT INDEXED"
+			}
+		}
 		for _, leaf := range mandatoryConsoleFilters(f) {
 			if leaf.Topic != "" {
 				return " NOT INDEXED"

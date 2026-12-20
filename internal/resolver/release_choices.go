@@ -68,6 +68,11 @@ func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveReques
 	wanted := wantedAudio(dec.profile, req.User, s.catalogLanguage())
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	var ready, other []core.ReleaseVariant
+	ids := make([]string, 0, len(ranked))
+	for _, candidate := range ranked {
+		ids = append(ids, candidate.rel.ID)
+	}
+	verified := s.verifiedAmong(ctx, ids)
 	seen := make(map[string]bool, len(ranked))
 	for _, candidate := range clearIdentityVariants(ranked) {
 		rel := candidate.rel
@@ -82,7 +87,9 @@ func (s *Service) rankReleaseChoices(ctx context.Context, req core.ResolveReques
 		if !candidate.videoProbed {
 			info = estimateVariantInfo(req.Title, sizedForEpisode(rel), wanted)
 		}
-		availability, note := s.classifyVariantAvailability(ctx, req.Title.Key, rel, false, true)
+		availability, note := s.classifyVariantAvailabilityWithVerification(req.Title.Key, rel, false, true, func() bool {
+			return verified[rel.ID]
+		})
 		// withVaultVersionSources only adds verified Usenet descriptors.
 		if availability == core.VersionFetch && rel.Protocol == core.ProtocolUsenet && vault.KeyOf(rel) != "" {
 			availability, note = core.VersionCached, ""

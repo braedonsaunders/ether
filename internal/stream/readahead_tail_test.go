@@ -253,9 +253,9 @@ func publishedOnce(t *testing.T, start func(*testing.T, *tailLaneFetcher, *Engin
 			}
 			gotCause(t, f, "the losing")
 			f.open(second) // its late reply arrives
-			if err := e.Close(); err != nil {
-				t.Fatal(err)
-			}
+			// Drain both flights, including their disk writes. Close also
+			// empties the local hot buffer, which we still need to inspect.
+			e.wg.Wait()
 			if n := cache.puts.Load(); n != 1 {
 				t.Fatalf("disk cache written %d times, want once", n)
 			}

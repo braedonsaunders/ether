@@ -149,9 +149,12 @@ func TestViewsSurviveEviction(t *testing.T) {
 		kept = append(kept, held{off, views})
 	}
 	// Evict: read the rest of the file through a small hot buffer and RAM
-	// cache, then drop what remains.
+	// cache, then trim the hot buffer as if memory pressure took its budget
+	// to zero and clear shared RAM.
 	readViews(t, src, data, 0, len(data))
-	e.hot.dropRelease(src.rel.digest)
+	e.hot.mu.Lock()
+	e.hot.trimLocked(0)
+	e.hot.mu.Unlock()
 	e.hot.extended.Clear()
 	for _, h := range kept {
 		for _, v := range h.views {
@@ -338,60 +341,67 @@ func TestViewSinkSpoilMaterializesPriorViews(t *testing.T) {
 	}
 }
 
+type oversizedViewFetcher struct {
+	*fakeFetcher
+	id string
+}
+
+func (f oversizedViewFetcher) BodyPart(ctx context.Context, id string, groups []string, prio core.Priority) ([]byte, core.ArticlePart, error) {
+	data, part, err := f.fakeFetcher.BodyPart(ctx, id, groups, prio)
+	if err == nil && id == f.id {
+		buf := make([]byte, len(data), maxLentSegmentBytes+1)
+		copy(buf, data)
+		data = buf
+	}
+	return data, part, err
+}
+
 // A repaired span or an oversized backing array is copied into p instead of
 // being lent as a view, even when earlier segments of the same read already
 // lent into the sink and p starts with stale bytes from a buffer pool.
 func TestViewsCopyRepairedSpansAndOversizedSegments(t *testing.T) {
 	for _, tc := range []struct {
-		name string
-		make func(raw []byte) *segData
+		name      string
+		oversized bool
 	}{
-		{
-			name: "repairedSpan",
-			make: func(raw []byte) *segData {
-				return &segData{
-					data:         bytes.Clone(raw),
-					begin:        100_000,
-					fileSize:     300_000,
-					total:        3,
-					name:         "views.mkv",
-					repairedSpan: true,
-				}
-			},
-		},
-		{
-			name: "oversizedCap",
-			make: func(raw []byte) *segData {
-				buf := make([]byte, len(raw), maxLentSegmentBytes+1)
-				copy(buf, raw)
-				return &segData{
-					data:       buf,
-					begin:      100_000,
-					fileSize:   300_000,
-					total:      3,
-					name:       "views.mkv",
-					rangeExact: true,
-				}
-			},
-		},
+		{name: "repairedSpan"},
+		{name: "oversizedCap", oversized: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeFetcher()
 			data := mkvBytes(19, 300_000)
 			doc := post(t, f, 100_000, postFile{name: "views.mkv", data: data})
-			e := newTestEngine(t, f, nil, Options{HotBufferBytes: 4 << 20, ReadAheadMin: 1, ReadAheadMax: 1})
+			var fetcher core.ArticleFetcher = f
+			if tc.oversized {
+				fetcher = oversizedViewFetcher{fakeFetcher: f, id: postID("views.mkv", 2)}
+			}
+			e := newTestEngine(t, fetcher, nil, Options{HotBufferBytes: maxLentSegmentBytes, ReadAheadMin: 1, ReadAheadMax: 1})
 			src := openSource(t, e, "views-cap-"+tc.name, doc).(*source)
 			pf := src.plan.vols[0]
-			// Warm slot 0 so it is lent first, then place the non-lendable segment in slot 1.
-			if _, err := src.ReadAtContext(context.Background(), make([]byte, 16), 0); err != nil {
+			// Warm only slot 0 so it is lent first and slot 1 remains
+			// available for the repaired span or oversized fetch.
+			if _, err := src.ReadMetadataAtContext(context.Background(), make([]byte, 16), 0); err != nil {
 				t.Fatal(err)
 			}
-			e.hot.put(segKey{src.rel.digest, pf.cacheSlot(1)}, tc.make(data[100_000:200_000]))
+			key := segKey{src.rel.digest, pf.cacheSlot(1)}
+			if !tc.oversized {
+				e.hot.put(key, &segData{
+					data:         bytes.Clone(data[100_000:200_000]),
+					begin:        100_000,
+					fileSize:     300_000,
+					total:        3,
+					name:         "views.mkv",
+					repairedSpan: true,
+				})
+			}
 			// Dirty buffer (as returned by playback's sync.Pool) spanning slots 0, 1 and 2.
 			p := bytes.Repeat([]byte{0x5a}, 200_000)
 			n, views, err := src.ReadViewsAtContext(context.Background(), p, 50_000)
 			if err != nil || n != len(p) || views != nil || !bytes.Equal(p, data[50_000:250_000]) {
 				t.Fatalf("ReadViewsAtContext = n=%d views=%v err=%v matches=%v", n, views != nil, err, bytes.Equal(p, data[50_000:250_000]))
+			}
+			if tc.oversized && e.hot.has(key) {
+				t.Fatal("oversized fetch was retained in the hot buffer")
 			}
 		})
 	}

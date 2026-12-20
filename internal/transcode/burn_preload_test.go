@@ -102,12 +102,15 @@ func TestColdHLSCancelStopsUnindexedTextBurnScan(t *testing.T) {
 
 // flowLease models the encoder input scope: flowing = completed writes are
 // advancing; held = a write is pending on a reader that stopped reading.
-type flowLease struct{ flowing, held atomic.Bool }
+type flowLease struct{ flowing, held, waiting atomic.Bool }
 
 func (f *flowLease) EncoderInputFlowingSince(time.Time) bool {
 	return f.flowing.Load() || f.held.Load()
 }
 func (f *flowLease) EncoderInputWroteSince(time.Time) bool { return f.flowing.Load() }
+func (f *flowLease) EncoderInputWaitingForData() bool {
+	return f.waiting.Load() && !f.held.Load()
+}
 
 func burnWatchSession(t *testing.T, burn bool, flowing bool, age time.Duration, frames int64) (*Session, *run, *flowLease) {
 	t.Helper()
@@ -210,6 +213,39 @@ func TestBurnPreloadHardwareStartupKeepsHW(t *testing.T) {
 				t.Fatalf("hardware failure = %q, stalled = %v, forceCPU = %v; want failure/stall %v and device failover", r.hardwareFailure, r.stalled, s.forceCPU, tc.failed)
 			}
 		})
+	}
+}
+
+func TestHardwareDASHStartupExcludesInputWait(t *testing.T) {
+	s, r, lease := burnWatchSession(t, false, false, 12*time.Second, 0)
+	s.proto = core.ProtocolDASH
+	s.m.opts.manifestWait = 15 * time.Second
+	s.m.opts.segmentTimeout = 45 * time.Second
+	r.hw = true
+	r.spec.Accel.Name = AccelQSV
+	r.startupInput = lease
+	lease.waiting.Store(true)
+
+	var w runWatchdog
+	w.check(s, r)
+	route := routeFor(r.spec.Accel)
+	if r.stalled || r.hardwareFailure != "" || s.gpuFailover.failed[route] {
+		t.Fatal("the slow source caused hardware failover")
+	}
+
+	// Input becomes available. The encoder still gets its startup budget.
+	lease.waiting.Store(false)
+	lease.flowing.Store(true)
+	w.check(s, r)
+	if r.stalled || r.hardwareFailure != "" || s.gpuFailover.failed[route] {
+		t.Fatal("the encoder inherited time spent waiting for input")
+	}
+
+	// The input remains available, but FFmpeg delivers no fragment.
+	r.started = r.started.Add(-8 * time.Second)
+	w.check(s, r)
+	if !r.stalled || r.hardwareFailure == "" || !s.gpuFailover.failed[route] {
+		t.Fatal("the encoder did not fail over after spending its startup budget")
 	}
 }
 

@@ -51,8 +51,8 @@ const (
 // A fixed cutoff keeps the fallback policy the same on subsequent pages.
 const searchFullMatchCutoff = 10
 
-func mergeKeywordSearch(query string, titles, pluginHits []core.Title) []core.Title {
-	items := mergeRankedSearchTitles(titles, pluginHits)
+func mergeKeywordSearch(ctx context.Context, query string, titles, pluginHits []core.Title) []core.Title {
+	items := mergeRankedSearchTitles(ctx, titles, pluginHits)
 	matchTitle := catalog.MultiTermTitleMatch(query)
 	if matchTitle == nil || len(items) == 0 {
 		return items
@@ -221,9 +221,16 @@ func (s *Service) UnifiedSearch(ctx context.Context, viewer *core.Viewer, device
 		out.Descriptive = &frontend.DescriptiveSearchStatus{State: frontend.DescriptivePending, RetryAfterSeconds: unifiedRetrySeconds}
 		return out, nil
 	}
-	described, err := s.DescriptiveSearch(ctx, viewer, device, query, q)
-	if err != nil {
-		// No description match: the title results stand.
+	read := frontend.StartSearchRead(ctx, func(ctx context.Context) frontend.SearchPage {
+		page, _ := s.readDescriptiveSearch(ctx, viewer, device, query, q)
+		return page
+	})
+	described := frontend.ReadSearchResult(ctx, read)
+	if described.Descriptive == nil {
+		if ctx.Err() != nil {
+			out.Pending = true
+			out.RetryAfterSeconds = unifiedRetrySeconds
+		}
 		return out, nil
 	}
 	out.Descriptive = described.Descriptive

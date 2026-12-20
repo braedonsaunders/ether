@@ -41,7 +41,7 @@ func (h *Handler) writeCatalogDescription(w http.ResponseWriter, r *http.Request
 	writeJSON(w, http.StatusOK, map[string]any{
 		"state": result.State, "retryAfterSeconds": result.RetryAfterSeconds,
 		"budgetMs": core.DescriptiveSearchBudget.Milliseconds(),
-		"spec":     result.Spec, "items": cardsFor(result.Items),
+		"spec":     result.Spec, "items": h.cardsFor(r, result.Items),
 	})
 }
 

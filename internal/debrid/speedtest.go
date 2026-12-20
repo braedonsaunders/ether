@@ -82,6 +82,7 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 			return r
 		}
 		p.URL, p.OnReplayEdge, p.Redirectable = dl.URL, false, dl.redirectable
+		e.svc.attestProviderLink(account.p, &p)
 	}
 
 	start := time.Now()
@@ -169,7 +170,9 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 		return nil
 	}
 	test = e.providerMediaContext(test, id, p.URL)
+	test = e.svc.withProviderLinkDNS(test, p, p.URL)
 	test = context.WithValue(test, speedDialKey{}, true)
+	test = context.WithValue(test, fetchModeKey{}, fetchSpeedProbe)
 
 	var traceMu sync.Mutex
 	opened := make(map[net.Conn]struct{})
@@ -187,10 +190,13 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	resp, _, err := e.send(test, &client, p.URL, from, to, nil)
 	var bytes int64
 	var readers int
+	var hostThrottle *torBoxHostThrottle
 	switch {
 	case err != nil:
 		if errors.Is(err, errSpeedDialBusy) {
 			r.Status, r.SpareOnly = "busy", true
+		} else if errors.As(err, &hostThrottle) {
+			r.Status, r.Refused = "paused", 1
 		} else if isConnRefused(err) {
 			r.Refused = 1
 		}
@@ -221,6 +227,8 @@ func (e *Engine) SpeedTest(ctx context.Context, id string, playback bool, expect
 	if resp != nil {
 		resp.Body.Close()
 	}
+	e.discardRange(test, bytes)
+	e.logRangeTraffic(test, fetchSpeedProbe)
 	elapsed := time.Since(start)
 	traceMu.Lock()
 	r.Opened = len(opened)

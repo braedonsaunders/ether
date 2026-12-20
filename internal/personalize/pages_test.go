@@ -418,19 +418,30 @@ func TestSuppressedEngineRowWhenThePageBuildsItsOwn(t *testing.T) {
 	}
 }
 
-func TestUnsavedPluginPageIsCuratedOverItsShelves(t *testing.T) {
+func TestUnsavedPluginPageKeepsPluginRowsInProducerOrder(t *testing.T) {
 	libs := map[core.LibraryID]core.PageLibrary{9: {ID: 9, Name: "Music", Plugin: "Music"}}
 	pl := compilePage(DefaultPage(core.LibraryPage(9, "home")), false, 1, libs)
 	e := &Engine{}
+	const nonPluginHub = "home.trending"
 	rows := []core.HomeRow{
 		pageServedRow("plugin:9:continue", KindContinue, 2),
 		pageServedRow("plugin:9:facet:genre:rock", "plugin", 8),
+		pageServedRow(nonPluginHub, KindTrending, 8),
 		pageServedRow("plugin:9:shelf:new", "plugin", 8),
 		pageServedRow("plugin:9:shelf:charts", "plugin", 8),
 	}
 	got := arrangePage(rows, e.pluginDefaultPlan(pl, rows), 1, hubContext(testNow, core.DeviceTV), 8)
-	if ids := pageVisibleIDs(got); !slices.Equal(ids, []string{"plugin:9:continue", "plugin:9:shelf:new", "plugin:9:shelf:charts"}) {
-		t.Fatalf("plugin default = %v", ids)
+	if slices.ContainsFunc(got, func(row core.HomeRow) bool { return row.HubID == nonPluginHub }) {
+		t.Fatalf("non-plugin row %q appeared on the plugin page", nonPluginHub)
+	}
+	want := []string{
+		"plugin:9:continue",
+		"plugin:9:facet:genre:rock",
+		"plugin:9:shelf:new",
+		"plugin:9:shelf:charts",
+	}
+	if ids := pageVisibleIDs(got); !slices.Equal(ids, want) {
+		t.Fatalf("plugin page rows = %v, want %v", ids, want)
 	}
 }
 
@@ -584,6 +595,43 @@ func TestPinCollisionAndNeighbourWhy(t *testing.T) {
 	}
 	if want := "Pinned to #2 for everyone; home.popular is pinned there too, so it's at #3"; got[2].Why != want {
 		t.Fatalf("collision why = %q", got[2].Why)
+	}
+}
+
+func TestPageSourcesActivityCards(t *testing.T) {
+	h := newHarness(t, func(o *Options) {
+		o.PageLibraries = func(context.Context) []core.PageLibrary {
+			return []core.PageLibrary{
+				{ID: 1, MediaType: core.TypeMovie, Caps: []string{core.CapProgress}},
+				{ID: 2, MediaType: core.TypeShow, Caps: []string{core.CapProgress, core.CapEpisodes}},
+				{ID: 3, Caps: []string{core.CapProgress, core.CapEpisodes}},
+			}
+		}
+	})
+	for _, tc := range []struct {
+		page core.PageKey
+		kind string
+		card string
+	}{
+		{core.PageHome, KindContinue, core.CardLandscape},
+		{core.PageHome, KindUpNext, core.CardLandscape},
+		{libPage(1), KindContinue, ""},
+		{libPage(2), KindContinue, core.CardLandscape},
+		{libPage(3), KindContinue, core.CardLandscape},
+	} {
+		t.Run(string(tc.page)+"/"+tc.kind, func(t *testing.T) {
+			sources, err := h.e.PageSources(context.Background(), tc.page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			i := slices.IndexFunc(sources.Sources, func(s core.PageSource) bool { return s.Kind == tc.kind })
+			if i < 0 {
+				t.Fatalf("source %q is missing", tc.kind)
+			}
+			if got := sources.Sources[i].Look.Card; got != tc.card {
+				t.Errorf("usual card = %q, want %q", got, tc.card)
+			}
+		})
 	}
 }
 

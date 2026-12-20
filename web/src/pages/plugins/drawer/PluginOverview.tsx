@@ -56,6 +56,7 @@ import {
 } from "../types";
 import { callImdb, resolveTitles, resultCount, type PluginCall, type TitleCardLite } from "./calls";
 import { formatPollInterval, healthSummary, type HealthSummary } from "./health";
+import { IndexerActivity, isIndexerSource, type IndexerActivityState } from "./IndexerActivity";
 import { liveTVKind, primaryContribution } from "./kinds";
 
 /**
@@ -66,6 +67,7 @@ import { liveTVKind, primaryContribution } from "./kinds";
 export function PluginOverview({
   detail,
   calls,
+  indexerActivity,
   onClose,
   onRetry,
   onFresh,
@@ -74,6 +76,7 @@ export function PluginOverview({
 }: {
   detail: PluginDetail;
   calls: PluginCall[] | null;
+  indexerActivity: IndexerActivityState;
   onClose: () => void;
   onRetry: () => Promise<void>;
   /** Reload the plugin quietly after a live call, so its health is current. */
@@ -121,6 +124,7 @@ export function PluginOverview({
       <LiveNow
         detail={detail}
         calls={calls}
+        indexerActivity={indexerActivity}
         liveEvents={liveEvents}
         onClose={onClose}
         onFresh={onFresh}
@@ -503,12 +507,14 @@ function LibrarySyncNow({
 function LiveNow({
   detail,
   calls,
+  indexerActivity,
   liveEvents,
   onClose,
   onFresh,
 }: {
   detail: PluginDetail;
   calls: PluginCall[] | null;
+  indexerActivity: IndexerActivityState;
   liveEvents: PluginLiveEventsState;
   onClose: () => void;
   onFresh?: () => void;
@@ -521,6 +527,14 @@ function LiveNow({
     case "list_source":
       return <CatalogueNow detail={detail} onClose={onClose} onFresh={onFresh} />;
     case "stream_source":
+      if (isIndexerSource(detail)) {
+        return (
+          <DashboardPanel title={t("Searches and downloads")} icon={<Film size={16} />}>
+            <p className="mb-3 text-sm text-fg-muted">{t("This month")}</p>
+            <IndexerActivity state={indexerActivity} />
+          </DashboardPanel>
+        );
+      }
       return (
         <LookupsNow
           detail={detail}

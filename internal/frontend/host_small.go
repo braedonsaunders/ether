@@ -20,6 +20,9 @@ import (
 type HostConfig = config.Config
 type HostQualityConfig = config.Quality
 
+// ReleaseModeImmediate is the host's release mode without an availability gate.
+const ReleaseModeImmediate = config.ModeImmediate
+
 // Operator capabilities checked at frontend request boundaries.
 const (
 	OperatorDownloads = operatorpolicy.Downloads
@@ -64,6 +67,11 @@ func RegisterMigration(component string, version int, sql string) {
 	store.Register(component, version, sql)
 }
 
+// RegisterPostgresMigration supplies the PostgreSQL form of a frontend migration.
+func RegisterPostgresMigration(component string, version int, sql string) {
+	store.RegisterDialect(component, version, store.Postgres, sql)
+}
+
 // DatabaseLockWait reports the write-lock wait recorded so far for the unit of
 // work ctx measures (one HTTP request in production), and false when ctx
 // carries no measurement. Callers log the difference between two readings.
@@ -73,6 +81,10 @@ func DatabaseLockWait(ctx context.Context) (time.Duration, bool) {
 		return 0, false
 	}
 	return stats.LockWait(), true
+}
+
+func CarryQueryStats(ctx, request context.Context) context.Context {
+	return store.CarryQueryStats(ctx, request)
 }
 
 func DetachQueryStats(ctx context.Context) context.Context {

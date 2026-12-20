@@ -220,46 +220,7 @@ func ProjectWithText(item core.KindItem, decl plugins.MediaKindMeta, present cor
 		}
 	}
 
-	// Artwork roles.
-	if len(item.Art) > 0 {
-		var thumb string
-		for _, a := range PresentationArt(item) {
-			u := strings.TrimSpace(a.URL)
-			if u == "" {
-				continue
-			}
-			switch strings.ToLower(strings.TrimSpace(a.Role)) {
-			case "", "poster", "cover", "front", "square":
-				if t.PosterPath == "" {
-					t.PosterPath = u
-				}
-			case "backdrop":
-				if t.BackdropPath == "" {
-					t.BackdropPath = u
-				}
-			case "logo":
-				if t.LogoPath == "" {
-					t.LogoPath = u
-				}
-			case "thumb":
-				if thumb == "" {
-					thumb = u
-				}
-			}
-		}
-		t.ThumbPath = thumb
-		if mediaType == core.TypeEpisode {
-			t.StillPath = thumb
-			if t.PosterPath == "" {
-				t.PosterPath = thumb
-			}
-		} else if t.PosterPath == "" {
-			t.PosterPath = thumb
-		}
-		if t.PosterPath == "" && t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardLandscape {
-			t.PosterPath = t.BackdropPath
-		}
-	}
+	ApplyArtwork(&t, item)
 
 	// Extract runtime from any declared "duration" field or well-known duration keys.
 	if sec := extractDurationSeconds(item.Fields, decl); sec > 0 {
@@ -1206,6 +1167,19 @@ func PresentationArt(item core.KindItem) []core.KindArtRef {
 	if item.Ref.Plugin() != "ether.music" || item.Level == "concert" {
 		return item.Art
 	}
+	hasCover := false
+	for _, image := range item.Art {
+		switch strings.ToLower(strings.TrimSpace(image.Role)) {
+		case "", "poster", "cover", "front", "square", "thumb":
+			hasCover = strings.TrimSpace(image.URL) != ""
+		}
+		if hasCover {
+			break
+		}
+	}
+	if !hasCover {
+		return item.Art
+	}
 	var art []core.KindArtRef
 	for i, image := range item.Art {
 		if strings.EqualFold(strings.TrimSpace(image.Role), "backdrop") && image.Width > 0 && image.Width <= image.Height {
@@ -1223,4 +1197,48 @@ func PresentationArt(item core.KindItem) []core.KindArtRef {
 		return art
 	}
 	return item.Art
+}
+
+// ApplyArtwork projects the stored artwork roles onto an already projected title.
+func ApplyArtwork(t *core.Title, item core.KindItem) {
+	if len(item.Art) > 0 {
+		var thumb string
+		for _, a := range PresentationArt(item) {
+			u := strings.TrimSpace(a.URL)
+			if u == "" {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(a.Role)) {
+			case "", "poster", "cover", "front", "square":
+				if t.PosterPath == "" {
+					t.PosterPath = u
+				}
+			case "backdrop":
+				if t.BackdropPath == "" {
+					t.BackdropPath = u
+				}
+			case "logo":
+				if t.LogoPath == "" {
+					t.LogoPath = u
+				}
+			case "thumb":
+				if thumb == "" {
+					thumb = u
+				}
+			}
+		}
+		t.ThumbPath = thumb
+		if t.Type == core.TypeEpisode {
+			t.StillPath = thumb
+			if t.PosterPath == "" {
+				t.PosterPath = thumb
+			}
+		} else if t.PosterPath == "" {
+			t.PosterPath = thumb
+		}
+		if t.PosterPath == "" && t.KindPresentation != nil && t.KindPresentation.CardShape == core.CardLandscape {
+			t.PosterPath = t.BackdropPath
+		}
+	}
+
 }

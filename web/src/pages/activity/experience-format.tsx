@@ -4,8 +4,13 @@ import { Link } from "react-router-dom";
 import { getLocale, t, tn, tx } from "../../i18n";
 import type { AttemptOutcome } from "./types";
 import { formatBitrate, fixed, formatPercent } from "../../lib/format";
-import { decisionErrorSummary } from "../../lib/quality-fallback";
-import type { ExperienceCause, ExperienceMetrics, ReasonKind } from "./types";
+import { decisionErrorSummary, differentTitleReason } from "../../lib/quality-fallback";
+import {
+  mp4InterleaveRemuxLabel,
+  type ExperienceCause,
+  type ExperienceMetrics,
+  type ReasonKind,
+} from "./types";
 
 /** Targets the owner approved: start ≤5 s good, ≤10 s fair; buffering <1/h good. */
 export const START_GOOD_MS = 5_000;
@@ -115,6 +120,8 @@ export function badness(m: ExperienceMetrics): number {
 export function reasonPhrase(kind: ReasonKind | "", detail: string): string {
   const d = detail.trim().toUpperCase();
   switch (kind) {
+    case "mp4_interleave":
+      return mp4InterleaveRemuxLabel();
     case "audio_codec":
       return d ? t("the audio format ({format})", { format: d }) : t("the audio format");
     case "audio_limit":
@@ -137,6 +144,8 @@ export function reasonPhrase(kind: ReasonKind | "", detail: string): string {
       return d ? t("the file type ({format})", { format: d }) : t("the file type");
     case "hdr":
       return t("missing HDR or Dolby Vision support");
+    case "startup_recovery":
+      return t("a change to help playback start");
     case "client_setting":
       return t("the app's own quality settings");
     case "server_delivery":
@@ -209,6 +218,8 @@ export function failedReason(reason: string, outcome?: AttemptOutcome): string {
     return t("The folder or drive holding this file is offline");
   }
   switch (outcome?.code) {
+    case "plex_sign_in_rejected":
+      return t("This device's Plex sign-in wasn't accepted");
     case "indexer_login_rejected":
       return t("{indexer} rejected Ether's login — check its API key in Sources > Indexers", {
         indexer: outcome.subject || t("An indexer"),
@@ -247,6 +258,8 @@ export function failedReason(reason: string, outcome?: AttemptOutcome): string {
       return t("The stream would exceed the current quality limit");
     case "plugin_source_open_failed":
       return outcome.detail || reason;
+    case "playback_already_stopped":
+      return t("Playback had already stopped when the app asked for the stream");
     case "canceled":
       return t("The app stopped waiting");
     case "picture_stalled_at_start":
@@ -254,12 +267,15 @@ export function failedReason(reason: string, outcome?: AttemptOutcome): string {
     case "left_before_picture":
       return t("Left before the picture appeared");
     case "no_release":
-    case "no_matching_version":
+    case "no_matching_version": {
+      const differentTitle = differentTitleReason(outcome.detail || reason);
+      if (differentTitle) return differentTitle;
       if (outcome.candidates != null) {
         return `${t("No playable version found")}. ${t("Search results ({count})", { count: outcome.candidates })}`;
       }
       reason ||= outcome.detail || t("No playable version found");
       break;
+    }
     case "source_missing":
       return t("Part of the release is missing");
     case "timeout":

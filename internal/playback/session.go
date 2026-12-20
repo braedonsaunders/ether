@@ -45,6 +45,8 @@ type probeRangeReadsKey struct{}
 // generation is one opened source of a session. A failover creates a new
 // generation; the old one is retired and closed once in-flight reads end.
 type generation struct {
+	startupMediaServed bool // guarded by sess.mu
+
 	startupProbeProgress atomic.Pointer[core.SourceProgress]
 	probeRangeReads      atomic.Pointer[probeRangeReads]
 	filePlaybackFailure  atomic.Pointer[string]
@@ -319,6 +321,7 @@ type session struct {
 	viewerAt              time.Time
 	viewerState           string
 	viewing               viewingClock          // guarded by mu
+	outputViewing         outputViewingClock    // guarded by mu
 	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
 	choiceLastPos         time.Duration         // guarded by mu
 	choicePlayed          time.Duration         // guarded by mu
@@ -361,6 +364,10 @@ type session struct {
 	startupReady          bool
 	startupRecovering     bool
 	startupFailed         bool
+
+	startupDeliveryInterrupted bool   // guarded by mu
+	startupDeliveryEpoch       uint64 // guarded by mu
+
 	// kindOpen opens a non-catalogue plugin item's bytes (spec §15.1). When
 	// set, the session bypasses resolution/failover and opens this source
 	// directly, then runs the normal probe/decision pipeline.
@@ -398,6 +405,7 @@ type session struct {
 
 	mu                 sync.Mutex
 	preparedOnly       bool
+	discPrewarm        bool
 	switchFrom         string // staged source, awaiting the active session handover
 	preparedForPreroll bool
 	lastPreroll        time.Time
@@ -410,18 +418,18 @@ type session struct {
 	originalRecoveryTried bool
 	originalRevision      string
 
-	cur                *generation
-	virtualGen         *generation // generation whose layout virtual mirrors
-	gens               int
-	tried              []string
-	preference         string // owner's preferred release when the session opened
-	preferenceFailed   bool   // the session tried the preference and fell back; survives unpause
-	alternates         []core.Release
-	altVersionSelector string // slot selector carried by alternates when a slot pick fails over
-	altScreen          core.ScreenSize
-	altQualityFallback string // fallback note carried by alternates when a stepped-down pick fails over
-	failovers          int
-	downFailovers      int
+	cur                  *generation
+	virtualGen           *generation // generation whose layout virtual mirrors
+	gens                 int
+	tried                []string
+	preference           string // owner's preferred release when the session opened
+	preferenceFailed     bool   // the session tried the preference and fell back; survives unpause
+	alternates           []core.Release
+	altVersionSelector   string // slot selector carried by alternates when a slot pick fails over
+	altScreenEncodeLimit bool
+	altQualityFallback   string // fallback note carried by alternates when a stepped-down pick fails over
+	failovers            int
+	downFailovers        int
 	// downMisses counts speed-driven down-failovers that found no
 	// lower-bitrate release. They count toward MaxDownFailovers so a
 	// source that stays too slow cannot retry forever.
@@ -454,6 +462,8 @@ type session struct {
 	directFillUntil          time.Time // active initial/post-seek buffer-fill window for direct-play upload-budget metering
 	openedAt                 time.Time // last Prepare/MarkSurfaceOpened time for StartupGrace
 	pausedAt                 time.Time // set when viewerState enters "paused"
+	lastActionAt             time.Time // last real viewer control action or advancing playback position
+	awayReleased             bool      // true once away resource release ran for the current pause
 	stopAt                   time.Time // set by a "stopped" timeline; expiry after a grace
 	decision                 core.DecisionKind
 	decisionReason           string
@@ -521,6 +531,7 @@ func newSession(id string, ident identity, user *core.User, caps core.ClientCaps
 		startedAt:        now,
 		openedAt:         now,
 		lastActive:       now,
+		lastActionAt:     now,
 		failSem:          make(chan struct{}, 1),
 		rate:             rateMeter{},
 		genSince:         now,
@@ -603,6 +614,9 @@ func (s *session) adopt(g *generation) {
 		s.modTime = s.startedAt
 	}
 	s.modTime = s.modTime.UTC().Truncate(time.Second)
+	if s.viewerState == "paused" {
+		s.setSourcePausedLocked(true)
+	}
 }
 
 func (s *session) current() *generation {
@@ -643,6 +657,34 @@ func (s *session) invalidateDirectRetryLocked() {
 	}
 }
 
+func (s *session) setSourcePausedLocked(paused bool) {
+	if s.cur == nil || s.cur.src == nil {
+		return
+	}
+	type pausableSource interface{ SetPlaybackPaused(bool) }
+	if p, ok := s.cur.src.(pausableSource); ok {
+		p.SetPlaybackPaused(paused)
+		return
+	}
+	if p, ok := sharedInner(s.cur.src).(pausableSource); ok {
+		p.SetPlaybackPaused(paused)
+	}
+}
+
+func (s *session) releaseSourcePausedBuffersLocked() {
+	if s.cur == nil || s.cur.src == nil {
+		return
+	}
+	type bufferReleaser interface{ ReleasePausedBuffers() }
+	if r, ok := s.cur.src.(bufferReleaser); ok {
+		r.ReleasePausedBuffers()
+		return
+	}
+	if r, ok := sharedInner(s.cur.src).(bufferReleaser); ok {
+		r.ReleasePausedBuffers()
+	}
+}
+
 func (s *session) setViewerStateLocked(state string, now time.Time) {
 	if state == "paused" || state == "stopped" {
 		s.cancelReadAheadPreparationLocked()
@@ -656,9 +698,15 @@ func (s *session) setViewerStateLocked(state string, now time.Time) {
 	if state == "paused" {
 		if s.viewerState != "paused" || s.pausedAt.IsZero() {
 			s.pausedAt = now
+			if s.lastActionAt.Before(now) {
+				s.lastActionAt = now
+			}
 		}
+		s.setSourcePausedLocked(true)
 	} else {
 		s.pausedAt = time.Time{}
+		s.awayReleased = false
+		s.setSourcePausedLocked(false)
 	}
 	s.viewerState = state
 }
@@ -679,6 +727,26 @@ func (s *session) mediaDeliveredLocked() bool {
 	return core.MediaDelivered(s.mediaBytes.Load(), s.redirect.confirmed)
 }
 
+func (s *session) startupMediaServedLocked() bool {
+	return s.cur != nil && s.cur.startupMediaServed
+}
+
+func (s *session) startupMediaDeliveredLocked() bool {
+	return s.startupMediaServedLocked() || s.redirect.confirmed
+}
+
+func (s *session) noteStartupMedia(g *generation, now time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if g != nil && s.cur == g && !s.closed {
+		g.startupMediaServed = true
+		if !s.caps.NoPlaybackTelemetry && s.caps.Protocol == "jellyfin" &&
+			s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() {
+			s.exp.pictureAt, s.exp.failure = now, ""
+		}
+	}
+}
+
 // touchMedia records client-facing media delivery. Unlike touch it must not
 // clear a client stop: a player that already reported "stopped" can keep
 // draining segments or an open range, and those reads are not the viewer
@@ -690,7 +758,7 @@ func (s *session) touchMedia(now time.Time) {
 	s.lastRead = now
 	s.lastMediaAt = now
 	if !s.closed && !s.caps.NoPlaybackTelemetry && s.caps.Protocol == "jellyfin" &&
-		s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() && s.mediaDeliveredLocked() {
+		s.exp.pictureAt.IsZero() && !s.exp.clientStart.IsZero() && s.startupMediaDeliveredLocked() {
 		s.exp.pictureAt, s.exp.failure = now, ""
 	}
 	s.mu.Unlock()
@@ -743,7 +811,9 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	}
 	caps.NoVideoTranscode = s.noVideoTranscodeActive()
 	ps := &core.PlaySession{
-		ObservedAudioEffects: s.observedAudioEffects,
+		ObservedAudioEffects:       s.observedAudioEffects,
+		StartupMediaServed:         s.startupMediaServedLocked(),
+		StartupDeliveryInterrupted: s.startupDeliveryInterrupted,
 
 		PreparedOnly:      s.preparedOnly,
 		IndependentRead:   s.ident.staticRead || s.ident.discNavigation,
@@ -771,6 +841,8 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		SpeedBps:          s.rate.rate(now),
 		LastActive:        s.lastActive,
 		ViewerState:       s.viewerState,
+		PausedAt:          s.pausedAt,
+		LastActionAt:      s.lastActionAt,
 		Failovers:         s.failovers,
 		DownFailovers:     s.downFailovers,
 		RequiresRemux:     s.requiresRemux,
@@ -792,7 +864,12 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 	if s.cur == nil && s.rawTicketDuration > 0 {
 		ps.Info.Duration = s.rawTicketDuration
 	}
+	if s.exact && !s.ident.automaticVersion && !isAutoVersionSelector(s.prefer) {
+		ps.VersionPick = cmp.Or(s.pickedVersionSlot(), s.prefer)
+	}
 	ps.Watched, ps.PlayedTo = s.viewing.watched, s.viewing.reached
+	ps.OutputWatched = s.outputViewing.watched
+	ps.OutputConfirmedAt = s.outputViewing.confirmedAt
 	ps.PlaybackInfoRead = s.playbackInfoRead
 	if !caps.NoPlaybackTelemetry {
 		ps.Experience = s.exp.snapshot(now)
@@ -804,7 +881,6 @@ func (s *session) snapshot(now time.Time) *core.PlaySession {
 		res := *g.res
 		ps.Resolution = &res
 		ps.QualityFallback = cmp.Or(s.clientLinkQuality, res.QualityFallback)
-		ps.Screen = res.Screen
 		ps.Source = g.src
 		ps.Info = g.infoSnapshot()
 		ps.AudioFallback = g.audioFallback
@@ -957,14 +1033,14 @@ func (s *session) setAlternateMeta(res *core.Resolution) {
 	s.mu.Lock()
 	s.altVersionSelector = res.VersionSelector
 	s.altQualityFallback = res.QualityFallback
-	s.altScreen = res.Screen
+	s.altScreenEncodeLimit = res.AllowScreenEncodeLimit
 	s.mu.Unlock()
 }
 
-func (s *session) alternateMeta() (string, string, core.ScreenSize) {
+func (s *session) alternateMeta() (string, string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.altVersionSelector, s.altQualityFallback, s.altScreen
+	return s.altVersionSelector, s.altQualityFallback, s.altScreenEncodeLimit
 }
 func (g *generation) sourceFailure() error {
 	g.mu.Lock()

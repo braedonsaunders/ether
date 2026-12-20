@@ -263,6 +263,7 @@ export function StyleRuleDrawer({
                 options={[
                   { value: "", label: t("Inherit") },
                   { value: "frosted_bar", label: t("Frosted bar") },
+                  { value: "info_strip", label: t("Soft info strip") },
                   { value: "score_bar", label: t("Score bar") },
                   { value: "minimalist", label: t("Minimalist") },
                   { value: "clean", label: t("Clean text") },

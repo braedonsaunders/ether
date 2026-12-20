@@ -376,12 +376,17 @@ export const entries: Record<string, Explain> = {
       "torrent first",
       "debrid priority",
       "prefer usenet",
+      "iptv first",
+      "prefer iptv",
       "source priority",
     ],
     get what() {
-      return t(
-        "Ether never trades quality for speed: this only orders releases of equal quality. Start fastest puts the source with the lower measured start time first (until both have enough plays, popular titles use cached debrid first). Usenet first or Debrid first puts that source first on a tie. Always Usenet or Always cached debrid puts that source first even when the other has a better release.",
-      );
+      return [
+        t(
+          "Ether never trades quality for speed: this only orders releases of equal quality. Start fastest puts the source with the lower measured start time first (until both have enough plays, popular titles use cached debrid first). Usenet first or Debrid first puts that source first on a tie. Always Usenet or Always cached debrid puts that source first even when the other has a better release.",
+        ),
+        t("IPTV first tries IPTV movies and episodes first when the quality is the same."),
+      ].join(" ");
     },
     get impact() {
       return t(

@@ -70,7 +70,10 @@ func TestClaimsNeverDelayOrRefuseAdds(t *testing.T) {
 						parked = watchClaimHooks()
 						defer parked()
 					}
-					got, acq, err := runBase(t, tc, ctx, func(r *AcquireRequest) { r.claims = scope })
+					log, _, acq, err := runBaseLog(t, tc, ctx, func(r *AcquireRequest) { r.claims = scope })
+					// A delete decided while the claim is queued leaves only
+					// once it is known: compare it once the writer ran.
+					got := ruleTrace(log.snapshot(), true, false)
 					if parked != nil {
 						if where := parked(); where != "" {
 							t.Fatalf("an add waited in a claim hook with the writer stuck:\n%s", where)
@@ -84,8 +87,8 @@ func TestClaimsNeverDelayOrRefuseAdds(t *testing.T) {
 					if acq != nil {
 						torrent = acq.TorrentID
 					}
-					if !slices.Equal(got, want.Requests) || errText(err) != want.Err || torrent != want.Torrent {
-						t.Fatalf("requests %q (%v, torrent %q)\nbefore claims %q (%s, torrent %q)", got, err, torrent, want.Requests, want.Err, want.Torrent)
+					if before := ruleTrace(want.Requests, true, false); !slices.Equal(got, before) || errText(err) != want.Err || torrent != want.Torrent {
+						t.Fatalf("requests %q (%v, torrent %q)\nbefore claims %q (%s, torrent %q)", got, err, torrent, before, want.Err, want.Torrent)
 					}
 					if claimsUntracked.Load() != untracked {
 						t.Error("an add reached call() without a claim")
@@ -96,6 +99,10 @@ func TestClaimsNeverDelayOrRefuseAdds(t *testing.T) {
 							t.Fatalf("%d rows written while the writer was stuck", n)
 						}
 						release()
+					}
+					settleRemovals(t, scope)
+					if final, rule := log.snapshot(), ruleTrace(want.Requests, tc.ruleKeeps, dbState != "failing"); !slices.Equal(final, rule) {
+						t.Fatalf("requests once the claim is known %q, want %q", final, rule)
 					}
 					if dbState == "failing" {
 						return
@@ -177,6 +184,20 @@ func TestClaimHooksNeverWait(t *testing.T) {
 		"(*removalRecorder).run":       true,
 		"(*removalRecorder).summarize": true,
 		"LoadInstallID":                true, // startup, before any add
+		// Keep work only, never Play, bounded by keepClaimWait
+		// (TestRemovalRuleNeverWaitsOnPlay).
+		"(*claimAttempt).waitKnown": true,
+		// A deferred removal's own goroutine and the startup cleanup.
+		"(*claimAttempt).markRemoving":  true,
+		"(*Service).finishClaimCleanup": true,
+		// After markRemoving committed, on the same goroutines; an inline
+		// decision returns before reading (TestRemovalRuleReadsOtherNodesClaims).
+		"(*claimAttempt).recheck":          true,
+		"(*claimAttempt).othersCommitted":  true,
+		"(*claimAttempt).adoptionRecorded": true,
+		// Patient only off a caller's path (a deferred or start decision);
+		// on it, one TryLock (TestRemovalSharingSampleWaitsOnlyOffCaller).
+		"lockSoon": true,
 	}
 	blocking := []string{"Wait", "Sleep", "Exec", "ExecContext", "Query", "QueryContext", "QueryRow", "QueryRowContext", "Begin", "BeginTx", "Prepare", "PrepareContext"}
 	fset := token.NewFileSet()

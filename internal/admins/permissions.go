@@ -140,7 +140,7 @@ func Permission(method, pattern string) string {
 			return OwnerOnly
 		}
 	case "cache":
-		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") {
+		if tail == "vault/import" || strings.HasPrefix(tail, "vault/import/") || tail == "vault/fetches" {
 			return OwnerOnly
 		}
 	case "image":

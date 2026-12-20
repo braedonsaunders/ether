@@ -8,3 +8,8 @@ type CollectionReads interface {
 	CollectionRead(context.Context, *Viewer, RatingKey, bool) (Collection, error)
 	CollectionReadItems(context.Context, *Viewer, RatingKey, bool, int64, int, int) (CollectionCardPage, error)
 }
+
+// AuthoredCollectionPager pages stored collection members in membership order.
+type AuthoredCollectionPager interface {
+	AuthoredCollectionPage(context.Context, *User, RatingKey, int, int) (Collection, Page, bool, error)
+}

@@ -2,11 +2,49 @@ package usenet
 
 import (
 	"context"
+	"errors"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
+
+type bodyCapacitySpillKey struct{}
+type bodySpillClaimKey struct{}
+
+var errBodyCapacitySpill = errors.New("usenet: BODY moved to a provider with a free connection")
+
+func claimBodySpill(ctx context.Context, primary *pool, prio core.Priority, pools []*pool, known []string) (int, func()) {
+	assist := core.UsenetThroughputRouteFrom(ctx)
+	if assist.PrimaryOnly != nil && assist.PrimaryOnly() {
+		return -1, nil
+	}
+	until := burstUntil(ctx)
+	hint := core.ProviderMissHintFrom(ctx)
+	for i, p := range pools {
+		if p.cfg.Backfill || p.cfg.Priority <= primary.cfg.Priority || slices.Contains(known, p.key) {
+			continue
+		}
+		if hint != nil && !hint.LacksWholeFile(primary.key) && hint.LacksWholeFile(p.key) {
+			continue
+		}
+		for {
+			claims := p.bodySpillClaims.Load()
+			if prio == core.PriorityLive && p.spare(prio, until) <= 0 ||
+				prio != core.PriorityLive && !p.quiet(prio, until) {
+				break
+			}
+			if p.bodySpillClaims.CompareAndSwap(claims, claims+1) {
+				return i, sync.OnceFunc(func() {
+					p.bodySpillClaims.Add(-1)
+					p.sockets.signalBodyCapacity()
+				})
+			}
+		}
+	}
+	return -1, nil
+}
 
 // Cross-tier spillover. Priority tiers are strict while the first usable
 // primary provider can start a request at once. When it cannot (every slot
@@ -47,8 +85,8 @@ func (p *pool) spare(prio core.Priority, until time.Time) int {
 		return 0
 	}
 	prio = clampPriority(prio)
-	n := p.sem.available(prio, until)
-	if n == 0 {
+	n := p.sem.available(prio, until) - int(p.bodySpillClaims.Load())
+	if n <= 0 {
 		return 0
 	}
 	p.bodyMu.Lock()
@@ -72,7 +110,7 @@ func (p *pool) spare(prio core.Priority, until time.Time) int {
 // half its slots stay free after one more request.
 func (p *pool) quiet(prio core.Priority, until time.Time) bool {
 	s := p.sem.stats()
-	if s.Live > 0 || s.Waiting[0]+s.Waiting[1]+s.Waiting[2] > 0 || 2*(s.InUse+1) > s.Size {
+	if s.Live > 0 || s.Waiting[0]+s.Waiting[1]+s.Waiting[2] > 0 || 2*(s.InUse+int(p.bodySpillClaims.Load())+1) > s.Size {
 		return false
 	}
 	p.bodyMu.Lock()
@@ -225,7 +263,8 @@ func routePools(ctx context.Context, req routeReq, known []string, pools []*pool
 			continue
 		}
 		sameTier := samePoolTier(p, first, balanced) && (!req.health || p.statTrust.isUntrusted() == first.statTrust.isUntrusted())
-		if sameTier && preferred && hint.Demoted(p.key) {
+		if hint != nil && ((!hint.LacksWholeFile(first.key) && hint.LacksWholeFile(p.key)) ||
+			(sameTier && preferred && hint.Demoted(p.key))) {
 			continue
 		}
 		ok := p.spare(prio, until) > 0

@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -29,7 +30,35 @@ type lifecycleAccount struct {
 	clock         *testClock
 	state         atomic.Value
 	listed        atomic.Bool
+	cached        atomic.Bool // the cache checks report the hash cached
 	adds, removes atomic.Int32
+	requests      atomic.Int32           // every provider request
+	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
+	hash          atomic.Value           // the release's info hash; testHash when unset
+	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
+	unsupported   atomic.Bool            // the plugin's Find answers ErrUnsupported
+	// onItem, when set, runs with the request's context before an answer
+	// to a read of item 77 by its id, outside any lock; onDelete likewise
+	// before the answer to a delete (counted already).
+	onItem, onDelete atomic.Value // func(context.Context)
+	// deleteStatus, when set, is the HTTP status every delete answers.
+	deleteStatus atomic.Int32
+	// itemHash, when set, is the hash a read of item 77 by its id reports
+	// ("-" for none).
+	itemHash atomic.Value // string
+}
+
+func (f *lifecycleAccount) held() {
+	if h := f.hold.Load(); h != nil {
+		(*h)()
+	}
+}
+
+func (f *lifecycleAccount) cur() string {
+	if h, ok := f.hash.Load().(string); ok && h != "" {
+		return h
+	}
+	return testHash
 }
 
 func newLifecycle(t *testing.T, kind, state string) *lifecycleAccount {
@@ -43,17 +72,35 @@ func newLifecycle(t *testing.T, kind, state string) *lifecycleAccount {
 }
 
 func (f *lifecycleAccount) service(db *sql.DB, node clusterbus.Node) *Service {
+	return f.serviceAs(db, node, "account")
+}
+
+// serviceAs configures the account under each of ids, in that order of
+// priority: one account's credentials under several provider ids. An id
+// starting "elsewhere" is another account (other credentials); "off:id"
+// configures id disabled.
+func (f *lifecycleAccount) serviceAs(db *sql.DB, node clusterbus.Node, ids ...string) *Service {
 	opts := fastOpts(f.url)
 	opts.Now = f.clock.now
 	opts.ReadyPolls = 1
-	cfg := config.Debrid{RemoveUncached: f.state.Load() == "cleanup", Providers: []config.DebridProvider{{ID: "account", Kind: f.kind, Enabled: true, APIKey: testKey}}}
+	cfg := config.Debrid{RemoveUncached: f.state.Load() == "cleanup"}
+	for _, id := range ids {
+		key, on := testKey, true
+		if strings.HasPrefix(id, "elsewhere") {
+			key = testKey + "-elsewhere"
+		}
+		if rest, ok := strings.CutPrefix(id, "off:"); ok {
+			id, on = rest, false
+		}
+		cfg.Providers = append(cfg.Providers, config.DebridProvider{ID: id, Kind: f.kind, Enabled: on, APIKey: key})
+	}
 	if f.kind == "debridge" {
 		cfg.Providers[0].BaseURL = f.url
 	}
 	if f.kind == "plugin" {
 		cfg.Providers = nil
 	}
-	s := NewService(cfg, Options{DB: db, UncachedTTL: time.Second, Now: f.clock.now, ProviderOptions: opts, Logger: slog.New(slog.NewTextHandler(io.Discard, nil))})
+	s := NewService(cfg, Options{DB: db, UncachedTTL: time.Second, Now: f.clock.now, ProviderOptions: opts, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), InstallID: claimTestInstall})
 	if f.kind == "plugin" {
 		s.RegisterPluginProvider("fixture", "fixture", &lifecyclePlugin{f: f})
 	}
@@ -65,13 +112,16 @@ func (f *lifecycleAccount) service(db *sql.DB, node clusterbus.Node) *Service {
 }
 
 func (f *lifecycleAccount) run(ctx context.Context, s *Service) error {
-	_, err := s.acquireOn(ctx, s.active()[0], Payload{InfoHash: testHash, Magnet: bareMagnet(testHash), Private: f.state.Load() == "private"}, acquireReq(false).Choose, f.state.Load() != "cleanup", false)
+	ctx = bindTicket(ctx, s, f.cur())
+	_, err := s.acquireOn(ctx, s.active()[0], Payload{InfoHash: f.cur(), Magnet: bareMagnet(f.cur()), Private: f.state.Load() == "private"}, acquireReq(false).Choose, f.state.Load() != "cleanup", false)
 	return err
 }
 
 func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.held()
+	f.requests.Add(1)
 	state := f.state.Load().(string)
-	ready := state == "ready"
+	ready := state == "ready" || state == "blockfile" // blockfile: the add is served, the file link refused
 	q := r.URL.Query()
 	path := r.URL.Path
 	send := func(v string, args ...any) { fmt.Fprintf(w, v, args...) }
@@ -95,12 +145,64 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, "unknown", http.StatusServiceUnavailable)
 			return
+		case "refuse":
+			f.refuse(w)
+			return
+		case "broken":
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		case "no-upstream", "quota":
+			// Debridge's two account answers.
+			w.WriteHeader(http.StatusBadRequest)
+			if state == "no-upstream" {
+				send(`{"error":"no_upstream_configured"}`)
+			} else {
+				send(`{"error":"quota_exceeded"}`)
+			}
+			return
+		case "job-not-complete", "conflict-not-cached":
+			// Torrin's two 409 answers to a job submit.
+			w.WriteHeader(http.StatusConflict)
+			if state == "job-not-complete" {
+				send(`{"error":"job not complete"}`)
+			} else {
+				send(`{"error":"not cached"}`)
+			}
+			return
+		case "private-unsupported", "private-paid":
+			// Torrin's two answers about a private torrent.
+			if state == "private-unsupported" {
+				w.WriteHeader(http.StatusBadRequest)
+				send(`{"error":"private torrents aren't supported yet"}`)
+			} else {
+				w.WriteHeader(http.StatusForbidden)
+				send(`{"error":"seeding private trackers requires a paid plan"}`)
+			}
+			return
 		}
 	}
 	if class == "delete" {
 		f.removes.Add(1)
+		if code := f.deleteStatus.Load(); code != 0 {
+			w.WriteHeader(int(code))
+			send(`{"success":false,"error":"INTERNAL"}`)
+			return
+		}
+		if hook, _ := f.onDelete.Load().(func(context.Context)); hook != nil {
+			// The server sees the client go away only once the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
+			hook(r.Context())
+		}
 		send(`{"status":"success","success":true,"data":{},"value":{}}`)
 		return
+	}
+	if hook, _ := f.onItem.Load().(func(context.Context)); hook != nil && class == "info" &&
+		(path == "/torrents/info/77" || path == "/api/jobs/77" || q.Get("id") == "77") {
+		hook(r.Context())
+	}
+	h := f.cur()
+	if v, _ := f.itemHash.Load().(string); v != "" {
+		h = strings.TrimPrefix(v, "-")
 	}
 	if class == "info" && state == "throttle" {
 		w.Header().Set("Retry-After", "30")
@@ -112,15 +214,17 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	switch path {
-	case "/torrents/addMagnet":
+	case "/torrents/addMagnet", "/torrents/addTorrent":
 		w.WriteHeader(201)
 		send(`{"id":"77"}`)
 	case "/torrents":
 		if f.listed.Load() {
-			send(`[{"id":"77","hash":"%s","status":"downloaded"}]`, testHash)
+			send(`[{"id":"77","hash":"%s","status":"downloaded"}]`, f.cur())
 		} else {
 			send("[]")
 		}
+	case "/torrents/info/88": // a remembered torrent that is gone from the account
+		http.NotFound(w, r)
 	case "/torrents/info/77":
 		if state == "invisible" {
 			http.NotFound(w, r)
@@ -132,8 +236,13 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if state == "terminal" {
 			status = "dead"
 		}
-		send(`{"id":"77","hash":"%s","status":"%s","files":[{"id":1,"path":"/Film.mkv","bytes":2000000000,"selected":1}],"links":["https://rd.example/film"]}`, testHash, status)
+		send(`{"id":"77","hash":"%s","status":"%s","files":[{"id":1,"path":"/Film.mkv","bytes":2000000000,"selected":1}],"links":["https://rd.example/film"]}`, h, status)
 	case "/unrestrict/link":
+		if state == "blockfile" {
+			w.WriteHeader(http.StatusUnavailableForLegalReasons)
+			send(`{"error":"infringing_file","error_code":35}`)
+			return
+		}
 		send(`{"download":"https://cdn.example/film","filesize":2000000000}`)
 	case "/v4/magnet/upload":
 		send(`{"status":"success","data":{"magnets":[{"id":77,"ready":false}]}}`)
@@ -144,14 +253,26 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if state == "terminal" {
 			code = 11
 		}
+		if q.Get("id") == "" && f.downloading.Load() > 0 {
+			var ms []string
+			for i := range f.downloading.Load() {
+				ms = append(ms, fmt.Sprintf(`{"id":%d,"hash":"%040x","statusCode":1}`, 1000+i, 1000+i))
+			}
+			send(`{"status":"success","data":{"magnets":[%s]}}`, strings.Join(ms, ","))
+			return
+		}
 		if q.Get("id") == "" && !f.listed.Load() || state == "invisible" {
 			send(`{"status":"success","data":{"magnets":[]}}`)
 			return
 		}
-		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d}]}}`, testHash, code)
+		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d}]}}`, h, code)
 	case "/v4/magnet/files":
 		send(`{"status":"success","data":{"magnets":[{"id":"77","files":[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film"}]}]}}`)
 	case "/v4/link/unlock":
+		if state == "blockfile" {
+			send(`{"status":"error","error":{"code":"LINK_INFRINGING_FILE","message":"blocked"}}`)
+			return
+		}
 		send(`{"status":"success","data":{"link":"https://cdn.example/film","filesize":2000000000}}`)
 	case "/torrents/createtorrent":
 		w.Header().Set("Date", f.clock.now().UTC().Format(http.TimeFormat))
@@ -159,7 +280,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/torrents/mylist":
 		if q.Get("id") == "" {
 			if f.listed.Load() {
-				tbOK(w, fmt.Sprintf(`[{"id":77,"hash":"%s","download_present":true}]`, testHash))
+				tbOK(w, fmt.Sprintf(`[{"id":77,"hash":"%s","download_present":true}]`, f.cur()))
 			} else {
 				tbOK(w, "[]")
 			}
@@ -173,7 +294,13 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if state == "terminal" {
 			status = "removed"
 		}
-		tbOK(w, fmt.Sprintf(`{"id":77,"hash":"%s","created_at":"%s","download_state":"%s","download_present":%t,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`, testHash, f.clock.now().UTC().Format(time.RFC3339), status, ready))
+		tbOK(w, fmt.Sprintf(`{"id":77,"hash":"%s","created_at":"%s","download_state":"%s","download_present":%t,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`, h, f.clock.now().UTC().Format(time.RFC3339), status, ready))
+	case "/torrents/checkcached":
+		if f.cached.Load() {
+			tbOK(w, fmt.Sprintf(`{"%s":{"name":"Film","size":2000000000,"hash":"%s"}}`, f.cur(), f.cur()))
+			return
+		}
+		tbOK(w, "{}")
 	case "/torrents/requestdl":
 		tbOK(w, `"https://cdn.example/film"`)
 	case "/seedbox/add":
@@ -187,7 +314,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ready || state == "terminal" {
 			pct = 100
 		}
-		send(`{"success":true,"value":[{"id":"77","hashString":"%s","downloadPercent":%d,"isZip":%t,"files":[{"id":"1","name":"Film.mkv","size":2000000000,"downloadPercent":%d,"downloadUrl":"https://cdn.example/film"}]}]}`, testHash, pct, state == "terminal", pct)
+		send(`{"success":true,"value":[{"id":"77","hashString":"%s","downloadPercent":%d,"isZip":%t,"files":[{"id":"1","name":"Film.mkv","size":2000000000,"downloadPercent":%d,"downloadUrl":"https://cdn.example/film"}]}]}`, f.cur(), pct, state == "terminal", pct)
 	case "/cloud":
 		send(`{"requestId":"77"}`)
 	case "/cloud/status":
@@ -204,7 +331,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		send(`{"status":"%s"}`, status)
 	case "/cloud/history":
 		if f.listed.Load() {
-			send(`[{"requestId":"77","status":"downloaded","originalLink":"%s"}]`, bareMagnet(testHash))
+			send(`[{"requestId":"77","status":"downloaded","originalLink":"%s"}]`, bareMagnet(f.cur()))
 		} else {
 			send("[]")
 		}
@@ -213,7 +340,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/cache/info":
 		send(`[{"cached":true}]`)
 	case "/cache/check":
-		send(`{"status":"success","response":[%t]}`, ready)
+		send(`{"status":"success","response":[%t]}`, ready || f.cached.Load())
 	case "/transfer/create":
 		if state == "terminal" {
 			send(`{"status":"error","message":"not cached"}`)
@@ -227,11 +354,11 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/transfer/directdl":
 		send(`{"status":"success","content":[{"path":"Film.mkv","size":2000000000,"link":"https://cdn.example/film"}]}`)
 	case "/api/availability":
-		send(`{"%s":{"available":true}}`, testHash)
+		send(`{"%s":{"available":true}}`, f.cur())
 	case "/api/jobs", "/api/jobs/77":
 		if class == "list" {
 			if f.listed.Load() {
-				send(`[{"id":"77","info_hash":"%s","status":"complete"}]`, testHash)
+				send(`[{"id":"77","info_hash":"%s","status":"complete"}]`, f.cur())
 			} else {
 				send("[]")
 			}
@@ -255,7 +382,7 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if state == "invisible" || state == "failure" {
 			status = "complete"
 		}
-		send(`{"id":"77","status":"%s"}`, status)
+		send(`{"id":"77","info_hash":"%s","status":"%s"}`, h, status)
 	case "/v1/streams":
 		if ready {
 			send(`{"files":[{"path":"Film.mkv","size":2000000000,"link":"https://cdn.example/film"}],"ttl_seconds":3600}`)
@@ -283,13 +410,31 @@ type lifecyclePlugin struct {
 	gate    chan struct{}
 }
 
+func (p *lifecyclePlugin) CheckCached(_ context.Context, hashes []string) (map[string]bool, error) {
+	if !p.f.cached.Load() {
+		return nil, ErrUnsupported
+	}
+	out := map[string]bool{}
+	for _, h := range hashes {
+		out[h] = true
+	}
+	return out, nil
+}
+
 func (p *lifecyclePlugin) Find(context.Context, string) (string, error) {
+	p.f.held()
+	p.f.requests.Add(1)
+	if p.f.unsupported.Load() {
+		return "", ErrUnsupported
+	}
 	if p.f.listed.Load() {
 		return "77", nil
 	}
 	return "", nil
 }
 func (p *lifecyclePlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acquired, error) {
+	p.f.held()
+	p.f.requests.Add(1)
 	if p.entered != nil {
 		p.entered <- r.TorrentID
 		<-p.gate
@@ -303,9 +448,13 @@ func (p *lifecyclePlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acqui
 			r.ClaimAnswered(ctx, claim, "", false, nil)
 			return nil, core.ErrNotCached
 		}
-		if state == "503" {
+		if state == "503" || state == "broken" {
 			r.ClaimAnswered(ctx, claim, "", false, ErrTransport)
 			return nil, ErrTransport
+		}
+		if state == "refuse" {
+			r.ClaimAnswered(ctx, claim, "", false, ErrAddRefused)
+			return nil, ErrAddRefused // nothing was created
 		}
 		claim = r.ClaimAnswered(ctx, claim, "77", true, nil)
 		if state == "cleanup" {
@@ -314,11 +463,13 @@ func (p *lifecyclePlugin) Acquire(ctx context.Context, r AcquireRequest) (*Acqui
 		}
 	}
 	switch state {
+	case "refuse":
+		return nil, ErrAddRefused
 	case "pending":
 		return nil, pending("77", core.ErrNotCached)
 	case "terminal":
 		return nil, ErrGone
-	case "ready":
+	case "ready", "blockfile":
 		return &Acquired{TorrentID: "77", Added: added, File: File{ID: "1", Path: "Film.mkv", Size: 2000000000}, direct: &DirectLink{URL: "https://cdn.example/film", Size: 2000000000}}, nil
 	}
 	return nil, ErrTransient

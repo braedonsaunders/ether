@@ -140,7 +140,7 @@ func (b *Broker) NewVersionFlows(ctx context.Context, db *sql.DB) frontend.Versi
 }
 
 func (b *Broker) NewVariantIDs(db *sql.DB, now func() time.Time) frontend.VariantIDs {
-	return newPlaybackVariantIDs(db, now)
+	return NewVariantIDs(db, now)
 }
 
 func (b *Broker) NewDownloadJob(playback frontend.Playback, remuxer frontend.DownloadRemuxer) frontend.DownloadJob {
@@ -391,7 +391,7 @@ func (r *LocalRuntime) NewVersionFlows(ctx context.Context, db *sql.DB) frontend
 }
 
 func (r *LocalRuntime) NewVariantIDs(db *sql.DB, now func() time.Time) frontend.VariantIDs {
-	return newPlaybackVariantIDs(db, now)
+	return NewVariantIDs(db, now)
 }
 
 func (r *LocalRuntime) NewDownloadJob(playback frontend.Playback, remuxer frontend.DownloadRemuxer) frontend.DownloadJob {

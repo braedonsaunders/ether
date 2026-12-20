@@ -20,7 +20,7 @@ func TestKeepClaimTakeover(t *testing.T) {
 	prov := newFakeProvider("realdebrid", newMediaServer(t, 1024), movieFiles(1024))
 	a := clusterNodeSvc(t, db, hub.Node("a"), prov, time.Now)
 	b := clusterNodeSvc(t, db, hub.Node("b"), prov, time.Now)
-	keep := core.WithKeepAdd(t.Context())
+	keep := keepAdmitted(t.Context())
 	play := core.WithExplicitPlay(keep)
 	// No polling allowance. A successful takeover must win the first attempt.
 	old := claimWait
@@ -64,14 +64,14 @@ func TestKeepTorrentFlight(t *testing.T) {
 		fetch := func(ctx context.Context) {
 			_, _ = x.fetchTorrent(ctx, core.Release{ID: "same", Protocol: core.ProtocolTorrent})
 		}
-		go fetch(core.WithKeepAdd(ctx))
+		go fetch(keepAdmitted(ctx))
 		synctest.Wait()
 		go fetch(core.WithExplicitPlay(ctx))
 		synctest.Wait()
 		if x.flights.Len() != 2 {
 			t.Error("Play joined blocked Keep")
 		}
-		go fetch(core.WithExplicitPlay(core.WithKeepAdd(ctx)))
+		go fetch(core.WithExplicitPlay(keepAdmitted(ctx)))
 		synctest.Wait()
 		if x.flights.Len() != 2 {
 			t.Error("explicit Play did not share Play flight")
@@ -87,7 +87,7 @@ func TestKeepHashTakeover(t *testing.T) {
 		var leader context.Context
 		var late error
 		go func() {
-			_, late = p.acquireRemembered(core.WithKeepAdd(t.Context()), req, time.Now, func(ctx context.Context, _ AcquireRequest) (*Acquired, error) {
+			_, late = p.acquireRemembered(keepAdmitted(t.Context()), req, time.Now, func(ctx context.Context, _ AcquireRequest) (*Acquired, error) {
 				leader = ctx
 				<-gate
 				p.writeAnswer(ctx, answerKey{hash: testHash}, learnedAnswer{verdict: answerCold}, time.Now())
@@ -97,7 +97,7 @@ func TestKeepHashTakeover(t *testing.T) {
 		synctest.Wait()
 		started := false
 		go func() {
-			_, err := p.acquireRemembered(core.WithExplicitPlay(core.WithKeepAdd(t.Context())), req, time.Now, func(ctx context.Context, _ AcquireRequest) (*Acquired, error) {
+			_, err := p.acquireRemembered(core.WithExplicitPlay(keepAdmitted(t.Context())), req, time.Now, func(ctx context.Context, _ AcquireRequest) (*Acquired, error) {
 				started = true
 				p.writeAnswer(ctx, answerKey{hash: testHash}, learnedAnswer{verdict: answerCached, torrentID: "play"}, time.Now())
 				<-playGate
@@ -119,7 +119,7 @@ func TestKeepHashTakeover(t *testing.T) {
 		if got := p.answer(t.Context(), answerKey{hash: testHash}, time.Now()); got.torrentID != "play" {
 			t.Error("stale answer", got)
 		}
-		_, _ = p.acquireRemembered(core.WithKeepAdd(t.Context()), req, time.Now, func(context.Context, AcquireRequest) (*Acquired, error) { t.Error("stale unlock"); return nil, ErrGone })
+		_, _ = p.acquireRemembered(keepAdmitted(t.Context()), req, time.Now, func(context.Context, AcquireRequest) (*Acquired, error) { t.Error("stale unlock"); return nil, ErrGone })
 		close(playGate)
 	})
 }
@@ -129,7 +129,7 @@ func TestKeepYieldEvents(t *testing.T) {
 	s := &Service{opts: Options{Events: bus}}
 	e := &entry{}
 	e.cfg.Store(&config.DebridProvider{ID: "p", Kind: "torbox"})
-	keep := core.WithKeepAdd(t.Context())
+	keep := keepAdmitted(t.Context())
 	play := core.WithExplicitPlay(keep)
 	for _, err := range []error{core.ErrWaitingForSlot, core.ErrBudgetExhausted, fmt.Errorf("%w: %w", errClaimBusy, core.ErrBudgetExhausted), ErrTransient} {
 		s.emitAcquisitionFailures(keep, keepRelease(), testHash, []acquisitionFailure{{e, err}})
@@ -156,7 +156,7 @@ func TestKeepLateClaim(t *testing.T) {
 	claimWait = 0
 	defer func() { claimWait = old }()
 	done := make(chan error, 1)
-	go func() { _, err := a.Acquire(core.WithKeepAdd(t.Context()), keepRelease()); done <- err }()
+	go func() { _, err := a.Acquire(keepAdmitted(t.Context()), keepRelease()); done <- err }()
 	select {
 	case <-entered:
 	case err := <-done:
@@ -190,7 +190,8 @@ func TestKeepSentClaim(t *testing.T) {
 	old := claimWait
 	claimWait = 0
 	defer func() { claimWait = old }()
-	keep := context.WithValue(core.WithKeepAdd(t.Context()), keepGuardKey{}, &keepGuard{db: db, provider: "rd", hash: testHash})
+	kg := &keepGuard{db: db, provider: "rd", hash: testHash}
+	keep := context.WithValue(keepAdmittedOn(t.Context(), nil, "rd", testHash), keepGuardKey{}, kg)
 	_, drop, err := a.claimAdd(keep, a.active()[0], testHash)
 	if err != nil {
 		t.Fatal(err)
@@ -216,7 +217,8 @@ func TestKeepSentClaim(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := guardDispatch(keep); !errors.Is(err, core.ErrBudgetExhausted) {
+	// A later Keep add (a new admission) on the same claim.
+	if err := guardDispatch(context.WithValue(keepAdmittedOn(t.Context(), nil, "rd", testHash), keepGuardKey{}, kg)); !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatal("second dispatch", err)
 	}
 }
@@ -227,7 +229,7 @@ func TestKeepProvisionUncached(t *testing.T) {
 	if _, err := a.db.Exec(`INSERT INTO debrid_torrents (provider_id,info_hash,torrent_id,cached,checked_at) VALUES ('account',?,'',0,?)`, testHash, f.clock.now().Unix()); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.run(core.WithKeepAdd(t.Context()), a); !errors.Is(err, core.ErrNotCached) {
+	if err := f.run(keepAdmitted(t.Context()), a); !errors.Is(err, core.ErrNotCached) {
 		t.Fatalf("recent negative answer: %v", err)
 	}
 }
@@ -240,7 +242,7 @@ func TestKeepProvisionYields(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	if err := f.run(core.WithKeepAdd(t.Context()), b); !errors.Is(err, core.ErrBudgetExhausted) {
+	if err := f.run(keepAdmitted(t.Context()), b); !errors.Is(err, core.ErrBudgetExhausted) {
 		t.Fatalf("contended Play claim: %v", err)
 	}
 }
@@ -291,7 +293,7 @@ func TestPlayProvisionPolls(t *testing.T) {
 func TestKeepRDMissEvent(t *testing.T) {
 	f := newLifecycle(t, "realdebrid", "failure")
 	s, _ := f.nodes(false)
-	if err := f.run(core.WithKeepAdd(t.Context()), s); err == nil || f.adds.Load() != 1 {
+	if err := f.run(keepAdmitted(t.Context()), s); err == nil || f.adds.Load() != 1 {
 		t.Fatalf("expected an unresolved add, got %v", err)
 	}
 	f.loseID(s)

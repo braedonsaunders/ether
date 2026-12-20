@@ -94,6 +94,9 @@ type baseCase struct {
 	// the error it ended with ("" for none).
 	requests []string
 	err      string
+	// ruleKeeps: the removal rule keeps the item today's last request
+	// deleted (see ruleRequests).
+	ruleKeeps bool
 }
 
 func baseCases() []baseCase {
@@ -141,7 +144,7 @@ func baseCases() []baseCase {
 		{name: config.DebridTorBox + "/queued", handler: func(*testing.T) http.Handler { return tbQueuedHandler() },
 			provider: func(b string) Provider { return newTorBox(testKey, fastOpts(b)) }, req: func() AcquireRequest { return acquireReq(true) }, wantErr: true,
 			requests: []string{"POST /torrents/createtorrent", "POST /queued/controlqueued"},
-			err:      "torbox: torrent queued: not cached by any debrid provider: not available yet"},
+			err:      "torbox: torrent queued: not cached by any debrid provider: not available yet", ruleKeeps: true},
 		{name: config.DebridDebridLink + "/uncached", handler: func(t *testing.T) http.Handler { return (&fakeDL{cached: false}).handler(t) },
 			provider: func(b string) Provider { return newDebridLink(testKey, fastOpts(b)) }, req: func() AcquireRequest { return episodeReq(false) }, wantErr: true,
 			requests: []string{"POST /seedbox/add url=magnet%3A%3Fxt%3Durn%3Abtih%3Aabababababababababababababababababababab", "GET /seedbox/list", "GET /seedbox/list", "GET /seedbox/list"},
@@ -149,17 +152,38 @@ func baseCases() []baseCase {
 		{name: config.DebridOffcloud + "/not-ready", handler: func(t *testing.T) http.Handler { return (&fakeOC{cached: true, state: "downloading"}).handler(t) },
 			provider: func(b string) Provider { return newOffcloud(testKey, fastOpts(b)) }, req: func() AcquireRequest { return episodeReq(true) }, wantErr: true,
 			requests: []string{"POST /cache/info", "POST /cloud", "POST /cloud/status", "POST /cloud/status", "POST /cloud/remove"},
-			err:      "offcloud: cloud download is not ready: not cached by any debrid provider: not available yet"},
+			err:      "offcloud: cloud download is not ready: not cached by any debrid provider: not available yet", ruleKeeps: true},
 	}
 }
 
 // runBase runs one acquisition against a fresh fake, with edit applied to
-// the request, and returns the requests it sent.
+// the request, and returns the requests it sent. Like every acquisition
+// the service makes, it has a claim scope (this installation, a working
+// record) unless edit sets another; with its own scope the requests are
+// read once the acquisition settled and any removal it deferred finished.
 func runBase(t *testing.T, tc baseCase, ctx context.Context, edit func(*AcquireRequest)) ([]string, *Acquired, error) {
 	t.Helper()
-	var log requestLog
+	own := claimTestScope(store.OpenTest(t), strings.Split(tc.name, "/")[0], true)
+	log, req, acq, err := runBaseLog(t, tc, ctx, func(r *AcquireRequest) {
+		r.claims = own
+		if edit != nil {
+			edit(r)
+		}
+	})
+	if req.claims == own {
+		own.settle(acq, err)
+		settleRemovals(t, own)
+	}
+	return log.snapshot(), acq, err
+}
+
+// runBaseLog is runBase for a caller that reads the requests itself, after
+// settling the request's claims.
+func runBaseLog(t *testing.T, tc baseCase, ctx context.Context, edit func(*AcquireRequest)) (*requestLog, AcquireRequest, *Acquired, error) {
+	t.Helper()
+	log := &requestLog{}
 	srv := httptest.NewServer(log.wrap(tc.handler(t)))
-	defer srv.Close()
+	t.Cleanup(srv.Close)
 	req := tc.req()
 	if edit != nil {
 		edit(&req)
@@ -168,7 +192,34 @@ func runBase(t *testing.T, tc baseCase, ctx context.Context, edit func(*AcquireR
 	if err != nil {
 		err = scrubbedErr{msg: strings.ReplaceAll(err.Error(), srv.URL, "URL"), err: err}
 	}
-	return log.snapshot(), acq, err
+	return log, req, acq, err
+}
+
+// ruleRequests is what tc sends under the removal rule: the requests
+// recorded before claims, less the delete the rule no longer makes. The
+// rule keeps TorBox's queued entry and Offcloud's item (no proof it made
+// it), and every item whose claim did not commit.
+func ruleRequests(tc baseCase, committed bool) []string {
+	return ruleTrace(tc.requests, tc.ruleKeeps, committed)
+}
+
+// ruleTrace is requests less a last delete the rule keeps.
+func ruleTrace(requests []string, keeps, committed bool) []string {
+	if len(requests) == 0 || !isRemoveRequest(requests[len(requests)-1]) {
+		return requests
+	}
+	if keeps || !committed {
+		return requests[:len(requests)-1]
+	}
+	return requests
+}
+
+func isRemoveRequest(line string) bool {
+	switch requestPath(line) {
+	case "POST /v4/magnet/delete", "DELETE /torrents/delete/T1", "POST /cloud/remove", "POST /queued/controlqueued":
+		return true
+	}
+	return false
 }
 
 // scrubbedErr is an error with the fake's address taken out of its text.
@@ -244,8 +295,8 @@ func TestBaseRequestSequences(t *testing.T) {
 			if errText(err) != tc.err {
 				t.Fatalf("error %q, want %q", errText(err), tc.err)
 			}
-			if !slices.Equal(got, tc.requests) {
-				t.Fatalf("requests\n%q\nwant\n%q", got, tc.requests)
+			if want := ruleRequests(tc, true); !slices.Equal(got, want) {
+				t.Fatalf("requests\n%q\nwant\n%q", got, want)
 			}
 		})
 	}

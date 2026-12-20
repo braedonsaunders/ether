@@ -55,6 +55,18 @@ type pinsFile struct {
 	Pins    map[string][]string `json:"pins"`
 }
 
+// LocalDataEmpty reports whether a cache has no segment directory entries.
+// Treat unreadable data as potentially populated when choosing a startup path.
+func LocalDataEmpty(dir string) bool {
+	f, err := os.Open(filepath.Join(dir, dataDirName))
+	if err != nil {
+		return errors.Is(err, os.ErrNotExist)
+	}
+	defer f.Close()
+	_, err = f.Readdirnames(1)
+	return err == io.EOF
+}
+
 // releaseDirRel returns the release directory relative to the data dir.
 func releaseDirRel(releaseID string) string {
 	sum := sha256.Sum256([]byte(releaseID))

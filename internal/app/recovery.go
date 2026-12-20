@@ -318,7 +318,7 @@ func recoveryError(w http.ResponseWriter, code int, kind, msg string) {
 func (rc *recovery) mutating(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ct := strings.TrimSpace(strings.Split(r.Header.Get("Content-Type"), ";")[0])
-		if r.Header.Get("X-Ether-Request") != "1" || (r.ContentLength > 0 && !strings.EqualFold(ct, "application/json")) {
+		if r.Header.Get("X-Ether-Request") != "1" || (!strings.EqualFold(ct, "application/json") && !admin.EmptyRequestBody(r)) {
 			recoveryError(w, http.StatusForbidden, "csrf", "mutating requests require the X-Ether-Request: 1 header and a JSON content type")
 			return
 		}

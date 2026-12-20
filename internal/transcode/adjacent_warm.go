@@ -63,7 +63,7 @@ func (s *Session) ObservePlaybackPosition(position time.Duration, state string) 
 }
 
 func (s *Session) maybeWarmAdjacentLocked() {
-	if s.velaOpening != nil || s.recoveryLadder || len(s.rungs) > 0 && s.rungs[0].decision.VideoCopy {
+	if s.fixedVelaQuality() || s.velaOpening != nil || s.recoveryLadder || len(s.rungs) > 0 && s.rungs[0].decision.VideoCopy {
 		return
 	}
 	now, detail := s.adjacentWarmTimeLocked(false, nil)
@@ -200,7 +200,7 @@ func (s *Session) waitRungWarmDrainLocked(ctx context.Context, done <-chan struc
 func (s *Session) adjacentWarmTimeLocked(demand bool, replacing *adjacentRungWarm) (time.Time, string) {
 	r := s.cur
 	switch {
-	case !s.velaRungSwitch || s.m == nil || s.closed:
+	case !s.velaRungSwitch && !(demand && s.fixedVelaQuality()) || s.m == nil || s.closed:
 		return time.Time{}, "adaptive_inactive"
 	case s.liveInput:
 		return time.Time{}, "live_input"
@@ -208,7 +208,7 @@ func (s *Session) adjacentWarmTimeLocked(demand bool, replacing *adjacentRungWar
 		return time.Time{}, "archive_input"
 	case s.speculative:
 		return time.Time{}, "speculative"
-	case s.qualityPinned:
+	case s.qualityPinned && !(demand && s.fixedVelaQuality()):
 		return time.Time{}, "quality_pinned"
 	case s.shortMedia:
 		return time.Time{}, "short_media"
@@ -251,6 +251,69 @@ func (s *Session) adjacentWarmTimeLocked(demand bool, replacing *adjacentRungWar
 		return time.Time{}, "cpu_high"
 	}
 	return now, ""
+}
+
+// A fixed presentation prepares another rung on the spare encoder slot.
+func (s *Session) prepareFixedFallbackLocked(ctx context.Context, track, segment int) error {
+	if s.closed {
+		return core.ErrNotAvailable
+	}
+	if s.segmentPublishedLocked(track, segment) {
+		return nil
+	}
+	warm := s.adjacentWarm
+	if warm != nil && (warm.track != track || warm.segment != segment) {
+		if warm.serving || warm.run != nil && warm.run == s.cur {
+			return core.ErrNotAvailable
+		}
+		if _, detail := s.adjacentWarmTimeLocked(true, warm); detail != "" || !s.rungWithinAdaptiveCapLocked(track) {
+			return core.ErrNotAvailable
+		}
+		s.warmReplacementDraining = true
+		s.cancelAdjacentWarmLocked()
+		drained := s.waitRungWarmDrainLocked(ctx, warm.done)
+		s.warmReplacementDraining = false
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !drained {
+			return core.ErrNotAvailable
+		}
+		warm = s.adjacentWarm
+	}
+	if warm == nil {
+		now, detail := s.adjacentWarmTimeLocked(true, nil)
+		if detail != "" || !s.rungWithinAdaptiveCapLocked(track) {
+			return core.ErrNotAvailable
+		}
+		if reason, _ := s.queueRungWarmLocked(track, segment, now, mediaRungWarm); reason != "" {
+			return core.ErrNotAvailable
+		}
+		warm = s.adjacentWarm
+	}
+	if warm.track != track || warm.segment != segment {
+		return core.ErrNotAvailable
+	}
+	for s.adjacentWarm == warm && !s.closed {
+		if s.segmentPublishedLocked(track, segment) {
+			return nil
+		}
+		changed := s.changed
+		s.mu.Unlock()
+		select {
+		case <-changed:
+		case <-warm.ctx.Done():
+		case <-ctx.Done():
+		}
+		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if warm.ctx.Err() != nil {
+			break
+		}
+	}
+	return core.ErrNotAvailable
 }
 
 func (s *Session) rungWarmNeededLocked(track, start int, origin rungWarmOrigin) bool {

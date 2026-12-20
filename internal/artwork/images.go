@@ -105,10 +105,11 @@ type ImagesOptions struct {
 	LockedBudget             *int64
 
 	// Posters returns the current owner settings; nil preserves TMDB.
-	Posters         func() config.Posters
-	GeneratedPoster func(context.Context, *core.Title, int) ([]byte, string, error)
-	OtherPoster     func(context.Context, string, *core.Title, string, int) ([]byte, string, error)
-	PosterVariants  func(context.Context, *core.Title, string) (*core.ArtworkImages, error)
+	Posters           func() config.Posters
+	GeneratedPoster   func(context.Context, *core.Title, int) ([]byte, string, error)
+	OtherPoster       func(context.Context, string, *core.Title, string, int) ([]byte, string, error)
+	PluginItemArtwork func(context.Context, string, string) ([]byte, string, error)
+	PosterVariants    func(context.Context, *core.Title, string) (*core.ArtworkImages, error)
 
 	// Dir is the disk cache directory ("" = memory only).
 	Dir string
@@ -433,7 +434,7 @@ func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string,
 	for _, configure := range wrap {
 		client.Transport = configure(client.Transport)
 	}
-	client.Transport = pluginArtworkTransport{base: client.Transport, authorize: authorize}
+	client.Transport = pluginArtworkTransport{base: client.Transport, authorize: authorize, plugin: remoteSource(ctx)}
 	sum := sha1.Sum([]byte(scope + "\x00" + rawURL))
 	data, ct, err := im.getRevalidatingURLWithOptions(ctx, "plugin-artwork/"+hex.EncodeToString(sum[:]), &client, rawURL, true)
 	return im.rasterizeURLImage(ctx, data, ct, err)
@@ -442,6 +443,7 @@ func (im *Images) GetPluginArtworkURL(ctx context.Context, rawURL, scope string,
 var errPluginArtworkDenied = errors.New("artwork: plugin artwork denied")
 
 type pluginArtworkTransport struct {
+	plugin    string
 	base      http.RoundTripper
 	authorize func(context.Context, *url.URL) (context.Context, error)
 }
@@ -764,7 +766,9 @@ func (im *Images) getRevalidatingURL(ctx context.Context, key string, client *ht
 }
 
 func (im *Images) getRevalidatingURLWithOptions(ctx context.Context, key string, client *http.Client, rawURL string, pluginArtwork bool) ([]byte, string, error) {
-	defer im.recordVaultUse(ctx, key)
+	if !pluginArtwork || !im.cachedArtworkOnly(ctx) {
+		defer im.recordVaultUse(ctx, key)
+	}
 	host := urlHost(rawURL)
 	im.mu.Lock()
 	now := im.now()
@@ -931,6 +935,14 @@ type fetchResult struct {
 
 func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL string, old *memImage, withValidators bool) fetchResult {
 	host := urlHost(rawURL)
+	transport, _ := client.Transport.(pluginArtworkTransport)
+	noteHost := func(host string, result fetchResult) {
+		if transport.plugin != "" {
+			im.noteScopedHost(ctx, host, transport.plugin, result)
+		} else {
+			im.noteHost(ctx, host, result)
+		}
+	}
 	now := im.now()
 	startSeq, pausedUntil := im.hostBackoff.Admit(host, now)
 	if !pausedUntil.IsZero() {
@@ -955,20 +967,20 @@ func (im *Images) fetchURL(ctx context.Context, client *http.Client, rawURL stri
 		var requestErr *url.Error
 		if errors.As(err, &requestErr) {
 			if failedHost := urlHost(requestErr.URL); failedHost != "" && failedHost != host {
-				im.noteHost(ctx, host, fetchResult{status: http.StatusFound})
+				noteHost(host, fetchResult{status: http.StatusFound})
 				host = failedHost
 			}
-			im.noteHost(ctx, host, fetchResult{err: requestErr.Err})
+			noteHost(host, fetchResult{err: requestErr.Err})
 		} else {
-			im.noteHost(ctx, host, fetchResult{err: err})
+			noteHost(host, fetchResult{err: err})
 		}
 		return fetchResult{err: err}
 	}
 	defer resp.Body.Close()
-	im.noteHost(ctx, host, fetchResult{status: resp.StatusCode})
+	noteHost(host, fetchResult{status: resp.StatusCode})
 	if resp.Request != nil && resp.Request.URL != nil && resp.Request.URL.Host != req.URL.Host {
 		if finalHost := urlHost(resp.Request.URL.String()); finalHost != host {
-			im.noteHost(ctx, finalHost, fetchResult{status: resp.StatusCode})
+			noteHost(finalHost, fetchResult{status: resp.StatusCode})
 		}
 	}
 

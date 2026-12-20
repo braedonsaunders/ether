@@ -8,6 +8,8 @@ import (
 // WatchOrigin identifies the authenticated surface and client responsible for
 // a watch update. HistoryTitle retains display identity after catalogue removal.
 type WatchOrigin struct {
+	// PlaybackProbe excludes HEAD reports from restart recovery.
+	PlaybackProbe bool
 	// SuppressMetadataRefresh marks explicit writes that already update client state.
 	SuppressMetadataRefresh bool
 	// TimelinePositionOmitted means the client sent a state without a playhead.

@@ -16,8 +16,6 @@ import (
 
 const maxEncoderInputs = 128
 
-var encoderInputSlots = make(chan struct{}, maxEncoderInputs)
-
 type encoderInputKey struct{}
 
 type encoderInputRequestScope struct {
@@ -28,6 +26,7 @@ type encoderInputRequestScope struct {
 type encoderInputScope struct {
 	lastWrite                atomic.Int64
 	pendingWrites            atomic.Int32
+	waitingForData           atomic.Int32
 	manager                  *Manager
 	session                  *session
 	source                   *sourceLifetime
@@ -88,9 +87,9 @@ func (m *Manager) ReserveEncoderInput(ctx context.Context, id string, expected c
 	if _, exists := m.encoderInputs[scope.id]; exists {
 		return nil, core.ErrNotAvailable
 	}
-	select {
-	case encoderInputSlots <- struct{}{}:
-	default:
+	// The registry counts reservations until their producers have drained.
+	// Capacity belongs to the manager that serves these inputs.
+	if len(m.encoderInputs) >= maxEncoderInputs {
 		return nil, core.ErrNotAvailable
 	}
 	scope.session = s
@@ -129,6 +128,12 @@ func (s *encoderInputScope) EncoderInputFlowingSince(since time.Time) bool {
 // reading, so it proves the encoder is still consuming its input.
 func (s *encoderInputScope) EncoderInputWroteSince(since time.Time) bool {
 	return s.lastWrite.Load() > since.UnixNano()
+}
+
+// EncoderInputWaitingForData reports a scoped response waiting for its
+// producer. A concurrent response blocked on writing still has bytes ready.
+func (s *encoderInputScope) EncoderInputWaitingForData() bool {
+	return s.waitingForData.Load() > 0 && s.pendingWrites.Load() == 0
 }
 
 func (s *encoderInputScope) InputDone() <-chan struct{} { return s.done }
@@ -310,7 +315,6 @@ func (s *encoderInputScope) drain() {
 		delete(m.encoderInputs, s.id)
 	}
 	m.mu.Unlock()
-	<-encoderInputSlots
 	// Ownership is released and the immutable result is visible before either
 	// the completion channel or the trusted reentrant callback can be observed.
 	close(s.done)

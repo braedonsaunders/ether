@@ -168,6 +168,8 @@ export interface FakeOptions {
   cacheFolderFallback?: boolean;
   /** Report a damaged SQLite database in the health checklist. */
   damagedDatabase?: boolean;
+  /** Report an update that is still finishing in the background. */
+  upgradingDatabase?: boolean;
   /** Start with a restore report ("restored", "failed") or a scheduled restore ("pending"). */
   restore?: string;
   /** Household audio and subtitle choices, for the Playback screen in the browser mock. */
@@ -177,7 +179,6 @@ export interface FakeOptions {
   /** Preview the global disc-menu switch. */
   discMenus?: "on" | "off" | "locked";
   /** Include a remote stream capped by the shared upload budget (browser mock preview). */
-  screenFitDemo?: boolean;
   remoteBudgetDemo?: boolean;
   encodeSpeedDemo?: boolean;
   pausedSessionDemo?: boolean;
@@ -882,7 +883,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
   });
   // Keep the fixture stable when a setup link changes the page's query string.
   const previewParams = new URL(window.location.href).searchParams;
-  let adapterPairingPending = previewParams.has("adapter-pairing");
+  const setupAdapterPairing = previewParams.has("setup-adapter-pairing");
+  let adapterPairingPending = previewParams.has("adapter-pairing") || setupAdapterPairing;
+  const pairedAdapterViewers = new Set<string>();
   const metadataMode = previewParams.get("metadata");
   const bundledTMDB =
     metadataMode !== "none" && metadataMode !== "tvdb" && !previewParams.has("catalogKey");
@@ -1186,14 +1189,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
   const watchlistChanges = new Map<string, boolean>();
   const savedForViewer = (viewerId: number, key: string) =>
     watchlistChanges.get(`${viewerId}:${key}`) ?? Number(key.slice(-2)) % 4 === 0;
-  const releaseConsole = createReleaseConsoleMock(catalog, opts.screenFitDemo);
+  const releaseConsole = createReleaseConsoleMock(catalog);
   const trash = createTrashMock();
   const maintenance = createMaintenance(opts.hostedHealth);
   const experience = createExperienceMock(
     undefined,
     releaseConsole.samplePlay(),
     opts.sourceCooldown,
-    opts.screenFitDemo,
     opts.viewerConnectionDemo,
   );
   const sites = createSitesMock();
@@ -2524,11 +2526,18 @@ export function createFakeServer(opts: FakeOptions = {}) {
         "upload-budget": uploadBudget,
         cache: { used: 87 * 1024 ** 3, budget: state.config.cache.budgetBytes },
         database: state.clustered
-          ? { clustered: true, state: "ok", reachable: true, held: 0 }
+          ? {
+              clustered: true,
+              state: "ok",
+              reachable: true,
+              held: 0,
+              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
+            }
           : {
               clustered: false,
               state: "ok",
               reachable: true,
+              upgrade: opts.upgradingDatabase ? { steps: 12, done: 3 } : undefined,
               integrity: opts.damagedDatabase
                 ? {
                     ok: false,
@@ -2652,9 +2661,9 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 TitleName: "Saturday Football",
                 Username: "Sam Rivera",
                 Client: {
-                  product: opts.screenFitDemo ? "Plex Web" : "Plex for Apple TV",
-                  deviceName: opts.screenFitDemo ? "MacBook Pro" : "Living Room",
-                  platform: opts.screenFitDemo ? "Chrome" : "tvOS",
+                  product: "Plex for Apple TV",
+                  deviceName: "Living Room",
+                  platform: "tvOS",
                 },
                 Decision: "copy",
                 decisionVideoCopy: true,
@@ -2687,7 +2696,6 @@ export function createFakeServer(opts: FakeOptions = {}) {
                 Key: session.key,
                 ratingKey: Number(session.key) || 0,
                 TitleName: `${session.title} (${session.year})`,
-                ...(opts.screenFitDemo ? { screen: { width: 2560, height: 1440 } } : {}),
                 Username: "Sam Rivera",
                 Client: {
                   product: opts.household ? "Jellyfin" : "Plex for Apple TV",
@@ -4185,7 +4193,19 @@ export function createFakeServer(opts: FakeOptions = {}) {
       }
       const steps =
         seg[1] === "demo"
-          ? bookSetupSteps.map((step) => ({
+          ? [
+              ...bookSetupSteps,
+              ...(setupAdapterPairing
+                ? [
+                    {
+                      key: "connect-device",
+                      title: "Connect a device",
+                      pairing: { adapter: "reader" },
+                      required: true,
+                    },
+                  ]
+                : []),
+            ].map((step) => ({
               status: "pending",
               ...step,
               ...bookSetupStatus.get(step.key),
@@ -4210,6 +4230,16 @@ export function createFakeServer(opts: FakeOptions = {}) {
         });
       if (seg[2] === "settings") return json({ fieldErrors: null });
       if (seg[1] === "demo" && seg[2] && method === "POST") {
+        if (
+          setupAdapterPairing &&
+          seg[2] === "connect-device" &&
+          seg[3] === "pairing" &&
+          seg[4] === "complete"
+        ) {
+          const paired = pairedAdapterViewers.has(String(b.viewerId));
+          if (paired) bookSetupStatus.set(seg[2], { status: "ok" });
+          return json({ paired });
+        }
         if (seg[2] === "pair-device" && seg[3] === "pairing") {
           if (seg[4] === "start") {
             const verificationUrl = "https://reader.example.com/pair";
@@ -4357,9 +4387,14 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         return json(mockArr);
       }
-      if (method === "DELETE" && stored) {
+      if (stored && (method === "DELETE" || (method === "POST" && seg[2] === "remove"))) {
         mockArr.splice(mockArr.indexOf(stored), 1);
-        return new Response(null, { status: 204 });
+        const cleanup = stored.url.includes("unreachable") ? "manual" : "done";
+        return json({
+          webhook: stored.mode === "full" ? cleanup : "not_configured",
+          downloadClient:
+            stored.mode === "full" && stored.handleDownloads !== false ? cleanup : "not_configured",
+        });
       }
       const kind = b.kind === "sonarr" ? "sonarr" : "radarr";
       const brand = kind === "sonarr" ? "Sonarr" : "Radarr";
@@ -5106,6 +5141,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     },
   ];
   const profilePINs = new Set([3]);
+  const defaultVelaSkins = new Map<number, string>();
 
   let uploadedPosters = 24;
   async function handle(method: string, url: URL, body: unknown): Promise<Response> {
@@ -5919,7 +5955,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
     if (seg[0] === "viewers" && seg[2] === "favorite-episode-alert") return json({ enabled: true });
 
     if (p === "/users/local" && method === "POST") {
-      const b = body as { username?: string; password?: string };
+      const b = body as { name?: string; username?: string; password?: string };
       if (!b.username || (b.password ?? "").length < 12)
         return err(
           400,
@@ -5931,7 +5967,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
         id,
         plexId: 0,
         username: b.username,
-        title: b.username,
+        title: b.name?.trim() || b.username,
         isOwner: false,
         accessStatus: "active",
         plays30d: 0,
@@ -6171,6 +6207,7 @@ export function createFakeServer(opts: FakeOptions = {}) {
           auth?: string;
           protocolHint?: string;
           pairing?: boolean;
+          paired?: boolean;
           pending?: { code: string; deviceName: string; client: string; expiresAt: string }[];
         }
       > = {};
@@ -6183,13 +6220,17 @@ export function createFakeServer(opts: FakeOptions = {}) {
           protocolHint: id.endsWith(":subsonic") ? "subsonic" : undefined,
         };
       }
-      if (previewParams.has("adapter-pairing")) {
-        const pairingAdapter = "plugin:example.reader:reader";
+      const pairingAdapter = setupAdapterPairing
+        ? "plugin:demo:reader"
+        : "plugin:example.reader:reader";
+      const pairingViewer = seg[0] === "viewers" ? (seg[1] ?? "1") : "1";
+      if (previewParams.has("adapter-pairing") || setupAdapterPairing) {
         enabled.push(pairingAdapter);
         adapters[pairingAdapter] = {
           name: "Pocket Reader",
           auth: "ether_token",
           pairing: true,
+          paired: pairedAdapterViewers.has(pairingViewer),
           pending: adapterPairingPending
             ? [
                 {
@@ -6218,13 +6259,22 @@ export function createFakeServer(opts: FakeOptions = {}) {
             return err(400, "invalid", "invalid code");
           }
           adapterPairingPending = false;
+          // The preview's sample reader redeems its approved request immediately.
+          if (setupAdapterPairing && action === "approve") pairedAdapterViewers.add(pairingViewer);
           return json({ ok: true });
         }
-        if (url.searchParams.get("pairing") === "code" && adapters[surface]?.pairing)
+        if (action === "code" && adapters[surface]?.pairing) {
+          const address = "http://ether.local/reader";
+          const qr = qrcode(0, "M");
+          qr.addData(address);
+          qr.make();
           return json({
             code: "7KMR2QW4TX",
             expiresAt: new Date(Date.now() + 300000).toISOString(),
+            url: address,
+            qr: qr.createDataURL(5, 20),
           });
+        }
         const qr =
           "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=";
         const id = seg[0] === "viewers" ? seg[1] : "1";
@@ -10396,6 +10446,13 @@ export function createFakeServer(opts: FakeOptions = {}) {
         }
         return err(409, "directory_link_conflict", "Could not change the directory account.");
       }
+      if (seg[2] === "default-vela-skin" && (method === "GET" || method === "PUT")) {
+        if (v.lifecycle?.source === "dlnaGuest")
+          return err(404, "not_found", "This is no longer available.");
+        if (method === "PUT")
+          defaultVelaSkins.set(id, (body as { defaultVelaSkinId: string }).defaultVelaSkinId);
+        return json({ defaultVelaSkinId: defaultVelaSkins.get(id) ?? "" });
+      }
       if (seg[2] === "recommendation-languages") {
         if (method === "PUT") {
           viewerRecommendationLanguages.set(id, (body as { languages: string[] }).languages);
@@ -10466,7 +10523,10 @@ export function createFakeServer(opts: FakeOptions = {}) {
           lifecycle,
           ...(v.lifecycle?.source === "dlnaGuest"
             ? {}
-            : { profilePinRequired: profilePINs.has(id) }),
+            : {
+                profilePinRequired: profilePINs.has(id),
+                defaultVelaSkinId: defaultVelaSkins.get(id) ?? "",
+              }),
           recent: clearedProfileHistory.has(id) ? [] : recent,
         });
       }
