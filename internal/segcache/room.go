@@ -45,8 +45,11 @@ func (c *Cache) roomLocked() int64 {
 	if limit < 0 {
 		return 0 // no limit and nothing measured
 	}
-	if c.budget > 0 {
-		limit = min(limit, highWatermark(c.budget)-1)
+	// Leave the same headroom when the free-space cap binds first.
+	if mark := highWatermark(c.budget); c.budget > 0 && limit >= mark {
+		limit = mark - 1
+	} else {
+		limit = highWatermark(limit) - 1
 	}
 	used := c.used + c.segmentReserved + c.pendingUnlinkBytes
 	if c.files != nil {

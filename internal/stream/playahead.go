@@ -28,10 +28,10 @@ import (
 //
 // For direct play, playback keeps a lead up to date (SetReadAheadLead): the
 // bytes from the playhead to the read-ahead target, sized with the title's
-// time map. Only the part beyond ordinary depth
-// is bounded by this source's share of the room the cache can admit without
-// evicting (core.SegmentCacheRoom), split evenly between the playing sources
-// holding a lead. A shorter lead leaves the ordinary depth unchanged.
+// time map. Only the part beyond ordinary depth is bounded by this source's
+// share of the room the cache estimates (core.SegmentCacheRoom), split evenly
+// between playing sources holding a lead. A shorter lead leaves the ordinary
+// depth unchanged.
 //
 // With the default streaming parallelism (usenet.readAheadParallel and
 // prefetchParallel left untouched) it fetches in batches (playAheadBatch):

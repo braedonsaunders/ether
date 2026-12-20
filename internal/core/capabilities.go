@@ -257,10 +257,9 @@ type SectionCandidateSource interface {
 // when lower. -1 means unbounded and 0 means media bytes are not retained.
 type SegmentCacheLimit interface{ UsageLimit() int64 }
 
-// SegmentCacheRoom exposes the optional AdmissibleRoom capability: the bytes
-// the segment cache can take right now without evicting anything, read from
-// memory without a lock. 0 means full or unknown. Writes still go through
-// the cache's own admission.
+// SegmentCacheRoom estimates room below the cache's eviction point and
+// within the measured free space. The read takes no lock. Zero means full
+// or unknown. Writes still go through the cache's own admission.
 type SegmentCacheRoom interface{ AdmissibleRoom() int64 }
 
 // SegmentPresence exposes the optional Has capability.

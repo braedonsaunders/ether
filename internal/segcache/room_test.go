@@ -107,7 +107,16 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			c.mu.Unlock()
 			return c
 		}, 0},
-		{"measured floor below the budget", func(t *testing.T) *Cache {
+		{"floor binds below the budget watermark", func(t *testing.T) *Cache {
+			c, _ := measured(t) // cap 500, 100 used
+			return c
+		}, 374},
+		{"budget watermark binds below the floor cap", func(t *testing.T) *Cache {
+			c, _ := measured(t)
+			c.SetBudget(510) // watermark 484, cap 500, 100 used
+			return c
+		}, 383},
+		{"measured floor without a budget", func(t *testing.T) *Cache {
 			c := indexed(t, 0)
 			vol := &fakeVolume{total: 1000} // floor 50
 			vol.cache = func() int64 { used, _ := c.Usage(); return used }
@@ -116,7 +125,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			c.SetDiskUsage(vol.usage)
 			c.evict() // measures: cap = 100 + 450 free - 50 = 500
 			return c
-		}, 400},
+		}, 374},
 		{"a failed admission measurement is unknown until a good one", func(t *testing.T) *Cache {
 			c := indexed(t, 0)
 			vol := &fakeVolume{total: 1000} // floor 50
@@ -125,8 +134,8 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			c.SetFilePool(&fixedFilePool{})
 			c.SetDiskUsage(vol.usage)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100)) // measures 500
-			if got := c.AdmissibleRoom(); got != 400 {
-				t.Fatalf("room after a good measurement %d, want 400", got)
+			if got := c.AdmissibleRoom(); got != 374 {
+				t.Fatalf("room after a good measurement %d, want 374", got)
 			}
 			vol.fail.Store(true)
 			if _, err := c.PrepareFileRoom(1); err == nil {
@@ -146,7 +155,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			vol.fail.Store(false)
 			mustPut(t, c, "a", 0, payload("a", 0, 1, 100))
 			return c
-		}, 400},
+		}, 374},
 		{"a failed floor measurement hides the last admission sample", func(t *testing.T) *Cache {
 			c, vol := measured(t)
 			vol.fail.Store(true)
@@ -160,7 +169,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 			vol.fail.Store(false)
 			measureFloor(c) // cap = 100 + 450 free - 50 = 500
 			return c
-		}, 400},
+		}, 374},
 		{"a failed admission measurement hides a good floor sample", func(t *testing.T) *Cache {
 			c, vol := measured(t)
 			measureFloor(c)
@@ -191,7 +200,7 @@ func TestAdmissibleRoomFollowsTheAccounting(t *testing.T) {
 				t.Fatal(err)
 			}
 			return c
-		}, 300},
+		}, 274},
 		{"cache off", func(t *testing.T) *Cache {
 			c := indexed(t, 1000)
 			c.SetPolicy(Policy{Mode: "off"})
@@ -331,7 +340,7 @@ func TestFailedMeasurementLeavesTheUsageLimit(t *testing.T) {
 				t.Errorf("limit after a failed measurement %d, want 500 as before", got)
 			}
 			recoverSample()
-			if got := c.AdmissibleRoom(); got != 400 {
+			if got := c.AdmissibleRoom(); got != 374 {
 				t.Errorf("after recovery got %d", got)
 			}
 		})
