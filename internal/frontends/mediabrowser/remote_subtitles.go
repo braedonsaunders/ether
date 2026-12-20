@@ -208,6 +208,11 @@ func (i *instance) remoteSubtitleDTO(requested, normalized string, offer fronten
 		}
 		return item
 	}
+	// Emby's search result has no translation flag, so its picker would show
+	// a machine translation like any other file. Name it instead.
+	if offer.AITranslated || offer.MachineTranslated {
+		name += " (machine translated)"
+	}
 	item := map[string]any{
 		"Id": offer.ID, "ProviderName": offer.Provider, "Name": name, "Format": offer.Format,
 		"Language": tag, "ThreeLetterISOLanguageName": iso3,
