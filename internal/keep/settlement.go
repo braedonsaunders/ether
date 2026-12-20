@@ -430,15 +430,15 @@ func settleRules(d Dispatch, in Settlement, at time.Time, recovery, canBind bool
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
 	case dec.Action == DispatchBind && !canBind:
 	case dec.Action == DispatchBind && in.Publication == nil && recovery:
-		dec.Action, dec.ReadAt, adopt = DispatchFollow, at.Add(DownloadRecheck), true
+		dec.Action, adopt = DispatchFollow, true
 	case dec.Action == DispatchBind && in.Publication == nil:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: at.Add(DownloadRecheck)}
 	case dec.Action == DispatchClose && !receipt && !failed && ms(in.Reading.At) < gate:
 		dec = DispatchDecision{Action: DispatchWait, ReadAt: fromMS(gate)}
-	case dec.Action == DispatchFollow || dec.Action == DispatchResume:
-		if d.SelectCount >= MaxSelections {
-			dec.Action = DispatchFollow
-		}
+	case dec.Action == DispatchResume && d.SelectCount >= MaxSelections:
+		dec.Action = DispatchFollow
+	}
+	if dec.Action == DispatchFollow || dec.Action == DispatchResume {
 		dec.ReadAt = at.Add(FollowDelay(at.Sub(d.AuthorizedAt), in.Jitter))
 	}
 	none := in.Receipt.Outcome == ReceiptNone && in.Claim.State == ClaimNone && in.Reading.State == ReadNone

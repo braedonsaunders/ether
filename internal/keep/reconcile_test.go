@@ -117,7 +117,7 @@ func TestReconcileBindWithoutPublication(t *testing.T) {
 		switch {
 		case open != tc.open || out.Adopt != tc.adopt || (adds == 1) != tc.charged || routes != 0 || out.Bound:
 			t.Errorf("%s: open=%v adopt=%v adds=%d routes=%d %+v", tc.name, open, out.Adopt, adds, routes, out)
-		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(DownloadRecheck))):
+		case tc.adopt && (row.State != DispatchPending || row.ItemID != "T1" || !row.Charged || !row.ReadAt.Equal(at.Add(FollowDelay(at.Sub(d.AuthorizedAt), 0)))):
 			t.Errorf("%s: row %+v", tc.name, row)
 		case tc.inline && (row.State != DispatchAuthorized || row.ItemID != "" || row.Charged || !row.ReadAt.Equal(at.Add(DownloadRecheck))):
 			t.Errorf("%s: inline changed: %+v", tc.name, row)

@@ -499,7 +499,7 @@ func TestReconcileUnreadableColumns(t *testing.T) {
 }
 
 func TestFollowStreak(t *testing.T) {
-	for _, item := range []ItemState{ItemTransfer, ItemSelect} {
+	for _, item := range []ItemState{ItemTransfer, ItemSelect, ItemUsable} {
 		s, _, clock := newTestStore(t)
 		j, d := openAdd(t, s, clock, 1)
 		must(s.BindSelection(t.Context(), d.ID, "T1", []string{"1"}))

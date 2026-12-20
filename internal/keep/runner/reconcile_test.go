@@ -66,7 +66,8 @@ func TestReconcileBeforeWalk(t *testing.T) {
 		_, _, _, err = w.pass(ctx, clock.now, func() Step { return step })
 		return adopted, err
 	}
-	handed := map[int64]int{}
+	// Both jobs started at epoch. Each observation uses zero jitter.
+	next := epoch.Add(keep.DispatchSendBound + keep.DispatchReadAfter)
 	for i := range 120 {
 		clock.add(time.Minute)
 		switch i {
@@ -98,22 +99,22 @@ func TestReconcileBeforeWalk(t *testing.T) {
 		before := maps.Clone(runs)
 		adopted, err := turn(w)
 		check(t, err)
+		now := clock.now()
+		due := !now.Before(next)
 		for _, j := range jobs {
 			ran := runs[j.ID] > before[j.ID]
 			if adopted[j.ID] != ran {
 				t.Fatalf("turn %d, job %d: item handed over %v, job ran %v", i, j.ID, adopted[j.ID], ran)
 			}
-			if ran {
-				handed[j.ID]++
+			if ran != due {
+				t.Fatalf("turn %d, job %d ran %v, next handoff %v", i, j.ID, ran, next)
 			}
 		}
-	}
-	// One reading 105 s after the add, then one per download recheck: the
-	// row is not read again in every turn.
-	for k, j := range jobs {
-		if handed[j.ID] < 20 || handed[j.ID] > 26 {
-			t.Fatalf("job %d handed over %d times", j.ID, handed[j.ID])
+		if due {
+			next = now.Add(keep.FollowDelay(now.Sub(epoch), 0))
 		}
+	}
+	for k, j := range jobs {
 		if open, _, charged := dispatchRow(t, db, rows[k].ID); !open || !charged || must(base.Job(ctx, j.ID)).Adds != 1 {
 			t.Fatalf("job %d: open=%v charged=%v adds=%d", j.ID, open, charged, must(base.Job(ctx, j.ID)).Adds)
 		}
