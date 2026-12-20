@@ -63,8 +63,8 @@ func TestExecuteReceipt(t *testing.T) {
 	}{
 		{"ready", debrid.KeepReady, 1, false, keep.OriginAdded},
 		{"partial", debrid.KeepReady, 1, false, keep.OriginMatched},
-		{"reuse", debrid.KeepReused, 0, false, keep.OriginMatched},
-		{"unusable reuse", debrid.KeepReused, 0, false, ""},
+		{"reuse", debrid.KeepReused, 0, false, ""},
+		{"cooldown", debrid.KeepReady, 0, true, ""},
 		{"no files", debrid.KeepReady, 0, true, ""},
 		{"removing", debrid.KeepReady, 0, true, ""},
 		{"denied", debrid.KeepUnsent, 0, false, ""},
@@ -79,7 +79,12 @@ func TestExecuteReceipt(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			a := s.Inventories(ctx)[0]
-			if tc.name == "no files" || tc.name == "unusable reuse" {
+			if tc.name == "cooldown" {
+				a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) {
+					return nil, &core.SourceCooldownError{Until: executionTime.Add(time.Hour)}
+				}
+			}
+			if tc.name == "no files" {
 				a.Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return nil, debrid.ErrListIncomplete }
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
@@ -158,6 +163,10 @@ func TestExecuteReceipt(t *testing.T) {
 				if !rows[0].ReadAt.Equal(executionTime.Add(12*time.Second + keep.DispatchReadAfter)) {
 					t.Fatal(rows)
 				}
+			case "cooldown":
+				if !got.WaitUntil.Equal(executionTime.Add(time.Hour)) {
+					t.Fatal(got)
+				}
 			case "no files", "removing":
 				if !got.WaitUntil.Equal(executionTime.Add(keep.DownloadRecheck)) {
 					t.Fatal(got)
@@ -168,7 +177,7 @@ func TestExecuteReceipt(t *testing.T) {
 }
 
 func TestExecuteChoice(t *testing.T) {
-	for _, name := range []string{"off", "alias", "wait", "removed", "credential", "cap", "spent", "pick", "terminal", "third", "pending", "reused", "pending inventory", "partial", "budget", "put back", "disabled"} {
+	for _, name := range []string{"off", "alias", "wait", "removed", "credential", "cap", "cap without accounts", "spent", "pick", "terminal", "third", "pending", "reused", "pending inventory", "partial", "budget", "put back", "disabled"} {
 		t.Run(name, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
@@ -192,8 +201,11 @@ func TestExecuteChoice(t *testing.T) {
 				wantErr = core.ErrWaitingForSlot
 			case "credential":
 				wantErr = keep.ErrStale
-			case "cap":
+			case "cap without accounts":
 				j.Adds = keep.MaxAdds
+				want, verdict = 0, runner.Exhausted
+			case "cap":
+				j.Adds = keep.MaxAdds - 1
 				verdict = runner.Exhausted
 			case "spent":
 				verdict = runner.Exhausted
@@ -227,6 +239,9 @@ func TestExecuteChoice(t *testing.T) {
 				want, verdict = 0, runner.AwaitingAdd
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a, b} }
+			if name == "cap without accounts" {
+				s.Inventories = func(context.Context) []debrid.KeepInventory { return nil }
+			}
 			if name != "disabled" {
 				s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 					calls++
@@ -243,7 +258,7 @@ func TestExecuteChoice(t *testing.T) {
 					case "credential":
 						return r, q.Authorize(ctx, debrid.KeepDispatch{ProviderID: id, InfoHash: q.Release.InfoHash, CredentialFP: "other", ClaimID: "claim", Purpose: q.Purpose})
 					case "cap":
-						if q.Sends != keep.MaxAdds {
+						if q.Sends != j.Adds {
 							t.Fatal(q.Sends)
 						}
 						return r, debrid.ErrKeepSendCap
@@ -270,13 +285,22 @@ func TestExecuteChoice(t *testing.T) {
 }
 
 func TestExecuteInterruption(t *testing.T) {
-	for _, cut := range []string{"before authorization", "before request", "after request", "before settlement", "stale", "successor"} {
+	for _, cut := range []string{"before authorization", "before request", "after request", "during files", "before settlement", "stale", "successor"} {
 		t.Run(cut, func(t *testing.T) {
 			ctx := t.Context()
 			s, j := execution(t)
 			var sent []string
 			first, cancel := context.WithCancel(ctx)
 			defer cancel()
+			inventories := s.Inventories
+			if cut == "during files" {
+				a := s.Inventories(ctx)[0]
+				a.Files = func(ctx context.Context, _, _ string) ([]debrid.KeepFile, error) {
+					cancel()
+					return nil, ctx.Err()
+				}
+				s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+			}
 			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
 				if first.Err() == nil && cut == "before authorization" {
 					cancel()
@@ -286,7 +310,7 @@ func TestExecuteInterruption(t *testing.T) {
 				if cut != "before request" && cut != "successor" || first.Err() != nil {
 					sent = append(sent, q.Release.ID)
 				}
-				if cut == "before settlement" {
+				if cut == "before settlement" || cut == "during files" {
 					return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ItemID: "item"}, nil
 				}
 				if cut != "stale" {
@@ -361,7 +385,7 @@ func TestExecuteInterruption(t *testing.T) {
 				}
 				return debrid.KeepClaim{ClaimID: id, InstallID: install, ItemID: "item", State: "acked", Lane: "keep-add", Origin: "created", Proof: "strong"}, true, nil
 			}
-			a := s.Inventories(ctx)[0]
+			a := inventories(ctx)[0]
 			a.Items = map[string][]debrid.KeepItem{rankedHash(0): {{ID: "item"}}}
 			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
 			r = s.NewPass().Run(ctx, j)

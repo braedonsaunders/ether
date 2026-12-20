@@ -52,7 +52,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	i := slices.IndexFunc(d.candidates, func(rel core.Release) bool {
 		return rel.Protocol == core.ProtocolTorrent && !spent[rel.ID] && torrentHash(rel.TorrentInfoHash())
 	})
-	if i < 0 {
+	if i < 0 || j.Adds >= keep.MaxAdds {
 		r.Verdict = runner.Exhausted
 		return r
 	}
@@ -141,14 +141,15 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 
 func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, dispatchID string, rc debrid.KeepReceipt, now time.Time, r *runner.Result) {
 	in := &keep.Settlement{
-		DispatchID: dispatchID, RetryAt: core.SourceRetryAt(r.Err),
+		DispatchID: dispatchID,
 		Receipt: keep.Receipt{
 			Outcome: keep.ReceiptOutcome(rc.Outcome), ItemID: rc.ItemID, QueueID: rc.QueueID,
 			ClaimID: rc.ClaimID, Origin: keep.ClaimOrigin(rc.Origin), Proof: keep.ClaimProof(rc.Proof),
 		},
 	}
 	r.Settle = in
-	if !rc.Sent && rc.Outcome != debrid.KeepReused {
+	defer func() { in.RetryAt = core.SourceRetryAt(r.Err) }()
+	if !rc.Sent {
 		in.Receipt = keep.Receipt{Outcome: keep.ReceiptUnsent}
 		return
 	}
@@ -160,11 +161,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			return
 		}
 		in.SentBy = at
-	case debrid.KeepReady, debrid.KeepReused:
-		// A reuse sent nothing. Release it unless there is a verified binding.
-		if rc.Outcome == debrid.KeepReused {
-			in.Receipt = keep.Receipt{Outcome: keep.ReceiptUnsent}
-		}
+	case debrid.KeepReady:
 		if rc.ItemID == "" {
 			return
 		}
@@ -190,9 +187,6 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		if err = p.protect(ctx, j, a, d.routes[0], rel.InfoHash); err != nil {
 			r.Err = err
 			return
-		}
-		if rc.Outcome == debrid.KeepReused {
-			in.Receipt = keep.Receipt{Outcome: keep.ReceiptReused, ItemID: rc.ItemID}
 		}
 		in.Publication = &keep.Publication{Hold: d.hold, Route: d.routes[0], Binding: d.binding}
 	}

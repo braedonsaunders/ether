@@ -137,7 +137,7 @@ func current(accounts []debrid.KeepInventory) bool {
 	return true
 }
 
-func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
+func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	if core.ExplicitPlay(ctx) {
 		return runner.Result{Err: core.ErrSourceUnavailable}
 	}
@@ -145,6 +145,11 @@ func (p *pass) Run(ctx context.Context, j keep.Job) runner.Result {
 	// Reads carry the read-only mark. AcquireForKeep supplies its own lane.
 	ctx = core.WithIndexerPurpose(core.WithKeptBackground(stepCtx), core.IndexerPurposeKeep)
 	defer stop()
+	defer func() {
+		if out.Settle != nil && stepCtx.Err() != nil {
+			out = runner.Result{Err: stepCtx.Err(), Release: out.Release}
+		}
+	}()
 	k, err := p.Store.Get(ctx, j.KeepID)
 	if errors.Is(err, keep.ErrNotFound) {
 		return runner.Result{Err: runner.Permanent(err)}
