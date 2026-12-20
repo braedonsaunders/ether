@@ -681,9 +681,8 @@ func todayWord(veto string, removed bool) string {
 // are known, and the caller treats it as done; Keep work may wait
 // keepClaimWait first. In a cluster, and with Keep's protection installed,
 // the delete is recorded and checked again after its record committed:
-// off the caller (deferred), or, for a caller that yields to Play, on its
-// own goroutine, waiting for the claim's writes as long as the caller
-// does.
+// off the caller for Play and work it can join. Other callers yielding
+// to Play may record the decision themselves and wait for claim writes.
 func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
 	snap := snapshotRemoval(ctx, att, reason, id)
 	switch {

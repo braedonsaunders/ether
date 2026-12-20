@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -415,7 +416,7 @@ func (a *claimAttempt) markRemoving(ctx context.Context) bool {
 // protection installed: another node's claims are not in memory and
 // Keep's records are never read on a Play's path, so the delete is
 // deferred, recorded and checked again off the caller. With the
-// protection installed a caller that yields to Play (recordsHere) records
+// protection installed a non-joinable caller yielding to Play records
 // and decides it on its own goroutine instead, through the same steps: it
 // may wait, and a deferred delete at its priority would be refused while
 // the account is busy.
@@ -428,9 +429,9 @@ func (a *claimAttempt) mustRecord() bool {
 	return !a.deferred && !a.inline
 }
 
-// recordsHere chooses, once, a decision recorded on its caller's goroutine:
-// Keep's protection is installed and the caller yields to Play. The choice
-// is final: such a decision is never deferred.
+// recordsHere decides whether to record the removal on the caller.
+// A Play can join a preparation even after cleanup starts, so both
+// must leave the protection check to deferred cleanup.
 func (a *claimAttempt) recordsHere(ctx context.Context) bool {
 	if a == nil {
 		return false
@@ -438,7 +439,8 @@ func (a *claimAttempt) recordsHere(ctx context.Context) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.inline && !a.deferred && a.scope.svc.keepProtection() != nil && yieldsToPlay(ctx) {
-		a.inline = true
+		l := laneOf(ctx).Lane
+		a.inline = l != lane.Play && l != lane.Prepare
 	}
 	return a.inline
 }

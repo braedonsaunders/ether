@@ -118,7 +118,7 @@ func (r keepRuleRow) asks() bool {
 // onCaller reports a row whose delete has left (or not) by the time the
 // decision returns: a standalone server without protection deletes a
 // committed claim's item inline, as the base; with protection installed a
-// caller that yields to Play records and decides it on its own goroutine.
+// background or Keep caller here records and decides it on its own goroutine.
 func (r keepRuleRow) onCaller() bool {
 	if r.path != "immediate" && r.path != "deferred" {
 		return false
@@ -1518,18 +1518,27 @@ func TestAckWaitTakeUpUnseenWithoutProtection(t *testing.T) {
 func TestKeepRemovalParity(t *testing.T) {
 	for _, c := range ruleClasses {
 		t.Run(c.kind, func(t *testing.T) {
-			for _, held := range []bool{false, true} {
+			for _, tc := range []struct{ held, warm bool }{{}, {held: true}, {warm: true}} {
+				var trial *claimAttempt
 				got := runRuleRow(t, c.kind, func(e *ruleEnv) {
 					s := &Service{db: e.scope.w.db, cfg: removalOn, playTrials: map[leaseKey]*playTrial{}}
-					s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return held, nil })
+					s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return tc.held, nil })
 					e.scope.svc = s
+					if tc.warm {
+						// Play can join this preparation after the decision starts.
+						e.ctx = core.WithNextEpisodePreparation(e.ctx, 1, func() bool { return true })
+						e.after = func(e *ruleEnv) { trial = e.a }
+					}
 				})
 				want := 0
-				if c.deletes && !held {
+				if tc.warm && c.deletes && !trial.deferred {
+					t.Error("joinable trial checked Keep on the caller")
+				}
+				if c.deletes && !tc.held {
 					want = 1
 				}
 				if got != want {
-					t.Errorf("held %v: deletes %d, want %d", held, got, want)
+					t.Errorf("%+v: deletes %d, want %d", tc, got, want)
 				}
 			}
 		})

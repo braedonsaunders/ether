@@ -1334,7 +1334,7 @@ func (a *App) Run(ctx context.Context) error {
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
-	background.start(func() { a.keepRunner.Run(ctx) })
+	a.startKeep(ctx, background.start)
 	background.start(func() { a.warmPlaybackPolicy(ctx) })
 	background.start(func() { a.catalog.RunSortTitleRepair(ctx) })
 	background.start(func() { a.repairSourceAliases(ctx) })

@@ -8,12 +8,28 @@ import (
 )
 
 func TestKeepStartup(t *testing.T) {
+	for _, key := range []string{"", "1"} {
+		t.Run("gate="+key, func(t *testing.T) { testKeepStartup(t, key) })
+	}
+}
+
+func testKeepStartup(t *testing.T, key string) {
+	t.Setenv("ETHER_KEEP", key)
 	ctx := t.Context()
 	a, err := New(ctx, Options{DataDir: t.TempDir(), plextvHTTP: &http.Client{Transport: fakePlexTVTransport{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
+	on := key == "1"
+	started := false
+	a.startKeep(ctx, func(func()) { started = true })
+	if hooked := a.debrid.KeepProtectionInstalled(); hooked != on || started != on {
+		t.Fatalf("hook installed %v, runner scheduled %v, want both %v", hooked, started, on)
+	}
+	if !on {
+		return
+	}
 	r := a.keepRunner
 	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil {
 		t.Fatal("missing Keep sources or reconciliation")

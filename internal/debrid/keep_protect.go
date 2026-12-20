@@ -45,6 +45,9 @@ func (s *Service) SetKeepProtected(fn KeepProtected) {
 	s.keepProtected.Store(&fn)
 }
 
+// KeepProtectionInstalled reports whether automatic removal checks Keep.
+func (s *Service) KeepProtectionInstalled() bool { return s.keepProtection() != nil }
+
 func (s *Service) keepProtection() KeepProtected {
 	if s == nil {
 		return nil
