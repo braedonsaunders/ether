@@ -88,16 +88,25 @@ const (
 	playBackoff = 10 * time.Second
 )
 
-// SetReadAheadLead implements core.ReadAheadLeadSetter: n bytes ahead of
-// the reader, nonpositive to withdraw. Only a positive lead with a cache is accepted.
-func (s *source) SetReadAheadLead(n int64) bool {
+type readAheadLead struct {
+	position, n int64
+}
+
+// SetReadAheadLead implements core.ReadAheadLeadSetter. A seek can put
+// another reader at the playhead even when the lead is the same length.
+func (s *source) SetReadAheadLead(position, n int64) bool {
 	if s.e.cache == nil {
 		return false
 	}
-	if old := s.playLead.Swap(max(n, 0)); n > old {
+	if n <= 0 {
+		s.playLead.Store(nil)
+		return false
+	}
+	old := s.playLead.Swap(&readAheadLead{position, n})
+	if old == nil || n > old.n || position != old.position {
 		s.kickPlayAhead()
 	}
-	return n > 0
+	return true
 }
 
 // UpdatePlaybackReadAhead changes the media time playing sources keep
@@ -560,13 +569,13 @@ func (s *source) playReady(from, to, depth int64) bool {
 // of: by the room, a peer filling its depth or a gap in a RAR set.
 func (s *source) logLeadShortfall(c *cursor, to int64) {
 	lead := s.playLead.Load()
-	if lead <= 0 || !debuggate.Enabled(s.ctx, s.e.log) {
+	if lead == nil || !debuggate.Enabled(s.ctx, s.e.log) {
 		return
 	}
 	s.mu.Lock()
 	next := c.next
 	s.mu.Unlock()
-	if end := next + min(lead, s.plan.size-next); end > to {
+	if end := next + min(lead.n, s.plan.size-next); end > to {
 		s.e.log.Debug("playback read-ahead short of the lead",
 			"release_ref", logredact.Fingerprint(s.fo.cacheID),
 			"wantedBytes", end-next, "plannedBytes", max(0, to-next), "shortBytes", end-to)
@@ -596,11 +605,24 @@ func (s *source) playWindow() playWindow {
 	if s.closed {
 		return playWindow{}
 	}
-	var c *cursor
+	lead := s.playLead.Load()
+	var c, nearest *cursor
 	for _, cur := range s.cursors {
-		if cur.consumed >= minConsumed && now.Sub(cur.used) < playIdle && (c == nil || cur.used.After(c.used)) {
+		if now.Sub(cur.used) >= playIdle {
+			continue
+		}
+		if cur.consumed >= minConsumed && (c == nil || cur.used.After(c.used)) {
 			c = cur
 		}
+		// The player's buffer can put the reader ahead of the report.
+		// Allow the same distance that would qualify a sequential reader.
+		if lead != nil && lead.position >= 0 && cur.next >= lead.position &&
+			cur.next-lead.position <= minConsumed && (nearest == nil || cur.next < nearest.next) {
+			nearest = cur
+		}
+	}
+	if nearest != nil && (c == nil || nearest.used.After(c.used)) {
+		c = nearest
 	}
 	if c == nil {
 		return playWindow{}
@@ -611,7 +633,10 @@ func (s *source) playWindow() playWindow {
 		from = max(from, c.next+min(c.window, share))
 	}
 	ordinary := c.next + min(depth, s.plan.size-c.next)
-	end := c.next + min(max(depth, s.playLead.Load()), s.plan.size-c.next)
+	end := ordinary
+	if lead != nil && lead.n > depth {
+		end = c.next + min(lead.n, s.plan.size-c.next)
+	}
 	if gap := s.plan.beforeRARGap(c.next, end); gap < end {
 		end = gap
 		from = min(from, end)
@@ -656,7 +681,7 @@ func (s *source) extensionShare(room, held int64) (int64, bool) {
 			if peer.playReady(w.from, w.ordinary, w.depth) {
 				short = true
 			}
-			if w.c != nil && peer.playLead.Load() > 0 {
+			if w.c != nil && peer.playLead.Load() != nil {
 				pool += w.held
 				claims = append(claims, w.held)
 			}

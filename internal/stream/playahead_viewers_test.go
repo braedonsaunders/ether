@@ -74,7 +74,7 @@ func checkSharedReaders(t *testing.T, mode string, distance, room, want int64) {
 	cache.room.Store(room)
 	coveredSource(e)
 	if room > 0 {
-		s.playLead.Store(6 << 20)
+		s.SetReadAheadLead(front, 6<<20)
 	}
 	s.SetPlaybackRate(32 << 10)
 	synctest.Wait()

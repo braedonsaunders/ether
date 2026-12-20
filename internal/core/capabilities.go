@@ -187,11 +187,10 @@ type PlaybackDurationSetter interface{ SetPlaybackDuration(time.Duration) }
 // media facts. Sources can use it to size playback read-ahead.
 type PlaybackRateSetter interface{ SetPlaybackRate(bytesPerSecond int64) }
 
-// ReadAheadLeadSetter accepts playback's direct-play read-ahead lead: how
-// many bytes ahead of the reader the source's own read-ahead should fill (0
-// withdraws it). It reports whether the source took the lead; playback keeps
-// its own reserve for a source that did not.
-type ReadAheadLeadSetter interface{ SetReadAheadLead(n int64) bool }
+// ReadAheadLeadSetter accepts the reported playhead byte offset and the
+// number of bytes to fill ahead of the reader. A nonpositive lead withdraws
+// it. Playback keeps its own reserve unless the source takes the lead.
+type ReadAheadLeadSetter interface{ SetReadAheadLead(position, n int64) bool }
 
 // PlaybackPosition exposes the optional RequestedPosition capability.
 type PlaybackPosition interface{ RequestedPosition() time.Duration }

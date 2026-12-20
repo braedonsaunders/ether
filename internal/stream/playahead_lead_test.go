@@ -71,11 +71,17 @@ func testLeadTarget(t *testing.T) {
 		{"lead equal to depth", today - c.next, 64 << 20, -1, today},
 		{"a lead past the end of the file", 100 << 20, 1 << 30, -1, playSize},
 	} {
-		src.playLead.Store(tc.lead)
+		src.playLead.Store(nil)
+		if tc.lead > 0 {
+			src.playLead.Store(&readAheadLead{c.next, tc.lead})
+		}
 		cache.room.Store(tc.room)
 		e.playSources.Delete(other)
 		if tc.other >= 0 {
-			other.playLead.Store(tc.other)
+			other.playLead.Store(nil)
+			if tc.other > 0 {
+				other.playLead.Store(&readAheadLead{0, tc.other})
+			}
 			e.playSources.Store(other, struct{}{})
 		}
 		got, from, to, _ := src.playTarget()
@@ -93,12 +99,11 @@ func TestReadAheadLeadReaderSelection(t *testing.T) {
 		src := goalSource(t, f.fakeFetcher, playEngine(t, f, cache), "start.mkv")
 		c := goalCursor(t, src)
 		synctest.Wait()
-		src.playLead.Store(20 << 20)
+		src.playLead.Store(&readAheadLead{c.next, 20 << 20})
 		c.consumed = 0
-		if got, _, _, _ := src.playTarget(); got != nil {
-			t.Error("cold reader took fill")
+		if got, _, _, _ := src.playTarget(); got != c {
+			t.Error("playhead reader did not start")
 		}
-		c.consumed = playMinConsumed
 		go src.playAheadBatch()
 		synctest.Wait()
 		if f.stalled.Load() == 0 {
@@ -138,19 +143,22 @@ func TestSetReadAheadLead(t *testing.T) {
 	f := newFakeFetcher()
 	e := playEngine(t, f, openCache(t, 1<<30))
 	src := goalSource(t, f, e, "set.mkv")
-	if !src.SetReadAheadLead(9<<20) || src.playLead.Load() != 9<<20 {
-		t.Fatalf("lead %d, want 9 MiB", src.playLead.Load())
+	if !src.SetReadAheadLead(123, 9<<20) {
+		t.Fatal("lead refused")
 	}
-	if src.SetReadAheadLead(0) || src.playLead.Load() != 0 {
+	if got := src.playLead.Load(); got == nil || got.position != 123 || got.n != 9<<20 {
+		t.Fatalf("lead %+v, want 9 MiB at 123", got)
+	}
+	if src.SetReadAheadLead(0, 0) || src.playLead.Load() != nil {
 		t.Fatal("0 did not withdraw the lead")
 	}
-	if src.SetReadAheadLead(-1) || src.playLead.Load() != 0 {
+	if src.SetReadAheadLead(0, -1) || src.playLead.Load() != nil {
 		t.Fatal("negative lead accepted")
 	}
 
 	bare := newTestEngine(t, f, nil, Options{PlaybackReadAhead: 5 * time.Minute})
 	doc := post(t, f, playPart, postFile{name: "bare.mkv", data: mkvBytes(42, playSize)})
-	if openSource(t, bare, "bare", doc).(*source).SetReadAheadLead(10 << 20) {
+	if openSource(t, bare, "bare", doc).(*source).SetReadAheadLead(0, 10<<20) {
 		t.Fatal("a source without a cache took the lead")
 	}
 }
@@ -160,7 +168,7 @@ func TestReadAheadLeadIdle(t *testing.T) {
 		f := newFakeFetcher()
 		src := goalSource(t, f, playEngine(t, f, &roomCache{}), "idle.mkv")
 		c := goalCursor(t, src)
-		src.playLead.Store(10 << 20)
+		src.playLead.Store(&readAheadLead{n: 10 << 20})
 		check := func(want bool) {
 			t.Helper()
 			if got, _, _, _ := src.playTarget(); (got != nil) != want {
@@ -185,7 +193,7 @@ func coveredSource(e *Engine) (*source, *cursor) {
 	s := &source{e: e, plan: &plan{size: 32 << 30}, cursors: []*cursor{c}}
 	s.lastRead.Store(c.used.UnixNano())
 	s.playRate.Store(1 << 20)
-	s.playLead.Store(10 << 30)
+	s.playLead.Store(&readAheadLead{n: 10 << 30})
 	e.playSources.Store(s, struct{}{})
 	c.playNext = c.next + s.playAheadBytes()
 	return s, c
@@ -250,7 +258,7 @@ func TestReadAheadLeadShareChanges(t *testing.T) {
 		a.playPaused.Store(false)
 		c.playNext = base
 		check(b, 400_000_000)
-		a.playLead.Store(0)
+		a.playLead.Store(nil)
 		check(b, 500_000_000)
 		e.playSources.Delete(a)
 		check(b, 500_000_000)
@@ -306,7 +314,7 @@ func TestReadAheadLeadDispatch(t *testing.T) {
 				c.consumed = playMinConsumed
 				s.playRate.Store(1 << 20)
 				c.playNext = c.next + s.playAheadBytes()
-				s.playLead.Store(20 << 20)
+				s.playLead.Store(&readAheadLead{n: 20 << 20})
 				e.playSources.Store(s, struct{}{})
 				coveredSource(e)
 				cache.room.Store(16 << 20)
@@ -353,7 +361,7 @@ func TestReadAheadLeadYieldsToDepth(t *testing.T) {
 		check(10 << 20)
 		d.playNext = d.next
 		check(0)
-		b.playLead.Store(0)
+		b.playLead.Store(nil)
 		check(0)
 		c.playNext = c.next
 		check(0)
@@ -398,9 +406,9 @@ func TestReadAheadLeadResumesAfterPeerFill(t *testing.T) {
 				c := goalCursor(t, a)
 				c.playNext = c.next + a.playAheadBytes()
 				base := c.playNext
-				a.playLead.Store(14 << 20)
+				a.playLead.Store(&readAheadLead{n: 14 << 20})
 				b, d := coveredSource(e)
-				b.playLead.Store(0)
+				b.playLead.Store(nil)
 				d.playNext = 0
 				a.kickPlayAhead()
 				synctest.Wait()
@@ -420,4 +428,62 @@ func TestReadAheadLeadResumesAfterPeerFill(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Only the nearest active cursor at or just ahead of the playhead may
+// start before it has consumed the ordinary minimum.
+func TestReadAheadLeadPlayhead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		e := playEngine(t, newFakeFetcher(), &roomCache{})
+		const mib = 1 << 20
+		const seek = 40 * mib
+		const lead = 60 * mib
+		now := time.Now()
+		open := &cursor{next: playPart, used: now}
+		player := &cursor{next: seek, used: now}
+		newer := func(off int64) *cursor { return &cursor{next: off, used: now.Add(time.Nanosecond), consumed: 1024} }
+		index, subtitle, near := newer(127*mib), newer(90*mib), newer(seek+2*mib)
+		normal := newer(80 * mib)
+		normal.consumed = playMinConsumed
+		idle := &cursor{next: seek, used: now.Add(-playIdle)}
+		for _, tc := range []struct {
+			name                string
+			position, n         int64
+			first, second, want *cursor
+		}{
+			{"open", 0, lead, open, nil, open},
+			{"seek", seek, lead, player, nil, player},
+			{"index at end", seek, lead, player, index, player},
+			{"subtitle scan", seek, lead, player, subtitle, player},
+			{"two short readers", seek, lead, player, near, player},
+			{"closest listed last", seek, lead, near, player, player},
+			{"report moves to second reader", near.next, lead, player, near, near},
+			{"negative report", -1, lead, open, nil, nil},
+			{"reader behind report", seek + 1, lead, player, nil, nil},
+			{"15 seconds ahead", seek - 15*mib, lead, player, nil, player},
+			{"too far ahead", seek - 15*mib - 1, lead, player, nil, nil},
+			{"idle closest", seek, lead, idle, near, near},
+			{"ordinary reader still eligible", seek, lead, player, normal, normal},
+			{"no lead on open", 0, 0, open, nil, nil},
+			{"no lead on seek", seek, 0, player, near, nil},
+			{"no lead after consumption", seek, 0, player, normal, normal},
+		} {
+			s := &source{e: e, plan: &plan{size: 128 * mib}, cursors: []*cursor{tc.first}}
+			if tc.second != nil {
+				s.cursors = append(s.cursors, tc.second)
+			}
+			// An idle loop needs a wake even for the same length
+			// when a seek changes the reported position.
+			s.SetReadAheadLead(100*mib, lead)
+			s.ctx, s.playRunning, s.playWake = t.Context(), true, make(chan struct{}, 1)
+			s.playRate.Store(mib)
+			s.SetReadAheadLead(tc.position, tc.n)
+			if tc.n > 0 && len(s.playWake) == 0 {
+				t.Errorf("%s: position change did not wake fill", tc.name)
+			}
+			if got, _, _, _ := s.playTarget(); got != tc.want {
+				t.Errorf("%s: selected %p, want %p", tc.name, got, tc.want)
+			}
+		}
+	})
 }

@@ -89,6 +89,7 @@ func TestDirectPlayGoalFromTime(t *testing.T) {
 }
 
 type goalCall struct {
+	position int64
 	release  string
 	lead     int64
 	accepted bool
@@ -143,14 +144,14 @@ func (s *goalFakeSource) SetPlaybackPaused(paused bool) {
 
 func (s *goalFakeSource) ReleasePausedBuffers() { s.e.note("release") }
 
-func (s *goalFakeSource) SetReadAheadLead(n int64) bool {
+func (s *goalFakeSource) SetReadAheadLead(position, n int64) bool {
 	if n > 0 {
 		s.e.note("goal")
 	} else {
 		s.e.note("withdraw")
 	}
 	select {
-	case s.e.goals <- goalCall{release: s.rel.ID, lead: n, accepted: !s.e.refuse}:
+	case s.e.goals <- goalCall{release: s.rel.ID, position: position, lead: n, accepted: !s.e.refuse}:
 	default:
 		panic("goal calls not drained")
 	}
@@ -235,7 +236,7 @@ func TestDirectPlayPublishesTheGoalAndStartsNoReserve(t *testing.T) {
 	reads := cache.reads.Load()
 	h.m.PlaybackProgress(owner.ID, "goal", movieKey, 10*time.Second, "playing")
 	g := nextGoal(t, e)
-	if g.release != "A" || g.lead != 90_000_000 {
+	if g.release != "A" || g.position != 10_000_000 || g.lead != 90_000_000 {
 		t.Fatalf("goal %+v, want [10 MB, end of file) of A", g)
 	}
 	if reserveStarted(h, ps.ID) {
@@ -246,7 +247,7 @@ func TestDirectPlayPublishesTheGoalAndStartsNoReserve(t *testing.T) {
 	}
 	// A later report moves the goal with the playhead.
 	h.m.PlaybackProgress(owner.ID, "goal", movieKey, 20*time.Second, "playing")
-	if g := nextGoal(t, e); g.lead != 80_000_000 {
+	if g := nextGoal(t, e); g.position != 20_000_000 || g.lead != 80_000_000 {
 		t.Fatalf("goal after 10 s of play %+v", g)
 	}
 }

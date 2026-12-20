@@ -104,7 +104,7 @@ type source struct {
 	playWake        chan struct{}      // coalesced wakeups of the playback read-ahead loop
 	playRunning     bool               // protected by mu
 
-	playLead atomic.Int64 // direct-play lead in bytes from playback (playahead.go); 0: none
+	playLead atomic.Pointer[readAheadLead] // position and length from one playback report
 
 	meter      deliveryMeter // network delivery for this source (delivery.go)
 	throughput playbackThroughput

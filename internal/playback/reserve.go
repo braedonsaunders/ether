@@ -266,11 +266,11 @@ func (m *Manager) publishReadAheadLead(s *session, g *generation, duration, posi
 		return false
 	}
 	if _, encoder := m.backendUse(s, g.src); encoder {
-		setter.SetReadAheadLead(0)
+		setter.SetReadAheadLead(0, 0)
 		return false
 	}
 	from, end := directPlayGoal(g.timeMapSnapshot(), duration, position, max(m.swapLatency.target(), readAhead))
-	return setter.SetReadAheadLead(end-from) && end > from
+	return setter.SetReadAheadLead(from, end-from) && end > from
 }
 
 // releaseReadAheadLead withdraws the lead of a session that stopped playing,
@@ -329,7 +329,7 @@ func (s *session) withdrawReadAheadLeadLocked() {
 
 func withdrawReadAheadLead(src core.MediaSource) {
 	if setter, ok := src.(core.ReadAheadLeadSetter); ok {
-		setter.SetReadAheadLead(0)
+		setter.SetReadAheadLead(0, 0)
 	}
 }
 
