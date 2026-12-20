@@ -458,10 +458,10 @@ func itemProtectedSQL(ref ItemRef) (string, []any) {
 	key := strings.ToLower(ref.InfoHash)
 	if validHash(key) {
 		args = append(args, key)
-		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash=?)`)
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash<>'' AND adopting_hash=?)`)
 	} else {
 		// Without a usable hash the removal cannot rule out an adoption.
-		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash>'')`)
+		tests = append(tests, `EXISTS(SELECT 1 FROM keep_jobs WHERE status='running' AND adopting_hash<>'')`)
 	}
 	if ref.InfoHash != "" {
 		args = append(args, key, ref.ClaimID)
