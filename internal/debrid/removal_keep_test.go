@@ -1512,3 +1512,26 @@ func TestAckWaitTakeUpUnseenWithoutProtection(t *testing.T) {
 		t.Fatalf("%d sent, want the delete as before", sent.Load())
 	}
 }
+
+// A clear Keep answer preserves TestRemovalRule's base row on every
+// provider. A positive answer can only veto. Compare after cleanup drains.
+func TestKeepRemovalParity(t *testing.T) {
+	for _, c := range ruleClasses {
+		t.Run(c.kind, func(t *testing.T) {
+			for _, held := range []bool{false, true} {
+				got := runRuleRow(t, c.kind, func(e *ruleEnv) {
+					s := &Service{db: e.scope.w.db, cfg: removalOn, playTrials: map[leaseKey]*playTrial{}}
+					s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return held, nil })
+					e.scope.svc = s
+				})
+				want := 0
+				if c.deletes && !held {
+					want = 1
+				}
+				if got != want {
+					t.Errorf("held %v: deletes %d, want %d", held, got, want)
+				}
+			}
+		})
+	}
+}

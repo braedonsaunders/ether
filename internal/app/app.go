@@ -49,6 +49,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/langfeat"
 	"github.com/braedonsaunders/ether/internal/libraries"
@@ -357,6 +358,7 @@ type App struct {
 	// Debrid: torrent releases stream through owner debrid accounts. The
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
+	keepRunner    runner.Runner
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -1332,6 +1334,7 @@ func (a *App) Run(ctx context.Context) error {
 		"version", a.opts.Version, "spike", a.spikeLibrary != nil)
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
+	background.start(func() { a.keepRunner.Run(ctx) })
 	background.start(func() { a.warmPlaybackPolicy(ctx) })
 	background.start(func() { a.catalog.RunSortTitleRepair(ctx) })
 	background.start(func() { a.repairSourceAliases(ctx) })

@@ -181,7 +181,8 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		// Claims are still written; they name no installation.
 		log.Warn("debrid: installation id unavailable", "err", installErr)
 	}
-	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
+	a.initKeep(installID)
+	a.debrid = debrid.NewService(cfg.Debrid, debrid.Options{KeepProtected: a.keepProtected, RefreshAddonStream: a.indexers.RefreshAddonStream, ProviderOptions: a.opts.debridProviderOptions, IsIndexerHost: a.isConfiguredIndexerHost, OpenPlacedProvider: a.openPlacedVOD, AcquireStreamProvider: func(ctx context.Context, id string) (func(), error) {
 		if a.livetv == nil {
 			return nil, core.ErrSourceUnavailable
 		}
@@ -190,6 +191,7 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 	// Own the writer even if startup ends before the plugin runtime is built.
 	a.closers = append(a.closers, a.shutdownCloser("debrid workers", "services", a.debrid.Close))
 	a.debrid.SetVault(a.vault)
+	a.keepRunner.Reconcile = a.keepReconcile()
 	innerIndexer := core.Indexer(a.indexers)
 	if a.opts.FixtureMedia != nil {
 		innerIndexer = a.opts.FixtureMedia
