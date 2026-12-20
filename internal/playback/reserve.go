@@ -59,7 +59,7 @@ type readAheadReport struct {
 }
 
 func (r *readAheadReport) driving() bool {
-	return r.source.DrivingReadAhead(r.position, r.lead)
+	return r.source != nil && r.source.DrivingReadAhead(r.position, r.lead)
 }
 
 type reserveState struct {
@@ -141,13 +141,30 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 		}
 	}
 	info := g.infoSnapshot()
+	var report *readAheadReport
+	if info.Duration > 0 {
+		report = m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead())
+	}
+	r := &s.reserve
+	if _, ok := g.src.(core.ReadAheadLeadSetter); ok {
+		// Even a remux can switch to direct play in this generation.
+		// An empty report keeps the worker eligible. Only handover stores nil.
+		if report == nil {
+			report = &readAheadReport{}
+		}
+		// Update the running worker even when speed or range prevents a refill.
+		r.mu.Lock()
+		if r.generation == g && r.report != nil {
+			r.report.Store(report)
+		}
+		r.mu.Unlock()
+	}
 	if info.Duration <= 0 {
 		m.releaseReadAheadLead(s)
 		return
 	}
-	report := m.publishReadAheadLead(s, g, info.Duration, position, cfg.PlaybackReadAhead())
 	if report != nil && report.driving() {
-		s.reserve.clear(true)
+		r.clear(true)
 		return
 	}
 	reserve := min(m.swapLatency.target(), cfg.PlaybackReadAhead())
@@ -188,7 +205,6 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	if n <= 0 || until <= position {
 		return
 	}
-	r := &s.reserve
 	r.mu.Lock()
 	if version != m.reserveConfigVersion.Load() {
 		r.mu.Unlock()
@@ -201,11 +217,6 @@ func (m *Manager) maintainReserve(s *session, position time.Duration, state stri
 	}
 	if r.generation == g && position >= from && position < r.until &&
 		(r.running || position+refill <= r.until) {
-		// A running reserve follows its own viewer's latest report,
-		// even if another viewer has since updated the shared lead.
-		if r.report != nil && report != nil {
-			r.report.Store(report)
-		}
 		r.mu.Unlock()
 		return
 	}

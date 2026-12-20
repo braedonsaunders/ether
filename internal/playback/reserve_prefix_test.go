@@ -96,7 +96,8 @@ func TestDirectPlayCachedPrefix(t *testing.T) {
 		for _, mode := range []string{"batch", "rolling"} {
 			for _, scenario := range []string{
 				"open", "seek", "cached", "paused", "idle", "cold", "zero cap", "handover", "between reports", "drain", "encoder leaves",
-				"shared opening", "caught up",
+				"shared opening", "caught up", "remux switch", "unknown switch", "slow seek",
+				"cap report first", "cap worker first", "lost duration",
 			} {
 				t.Run(kind+"/"+mode+"/"+scenario, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) { checkReservePrefix(t, kind, mode, scenario) })
@@ -123,8 +124,12 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	}
 	doc := f.nzb()
 	cache := &prefixCache{fakeCache: newFakeCache(), limit: -1}
-	if scenario == "zero cap" {
+	recoverCap := scenario == "cap report first" || scenario == "cap worker first"
+	if scenario == "zero cap" || recoverCap {
 		cache.limit = 0
+	} else if scenario == "slow seek" || scenario == "lost duration" {
+		// Keep ordinary depth near the old reader, short of the cache edge.
+		cache.limit = 4 * reservePart
 	}
 	opts := stream.Options{
 		PlaybackReadAhead: 5 * time.Minute, ReadAheadMin: reservePart, ReadAheadMax: reservePart, PrefetchParallel: 1,
@@ -153,7 +158,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	if scenario == "cached" {
 		edge = size
 	}
-	if scenario == "cold" || scenario == "zero cap" {
+	if scenario == "cold" || scenario == "zero cap" || recoverCap {
 		edge = 0
 	}
 	if err := e.Prefetch(t.Context(), "movie", doc, 0, edge); err != nil {
@@ -238,7 +243,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		}
 		return
 	}
-	if scenario == "cold" || scenario == "zero cap" {
+	if scenario == "cold" || scenario == "zero cap" || recoverCap {
 		// An uncached read admits the generation. The next read creates
 		// the cursor before the first playing report.
 		read(2 * reservePart)
@@ -246,9 +251,34 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 			t.Fatal("cold read did not claim a slot")
 		}
 		read(2*reservePart + 4096)
+		if recoverCap {
+			f.stall = make(chan struct{})
+			defer s.reserve.stop()
+		}
 		pos = 16 * time.Second
 		m.maintainReserve(s, pos, "playing")
 		synctest.Wait()
+		if recoverCap {
+			if !s.reserve.running || f.stalled.Load() == 0 || cache.Has("movie", 24) {
+				t.Fatal("expected a stalled reserve with the engine parked")
+			}
+			cache.limit = -1
+			if scenario == "cap report first" {
+				m.maintainReserve(s, pos, "playing")
+				synctest.Wait()
+				if s.reserve.running {
+					t.Fatal("unchanged report did not retire the reserve")
+				}
+			}
+			// Otherwise only the worker sees the restored cap. No further
+			// read or report can wake the loop in either order.
+			close(f.stall)
+			synctest.Wait()
+			if !cache.Has("movie", 24) {
+				t.Fatal("engine did not fill beyond the reserve on cap recovery")
+			}
+			return
+		}
 		if scenario == "zero cap" {
 			// Beta can request the reserve even if retention is limited.
 			if s.reserve.generation != g || !cache.Has("movie", 13) || cache.Has("movie", 24) {
@@ -269,7 +299,7 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		t.Fatal("opening read missed the cache")
 	}
 	switch scenario {
-	case "handover", "between reports", "drain", "encoder leaves":
+	case "handover", "between reports", "drain", "encoder leaves", "remux switch", "unknown switch", "slow seek", "lost duration":
 		f.stall = make(chan struct{})
 		defer s.reserve.stop()
 	case "paused":
@@ -279,6 +309,18 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 	}
 	if (scenario != "idle" && scenario != "paused") != m.sessionCountsForLimit(s, time.Now()) {
 		t.Fatal("wrong session liveness")
+	}
+	if scenario == "remux switch" || scenario == "unknown switch" {
+		s.decision = core.DecisionRemux
+		if scenario == "unknown switch" {
+			s.decision = ""
+		}
+		m.maintainReserve(s, pos, "playing")
+		synctest.Wait()
+		if !s.reserve.running || f.stalled.Load() == 0 {
+			t.Fatal("expected a stalled reserve before direct play")
+		}
+		s.decision = core.DecisionDirectPlay
 	}
 	if scenario == "encoder leaves" {
 		// Hold a reserve article while the encoder vetoes the lead. The
@@ -304,6 +346,38 @@ func checkReservePrefix(t *testing.T, kind, mode, scenario string) {
 		}
 		if len(f.calls) == 0 || !s.reserve.running {
 			t.Fatal("reserve did not start")
+		}
+		if scenario == "slow seek" || scenario == "lost duration" {
+			if scenario == "slow seek" {
+				// A buffered seek needs no range read to reset slow delivery.
+				for range 4 {
+					s.noteFetch(64<<10, 5*time.Second, time.Now())
+				}
+			} else {
+				// Another viewer keeps the shared lead when this one loses duration.
+				m.sessions["other"] = &session{cur: &generation{src: src}, viewerState: "playing", decision: core.DecisionDirectPlay}
+				g.mu.Lock()
+				g.info.Duration = 0
+				g.mu.Unlock()
+			}
+			m.maintainReserve(s, 48*time.Second, "playing")
+			synctest.Wait()
+			// Admit elsewhere, then establish an ordinary reader at 16 s.
+			// It matches the opening report but is behind the seek.
+			read(3 << 20)
+			read(0)
+			read(reservePart)
+			read(2 * reservePart)
+			driver := src.(core.ReadAheadLeadSetter)
+			if !driver.DrivingReadAhead(0, size) || driver.DrivingReadAhead(tm.OffsetAt(48*time.Second), size) {
+				t.Fatal("expected a reader inside only the old bounds")
+			}
+			close(f.stall)
+			synctest.Wait()
+			if !cache.Has("movie", 11) {
+				t.Fatal("reserve yielded on stale playhead bounds")
+			}
+			return
 		}
 		// A miss elsewhere admits the generation without consuming the
 		// stalled article. Read the playhead again with the lead in place.

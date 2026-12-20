@@ -219,6 +219,10 @@ func (s *source) kickPlayAhead() {
 		go s.playAheadLoop()
 	}
 	s.mu.Unlock()
+	s.signalPlayAhead()
+}
+
+func (s *source) signalPlayAhead() {
 	select {
 	case s.playWake <- struct{}{}:
 	default:
@@ -658,10 +662,16 @@ type playWindow struct {
 
 // DrivingReadAhead uses the planner's selected reader, but the reporting
 // viewer's lead. Another viewer can be reading much farther into the file.
+// A match wakes the loop so either the report or the reserve worker can
+// resume filling after the cache limit recovers on an unchanged lead.
 func (s *source) DrivingReadAhead(position, n int64) bool {
 	w := s.playWindow()
-	return w.c != nil && w.lead != nil && position >= 0 && n > 0 &&
+	driving := w.c != nil && w.lead != nil && position >= 0 && n > 0 &&
 		w.offset >= position && w.offset-position-w.minConsumed <= n
+	if driving {
+		s.signalPlayAhead()
+	}
+	return driving
 }
 
 func (s *source) playMinBytes() int64 {
