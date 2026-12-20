@@ -143,11 +143,13 @@ var storedLexiconProjectionTables = []string{
 	"catalog_search_postings",
 	"catalog_search_frequency",
 	"catalog_search_spellings",
+	"catalog_search_spelling_bands",
 	"catalog_search_franchise_members",
 }
 
 const clearStoredLexiconProjections = `DELETE FROM catalog_search_postings;
 	DELETE FROM catalog_search_spellings;
+	DELETE FROM catalog_search_spelling_bands;
 	DELETE FROM catalog_search_franchise_members;
 	DELETE FROM catalog_search_frequency;`
 
@@ -271,6 +273,12 @@ func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error 
 		CROSS JOIN LATERAL ether_lexeme_signatures(substr(f.gram,3)) AS signatures(term)
 		WHERE f.documents>0 AND substr(f.gram,1,2) COLLATE "C"='v:' AND length(f.gram) BETWEEN 5 AND 22
 		ON CONFLICT(signature,word) DO NOTHING`
+	bandsSQL := `INSERT INTO catalog_search_spelling_bands(signature,band,word)
+		SELECT DISTINCT signatures.term,ether_spelling_band(f.documents),substr(f.gram,3)
+		FROM catalog_search_frequency f
+		CROSS JOIN LATERAL ether_lexeme_signatures(substr(f.gram,3)) AS signatures(term)
+		WHERE f.documents>0 AND substr(f.gram,1,2) COLLATE "C"='v:' AND length(f.gram) BETWEEN 5 AND 22
+		ON CONFLICT DO NOTHING`
 	statements := []string{clearStoredLexiconProjections, pruneRestoredFranchiseLexemes}
 	if !carriedProgress {
 		// Fill old dumps and SQLite dumps (which may have had repairs queued).
@@ -284,6 +292,7 @@ func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error 
 		titlePostingsSQL,
 		frequencySQL,
 		spellingsSQL,
+		bandsSQL,
 	)...); err != nil {
 		return err
 	}
@@ -304,7 +313,7 @@ func (c *Catalog) installSQLiteStoredLexiconChunk(ctx context.Context, tx *sql.T
 		// over the filled tables at the end held the writer for as long as
 		// the catalogue is large.
 		if _, err := tx.ExecContext(ctx, storedLexiconSchema+storedSearchPostingTable(store.SQLite)+storedSearchPostingSchema+
-			storedSearchPostingIndexes+storedLexiconCovering); err != nil {
+			sqliteSpellingBandsTable+storedSearchPostingIndexes+storedLexiconCovering); err != nil {
 			return "", false, err
 		}
 		return "ready", false, ensureSQLiteStoredLexiconSchema(ctx, tx)
@@ -570,7 +579,7 @@ func (c *Catalog) fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialec
 func (c *Catalog) fillSQLiteStoredLexiconRange(ctx context.Context, tx *sql.Tx, last, high core.RatingKey) error {
 	// This is also used by the bulk loader and by an interrupted r10
 	// migration that may have installed the new schema in this transaction.
-	if _, err := tx.ExecContext(ctx, sqliteTempSpellingTrigger); err != nil {
+	if _, err := tx.ExecContext(ctx, sqliteTempSpellingTrigger+sqliteSpellingBandsTable+sqliteTempSpellingBandTriggers); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, c.sqliteBatchLexemeInsert(), last, high); err != nil {

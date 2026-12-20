@@ -280,6 +280,9 @@ func (c *Catalog) storedSpellingMatches(ctx context.Context, word string, edits 
 		return nil, nil
 	}
 	signatures := spellingSignatures(word, edits)
+	if c.storedSpellingBandsReady(ctx) {
+		return c.bandedSpellingMatches(ctx, word, edits, signatures)
+	}
 	args := make([]any, 0, len(signatures)+4)
 	for _, signature := range signatures {
 		args = append(args, signature)

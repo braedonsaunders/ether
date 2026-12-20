@@ -529,7 +529,7 @@ func postgresStoredPostingFunctions() string {
 	for _, class := range searchSubstringScripts {
 		shortScripts += postgresLexemeAlphabet(class)
 	}
-	return `
+	return postgresSpellingBandsTable + `
 CREATE OR REPLACE FUNCTION ether_search_impact(pop DOUBLE PRECISION,votes BIGINT)
 RETURNS DOUBLE PRECISION LANGUAGE SQL IMMUTABLE STRICT PARALLEL SAFE AS $$
  SELECT 0.02*least(1,log(1+greatest(0,pop::real::double precision))/2.5)
@@ -682,6 +682,25 @@ BEGIN
   WHERE applied.documents>0 AND applied.documents=summed.documents
    AND substr(applied.gram,1,2)='v:' AND length(applied.gram) BETWEEN 5 AND 22
   ON CONFLICT(signature,word) DO NOTHING
+ ), banded AS (
+  -- A word's band moves when its count crosses a power of two
+  -- (catalog_search_spelling_bands): its first document adds it, its last
+  -- removes it.
+  SELECT applied.gram,ether_spelling_band(CAST(applied.documents-summed.documents AS BIGINT)) AS was,
+   ether_spelling_band(applied.documents) AS band
+  FROM applied JOIN summed ON summed.gram=applied.gram
+  WHERE substr(applied.gram,1,2)='v:' AND length(applied.gram) BETWEEN 5 AND 22
+ ), unbanded AS (
+  DELETE FROM catalog_search_spelling_bands b USING banded
+  CROSS JOIN LATERAL ether_lexeme_signatures(substr(banded.gram,3)) AS signatures(term)
+  WHERE banded.was<>banded.band AND banded.was<64
+   AND b.signature=signatures.term AND b.band=banded.was AND b.word=substr(banded.gram,3)
+ ), rebanded AS (
+  INSERT INTO catalog_search_spelling_bands(signature,band,word)
+  SELECT signatures.term,banded.band,substr(banded.gram,3) FROM banded
+  CROSS JOIN LATERAL ether_lexeme_signatures(substr(banded.gram,3)) AS signatures(term)
+  WHERE banded.was<>banded.band AND banded.band<64
+  ON CONFLICT DO NOTHING
  )
  SELECT array_agg(gram) INTO emptied FROM applied WHERE documents=0;
  IF emptied IS NOT NULL THEN

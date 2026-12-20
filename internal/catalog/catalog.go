@@ -323,18 +323,19 @@ type Catalog struct {
 	refreshMiss   map[string]refreshFailure
 
 	// hydrating holds the TMDB refreshes running behind reads (hydrate.go).
-	hydrationHold      hydrationHold // no refresh starts before the server listens (hydration_hold.go)
-	storedSearchReady  atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
-	storedSearchCheck  sync.Mutex    // concurrent first StoredSearchReady checks share one read
-	storedRankDone     atomic.Bool   // every stored posting carries its stored rank (storedRankReady)
-	hydrateMu          sync.Mutex
-	hydrating          map[string]*hydration
-	hydrationChanged   chan struct{}                // hydrateMu; wakes viewers queued for admission
-	seasonRepairAfter  map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
-	seasonLoaded       map[int64]refreshFailure     // hydrateMu; short discovery cooldown
-	seasonLoading      map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
-	orderedSeasonLoads map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
-	coldSeasonLoads    map[int64]*hydration         // hydrateMu; a shared explicit fill per show
+	hydrationHold           hydrationHold // no refresh starts before the server listens (hydration_hold.go)
+	storedSearchReady       atomic.Bool   // the stored search index covers the whole catalogue (StoredSearchReady)
+	storedSearchCheck       sync.Mutex    // concurrent first StoredSearchReady checks share one read
+	storedRankDone          atomic.Bool   // every stored posting carries its stored rank (storedRankReady)
+	storedSpellingBandsDone atomic.Bool   // every spelling is banded (storedSpellingBandsReady)
+	hydrateMu               sync.Mutex
+	hydrating               map[string]*hydration
+	hydrationChanged        chan struct{}                // hydrateMu; wakes viewers queued for admission
+	seasonRepairAfter       map[int64]time.Time          // hydrateMu; cooldown for season-summary repair
+	seasonLoaded            map[int64]refreshFailure     // hydrateMu; short discovery cooldown
+	seasonLoading           map[int64]*hydration         // hydrateMu; orchestration never holds a provider slot
+	orderedSeasonLoads      map[orderFetchKey]*hydration // hydrateMu; alternate-order discovery
+	coldSeasonLoads         map[int64]*hydration         // hydrateMu; a shared explicit fill per show
 
 	trendFlights flight.Group[string, trendSnapshot]
 	listMu       sync.Mutex
