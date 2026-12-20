@@ -86,6 +86,10 @@ func SupportsDVProfile(c ClientCaps, profile int) bool {
 	return transcode.SupportsDVProfile(c, profile)
 }
 
+func CanCopyDV81InFMP4HLS(v *StreamInfo, c ClientCaps) bool {
+	return transcode.CanCopyDV81InFMP4HLS(v, c)
+}
+
 func HasHDR10Base(v *StreamInfo, caps ClientCaps) bool {
 	return transcode.HasHDR10Base(v, caps)
 }

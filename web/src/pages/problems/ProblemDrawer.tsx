@@ -28,7 +28,7 @@ import { askEther } from "../../components/agent/ask";
 import { ErrorPanel, LoadingRows } from "../../components/feedback";
 import { StatusDot } from "../../components/status";
 import { t, tn } from "../../i18n";
-import { errorMessage } from "../../lib/api";
+import { api, errorMessage } from "../../lib/api";
 import { formatDateTime, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import {
@@ -162,9 +162,12 @@ export function ProblemDrawer({
   const download = async (target: Problem) => {
     setBusy("bundle");
     try {
-      const blob = await problemsApi.bundle(target.id);
+      const blob =
+        target.client && owner
+          ? await api.supportArchive(target.client.reportId)
+          : await problemsApi.bundle(target.id);
       const ext = /zip/.test(blob.type) ? "zip" : "txt";
-      saveBlob(blob, `ether-problem-${target.id}.${ext}`);
+      saveBlob(blob, `ether-problem-${target.client?.reportId ?? target.id}.${ext}`);
     } catch (e) {
       toast.error(t("Couldn't download the support file"), { description: errorMessage(e) });
     } finally {
@@ -389,11 +392,38 @@ export function ProblemDrawer({
             ) : null}
           </div>
 
-          <Block title={t("What happened")}>
-            <p className="text-pretty text-sm text-fg">
-              {problemText(p.summaryKey, p.summaryParams, p.summary)}
-            </p>
-          </Block>
+          {p.client ? (
+            <dl className="grid grid-cols-2 gap-3 break-words text-sm">
+              <div>
+                <dt className="text-fg-muted">{t("Report")}</dt>
+                <dd>{p.client.reportId}</dd>
+              </div>
+              {p.client.viewer && (
+                <div>
+                  <dt className="text-fg-muted">{t("Viewer")}</dt>
+                  <dd>{p.client.viewer}</dd>
+                </div>
+              )}
+              {p.client.device && (
+                <div>
+                  <dt className="text-fg-muted">{t("Device")}</dt>
+                  <dd>{p.client.device}</dd>
+                </div>
+              )}
+              {p.client.appVersion && (
+                <div>
+                  <dt className="text-fg-muted">{t("App version")}</dt>
+                  <dd>{p.client.appVersion}</dd>
+                </div>
+              )}
+            </dl>
+          ) : (
+            <Block title={t("What happened")}>
+              <p className="text-pretty text-sm text-fg">
+                {problemText(p.summaryKey, p.summaryParams, p.summary)}
+              </p>
+            </Block>
+          )}
 
           {p.error ? (
             <Block title={t("The error")}>

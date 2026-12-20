@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -419,6 +420,16 @@ func (s *Service) UnreachableRelease(rel core.Release) error {
 	}
 	_, err := s.mediaAvailableEntries(s.active())
 	return err
+}
+
+// TorrentPlaybackAvailable checks local account state without contacting providers.
+func (s *Service) TorrentPlaybackAvailable() bool {
+	if s == nil {
+		return false
+	}
+	entries, _ := s.mediaAvailableEntries(s.active())
+	now := s.now()
+	return slices.ContainsFunc(entries, func(e *entry) bool { return e.blocked(now) == nil })
 }
 
 func (s *Service) mediaAvailableEntries(entries []*entry) ([]*entry, error) {

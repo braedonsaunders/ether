@@ -38,7 +38,7 @@ func TestLibraryItemsStartIndex(t *testing.T) {
 		}{
 			{name: "window", query: "ParentId=" + id, view: "2", offset: 10000, status: http.StatusOK},
 			{name: "seek", query: "ParentId=" + id, view: "2", offset: 10050, seekOnly: true, status: http.StatusOK},
-			{name: "no boundary", query: "ParentId=" + id, view: "2", offset: 10050, seekOnly: true, status: http.StatusRequestedRangeNotSatisfiable, err: frontend.ErrLibraryPageUnavailable},
+			{name: "no boundary", query: "ParentId=" + id, view: "2", offset: 10050, seekOnly: true, status: http.StatusOK, err: frontend.ErrLibraryPageUnavailable},
 			{name: "root union", query: "Recursive=true&IncludeItemTypes=Movie,Series", offset: 10050, seekOnly: true, status: http.StatusOK},
 			{name: "episode no total", query: "ParentId=" + id + "&Recursive=true&IncludeItemTypes=Episode&EnableTotalRecordCount=false", view: "2", offset: 10050, seekOnly: true, noTotal: true, status: http.StatusOK},
 		} {

@@ -17,6 +17,7 @@ const (
 	originPositive
 	originFresh
 	originStale
+	originSignedDelegation
 )
 
 // validation is the singleflight result shared by every waiter of one token.
@@ -64,7 +65,7 @@ func (a Acceptance) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, "auth
 func (a Acceptance) MarshalJSON() ([]byte, error) { return []byte(`"auth.Acceptance"`), nil }
 
 // ReceiptCurrent reports whether a still names the credential Accept minted
-// and that credential's current local revocation state. It does not ask plex.tv.
+// and that credential's current revocation state. It does not ask plex.tv.
 func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 	if s == nil || a.id == 0 || a.incarnation == 0 || a.incarnation != s.incarnation || a.viewer == 0 {
 		return core.ErrUnauthorized
@@ -74,6 +75,17 @@ func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 	if !ok || rec.viewer != a.viewer {
 		s.mu.RUnlock()
 		return core.ErrUnauthorized
+	}
+	if rec.origin != originDelegation && rec.origin != originSignedDelegation {
+		s.mu.RUnlock()
+		if err := s.syncPlexCredential(ctx); err != nil {
+			return err
+		}
+		s.mu.RLock()
+		if current, ok := s.receipts[a.id]; !ok || current != rec {
+			s.mu.RUnlock()
+			return core.ErrUnauthorized
+		}
 	}
 	now := s.o.Now()
 	switch rec.origin {
@@ -100,6 +112,19 @@ func (s *Service) ReceiptCurrent(ctx context.Context, a Acceptance) error {
 		deadline := e.expires.Add(s.o.StaleTTL)
 		s.mu.RUnlock()
 		if !present || e.seq != rec.seq || u == nil || u.ID != rec.viewer || !now.Before(deadline) || !rec.deadline.Equal(deadline) {
+			return core.ErrUnauthorized
+		}
+		return nil
+	case originSignedDelegation:
+		s.mu.RUnlock()
+		if !now.Before(rec.deadline) {
+			return core.ErrUnauthorized
+		}
+		_, current, err := s.delegationSigningState(ctx, rec.viewer)
+		if err != nil {
+			return err
+		}
+		if current != rec.seq {
 			return core.ErrUnauthorized
 		}
 		return nil
@@ -197,7 +222,7 @@ func (s *Service) retireCacheLocked(hash string) {
 	kept := ids[:0]
 	for _, id := range ids {
 		rec := s.receipts[id]
-		if rec.origin == originDurable || rec.origin == originDelegation {
+		if rec.origin == originDurable || rec.origin == originDelegation || rec.origin == originSignedDelegation {
 			kept = append(kept, id)
 			continue
 		}

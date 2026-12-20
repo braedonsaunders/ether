@@ -212,7 +212,7 @@ type contractRuntime struct {
 
 func (r *contractRuntime) Call(ctx context.Context, req plugins.Request) (plugins.Response, error) {
 	request := toRequest(req)
-	if attach := plugins.ResolveCallback(ctx); attach != nil && r.factory != nil && r.plugin != "" && isKindResolve(request) {
+	if attach := plugins.ResolveCallback(ctx); attach != nil && r.factory != nil && r.plugin != "" && (isKindResolve(request) || req.SourceConsumer) {
 		token := r.factory.registerResolveCallback(ctx, r.plugin, attach)
 		defer r.factory.resolveCallbacks.Delete(token)
 		request.Headers[headerResolveToken] = []string{token}

@@ -112,6 +112,10 @@ func (s *Service) HandlerWithCheckProgress(check func(int64, int64), end func())
 			return
 		}
 		v, e := s.Create(r.Context())
+		if errors.Is(e, errBackupStopping) {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
 		reply(w, v, e)
 	})
 	m.HandleFunc("POST /start-fresh", func(w http.ResponseWriter, r *http.Request) {

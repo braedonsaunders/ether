@@ -94,9 +94,9 @@ func mergePlexDefaults(have, incoming PlexViewerDefaults) PlexViewerDefaults {
 	return have
 }
 
-func upsertPlexDefaultsTx(ctx context.Context, tx *sql.Tx, userID, plexID, now int64, d PlexViewerDefaults) error {
+func upsertPlexDefaultsTx(ctx context.Context, tx *sql.Tx, userID, plexID, now int64, d PlexViewerDefaults) (bool, error) {
 	if userID <= 0 || d.empty() {
-		return nil
+		return false, nil
 	}
 	var haveID int64
 	var raw string
@@ -107,19 +107,19 @@ func upsertPlexDefaultsTx(ctx context.Context, tx *sql.Tx, userID, plexID, now i
 			d = mergePlexDefaults(have, d)
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
+		return false, err
 	}
 	body, err := json.Marshal(d)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if haveID == plexID && raw == string(body) {
-		return nil
+		return false, nil
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO auth_plex_defaults(user_id,plex_id,payload,updated_at) VALUES(?,?,?,?)
 		ON CONFLICT(user_id) DO UPDATE SET plex_id=excluded.plex_id, payload=excluded.payload, updated_at=excluded.updated_at`,
 		userID, plexID, string(body), now)
-	return err
+	return err == nil, err
 }
 
 func (s *Service) loadPlexDefaults(ctx context.Context) (map[int64]PlexViewerDefaults, error) {

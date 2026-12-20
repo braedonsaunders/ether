@@ -71,7 +71,7 @@ func periodIndex(every string, now time.Time) int64 {
 
 // Run refreshes scheduled collections until ctx ends: anything never built
 // or edited since its last build right away, then hourly/daily/weekly per
-// spec. Live collections are evaluated on request instead.
+// spec. Live collections are refreshed at their membership cache interval.
 func (s *Service) Run(ctx context.Context) {
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
@@ -116,6 +116,42 @@ func (s *Service) RunDueRebuilds(ctx context.Context) int {
 	return s.runDue(ctx, false, 250*time.Millisecond)
 }
 
+type pluginRefreshRetry struct {
+	spec  string
+	next  time.Time
+	delay time.Duration
+}
+
+func (s *Service) pluginRefreshWaiting(row *specRow) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	retry := s.pluginRetries[row.id]
+	return retry.spec == row.rawSpec && s.now().Before(retry.next)
+}
+
+func (s *Service) recordPluginRefresh(row *specRow, retryNeeded bool) (firstFailure bool) {
+	maxDelay := max(s.tick, s.minimumSourceRefresh(row.spec))
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !retryNeeded {
+		delete(s.pluginRetries, row.id)
+		return false
+	}
+	if s.pluginRetries == nil {
+		s.pluginRetries = make(map[int64]pluginRefreshRetry)
+	}
+	retry := s.pluginRetries[row.id]
+	firstFailure = retry.spec != row.rawSpec || retry.delay == 0
+	if firstFailure {
+		retry = pluginRefreshRetry{spec: row.rawSpec, delay: s.tick}
+	} else {
+		retry.delay = min(retry.delay*2, maxDelay)
+	}
+	retry.next = s.now().Add(retry.delay)
+	s.pluginRetries[row.id] = retry
+	return firstFailure
+}
+
 func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Duration) int {
 	if maintenance {
 		s.repairMemberTiers(ctx)
@@ -152,7 +188,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			continue
 		}
 		addonID := pluginAddonID(row.spec)
-		if addonID != "" && addonBuilds[addonID] >= perAddonLimit {
+		if addonID != "" && (addonBuilds[addonID] >= perAddonLimit || s.pluginRefreshWaiting(row)) {
 			continue
 		}
 		if attempted && spacing > 0 && !schedule.Wait(ctx, time.Now, spacing) {
@@ -173,7 +209,7 @@ func (s *Service) runDue(ctx context.Context, maintenance bool, spacing time.Dur
 			addonBuilds[addonID]++
 		}
 		if err != nil {
-			if ctx.Err() == nil {
+			if addonID == "" && ctx.Err() == nil {
 				s.log.Warn("collections: refresh failed", "collection", row.spec.Name, "err", err)
 			}
 			continue
@@ -201,13 +237,20 @@ func (s *Service) due(row *specRow) bool {
 	if row.lastBuilt.IsZero() || row.buildHash == "" {
 		return true // includes live collections, so the Studio has a count
 	}
+	if row.partialBuild {
+		return s.partialBuildDue(row)
+	}
 	interval := refreshInterval(row.spec.Refresh)
 	minimum := s.minimumSourceRefresh(row.spec)
 	if row.spec.Refresh == RefreshLive && minimum == 0 {
-		return false
+		interval = s.liveTTL
 	}
 	if minimum > interval {
 		interval = minimum
 	}
 	return schedule.Due(s.now(), row.lastBuilt, interval)
+}
+
+func (s *Service) partialBuildDue(row *specRow) bool {
+	return schedule.Due(s.now(), row.lastBuilt, s.tick)
 }

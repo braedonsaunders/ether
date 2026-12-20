@@ -358,7 +358,7 @@ func writeTools(d Deps) []tools.Tool {
 				if err != nil {
 					return tools.Result{}, err
 				}
-				rel, ok := d.Resolver.LookupRelease(id)
+				rel, ok := d.Resolver.PinnableRelease(id)
 				if !ok {
 					return tools.Result{}, tools.Userf("that release is not among recent search results; find it again with resolve_trace")
 				}
@@ -371,6 +371,9 @@ func writeTools(d Deps) []tools.Tool {
 					map[string]any{"titleKey": fmt.Sprint(int64(key)), "releaseId": id, "note": note},
 					func(ctx context.Context) (tools.Result, error) {
 						if err := d.Resolver.PinRelease(ctx, key, id, note); err != nil {
+							if errors.Is(err, resolver.ErrUnknownRelease) {
+								return tools.Result{}, tools.Userf("that release is no longer among recent search results; search again with resolve_trace")
+							}
 							return tools.Result{}, err
 						}
 						return tools.Result{Data: map[string]any{"pinned": true, "releaseId": id}}, nil
@@ -682,6 +685,8 @@ func writeTools(d Deps) []tools.Tool {
 					}), nil
 			},
 		}),
+		pluginRolesTool(d),
+		pluginSourceScopeTool(d),
 		tool(tools.Tool{
 			Name: "server_restart", Title: "Restart the server", Destructive: true,
 			Description: "Propose restarting Ether. Prefer whenIdle so nobody's playback is interrupted. The server comes back on its own; this tool's approval happens first.",

@@ -438,6 +438,9 @@ func (s *Service) readCache(ctx context.Context, key, sig string, wait bool, com
 	}
 	ch := s.refreshLocked(key, sig, compute)
 	if !wait {
+		if e == nil || !e.has() {
+			core.ReportIncompleteDetailRows(ctx)
+		}
 		value, err := cacheResult(e, nil)
 		s.mu.Unlock()
 		return value, err

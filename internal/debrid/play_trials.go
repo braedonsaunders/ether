@@ -251,8 +251,10 @@ func (s *Service) trackPlayTrial(ctx context.Context, e *entry, p Payload) bool 
 func (s *Service) reusePlayTrial(ctx context.Context, p Payload, added bool) bool {
 	owner, _ := ctx.Value(playTrialsKey{}).(*PlayTrials)
 	key := leaseKey{p.Provider, p.TorrentID}
+	account := s.accountOf(p.Provider)
 	s.playTrialsMu.Lock()
 	defer s.playTrialsMu.Unlock()
+	s.takeUpLocked(removalKey{account, p.TorrentID})
 	if trial := s.playTrials[key]; trial != nil {
 		if trial.removing {
 			return false
@@ -307,6 +309,11 @@ func (t *playTrial) finish(ctx context.Context, winner Payload) bool {
 		return true
 	}
 	snap, err := removeProviderItem(ctx, nil, reasonReadyLoser, p.TorrentID, true, s.mayRemove(p.Provider), e.p.Remove)
+	if snap.key.Veto == vetoRule {
+		// The rule keeps it: as after a failed delete, nothing else changes.
+		s.claimRemoval(e, p.TorrentID, snap, false)
+		return false
+	}
 	if snap.key.Veto != "" {
 		s.claimRemoval(e, p.TorrentID, snap, false)
 		return true

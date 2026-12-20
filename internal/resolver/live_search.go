@@ -87,7 +87,7 @@ func (ls *liveSearch) add(s *Service, batch []core.Release) {
 	req := ls.req
 	ls.mu.Unlock()
 	norm := s.normalizeSearchResults(req, append([]core.Release(nil), batch...))
-	if len(norm) == 0 {
+	if len(norm) == 0 || !s.publishSearchParts(req.ItemKey, norm) {
 		return
 	}
 	ls.mu.Lock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -22,6 +23,10 @@ import (
 // stop at maxExpand keys: every key costs a catalogue lookup (possibly a
 // TMDB fetch), and hub keys never list more than a hub's 200 items.
 func parseKeys(s string) ([]frontend.RatingKey, error) {
+	return parseKeysWith(s, frontend.ParseRatingKey)
+}
+
+func parseKeysWith(s string, parse func(string) (frontend.RatingKey, error)) ([]frontend.RatingKey, error) {
 	var out []frontend.RatingKey
 	for _, p := range strings.Split(s, ",") {
 		p = strings.TrimSpace(p)
@@ -31,7 +36,7 @@ func parseKeys(s string) ([]frontend.RatingKey, error) {
 		if len(out) == maxExpand {
 			break
 		}
-		k, err := frontend.ParseRatingKey(p)
+		k, err := parse(p)
 		if err != nil {
 			return nil, err
 		}
@@ -92,9 +97,13 @@ func (s *Server) metadataKeys(ctx, lookupParent context.Context, raw string) ([]
 			if err != nil {
 				if len(guids) == 1 {
 					if errors.Is(err, frontend.ErrNotFound) {
-						lookupCtx, cancel := context.WithTimeout(lookupParent, 5*time.Second)
-						k, err = s.resolveGUID(lookupCtx, guid)
-						cancel()
+						if strings.HasPrefix(guid, "plex://show/") {
+							k, err = s.resolveGUID(lookupParent, guid)
+						} else {
+							lookupCtx, cancel := context.WithTimeout(lookupParent, 5*time.Second)
+							k, err = s.resolveGUID(lookupCtx, guid)
+							cancel()
+						}
 						if err == nil {
 							return []frontend.RatingKey{k}, nil
 						}
@@ -114,16 +123,14 @@ func (s *Server) metadataKeys(ctx, lookupParent context.Context, raw string) ([]
 		}
 		return keys, nil
 	}
-	keys, err := parseKeys(raw)
-	if err != nil {
-		return nil, err
-	}
-	for i, k := range keys {
-		if mapped, rel, ok := s.partTitle(int64(k)); ok && rel != "" {
-			keys[i] = mapped
+	return parseKeysWith(raw, func(raw string) (frontend.RatingKey, error) {
+		if id, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if key, rel, ok := s.partTitle(id); ok && rel != "" {
+				return key, nil
+			}
 		}
-	}
-	return keys, nil
+		return frontend.ParseRatingKey(raw)
+	})
 }
 
 // markDetailPending preserves the available metadata and prevents the
@@ -137,6 +144,16 @@ func pendingDetailContainer(w http.ResponseWriter) *model.MediaContainer {
 	mc := libraryContainer()
 	markDetailPending(w, mc)
 	return mc
+}
+
+func (s *Server) writePendingDetail(w http.ResponseWriter, r *http.Request, err error) {
+	mc := pendingDetailContainer(w)
+	if errors.Is(err, frontend.ErrNotAvailable) {
+		w.Header().Set("Retry-After", notAvailableRetryAfter)
+		s.writeStatus(w, r, http.StatusServiceUnavailable, mc)
+		return
+	}
+	s.write(w, r, mc)
 }
 
 // handleMetadataGUIDPath handles canonical Plex GUIDs whose slashes keep
@@ -204,15 +221,25 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	keys, err := s.metadataKeys(ctx, reqCtx, chi.URLParam(r, "key"))
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, frontend.ErrNotAvailable) {
+		if errors.Is(err, frontend.ErrDetailPending) {
+			s.write(w, r, pendingDetailContainer(w))
+		} else if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, context.Canceled) {
 			s.writeErr(w, r, err)
 		} else {
 			writeHTTPError(w, http.StatusNotFound)
 		}
 		return
 	}
+	var localMovies map[frontend.RatingKey]frontend.Title
+	if reader, ok := s.exp().(frontend.LocalMovieReader); ok {
+		localMovies, err = reader.ReadLocalMovieTitles(ctx, pr.User, keys)
+		if err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+	}
 	if len(keys) > 1 {
-		mc, ok := s.handleMetadataBatch(ctx, w, r, pr, q, keys)
+		mc, ok := s.handleMetadataBatch(ctx, w, r, pr, q, keys, localMovies)
 		if !ok {
 			s.writeErr(w, r, ctx.Err())
 			return
@@ -243,8 +270,22 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	var mc *model.MediaContainer
 	var detailProbeTitle *frontend.Title
+	var titlePage *frontend.Title
+	var pageOrder uint64
+	var lookupPage bool
+	var relatedResult <-chan *model.Related
+	_, pageSource := s.svc().variants.(titlePageSource)
+	nativePageRead := pageSource && r.Method == http.MethodGet && !pr.HasPage && !pr.excludeMedia && titlePageClient(pr)
+	if nativePageRead && titlePageOpen(r, pr, q) {
+		pageOrder = s.titlePages.order.Add(1)
+	}
+	pageHandled := false
 	pending := false
 	for _, k := range keys {
+		pageOpen := pageOrder != 0 && (k.Kind() == frontend.KindMovie || k.Kind() == frontend.KindEpisode || k.Kind() == frontend.KindShow)
+		// The live invalidation can send a lean GET for the open page.
+		// Choose its path here, before refill, warm-up or file checks.
+		pageHandled = pageOpen || nativePageRead && s.hasOpenTitlePage(pr, k)
 		var md model.Metadata
 		switch k.Kind() {
 		case frontend.KindCollection, frontend.KindSmart:
@@ -294,12 +335,24 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			}
 		default:
 			ctx = frontend.WithColdDetail(ctx, k)
-			t, err := s.metadataTitle(ctx, pr, k)
+			local, admittedLocally := localMovies[k]
+			var t *frontend.Title
+			var err error
+			if admittedLocally {
+				t = &local
+				if !s.plexMetaRatingAllowed(ctx, pr.User, t) {
+					s.writeErr(w, r, frontend.ErrNotFound)
+					return
+				}
+				ctx = withShelfMembers(ctx, []frontend.Title{local})
+			} else {
+				t, err = s.metadataTitle(ctx, pr, k)
+			}
 			// A plugin item is authorized by the Experience lookup itself; the
 			// built-in visibility policy maps a projected type onto a built-in
 			// section and would wrongly hide a music/photo item.
 			var watchlistFuture *frontend.Title
-			if err == nil && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, t) {
+			if err == nil && !admittedLocally && !s.isExpKindKey(k) && !s.visibleTitle(ctx, pr.User, t) {
 				err = frontend.ErrNotFound
 				if s.admittedTitle(t) && s.watchlistAllowedTitle(ctx, pr, t) {
 					ctx = withShelfMembers(ctx, []frontend.Title{*t})
@@ -315,13 +368,17 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if errors.Is(err, frontend.ErrDetailPending) {
+				if k.Kind() != frontend.KindShow && errors.Is(err, frontend.ErrNotAvailable) {
+					s.writePendingDetail(w, r, err)
+					return
+				}
 				pending = true
 				continue
 			}
 
 			if err != nil && q.Get("collection") == "" {
 				if waiting := s.gatedEpisode(ctx, pr, t); waiting != nil {
-					if variants := s.svc().variants; variants != nil && pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, k) {
+					if variants := s.svc().variants; variants != nil && !pageHandled && pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, k) {
 						variants.RefillSearchCache(waiting)
 					}
 					md = s.scheduledMetadata(ctx, pr, waiting)
@@ -360,6 +417,9 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			pr.episodeBrowse = t.Type == frontend.TypeEpisode
+			if pageOpen {
+				titlePage = t
+			}
 			var warmDetail bool
 			if isPlayable(t.Type) {
 				s.recentClients.recordTitle(r, pr, t.Key, s.now())
@@ -390,15 +450,18 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 				if reqCtx.Err() != nil {
 					return
 				}
-				// Version discovery belongs to the open detail page, not to
-				// admission of the independent playback warm-up. Start it first
-				// so a warm-up that needs a search can join the same work.
-				// Plugin items resolve through their plugin rather than the
-				// built-in catalogue search cache or detail prewarmer.
+				// Native page opens use the debounced title-page lookup below.
+				// Lean reads of an open page render local slots without starting
+				// any work. The legacy detail path keeps its cache-only refill
+				// and lets its independent warm-up join it.
 				variants := s.svc().variants
 				policy, _ := variants.(frontend.VersionDiscoveryPolicy)
 				pr.versionDiscoveryOnPlay = policy != nil && policy.VersionDiscoveryOnPlay(ctx, pr.User, t)
-				if !playProbed && !s.isExpKindKey(t.Key) && !pr.versionDiscoveryOnPlay {
+				// A title-page open is the same real detail use as any other
+				// detail read: it may refill the version search. Lean
+				// refreshes of an already-open page (pageHandled without
+				// pageOpen) still start no search or warm-up.
+				if (!pageHandled || pageOpen) && !playProbed && !s.isExpKindKey(t.Key) && !pr.versionDiscoveryOnPlay {
 					if pr.User != nil && s.detailSearchAllowed(pr) && !s.detailBurst(pr, t.Key) && variants != nil {
 						// Repeated metadata fetches while the same page is being
 						// watched must not retry a failed search on every fetch.
@@ -411,7 +474,8 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 							pr.detailRefill = variants.RefillSearchCache(t)
 						}
 					}
-					warmDetail = true
+					// Title-page opens warm through their own lookup.
+					warmDetail = !pageHandled
 				}
 			}
 			// Live session intent (#32): a single-item detail open.
@@ -424,10 +488,42 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			if metadataOptionOn(q.Get("checkFiles")) || metadataOptionOn(q.Get("asyncCheckFiles")) || metadataOptionOn(q.Get("checkFileAvailability")) {
 				pr.versionFlowKey = t.Key
 			}
+			includeRelated := metadataOptionOn(q.Get("includeRelated"))
+			if includeRelated {
+				// Start from a separate request copy before rendering can change pr.
+				// Lookup and render each have their own cap inside this shared window.
+				relatedCtx, cancel := frontend.WithDetailEnrichmentBudget(reqmemo.With(ctx), 330*time.Millisecond)
+				relatedCtx, relatedRequest := withOptionalDetailRequest(relatedCtx, pr)
+				result := make(chan *model.Related, 1)
+				relatedResult = result
+				go func() {
+					defer cancel()
+					result <- s.detailRelatedBlock(relatedCtx, relatedCtx, relatedRequest, t)
+				}()
+			}
 			pr.metadataRenderUntil = time.Now().Add(optionalPlexReadBudget)
-			md = s.detail(ctx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), metadataOptionOn(q.Get("includeRelated")), metadataOptionOn(q.Get("includeExtras")), q.Get("extraTypes"))
+			detailCtx := ctx
+			if r.Method == http.MethodGet && !pr.playbackMetadata && pr.playIntentVersionKey != t.Key {
+				detailCtx = frontend.WithTitleTrackDetail(ctx, t.Key)
+			}
+			md = s.detail(detailCtx, pr, t, metadataOptionOn(q.Get("includeChildren")), metadataOptionOn(q.Get("includeOnDeck")), includeRelated, metadataOptionOn(q.Get("includeExtras")), q.Get("extraTypes"))
+			if pageHandled && !pr.playbackMetadata && !s.isExpKindKey(t.Key) &&
+				(t.Type == frontend.TypeMovie || t.Type == frontend.TypeEpisode) && s.playableTitle(ctx, pr.User, t) {
+				// A live invalidation can cause a lean re-fetch of the open item.
+				// It can read the page's facts without scheduling another search.
+				s.projectTitlePageFacts(pr, t, &md)
+				if titlePage != nil && !pr.versionDiscoveryOnPlay {
+					if s.cfg().Resolver.SearchAllOnTitleOpen {
+						// Known Auto tracks do not mean the version list is
+						// filled. Honor the opt-in on a real page open.
+						lookupPage = s.detailSearchAllowed(pr) && !s.detailBurst(pr, t.Key)
+					} else {
+						lookupPage = !pr.detailTracksKnown
+					}
+				}
+			}
 			s.projectMetadataLocks(ctx, pr, t.Key, &md)
-			if warmDetail && !pr.detailTracksKnown {
+			if warmDetail && (!pr.detailTracksKnown || pr.detailTracksExternal) {
 				s.scheduleSingleDetailWarm(ctx, pr, t)
 				detailProbeTitle = t
 			}
@@ -444,7 +540,6 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 			if q.Get("includePreferences") == "1" {
 				md.Preferences = s.itemTrackPreferences(ctx, pr, t)
 			}
-			applyRelatedCountCap(&md, q)
 			if mc == nil {
 				mc = s.titleContainer(ctx, t)
 			}
@@ -459,13 +554,27 @@ func (s *Server) handleMetadata(w http.ResponseWriter, r *http.Request) {
 	}
 	// Handle explicit checkFiles flags after the Media and Part IDs are issued.
 	// The file-check projection decides when only cached verdicts apply.
-	s.projectFileAvailability(r.WithContext(reqCtx), mc)
+	fileCheckCtx := reqCtx
+	if pageHandled && !pr.playbackMetadata {
+		fileCheckCtx = frontend.WithLocalResponse(fileCheckCtx)
+	}
+	s.projectFileAvailability(r.WithContext(fileCheckCtx), mc)
+	if relatedResult != nil {
+		related := <-relatedResult
+		if md := &mc.Metadata[0]; md.RatingKey != "" {
+			md.Related = related
+			applyRelatedCountCap(md, q)
+		}
+	}
 	mc.Size = len(mc.Metadata)
 	wide := q.Get(wideShelfParam) == "1"
 	if q.Get(rankedShelfParam) == "1" && !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, 0, wide) {
 		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata, wide)
 	}
 	s.write(w, r, mc)
+	if titlePage != nil && reqCtx.Err() == nil {
+		s.scheduleTitlePage(pr, titlePage, lookupPage && pr.versionErr == nil, pageOrder)
+	}
 	if detailProbeTitle != nil && reqCtx.Err() == nil && pr.versionErr == nil {
 		s.watchDetailProbe(pr, detailProbeTitle)
 	}
@@ -488,7 +597,16 @@ func applyRelatedCountCap(md *model.Metadata, q url.Values) {
 	for i := range md.Related.Hub {
 		h := &md.Related.Hub[i]
 		if len(h.Metadata) > count {
-			h.Metadata, h.More = h.Metadata[:count], true
+			items := h.Metadata[:count]
+			if count > 0 && frontend.IsDetailCollectionRow(h.HubIdentifier) {
+				for _, item := range h.Metadata[count:] {
+					if item.RatingKey == md.RatingKey {
+						items = append(slices.Clone(items[:count-1]), item)
+						break
+					}
+				}
+			}
+			h.Metadata, h.More = items, true
 		}
 		if len(h.Directory) > count {
 			h.Directory, h.More = h.Directory[:count], true
@@ -501,14 +619,14 @@ func applyRelatedCountCap(md *model.Metadata, q url.Values) {
 // (such as HubKey expansions) with batched catalogue hydration, watch-state,
 // series visibility, GUID, artwork, and episode leaf-count queries instead of
 // N single-item detail round-trips. It returns ok=false only if ctx cancelled.
-func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter, r *http.Request, pr *Request, q url.Values, keys []frontend.RatingKey) (*model.MediaContainer, bool) {
+func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter, r *http.Request, pr *Request, q url.Values, keys []frontend.RatingKey, localMovies map[frontend.RatingKey]frontend.Title) (*model.MediaContainer, bool) {
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
 	var preload []frontend.RatingKey
 	seenPreload := make(map[frontend.RatingKey]bool, len(keys)*2)
 	addPreload := func(k frontend.RatingKey) {
-		if k != 0 && !s.isExpKindKey(k) && !seenPreload[k] {
+		if _, local := localMovies[k]; k != 0 && !local && !s.isExpKindKey(k) && !seenPreload[k] {
 			seenPreload[k] = true
 			preload = append(preload, k)
 		}
@@ -526,7 +644,10 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 			}
 		}
 	}
-	if pre, ok := s.catalog().(frontend.StoredTitlePreloader); ok && len(preload) > 1 {
+	var stored map[frontend.RatingKey]frontend.Title
+	if reader, ok := s.catalog().(frontend.CachedTitleBatchReader); ok && len(preload) > 1 {
+		stored, _ = reader.CachedGetMany(ctx, preload)
+	} else if pre, ok := s.catalog().(frontend.StoredTitlePreloader); ok && len(preload) > 1 {
 		pre.PreloadStored(ctx, preload)
 	}
 
@@ -589,7 +710,17 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 			ensureContainer("", true)
 			slots = append(slots, batchSlot{md: emd})
 		default:
-			t, err := s.metadataTitle(ctx, pr, k)
+			var t *frontend.Title
+			var err error
+			if title, ok := localMovies[k]; ok {
+				t = &title
+			} else if title, ok := shelfMember(ctx, k); ok {
+				t = &title
+			} else if title, ok := stored[k]; ok && k.Kind() != frontend.KindSeason {
+				t = &title
+			} else {
+				t, err = s.metadataTitle(ctx, pr, k)
+			}
 			if ctx.Err() != nil {
 				return nil, false
 			}
@@ -614,18 +745,23 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 	hasShowOrSeason := false
 	var firstTitle *frontend.Title
 	kept := slots[:0]
-	var watchlistAllowed []frontend.Title
+	pinned := false
 	for _, slot := range slots {
 		if !slot.isTitle {
 			kept = append(kept, slot)
 			continue
 		}
-		if !slot.plugin && !s.visibleTitle(ctx, pr.User, slot.title) {
+		if _, local := localMovies[slot.title.Key]; local {
+			if !s.plexMetaRatingAllowed(ctx, pr.User, slot.title) {
+				continue
+			}
+			pinned = true
+		} else if !slot.plugin && !s.visibleTitle(ctx, pr.User, slot.title) {
 			if ctx.Err() != nil {
 				return nil, false
 			}
 			if s.admittedTitle(slot.title) && s.watchlistAllowedTitle(ctx, pr, slot.title) {
-				watchlistAllowed = append(watchlistAllowed, *slot.title)
+				pinned = true
 			} else {
 				continue
 			}
@@ -646,7 +782,7 @@ func (s *Server) handleMetadataBatch(ctx context.Context, w http.ResponseWriter,
 		}
 		kept = append(kept, slot)
 	}
-	if len(watchlistAllowed) > 0 {
+	if pinned {
 		ctx = withShelfMembers(ctx, uniqueTitles)
 	}
 	slots = kept
@@ -751,13 +887,7 @@ func (s *Server) detail(ctx context.Context, pr *Request, t *frontend.Title, chi
 
 	// Per-viewer decision header (#31); detail pages only, never lists.
 	s.decorateDetail(ctx, pr, t, &md)
-	optionalCtx := ctx
-	if !pr.metadataRenderUntil.IsZero() {
-		var cancel context.CancelFunc
-		optionalCtx, cancel = context.WithDeadline(ctx, pr.metadataRenderUntil)
-		defer cancel()
-	}
-	s.projectDetailBlocks(ctx, optionalCtx, pr, t, &md, memo, children, onDeck, related, extras, extraTypes)
+	s.projectDetailBlocks(ctx, ctx, pr, t, &md, memo, children, onDeck, false, extras, extraTypes)
 	if extras || related {
 		s.refreshDetailGUID(ctx, t, &md, extras)
 	}
@@ -782,8 +912,28 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	cold := frontend.ColdDetail(ctx, t.Key)
 	ctx, cancel := frontend.WithDetailEnrichment(ctx)
 	defer cancel()
+	var keys []frontend.RatingKey
 	if !strings.HasPrefix(md.GUID, "plex://") && !virtualPlexSeason(t) {
-		if g := guidSrc.Cached(ctx, t.Key); g != "" {
+		keys = append(keys, t.Key)
+	}
+	switch t.Type {
+	case frontend.TypeSeason:
+		if !virtualPlexSeason(t) && !strings.HasPrefix(md.ParentGUID, "plex://") && titleShow(t) != 0 {
+			keys = append(keys, titleShow(t))
+		}
+	case frontend.TypeEpisode:
+		if titleShow(t) != 0 {
+			if !strings.HasPrefix(md.GrandparentGUID, "plex://") {
+				keys = append(keys, titleShow(t))
+			}
+			if !strings.HasPrefix(md.ParentGUID, "plex://") && !strings.HasPrefix(md.ParentGUID, "local://episode-order/") {
+				keys = append(keys, titleParent(t))
+			}
+		}
+	}
+	guids := guidSrc.CachedMany(ctx, keys)
+	if !strings.HasPrefix(md.GUID, "plex://") && !virtualPlexSeason(t) {
+		if g := guids[t.Key]; g != "" {
 			md.GUID = g
 		} else if extras && cold && (t.Type == frontend.TypeMovie || t.Type == frontend.TypeShow) {
 			if resolver, ok := guidSrc.(boundedGUIDResolver); ok {
@@ -807,19 +957,19 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	switch t.Type {
 	case frontend.TypeSeason:
 		if !virtualPlexSeason(t) && !strings.HasPrefix(md.ParentGUID, "plex://") && titleShow(t) != 0 {
-			if sg := guidSrc.Cached(ctx, titleShow(t)); sg != "" {
+			if sg := guids[titleShow(t)]; sg != "" {
 				md.ParentGUID = sg
 			}
 		}
 	case frontend.TypeEpisode:
 		if titleShow(t) != 0 {
 			if !strings.HasPrefix(md.GrandparentGUID, "plex://") {
-				if sg := guidSrc.Cached(ctx, titleShow(t)); sg != "" {
+				if sg := guids[titleShow(t)]; sg != "" {
 					md.GrandparentGUID = sg
 				}
 			}
 			if !strings.HasPrefix(md.ParentGUID, "plex://") && !strings.HasPrefix(md.ParentGUID, "local://episode-order/") {
-				if seag := guidSrc.Cached(ctx, titleParent(t)); seag != "" {
+				if seag := guids[titleParent(t)]; seag != "" {
 					md.ParentGUID = seag
 				}
 			}
@@ -827,7 +977,31 @@ func (s *Server) refreshDetailGUID(ctx context.Context, t *frontend.Title, md *m
 	}
 }
 
+func (s *Server) detailRelatedBlock(ctx, lookupCtx context.Context, pr *Request, t *frontend.Title) *model.Related {
+	hubs := s.renderDetailRelated(ctx, lookupCtx, pr, t.Key, t, 12)
+	if s.recommender() != nil || len(hubs) > 0 {
+		return &model.Related{Hub: hubs}
+	}
+	return nil
+}
+
 func (s *Server) projectDetailBlocks(ctx, optionalCtx context.Context, pr *Request, t *frontend.Title, md *model.Metadata, memo showEpisodes, children, onDeck, related, extras bool, extraTypes string) {
+	extrasCtx := optionalCtx
+	if extras && !pr.metadataRenderUntil.IsZero() {
+		var cancel context.CancelFunc
+		extrasCtx, cancel = context.WithDeadline(optionalCtx, pr.metadataRenderUntil)
+		defer cancel()
+	}
+	if extras {
+		ex := s.projectDetailExtras(extrasCtx, pr, t, extraTypes, false)
+		md.Extras = ex
+		if len(ex.Metadata) > 0 {
+			md.PrimaryExtraKey = "/library/metadata/" + ex.Metadata[0].RatingKey
+		}
+	}
+	if related {
+		md.Related = s.detailRelatedBlock(ctx, optionalCtx, pr, t)
+	}
 	if memo == nil {
 		memo = showEpisodes{}
 	}
@@ -860,41 +1034,38 @@ func (s *Server) projectDetailBlocks(ctx, optionalCtx context.Context, pr *Reque
 			if noWarm, _ := ctx.Value(structuralProjectionKey{}).(bool); !noWarm {
 				s.scheduleDetailWarm(ctx, pr, ep)
 			}
-			if items := s.renderTitles(ctx, pr, []frontend.Title{*ep}, renderOpts{media: true, state: st}); len(items) > 0 {
+			renderCtx, renderRequest := withOptionalDetailRequest(ctx, pr)
+			if items := s.renderTitles(renderCtx, renderRequest, []frontend.Title{*ep}, renderOpts{media: true, state: st}); len(items) > 0 {
 				if extras {
-					items[0].Extras = s.projectDetailExtras(optionalCtx, pr, ep, extraTypes)
+					items[0].Extras = s.projectDetailExtras(extrasCtx, pr, ep, extraTypes, frontend.ColdDetail(optionalCtx, t.Key))
 				}
 				md.OnDeck = &model.OnDeck{Metadata: items[0]}
 			}
 		}
 	}
-	if related {
-		hubs := s.renderDetailRelated(ctx, optionalCtx, pr, t.Key, t, 12)
-		if s.recommender() != nil || len(hubs) > 0 {
-			md.Related = &model.Related{Hub: hubs}
-		}
-	}
-	if extras {
-		ex := s.projectDetailExtras(optionalCtx, pr, t, extraTypes)
-		md.Extras = ex
-		if len(ex.Metadata) > 0 {
-			md.PrimaryExtraKey = "/library/metadata/" + ex.Metadata[0].RatingKey
-		}
-	}
 }
 
-func (s *Server) projectDetailExtras(ctx context.Context, pr *Request, title *frontend.Title, extraTypes string) *model.Extras {
+func (s *Server) projectDetailExtras(ctx context.Context, pr *Request, title *frontend.Title, extraTypes string, cold bool) *model.Extras {
 	result := &model.Extras{}
 	if ctx.Err() != nil {
 		return result
 	}
-	ctx, pr, cancel := optionalDetailRequest(ctx, pr)
+	// Preserve cached clips and let the extras service fill cache misses.
+	ctx, pr, cancel := optionalDetailRequest(s.exp().NoProviderWait(ctx), pr)
 	defer cancel()
-	for _, e := range s.extrasFor(ctx, pr, title, extraTypes) {
+	if cold {
+		ctx = frontend.WithColdDetail(ctx, title.Key)
+	}
+	clips := s.extrasFor(ctx, pr, title, extraTypes)
+	var section Section
+	if len(clips) > 0 {
+		section, _ = s.sectionForTitle(ctx, title)
+	}
+	for _, e := range clips {
 		if ctx.Err() != nil {
 			break
 		}
-		result.Metadata = append(result.Metadata, s.extraMetadata(ctx, e, title, true))
+		result.Metadata = append(result.Metadata, s.extraMetadataInSection(e, title, true, section))
 	}
 	if ctx.Err() == nil && s.isExpKindKey(title.Key) {
 		page := s.artistMusicVideos(ctx, pr, title, 0, 200, requestedExtraTypes(extraTypes))
@@ -958,7 +1129,9 @@ func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.Rati
 		vis := s.visibilityCtx(ctx)
 		for _, season := range seasons {
 			if season.Season > 0 && season.ChildCount > 0 && s.visibleTitleWith(seasonCtx, vis, pr.User, &season) {
-				eps, _ = s.metadataChildren(frontend.WithColdDetail(ctx, season.Key), pr, season.Key)
+				// The show already admitted its background fill. The optional
+				// On Deck block must not join a separate season publication.
+				eps, _ = s.metadataChildren(s.exp().NoProviderWait(ctx), pr, season.Key)
 				break
 			}
 		}
@@ -969,6 +1142,15 @@ func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.Rati
 	vis := frontend.Visibility{Policy: s.policy()}
 	eps = vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps)
 	st := s.stateFor(ctx, pr, eps)
+	next := s.exp().ShowOnDeck(eps, st, nil)
+	if next == nil || st[next.Key].CurrentResume() {
+		return next, st
+	}
+	if !s.sameDayUnavailableFunc(ctx, pr, []frontend.Title{*next})(next) {
+		return next, st
+	}
+	// The next ordered episode is gated. Check its alternatives in one
+	// batch so a series with many held episodes never opens them one by one.
 	return s.exp().ShowOnDeck(eps, st, s.sameDayUnavailableFunc(ctx, pr, eps)), st
 }
 
@@ -1081,7 +1263,13 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	startDetailPageWait(pr)
 	k, err := s.childrenKey(r)
 	if err != nil {
-		writeHTTPError(w, http.StatusNotFound)
+		if errors.Is(err, frontend.ErrDetailPending) {
+			s.write(w, r, pendingDetailContainer(w))
+		} else if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+			s.writeErr(w, r, err)
+		} else {
+			writeHTTPError(w, http.StatusNotFound)
+		}
 		return
 	}
 	if _, _, ok := k.PluginArtist(); ok {
@@ -1097,8 +1285,8 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if k.Kind() == frontend.KindShow && !s.isExpKindKey(k) {
-		// An explicit season list needs the episode mirror to render its
-		// counts. Use the request budget instead of the browse policy.
+		// The parent needs its first published catalogue snapshot before we
+		// can render the season list.
 		ctx = requestCtx
 	}
 	ctx, pending := frontend.WithDetailPending(frontend.WithColdDetail(ctx, k), k)
@@ -1114,11 +1302,10 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	if errors.Is(err, frontend.ErrDetailPending) {
 		if k.Kind() == frontend.KindShow {
 			s.log.WarnContext(ctx, "show children pending after cold read", "show", k, "err", err)
-			w.Header().Set("Cache-Control", "no-store")
-			s.writeErr(w, r, frontend.ErrNotAvailable)
-		} else {
 			s.write(w, r, pendingDetailContainer(w))
+			return
 		}
+		s.writePendingDetail(w, r, err)
 		return
 	}
 	if err != nil {
@@ -1135,6 +1322,18 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	}
 	s.rememberTitle(parent) // seasons render the show's studio/year/logo
 	if s.isExpKindKey(k) {
+		if _, _, spokenAuthor := k.PluginArtist(); pr.HasPage && k.IsPluginKey() && !spokenAuthor {
+			offset, size := pr.pageOf(0)
+			query := s.kindChildrenQuery(ctx, parent)
+			query.Offset, query.Limit = offset, max(size, 1)
+			page, err := s.exp().Children(frontend.WithExactListingTotal(ctx), pr.User, plexDevice(pr), k, query)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			s.writeKindChildPage(w, r, pr, parent, page.Items[:min(len(page.Items), size)], &page.Total)
+			return
+		}
 		kids, err := s.kindChildrenForParent(ctx, pr, parent)
 		if err != nil && !errors.Is(err, frontend.ErrNotFound) {
 			s.writeErr(w, r, err)
@@ -1144,23 +1343,30 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pr.episodeBrowse = parent.Type == frontend.TypeSeason
-	// Fill the episode mirror before reading the season rows. A provider's
-	// summary may disagree with its episode payload, including on which
-	// seasons have aired episodes at all.
-	var showEpisodes []frontend.Title
-	var fillErr error
+	// Read the published season summaries first. Episode counts and watch
+	// state come from the mirror as it fills, without joining the fill here.
+	childrenCtx := ctx
 	if parent.Type == frontend.TypeShow {
-		budget := 3 * time.Second
-		if deadline, ok := ctx.Deadline(); ok {
-			reserve := min(250*time.Millisecond, max(0, time.Until(deadline)/4))
-			budget = min(budget, time.Until(deadline)-reserve)
-		}
-		fillCtx, cancelFill := context.WithTimeout(ctx, budget)
-		showEpisodes, fillErr = s.metadataGrandchildren(fillCtx, pr, k)
-		cancelFill()
+		childrenCtx = frontend.WithLocalResponse(s.exp().NoProviderWait(ctx))
 	}
-	kids, err := s.childrenForDisplay(ctx, pr, k)
-	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
+	var kids []frontend.Title
+	var indexedPage *frontend.Page
+	if parent.Type == frontend.TypeSeason && !s.cfg().Catalog.ShowUpcomingEpisodes &&
+		s.cfg().Availability.ModeFor("episode") == frontend.ReleaseModeImmediate {
+		page, handled, pageErr := s.publishedLeafPage(ctx, r, pr, parent, watchlistParent)
+		if handled {
+			indexedPage = &page
+			kids, err = page.Items, pageErr
+		}
+	}
+	if indexedPage == nil {
+		kids, err = s.childrenForDisplay(childrenCtx, pr, k)
+	}
+	if errors.Is(err, frontend.ErrDetailPending) {
+		s.write(w, r, pendingDetailContainer(w))
+		return
+	}
+	if err != nil && (!errors.Is(err, frontend.ErrNotFound) || parent.Type == frontend.TypeSeason || (parent.Type == frontend.TypeShow && parent.ChildCount > 0)) {
 		if parent.Type == frontend.TypeShow {
 			w.Header().Set("Cache-Control", "no-store")
 			s.log.WarnContext(ctx, "show children unavailable after cold read", "show", k, "err", err)
@@ -1168,10 +1374,22 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 		s.writeErr(w, r, err)
 		return
 	}
+	var showEpisodes []frontend.Title
+	var episodeReadErr error
+	if parent.Type == frontend.TypeShow && len(kids) > 0 {
+		showEpisodes, episodeReadErr = s.metadataGrandchildren(childrenCtx, pr, k)
+	}
+	activePending := len(pending.Fields()) != 0 || errors.Is(episodeReadErr, frontend.ErrDetailPending)
+	hasSummaryOnly := slices.ContainsFunc(kids, func(season frontend.Title) bool { return season.SeasonSummaryOnly })
+	if hasSummaryOnly && errors.Is(episodeReadErr, frontend.ErrNotAvailable) {
+		w.Header().Set("Cache-Control", "no-store")
+		s.writeErr(w, r, episodeReadErr)
+		return
+	}
+	provisionalCounts := activePending || hasSummaryOnly || episodeReadErr != nil
 	if parent.Type == frontend.TypeShow && len(kids) == 0 {
 		w.Header().Set("Cache-Control", "no-store")
-		if fillErr != nil || len(pending.Fields()) != 0 {
-			s.log.WarnContext(ctx, "show has no season children after cold fill", "show", k, "err", fillErr)
+		if activePending {
 			s.write(w, r, pendingDetailContainer(w))
 			return
 		}
@@ -1180,7 +1398,7 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	mc := s.titleContainer(ctx, parent)
 	mc.Key = parent.Key.String()
 	mc.Nocache = model.Ptr(true)
-	if fillErr != nil || len(pending.Fields()) != 0 {
+	if provisionalCounts {
 		markDetailPending(w, mc)
 	}
 	mc.Thumb = s.thumbURL(parent)
@@ -1231,54 +1449,66 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	default:
 		mc.ViewMode = viewModeList
 	}
-	var usedWatchlistKids bool
-	kids, usedWatchlistKids = s.visibleOrWatchlistTitles(ctx, pr, kids)
-	if watchlistParent || usedWatchlistKids {
-		ctx = withShelfMembers(ctx, kids)
-	}
-	if parent.Type == frontend.TypeShow && r.URL.Query().Has("unwatched") {
-		if r.URL.Query().Get("unwatched") != "1" {
-			kids = nil
-		} else if fillErr == nil {
-			states := s.stateFor(ctx, pr, showEpisodes)
-			hasUnplayed := map[int]bool{}
-			for _, ep := range showEpisodes {
-				if !s.isQueueSpecial(ctx, pr, &ep) && states[ep.Key].ViewCount == 0 {
-					hasUnplayed[ep.Season] = true
-				}
-			}
-			filtered := kids[:0]
-			for _, season := range kids {
-				if season.Season != 0 && hasUnplayed[season.Season] {
-					filtered = append(filtered, season)
-				}
-			}
-			kids = filtered
-		}
-	}
-
-	childQ := r.URL.Query()
-	if parent.Type == frontend.TypeShow {
-		for name := range childQ {
-			if strings.TrimRight(name, "!<>=") == "unwatched" {
-				childQ.Del(name)
-			}
-		}
-	}
-	kids, err = s.childQuery(ctx, pr, kids, childQ)
-	if err != nil {
-		s.writeErr(w, r, err)
-		return
-	}
-	// Establish the visible collection before computing offsets and totals.
-	// Rendering must use that same set even if availability changes.
-	ctx = withStoredPolicy(ctx)
-	waiting := s.gatedSeasonEpisodes(ctx, pr, parent, kids)
-	openable := s.openableTitles(ctx, pr.User, kids, shelfContainsAll(ctx, kids))
 	opts := renderOpts{media: true, inSection: true, membershipChecked: true, skipLeafCounts: parent.Type == frontend.TypeShow}
-	kids, placeholders := appendEpisodePlaceholders(kids, openable, waiting, s.scheduledEpisodes(ctx, pr, k))
-	lo, hi := pr.window(len(kids))
-	page := kids[lo:hi]
+	var lo, total int
+	var page []frontend.Title
+	var placeholders map[frontend.RatingKey]bool
+	if indexedPage != nil {
+		total, page = indexedPage.Total, indexedPage.Items
+		lo = min(pr.Start, total)
+		opts.membershipChecked = false
+		opts.availabilityInSQL = true
+	} else {
+		var usedWatchlistKids bool
+		kids, usedWatchlistKids = s.visibleOrWatchlistTitles(ctx, pr, kids)
+		if watchlistParent || usedWatchlistKids {
+			ctx = withShelfMembers(ctx, kids)
+		}
+		if parent.Type == frontend.TypeShow && r.URL.Query().Has("unwatched") {
+			if r.URL.Query().Get("unwatched") != "1" {
+				kids = nil
+			} else if episodeReadErr == nil {
+				eligible := s.visibleTitles(ctx, pr.User, showEpisodes)
+				states := s.stateFor(ctx, pr, eligible)
+				hasUnplayed := map[int]bool{}
+				for _, ep := range eligible {
+					if !s.isQueueSpecial(ctx, pr, &ep) && states[ep.Key].ViewCount == 0 {
+						hasUnplayed[ep.Season] = true
+					}
+				}
+				filtered := kids[:0]
+				for _, season := range kids {
+					if season.Season != 0 && (hasUnplayed[season.Season] || (provisionalCounts && season.SeasonSummaryOnly && season.SeasonSummaryEpisodeCount > 0)) {
+						filtered = append(filtered, season)
+					}
+				}
+				kids = filtered
+			}
+		}
+
+		childQ := r.URL.Query()
+		if parent.Type == frontend.TypeShow {
+			for name := range childQ {
+				if strings.TrimRight(name, "!<>=") == "unwatched" {
+					childQ.Del(name)
+				}
+			}
+		}
+		kids, err = s.childQuery(ctx, pr, kids, childQ)
+		if err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+		// Establish the visible collection before computing offsets and totals.
+		// Rendering must use that same set even if availability changes.
+		ctx = withStoredPolicy(ctx)
+		waiting := s.gatedSeasonEpisodes(ctx, pr, parent, kids)
+		openable := s.openableTitles(ctx, pr.User, kids, shelfContainsAll(ctx, kids))
+		kids, placeholders = appendEpisodePlaceholders(kids, openable, waiting, s.scheduledEpisodes(ctx, pr, k))
+		var hi int
+		lo, hi = pr.window(len(kids))
+		total, page = len(kids), kids[lo:hi]
+	}
 	playable := page
 	if len(placeholders) > 0 {
 		playable = make([]frontend.Title, 0, len(page))
@@ -1321,8 +1551,8 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 		leaves := 0
 		for _, season := range kids {
 			count := counts[season.Season]
-			if fillErr != nil {
-				count.aired = season.ChildCount
+			if provisionalCounts && season.SeasonSummaryOnly {
+				count.aired = max(count.aired, season.SeasonSummaryEpisodeCount)
 			}
 			bySeason[season.Key.String()] = count
 			leaves += count.aired
@@ -1360,7 +1590,7 @@ func (s *Server) handleChildren(w http.ResponseWriter, r *http.Request) {
 	}
 	mc.Size = len(mc.Metadata) + len(mc.Directory)
 	if pr.HasPage {
-		mc.SetPage(lo, len(kids))
+		mc.SetPage(lo, total)
 	}
 	s.write(w, r, mc)
 }
@@ -1380,8 +1610,10 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx = frontend.WithColdDetail(ctx, k)
+	pending := func() bool { return false }
 	if k.Kind() == frontend.KindShow {
 		ctx = frontend.WithCompleteEpisodeList(ctx, k)
+		ctx, pending = frontend.WithPendingEpisodeList(ctx, k)
 	}
 	parent, err := s.metadataTitle(frontend.WithNoContainerExpand(ctx), pr, k)
 	watchlistParent := false
@@ -1393,7 +1625,11 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if errors.Is(err, frontend.ErrDetailPending) {
-		s.write(w, r, pendingDetailContainer(w))
+		if k.Kind() == frontend.KindShow {
+			s.write(w, r, pendingDetailContainer(w))
+			return
+		}
+		s.writePendingDetail(w, r, err)
 		return
 	}
 	if err != nil {
@@ -1403,6 +1639,10 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 	s.revealDetail(pr, parent)
 	if s.isSpokenAlbum(ctx, parent) {
 		kids, err := s.kindChildrenForParent(ctx, pr, parent)
+		if errors.Is(err, frontend.ErrDetailPending) {
+			s.write(w, r, pendingDetailContainer(w))
+			return
+		}
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
@@ -1410,19 +1650,7 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 		s.writeKindChildren(w, r, pr, parent, kids)
 		return
 	}
-	var eps []frontend.Title
-	switch parent.Type {
-	case frontend.TypeShow:
-		eps, err = s.metadataGrandchildrenOf(ctx, pr, parent)
-	case frontend.TypeSeason:
-		eps, err = s.metadataChildren(ctx, pr, k)
-	default:
-		eps = []frontend.Title{*parent}
-	}
-	if err != nil && !errors.Is(err, frontend.ErrNotFound) {
-		s.writeErr(w, r, err)
-		return
-	}
+
 	mc := s.titleContainer(ctx, parent)
 	mc.Key = parent.Key.String()
 	mc.Title1 = parent.Title
@@ -1444,6 +1672,97 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 	}
 	mc.ViewMode = viewModeList
 	mc.Mixed = model.Ptr(true)
+	if pr.HasPage && k.IsPluginKey() && (parent.Type == frontend.TypeShow || parent.Type == frontend.TypeSeason) {
+		q := r.URL.Query()
+		indexed := true
+		for key := range q {
+			if key != "type" && key != "unwatched" && !childQueryParamIgnored(key) {
+				indexed = false
+				break
+			}
+		}
+		if indexed {
+			offset, size := pr.pageOf(0)
+			query := frontend.ItemQuery{Recursive: parent.Type == frontend.TypeShow, Offset: offset, Limit: max(size, 1),
+				Filter: frontend.Filter{SaferPlexRating: s.plexMetaOn()}}
+			if q.Has("unwatched") {
+				raw := q.Get("unwatched")
+				n, err := strconv.ParseInt(raw, 10, 32)
+				if err != nil || n < 0 || n > 1 || strings.HasPrefix(raw, "-") {
+					writeHTTPError(w, http.StatusBadRequest)
+					return
+				}
+				if n == 1 {
+					query.Watched = model.Ptr(false)
+				}
+			}
+			page, err := s.exp().Children(frontend.WithExactListingTotal(ctx), pr.User, plexDevice(pr), k, query)
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			items := page.Items[:min(len(page.Items), size)]
+			now := s.now()
+			recorded := 0
+			for _, item := range items {
+				if isPlayable(item.Type) {
+					s.recentClients.recordTitle(r, pr, item.Key, now)
+					recorded++
+					if recorded == 50 {
+						break
+					}
+				}
+			}
+			mc.Metadata = s.renderTitles(ctx, pr, items, renderOpts{media: true, inSection: true, storedOnly: true})
+			mc.Size = len(mc.Metadata)
+			mc.SetPage(min(offset, page.Total), page.Total)
+			if pending() {
+				markDetailPending(w, mc)
+			}
+			s.write(w, r, mc)
+			return
+		}
+	}
+	if page, handled, err := s.publishedLeafPage(ctx, r, pr, parent, watchlistParent); handled {
+		if err != nil {
+			s.writeErr(w, r, err)
+			return
+		}
+		now := s.now()
+		for _, ep := range page.Items[:min(50, len(page.Items))] {
+			s.recentClients.recordTitle(r, pr, ep.Key, now)
+		}
+		mc.Metadata = s.renderTitles(ctx, pr, page.Items, renderOpts{media: true, inSection: true, availabilityInSQL: true})
+		mc.Size = len(mc.Metadata)
+		mc.SetPage(min(pr.Start, page.Total), page.Total)
+		s.write(w, r, mc)
+		return
+	}
+	var eps []frontend.Title
+	switch parent.Type {
+	case frontend.TypeShow:
+		eps, err = s.metadataGrandchildrenOf(ctx, pr, parent)
+	case frontend.TypeSeason:
+		eps, err = s.metadataChildren(ctx, pr, k)
+	default:
+		eps = []frontend.Title{*parent}
+	}
+	if errors.Is(err, frontend.ErrDetailPending) {
+		if k.Kind() == frontend.KindShow {
+			s.write(w, r, pendingDetailContainer(w))
+			return
+		}
+		s.writePendingDetail(w, r, err)
+		return
+	}
+	if err != nil {
+		if k.Kind() == frontend.KindShow && errors.Is(err, frontend.ErrNotAvailable) {
+			s.writePendingDetail(w, r, err)
+			return
+		}
+		s.writeErr(w, r, err)
+		return
+	}
 	// Filter before paging, as handleChildren does, so the window and
 	// totalSize count only episodes the viewer may see.
 	var usedWatchlistEps bool
@@ -1508,7 +1827,47 @@ func (s *Server) handleAllLeaves(w http.ResponseWriter, r *http.Request) {
 	if pr.HasPage {
 		mc.SetPage(lo, len(eps))
 	}
+	if pending() {
+		markDetailPending(w, mc)
+	}
 	s.write(w, r, mc)
+}
+
+// publishedLeafPage handles the canonical library's ordinary numbered page.
+// Provider layouts, owned-media scopes and explicit child queries use their
+// existing ancestry and presentation rules.
+func (s *Server) publishedLeafPage(ctx context.Context, r *http.Request, pr *Request, parent *frontend.Title, watchlist bool) (frontend.Page, bool, error) {
+	reader, ok := s.catalog().(frontend.LeafPageCatalog)
+	if !ok || !pr.HasPage || pr.Size < 0 || pr.User == nil || watchlist ||
+		(parent.Type != frontend.TypeShow && parent.Type != frontend.TypeSeason) || s.isExpKindKey(parent.Key) {
+		return frontend.Page{}, false, nil
+	}
+	for name := range r.URL.Query() {
+		if name != "type" && !childQueryParamIgnored(name) {
+			return frontend.Page{}, false, nil
+		}
+	}
+	section, ok := s.sectionForTitle(ctx, parent)
+	if !ok || section.Subset || !section.GeneratedCatalogue || section.PluginID != "" {
+		return frontend.Page{}, false, nil
+	}
+	if s.episodeOrder() != nil {
+		custom, err := s.episodeOrder().Customized(ctx, pr.User)
+		if err != nil || custom {
+			return frontend.Page{}, false, nil
+		}
+	}
+	filter, none, err := s.plexListingFilter(ctx, pr.User, frontend.Filter{Type: frontend.TypeEpisode}, frontend.TypeEpisode, true)
+	if err != nil {
+		return frontend.Page{}, false, err
+	}
+	if none {
+		return frontend.Page{TotalExact: true}, true, nil
+	}
+	child := filter
+	filter.ChildVisibility = &child
+	offset, limit := pr.pageOf(0)
+	return reader.LeafPage(frontend.WithCatalogViewer(ctx, pr.User), *parent, filter, offset, limit)
 }
 
 func (s *Server) handleParent(w http.ResponseWriter, r *http.Request) {
@@ -1726,6 +2085,10 @@ func (s *Server) scopedCollectionCounts(ctx context.Context, u *frontend.User, c
 }
 
 func (s *Server) collectionMetadata(c *frontend.Collection, contexts ...context.Context) model.Metadata {
+	return s.collectionMetadataInSection(c, nil, contexts...)
+}
+
+func (s *Server) collectionMetadataInSection(c *frontend.Collection, section *Section, contexts ...context.Context) model.Metadata {
 	rk := c.Key.String()
 	m := model.Metadata{
 		RatingKey: rk,
@@ -1741,17 +2104,7 @@ func (s *Server) collectionMetadata(c *frontend.Collection, contexts ...context.
 		AddedAt:   s.now().Unix(),
 		UpdatedAt: s.now().Unix(),
 	}
-	m.CollectionSort = "2"
-	switch c.Sort {
-	case frontend.SortReleased:
-		m.CollectionSort = "0"
-	case frontend.SortTitle:
-		m.CollectionSort = "1"
-	default:
-		if c.Kind == "franchise" && c.Sort == "" {
-			m.CollectionSort = "0"
-		}
-	}
+	m.CollectionSort = collectionSort(c)
 
 	// PMS omits childCount for an empty collection on detail and listing
 	// responses, while retaining the collection itself.
@@ -1772,21 +2125,20 @@ func (s *Server) collectionMetadata(c *frontend.Collection, contexts ...context.
 		// evaluated membership through the same authorized children route.
 		m.Extra = append(m.Extra, model.A("content", "server://"+s.identity().MachineIdentifier+"/com.plexapp.plugins.library"+m.Key))
 	}
-	sec, ok := s.sectionFor(c.Type)
-	if c.Key.IsHomeNetwork() && len(contexts) > 0 {
-		if pr := FromContext(contexts[0]); pr != nil && pr.User != nil {
-			// A shared viewer may only have a custom TV library.
-			for _, visible := range s.userSectionsCtx(contexts[0], pr.User) {
-				if visible.Type == frontend.TypeShow && !isKindSection(visible) {
-					sec, ok = visible, true
-					break
-				}
-			}
-		}
+	ctx := context.Background()
+	if len(contexts) > 0 {
+		ctx = contexts[0]
+	}
+	var sec Section
+	var ok bool
+	if section != nil {
+		sec, ok = *section, section.ID != 0
+	} else {
+		sec, ok = s.collectionSectionFor(ctx, c)
 	}
 	if ok {
 		m.LibrarySectionID = sec.ID
-		m.LibrarySectionKey = "/library/sections/" + strconv.Itoa(sec.ID)
+		m.LibrarySectionKey = "/library/sections/" + sec.IDString()
 		m.LibrarySectionTitle = sec.Title
 	}
 	if c.Key.IsHomeNetwork() && !c.GeneratedPoster && c.PosterPath == "" {
@@ -1798,11 +2150,39 @@ func (s *Server) collectionMetadata(c *frontend.Collection, contexts ...context.
 	if m.Art != "" {
 		m.Image = append(m.Image, model.Image{Alt: c.Title, Type: "background", URL: m.Art})
 	}
-	m.UltraBlurColors = s.ultraBlurFor(c.Key, c.BackdropPath)
+	m.UltraBlurColors = s.ultraBlurFor(c.Key, c.BackdropPath, "")
 	if len(contexts) > 0 {
 		s.applyListWatch(contexts[0], &m, c.Key)
 	}
 	return m
+}
+
+func collectionSort(c *frontend.Collection) string {
+	switch c.Sort {
+	case frontend.SortReleased:
+		return "0"
+	case frontend.SortTitle:
+		return "1"
+	default:
+		if c.Kind == "franchise" && c.Sort == "" {
+			return "0"
+		}
+		return "2"
+	}
+}
+
+func (s *Server) collectionSectionFor(ctx context.Context, c *frontend.Collection) (Section, bool) {
+	if c.Key.IsHomeNetwork() {
+		if pr := FromContext(ctx); pr != nil && pr.User != nil {
+			// A shared viewer may only have a custom TV library.
+			for _, sec := range s.userSectionsCtx(ctx, pr.User) {
+				if sec.Type == frontend.TypeShow && !isKindSection(sec) {
+					return sec, true
+				}
+			}
+		}
+	}
+	return s.sectionForCtx(ctx, c.Type)
 }
 
 // collectionRows renders a listing's collections with their watch state
@@ -1822,14 +2202,25 @@ func (s *Server) collectionRows(ctx context.Context, cs []frontend.Collection, s
 			state = nil
 		}
 	}
+	type sectionLookup struct {
+		typ     frontend.MediaType
+		network bool
+	}
+	sections := make(map[sectionLookup]*Section)
 	out := make([]model.Metadata, 0, len(cs))
 	for i := range cs {
-		m := s.collectionMetadata(&cs[i])
-		if sec != nil {
-			m.LibrarySectionID = sec.ID
-			m.LibrarySectionTitle = sec.Title
-			m.LibrarySectionKey = "/library/sections/" + sec.IDString()
+		itemSection := sec
+		if itemSection == nil {
+			key := sectionLookup{cs[i].Type, cs[i].Key.IsHomeNetwork()}
+			resolved, seen := sections[key]
+			if !seen {
+				section, _ := s.collectionSectionFor(context.Background(), &cs[i])
+				resolved = &section
+				sections[key] = resolved
+			}
+			itemSection = resolved
 		}
+		m := s.collectionMetadataInSection(&cs[i], itemSection)
 		if state != nil {
 			st := state[cs[i].Key]
 			m.UserRating = st.UserRating
@@ -1844,7 +2235,7 @@ func (s *Server) collectionRows(ctx context.Context, cs []frontend.Collection, s
 }
 
 func (s *Server) sectionCollections(w http.ResponseWriter, r *http.Request, sec Section, sub string) {
-	ctx := r.Context()
+	ctx := frontend.WithPublishedCollectionReads(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())))
 	pr := FromContext(ctx)
 	mc := s.sectionContainer(sec)
 	_, mc.Title2 = sectionTypeTitle(sec)
@@ -1899,6 +2290,11 @@ func (s *Server) sectionCollections(w http.ResponseWriter, r *http.Request, sec 
 			return
 		}
 	}
+	// The section order lookup already established the default order.
+	if !order.Mode.Valid() {
+		ctx = frontend.WithCollectionOrder(ctx, frontend.CollectionOrderRequest{Mode: frontend.CollectionOrderExisting})
+	}
+
 	// Catalogue collections are typed by movie or show and belong to the
 	// built-in libraries. A plugin library has none of them.
 	if matchTitle == nil && s.collections() != nil && sec.PluginID == "" {
@@ -1944,7 +2340,7 @@ func (s *Server) sectionCollections(w http.ResponseWriter, r *http.Request, sec 
 
 // handleCollections is /library/collections (all sections).
 func (s *Server) handleCollections(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+	ctx := frontend.WithPublishedCollectionReads(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())))
 	pr := FromContext(ctx)
 	mc := libraryContainer()
 	limit := defaultUnpagedLimit
@@ -1977,6 +2373,10 @@ func (s *Server) handleCollections(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !order.Mode.Valid() {
+		ctx = frontend.WithCollectionOrder(ctx, frontend.CollectionOrderRequest{Mode: frontend.CollectionOrderExisting})
+	}
+
 	var page []frontend.Collection
 	total := 0
 	appendVisible := func(batch []frontend.Collection) {
@@ -1988,12 +2388,25 @@ func (s *Server) handleCollections(w http.ResponseWriter, r *http.Request) {
 	}
 	if source := s.collections(); source != nil {
 		pager, hasPager := source.(frontend.CollectionPager)
+		adjusted, hasAdjusted := source.(frontend.AdjustedCollectionPager)
 		seenTypes := make(map[frontend.MediaType]bool)
 		for _, sec := range s.userSections(pr.User) {
 			if sec.PluginID != "" || seenTypes[sec.Type] {
 				continue
 			}
 			seenTypes[sec.Type] = true
+			if hasAdjusted && (pr.User == nil || pr.User.MaxContentRating == "") {
+				cs, typeTotal, err := adjusted.ListPageAdjusted(ctx, pr.User, sec.Type, max(pr.Start-total, 0), limit-len(page), func(cs []frontend.Collection) []frontend.Collection {
+					return s.scopedCollectionCounts(ctx, pr.User, cs)
+				})
+				if err != nil {
+					s.writeErr(w, r, err)
+					return
+				}
+				page = append(page, cs...)
+				total += typeTotal
+				continue
+			}
 			if !hasPager {
 				cs, err := source.List(ctx, pr.User, sec.Type)
 				if err != nil {
@@ -2057,7 +2470,8 @@ func (s *Server) handleCollectionItems(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k frontend.RatingKey) {
-	ctx := r.Context()
+	ctx := frontend.WithPublishedCollectionReads(frontend.WithPublishedAvailability(s.exp().NoProviderWait(r.Context())))
+	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	if raw := r.URL.Query().Get("sort"); strings.TrimSpace(raw) != "" {
 		if reader, ok := s.exp().(frontend.SortedCollectionReader); ok {
@@ -2085,6 +2499,24 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k front
 		}
 	}
 
+	sqlAvailability, _ := s.catalog().(frontend.SQLAvailabilityCatalog)
+	if reader, ok := s.collections().(frontend.AuthoredCollectionPager); ok && sqlAvailability != nil && sqlAvailability.BrowseAvailabilityInSQL() &&
+		!s.viewerRestricted(pr.User) && !s.plexMetaOn() && shelfToken(r.URL.RawQuery) == "" {
+		offset, limit := pr.pageOf(0)
+		pageCtx := frontend.WithCatalogViewer(withStoredPolicy(ctx), pr.User)
+		c, page, handled, err := reader.AuthoredCollectionPage(pageCtx, pr.User, k, offset, limit)
+		if handled {
+			if err == nil && !s.visibilityCtx(pageCtx).CollectionAllowed(pr.User, &c) {
+				err = frontend.ErrNotFound
+			}
+			if err != nil {
+				s.writeErr(w, r, err)
+				return
+			}
+			s.writeOrderedCollectionPage(w, r.WithContext(pageCtx), &c, k, page, offset)
+			return
+		}
+	}
 	c, err := s.collectionRaw(ctx, pr.User, k)
 	if err != nil {
 		s.writeErr(w, r, err)
@@ -2120,24 +2552,29 @@ func (s *Server) collectionItems(w http.ResponseWriter, r *http.Request, k front
 			s.write(w, r, mc)
 			return
 		}
-		all, err := s.collectionSelection(ctx).Page(ctx, pr.User, c, k, collectionDevice(ctx), 0, 5000)
+		// The descriptive search source owns its ranked result set. Apply
+		// Plex admission to the full set before counting or taking a page.
+		all, err := s.collectionSelection(ctx).Page(ctx, pr.User, c, k, collectionDevice(ctx), 0, math.MaxInt)
 		if err != nil {
 			s.writeErr(w, r, err)
 			return
 		}
 		members := s.openableTitles(withStoredPolicy(ctx), pr.User, all.Items, false)
 		seen := make(map[frontend.RatingKey]bool, len(members))
-		uniq := members[:0]
+		var selected []frontend.Title
+		total := 0
 		for _, item := range members {
-			if !seen[item.Key] {
-				seen[item.Key] = true
-				uniq = append(uniq, item)
+			if seen[item.Key] {
+				continue
 			}
+			seen[item.Key] = true
+			if total >= offset && len(selected) < size {
+				selected = append(selected, item)
+			}
+			total++
 		}
-		total := len(uniq)
 		offset = min(offset, total)
-		end := offset + min(size, total-offset)
-		mc.Metadata = s.renderTitles(ctx, pr, uniq[offset:end], renderOpts{media: true, availabilityInSQL: true})
+		mc.Metadata = s.renderTitles(ctx, pr, selected, renderOpts{media: true, membershipChecked: true})
 		mc.Size = len(mc.Metadata)
 		mc.SetPage(offset, total)
 		if shelfRanked(r.URL.Query(), c.RankedTop10) {
@@ -2163,6 +2600,14 @@ func (s *Server) writeOrderedCollectionPage(w http.ResponseWriter, r *http.Reque
 	}
 
 	now := s.now()
+	if c.Upcoming {
+		ctx = s.host.WithReleaseSummaryPage(ctx, page.Items, now)
+		if d := s.discovery(); d != nil && d.Overlays != nil {
+			if prepared, err := d.Overlays.WithTitlePage(ctx, pr.User, page.Items); err == nil {
+				ctx = prepared
+			}
+		}
+	}
 	var released []frontend.Title
 	for i := range page.Items {
 		if !c.Upcoming || !page.Items[i].IsFutureRelease(now) {
@@ -2203,22 +2648,18 @@ func (s *Server) writeOrderedCollectionPage(w http.ResponseWriter, r *http.Reque
 func (s *Server) collectionMemberPage(w http.ResponseWriter, r *http.Request, c *frontend.Collection, k frontend.RatingKey) {
 	ctx := withStoredPolicy(r.Context())
 	pr := FromContext(ctx)
-	selected, _, err := s.collectionSnapshot(ctx, pr, c, k, "")
+	offset, size := pr.pageOf(0)
+	selected, total, _, err := s.collectionSnapshotPage(ctx, pr, c, k, "", offset, size)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
-	// Retain the discovery cut, but recheck current authorization before paging.
-	selected = s.openableTitles(withShelfMembers(ctx, selected), pr.User, selected, true)
-	offset, size := pr.pageOf(0)
-	total := len(selected)
 	offset = min(offset, total)
-	end := offset + min(size, total-offset)
 	mc := s.collectionItemsContainer(c, k)
 	if strings.HasPrefix(r.URL.Path, "/library/metadata/") {
 		mc.SetSyncProjection(true)
 	}
-	page, err := s.collectionSelectionDetails(ctx, k, selected[offset:end])
+	page, err := s.collectionSelectionDetails(ctx, k, selected)
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
@@ -2232,10 +2673,59 @@ func (s *Server) collectionMemberPage(w http.ResponseWriter, r *http.Request, c 
 	s.write(w, r, mc)
 }
 
-// Collection grids and previews read the same source order and admission cut.
-// The source build hash changes on edits or ordered membership changes, not
-// when show facts (air dates/availability) change while a viewer is browsing.
-func (s *Server) collectionSnapshot(ctx context.Context, pr *Request, c *frontend.Collection, k frontend.RatingKey, mediaType frontend.MediaType) ([]frontend.Title, string, error) {
+// Collection grids and shelf previews share the same immutable admission cut.
+func (s *Server) collectionSnapshotPage(ctx context.Context, pr *Request, c *frontend.Collection, k frontend.RatingKey, mediaType frontend.MediaType, offset, size int) ([]frontend.Title, int, string, error) {
+	ctx = withStoredPolicy(ctx)
+	h, revision := collectionSnapshotIdentity(c, k, mediaType)
+	scope, viewerRevision, ok := s.shelfScope(ctx, pr)
+	if !ok {
+		return nil, 0, "", frontend.ErrNotAvailable
+	}
+	address := shelfRevisionAddress(scope, h, hubCtx{}, revision, viewerRevision)
+	if g, total, ok := s.shelfPageSource(ctx, address); ok && g.scope == scope && g.expires >= s.now().Unix() {
+		if page, authorizedTotal, ok := s.collectionGenerationPage(ctx, pr, address, g, total, offset, size); ok {
+			return page, authorizedTotal, address, nil
+		}
+	}
+
+	selected, generation, err := s.collectionSnapshot(ctx, pr, c, k, mediaType)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	selected = s.openableTitles(withShelfMembers(ctx, selected), pr.User, selected, true)
+	total := len(selected)
+	start := min(offset, total)
+	return selected[start : start+min(size, total-start)], total, generation, nil
+}
+
+// The shared scope covers built-in policy revisions. A custom policy may
+// change without a revision, so it must authorize the complete retained cut.
+func (s *Server) collectionGenerationPage(ctx context.Context, pr *Request, generation string, g shelfGeneration, total, offset, size int) ([]frontend.Title, int, bool) {
+	ctx = withStoredPolicy(ctx)
+	policy := s.policy()
+	_, known := policy.(frontend.ArtworkAccessPolicy)
+	if policy == nil || known {
+		start := min(offset, total)
+		end := start + min(size, total-start)
+		if page, ok := s.shelfPageTitles(ctx, pr, generation, g, start, end); ok {
+			allowed := s.openableTitles(withShelfMembers(ctx, page), pr.User, page, true)
+			if len(allowed) == len(page) {
+				return allowed, total, true
+			}
+		}
+	}
+
+	members, ok := s.shelfPageTitles(ctx, pr, generation, g, 0, total)
+	if !ok {
+		return nil, 0, false
+	}
+	members = s.openableTitles(withShelfMembers(ctx, members), pr.User, members, true)
+	total = len(members)
+	start := min(offset, total)
+	return members[start : start+min(size, total-start)], total, true
+}
+
+func collectionSnapshotIdentity(c *frontend.Collection, k frontend.RatingKey, mediaType frontend.MediaType) (frontend.Hub, string) {
 	h := frontend.Hub{ID: "collection.grid." + k.String(), Key: k}
 	if mediaType != "" {
 		h.ID += "." + string(mediaType)
@@ -2244,6 +2734,14 @@ func (s *Server) collectionSnapshot(ctx context.Context, pr *Request, c *fronten
 	if revision == "" {
 		revision = c.UpdatedAt.UTC().Format(time.RFC3339Nano)
 	}
+	return h, revision
+}
+
+// Collection grids and previews read the same source order and admission cut.
+// The source build hash changes on edits or ordered membership changes, not
+// when show facts (air dates/availability) change while a viewer is browsing.
+func (s *Server) collectionSnapshot(ctx context.Context, pr *Request, c *frontend.Collection, k frontend.RatingKey, mediaType frontend.MediaType) ([]frontend.Title, string, error) {
+	h, revision := collectionSnapshotIdentity(c, k, mediaType)
 	return s.shelfSnapshotRevision(ctx, pr, h, hubCtx{}, revision, func(ctx context.Context) ([]frontend.Title, []model.Metadata, error) {
 		var members []frontend.Title
 		if mediaType != "" {
@@ -2319,12 +2817,24 @@ func (s *Server) watchlistPlaceholderMetadata(ctx context.Context, pr *Request, 
 func (s *Server) placeholderMetadata(ctx context.Context, pr *Request, t *frontend.Title, collection frontend.RatingKey) model.Metadata {
 	md := s.metadata(ctx, pr, t, renderOpts{})
 	md.Key = "/library/metadata/" + t.Key.String() + "?collection=" + collection.String()
-	// Future placeholders use base TMDB artwork through the collection-scoped
-	// image handler; overlays and custom poster providers require released titles.
+	studioPoster := ""
+	if selected := s.discovery(); selected != nil {
+		if token := strings.TrimPrefix(md.Thumb, "/library/metadata/"+t.Key.String()+"/thumb/"); token != md.Thumb {
+			if version, kind, _, ok := decodeDiscoveryArtworkToken(token); ok && kind == "poster" {
+				// The selection already used the page's cached rating and release facts.
+				if selectedArt := selected.SelectArtwork(ctx, pr.User, t, pr.Language); selectedArt.ReleaseFrame {
+					studioPoster = version
+				}
+			}
+		}
+	}
 	md.Thumb = s.thumbURL(t)
 	md.Art = s.artURL(t)
 	if md.Thumb != "" {
 		md.Thumb += "?collection=" + collection.String()
+		if studioPoster != "" {
+			md.Thumb += "&studio=" + studioPoster
+		}
 	}
 	if md.Art != "" {
 		md.Art += "?collection=" + collection.String()
@@ -2372,9 +2882,12 @@ func (s *Server) detailSearchAllowed(pr *Request) bool {
 
 // detailBurst reports a client reading detail pages faster than a person
 // could (a library sync such as Tracearr). Such a client gets no detail
-// searches or warm-ups; see playback.Manager.DetailBurst.
+// searches or warm-ups. Share the admission history with playback.
 func (s *Server) detailBurst(pr *Request, key frontend.RatingKey) bool {
-	return pr.User != nil && frontend.DetailBurst(pr.User.ID, pr.ClientID, key)
+	if pr.User == nil {
+		return false
+	}
+	return frontend.PlaybackDetailBursts(s.playback(), &s.detailBursts).DetailBurst(pr.User.ID, pr.ClientID, key)
 }
 
 // An ordinary single-item read can schedule background preparation. Play

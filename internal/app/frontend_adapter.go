@@ -1064,15 +1064,11 @@ func (m adapterManager) ServeFrontendArt(ctx context.Context, w http.ResponseWri
 			}
 		}
 	}
-	fetch := m.app.opts.urlImages
-	if fetch == nil && m.app.images != nil {
-		fetch = m.app.images
-	}
-	if rawURL == "" || fetch == nil {
+	if rawURL == "" {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	data, _, err := fetch.GetUntrustedURL(ctx, rawURL)
+	data, _, err := m.app.readPluginArtworkForPlugin(ctx, pluginID, rawURL)
 	frontendadapter.SetSandboxHeaders(w.Header())
 	if err != nil || len(data) == 0 {
 		http.Error(w, "not found", http.StatusNotFound)

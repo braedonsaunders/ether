@@ -52,6 +52,7 @@ type Filter struct {
 	pluginCatalogueArgs    []any
 	pluginCataloguePreview bool
 	dialect                store.Dialect
+	probe                  bool
 	rules                  []rule
 	seasonRules            []seasonRule // core.RuleMediaSeason groups, evaluated on child rows
 	movieFallback          string       // show or hide
@@ -66,6 +67,18 @@ func (f *Filter) ForDialect(d store.Dialect) *Filter {
 	}
 	out := *f
 	out.dialect = d
+	return &out
+}
+
+// ForProbe returns a shallow copy of f that emits correlated EXISTS facet
+// predicates with LIMIT 1 OFFSET 0 so PostgreSQL probes each candidate key by
+// primary key instead of building hashed SubPlans over full facet tables.
+func (f *Filter) ForProbe() *Filter {
+	if f == nil || f.probe {
+		return f
+	}
+	out := *f
+	out.probe = true
 	return &out
 }
 
@@ -612,6 +625,7 @@ func (f *Filter) ForSearch() *Filter {
 		movieFallback:          f.movieFallback,
 		showFallback:           f.showFallback,
 		dialect:                f.dialect,
+		probe:                  f.probe,
 		rules:                  make([]rule, 0, len(f.rules)),
 		pluginCatalogueSQL:     f.pluginCatalogueSQL,
 		pluginCatalogueArgs:    f.pluginCatalogueArgs,
@@ -950,7 +964,7 @@ func (f *Filter) SQLUndecidable() string {
 			if c.op == "unknown" || c.op == "known" || c.field == "votes" || c.field == "title" {
 				continue
 			}
-			if q := c.knownSQL(); q != "" {
+			if q := c.knownSQLMode(f.probe); q != "" {
 				unknown = append(unknown, "NOT ("+q+")")
 			}
 		}
@@ -1197,7 +1211,7 @@ func (f *Filter) SQLHidden() (string, []any) {
 	var args []any
 	b.WriteString("CASE")
 	for _, g := range f.rules {
-		q, a := g.sql(f.dialect)
+		q, a := g.sqlMode(f.dialect, f.probe)
 		args = append(args, a...)
 		bit := "0"
 		if g.action == "hide" {
@@ -1241,7 +1255,7 @@ func (f *Filter) SQLShownForType(typ core.MediaType) (string, []any) {
 
 func (f *Filter) specializeForType(typ core.MediaType) *Filter {
 	fb := f.FallbackForType(typ)
-	cp := &Filter{movieFallback: fb, showFallback: fb, dialect: f.dialect}
+	cp := &Filter{movieFallback: fb, showFallback: fb, dialect: f.dialect, probe: f.probe}
 	for _, r := range f.rules {
 		if r.typ == "mixed" || r.typ == string(typ) {
 			r.typ = "mixed"
@@ -1267,7 +1281,7 @@ func (f *Filter) sqlOr() (string, []any) {
 	var groups []string
 	var args []any
 	for _, g := range f.rules {
-		q, a := g.sql(f.dialect)
+		q, a := g.sqlMode(f.dialect, f.probe)
 		args = append(args, a...)
 		groups = append(groups, "("+q+")")
 	}
@@ -1275,10 +1289,14 @@ func (f *Filter) sqlOr() (string, []any) {
 }
 
 func (g rule) sql(d store.Dialect) (string, []any) {
+	return g.sqlMode(d, false)
+}
+
+func (g rule) sqlMode(d store.Dialect, probe bool) (string, []any) {
 	var rules []string
 	var args []any
 	for _, c := range g.rules {
-		q, a := c.sql(d)
+		q, a := c.sqlMode(d, probe)
 		args = append(args, a...)
 		rules = append(rules, "("+q+")")
 	}
@@ -1298,11 +1316,15 @@ func (g rule) sql(d store.Dialect) (string, []any) {
 }
 
 func (c condition) sql(d store.Dialect) (string, []any) {
+	return c.sqlMode(d, false)
+}
+
+func (c condition) sqlMode(d store.Dialect, probe bool) (string, []any) {
 	if c.field == "group" {
 		parts := []string{}
 		args := []any{}
 		for _, child := range c.children {
-			q, a := child.sql(d)
+			q, a := child.sqlMode(d, probe)
 			parts = append(parts, "("+q+")")
 			args = append(args, a...)
 		}
@@ -1327,15 +1349,26 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 		if c.predicateSQL == "" {
 			return "0=1", nil
 		}
-		q := "(" + c.predicateSQL + ")"
+		predicate, args := c.predicateSQL, c.predicateArgs
+		if d == store.Postgres {
+			if facet, ok := c.pluginTextFacet(); ok {
+				var where strings.Builder
+				where.WriteString(pluginTextFacetExists)
+				args = []any{facet.Field}
+				AppendPluginTextMatch(&where, &args, facet.Values, true)
+				where.WriteByte(')')
+				predicate = where.String()
+			}
+		}
+		q := "(" + predicate + ")"
 		if c.op == "isNot" {
 			q = "NOT " + q
 		}
-		return q, c.predicateArgs
+		return q, args
 	}
 
 	if c.op == "unknown" || c.op == "known" {
-		q := c.knownSQL()
+		q := c.knownSQLMode(probe)
 		if c.op == "unknown" {
 			q = "NOT (" + q + ")"
 		}
@@ -1426,9 +1459,13 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 	}
 	switch c.field {
 	case "country", "genre", "studio", "keyword":
+		limit := ""
+		if probe {
+			limit = " LIMIT 1 OFFSET 0"
+		}
 		if c.allCountries {
 			pred, args := store.FoldShadowInSQL(d, "co.country", "co.country_fold", c.values)
-			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key) AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND NOT (" + pred + "))", args
+			return "EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key" + limit + ") AND NOT EXISTS (SELECT 1 FROM catalog_countries co WHERE co.key=t.key AND NOT (" + pred + ")" + limit + ")", args
 		}
 		table, col := "catalog_countries", "country"
 		switch c.field {
@@ -1440,10 +1477,10 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 			table, col = "catalog_keywords", "keyword"
 		}
 		pred, args := store.FoldShadowInSQL(d, "lf."+col, "lf."+col+"_fold", c.values)
-		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND " + pred + ")"
+		match := "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key AND " + pred + limit + ")"
 		if c.op == "notIn" || c.op == "isNot" {
 			// Known values only: a title with none of this facet is not hidden.
-			return "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key) AND NOT (" + match + ")", args
+			return "EXISTS (SELECT 1 FROM " + table + " lf WHERE lf.key=t.key" + limit + ") AND NOT (" + match + ")", args
 		}
 		return match, args
 	default:
@@ -1455,7 +1492,7 @@ func (c condition) sql(d store.Dialect) (string, []any) {
 	}
 }
 
-func (c condition) knownSQL() string {
+func (c condition) knownSQLMode(probe bool) string {
 	if c.predicate != nil || c.libraryID != 0 {
 		return "1=1"
 	}
@@ -1465,9 +1502,13 @@ func (c condition) knownSQL() string {
 			if child.op == "known" || child.op == "unknown" || child.field == "votes" || child.field == "title" {
 				continue
 			}
-			parts = append(parts, "("+child.knownSQL()+")")
+			parts = append(parts, "("+child.knownSQLMode(probe)+")")
 		}
 		return strings.Join(parts, " AND ")
+	}
+	limit := ""
+	if probe {
+		limit = " LIMIT 1 OFFSET 0"
 	}
 	switch c.field {
 	case "title":
@@ -1487,13 +1528,13 @@ func (c condition) knownSQL() string {
 	case "contentRating":
 		return "t.content_rating_rank>0"
 	case "country":
-		return "EXISTS (SELECT 1 FROM catalog_countries lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_countries lf WHERE lf.key=t.key" + limit + ")"
 	case "genre":
-		return "EXISTS (SELECT 1 FROM catalog_genres lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_genres lf WHERE lf.key=t.key" + limit + ")"
 	case "studio":
-		return "EXISTS (SELECT 1 FROM catalog_studios lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_studios lf WHERE lf.key=t.key" + limit + ")"
 	case "keyword":
-		return "EXISTS (SELECT 1 FROM catalog_keywords lf WHERE lf.key=t.key)"
+		return "EXISTS (SELECT 1 FROM catalog_keywords lf WHERE lf.key=t.key" + limit + ")"
 	}
 	return "0=1"
 }

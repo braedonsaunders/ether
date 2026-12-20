@@ -198,6 +198,7 @@ func (s *Server) handleStartDASH(w http.ResponseWriter, r *http.Request) {
 		FirstSegmentAt:      firstSegmentAt,
 		Protocol:            frontend.ProtocolDASH,
 		PMSDASH:             !plexWeb,
+		JoinAudioFragments:  joinsDASHAudio(startPR),
 		QualityPinned:       p.opts.QualityPinned,
 		DASHOriginalQuality: plexWeb && entry.opts.MaxBitrateKbps == 0 && entry.caps.MaxBitrateKbps == 0 &&
 			entry.opts.MaxHeight == 0 && entry.opts.MaxWidth == 0 && !p.autoAdjustQuality,
@@ -272,6 +273,8 @@ func (s *Server) handleDASHSegment(w http.ResponseWriter, r *http.Request) {
 		w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
 		defer finish()
 		cw := s.newCountWriter(w, r)
+		// DASH puts video first when the source has a video track.
+		r = frontend.ObserveStartupSegment(r, s.playback(), entry.playID, rep == 0 && entry.info.Video() != nil)
 		ds.ServeMedia(s.prerollEncodedBytes(cw, r, entry.key), r, rep, n)
 		cw.finish()
 	}

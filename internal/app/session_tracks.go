@@ -140,6 +140,26 @@ func (a *App) projectVersionAudio(ctx context.Context, req core.ResolveRequest, 
 	}
 }
 
+// cachedCopyViewer applies the same scoped language rules as playback.
+func (a *App) cachedCopyViewer(ctx context.Context, req core.ResolveRequest) (*core.User, error) {
+	if req.User == nil || a.trackprefs == nil {
+		return req.User, nil
+	}
+	scope := playbackTrackScope(req.Client.ClientID, req.Title, brokerSectionFor(func(core.MediaType) (int, bool) { return 0, false }))
+	rules, _, err := a.trackprefs.ScopedRules(ctx, req.User.ID, scope)
+	if err != nil {
+		return nil, err
+	}
+	viewer := *req.User
+	if len(rules.AudioLanguages) > 0 {
+		viewer.AudioLanguages = rules.AudioLanguages
+	}
+	if len(rules.SubtitleLanguages) > 0 {
+		viewer.SubtitleLanguages = rules.SubtitleLanguages
+	}
+	return &viewer, nil
+}
+
 func playbackTrackScope(deviceID string, title *core.Title, sectionFor func(core.MediaType) (int, bool)) trackprefs.Scope {
 	scope := trackprefs.Scope{Device: deviceID}
 	if title.ShowKey != 0 {

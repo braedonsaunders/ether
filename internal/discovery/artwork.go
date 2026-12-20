@@ -19,6 +19,7 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	}
 	cfg, _ := d.Overlays.Settings(ctx)
 	out.Enabled = cfg.Enabled
+	out.ReleaseFrame = cfg.Enabled && cfg.StatusFrame != nil && cfg.StatusFrame.Enabled
 	if cfg.Enabled && (t.Type != core.TypeEpisode || cfg.BadgesOnEpisodes()) && cfg.Localize && d.Localize != nil && lang != "" {
 		if localized := d.CachedLocalized(t, lang); localized != nil {
 			out.Title = localized
@@ -28,7 +29,7 @@ func (d *Features) SelectArtwork(ctx context.Context, viewer *core.User, t *core
 	versionLoaded := false
 	overlayVersion := func() string {
 		if !versionLoaded {
-			version = d.Overlays.Version(ctx, viewer, out.Title, lang)
+			version, out.ReleaseLabel = d.Overlays.VersionWithReleaseLabel(ctx, viewer, out.Title, lang)
 			versionLoaded = true
 		}
 		return version

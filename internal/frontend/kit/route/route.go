@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/braedonsaunders/ether/internal/conform"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 type Route = conform.Route
@@ -197,6 +198,7 @@ func (r *Router) serve(w http.ResponseWriter, req *http.Request, entries []regis
 		if middleware != nil {
 			h = middleware(e.route, h)
 		}
+		perftrace.Route(req, e.route.Method, e.route.Pattern)
 		h.ServeHTTP(w, req)
 		return true, methodMismatch
 	}

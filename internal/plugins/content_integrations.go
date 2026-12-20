@@ -157,9 +157,13 @@ func contentEnvironment(m Manifest, field string) (string, string) {
 	if !integrationFields(m)[field] {
 		return "", ""
 	}
-	replacer := strings.NewReplacer(".", "_DOT_", "-", "_DASH_")
-	name := "ETHER_PLUGIN_" + strings.ToUpper(replacer.Replace(m.ID)) + "_" + strings.ToUpper(replacer.Replace(field))
+	name := pluginEnvName(m.ID, field)
 	return name, os.Getenv(name)
+}
+
+func pluginEnvName(id, field string) string {
+	replacer := strings.NewReplacer(".", "_DOT_", "-", "_DASH_")
+	return "ETHER_PLUGIN_" + strings.ToUpper(replacer.Replace(id)) + "_" + strings.ToUpper(replacer.Replace(field))
 }
 
 func contentFieldValue(field map[string]any, raw string) any {
@@ -320,7 +324,7 @@ func (m *Manager) PrepareLibraryCatalogues(ctx context.Context, lib core.Library
 	if err != nil || !rec.Enabled {
 		return false, false
 	}
-	row, err := m.store.settings(ctx, rec.ID)
+	row, err := m.store.requestSettings(ctx, rec.ID)
 	if err != nil {
 		return false, false
 	}
@@ -361,7 +365,7 @@ func (m *Manager) ContentIntegrationStatuses(ctx context.Context, rec Record, lo
 	if len(integrations) == 0 {
 		return nil, nil
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, err
 	}

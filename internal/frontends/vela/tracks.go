@@ -244,6 +244,9 @@ func sourceTrack(track frontend.StreamInfo) object {
 	if track.Type == "audio" {
 		t["channels"] = track.Channels
 	}
+	if track.Type == "subtitle" && track.HearingImpaired != nil {
+		t["hearingImpaired"] = *track.HearingImpaired
+	}
 	return t
 }
 

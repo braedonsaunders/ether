@@ -14,5 +14,9 @@ func WithCacheTTL(d time.Duration) Option { return func(o *options) { o.cacheTTL
 
 // WithTestTransport lets offline tests stall a request inside the real flight.
 func WithTestTransport(rt http.RoundTripper) Option {
-	return func(o *options) { o.httpClient = &http.Client{Transport: rt} }
+	return func(o *options) {
+		client := *o.httpClient
+		client.Transport = rt
+		o.httpClient = &client
+	}
 }

@@ -143,12 +143,27 @@ func serveWithConstructor(ctx context.Context, opts Options, construct func(cont
 				finish = watch
 			}
 		}
+		cleanServiceStop := service.UseShutdownWatchdog(ctx)
+		a.shutdown = &shutdownProgress{
+			tracker:          front.tracker,
+			log:              a.log,
+			startBackupDrain: a.backups.BeginShutdown,
+			restarting: func() bool {
+				return errors.Is(a.runResult(), service.ErrRestartRequested)
+			},
+			terminate: func(restart bool) {
+				terminateShutdown(restart, service.WindowsService(), service.RestartProcess, cleanServiceStop, os.Exit)
+			},
+		}
 		err = a.Run(ctx)
 		// A cluster transition deliberately replaces this App within the same
 		// process. Close its watcher cleanly before starting the replacement.
-		_ = finish(err == nil || errors.Is(err, errClusterSetup) || errors.Is(err, service.ErrRestartRequested))
+		a.stopStep("notification watcher", startup.StopWork{Kind: "services"}, func() {
+			_ = finish(err == nil || errors.Is(err, errClusterSetup) || errors.Is(err, service.ErrRestartRequested))
+		})
 		portChanged := errors.Is(err, service.ErrRestartRequested) && a.cfg.Get().Server.Port != front.port
 		a.Close()
+		a.shutdown.finish()
 		if setup.move.opening() && ctx.Err() == nil {
 			if err := setup.moveStartupFailed(ctx, front, err); err != nil {
 				return err

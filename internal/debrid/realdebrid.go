@@ -108,7 +108,7 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 		return err
 	}
 	if status >= 200 && status < 300 {
-		if endpointClass(r) == "add" {
+		if endpointClass(r) == "add" && !keepSent(ctx) {
 			if err := p.pace.noteRDAddSuccess(ctx, r.slot.waitUntil); err != nil {
 				if d, ok := ctx.Value(diagnosticKey{}).(providerDiagnostic); ok {
 					d.log.Warn("reset Real-Debrid add decline history", "provider", cleanDiagnostic(d.provider, p.key), "err", err)
@@ -125,6 +125,10 @@ func (p *realDebrid) request(ctx context.Context, r apiRequest, out any) error {
 	var e rdError
 	_ = decodeJSON("real-debrid", body, &e)
 	if endpointClass(r) == "add" && (status == http.StatusUnavailableForLegalReasons || e.ErrorCode == 35) {
+		if keepSent(ctx) {
+			// Keep's own wait and mark; Play's add pacing row is untouched.
+			return errKeepRDDeclined
+		}
 		marked, started, until, err := p.pace.noteRDAddDecline(ctx, p.pace.rdClock(), r.hash, r.slot)
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrTransient, err)
@@ -777,7 +781,12 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		removed = req.cleanupAdded(ctx, reason, added, id, p.Remove)
 		return removed
 	}
+	ready := false
 	defer func() {
+		if added && !ready && acquireCancelled(ctx, err) {
+			err = req.finishCancelledTrial(ctx, err, id, true, cleanup)
+			return
+		}
 		if err != nil && added && !removed && pendingTorrent(err) == "" && !errors.Is(err, ErrBlockedHash) {
 			p.pace.writeAnswer(ctx, key, learnedAnswer{verdict: answerPending, torrentID: id}, p.opts.Now())
 		}
@@ -789,7 +798,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		}
 	}
 	if err != nil {
-		if added && !errors.Is(err, context.Canceled) {
+		if added && !errors.Is(err, context.Canceled) && !acquireCancelled(ctx, err) {
 			cleanup(reasonFailedTrial)
 		}
 		return nil, err
@@ -804,7 +813,9 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	switch info.Status {
 	case "waiting_files_selection":
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			cleanup(reasonFailedTrial)
+			if !acquireCancelled(ctx, err) {
+				cleanup(reasonFailedTrial)
+			}
 			return nil, err
 		}
 		selection := rdSelection(rdFiles(info), chosen)
@@ -818,14 +829,16 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
-			if !errors.Is(err, ErrBlockedFile) {
+			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err
 		}
 		for polls := 0; polls < p.opts.ReadyPolls; polls++ {
 			if info, err = p.info(ctx, id); err != nil {
-				cleanup(reasonFailedTrial)
+				if !acquireCancelled(ctx, err) {
+					cleanup(reasonFailedTrial)
+				}
 				return nil, err
 			}
 			if info.Status != "magnet_conversion" && info.Status != "waiting_files_selection" && info.Status != "queued" {
@@ -838,6 +851,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	switch info.Status {
 	case "downloaded":
+		ready = true
 	case "magnet_error", "error", "virus", "dead":
 		logProviderResponse(ctx, p.key, http.StatusOK, info.Status, "torrent ended in "+info.Status)
 		cleanup(reasonFailedTrial)

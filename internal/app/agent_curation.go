@@ -147,3 +147,12 @@ func (vs *appViewerService) GlobalViewerCatalogRules() ([]core.LibraryExclusion,
 	}
 	return admin.GlobalViewerCatalogRules(vs.a.catalog)
 }
+
+func (vs *appViewerService) SetDefaultVelaSkin(ctx context.Context, id int64, skin string) (string, error) {
+	var current struct {
+		DefaultVelaSkinID string `json:"defaultVelaSkinId"`
+	}
+	err := vs.a.curationRequest(ctx, http.MethodPut, viewerCurationPath(id, "default-vela-skin"),
+		tools.SettingMatch(ctx), map[string]string{"defaultVelaSkinId": skin}, &current)
+	return current.DefaultVelaSkinID, err
+}

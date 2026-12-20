@@ -66,13 +66,11 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		if req.Version == "" || b.deps.DB == nil || len(req.ResolvedRelease) > 512 {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
-		item, release, verr := h.lookupRow(ctx, frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}, req.Version)
-		if verr != nil {
-			return frontend.PlayPlan{}, verr
-		}
-		if item != req.Item || release != req.ResolvedRelease {
-			return frontend.PlayPlan{}, core.ErrNotFound
+		h := b.versionHandles(req.Protocol)
+		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
+		release := req.ResolvedRelease
+		if err := h.verifyResolvedVersion(ctx, scope, req.Item, req.Version, release); err != nil {
+			return frontend.PlayPlan{}, err
 		}
 		versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		chosen = &core.ReleaseVariant{ID: release, Auto: release == core.KindAutoVersionID}
@@ -80,9 +78,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		if req.Version == "" || b.deps.DB == nil {
 			return frontend.PlayPlan{}, core.ErrNotAvailable
 		}
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-		item, release, verr := h.resolveRecord(ctx, scope, req.Version)
+		item, release, verr := h.resolveItemVersion(ctx, scope, req.Item, req.Version, false)
 		if errors.Is(verr, core.ErrNotFound) {
 			if parent, _, lerr := h.lookupRow(ctx, scope, req.Version); lerr == nil && parent == req.Item {
 				return frontend.PlayPlan{}, core.ErrVersionUnavailable
@@ -96,9 +94,9 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 		}
 		versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 	} else if req.Version != "" && b.deps.DB != nil {
-		h := &versionHandles{db: b.deps.DB, broker: b, protocol: req.Protocol}
+		h := b.versionHandles(req.Protocol)
 		scope := frontend.VersionScope{Viewer: v, Device: req.Device, Protocol: req.Protocol, Caps: req.Caps}
-		if item, release, verr := h.resolveRecord(ctx, scope, req.Version); verr == nil && item == req.Item {
+		if item, release, verr := h.resolveItemVersion(ctx, scope, req.Item, req.Version, false); verr == nil && item == req.Item {
 			versionHandle, req.Version = normalizeVersionHandle(req.Version), release
 		}
 	}
@@ -251,7 +249,7 @@ func (b *Broker) planKind(ctx context.Context, req frontend.PlanRequest, v *core
 	if err := b.selectKindTracks(ctx, &req, v, in.Title, ps.Info); err != nil {
 		return frontend.PlayPlan{}, err
 	}
-	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx))
+	dec, originalChoice, err := b.admitWithClientCap(ps, &req, clientCap, b.startupAdmission(ctx, nil))
 	if err != nil {
 		if req.Protocol == "vela" && req.Intent.ExactVersion {
 			if refusal := versionIneligibility(err); refusal != nil {
@@ -303,7 +301,7 @@ func (b *Broker) withKindAudioDecision(ctx context.Context, req frontend.PlanReq
 				return core.Decision{}
 			}
 			ps := &core.PlaySession{Info: info, Resolution: res}
-			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(ctx))
+			dec, _, err := b.admitWithClientCap(ps, &candidate, clientCap, b.startupAdmission(ctx, nil))
 			if err != nil || (dec.Reason == "original_runtime" &&
 				!candidate.Intent.OriginalPlayback.SupportsAudio(info.Streams[0].Codec)) {
 				return core.Decision{}

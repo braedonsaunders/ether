@@ -603,16 +603,25 @@ func TestRetryScheduleDueOrderAndPerTypeModeFor(t *testing.T) {
 
 func queryPlanText(t testing.TB, x *fixture, sqlText string, args ...any) string {
 	t.Helper()
-	rows, err := x.s.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+sqlText, args...)
+	postgres := store.DialectOf(x.s.db) == store.Postgres
+	explain := "EXPLAIN QUERY PLAN "
+	if postgres {
+		explain = "EXPLAIN (COSTS OFF) "
+	}
+	rows, err := x.s.db.QueryContext(context.Background(), explain+sqlText, args...)
 	if err != nil {
-		t.Fatalf("EXPLAIN QUERY PLAN failed: %v\nSQL: %s", err, sqlText)
+		t.Fatalf("EXPLAIN failed: %v\nSQL: %s", err, sqlText)
 	}
 	defer rows.Close()
 	var lines []string
 	for rows.Next() {
 		var id, parent, notused int
 		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+		dest := []any{&id, &parent, &notused, &detail}
+		if postgres {
+			dest = []any{&detail}
+		}
+		if err := rows.Scan(dest...); err != nil {
 			t.Fatal(err)
 		}
 		lines = append(lines, detail)

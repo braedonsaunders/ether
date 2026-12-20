@@ -810,11 +810,11 @@ func (r *KindResolver) openExactPartSource(ctx context.Context, rec pluginitems.
 	km, err := r.openSingleSource(ctx, rec, lib, targetItem, effectivePart, src, true, result)
 	if err != nil {
 		if result.pendingFallback == nil && errors.Is(err, core.ErrPreparing) {
-			r.storeCandidates(fk, []core.PlayableSource{src})
+			r.storeBoundCandidates(ctx, targetItem, effectivePart, fk, []core.PlayableSource{src})
 		}
 		return nil, err
 	}
-	r.storeCandidates(fk, []core.PlayableSource{src})
+	r.storeBoundCandidates(ctx, targetItem, effectivePart, fk, []core.PlayableSource{src})
 	return km, nil
 }
 
@@ -1029,7 +1029,7 @@ func (r *KindResolver) KindVersions(ctx context.Context, viewer *core.Viewer, ke
 		}
 		entries = append(entries, entry{variant: variant, source: src, localPath: localPath})
 	}
-	if rejectedLocal {
+	if rejectedLocal && !core.LocalResponse(ctx) {
 		r.invalidateLocalCandidates(ctx, item.Ref, partIdx)
 	}
 	if len(entries) == 0 {
@@ -1731,6 +1731,9 @@ func (r *KindResolver) openPlayableItemByteSourceExcluding(ctx context.Context, 
 			return nil, 0, core.Release{}, err
 		}
 		duration := extractItemDuration(item, rec.Decl)
+		if winning.DurationSec > 0 && rec.PluginID == "ether.music" {
+			duration = time.Duration(winning.DurationSec * float64(time.Second))
+		}
 		if source, ok := unwrapKindMediaSource(bs).(*pluginAudiobookSource); ok && len(source.files) > 1 {
 			duration = 0 // The source is the first part. The item's duration describes the whole book.
 		}
@@ -2301,10 +2304,11 @@ func (r *KindResolver) resolveIndexerSearch(ctx context.Context, pluginID string
 
 	ceiling := r.streamCeilingDuration()
 	searchReq := core.SearchRequest{
-		Title:       query,
-		Category:    category,
-		CategoryKey: q.CategoryKey,
-		Lookup:      q.Lookup,
+		Title:         query,
+		Category:      category,
+		CategoryKey:   q.CategoryKey,
+		SourceLibrary: q.SourceLibrary,
+		Lookup:        q.Lookup,
 	}
 	opts := core.IndexerSearchOptions{
 		FirstResults:      q.FirstResults,
@@ -2657,7 +2661,7 @@ func (r *KindResolver) ResolveSources(ctx context.Context, pluginID string, q co
 			}
 			cand.FileIndex = nil
 			cand.Files = nil
-			return r.pluginReleaseFiles(ctx, cand)
+			return r.pluginReleaseFiles(withPluginReleaseConsumer(ctx, pluginID), cand)
 		}
 		// The listing answers for the whole release; any file choice the
 		// candidate already carries does not narrow it.
@@ -3152,10 +3156,10 @@ func (r *KindResolver) kindstreamDeps(ctx context.Context, rec pluginitems.KindR
 		HTTP:  r.http,
 		Cache: ns,
 		OpenRelease: func(octx context.Context, hint core.ReleaseHint) (core.MediaSource, error) {
-			return r.openReleaseWithCategory(octx, hint, defaultCategory)
+			return r.openReleaseWithCategory(withPluginReleaseConsumer(octx, rec.PluginID), hint, defaultCategory)
 		},
 		OpenReleaseSource: func(octx context.Context, src core.PlayableSource) (core.MediaSource, error) {
-			return r.openReleaseForSourcePart(octx, src, defaultMIME, defaultCategory, partIdx, secretFn)
+			return r.openReleaseForSourcePart(withPluginReleaseConsumer(octx, rec.PluginID), src, defaultMIME, defaultCategory, partIdx, secretFn)
 		},
 		DefaultReleaseMIME:   defaultMIME,
 		CandidateOpenTimeout: r.candidateOpenTimeout,
@@ -3846,6 +3850,17 @@ func (r *KindResolver) settleUncachedReleases(ctx context.Context, failures []ki
 		out.Err = fmt.Errorf("%w: %w", core.ErrDownloadRefused, out.Err)
 	}
 	return nil, core.PlayableSource{}, out, true
+}
+
+// Exact opens can refresh the memory cache without replacing the shared
+// candidate list. Publish their bindings before making them renderable.
+func (r *KindResolver) storeBoundCandidates(ctx context.Context, item core.KindItem, part *int, fk resolveFlightKey, sources []core.PlayableSource) {
+	if r.items != nil {
+		if err := r.items.PublishCandidateParts(ctx, candidateParts(item, part, sources)); err != nil {
+			return
+		}
+	}
+	r.storeCandidates(fk, sources)
 }
 
 func (r *KindResolver) storeCandidates(fk resolveFlightKey, sources []core.PlayableSource) {
@@ -4642,6 +4657,24 @@ func (r *KindResolver) stereoKindSource(pluginID string, src core.PlayableSource
 		}
 	}
 	return stereoKindSource(src, title)
+}
+
+func candidateParts(item core.KindItem, part *int, sources []core.PlayableSource) []pluginitems.CandidateParts {
+	releases := make([]string, 0, len(sources))
+	for _, src := range sources {
+		releases = append(releases, playableSourceRelease(src, item.Title).ID)
+	}
+	if part == nil {
+		return []pluginitems.CandidateParts{{Item: item.Key, Releases: releases}}
+	}
+	var result []pluginitems.CandidateParts
+	if index, playable := singlePartIndex(item); playable && index != nil && *index == *part {
+		result = append(result, pluginitems.CandidateParts{Item: item.Key, Releases: releases})
+	}
+	if key, ok := core.PluginPartKey(item.Key, *part); ok {
+		result = append(result, pluginitems.CandidateParts{Item: key, Releases: releases})
+	}
+	return result
 }
 
 func playableSourceRelease(src core.PlayableSource, defaultTitle string) core.Release {

@@ -19,8 +19,8 @@ import (
 // shows no picker. Rows here carry the owner's configured version menu
 // (Auto, then each configured slot), the same cheap projection Plex rows
 // already carry: no search, no resolve, no per-row offer check or write. A
-// slot's MediaSource Id is the id detail and PlaybackInfo would issue for it;
-// PlaybackInfo authorizes it for the played item (resolveSourceFor).
+// slot's MediaSource Id names the same selector as detail does.
+// PlaybackInfo authorizes the listed ID with its parent (resolveSourceFor).
 
 type listVersionScopeKey struct{}
 
@@ -140,6 +140,9 @@ func (i *instance) applyListedVersionCount(r *http.Request, viewer *frontend.Vie
 // listedVersionSources renders the configured slots after Auto when the
 // client requests the full source list.
 func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer, auto map[string]any, title frontend.Title) []any {
+	if r != nil {
+		r = r.WithContext(frontend.WithCachedTitleTracks(r.Context(), title.Key))
+	}
 	scope, versions := i.listedVersionSlots(r, viewer, title)
 	if auto == nil || len(versions) == 0 {
 		return nil
@@ -147,6 +150,7 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 	listed := i.host.VersionHandles.(frontend.ListedVersionHandles)
 	out := make([]any, 0, len(versions)-1)
 	usedLabels := map[string]bool{versions[0].Label: true}
+	compactLabels := make(map[string]bool, len(versions))
 	primary := versions[0]
 	if primary.Auto {
 		i.applyVersionMediaFacts(auto, ids.RatingKeyGUID(title.Key), primary.DisplayMedia(title.Runtime))
@@ -172,6 +176,9 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		} else {
 			label = editionSourceName(versionPickerCodec(v, label), v.MenuEdition)
 		}
+		if compactMediaBrowserVersion(v) {
+			label = versionPickerCodec(v, compactMediaBrowserName(v, scope.Device.Language, compactLabels))
+		}
 		if v.ID == frontend.MoreVersionsSelector {
 			label = quality.MoreVersionsLabel(scope.Device.Language)
 		}
@@ -189,6 +196,9 @@ func (i *instance) listedVersionSources(r *http.Request, viewer *frontend.Viewer
 		name := primary.Label
 		if primary.MenuEdition != "" {
 			name = editionSourceName(quality.VariantLabel(primary), primary.MenuEdition)
+		}
+		if compactMediaBrowserVersion(primary) {
+			name = compactMediaBrowserName(primary, scope.Device.Language, compactLabels)
 		}
 		auto["Name"] = name
 	}

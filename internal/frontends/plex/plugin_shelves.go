@@ -8,15 +8,16 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
 const (
-	pluginShelfMaxConcurrentReads    = 4
 	pluginShelfReadTimeout           = 12 * time.Second
 	pluginShelfFallbackAfter         = 3 * time.Second
 	pluginShelfLastGoodTTL           = time.Minute
@@ -59,11 +60,15 @@ func (c *pluginShelfSnapshots) store(key string, snapshot pluginShelfSnapshot) {
 }
 
 type pluginShelfRead struct {
-	done   chan struct{}
-	result frontend.PluginShelfRows
-	err    error
-	until  time.Time
-	checks responseexpiry.Checks
+	done     chan struct{}
+	cancel   context.CancelFunc
+	waiters  int
+	result   frontend.PluginShelfRows
+	err      error
+	until    time.Time
+	checks   responseexpiry.Checks
+	partial  bool
+	retained []frontend.Row
 }
 
 // Share only source rows. Each response still applies its own page size,
@@ -74,9 +79,13 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 		return frontend.PluginShelfRows{}, false, err
 	}
 	dev := plexDevice(pr)
-	scope := s.shelfScopeHash(pr, rev)
+	dev.ID = ""
+	dev.Language = rowtext.ContinueShelfLocale(dev.Language)
+	deviceClass := frontend.NewHubContext(s.now(), dev.Product, dev.Platform, dev.DeviceName).Device
 	hard, soft := s.homeStamps(ctx, pr, rev, "")
-	key := fmt.Sprintf("%s/%d/%q/%q/%d/%q/%s", scope, sec.ID, dev.ID, hard.authorization, hard.kindSync, soft, s.now().Local().Format("2006-01-02"))
+	// The library layout can curate Recently Added using the viewer's
+	// recommendation model. Its revision can move independently of watch state.
+	key := fmt.Sprintf("%d/%q/%q/%q/%d/%d/%q", sec.ID, deviceClass, dev.Language, hard.authorization, hard.kindSync, hard.recommendations, soft)
 	var snapshot pluginShelfSnapshot
 	if known {
 		s.pluginShelfLastGood.mu.Lock()
@@ -94,38 +103,48 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 	}
 	// Screen variants differ in paging and metadata. They can share the same
 	// complete plugin rows under the screen's viewer and publication stamp.
-	stable := !s.liveSessionOnClient(pr)
 	// A library visit must still reach the owner-open hook while the home
 	// screen is assembling the same section's rows.
 	ownerOpen := frontend.IsPluginLibraryOpen(ctx) && pr.User != nil && pr.User.IsOwner
-	if len(candidates) == 0 && s.getHost().PageFreshness != nil && stable && !ownerOpen && valid() {
+	if len(candidates) == 0 && s.getHost().PageFreshness != nil && !ownerOpen && valid() {
 		return useSnapshot(), false, nil
 	}
 	canFallback := slices.ContainsFunc(snapshot.rows, func(row frontend.Row) bool { return matchHubID(row.ID, candidates) }) && valid()
 	readKey := key
+	if !known {
+		// Without a source revision we can only establish a shared scope
+		// within this request. A device ID says nothing about source freshness.
+		readKey += fmt.Sprintf("/request:%p", pr)
+	}
 	if ownerOpen {
 		readKey += "/open"
 	}
 	read, err := s.startPluginShelfRead(ctx, readKey, func(work context.Context, read *pluginShelfRead) {
 		work, expiry, _ := responseexpiry.Fork(work)
+		var pending atomic.Bool
+		work = frontend.WithHomeWorkPending(work, func() { pending.Store(true) })
 		result, err := reader.PluginLibraryRows(s.exp().NoProviderWait(work), pr.User, dev, sec.IDString(), "")
 		if err == nil {
 			err = work.Err()
 		}
 		read.result, read.err = result, err
 		read.until, read.checks = expiry.Until(), expiry.Checks()
+		read.partial = pending.Load() || expiry.Partial()
+		if known && err == nil && !read.partial && !result.ScanTruncated {
+			read.retained = retainPluginShelfRows(result.Rows)
+		}
+	}, func(read *pluginShelfRead) {
 		if known {
 			switch {
-			case err == nil && !result.ScanTruncated && stable && !s.liveSessionOnClient(pr):
-				retained := retainPluginShelfRows(result.Rows)
-				if retained != nil {
+			case read.err == nil && !read.partial && !read.result.ScanTruncated:
+				if read.retained != nil {
 					s.pluginShelfLastGood.store(key, pluginShelfSnapshot{
-						rows: retained, expires: s.now().Add(pluginShelfLastGoodTTL), until: read.until, checks: read.checks,
+						rows: read.retained, expires: s.now().Add(pluginShelfLastGoodTTL), until: read.until, checks: read.checks,
 					})
 				} else {
 					s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
 				}
-			case err != nil && pluginShelfErrorStatus(err) != http.StatusServiceUnavailable:
+			case read.err != nil && pluginShelfErrorStatus(read.err) != http.StatusServiceUnavailable:
 				s.pluginShelfLastGood.store(key, pluginShelfSnapshot{})
 			}
 		}
@@ -136,6 +155,7 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 		}
 		return frontend.PluginShelfRows{}, false, err
 	}
+	defer s.releasePluginShelfRead(readKey, read)
 	var fallback <-chan time.Time
 	if canFallback {
 		timer := time.NewTimer(pluginShelfFallbackAfter)
@@ -158,7 +178,10 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 			if read.err == nil {
 				responseexpiry.Note(ctx, read.until)
 				responseexpiry.From(ctx).Depend(read.checks)
-				return read.result, false, nil
+				if read.partial {
+					frontend.ReportHomeWorkPending(ctx)
+				}
+				return read.result, read.partial, nil
 			}
 			if fallback != nil && valid() &&
 				pluginShelfErrorStatus(read.err) == http.StatusServiceUnavailable {
@@ -170,24 +193,23 @@ func (s *Server) readPluginShelfRows(ctx context.Context, pr *Request, sec Secti
 	}
 }
 
-// Join an existing read before checking capacity. Distinct keys fail fast
-// under load so disconnected callers cannot leave a queue of detached reads.
-func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func(context.Context, *pluginShelfRead)) (*pluginShelfRead, error) {
+// Share one bounded read for each key. Distinct libraries can read their
+// shelves independently.
+func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func(context.Context, *pluginShelfRead), publish func(*pluginShelfRead)) (*pluginShelfRead, error) {
 	s.pluginShelfReadsMu.Lock()
 	defer s.pluginShelfReadsMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	if s.pluginShelvesClosed {
-		return nil, frontend.ErrNotAvailable
+		return nil, context.Canceled
 	}
 	if read := s.pluginShelfReads[key]; read != nil {
+		read.waiters++
 		return read, nil
 	}
-	if len(s.pluginShelfReads) >= pluginShelfMaxConcurrentReads {
-		return nil, frontend.ErrNotAvailable
-	}
-	read := &pluginShelfRead{done: make(chan struct{})}
+	work, cancel := context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(ctx)), pluginShelfReadTimeout)
+	read := &pluginShelfRead{done: make(chan struct{}), cancel: cancel, waiters: 1}
 	if s.pluginShelfReads == nil {
 		s.pluginShelfReads = make(map[string]*pluginShelfRead)
 	}
@@ -195,21 +217,34 @@ func (s *Server) startPluginShelfRead(ctx context.Context, key string, load func
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		work, cancel := context.WithTimeout(frontend.DetachQueryStats(context.WithoutCancel(ctx)), pluginShelfReadTimeout)
 		defer cancel()
 		if s.ctx != nil {
 			stop := context.AfterFunc(s.ctx, cancel)
 			defer stop()
 		}
-		work = reqmemo.With(frontend.WithFreshRequestMemo(work))
-		load(work, read)
+		load(reqmemo.With(frontend.WithFreshRequestMemo(work)), read)
 
 		s.pluginShelfReadsMu.Lock()
-		delete(s.pluginShelfReads, key)
+		if s.pluginShelfReads[key] == read {
+			if work.Err() == nil {
+				publish(read)
+			}
+			delete(s.pluginShelfReads, key)
+		}
 		close(read.done)
 		s.pluginShelfReadsMu.Unlock()
 	}()
 	return read, nil
+}
+
+func (s *Server) releasePluginShelfRead(key string, read *pluginShelfRead) {
+	s.pluginShelfReadsMu.Lock()
+	defer s.pluginShelfReadsMu.Unlock()
+	read.waiters--
+	if read.waiters == 0 && s.pluginShelfReads[key] == read {
+		delete(s.pluginShelfReads, key)
+		read.cancel()
+	}
 }
 
 func retainPluginShelfRows(rows []frontend.Row) []frontend.Row {

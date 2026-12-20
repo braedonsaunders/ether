@@ -14,6 +14,35 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
+// ResumeHLSStart reuses a published seek opening and wakes its run if the
+// encoder was throttled before the client reached the first fragment.
+func (s *Session) ResumeHLSStart() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.cur
+	// SwapInput can change the encoder's source before playback publishes it.
+	if !s.followsHLSRequestsLocked() || s.closed || s.PlaybackStopped() || s.startupFailed || s.inputFailed ||
+		s.inputRecoveryPending || s.replacementInput || r == nil || r.finished || r.stopped ||
+		!s.segmentPublishedLocked(r.track, r.startSeg) {
+		return false
+	}
+	playhead := s.encoderPlayheadLocked()
+	if !r.paused {
+		// A canceled seek GET can leave the encoder running. Its published
+		// opening can also answer the retry without reopening the source.
+		return r.startSeg == playhead && r.startSeg != s.startupSegment
+	}
+	if r.startSeg < playhead {
+		return false
+	}
+	s.reqSeq++
+	s.movedBy = s.reqSeq
+	s.confirmPlayheadLocked(r.startSeg, s.reqSeq, true)
+	s.throttleLocked()
+	s.broadcastLocked()
+	return true
+}
+
 // WaitHLSHeaderRecovery lets the master route reuse the active encoder
 // instead of opening another source while its rendition is being replaced.
 func (s *Session) WaitHLSHeaderRecovery(ctx context.Context) (bool, error) {
@@ -31,6 +60,9 @@ func (s *Session) WaitHLSHeaderRecovery(ctx context.Context) (bool, error) {
 // with the session lock held, so publication cannot race another failed swap.
 func (s *Session) waitHLSHeaderRecoveryLocked(ctx context.Context) error {
 	for s.inputRecoveryPending {
+		if s.closed && !s.startupFailed && s.fixedVelaQuality() {
+			return errStartInterrupted
+		}
 		if s.closed || s.startupFailed {
 			return errInputExhausted
 		}
@@ -73,6 +105,10 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 		s.ServeManifest(w, r)
 		return nil
 	}
+	if !s.allowsFixedVelaTrack(0) {
+		s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+		return errStartInterrupted
+	}
 	started := time.Now()
 	s.TouchPlaylist()
 	if err := s.awaitLiveTarget(r.Context(), 0); err != nil {
@@ -96,6 +132,12 @@ func (s *Session) servePlaylist(w http.ResponseWriter, r *http.Request, growing 
 	}
 	if s.closed {
 		s.mu.Unlock()
+		if s.fixedVelaQuality() {
+			// The broker can resolve the same playlist URL against the
+			// replacement on the next request.
+			s.writeMediaStartError(w, "playlist", 0, InitSegment, errStartInterrupted)
+			return errStartInterrupted
+		}
 		http.Error(w, "session closed", http.StatusGone)
 		return nil
 	}

@@ -304,6 +304,11 @@ func (c *Catalog) movieDetailsToTitle(ctx context.Context, d *tmdb.MovieDetails)
 	t.Tagline = d.Tagline
 	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.ProductionCompany) > 0 {
+		brand := d.ProductionCompany[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	if d.Runtime > 0 {
 		t.Runtime = time.Duration(d.Runtime) * time.Minute
 	}
@@ -358,6 +363,11 @@ func (c *Catalog) tvDetailsToTitle(ctx context.Context, d *tmdb.TVDetails) core.
 	t.Tagline = d.Tagline
 	t.SummaryLanguage, t.TaglineLanguage = d.Translations.DescriptionLanguages(t.Summary, t.Tagline)
 	t.Status = d.Status
+	t.PosterBrand = &core.PosterBrand{}
+	if len(d.Networks) > 0 {
+		brand := d.Networks[0]
+		t.PosterBrand = posterBrand(brand.ID, brand.Name, brand.LogoPath)
+	}
 	t.LastAirDate = tmdb.ParseDate(d.LastAirDate)
 	if len(d.EpisodeRunTime) > 0 && d.EpisodeRunTime[0] > 0 {
 		t.Runtime = time.Duration(d.EpisodeRunTime[0]) * time.Minute

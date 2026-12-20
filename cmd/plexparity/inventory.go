@@ -40,6 +40,13 @@ func missingRoutes() []string {
 	paths = append(paths, "/downloadQueue/1", "/downloadQueue/1/items", "/downloadQueue/1/items/1", "/downloadQueue/1/item/1/decision", "/downloadQueue/1/item/1/media", "/transcode/sessions/1")
 	paths = append(paths, "/library/parts/1/indexes/sd", "/library/parts/1/indexes/sd/0", "/library/metadata/1/subtitles", "/library/streams/1", "/video/:/transcode/universal/subtitles")
 	paths = append(paths, "/livetv/sessions/1/0/dash/0/header", "/livetv/sessions/1/0/relay/0.ts", "/livetv/sessions/1/0/resource/1")
+	// These Plex client routes have no offline PMS
+	// capture. Match their concrete paths in the inventory audit.
+	paths = append(paths,
+		"/hubs/sections/1/manage",
+		"/library/sections/1/recommended",
+		"/tv.plex.providers.epg.xmltv:1/watchnow/categories/1/channels",
+	)
 	var missing []string
 	for _, route := range server.RouteInventory().Routes {
 		if route.Method != http.MethodGet || unprobedRoutes[route.Pattern] != "" {

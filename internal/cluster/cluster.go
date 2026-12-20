@@ -39,6 +39,8 @@ const (
 	// have been missed, so caches that rely on bus invalidations should drop
 	// everything.
 	TopicResync = "bus:resync"
+	// TopicDisconnected is delivered locally when the LISTEN connection drops.
+	TopicDisconnected = "bus:disconnected"
 )
 
 // MaxPayload is the largest event payload Publish accepts. PostgreSQL
@@ -93,6 +95,8 @@ type Caps struct {
 	// (onair.AssetFilesVersion); 0 means it reads asset bytes from the
 	// database only.
 	OnAirAssets int `json:"onairAssets,omitempty"`
+	// WebPlayers contains browser-facing launch URLs for locally mounted players.
+	WebPlayers map[string]string `json:"webPlayers,omitempty"`
 }
 
 // Node is one cluster member.

@@ -80,6 +80,19 @@ func IsUnattendedMedia(ctx context.Context) bool {
 	return ctx.Value(unattendedMediaKey{}) == true
 }
 
+type playbackUsenetCheckKey struct{}
+
+// WithPlaybackUsenetCheck shares one NNTP command slot across a check's
+// header inspection, health sample and repair work while playback is active.
+func WithPlaybackUsenetCheck(ctx context.Context) context.Context {
+	return context.WithValue(ctx, playbackUsenetCheckKey{}, make(chan struct{}, 1))
+}
+
+func PlaybackUsenetCheckSlot(ctx context.Context) chan struct{} {
+	slot, _ := ctx.Value(playbackUsenetCheckKey{}).(chan struct{})
+	return slot
+}
+
 func SpendBackground(ctx context.Context, resource, source string, amount int64) error {
 	if b, ok := ctx.Value(backgroundBudgetKey{}).(BackgroundBudget); ok {
 		if err := b(ctx, resource, source, amount); err != nil {
@@ -218,6 +231,9 @@ type ReleaseFeed struct {
 	Protocol   string      `json:"protocol"`
 	Supported  bool        `json:"supported"`
 	Reason     string      `json:"reason,omitempty"`
+	// LegacyGeneration is populated only when reading upgrade inputs.
+	LegacyGeneration      string `json:"-"`
+	FirstResultGeneration string `json:"-"`
 	// DailyLimit is the indexer's own cap. Zero means unspecified or unlimited.
 	DailyLimit          int  `json:"dailyLimit,omitempty"`
 	UnlimitedDailyLimit bool `json:"unlimitedDailyLimit,omitempty"`
@@ -254,6 +270,9 @@ func MeteredUsenetBody(ctx context.Context) bool { return ctx.Value(meteredUsene
 // belongs to the engine, without tying that worker to one waiter's cancellation.
 // A quota-bearing budget (WithQuotaBudget) stays one.
 func InheritBackground(dst, src context.Context) context.Context {
+	if slot := PlaybackUsenetCheckSlot(src); slot != nil {
+		dst = context.WithValue(dst, playbackUsenetCheckKey{}, slot)
+	}
 	if IsUnattendedMedia(src) {
 		dst = WithUnattendedMedia(dst)
 	}

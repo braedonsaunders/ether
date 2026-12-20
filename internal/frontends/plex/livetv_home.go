@@ -9,11 +9,11 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-func (s *Server) liveHomeRows(r *http.Request, limit int) []model.Hub {
+func (s *Server) liveHomeRows(r *http.Request, limit int) ([]model.Hub, error) {
 	var out []model.Hub
 	pr := FromContext(r.Context())
 	if !s.liveTVEnabled() {
-		return nil
+		return nil, nil
 	}
 	if source, ok := s.svc().liveTV.(frontend.LiveHomeShelves); ok {
 		var kinds []string
@@ -27,15 +27,16 @@ func (s *Server) liveHomeRows(r *http.Request, limit int) []model.Hub {
 		if len(kinds) > 0 {
 			rows, err = source.LiveHomeShelves(r.Context(), pr.User, s.now(), min(max(limit, 1), 24), kinds...)
 		}
-		if err == nil {
-			for _, kind := range kinds {
-				row := rows[kind]
-				if len(row.Channels) == 0 {
-					continue
-				}
-				if shelf := s.liveHomeShelf(r, kind, row); shelf.Size > 0 {
-					out = append(out, shelf)
-				}
+		if err != nil {
+			return nil, err
+		}
+		for _, kind := range kinds {
+			row := rows[kind]
+			if len(row.Channels) == 0 {
+				continue
+			}
+			if shelf := s.liveHomeShelf(r, kind, row); shelf.Size > 0 {
+				out = append(out, shelf)
 			}
 		}
 	}
@@ -43,7 +44,7 @@ func (s *Server) liveHomeRows(r *http.Request, limit int) []model.Hub {
 	if legacy, _ := s.liveTVHubProjection(r); legacy != nil {
 		out = append(out, *legacy)
 	}
-	return out
+	return out, nil
 }
 
 func (s *Server) liveHomeRowEnabled(r *http.Request, id string) bool {

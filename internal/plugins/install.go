@@ -34,8 +34,10 @@ type Source struct {
 	Kind string // url|github|pkg|studio|catalogue
 	URL  string
 	// ID and Version select an entry from the signed catalogue (kind "catalogue").
-	ID      string
-	Version string
+	ID              string
+	Version         string
+	MarketplaceID   string
+	catalogueUpdate bool
 	// SHA256 is the expected lowercase hex SHA-256 of the downloaded artifact.
 	SHA256   string
 	reviewed *CatalogueArtifact
@@ -159,6 +161,15 @@ func verifyArtifactDigest(data []byte, wantHex string) error {
 	return nil
 }
 
+func resolveMarketplace(ctx context.Context, cat Catalogue, id, version, marketplaceID string, update bool) (CatalogueArtifact, error) {
+	if multi, ok := cat.(interface {
+		ResolveMarketplace(context.Context, string, string, string, bool) (CatalogueArtifact, error)
+	}); ok {
+		return multi.ResolveMarketplace(ctx, id, version, marketplaceID, update)
+	}
+	return cat.Resolve(ctx, id, version)
+}
+
 func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Source, error) {
 	if src.Kind != "catalogue" {
 		return src, nil
@@ -171,7 +182,7 @@ func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Sourc
 		if key == "" {
 			key = src.URL
 		}
-		art, err := cat.Resolve(ctx, key, src.Version)
+		art, err := resolveMarketplace(ctx, cat, key, src.Version, src.MarketplaceID, src.catalogueUpdate)
 		if err != nil {
 			return src, err
 		}
@@ -179,6 +190,7 @@ func (m *Manager) resolveCatalogueSource(ctx context.Context, src Source) (Sourc
 			return src, err
 		}
 		src.ID = art.ID
+		src.MarketplaceID = art.MarketplaceID
 		src.Version = art.Version
 		src.URL = art.URL
 		src.SHA256 = art.SHA256
@@ -642,6 +654,12 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 	if err != nil {
 		return nil, err
 	}
+	if src.Kind == "catalogue" && man.MarketplaceAdult() && !src.catalogueUpdate {
+		if cat, ok := m.getCatalogue().(interface{ ShowAdultContent() bool }); ok && !cat.ShowAdultContent() {
+			return nil, ErrNotFound
+		}
+	}
+
 	if man.IsStremioOnly() && src.URL != "" {
 		// One record per configured add-on: the same add-on installed with
 		// two configurations (two debrid accounts) is two records, and the
@@ -717,11 +735,11 @@ func (m *Manager) PreviewInstall(ctx context.Context, src Source) (*Preview, err
 		p.AddedPermissions = m.permissionDiff(cur.Manifest, man)
 	}
 	review, err := json.Marshal(struct {
-		Package, Kind, URL                    string
+		Package, Kind, URL, MarketplaceID     string
 		Permissions, LocalHosts, PendingHosts []string
 		AddedPermissions                      []string
 		LAN, Verified                         bool
-	}{p.PackageDigest(), src.Kind, src.URL, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
+	}{p.PackageDigest(), src.Kind, src.URL, src.MarketplaceID, p.PermissionLines, p.LocalHosts, p.PendingOperatorHosts,
 		p.AddedPermissions, src.LAN, p.Verified})
 	if err != nil {
 		return nil, err
@@ -820,7 +838,7 @@ func (m *Manager) checkCatalogueVersion(ctx context.Context, man Manifest) error
 	if cat == nil {
 		return nil
 	}
-	art, err := cat.Resolve(ctx, man.ID, man.Version)
+	art, err := resolveMarketplace(ctx, cat, man.ID, man.Version, "", true)
 	if err == nil {
 		return CheckMinEther(art.MinEther)
 	}
@@ -844,6 +862,11 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		m.previewMu.Unlock()
 	}
 	man := p.Manifest
+	if p.source.Kind == "catalogue" && man.MarketplaceAdult() && !p.source.catalogueUpdate {
+		if cat, ok := m.getCatalogue().(interface{ ShowAdultContent() bool }); ok && !cat.ShowAdultContent() {
+			return Record{}, ErrNotFound
+		}
+	}
 	if err := CheckMinEther(man.MinEther); err != nil {
 		return Record{}, err
 	}
@@ -852,7 +875,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	if p.source.Kind == "catalogue" {
 		if cat := m.getCatalogue(); cat != nil {
-			current, err := cat.Resolve(ctx, man.ID, man.Version)
+			current, err := resolveMarketplace(ctx, cat, man.ID, man.Version, p.source.MarketplaceID, p.source.catalogueUpdate)
 			if err != nil {
 				return Record{}, err
 			}
@@ -878,6 +901,9 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 		return Record{}, curErr
 	}
 	existing := curErr == nil
+	if existing && p.source.Kind == "catalogue" && cur.MarketplaceID != "" && cur.MarketplaceID != p.source.MarketplaceID {
+		return Record{}, ErrNotFound
+	}
 	if opts.fileUpdateDigest != "" {
 		if !existing {
 			return Record{}, ErrNotFound
@@ -940,7 +966,7 @@ func (m *Manager) Install(ctx context.Context, p *Preview, opts InstallOptions) 
 	}
 	r := Record{
 		ID: man.ID, Name: man.Name, Version: man.Version, Manifest: man, ManifestRaw: p.manifestRaw,
-		SourceKind: sourceKindOf(p.source), SourceURL: p.source.URL, Enabled: true,
+		SourceKind: sourceKindOf(p.source), SourceURL: p.source.URL, MarketplaceID: p.source.MarketplaceID, Enabled: true,
 		Verified: p.source.Verified, AutoUpdate: opts.AutoUpdate, Shadow: opts.Shadow, ReplaceLibraries: replaceLibraries,
 	}
 	if man.Ether != nil {
@@ -1159,7 +1185,7 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 		if cat == nil {
 			return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 		}
-		if _, err := cat.Resolve(ctx, id, ""); err != nil {
+		if _, err := resolveMarketplace(ctx, cat, id, "", "", true); err != nil {
 			if errors.Is(err, ErrNotFound) {
 				return nil, false, fmt.Errorf("plugins: %s: %w", id, ErrNoUpdateSource)
 			}
@@ -1171,6 +1197,8 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 	src := Source{Kind: sourceKind, URL: r.SourceURL, LAN: g.LAN, Verified: r.Verified}
 	if sourceKind == "catalogue" {
 		src.ID = r.ID
+		src.MarketplaceID = r.MarketplaceID
+		src.catalogueUpdate = true
 	}
 	p, err := m.PreviewInstall(ctx, src)
 	if err != nil {
@@ -1207,8 +1235,8 @@ func (m *Manager) checkUpdate(ctx context.Context, r Record) (*Preview, bool, er
 		return nil, false, err
 	}
 	res, err := m.store.db.ExecContext(ctx, `
-UPDATE plugins_installed SET update_version = ?, update_manifest = ?, update_files = ?
-WHERE id = ? AND manifest = ?`, p.Manifest.Version, string(p.manifestRaw), string(filesRaw), id, string(r.ManifestRaw))
+UPDATE plugins_installed SET update_version = ?, update_manifest = ?, update_files = ?, update_marketplace_id = ?
+WHERE id = ? AND package_revision = ?`, p.Manifest.Version, string(p.manifestRaw), string(filesRaw), p.source.MarketplaceID, id, r.packageRevision)
 	if err != nil {
 		return nil, false, err
 	}
@@ -1248,6 +1276,7 @@ func (m *Manager) UpdateFromPackage(ctx context.Context, id string, pkg []byte, 
 			return Record{}, packageIDMismatch()
 		}
 		src.Kind, src.ID, src.Version = "catalogue", id, man.Version
+		src.MarketplaceID, src.catalogueUpdate = cur.MarketplaceID, true
 	}
 	p, err := m.PreviewInstall(ctx, src)
 	if err != nil {
@@ -1284,7 +1313,7 @@ func (m *Manager) applyUpdate(ctx context.Context, id string, opts InstallOption
 	opts.AutoUpdate, opts.Shadow = r.AutoUpdate, r.Shadow
 	if r.SourceKind == "catalogue" || (r.SourceKind != "studio" && r.SourceURL == "") {
 		g, _ := m.store.grants(ctx, id)
-		p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: r.UpdateVersion, LAN: g.LAN})
+		p, err := m.PreviewInstall(ctx, Source{Kind: "catalogue", ID: id, Version: r.UpdateVersion, LAN: g.LAN, MarketplaceID: r.updateMarketplaceID, catalogueUpdate: true})
 		if err != nil {
 			return Record{}, err
 		}
@@ -1344,7 +1373,7 @@ func (m *Manager) Rollback(ctx context.Context, id string) (Record, error) {
 		r.Kind = string(man.Ether.Kind)
 	}
 	r.PrevVersion = ""
-	r.UpdateVersion, r.updateManifest, r.updateFiles = "", "", ""
+	r.UpdateVersion, r.updateManifest, r.updateFiles, r.updateMarketplaceID = "", "", "", ""
 	resolved, err := resolvePackage(man, r.SourceKind, packageFiles(files))
 	if err != nil {
 		return Record{}, err
@@ -1372,11 +1401,11 @@ const savedSecret = "Saved"
 
 // SettingsSchema returns the resolved settings schema for a plugin.
 func (m *Manager) SettingsSchema(ctx context.Context, id string) (json.RawMessage, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, err
 	}
@@ -1397,11 +1426,11 @@ func firstString(m map[string]any, keys ...string) (string, bool) {
 
 // GetSettings returns settings with secrets replaced by "Saved".
 func (m *Manager) GetSettings(ctx context.Context, id string) (map[string]any, json.RawMessage, error) {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, nil, err
 	}
-	row, err := m.ownerSettings(ctx, rec)
+	row, err := m.requestOwnerSettings(ctx, rec)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1420,11 +1449,11 @@ func (m *Manager) mergedSettings(ctx context.Context, id string) (map[string]any
 	if m.settingsQuarantined(id) {
 		return nil, ErrDisabled
 	}
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	row, err := m.store.settings(ctx, id)
+	row, err := m.store.requestSettings(ctx, id)
 	if err != nil {
 		return nil, err
 	}
@@ -1685,7 +1714,7 @@ func (m *Manager) stremioProbe(ctx context.Context, id string) error {
 }
 
 func (m *Manager) stremioOnly(ctx context.Context, id string) bool {
-	rec, err := m.store.record(ctx, id)
+	rec, err := m.store.cachedRecord(ctx, id)
 	return err == nil && rec.Manifest.IsStremioOnly()
 }
 
@@ -1732,7 +1761,7 @@ func (m *Manager) Options(ctx context.Context, id, field string, query ...map[st
 // A failing call feeds the failure policy through Call already; a plugin
 // reporting attention or error is recorded without counting as a crash.
 func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
-	if rec, err := m.store.record(ctx, id); err == nil && m.requireRuntimeAllowed(rec.Manifest) != nil {
+	if rec, err := m.store.cachedRecord(ctx, id); err == nil && m.requireRuntimeAllowed(rec.Manifest) != nil {
 		return m.HealthOf(ctx, id)
 	}
 	if m.settingsQuarantined(id) {
@@ -1744,7 +1773,7 @@ func (m *Manager) CheckHealth(ctx context.Context, id string) (Health, error) {
 		}
 		return m.store.health(ctx, id)
 	}
-	if rec, err := m.store.record(ctx, id); err == nil && m.sidecarWaiting(rec) {
+	if rec, err := m.store.cachedRecord(ctx, id); err == nil && m.sidecarWaiting(rec) {
 		h, herr := m.store.health(ctx, id)
 		if herr != nil {
 			return Health{}, herr

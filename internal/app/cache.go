@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -36,6 +37,10 @@ func (a *App) cacheNodeID() string {
 // the cache opens, so the wizard does not ask for a restart to use it.
 func (a *App) adoptMountedCache(cfg config.Config) config.Config {
 	if !a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) || !admin.ShouldAdoptCacheVolume(cfg.SetupComplete, cfg.Cache.Storage, cfg.Cache.Dir, a.opts.DataDir, admin.CacheVolumeMounted()) {
+		return cfg
+	}
+	// Setup can still be incomplete on a server that has cached playback.
+	if !segcache.LocalDataEmpty(filepath.Join(a.opts.DataDir, "cache")) {
 		return cfg
 	}
 	if err := a.cfg.Update(func(c *config.Config) error {
@@ -84,6 +89,7 @@ func (a *App) cacheHandler() http.Handler {
 			return
 		}
 		result := a.evictCachedRelease(r.Context(), "", clearAllCache, protection.ids)
+		a.invalidateCacheSnapshots()
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"freedBytes": result.freed, "complete": result.complete(), "retainedLayers": result.retained,
@@ -107,6 +113,7 @@ func (a *App) cacheHandler() http.Handler {
 			return
 		}
 		freed, err := a.mediaFiles.EvictFile(body.LibraryKey, body.Ref)
+		a.invalidateCacheSnapshots()
 		switch {
 		case errors.Is(err, blobcache.ErrNotFound):
 			http.NotFound(w, r)
@@ -137,116 +144,7 @@ func (a *App) cacheHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		used, budget := a.cache.Usage()
-		releases := a.cache.Releases()
-		preload := a.cachefill.Status()
-
-		preloadKeys := make(map[string]core.RatingKey, len(preload.Items))
-		for _, it := range preload.Items {
-			if it.ReleaseID != "" && it.Key != 0 {
-				preloadKeys[it.ReleaseID] = it.Key
-			}
-		}
-
-		live := map[string]*core.PlaySession{}
-		for _, session := range a.playback.Sessions() {
-			if session.Resolution == nil || session.Resolution.Release.ID == "" {
-				continue
-			}
-			live[session.Resolution.Release.ID] = session
-		}
-
-		for i := range releases {
-			reason := releases[i].Reason
-			if reason == nil {
-				continue
-			}
-			id := releases[i].ReleaseID
-			if session, ok := live[id]; ok {
-				switch session.ViewerState {
-				case "playing", "paused":
-					reason.AddCause(core.CacheCause{Code: session.ViewerState, FirstSeen: session.StartedAt})
-				}
-				if reason.Origin == "" && session.Origin != "" {
-					reason.Origin = session.Origin
-				}
-				if session.Resolution != nil {
-					if reason.RatingKey == 0 && session.Resolution.Title != 0 {
-						reason.RatingKey = session.Resolution.Title
-					}
-					if reason.Indexer == "" && session.Resolution.Release.Indexer != "" {
-						reason.Indexer = session.Resolution.Release.Indexer
-					}
-					if reason.Source == "" && session.Resolution.Release.Name != "" {
-						reason.Source = session.Resolution.Release.Name
-					}
-					if reason.Info == nil && hasReleaseInfo(session.Resolution.Release.Info) {
-						info := session.Resolution.Release.Info
-						reason.Info = &info
-					}
-				}
-			}
-			if reason.RatingKey == 0 {
-				if key, ok := preloadKeys[id]; ok {
-					reason.RatingKey = key
-				}
-			}
-			if a.resolver != nil {
-				if rel, titleKey, ok := a.resolver.LookupReleaseMeta(id); ok {
-					if reason.RatingKey == 0 && titleKey != 0 {
-						reason.RatingKey = titleKey
-					}
-					if reason.Indexer == "" && rel.Indexer != "" {
-						reason.Indexer = rel.Indexer
-					}
-					if reason.Source == "" && rel.Name != "" {
-						reason.Source = rel.Name
-					}
-					if reason.Origin == "" {
-						reason.Origin = rel.DeliveryOrigin()
-					}
-					if reason.Info == nil && hasReleaseInfo(rel.Info) {
-						info := rel.Info
-						reason.Info = &info
-					}
-				}
-			}
-		}
-		protected := a.protectedReleases()
-		var pinnedBytes int64
-		for _, item := range releases {
-			if len(item.Pins) > 0 || protected[item.ReleaseID] {
-				pinnedBytes += item.Bytes
-			}
-		}
-		if a.mediaFiles != nil {
-			pinnedBytes += a.mediaFiles.ProtectedBytes()
-		}
-		var files []map[string]any
-		if r.URL.Query().Get("files") == "1" && a.mediaFiles != nil {
-			names := map[string]string{}
-			if a.libraries != nil {
-				libs, _ := a.libraries.List(r.Context())
-				for _, lib := range libs {
-					names[lib.Key] = lib.Name
-				}
-			}
-			for _, f := range a.mediaFiles.Files() {
-				library := names[f.LibraryKey]
-				if library == "" {
-					library = f.LibraryKey
-				}
-				name, _, _ := strings.Cut(f.Name, "?")
-				name, _, _ = strings.Cut(name, "#")
-				name = path.Base(strings.ReplaceAll(name, "\\", "/"))
-				if name == "." || name == "/" || name == "" {
-					name = string(f.Ref)
-				}
-				files = append(files, map[string]any{"libraryKey": f.LibraryKey, "library": library, "ref": f.Ref, "name": name, "size": f.Size, "lastOpen": f.LastOpen, "inUse": f.InUse, "retained": f.Retained})
-			}
-		}
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"files": files, "policy": admin.RedactCache(a.runningCacheConfig()), "shared": a.cache.Shared(), "clustered": a.clustered(), "storageError": a.cache.StorageError(), "restartRequired": a.cacheRestartRequired(), "used": used, "budget": budget, "memory": a.memoryCache.Stats(), "directory": a.cache.Directory(), "protectedBytes": pinnedBytes, "releases": releases, "metrics": a.cache.Metrics(), "prefetch": a.prefetch.Stats(), "preload": preload})
+		a.serveCacheSnapshot(w, r, r.URL.Query().Get("files") == "1")
 	})
 	mux.HandleFunc("POST /warm", func(w http.ResponseWriter, r *http.Request) {
 		if !a.cfg.OperatorPolicy().AdmitHTTP(w, operatorpolicy.PersistentCache) {
@@ -262,6 +160,7 @@ func (a *App) cacheHandler() http.Handler {
 			return
 		}
 		a.prefetch.WarmNow()
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(http.StatusAccepted)
 	})
 	mux.HandleFunc("POST /pin", func(w http.ResponseWriter, r *http.Request) {
@@ -298,6 +197,7 @@ func (a *App) cacheHandler() http.Handler {
 		} else {
 			err = a.cache.Unpin(body.ReleaseID, "owner")
 		}
+		a.invalidateCacheSnapshots()
 		if err != nil {
 			http.Error(w, "Could not save pin", http.StatusInternalServerError)
 			return
@@ -319,7 +219,9 @@ func (a *App) cacheHandler() http.Handler {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
-		if err := a.cachefill.Pause(body.Paused); err != nil {
+		err := a.cachefill.Pause(body.Paused)
+		a.invalidateCacheSnapshots()
+		if err != nil {
 			http.Error(w, "Could not save preload pause", 500)
 			return
 		}
@@ -409,16 +311,19 @@ func (a *App) clearReleaseCache(w http.ResponseWriter, r *http.Request, block bo
 	policy := clearOneCache
 	if block {
 		if err := a.playback.RejectReleaseID(r.Context(), body.ReleaseID); err != nil {
+			a.invalidateCacheSnapshots()
 			http.Error(w, "Could not persist release rejection", 500)
 			return
 		}
 		if _, err := a.blockBadRelease(r.Context(), resolver.BlockRequest{ReleaseID: body.ReleaseID, Name: title}, "Cleared and blocked from Cache by owner"); err != nil {
+			a.invalidateCacheSnapshots()
 			http.Error(w, "Could not persist release block", 500)
 			return
 		}
 		policy = blockReleaseCache
 	}
 	result := a.evictCachedRelease(r.Context(), body.ReleaseID, policy, protection.ids)
+	a.invalidateCacheSnapshots()
 	message := clearMessage(block, a.cache.Shared(), result.complete())
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{

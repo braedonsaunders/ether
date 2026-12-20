@@ -40,6 +40,7 @@ type prioSem struct {
 	prefetchBodies map[*context.CancelCauseFunc]struct{}
 	onSaturated    func(active, maxConns, waiting int)
 	onPlaybackWait func(core.PlaybackRead, time.Duration, int, int, int)
+	onRelease      func()
 }
 
 type semWaiter struct {
@@ -242,6 +243,23 @@ func (s *prioSem) donePrefetchBody(cancel *context.CancelCauseFunc) {
 	s.mu.Unlock()
 }
 
+// startBackgroundCommand orders the start against live waiters. An admitted
+// STAT batch keeps its slot until the whole batch has finished.
+func (s *prioSem) startBackgroundCommand(cancel *context.CancelCauseFunc, statBatch bool) bool {
+	if cancel == nil {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.waiters[core.PriorityLive].Len() != 0 {
+		return false
+	}
+	if statBatch {
+		delete(s.prefetchBodies, cancel)
+	}
+	return true
+}
+
 // Acquire waits for a slot. It returns ctx.Err() if ctx ends first (no slot
 // is held in that case) and ErrPoolClosed if the semaphore is closed.
 func (s *prioSem) Acquire(ctx context.Context, prio core.Priority) error {
@@ -336,6 +354,9 @@ func (s *prioSem) Release(prio core.Priority) {
 	}
 	s.dispatchLocked()
 	s.mu.Unlock()
+	if s.onRelease != nil {
+		s.onRelease()
+	}
 }
 
 // dispatchLocked hands free slots to waiters, most urgent class first.

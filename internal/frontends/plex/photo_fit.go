@@ -2,6 +2,7 @@ package plex
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"image"
 	"image/jpeg"
@@ -19,6 +20,17 @@ func photoDimensions(r *http.Request) (int, int) {
 	width, _ := strconv.Atoi(photoQueryValue(q, "width"))
 	height, _ := strconv.Atoi(photoQueryValue(q, "height"))
 	return max(0, width), max(0, height)
+}
+
+// Match ordinary 2:3 portrait boxes. Requests with custom crops keep the
+// normal source rendition and final raster fit.
+func portraitPhotoCanvas(r *http.Request) context.Context {
+	width, height := photoDimensions(r)
+	if r.URL.Path == "/photo/:/transcode" && width >= 165 && width <= 2666 &&
+		(height == 0 || height == width*3/2 || height == (width*3+1)/2) {
+		return kitimages.WithPortraitCanvasWidth(r.Context(), width)
+	}
+	return r.Context()
 }
 
 type posterPhotoKey struct{}

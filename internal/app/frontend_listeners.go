@@ -37,6 +37,7 @@ type frontendListeners struct {
 	perf                 *perfObserver
 	databaseOutage       *startup.DatabaseOutage
 	catalogueAdmission   *semaphore.Weighted
+	prepareCatalogue     func(context.Context) (context.Context, error)
 	catalogueBulkReserve *semaphore.Weighted
 	sqliteReadGate       *store.CatalogueReadGate
 	sqliteBulkAdmission  *semaphore.Weighted
@@ -50,6 +51,7 @@ type frontendListeners struct {
 	failures             map[frontend.Protocol]string
 	discovery            *sharedDiscovery
 	discoveryEndpoint    func(context.Context, frontend.Protocol, netip.AddrPort) (string, error)
+	ephemeralPorts       bool
 }
 type runningFrontend struct {
 	unauthorized            *requestlog.UnauthorizedSummary
@@ -145,6 +147,9 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 		if spec.TLS {
 			err = errors.New("frontend TLS listener requires a certificate provider")
 			break
+		}
+		if m.ephemeralPorts {
+			spec.Address = "127.0.0.1:0"
 		}
 		var ln net.Listener
 		ln, err = listenFrontend(id, spec.Address)
@@ -243,13 +248,6 @@ func (m *frontendListeners) start(ctx context.Context, id frontend.Protocol) err
 	m.mu.Unlock()
 	if run.sharedDiscovery {
 		_ = m.discovery.add(id, discoveryEntry{responder: responder, endpoint: m.discoveryEndpoint})
-	}
-	if warm, ok := inst.(interface{ PreparePersonalHomes(context.Context) }); ok {
-		homeCtx := ctx
-		if smallCatalogueHost() {
-			homeCtx = frontend.WithSmallHostHomeRead(ctx)
-		}
-		warm.PreparePersonalHomes(homeCtx)
 	}
 	for i, srv := range run.servers {
 		ln := run.listeners[i]
@@ -577,6 +575,24 @@ func connectionURLs(address, prefix string, interfaces []net.Addr) []string {
 	return out
 }
 
+func withCatalogueRevision(next http.Handler, prepare func(context.Context) (context.Context, error)) http.Handler {
+	if prepare == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			next.ServeHTTP(w, r)
+			return
+		}
+		ctx, err := prepare(r.Context())
+		if err != nil {
+			http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+			return
+		}
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
 type frontendQueryContextKey struct{}
 
 // observe aggregates authentication failures per protocol and records recent
@@ -586,11 +602,12 @@ func (m *frontendListeners) observe(id frontend.Protocol, mountPrefix string, ne
 	if next == nil {
 		return nil
 	}
-	next = m.observeTraffic(id, mountPrefix, next, tracker)
+	next = m.observeTraffic(id, mountPrefix, withCatalogueRevision(next, m.prepareCatalogue), tracker)
 	observed := m.perf.wrap(string(id), catalogueDeadline(string(id), next, m.catalogueAdmission, m.sqliteBulkAdmission, m.sqliteBulkRender, m.sqliteReadGate, m.catalogueBulkReserve))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodGet || r.Method == http.MethodHead {
-			r = r.WithContext(context.WithValue(r.Context(), frontendQueryContextKey{}, true))
+			ctx := context.WithValue(r.Context(), frontendQueryContextKey{}, true)
+			r = r.WithContext(catalog.WithDetachedOrderPublication(ctx))
 		}
 		scoped, progressive := playbackDiscoveryRoute(id, r)
 		if id == "plex" && (scoped || strings.HasPrefix(r.URL.Path, "/library/metadata/") ||

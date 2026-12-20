@@ -33,8 +33,9 @@ type runSpec struct {
 	HealTimestamps      bool
 	CopyOrigin          bool // retain audio from the measured video presentation origin
 
-	qualityRejectedSpeed float64
-	toneMapQualityLift   bool
+	qualityRejectedSpeed  float64
+	toneMapQualityLift    bool
+	tryUnmeasuredSoftware bool
 
 	// CopyOriginLead is how long before its presentation the measured origin
 	// keyframe is decoded (PTS minus DTS).
@@ -546,6 +547,12 @@ func (s runSpec) copiesMP4DV8ToHLS() bool {
 	}
 	v := s.Info.Video()
 	return v != nil && v.Codec == "hevc" && v.DolbyVisionProfile == 8
+}
+
+func (s runSpec) keepsCopiedDV8() bool {
+	v := s.Info.Video()
+	return s.Decision.VideoCopy && !s.Decision.StripDolbyVision && v != nil &&
+		v.Codec == "hevc" && v.DolbyVision && v.DolbyVisionProfile == 8
 }
 
 // buildCodecArgs is the input, stream mapping and codec part of a run's
@@ -1621,10 +1628,11 @@ func hlsMuxArgs(s runSpec) []string {
 			// -dn excludes mapped data streams. Keep the segment writer
 			// from creating a new data track from copied video timecode.
 			options += ":write_tmcd=0"
-			if !s.Decision.StripDolbyVision {
-				// Write dvvC alongside the hvc1 base-layer configuration.
-				options += ":strict=unofficial"
-			}
+		}
+		if s.keepsCopiedDV8() {
+			// The child MOV muxer needs its own strictness option to write
+			// dvvC alongside hvcC, including when the source is Matroska.
+			options += ":strict=unofficial"
 		}
 		audioOnlyAAC := s.Info.Video() == nil && !s.Decision.AudioCopy && s.Decision.AudioCodec == "aac"
 		if audioOnlyAAC {

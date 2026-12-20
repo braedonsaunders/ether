@@ -37,9 +37,17 @@ func RangeResponseFrom(ctx context.Context) (RangeResponse, bool) {
 // only suppress provisional reads. Peer authentication is handled separately.
 const DeliveryHopHeader = "X-Ether-Delivery-Hop"
 
-// EncoderPacedHeader marks segment transfers whose body begins before the
-// encoder finishes producing the segment.
+// EncoderPacedHeader reports whether Ether limited the delivery rate of media.
 const EncoderPacedHeader = "X-Ether-Paced"
+
+// SetMediaPaced records the pacing of this transfer before its headers are sent.
+func SetMediaPaced(w http.ResponseWriter, paced bool) {
+	value := "0"
+	if paced {
+		value = "1"
+	}
+	w.Header().Set(EncoderPacedHeader, value)
+}
 
 type downloadRangeKey struct{}
 
@@ -51,6 +59,18 @@ func WithDownloadRange(ctx context.Context) context.Context {
 func DownloadRange(ctx context.Context) bool {
 	enabled, _ := ctx.Value(downloadRangeKey{}).(bool)
 	return enabled
+}
+
+type downloadEndKey struct{}
+
+// WithDownloadEnd marks the exclusive end of the authorized download body.
+func WithDownloadEnd(ctx context.Context, end int64) context.Context {
+	return context.WithValue(ctx, downloadEndKey{}, end)
+}
+
+func DownloadEnd(ctx context.Context) int64 {
+	end, _ := ctx.Value(downloadEndKey{}).(int64)
+	return end
 }
 
 type downloadSourceEndedKey struct{}

@@ -22,7 +22,7 @@ const retryAfter = "5"
 
 // Gate is the server's root handler for its whole life. Until Open it
 // serves only the startup status, the console shell and (while a start has
-// failed) the recovery API; everything else gets 503. After Open it passes
+// failed) the recovery API. Other requests get 503. After Open it passes
 // requests to the server, and Close stops doing so and waits for requests
 // in flight, so a restart drains before the server shuts down.
 type Gate struct {
@@ -69,17 +69,23 @@ func (g *Gate) Open(h http.Handler) {
 // stopping status) and waits until the requests in flight have finished or
 // ctx ends.
 func (g *Gate) Close(ctx context.Context) {
-	g.Tracker.Set(PhaseStopping)
-	sig := &idleSignal{ch: make(chan struct{})}
-	g.idle.Store(sig)
-	g.app.Store(nil)
-	if g.active.Load() == 0 {
-		return
-	}
 	select {
-	case <-sig.ch:
+	case <-g.BeginClose():
 	case <-ctx.Done():
 	}
+}
+
+// BeginClose stops admission and returns a signal for the in-flight requests.
+// Multiple gates can stop admission before any of them begins waiting.
+func (g *Gate) BeginClose() <-chan struct{} {
+	g.Tracker.Set(PhaseStopping)
+	sig := &idleSignal{ch: make(chan struct{})}
+	g.app.Store(nil)
+	g.idle.Store(sig)
+	if g.active.Load() == 0 {
+		sig.once.Do(func() { close(sig.ch) })
+	}
+	return sig.ch
 }
 
 // IsOpen reports whether the server is handling requests.
@@ -97,12 +103,13 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Counted before the handler is read, so Close never misses a request
 	// that is about to reach the server.
 	g.active.Add(1)
-	defer g.done()
 	outage := g.databaseOutage()
 	if app := g.app.Load(); app != nil && !outage.Down() {
+		defer g.done()
 		outage.Serve(*app, w, r)
 		return
 	}
+	g.done()
 	g.serveStarting(w, r)
 }
 

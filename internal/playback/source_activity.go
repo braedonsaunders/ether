@@ -40,7 +40,9 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	prevPausedAt := s.pausedAt
 	prevPos := s.viewerPosition
 	prevProgressAt := s.lastProgressAt
-	firstPos := s.viewerAt.IsZero() || s.viewerState != state
+	hasPrevPos := !s.viewerAt.IsZero()
+	firstPos := !hasPrevPos || s.viewerState != state
+	acted := core.ViewerReportIsAction(prevState, hasPrevPos, prevPos, state, position, false)
 	redirectGen := m.confirmRedirect(s, position, state, now)
 	if !s.caps.NoPlaybackTelemetry {
 		s.observeRedirectPictureLocked(now)
@@ -50,6 +52,10 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	s.viewerPosition = position
 	s.viewerAt = now
 	s.lastProgressAt = now
+	if acted {
+		s.lastActionAt = now
+		s.awayReleased = false
+	}
 	s.setViewerStateLocked(state, now)
 	if state == "paused" || state == "stopped" {
 		s.invalidateDirectRetryLocked()

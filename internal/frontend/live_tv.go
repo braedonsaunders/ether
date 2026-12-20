@@ -93,6 +93,11 @@ type LiveGuidePageQuery struct {
 	LiveGuideQuery
 	Offset   int
 	Snapshot string
+	// Seek permits a revision-bound continuation for provider guide windows.
+	// Other guide sources can still return an offset-based snapshot.
+	Seek         bool
+	AfterStart   time.Time
+	AfterChannel string
 	// CountOnly skips page enrichment while still returning Total and Snapshot.
 	CountOnly bool
 	// StopAtLimit allows a single page to return an observed count without a snapshot.
@@ -418,6 +423,12 @@ type LiveSearchResults struct {
 	Channels          []LiveTVChannel
 	Programmes        []LiveTVProgramme
 	ProgrammeChannels []LiveTVChannel
+}
+
+// LiveTVOnNowSampler supplies a bounded current-airing shelf while discovery
+// prepares its full category index.
+type LiveTVOnNowSampler interface {
+	SampleOnNow(context.Context, *User, time.Time, int) ([]LiveTVChannel, []LiveTVProgramme, error)
 }
 
 // LiveTVDiscoveryPolicy rechecks a bounded cached shelf against current viewer,

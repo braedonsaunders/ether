@@ -70,7 +70,7 @@ func (s *sourceOffers) issueLocal(ctx context.Context, scope frontend.VersionSco
 	writes := make(map[string]sourceOfferWrite, len(targets))
 	newOffers := 0
 	for _, target := range targets {
-		selector, expires, err := s.selector(ctx, tx, scope, target, allowed, true)
+		selector, expires, err := s.selectOffer(ctx, tx, scope, target, allowed, true)
 		if err != nil {
 			return nil, err
 		}

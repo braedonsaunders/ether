@@ -29,7 +29,7 @@ CREATE INDEX debrid_rd_add_pacing_expiry ON debrid_rd_add_pacing(expires_at);`)
 
 // Each account has one row with at most a minute of admissions, the add
 // wait after refusals and a bounded history of the releases it marked.
-// Admissions use the wall clock; waits and marks use rdClock.
+// Admissions use the pacer's clock; waits and marks use rdClock.
 //
 // Until identifies the wait seen by an in-flight add.
 // Older rows have no AllowPlay flag, so their holds still apply to all.
@@ -168,7 +168,12 @@ func (p *accountPacer) pacesRDAdds() bool {
 
 func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, background bool, slot *admission) (time.Time, error) {
 	if !add || !p.pacesRDAdds() {
-		return p.window(now, add, background), nil
+		return p.windowAt(now, add, background, slot), nil
+	}
+	if keepOwnPaced(ctx) {
+		// Keep's own window paced it; Play's add ledger does not count it.
+		// The account's decline wait still holds it.
+		return time.Time{}, p.keepRDWait(ctx, slot)
 	}
 
 	pace := p.rdAddPace(ctx, background)
@@ -213,7 +218,7 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 	var waitErr error
 	err := p.updateRDAdds(writeCtx, spacing, func(_ context.Context, _ *sql.Tx, state *rdAddState) (bool, error) {
 		// Recheck the clock after acquiring the shared lock.
-		now := time.Now()
+		now := p.clock()
 		corrected := state.boundWait(p.rdClock())
 		if corrected {
 			state.trimFuture(now, spacing)
@@ -238,6 +243,24 @@ func (p *accountPacer) reserveSlot(ctx context.Context, now time.Time, add, back
 		err = fmt.Errorf("%w: %w", core.ErrPreparing, err)
 	}
 	return next, err
+}
+
+// keepRDWait applies the account's decline wait to a Keep add paced by
+// Keep's own window. It only reads: nothing is reserved in Play's ledger
+// and its wait, rung and marks are left as they are. A state that cannot
+// be read sends nothing. The caller holds mu.
+func (p *accountPacer) keepRDWait(ctx context.Context, slot *admission) error {
+	state := p.rdAdds
+	if p.hasRDAddDB() {
+		p.mu.Unlock()
+		defer p.mu.Lock()
+		var err error
+		if state, err = p.readAddAdmission(ctx); err != nil {
+			return err
+		}
+	}
+	state.boundWait(p.rdClock()) // on this copy only
+	return p.checkRDWait(ctx, &state, slot)
 }
 
 func (p *accountPacer) readAddAdmission(ctx context.Context) (rdAddState, error) {
@@ -265,7 +288,7 @@ func (p *accountPacer) reservePendingAdd(ctx context.Context, pace rdPace, spaci
 	if err != nil {
 		return time.Time{}, err
 	}
-	now := time.Now()
+	now := p.clock()
 	state.boundWait(p.rdClock())
 	if err := p.checkRDWait(ctx, &state, slot); err != nil {
 		return time.Time{}, err

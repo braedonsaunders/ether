@@ -1,7 +1,9 @@
 package usenet
 
 import (
+	"cmp"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -18,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
+	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/logredact"
 )
 
@@ -35,6 +38,7 @@ type pool struct {
 	bodyClaimed          [numPriorities]int // workers holding a dequeued flight
 	bodyFlights          map[bodyKey]*bodyFlight
 	bodyAdmission        *prioSem
+	bodySpillClaims      atomic.Int32
 	raisedBodies         int           // registered raised flights, guarded by bodyMu
 	raisedChanged        chan struct{} // closed on completion or capacity changes
 	bodyBatches          atomic.Int64
@@ -52,6 +56,7 @@ type pool struct {
 	sem                  *prioSem
 	brk                  *breaker
 	statTrust            *statTrust
+	tlsSessions          tls.ClientSessionCache
 	// backboneName is the live backbone name (backbone.go). cfg.Backbone
 	// can be stale: a backbone-only edit reuses the pool.
 	backboneName atomic.Pointer[string]
@@ -86,10 +91,12 @@ type pool struct {
 	// override or the fetcher-wide value); negative disables the floor.
 	minIdle atomic.Int32
 
-	ctx    context.Context // cancelled by close; parent of background dials
-	cancel context.CancelFunc
-	stop   chan struct{}
-	wg     sync.WaitGroup
+	ctx         context.Context // cancelled by close; parent of background dials
+	cancel      context.CancelFunc
+	abortCtx    context.Context // cancelled only when aborting active BODY work
+	abortCancel context.CancelFunc
+	stop        chan struct{}
+	wg          sync.WaitGroup
 
 	bytes         atomic.Int64
 	articles      atomic.Int64
@@ -178,6 +185,7 @@ func newPool(key string, cfg config.UsenetProvider, o *Options, log *slog.Logger
 		sockets = new(socketBudget)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	abortCtx, abortCancel := context.WithCancel(context.Background())
 	p := &pool{
 		size:          size,
 		sockets:       sockets,
@@ -188,16 +196,23 @@ func newPool(key string, cfg config.UsenetProvider, o *Options, log *slog.Logger
 		cfg:           cfg,
 		o:             o,
 		addrs:         newAddrPlan(cfg.Host, cfg.Port, cfg.TLS),
-		log:           log,
+		log:           log.With("provider", providerLabel(cfg)),
 		sem:           newPrioSem(size, prefetchSlots(size, o.PrefetchFraction)),
 		brk:           newBreaker(o.BackoffMin, o.BackoffMax, o.FailThreshold, time.Now),
 		statTrust:     newStatTrust(time.Now),
 		idleWake:      make(chan struct{}),
 		ctx:           ctx,
 		cancel:        cancel,
+		abortCtx:      abortCtx,
+		abortCancel:   abortCancel,
 		stop:          make(chan struct{}),
 	}
+	if cfg.TLS {
+		// Pool generations isolate tickets across provider and dial settings.
+		p.tlsSessions = tls.NewLRUClientSessionCache(32)
+	}
 	p.sem.reserveLive = true
+	p.sem.onRelease = sockets.signalBodyCapacity
 	p.prefetchFraction = o.PrefetchFraction
 	p.brk.onChange = o.OnStateChange
 	p.brk.hasHealthy = func() bool { return p.establishedCount() > 0 }
@@ -237,17 +252,18 @@ func (p *pool) setGlobalMinIdle(global int) {
 }
 
 func providerLabel(cfg config.UsenetProvider) string {
-	if cfg.Name != "" {
-		return cfg.Name
-	}
-	if cfg.Host != "" {
-		return cfg.Host
-	}
-	return "Usenet provider"
+	return cmp.Or(cfg.Name, cfg.ID, "Usenet provider")
 }
 
 type dialAttempt struct {
 	tcp, tls, greeting, auth time.Duration
+}
+
+func (p *pool) bodyResponseWindow() time.Duration {
+	p.latMu.Lock()
+	defer p.latMu.Unlock()
+	// Clamp before multiplying so even a very large sample cannot overflow.
+	return 4 * min(max(time.Duration(p.firstByte.v), DefaultIdleReadTimeout/4), 10*time.Second/4)
 }
 
 func (p *pool) dialOptions(attempt *dialAttempt) DialOptions {
@@ -255,20 +271,24 @@ func (p *pool) dialOptions(attempt *dialAttempt) DialOptions {
 	if dial != nil {
 		dial = p.boundedDial(dial)
 	} else {
-		dial = p.addrs.dialContext
+		dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return egress.DialUsenet(ctx, network, addr, p.addrs.dialContext, p.boundedDial)
+		}
 	}
 	opts := DialOptions{
-		Host:            p.cfg.Host,
-		Port:            p.cfg.Port,
-		TLS:             p.cfg.TLS,
-		Username:        p.cfg.Username,
-		Password:        p.cfg.Password,
-		TLSConfig:       p.o.TLSConfig,
-		Timeout:         p.o.DialTimeout,
-		CommandTimeout:  p.o.CommandTimeout,
-		IdleReadTimeout: p.o.IdleReadTimeout,
-		DialContext:     dial,
-		BytesRead:       &p.bytes,
+		Host:               p.cfg.Host,
+		Port:               p.cfg.Port,
+		TLS:                p.cfg.TLS,
+		Username:           p.cfg.Username,
+		Password:           p.cfg.Password,
+		TLSConfig:          p.o.TLSConfig,
+		tlsSessions:        p.tlsSessions,
+		Timeout:            p.o.DialTimeout,
+		CommandTimeout:     p.o.CommandTimeout,
+		IdleReadTimeout:    p.o.IdleReadTimeout,
+		DialContext:        dial,
+		bodyResponseWindow: p.bodyResponseWindow,
+		BytesRead:          &p.bytes,
 		OnPhase: func(phase string, d time.Duration) {
 			switch phase {
 			case "tcp":
@@ -317,6 +337,10 @@ func (p *pool) dialWithDiagnostics(ctx context.Context, message string, probe bo
 	if err := p.waitSocket(ctx, policy, false); err != nil {
 		return nil, err
 	}
+	return p.dialHandshake(ctx, message, probe, policy)
+}
+
+func (p *pool) dialHandshake(ctx context.Context, message string, probe bool, policy socketDialPolicy) (*Conn, error) {
 	start := debuggate.Start(ctx, p.log)
 	var attempt *dialAttempt
 	if !start.IsZero() {
@@ -345,22 +369,35 @@ func (p *pool) noteBodyTransfer(c *Conn, wireBytes int64, d time.Duration) {
 // sockets too: those sockets are what failed. A credential lockout refuses
 // every socket.
 func (p *pool) get(ctx context.Context, prio core.Priority) (*Conn, error) {
-	return p.getFor(ctx, prio, false, nil)
+	return p.getFor(ctx, prio, nil, nil)
 }
 
-func (p *pool) getFor(ctx context.Context, prio core.Priority, body bool, yield *context.CancelCauseFunc) (_ *Conn, resultErr error) {
+func (p *pool) getFor(ctx context.Context, prio core.Priority, body *bodyFlight, yield *context.CancelCauseFunc) (_ *Conn, resultErr error) {
 	if prio == core.PriorityLive {
 		defer func() { p.reportThrottleImpact(ctx, resultErr) }()
 	}
 	if isStatBorrow(ctx) {
 		return p.borrowIdle(prio)
 	}
+	if yield == nil {
+		yield, _ = ctx.Value(commandYieldKey{}).(*context.CancelCauseFunc)
+	}
 	for try := 0; ; try++ {
 		if err := p.brk.idleAllowed(); err != nil {
 			return nil, err
 		}
 		waitStart := debuggate.Start(ctx, p.log)
+		var finishColdWait func()
+		if p.establishedCount() == 0 {
+			finishColdWait = core.BeginUsenetConnect(ctx)
+		}
 		err := p.sem.Acquire(ctx, prio)
+		if finishColdWait != nil {
+			finishColdWait()
+		}
+		if err == nil && body != nil {
+			body.hasSlot.Store(true)
+		}
 		if !waitStart.IsZero() {
 			if wait := time.Since(waitStart); wait >= 10*time.Millisecond {
 				p.log.Debug("usenet: pool acquire wait", "prio", prio, "wait", wait, "outcome", logredact.ErrorKind(err))
@@ -373,11 +410,11 @@ func (p *pool) getFor(ctx context.Context, prio core.Priority, body bool, yield 
 			p.sem.addPrefetchBody(yield)
 		}
 		var c *Conn
-		if err = ctx.Err(); err == nil && body {
+		if err = ctx.Err(); err == nil && body != nil {
 			err = p.bodyBackoff(prio)
 		}
 		if err == nil {
-			c, _, err = p.checkout(ctx)
+			c, _, err = p.checkout(ctx, prio)
 		}
 		if err == nil {
 			c.prefetchYield = yield
@@ -385,6 +422,9 @@ func (p *pool) getFor(ctx context.Context, prio core.Priority, body bool, yield 
 		}
 		if yield != nil {
 			p.sem.donePrefetchBody(yield)
+		}
+		if body != nil {
+			body.hasSlot.Store(false)
 		}
 		p.sem.Release(prio)
 		if !errors.Is(err, errAtLimit) || try >= 3 {
@@ -401,7 +441,7 @@ func (p *pool) getFor(ctx context.Context, prio core.Priority, body bool, yield 
 
 // checkout uses a slot already held by the caller. The slot remains the
 // caller's responsibility even if checkout fails.
-func (p *pool) checkout(ctx context.Context) (*Conn, bool, error) {
+func (p *pool) checkout(ctx context.Context, prio core.Priority) (*Conn, bool, error) {
 	for {
 		if err := p.brk.idleAllowed(); err != nil {
 			return nil, false, err
@@ -420,7 +460,7 @@ func (p *pool) checkout(ctx context.Context) (*Conn, bool, error) {
 		if probe != 0 && debuggate.Enabled(ctx, p.log) {
 			p.log.Debug("usenet: breaker admitting recovery probe")
 		}
-		c, err = p.dialConn(ctx, probe, false, true)
+		c, err = p.dialConn(ctx, probe, prio, false, true)
 		if errors.Is(err, errIdleAvailable) {
 			p.brk.releaseProbe(probe)
 			if err := ctxErr(ctx); err != nil {
@@ -524,7 +564,7 @@ func (p *pool) takeIdle() (*Conn, error) {
 // the circuit breaker's half-open recovery dial, which the breaker already
 // paced.
 func (p *pool) dialNew(ctx context.Context, probe uint64) (*Conn, error) {
-	return p.dialConn(ctx, probe, false, false)
+	return p.dialConn(ctx, probe, core.PriorityPrefetch, false, false)
 }
 
 // errIdleAvailable is returned to a checkout that was waiting for a pending
@@ -536,136 +576,36 @@ var errIdleAvailable = errors.New("usenet: idle connection available")
 // (including sockets still in teardown grace) or while dials are paused, and
 // never lowers the learned connection limit if the server refuses it.
 func (p *pool) dialHedge(ctx context.Context) (*Conn, error) {
-	return p.dialConn(ctx, 0, true, false)
+	return p.dialConn(ctx, 0, core.PriorityLive, true, false)
 }
 
-func (p *pool) dialConn(ctx context.Context, probe uint64, hedge, wakeIdle bool) (*Conn, error) {
-	// Only a pool whose last handshake failed waits here; cold dials start
-	// at once and in parallel. Speculative hedges never wait on a dial pause.
-	if probe == 0 && !hedge {
-		if err := p.paceDial(ctx); err != nil {
-			return nil, err
-		}
+func (p *pool) dialConn(ctx context.Context, probe uint64, prio core.Priority, hedge, wakeIdle bool) (*Conn, error) {
+	finishConnect := core.BeginUsenetConnect(ctx)
+	defer finishConnect()
+	widenGeneration, err := p.reserveDial(ctx, probe, prio, hedge, wakeIdle)
+	if err != nil {
+		return nil, err
 	}
-	p.mu.Lock()
-	if hedge {
-		p.limit.hedgeReserved--
-	}
-	if p.closed {
-		p.mu.Unlock()
-		return nil, ErrPoolClosed
-	}
-	// Slots acquired before a concurrent refusal may exceed the newly learned
-	// size. Count pending handshakes under the same lock as the ceiling so
-	// those old admissions cannot start another over-limit connection.
-	// Speculative hedges additionally account for sockets still tearing down
-	// on the server and bail out while any dial pause is active.
-	if hedge {
-		now := time.Now()
-		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
-			p.live+p.closingLocked(now) >= p.effectiveLocked() {
-			p.mu.Unlock()
-			return nil, errAtLimit
-		}
-	} else {
-		// Wait while recently dropped sockets are still closing so normal
-		// callers wake as soon as teardown completes instead of failing out of
-		// errAtLimit retries or over-dialing into a 502.
-		for !p.closed {
-			if wakeIdle && len(p.idle) > 0 {
-				p.mu.Unlock()
-				return nil, errIdleAvailable
-			}
-			if p.live+p.limit.closing < p.effectiveLocked() || p.limit.closing == 0 {
-				break
-			}
-			ch := p.limit.closeWake
-			if ch == nil {
-				ch = make(chan struct{})
-				p.limit.closeWake = ch
-			}
-			var idleCh <-chan struct{}
-			if wakeIdle {
-				idleCh = p.idleWake
-			}
-			p.mu.Unlock()
-			select {
-			case <-ch:
-			case <-idleCh:
-			case <-ctx.Done():
-				return nil, ctxErr(ctx)
-			case <-p.stop:
-				return nil, ErrPoolClosed
-			}
-			p.mu.Lock()
-		}
-		if p.closed {
-			p.mu.Unlock()
-			return nil, ErrPoolClosed
-		}
-		if p.live+p.limit.closing >= p.effectiveLocked() {
-			p.mu.Unlock()
-			return nil, errAtLimit
-		}
-	}
-	if p.limit.dialing == 0 {
-		p.limit.dialPeak = p.live
-	}
-	widenGeneration := p.limit.widenGeneration
-	p.live++
-	p.limit.dialing++
-	p.mu.Unlock()
 	// Re-check the breaker: another request may have tripped it while we
 	// waited for a slot.
 	if err := p.brk.allow(); err != nil {
 		p.releaseFailedDial()
 		return nil, err
 	}
-	c, err := p.dialWithDiagnostics(ctx, "usenet: connection dialed", probe != 0,
-		socketDialPolicy{hedge: hedge, wakeIdle: wakeIdle})
+	policy := socketDialPolicy{hedge: hedge, wakeIdle: wakeIdle}
+	if err := p.waitSocket(ctx, policy, false); err != nil {
+		ferr := p.accountDialFailure(ctx, err, probe, hedge, widenGeneration)
+		p.releaseFailedDial()
+		return nil, ferr
+	}
+	if probe == 0 && !hedge && wakeIdle {
+		return p.dialDetachable(ctx, widenGeneration, policy)
+	}
+	c, err := p.dialHandshake(ctx, "usenet: connection dialed", probe != 0, policy)
 	if err != nil {
 		// Keep this dial in the wave until its refusal is accounted for.
 		defer p.releaseFailedDial()
-		if refusal := p.recordAccountCooldown(err); refusal != nil {
-			return nil, refusal
-		}
-		switch {
-		case ctxErr(ctx) != nil:
-			return nil, ctxErr(ctx)
-		case socketAdmissionError(err):
-			return nil, err
-		case hedge && isTemporaryHedgeCapacityRefusal(err, p.establishedCount()):
-			// A speculative hedge hitting a temporary connection-capacity
-			// refusal must not shrink the pool's learned limit or trip its
-			// breaker, while real outages, IP locks, and stated limits keep
-			// their normal handling.
-			p.hedgeRefused()
-			return nil, atLimitError{err: err}
-		case errors.Is(err, ErrAuthFailed):
-			p.errs.Add(1)
-			d := p.brk.authFailureProbe(probe, err)
-			p.log.Error("usenet: provider rejected credentials; disabled until a login probe succeeds or its settings change", "outcome", logredact.ErrorKind(err), "retry_in", d)
-		case errors.Is(err, ErrServiceUnavailable) && !isDialOutageReply(err) &&
-			(!hedge || statedConnLimit(err) > 0 || isHedgeCapacityReply(err)) &&
-			p.refused(err, widenGeneration):
-			// The server is up and serving our other connections (the
-			// account is at its real connection limit, now learned), or it
-			// is still tearing down a socket we closed. Either way keep the
-			// provider in rotation.
-			p.brk.noteError(err)
-			return nil, atLimitError{err: err}
-		default:
-			p.errs.Add(1)
-			if !errors.Is(err, ErrServiceUnavailable) || errors.Is(err, ErrConnectionLimit) {
-				p.dialFailed()
-			}
-			if d := p.brk.connFailureProbe(probe, err); d > 0 {
-				p.log.Warn("usenet: connect failed; backing off", "outcome", logredact.ErrorKind(err), "backoff", d)
-			} else {
-				p.log.Warn("usenet: connect failed", "outcome", logredact.ErrorKind(err))
-			}
-		}
-		return nil, err
+		return nil, p.accountDialFailure(ctx, err, probe, hedge, widenGeneration)
 	}
 	p.dials.Add(1)
 	p.dialSucceeded()
@@ -673,10 +613,322 @@ func (p *pool) dialConn(ctx context.Context, probe uint64, hedge, wakeIdle bool)
 	return c, nil
 }
 
+func (p *pool) accountDialFailure(dialCtx context.Context, err error, probe uint64, hedge bool, widenGeneration uint64) error {
+	if refusal := p.recordAccountCooldown(err); refusal != nil {
+		return refusal
+	}
+	switch {
+	case ctxErr(dialCtx) != nil:
+		return ctxErr(dialCtx)
+	case socketAdmissionError(err):
+		return err
+	case hedge && isTemporaryHedgeCapacityRefusal(err, p.establishedCount()):
+		// A speculative hedge hitting a temporary connection-capacity
+		// refusal must not shrink the pool's learned limit or trip its
+		// breaker, while real outages, IP locks, and stated limits keep
+		// their normal handling.
+		p.hedgeRefused()
+		return atLimitError{err: err}
+	case errors.Is(err, ErrAuthFailed):
+		p.errs.Add(1)
+		d := p.brk.authFailureProbe(probe, err)
+		p.log.Error("usenet: provider rejected credentials; disabled until a login probe succeeds or its settings change", "outcome", logredact.ErrorKind(err), "retry_in", d)
+	case errors.Is(err, ErrConnectionLimit) && p.refused(err, widenGeneration):
+		// The server is up and serving our other connections (the
+		// account is at its real connection limit, now learned), or it
+		// is still tearing down a socket we closed. Either way keep the
+		// provider in rotation.
+		p.brk.noteError(err)
+		return atLimitError{err: err}
+	default:
+		p.errs.Add(1)
+		p.dialFailed()
+		if d := p.brk.connFailureProbe(probe, err); d > 0 {
+			p.log.Warn("usenet: connect failed; backing off", "outcome", logredact.ErrorKind(err), "backoff", d)
+		} else {
+			p.log.Warn("usenet: connect failed", "outcome", logredact.ErrorKind(err))
+		}
+	}
+	return err
+}
+
+// dialDetachable finishes an already-started normal NNTP handshake into the
+// pool's idle set if the caller's attempt context expires mid-handshake, so
+// high-RTT setups (TCP + TLS + greeting + AUTHINFO) survive across presses
+// instead of tearing down and re-entering teardown grace on every timeout.
+func (p *pool) dialDetachable(ctx context.Context, widenGeneration uint64, policy socketDialPolicy) (*Conn, error) {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.releaseFailedDial()
+		return nil, ErrPoolClosed
+	}
+	p.wg.Add(1)
+	p.mu.Unlock()
+
+	dialCtx, cancelDial := context.WithCancel(context.WithoutCancel(ctx))
+	stopPool := context.AfterFunc(p.ctx, cancelDial)
+
+	type dialOutcome struct {
+		c   *Conn
+		err error
+	}
+	handoff := make(chan dialOutcome, 1)
+	done := make(chan struct{})
+	detached := false
+
+	go func() {
+		defer close(done)
+		defer p.wg.Done()
+		defer stopPool()
+		defer cancelDial()
+
+		c, err := p.dialHandshake(dialCtx, "usenet: connection dialed", false, policy)
+		if err != nil {
+			ferr := p.accountDialFailure(dialCtx, err, 0, false, widenGeneration)
+			p.mu.Lock()
+			if detached {
+				p.limit.detachedDialing--
+			} else {
+				handoff <- dialOutcome{err: ferr}
+			}
+			p.live--
+			p.limit.dialing--
+			p.signalDialLocked()
+			p.mu.Unlock()
+			return
+		}
+
+		p.dials.Add(1)
+		p.mu.Lock()
+		if !detached {
+			resized := p.dialSucceededLocked()
+			handoff <- dialOutcome{c: c}
+			p.mu.Unlock()
+			if resized {
+				p.applySize()
+			}
+			return
+		}
+		p.limit.detachedDialing--
+		resized := p.dialSucceededLocked()
+		p.mu.Unlock()
+		if resized {
+			p.applySize()
+		}
+		p.depositDetachedConn(c)
+	}()
+
+	select {
+	case out := <-handoff:
+		<-done
+		return out.c, out.err
+	case <-ctx.Done():
+		p.mu.Lock()
+		select {
+		case out := <-handoff:
+			p.mu.Unlock()
+			<-done
+			if out.c != nil {
+				p.depositDetachedConn(out.c)
+			}
+			return nil, ctxErr(ctx)
+		default:
+			detached = true
+			p.limit.detachedDialing++
+			p.mu.Unlock()
+			return nil, ctxErr(ctx)
+		}
+	}
+}
+
+func (p *pool) depositDetachedConn(c *Conn) {
+	if c.Broken() || p.brk.idleAllowed() != nil {
+		p.discard(c)
+		return
+	}
+	now := time.Now()
+	p.mu.Lock()
+	if p.closed || p.live-p.limit.dialing > p.effectiveLocked() {
+		closed := p.closed
+		p.live--
+		p.limit.closing++
+		p.mu.Unlock()
+		if closed {
+			p.finishClose(c, false)
+		} else {
+			go p.finishClose(c, true)
+		}
+		return
+	}
+	wasEmpty := len(p.idle) == 0
+	c.idleSince = now
+	p.idle = append(p.idle, c)
+	if wasEmpty && p.idleWake != nil {
+		close(p.idleWake)
+		p.idleWake = make(chan struct{})
+	}
+	p.signalDialLocked()
+	p.mu.Unlock()
+}
+
+const maxPoolHandshakes = 8
+
+func (p *pool) reserveDial(ctx context.Context, probe uint64, prio core.Priority, hedge, wakeIdle bool) (uint64, error) {
+	// Only a pool whose last handshake failed waits here; cold dials start
+	// at once and in parallel. Speculative hedges never wait on a dial pause.
+	if probe == 0 && !hedge {
+		if err := p.paceDial(ctx); err != nil {
+			return 0, err
+		}
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if hedge {
+		p.limit.hedgeReserved--
+	}
+	if p.closed {
+		return 0, ErrPoolClosed
+	}
+	// Slots acquired before a concurrent refusal may exceed the newly learned
+	// size. Count pending handshakes under the same lock as the ceiling so
+	// those old admissions cannot start another over-limit connection.
+	// Speculative hedges additionally account for sockets still tearing down
+	// on the server and bail out while any dial pause is active.
+	if hedge {
+		if p.handshakesLocked() >= maxPoolHandshakes || p.limit.liveDialWaiters > 0 {
+			return 0, errHedgeDialSkipped
+		}
+		now := time.Now()
+		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
+			p.live+p.closingLocked(now) >= p.effectiveLocked() {
+			return 0, errAtLimit
+		}
+	} else {
+		if err := p.waitForDialLocked(ctx, probe, prio, wakeIdle); err != nil {
+			return 0, err
+		}
+	}
+	if p.limit.dialing == 0 {
+		p.limit.dialPeak = p.live
+	}
+	p.live++
+	p.limit.dialing++
+	return p.limit.widenGeneration, nil
+}
+
+// waitForDialLocked waits for teardown and a handshake slot with p.mu held
+// across the final checks and reservation. Live callers waiting here take
+// precedence over background and speculative dials.
+func (p *pool) waitForDialLocked(ctx context.Context, probe uint64, prio core.Priority, wakeIdle bool) error {
+	liveWaiter, detachedWaiter, waitedForHandshake := false, false, false
+	setDetachedWaiter := func(want bool) {
+		if detachedWaiter == want {
+			return
+		}
+		detachedWaiter = want
+		if want {
+			p.limit.detachedWaiters++
+		} else {
+			p.limit.detachedWaiters--
+			p.signalDialLocked()
+		}
+	}
+	defer func() {
+		setDetachedWaiter(false)
+		if liveWaiter {
+			p.limit.liveDialWaiters--
+			if p.limit.liveDialWaiters == 0 {
+				p.signalDialLocked()
+			}
+		}
+	}()
+	for !p.closed {
+		if err := ctxErr(ctx); err != nil {
+			return err
+		}
+		if wakeIdle && len(p.idle) > 0 {
+			return errIdleAvailable
+		}
+		claimDetached := wakeIdle && probe == 0 && (detachedWaiter && p.limit.detachedWaiters <= p.limit.detachedDialing ||
+			!detachedWaiter && p.limit.detachedWaiters < p.limit.detachedDialing)
+		setDetachedWaiter(claimDetached)
+		waitingOnDetached := claimDetached || (p.limit.detachedDialing > 0 && p.live >= p.effectiveLocked())
+		tearingDown := p.limit.closing > 0 && p.live+p.limit.closing >= p.effectiveLocked()
+		if !tearingDown && !waitingOnDetached && p.live >= p.effectiveLocked() {
+			return errAtLimit
+		}
+		blocked := p.handshakesLocked() >= maxPoolHandshakes ||
+			(probe == 0 && prio != core.PriorityLive && p.limit.liveDialWaiters > 0)
+		var delay time.Duration
+		if waitedForHandshake && probe == 0 {
+			delay = time.Until(p.limit.dialAfter)
+		}
+		if !tearingDown && !waitingOnDetached && !blocked && delay <= 0 {
+			return nil
+		}
+		waitedForHandshake = waitedForHandshake || blocked
+		if !liveWaiter && prio == core.PriorityLive {
+			liveWaiter = true
+			p.limit.liveDialWaiters++
+		}
+		if err := p.waitDialSlotLocked(ctx, wakeIdle, true, delay); err != nil {
+			return err
+		}
+	}
+	return ErrPoolClosed
+}
+
+func (p *pool) handshakesLocked() int {
+	return p.limit.dialing + p.limit.authDialing
+}
+
+// waitDialSlotLocked returns with p.mu held.
+func (p *pool) waitDialSlotLocked(ctx context.Context, wakeIdle, checkBreaker bool, delay time.Duration) error {
+	if p.limit.closeWake == nil {
+		p.limit.closeWake = make(chan struct{})
+	}
+	ch := p.limit.closeWake
+	var idleCh <-chan struct{}
+	if wakeIdle {
+		idleCh = p.idleWake
+	}
+	p.mu.Unlock()
+	defer p.mu.Lock()
+	var breakerWake <-chan struct{}
+	if checkBreaker {
+		// The breaker can acquire p.mu when it checks for healthy sockets.
+		var err error
+		breakerWake, err = p.brk.allowWithWake()
+		if err != nil {
+			return err
+		}
+	}
+	var paced <-chan time.Time
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		paced = timer.C
+	}
+	select {
+	case <-paced:
+	case <-ch:
+	case <-idleCh:
+	case <-breakerWake:
+		return p.brk.allow()
+	case <-ctx.Done():
+		return ctxErr(ctx)
+	case <-p.stop:
+		return ErrPoolClosed
+	}
+	return nil
+}
+
 func (p *pool) releaseFailedDial() {
 	p.mu.Lock()
 	p.live--
 	p.limit.dialing--
+	p.signalDialLocked()
 	p.mu.Unlock()
 }
 
@@ -743,11 +995,15 @@ func (p *pool) finishClose(c *Conn, quit bool) {
 	p.mu.Lock()
 	p.limit.closing--
 	p.noteCloseLocked(1)
+	p.signalDialLocked()
+	p.mu.Unlock()
+}
+
+func (p *pool) signalDialLocked() {
 	if ch := p.limit.closeWake; ch != nil {
 		close(ch)
 		p.limit.closeWake = nil
 	}
-	p.mu.Unlock()
 }
 
 func (p *pool) discard(c *Conn) {
@@ -1106,20 +1362,54 @@ func commandPriority(ctx context.Context) core.Priority {
 	return core.PriorityLive
 }
 
+type commandYieldKey struct{}
+
+// A verification may spend only the connection capacity left by playback.
+var errPlaybackCheckDeferred = fmt.Errorf("Usenet check yielded to playback: %w", core.ErrBudgetExhausted)
+
 // withConn runs fn on a pooled connection. A failure on a socket the server
 // already dropped is retried once on a fresh dial and does not consume the
 // fetcher's retry budget: withConn calls failed, which leaves the breaker
 // unchanged for that case.
-func (p *pool) withConn(ctx context.Context, prio core.Priority, fn func(*Conn) error) error {
+func (p *pool) withConn(ctx context.Context, prio core.Priority, statBatch bool, fn func(context.Context, *Conn) error) error {
+	slot := core.PlaybackUsenetCheckSlot(ctx)
+	if prio == core.PriorityPrefetch && core.IsBackgroundCheck(ctx) {
+		if slot != nil {
+			select {
+			case slot <- struct{}{}:
+				defer func() { <-slot }()
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		var cancel context.CancelCauseFunc
+		ctx, cancel = context.WithCancelCause(ctx)
+		ctx = context.WithValue(ctx, commandYieldKey{}, &cancel)
+		defer cancel(nil)
+	}
 	var err error
 	for try := 0; try < 2; try++ {
+		if slot != nil && p.sem.stats().Size == 1 {
+			return errPlaybackCheckDeferred
+		}
 		c, getErr := p.get(ctx, prio)
 		if getErr != nil {
+			if context.Cause(ctx) == errPrefetchYield {
+				return errPlaybackCheckDeferred
+			}
 			return getErr
+		}
+		if (slot != nil && p.sem.stats().Size == 1) || !p.sem.startBackgroundCommand(c.prefetchYield, statBatch) {
+			p.put(c, prio)
+			return errPlaybackCheckDeferred
 		}
 		reused := c.uses > 0 || !c.idleSince.IsZero()
 		c.uses++
-		err = fn(c)
+		err = fn(ctx, c)
+		if err != nil && context.Cause(ctx) == errPrefetchYield {
+			p.put(c, prio)
+			return errPlaybackCheckDeferred
+		}
 		// Before put releases a connect probe. A completed command, including
 		// a 430, is what re-opens concurrent dials; the dial alone does not.
 		if err != nil && c.recoveryProbe != 0 {
@@ -1149,7 +1439,7 @@ func (p *pool) stat(ctx context.Context, id string) (bool, error) {
 	prio := commandPriority(ctx)
 	var ok bool
 	var rtt time.Duration
-	err := p.withConn(ctx, prio, func(c *Conn) error {
+	err := p.withConn(ctx, prio, false, func(ctx context.Context, c *Conn) error {
 		var e error
 		ok, e = c.Stat(ctx, id)
 		if e == nil {
@@ -1238,20 +1528,19 @@ func isStatPipelineStallOrDrop(err error) bool {
 func (p *pool) statSequential(ctx context.Context, prio core.Priority, ids []string, result map[string]bool) (time.Duration, error) {
 	var rtt time.Duration
 	for len(ids) > 0 {
-		err := p.withConn(ctx, prio, func(c *Conn) error {
+		err := p.withConn(ctx, prio, true, func(ctx context.Context, c *Conn) error {
 			started := time.Now()
 			defer func() {
 				p.statBatches.Add(1)
 				p.statBatchTime.Add(int64(time.Since(started)))
 			}()
-			// Prefetch can hold one connection for the whole chunk when
-			// the pool has a separate slot for live BODY reads.
-			for i := 0; len(ids) > 0; i++ {
-				// Keep live validation responsive and yield to BODY on
-				// one-slot pools, including after a capacity reduction.
-				if i >= statSequentialBatchSize && (prio != core.PriorityPrefetch || p.sem.stats().Size == 1) {
-					return nil
-				}
+			// Choose the size once per acquisition. With no separate live
+			// slot, a queued BODY waits at most one eight-command batch.
+			n := len(ids)
+			if prio != core.PriorityPrefetch || p.sem.stats().Size == 1 {
+				n = min(n, statSequentialBatchSize)
+			}
+			for range n {
 				if err := ctx.Err(); err != nil {
 					return err
 				}
@@ -1324,7 +1613,7 @@ func (p *pool) statMany(ctx context.Context, ids []string) (map[string]bool, err
 		var stalled, probeStalled, clean bool
 		var stallKind string
 		var received int
-		err := p.withConn(ctx, slotPrio, func(c *Conn) error {
+		err := p.withConn(ctx, slotPrio, true, func(ctx context.Context, c *Conn) error {
 			started := time.Now()
 			if c.recoveryProbe != 0 {
 				// Try one STAT before pipelining on an unproven connection.
@@ -1448,7 +1737,7 @@ func (p *pool) authProbe() {
 	// Idle sockets in an auth-locked pool cannot serve callers. Drop them
 	// so the login probe can reserve a socket even at a cap of one.
 	p.discardIdle()
-	c, err := p.dialWithDiagnostics(ctx, "usenet: auth recovery probe dialed", true, socketDialPolicy{})
+	c, err := p.dialAuthProbe(ctx)
 	switch {
 	case err == nil:
 		p.dials.Add(1)
@@ -1468,6 +1757,31 @@ func (p *pool) authProbe() {
 			p.log.Debug("usenet: auth probe could not reach provider", "outcome", logredact.ErrorKind(err))
 		}
 	}
+}
+
+// The auth probe uses a transient socket outside the pool's live count,
+// but shares the handshake cap with pooled dials.
+func (p *pool) dialAuthProbe(ctx context.Context) (*Conn, error) {
+	p.mu.Lock()
+	for !p.closed && p.handshakesLocked() >= maxPoolHandshakes {
+		if err := p.waitDialSlotLocked(ctx, false, false, 0); err != nil {
+			p.mu.Unlock()
+			return nil, err
+		}
+	}
+	if p.closed {
+		p.mu.Unlock()
+		return nil, ErrPoolClosed
+	}
+	p.limit.authDialing++
+	p.mu.Unlock()
+	defer func() {
+		p.mu.Lock()
+		p.limit.authDialing--
+		p.signalDialLocked()
+		p.mu.Unlock()
+	}()
+	return p.dialWithDiagnostics(ctx, "usenet: auth recovery probe dialed", true, socketDialPolicy{})
 }
 
 // warm opens and authenticates one connection and returns it to the idle pool.
@@ -1506,7 +1820,7 @@ func (p *pool) warmLocked(ctx context.Context, n int, opportunistic bool) error 
 	ready := make(chan acquired, slots)
 	for i := 0; i < slots; i++ {
 		go func() {
-			c, _, err := p.checkout(ctx)
+			c, _, err := p.checkout(ctx, prio)
 			if err != nil {
 				p.sem.Release(prio)
 				ready <- acquired{err: err}
@@ -1581,6 +1895,10 @@ func (p *pool) commandFailed(c *Conn, err error, reused bool, ctx context.Contex
 	if cause := ctxErr(ctx); cause != nil {
 		return cause
 	}
+	if isBodyDrainError(err) {
+		p.brk.releaseProbe(probe)
+		return err
+	}
 	if !errors.Is(err, ErrInvalidMessageID) && !errors.Is(err, core.ErrBudgetExhausted) && !errors.Is(err, ErrArticleDecodeLimit) {
 		p.errs.Add(1)
 		p.brk.connFailureProbe(probe, err)
@@ -1597,12 +1915,17 @@ func (p *pool) failed(err error, reused bool, ctx context.Context) error {
 	switch {
 	case ctxErr(ctx) != nil:
 		return ctxErr(ctx)
+	case errors.Is(err, errBodyResponseTimeout):
+		// A recent reply can explain one slow response. A streak still
+		// pauses the provider, even when TCP and authentication succeed.
+		p.errs.Add(1)
+		p.brk.readTimeout(err)
 	case errors.Is(err, ErrNoSuchArticle):
 		// A 430 is a completed command: the connect path works. It must
 		// not clear a cooldown earned by failed BODY commands.
 		p.misses.Add(1)
 		p.brk.connectOK(0)
-	case errors.Is(err, ErrInvalidMessageID), errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, ErrArticleDecodeLimit):
+	case errors.Is(err, ErrInvalidMessageID), errors.Is(err, core.ErrBudgetExhausted), errors.Is(err, ErrArticleDecodeLimit), isBodyDrainError(err):
 	default:
 		// EOF or a reset on a connection that had been idle means the
 		// server dropped it, and very likely its idle siblings with it.

@@ -55,7 +55,7 @@ func keepRelease() core.Release {
 func TestKeepAddWaitingBehindPlaySendsNothing(t *testing.T) {
 	srv, requests, adds := countingRD(t)
 	s := keepTestService(t, srv.URL)
-	keep := core.WithKeepAdd(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole))
+	keep := bindTicket(keepAdmitted(core.WithIndexerPurpose(t.Context(), core.IndexerPurposeConsole)), s, testHash)
 
 	_, release, err := s.active()[0].api.reserve(core.WithExplicitPlay(t.Context()), true)
 	if err != nil {
@@ -78,10 +78,15 @@ func TestKeepAddWaitingBehindPlaySendsNothing(t *testing.T) {
 	}
 }
 
-// An explicit Play takes priority over the keep mark.
+// An explicit Play takes priority over the keep mark. A Keep add that was
+// admitted (it holds a ticket) and whose context became an explicit Play
+// sends nothing: the ticket stays authoritative.
 func TestKeepWithExplicitPlayDoesNotYield(t *testing.T) {
 	srv, _, adds := countingRD(t)
 	s := keepTestService(t, srv.URL)
+	if _, err := s.Acquire(core.WithExplicitPlay(keepAdmitted(t.Context())), keepRelease()); !errors.Is(err, ErrKeepDenied) || adds.Load() != 0 {
+		t.Fatalf("an admitted Keep add turned explicit Play: %v, %d adds", err, adds.Load())
+	}
 	explicit := core.WithExplicitPlay(core.WithKeepAdd(t.Context()))
 
 	_, release, err := s.active()[0].api.reserve(core.WithExplicitPlay(t.Context()), true)
@@ -119,8 +124,8 @@ func TestYieldsToPlay(t *testing.T) {
 	}{
 		{"play", core.WithExplicitPlay(base), false},
 		{"console", core.WithIndexerPurpose(base, core.IndexerPurposeConsole), false},
-		{"keep add", core.WithKeepAdd(base), true},
-		{"keep with explicit Play", core.WithExplicitPlay(core.WithKeepAdd(base)), false},
+		{"keep add", keepAdmitted(base), true},
+		{"keep with explicit Play", core.WithExplicitPlay(keepAdmitted(base)), false},
 		{"kept background", core.WithKeptBackground(base), true},
 		{"background check", core.WithBackgroundBudget(base, nil), true},
 	} {
@@ -173,7 +178,7 @@ func TestKeepListYieldIsPrivate(t *testing.T) {
 					return rd.find(ctx, time.Now, "hash", recent, recent)
 				}
 				go func() {
-					if _, err := find(core.WithKeepAdd(t.Context())); !errors.Is(err, core.ErrBudgetExhausted) {
+					if _, err := find(keepAdmitted(t.Context())); !errors.Is(err, core.ErrBudgetExhausted) {
 						t.Errorf("keep: %v", err)
 					}
 				}()
@@ -224,7 +229,7 @@ func TestKeepSemaphore(t *testing.T) {
 			if err := e.acquire(play); err != nil {
 				t.Fatal(err)
 			}
-			keep := core.WithKeepAdd(t.Context())
+			keep := keepAdmitted(t.Context())
 			wait := func() {
 				t.Helper()
 				if err := e.acquire(keep); !errors.Is(err, core.ErrBudgetExhausted) {
@@ -254,7 +259,7 @@ func TestKeepSingleSlotWait(t *testing.T) {
 	srv, requests, _ := countingRD(t)
 	s := keepTestService(t, srv.URL)
 	s.active()[0].sem.resize(1)
-	for _, ctx := range []context.Context{core.WithKeepAdd(t.Context()), core.WithKeptBackground(t.Context())} {
+	for _, ctx := range []context.Context{keepAdmitted(t.Context()), core.WithKeptBackground(t.Context())} {
 		_, err := s.Acquire(ctx, keepRelease())
 		if !errors.Is(err, core.ErrWaitingForSlot) || !errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrNotCached) || requests.Load() != 0 {
 			t.Fatal("expected a resumable slot wait before dispatch", err)
@@ -265,7 +270,7 @@ func TestKeepSingleSlotWait(t *testing.T) {
 func TestKeepIsNotPlayTrial(t *testing.T) {
 	srv, _, _ := countingRD(t)
 	s := keepTestService(t, srv.URL)
-	ctx, finish := TrackPlayTrials(core.WithKeepAdd(t.Context()))
+	ctx, finish := TrackPlayTrials(bindTicket(keepAdmitted(t.Context()), s, testHash))
 	defer finish(nil, nil)
 	if _, err := s.Acquire(ctx, keepRelease()); err != nil {
 		t.Fatal(err)
@@ -285,7 +290,7 @@ func TestKeepListBudgetIsUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer release()
-	ctx := core.WithKeepAdd(t.Context())
+	ctx := keepAdmitted(t.Context())
 	_, first := p.Find(ctx, testHash)
 	_, second := p.findOther(ctx, testHash, "stale", ErrGone)
 	for _, err := range []error{first, second} {
@@ -296,7 +301,7 @@ func TestKeepListBudgetIsUnknown(t *testing.T) {
 }
 
 func TestKeepRetrySlot(t *testing.T) {
-	for _, ctx := range []context.Context{core.WithKeepAdd(t.Context()), core.WithKeptBackground(t.Context())} {
+	for _, ctx := range []context.Context{keepAdmitted(t.Context()), core.WithKeptBackground(t.Context())} {
 		p := &accountPacer{kind: "realdebrid", addSpacing: time.Hour}
 		_, release, err := p.reserve(ctx, true)
 		if err != nil {
@@ -363,7 +368,7 @@ func TestKeepPrefix(t *testing.T) {
 	if id, err := rd.Find(core.WithExplicitPlay(t.Context()), hash); err != nil || id != "" {
 		t.Fatal(id, err)
 	}
-	ctx := core.WithKeepAdd(t.Context())
+	ctx := keepAdmitted(t.Context())
 	if _, err := rd.loadAll(ctx); !errors.Is(err, errRDListUnknown) {
 		t.Error("truncated inventory", err)
 	}
@@ -410,7 +415,7 @@ func TestKeepListSkipsClaim(t *testing.T) {
 	f.url = srv.URL
 	s, _ := f.nodes(true)
 	done := make(chan error, 1)
-	go func() { done <- f.run(core.WithKeepAdd(t.Context()), s) }()
+	go func() { done <- f.run(keepAdmitted(t.Context()), s) }()
 	select {
 	case <-entered:
 	case err := <-done:

@@ -9,6 +9,7 @@ import (
 	"maps"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nzb"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
 	"github.com/braedonsaunders/ether/internal/stream"
+	"github.com/braedonsaunders/ether/internal/usenet"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -75,15 +77,26 @@ func (a *App) vaultStreamOptions(cfg config.Config) stream.Options {
 			_ = a.vault.SetLayout(ctx, vault.Key(k), l)
 		}
 	}
-	mark := func(id string, health vault.Health) {
+	o.OnMissing = func(id string) {
 		if k, ok := strings.CutPrefix(id, vaultStreamPrefix); ok && a.vault != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			_ = a.vault.MarkHealth(ctx, vault.Key(k), health)
+			scope, locked := a.fetcher.Scope()
+			// The fetch may have run on the providers the stream opened with:
+			// if those changed since, the miss proves nothing about these.
+			opened, known := a.streamScopes.get(vault.Key(k))
+			_ = vault.MarkPlaybackMissing(ctx, a.vault, vault.Key(k), scope, locked || !known || opened != scope)
 		}
 	}
-	o.OnMissing = func(id string) { mark(id, vault.HealthDead) }
-	o.OnHealthy = func(id string) { mark(id, vault.HealthOK) }
+	// A genuine healthy read may clear a Dead seen mid-play; ordinary
+	// playback bookkeeping cannot.
+	o.OnHealthy = func(id string) {
+		if k, ok := strings.CutPrefix(id, vaultStreamPrefix); ok && a.vault != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = vault.MarkHealthyRead(ctx, a.vault, vault.Key(k))
+		}
+	}
 	return o
 }
 
@@ -216,6 +229,7 @@ func (a *App) openVaultResolution(ctx context.Context, res *core.Resolution) (sr
 	if len(target) > 0 {
 		observationData = target
 	}
+	a.streamScopes.note(key, a.fetcher)
 	src, err = a.engine.OpenRecordAlias(ctx, r.ID, vaultStreamPrefix+string(key), &copyRec, target)
 	if errors.Is(err, stream.ErrInvalidNZB) && len(target) > 0 {
 		return fallback()
@@ -304,6 +318,7 @@ func (a *App) openVaultedForProbe(ctx context.Context, r core.Release) (core.Med
 	if !core.IsBackgroundCheck(bgCtx) {
 		bgCtx = core.WithBackgroundBudget(bgCtx, func(context.Context, string, string, int64) error { return nil })
 	}
+	a.streamScopes.note(key, a.fetcher)
 	src, err := a.engine.OpenRecordAlias(bgCtx, r.ID, vaultStreamPrefix+string(key), &copyRec, target)
 	if err != nil {
 		return nil, nil, err
@@ -327,4 +342,28 @@ func (a *App) openCachedDebridForProbe(ctx context.Context, r core.Release) (cor
 		return nil, nil
 	}
 	return a.media.Open(bgCtx, r.ID, payload)
+}
+
+// streamScopes remembers the provider scope each vault stream opened with,
+// so a missing article reported later is tied to those providers only.
+type streamScopes struct {
+	mu     sync.Mutex
+	scopes map[vault.Key]string
+}
+
+func (s *streamScopes) note(k vault.Key, f *usenet.Fetcher) {
+	scope, _ := f.Scope()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.scopes == nil || len(s.scopes) >= 4096 {
+		s.scopes = map[vault.Key]string{} // forgotten streams report no scope
+	}
+	s.scopes[k] = scope
+}
+
+func (s *streamScopes) get(k vault.Key) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	scope, ok := s.scopes[k]
+	return scope, ok
 }

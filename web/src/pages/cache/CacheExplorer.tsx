@@ -56,7 +56,7 @@ function matchesFilter(r: CacheSnapshot["releases"][number], filter: string): bo
     case "files":
       return false;
     case "watching":
-      return codes.has("playing") || pins.has("playback:live");
+      return codes.has("playing");
     case "paused":
       return codes.has("paused");
     case "unfinished":

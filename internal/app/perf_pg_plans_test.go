@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
-	"fmt"
 	"log/slog"
 	"net"
 	"net/http/httptest"
@@ -66,6 +65,10 @@ func plansRestrictedSteps(base []perfharness.Step) []perfharness.Step {
 		"shows all titleSort p1":  4,
 		"shows allLeaves p1":      6,
 		"show children":           2,
+		// The restricted label filter on a deep key-ordered episode
+		// window and on the season count (gate run 50449805835).
+		"shows allLeaves deep": 0,
+		"shows all type=3 p1":  0,
 	}
 	var out []perfharness.Step
 	for _, st := range base {
@@ -174,6 +177,7 @@ func TestPostgresHotPlans(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
+	cfg.Close()
 	db, err := store.Open(ctx, dir)
 	if err != nil {
 		t.Fatal(err)
@@ -217,16 +221,23 @@ func TestPostgresHotPlans(t *testing.T) {
 	// home-release gate adds its own predicates to listings and rows.
 	byTag := map[string]perfharness.TraceRecord{}
 	for _, mode := range []string{config.ModePlayable, config.ModeDigital} {
-		if err := cfg.Update(func(c *config.Config) error {
-			c.Availability.Mode = mode
-			return nil
-		}); err != nil {
-			t.Fatal(err)
-		}
 		trace := filepath.Join(dir, "trace-"+mode+".jsonl")
 		t.Setenv(PerfTraceEnv, trace)
 		a, err := New(ctx, Options{DataDir: dir, Logger: slog.New(slog.DiscardHandler)})
 		if err != nil {
+			t.Fatal(err)
+		}
+		// Use the app's attached config store. The seed config still has the
+		// SQLite settings and saving it would undo the PostgreSQL cutover.
+		if store.DialectOf(a.db) != store.Postgres {
+			a.Close()
+			t.Fatal("hot plan replay must run on PostgreSQL")
+		}
+		if err := a.cfg.Update(func(c *config.Config) error {
+			c.Availability.Mode = mode
+			return nil
+		}); err != nil {
+			a.Close()
 			t.Fatal(err)
 		}
 		server := httptest.NewServer(a.Handler())
@@ -295,13 +306,20 @@ func TestPostgresHotPlans(t *testing.T) {
 	}
 	keys := make([]string, 0, len(stmts))
 	for q := range stmts {
+		if strings.HasPrefix(strings.TrimSpace(q), store.SQLiteOnly) {
+			continue
+		}
+		upper := strings.ToUpper(strings.TrimSpace(q))
+		if !strings.HasPrefix(upper, "SELECT") && !strings.HasPrefix(upper, "WITH") {
+			continue
+		}
 		keys = append(keys, q)
 	}
 	sort.Strings(keys)
 	// Two statistics states: as ANALYZE leaves this small library (a
 	// catalogue small next to a heavy viewer's history, where PostgreSQL
 	// hashes a whole catalogue subquery), and scaled to a full mirror.
-	checked, skipped := 0, 0
+	checked := 0
 	fullMirrorPlans := map[string][]string{}
 	for _, state := range []string{"analysed", "full mirror"} {
 		if state == "full mirror" {
@@ -310,13 +328,8 @@ func TestPostgresHotPlans(t *testing.T) {
 		for _, q := range keys {
 			plan, err := plansExplain(ctx, pg, schema, q)
 			if err != nil {
-				if state == "full mirror" && episodeReleaseCountRanges(q) > 0 {
-					t.Errorf("episode release count SQL could not be plan-checked: %v\n  sql: %s", err, q)
-				}
-				if state == "analysed" {
-					skipped++
-					t.Logf("not checked (%v): %.120s", err, q)
-				}
+				e := stmts[q]
+				t.Errorf("PostgreSQL could not explain hot statement (statistics %s): %v\n  steps: %s\n  sites: %s\n  sql: %s", state, err, keysOf(e.steps), keysOf(e.sites), q)
 				continue
 			}
 			if state == "full mirror" {
@@ -337,7 +350,7 @@ func TestPostgresHotPlans(t *testing.T) {
 		}
 	}
 	t.Logf("call sites covered: %s", keysOf(covered))
-	t.Logf("checked %d statements of %d steps' requests, %d not explainable", checked, len(byTag), skipped)
+	t.Logf("checked %d plans across %d steps' requests", checked, len(byTag))
 }
 
 // plansCheckCatalog598 asserts plan properties (index use and no sequential
@@ -457,8 +470,11 @@ func plansCheckCatalog598(t *testing.T, stmts map[string]*planTracedStmt, plans 
 	}
 }
 
+// episodeReleaseCountRanges counts the release-range subtractions in an
+// episode count statement. Its known term is either the per-show histogram
+// or the maintained library total, so key on the subtractions themselves.
 func episodeReleaseCountRanges(q string) int {
-	if !strings.HasPrefix(q, "SELECT (SELECT COALESCE(SUM(") || !strings.Contains(q, "JOIN catalog_show_episode") {
+	if !strings.HasPrefix(q, "SELECT (") {
 		return 0
 	}
 	return len(plansEpisodeCountRange.FindAllStringIndex(q, -1))
@@ -564,16 +580,6 @@ func plansSeedStatistics(t *testing.T, ctx context.Context, db *sql.DB, s perfha
 // on PostgreSQL 14 (EXPLAIN (GENERIC_PLAN) needs 16): no parameter value
 // steers it.
 func plansExplain(ctx context.Context, db *sql.DB, schema, q string) ([]string, error) {
-	if strings.HasPrefix(q, store.SQLiteOnly) {
-		return nil, fmt.Errorf("SQLite-only statement")
-	}
-	upper := strings.ToUpper(strings.TrimSpace(q))
-	if !(strings.HasPrefix(upper, "SELECT") || strings.HasPrefix(upper, "WITH")) {
-		return nil, fmt.Errorf("not a read")
-	}
-	if episodeReleaseCountRanges(q) > 0 {
-		q = strings.ReplaceAll(q, " INDEXED BY catalog_titles_show ", " ")
-	}
 	bound, n := store.Rebind(q)
 	conn, err := db.Conn(ctx)
 	if err != nil {

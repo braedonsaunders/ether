@@ -538,6 +538,7 @@ interface ViewerActivity {
 
 export interface ViewerDetail extends Viewer {
   profilePinRequired?: boolean;
+  defaultVelaSkinId?: string;
   recent: ViewerActivity[];
 }
 

@@ -149,6 +149,10 @@ func (s *Service) ownerSession(ctx context.Context, token string, deferredRenewa
 	h := HashToken(token)
 	// Read the queue first so an entry removed after commit is visible in SQL.
 	pending, _ := s.sessionRenewals.Pending(h)
+	key := store.BookkeepingKey{Kind: "owner session renewal", ID: h}
+	if value, ok := store.PendingBookkeeping(s.db, key); ok {
+		pending = max(pending, value.(int64))
+	}
 	var id, created, expires int64
 	err := s.db.QueryRowContext(ctx, `SELECT s.user_id, s.created_at, s.expires_at FROM auth_sessions s
  JOIN auth_users u ON u.id=s.user_id
@@ -170,7 +174,16 @@ func (s *Service) ownerSession(ctx context.Context, token string, deferredRenewa
 	}
 	if renewed.Unix()-expires >= int64(ownerSessionRenewGap/time.Second) {
 		// Best effort: a failed renewal only shortens the session.
-		if deferredRenewal {
+		if store.HasBookkeeping(s.db) {
+			until := renewed.Unix()
+			store.QueueBookkeeping(s.db, key, store.BookkeepingWrite{
+				Value: until, ObservedAt: until,
+				Apply: func(ctx context.Context, tx *sql.Tx) error {
+					_, err := tx.ExecContext(ctx, `UPDATE auth_sessions SET expires_at=? WHERE token_hash=? AND expires_at<?`, until, h, until)
+					return err
+				},
+			})
+		} else if deferredRenewal {
 			s.sessionRenewals.Enqueue(h, renewed.Unix())
 		} else if err := s.renewOwnerSession(ctx, h, renewed.Unix()); err != nil {
 			s.log.Warn("owner session renewal", "err", err)

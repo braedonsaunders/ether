@@ -1277,6 +1277,19 @@ func (b *Broker) decideProfile(ps *core.PlaySession, req frontend.PlanRequest) (
 			}
 		}
 	}
+	// Try the declared streaming profiles before accepting an original file
+	// with distant tracks. Keep the original path available if these profiles
+	// cannot copy both tracks.
+	if b.deps.Transcoder != nil && prefersMP4InterleaveRemux(ps, req.Intent.Options) && !req.Caps.StaticRead && !sourceRequiresRemux(b.deps.Playback, ps) {
+		copyRequest := req
+		copyRequest.Intent.Options.DirectPlay = false
+		copyRequest.Intent.Options.PreferMP4InterleaveRemux = true
+		allowEncode := false
+		copyRequest.Intent.AllowTranscoding = &allowEncode
+		if d, err := b.decideProfileOutput(ps, copyRequest); err == nil && d.RemuxesForMP4Interleave() {
+			return d, nil
+		}
+	}
 	return b.decideProfileOutput(ps, req)
 }
 

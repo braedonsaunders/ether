@@ -1,0 +1,255 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"modernc.org/sqlite"
+)
+
+// The fenced pre-migrate snapshot.
+//
+// A snapshot from before an upgrade used to be a copy made before the first
+// migration: 55 seconds for a 9.6 GB database, in proportion to its size, all
+// of it before the server listened. Where the filesystem can clone the file
+// that copy is still taken at once, because a clone costs nothing. Elsewhere
+// an online upgrade fences the file instead:
+//
+//  1. The open checkpoints the WAL into the main file and, holding the
+//     exclusive lock, records what that file looks like in the recovery
+//     marker. The main file is now the whole database from before the
+//     upgrade.
+//  2. From then on nothing in this process checkpoints (walCheckpoint
+//     refuses while the fence is up) and one extra connection stays open so
+//     that closing the pool cannot checkpoint either. Migrations and every
+//     later write live in the WAL; the main file does not change.
+//  3. After the server listens, FinishUpgradeSnapshot copies the main file
+//     through a read-only connection that ignores the WAL, verifies that
+//     the file still matches the marker, publishes the copy as the
+//     pre-migrate snapshot and takes the fence down.
+//
+// The fence survives a crash and a restart: the marker is durable before
+// the first migration writes, a start that finds it puts the fence back
+// before it opens the pool, and the copy starts again. Backfills and index
+// builds wait for the copy, so the WAL holds only the schema changes and
+// what clients write in the meantime.
+//
+// What it cannot survive is another program checkpointing the file first: an
+// older Ether started on the database before the copy finished, or a tool.
+// The copier notices that the file no longer matches the marker and gives the
+// snapshot up with a warning, as a snapshot that could not be written always
+// has. The older version keeps running on the upgraded schema, as it does
+// after any upgrade.
+const snapshotCopying = "copying pre-migrate snapshot\n"
+
+type fencedSnapshot struct {
+	path string
+	mark string
+	mu   sync.Mutex // one copier
+	hold *sql.DB
+}
+
+func (g *writeGate) snapshotFenced() bool {
+	return g != nil && g.snapshot.Load() != nil
+}
+
+var errSnapshotImageLost = errors.New("the database file changed before the copy from before the upgrade was complete")
+
+// snapshotImage describes the main database file: its size and modification
+// time and three header fields a checkpoint of migrated pages changes.
+func snapshotImage(ctx context.Context, q interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}, st os.FileInfo) (string, error) {
+	var cookie, pages, free int64
+	for pragma, value := range map[string]*int64{"schema_version": &cookie, "page_count": &pages, "freelist_count": &free} {
+		if err := q.QueryRowContext(ctx, `PRAGMA `+pragma).Scan(value); err != nil {
+			return "", err
+		}
+	}
+	return fmt.Sprintf("%d %d %d %d %d", st.Size(), st.ModTime().UnixNano(), cookie, pages, free), nil
+}
+
+// fenceInterruptedSnapshot runs before the pool opens. A marker left by a
+// start that did not finish its copy puts the fence back, so that nothing
+// this process does can write to the main file first.
+func fenceInterruptedSnapshot(path string) *writeGate {
+	state, err := os.ReadFile(path + PreMigrateSuffix + preMigrateIncomplete)
+	if err != nil || !strings.HasPrefix(string(state), snapshotCopying) {
+		return nil
+	}
+	gate := gateFor(sqliteFileURI(path))
+	if gate == nil {
+		return nil
+	}
+	if gate.snapshot.Load() == nil {
+		gate.snapshot.Store(&fencedSnapshot{path: path, mark: string(state)})
+	}
+	return gate
+}
+
+// holdOpen keeps one connection to the fenced file open. SQLite checkpoints
+// when the last connection to a database closes; with this one open, closing
+// the pool during the copy leaves the WAL, and the main file, as they are.
+func (f *fencedSnapshot) holdOpen(ctx context.Context) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.hold != nil {
+		return nil
+	}
+	hold, err := sql.Open("sqlite", sqliteFileURI(f.path)+"?mode=rw&cache=private&_pragma=busy_timeout(10000)&_pragma=wal_autocheckpoint(0)")
+	if err != nil {
+		return err
+	}
+	hold.SetMaxOpenConns(1)
+	var objects int
+	if err := hold.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema`).Scan(&objects); err != nil {
+		hold.Close()
+		return err
+	}
+	f.hold = hold
+	return nil
+}
+
+// copy writes the fenced main file to tmp and verifies, before and after,
+// that it is still the file the marker describes.
+func (f *fencedSnapshot) copy(ctx context.Context, tmp string) error {
+	src, err := sql.Open("sqlite", sqliteFileURI(f.path)+"?mode=ro&immutable=1")
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	src.SetMaxOpenConns(1)
+	conn, err := src.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	want := strings.TrimSuffix(strings.TrimPrefix(f.mark, snapshotCopying), "\n")
+	unchanged := func() error {
+		st, err := os.Stat(f.path)
+		if err != nil {
+			return err
+		}
+		image, err := snapshotImage(ctx, conn, st)
+		if err != nil {
+			return err
+		}
+		if image != want {
+			return errSnapshotImageLost
+		}
+		return nil
+	}
+	if err := unchanged(); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := file.Close(); err != nil {
+		return err
+	}
+	err = conn.Raw(func(raw any) (err error) {
+		source, ok := raw.(interface {
+			NewBackup(string) (*sqlite.Backup, error)
+		})
+		if !ok {
+			return fmt.Errorf("unexpected SQLite backup connection %T", raw)
+		}
+		backup, err := source.NewBackup(sqliteFileURI(tmp) + "?mode=rw&cache=private")
+		if err != nil {
+			return err
+		}
+		defer func() { err = errors.Join(err, backup.Finish()) }()
+		for {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			more, err := backup.Step(1024)
+			if err != nil || !more {
+				return err
+			}
+		}
+	})
+	if err != nil {
+		return err
+	}
+	return unchanged()
+}
+
+// UpgradeSnapshotPending reports whether the copy of db's file from before
+// an online upgrade is still to be written.
+func UpgradeSnapshotPending(ctx context.Context, db *sql.DB) bool {
+	return gateOfDB(ctx, db).snapshotFenced()
+}
+
+// FinishUpgradeSnapshot writes the pre-migrate snapshot an online upgrade
+// fenced, publishes it and lets the upgrade's backfills start. A server calls
+// it once it listens. It returns ctx's error when interrupted, leaving the
+// fence for the next start. Any other failure gives the snapshot up, as a
+// snapshot that cannot be written never stopped an upgrade, and is logged.
+func FinishUpgradeSnapshot(ctx context.Context, db *sql.DB) error {
+	gate := gateOfDB(ctx, db)
+	if !gate.snapshotFenced() {
+		return nil
+	}
+	return finishFencedSnapshot(ctx, gate, db, []byte(migrationScanPending))
+}
+
+func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, marker []byte) error {
+	f := gate.snapshot.Load()
+	if f == nil {
+		return nil
+	}
+	dst := f.path + PreMigrateSuffix
+	tmp := dst + ".tmp"
+	start := time.Now()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if gate.snapshot.Load() != f {
+		return nil
+	}
+	_ = os.Remove(tmp)
+	// A volume without room for a second copy gives up the snapshot of an
+	// earlier upgrade first, as a copy made before listening always has.
+	if st, statErr := os.Stat(f.path); statErr == nil && snapshotVolumeShort(tmp, st.Size()) {
+		_ = os.Remove(dst)
+		_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+	}
+	var err error
+	RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+	published := false
+	if err == nil {
+		published, err = publishPreMigrate(dst, nil, true, marker)
+	}
+	if err != nil && ctx.Err() != nil {
+		_ = os.Remove(tmp)
+		return ctx.Err()
+	}
+	if err != nil && !published {
+		_ = os.Remove(tmp)
+		_ = os.RemoveAll(dst + PreMigrateFilesSuffix + ".tmp")
+		_ = os.Remove(dst + preMigrateIncomplete)
+		storeLog().Warn("store: could not keep a copy of the database from before this upgrade; the upgrade continues without one",
+			"path", dst, "err", err)
+	} else {
+		storeLog().Info("store: wrote pre-migrate snapshot", "path", dst, "method", "background copy", "duration", time.Since(start))
+	}
+	gate.snapshot.Store(nil)
+	if f.hold != nil {
+		_ = f.hold.Close()
+		f.hold = nil
+	}
+	if db != nil {
+		if p := gate.online.Load(); p != nil {
+			p.resume(db)
+		}
+	}
+	return nil
+}

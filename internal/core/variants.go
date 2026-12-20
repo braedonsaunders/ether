@@ -77,10 +77,27 @@ type ReleaseVariant struct {
 	// Info is the expected media info, estimated from the release name until
 	// the release has been probed.
 	Info MediaInfo `json:"info"`
+	// SourceEstimate preserves the original offer for playback admission.
+	SourceEstimate *MediaInfo `json:"-"`
+	// CachedDisplayBitrateKbps carries the source-backed rate for a lightweight
+	// Plex slot that retains its placeholder release identity.
+	CachedDisplayBitrateKbps int `json:"-"`
 	// PreferredAudioStream is the viewer's selected stream index for these facts.
 	PreferredAudioStream *int `json:"-"`
 	// PreferredSubtitleStream is the viewer's selected stream index, or -1 for Off.
 	PreferredSubtitleStream *int `json:"-"`
+}
+
+// PlaybackFacts returns the original offer facts when an external probe
+// was added for display.
+func (v ReleaseVariant) PlaybackFacts() MediaInfo {
+	if v.Info.ExternalProbe {
+		if v.SourceEstimate != nil {
+			return *v.SourceEstimate
+		}
+		return MediaInfo{Estimated: true}
+	}
+	return v.Info
 }
 
 // DisplayBitrateKbps uses the known rate first, then estimates it from the
@@ -235,6 +252,28 @@ func IsAutoVersionSelector(selector string) bool {
 // configured version slot (as opposed to Auto or a legacy concrete release ID).
 func IsExplicitVersionSlotSelector(selector string) bool {
 	return strings.HasPrefix(selector, VersionSelectorPrefix) && !IsAutoVersionSelector(selector)
+}
+
+// VersionSlotPickerFacts describes a configured slot for display only.
+// Only the resolver authorizes a selector for playback.
+func VersionSlotPickerFacts(selector string) (alternative bool, source string) {
+	if !strings.HasPrefix(selector, VersionSelectorPrefix) || len(selector) > 256 {
+		return false, ""
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(selector, VersionSelectorPrefix))
+	if err != nil {
+		return false, ""
+	}
+	var slot struct {
+		Kind    string `json:"k"`
+		Ordinal int    `json:"n"`
+		Source  string `json:"s"`
+	}
+	if json.Unmarshal(raw, &slot) != nil {
+		return false, ""
+	}
+	return slot.Kind == "alternative" || slot.Kind == "distinct" || slot.Kind == "tier" && slot.Ordinal > 0,
+		slot.Source
 }
 
 // VersionSlotLanguage returns the audio language a per-language version

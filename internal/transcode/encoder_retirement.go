@@ -224,11 +224,17 @@ func (l *encoderLifetime) advance() {
 		err = remove(s.dir)
 		if err == nil {
 			encoderCleanup.dirs.Delete(s.dir)
-			s.m.forget(s)
 			s.log.Info("session closed", "age", time.Since(s.created).Round(time.Second))
 		}
 	}
+	// Cleanup errors retain the directory reservation and encoder charge,
+	// but drained work no longer needs the session or its input references.
+	if s != nil {
+		s.m.forget(s)
+	}
 	l.mu.Lock()
+	l.session = nil
+	l.input = nil
 	l.cleanup = err
 	l.proof = err
 	if l.proof == nil && l.started && !l.inputClaimed {

@@ -1,7 +1,7 @@
 import { WarmingControls } from "../../cache/WarmingControls";
 import { PanelSlots, PluginActionMenu } from "../../../viewspec/slots/Slots";
 import { Badge, Button, Spinner, SubtabNav, toast } from "@braedonsaunders/appkit-ui";
-import { useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import {
   ArrowUpRight,
@@ -23,6 +23,7 @@ import type { TitleDetail, TitleLibraryReason, TitleLibraryStatus } from "../../
 import { formatRating, ratingSource } from "../../../lib/contentRatings";
 import { fixed } from "../../../lib/format";
 import { useAsync } from "../../../lib/hooks";
+import { releaseConsole } from "../../../lib/releases";
 import { localToday } from "../../calendar/model";
 import { AddNzbDrawer, type AddNzbTarget } from "./AddNzbDrawer";
 import { CatalogTags, EditCatalogTags, useCatalogTags } from "./CatalogTags";
@@ -768,7 +769,12 @@ function Overview({
           <p>{title.summary || t("No overview is available for this title yet.")}</p>
         </section>
         <CatalogTags state={tags} />
-        <ReleaseEvidence titleKey={title.key} type={title.type} />
+        <ReleaseEvidence
+          key={title.key}
+          titleKey={title.key}
+          type={title.type}
+          onLibraryReload={onLibraryReload}
+        />
         <PanelSlots
           slot="title.panel"
           recordType="title"
@@ -1001,15 +1007,72 @@ export function useReleaseEvidence(
 export { evidenceLine };
 
 /** Why a new title is shown or still hidden. */
-function ReleaseEvidence({ titleKey, type }: { titleKey: string; type?: string }) {
+function ReleaseEvidence({
+  titleKey,
+  type,
+  onLibraryReload,
+}: {
+  titleKey: string;
+  type?: string;
+  onLibraryReload: () => Promise<void>;
+}) {
   const state = useReleaseEvidence(titleKey, type);
+  const [checking, setChecking] = useState(false);
+  const pendingCheck = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pendingCheck.current?.abort(), []);
   const code = state.data?.code ?? "";
   const line = type === "show" && code !== "release_date" ? "" : evidenceLine(code);
   if (!line) return null;
+  // A search the owner starts counts as interactive evidence, so a matching
+  // release opens the title right away instead of waiting for the
+  // background check queue.
+  const checkNow = async () => {
+    if (pendingCheck.current) return;
+    const controller = new AbortController();
+    pendingCheck.current = controller;
+    const { signal } = controller;
+    setChecking(true);
+    try {
+      const search = await releaseConsole.search(titleKey, { fresh: true }, signal);
+      if (signal.aborted) return;
+      const next = await apiFetch<{ code: string }>(
+        `/availability/title/${encodeURIComponent(titleKey)}`,
+        { signal },
+      );
+      if (signal.aborted) return;
+      state.setData((prev) => ({ ...prev, code: next.code }));
+      const available =
+        next.code === "search" || next.code === "playable" || next.code === "digital";
+      if (search.indexerStatus === "failed") {
+        toast.error(t("Search failed"));
+      } else if (available) {
+        toast.success(t("Ether found a matching release"));
+      } else {
+        toast.info(t("No playable release found yet"));
+      }
+      if (available) await onLibraryReload();
+    } catch (e) {
+      if (!signal.aborted) toast.error(errorMessage(e));
+    } finally {
+      pendingCheck.current = null;
+      if (!signal.aborted) setChecking(false);
+    }
+  };
   return (
     <section>
       <h3>{t("New release")}</h3>
       <p>{line}</p>
+      {code === "waiting" ? (
+        <Button
+          className="mt-2"
+          size="sm"
+          variant="outline"
+          disabled={checking}
+          onClick={() => void checkNow()}
+        >
+          {checking ? <Spinner size={13} label={t("Checking…")} /> : t("Check now")}
+        </Button>
+      ) : null}
     </section>
   );
 }

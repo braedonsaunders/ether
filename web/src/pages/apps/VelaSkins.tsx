@@ -35,9 +35,10 @@ export type VelaSkin = {
 
 const MAX_SKIN_ARCHIVE_BYTES = 8 * 1024 * 1024;
 
-function builtinSkinLabel(skin: VelaSkin): string {
+export function builtinSkinLabel(skin: VelaSkin): string {
   if (!skin.builtin) return skin.name;
   switch (skin.id) {
+    case "cinematic":
     case "cinematic-doc":
       return t("Cinematic");
     case "mochi":

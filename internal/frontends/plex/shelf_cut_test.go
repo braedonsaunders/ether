@@ -265,16 +265,18 @@ func TestShelfGenerationAcrossNodesAndRestart(t *testing.T) {
 					db.Close()
 				}
 			}()
+			var clock atomic.Int64
+			clock.Store(fixedNow.Unix())
 			opts := func(counter uint64) func(*testServerDeps) {
 				return func(d *testServerDeps) {
 					d.DB = db
 					d.DisableEnrichment = true
+					setDepsNow(d, func() time.Time { return time.Unix(clock.Load(), 0) })
 					d.HomeCache = &testHomeCache{
 						Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
 							return experience.HomeRevision{Viewer: "shared-viewer", Policy: 1}, nil
 						},
-						Config:         func() uint64 { return counter },
-						NoProviderWait: completeShelfScreen,
+						Config: func() uint64 { return counter },
 					}
 				}
 			}
@@ -384,6 +386,7 @@ func TestShelfGenerationAcrossNodesAndRestart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			clock.Store(fixedNow.Add(shelfRetention - time.Second).Unix())
 			restarted := newFixture(opts(123))
 			defer restarted.srv.Close()
 			restarted.srv.setCatalog(catalog)

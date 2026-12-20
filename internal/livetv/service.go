@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"slices"
 	"sort"
@@ -320,6 +321,16 @@ func (s *Service) WorkAllowed() bool {
 	return s.o.WorkAllowed == nil || s.o.WorkAllowed()
 }
 
+func (s *Service) admitWork(ctx context.Context) (context.Context, func(), error) {
+	if s.o.AdmitWork != nil {
+		return s.o.AdmitWork(ctx)
+	}
+	if !s.WorkAllowed() {
+		return nil, nil, core.ErrNotAvailable
+	}
+	return ctx, func() {}, nil
+}
+
 func (s *Service) ReconcileEnabled() {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
@@ -532,7 +543,7 @@ func (s *Service) invalidate(channelID, sourceID string) {
 	}
 	s.mu.Unlock()
 	for _, ss := range stale {
-		s.sessionLog(ss).Info("live session expired")
+		s.sessionLog(ss).Info("live session expired", "reason", "invalidation")
 		ss.close(s)
 		if s.o.SessionExpired != nil {
 			s.o.SessionExpired(ss.info.ID)
@@ -739,7 +750,7 @@ func (s *Service) expireSessions() {
 	}
 	s.mu.Unlock()
 	for _, ss := range stale {
-		s.sessionLog(ss).Info("live session expired")
+		s.sessionLog(ss).Info("live session expired", "reason", "liveness")
 		ss.closeExpired(s)
 		if s.o.SessionExpired != nil {
 			s.o.SessionExpired(ss.info.ID)
@@ -2548,13 +2559,22 @@ func (s *Service) programmesForKeys(ctx context.Context, wanted map[guideKey][]C
 // OnNow is the bounded guide used to build a live row: one policy read, then
 // at most the current and next programme for each enabled channel.
 func (s *Service) OnNow(ctx context.Context, u *core.User, now, until time.Time) ([]Channel, []Programme, error) {
-	return s.onNow(ctx, u, now, until, 0, nil)
+	return s.onNow(ctx, u, now, until, 0, 0, nil)
 }
 
 // OnNowN stops after limit allowed channels. Home uses it so a large guide
 // does not query a programme window for every channel on the request.
 func (s *Service) OnNowN(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
-	return s.onNow(ctx, u, now, until, limit, nil)
+	return s.onNow(ctx, u, now, until, limit, 0, nil)
+}
+
+// OnNowSample bounds current-guide work even when viewer policy or a sparse
+// guide leaves the shelf short. The full discovery index can fill it later.
+func (s *Service) OnNowSample(ctx context.Context, u *core.User, now time.Time, limit int) ([]Channel, []Programme, error) {
+	if limit <= 0 {
+		return nil, nil, nil
+	}
+	return s.onNow(ctx, u, now, now.Add(time.Millisecond), limit, 256, nil)
 }
 
 // OnNowForIDs rehydrates only the channels in a persisted live shelf.
@@ -2562,10 +2582,10 @@ func (s *Service) OnNowForIDs(ctx context.Context, u *core.User, now, until time
 	if len(ids) == 0 {
 		return nil, nil, nil
 	}
-	return s.onNow(ctx, u, now, until, 0, ids)
+	return s.onNow(ctx, u, now, until, 0, 0, ids)
 }
 
-func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time, limit int, ids []string) ([]Channel, []Programme, error) {
+func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time, limit, maxCandidates int, ids []string) ([]Channel, []Programme, error) {
 	if u == nil || !until.After(now) {
 		return nil, nil, fmt.Errorf("invalid on-now window")
 	}
@@ -2596,9 +2616,11 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 	}
 	channels := make([]Channel, 0, min(len(cs), max(limit, 1)))
 	programmes := make([]Programme, 0, 2*min(len(cs), max(limit, 1)))
+	var withoutProgramme []Channel
 	// Channels are read a batch at a time (one guide query per batch, never
 	// one per channel) and the walk stops once the row is full.
 	const guideChunk = 128
+	candidates := 0
 	size := guideChunk
 	if limit > 0 {
 		size = min(guideChunk, max(limit, 16))
@@ -2609,7 +2631,11 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 		size = min(guideChunk, 2*size)
 		chunk := make([]Channel, 0, end-start)
 		for _, c := range cs[start:end] {
+			if maxCandidates > 0 && candidates == maxCandidates {
+				break
+			}
 			if s.audienceAllowed(ctx, u, c) {
+				candidates++
 				chunk = append(chunk, c)
 			}
 		}
@@ -2632,6 +2658,7 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				ps, err = s.virtualNowNext(ctx, c, now, until)
 				if err != nil {
 					if errors.Is(err, core.ErrPreparing) {
+						core.ReportHomeWorkPending(ctx)
 						continue
 					}
 					return nil, nil, err
@@ -2647,7 +2674,14 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 			c.StreamURL = ""
 			c.redactArchiveSource()
 			c.StreamSources = nil
-			channels = append(channels, s.personalChannel(ctx, c, u))
+			cardChannel := s.personalChannel(ctx, c, u)
+			if maxCandidates > 0 && current == nil {
+				if len(withoutProgramme) < limit {
+					withoutProgramme = append(withoutProgramme, cardChannel)
+				}
+				continue
+			}
+			channels = append(channels, cardChannel)
 			for n := range ps {
 				p := &ps[n]
 				if p != current && !s.allowedOnNow(ctx, u, c, p) {
@@ -2665,6 +2699,12 @@ func (s *Service) onNow(ctx context.Context, u *core.User, now, until time.Time,
 				return channels, programmes, nil
 			}
 		}
+		if maxCandidates > 0 && candidates == maxCandidates {
+			break
+		}
+	}
+	if maxCandidates > 0 {
+		channels = append(channels, withoutProgramme[:min(len(withoutProgramme), limit-len(channels))]...)
 	}
 	return channels, programmes, nil
 }
@@ -2812,6 +2852,11 @@ func (s *Service) readURL(ctx context.Context, raw string, max int64) (string, e
 // Owner changes to mapping, enabled state, channel numbering, favourites and
 // restrictions survive refresh.
 func (s *Service) ImportSource(ctx context.Context, src Source) (Source, error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return src, err
+	}
+	defer done()
 	ctx, cancel := context.WithTimeout(ctx, refreshBudget)
 	defer cancel()
 	if src.ID == "" {
@@ -2995,6 +3040,7 @@ func (s *Service) importSource(ctx context.Context, src Source) (Source, error) 
 var errImportLineupChanged = errors.New("Live TV lineup changed during source import")
 
 func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetched, progPlan programmePlan, progress *progressTracker) (Source, error) {
+	ctx = store.WithSQLiteBackgroundWriter(ctx)
 	cs, g := slices.Clone(fetched.Channels), fetched.Guide
 	pre, err := readImportSnapshot(ctx, s.o.DB, src.ID)
 	if err != nil {
@@ -3044,6 +3090,13 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 			return src, err
 		}
 	}
+	labels := make(map[string]struct{})
+	for _, p := range g.Programmes {
+		if p.Item.Rating != "" {
+			labels[p.Item.Rating] = struct{}{}
+		}
+	}
+	ratings := slices.Collect(maps.Keys(labels))
 	// Keep legacy read-modify-write owner-group edits serialized with auto-add.
 	unlockGroups := func() {}
 	if len(src.Groups) > 0 {
@@ -3051,6 +3104,11 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 		unlockGroups = sync.OnceFunc(s.ownerGroupWriteMu.Unlock)
 	}
 	defer unlockGroups()
+	releaseWriter, err := store.BackgroundWrite(ctx, s.o.DB)
+	if err != nil {
+		return src, err
+	}
+	defer releaseWriter()
 	tx, pre, err := s.beginImportLineup(ctx, dialect, src.ID, pre)
 	if err != nil {
 		return src, err
@@ -3059,6 +3117,9 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	// Bulk edits share this source lock, so refresh cannot restore a stale
 	// enabled/favourite/group snapshot over an edit that already succeeded.
 	if err := s.lockSourceEdits(ctx, tx, []string{src.ID}); err != nil {
+		return src, err
+	}
+	if err := writeCatchUpRatings(ctx, tx, ratings); err != nil {
 		return src, err
 	}
 	var storage string
@@ -3141,6 +3202,7 @@ func (s *Service) saveSourceImport(ctx context.Context, src Source, fetched Fetc
 	if err := tx.Commit(); err != nil {
 		return src, err
 	}
+	releaseWriter()
 	unlockGroups()
 	s.forgetSourceAuth(src.ID)
 	if vodStateChanged && s.o.VODSourceChanged != nil {
@@ -3588,6 +3650,11 @@ func (s *Service) SavePendingSource(ctx context.Context, src Source) (Source, er
 // ImportUpload streams a raw playlist or guide body (gzip is decompressed
 // while reading) into an existing source.
 func (s *Service) ImportUpload(ctx context.Context, id, part string, body io.Reader) (Source, error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return Source{}, err
+	}
+	defer done()
 	src, err := s.storedSourceByID(ctx, id)
 	if err != nil {
 		return src, err

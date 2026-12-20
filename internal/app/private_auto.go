@@ -33,6 +33,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/nodecontrol"
 	"github.com/braedonsaunders/ether/internal/nodewire"
 	"github.com/braedonsaunders/ether/internal/placement"
+	"github.com/braedonsaunders/ether/internal/startup"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -1553,9 +1554,11 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
-	defer a.cluster.Close()
+	// A specialist has no public listener to wait for.
+	a.nowListening()
+	defer a.stopCluster()
 	var background backgroundGroup
-	defer background.Wait()
+	defer a.stopStep("background jobs", startup.StopWork{Kind: "jobs"}, background.Wait)
 	defer cancel()
 	if a.load != nil {
 		background.start(func() { a.load.Run(ctx) })
@@ -1563,7 +1566,11 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	if err := a.startCluster(ctx); err != nil {
 		return err
 	}
-	defer a.startLiveTVPlacement(ctx)()
+	stopPlacement := a.startLiveTVPlacement(ctx)
+	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
+	if a.stats != nil {
+		background.start(func() { a.stats.Run(ctx) })
+	}
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	if a.fetcher != nil {
@@ -1574,16 +1581,12 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	defer stop()
+	defer a.stopStep("private services", startup.StopWork{Kind: "services"}, stop)
 	if front := a.opts.front; front != nil && front.bound() {
 		a.front.Store(front)
 		h := a.specialistProbeHandler()
 		front.open(h, h)
-		defer func() {
-			shutdown, done := context.WithTimeout(context.Background(), 5*time.Second)
-			defer done()
-			front.closeGates(shutdown)
-		}()
+		defer a.drainHTTP(front, 5*time.Second)
 	}
 	if a.cache != nil {
 		background.start(func() { a.cache.RunAccounting(ctx) })
@@ -1594,6 +1597,7 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 
 	select {
 	case <-ctx.Done():
+		a.stopStep("shutdown marker", startup.StopWork{Kind: "services"}, a.problemsService().StopRequested)
 		return a.runResult()
 	case err := <-a.clusterFatal:
 		return err

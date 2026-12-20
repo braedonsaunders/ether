@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/lifecycle"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -34,6 +35,7 @@ type pendingWrites struct {
 	retired map[int64]struct{}
 	mu      sync.Mutex
 	entries map[progressKey]pendingWrite
+	work    lifecycle.Activity
 	seq     uint64
 	closed  bool
 	wake    chan struct{}
@@ -83,6 +85,12 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 	}
 	p.seq++
 	w.seq = p.seq
+	if w.progress.manual() {
+		w.progress.membershipSeq = p.seq
+	}
+	if !ok {
+		p.work.Add()
+	}
 	p.entries[k] = w
 	p.s.gen.Add(1)
 	select {
@@ -207,6 +215,7 @@ func (p *pendingWrites) remove(k progressKey, seq uint64) {
 	defer p.mu.Unlock()
 	if w, ok := p.entries[k]; ok && w.seq == seq {
 		delete(p.entries, k)
+		p.work.Done()
 		p.acknowledgeFenceLocked(k.user)
 	}
 }
@@ -222,6 +231,7 @@ func (p *pendingWrites) acknowledge(k progressKey, applied pendingWrite) {
 	}
 	if w.seq == applied.seq {
 		delete(p.entries, k)
+		p.work.Done()
 		p.acknowledgeFenceLocked(k.user)
 		return
 	}
@@ -271,6 +281,7 @@ func (p *pendingWrites) run() {
 				}
 			} else if current.seq == w.seq {
 				delete(p.entries, k)
+				p.work.Done()
 			}
 			p.mu.Unlock()
 			if fence == nil {

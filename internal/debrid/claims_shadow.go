@@ -13,10 +13,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/config"
 )
 
-// The removal shadow. At every place Ether removes an item from an account
-// today, it also asks what a gate keyed on claims would decide, and counts
-// both side by side by provider and reason. It authorizes nothing and
-// changes no removal: the counts are read before any gate is enforced.
+// The removal counts. Every automatic delete goes through the gate keyed on
+// claims (removeProviderItem), which decides it; these count, by provider
+// and reason, what the gate decided next to what was done (removed, failed
+// or kept).
 
 // claimFacts is the part of a claim the gate looks at.
 type claimFacts struct {
@@ -61,10 +61,11 @@ func gateWouldRemove(reason claimReason, f claimFacts) (bool, string) {
 	return true, "proven trial"
 }
 
-// snapshotFacts reads the removal gate's facts and ack commitment under one lock.
-func (a *claimAttempt) snapshotFacts(id string) (f claimFacts, known, committed bool) {
+// snapshotFacts reads the removal gate's facts and ack commitment under
+// one lock; pending is an ack or proof write whose fate is not known yet.
+func (a *claimAttempt) snapshotFacts(id string) (f claimFacts, known, committed, pending bool) {
 	if a == nil {
-		return claimFacts{}, true, false
+		return claimFacts{}, true, false, false
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -82,53 +83,112 @@ func (a *claimAttempt) snapshotFacts(id string) (f claimFacts, known, committed 
 		now := a.scope.now()
 		f.withinWindow = !now.Before(a.ackedAt) && !now.After(a.ackedAt.Add(claimCleanupWindow))
 	}
-	return f, !a.ackPending, a.ackCommitted
+	return f, !a.ackPending, a.ackCommitted, a.ackPending || a.proofDone != a.proofGen
 }
 
-// removalSnapshot is what an inline gate that never waits would know at
-// the moment of a removal decision, taken before today's removal runs:
-// the claim's facts, its window, and whether its ack row had committed. A
-// lost row never committed, so the gate would keep its item.
+// removalSnapshot is what an inline gate that never waits knows at the
+// moment of a removal decision, taken before the removal runs: the
+// claim's facts, its window, and whether its ack row had committed. A lost
+// row never committed, so the gate keeps its item.
 type removalSnapshot struct {
-	att   *claimAttempt
-	known bool // the ack's fate was known at the decision
-	key   ClaimShadowKey
+	att      *claimAttempt
+	known    bool // the ack's fate was known at the decision
+	pending  bool // the ack or a proof write was still queued
+	deferred bool // the decision waits until they are known
+	facts    claimFacts
+	reason   claimReason
+	key      ClaimShadowKey
 }
 
 func snapshotRemoval(ctx context.Context, att *claimAttempt, reason claimReason, id string) removalSnapshot {
-	facts, known, committed := att.snapshotFacts(id)
+	facts, known, committed, pending := att.snapshotFacts(id)
 	if reason == reasonUncachedTrial && facts.claimed && facts.ownInstall && !facts.queued && facts.origin == originCreated && !facts.mismatch {
-		facts.shared = att.scope.sharingPossible(ctx, id)
+		facts.shared = att.scope.sharingPossible(ctx, id, att.offCaller())
 	}
 	policy, why := gateWouldRemove(reason, facts)
-	return removalSnapshot{att: att, known: known, key: ClaimShadowKey{
+	return removalSnapshot{att: att, known: known, pending: pending, facts: facts, reason: reason, key: ClaimShadowKey{
 		Reason: string(reason), Policy: policy, Why: why, Committed: committed,
 	}}
 }
 
+// mayDefer reports a removal the rule would allow once the writes still
+// queued at the decision commit.
+func (snap removalSnapshot) mayDefer() bool {
+	if !snap.pending {
+		return false
+	}
+	f := snap.facts
+	f.proofPending = false
+	policy, _ := gateWouldRemove(snap.reason, f)
+	return policy
+}
+
 // The existing MayRemove checks cover cluster leases and Play protection.
 // Also look for parallel or superseded acquisitions and items another Play
-// has already taken. A busy lock means unknown. Never wait for this sample.
-func (s *claimScope) sharingPossible(ctx context.Context, id string) bool {
+// has already taken. A busy lock means unknown. Never wait for this sample
+// on a caller's path; off it (patient: a deferred or start decision, which
+// runs right behind the acquisition that still holds the pacer's lock for
+// a moment) a busy lock is tried again for a short while.
+func (s *claimScope) sharingPossible(ctx context.Context, id string, patient bool) bool {
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
-		if !o.p.mu.TryLock() {
+		if !lockSoon(ctx, &o.p.mu, patient) {
 			return true
 		}
-		shared := o.parallel > 1 || o.p.acquiring[o.hash] != o
+		// The owner may have finished by the time a deferred removal is
+		// decided; any other acquisition of the hash shares the item.
+		cur := o.p.acquiring[o.hash]
+		shared := o.parallel > 1 || cur != nil && cur != o
 		o.p.mu.Unlock()
 		if shared {
+			return true
+		}
+	} else if p := s.pacer; p != nil {
+		if !lockSoon(ctx, &p.mu, patient) {
+			return true
+		}
+		running := p.acquiring[strings.ToLower(s.hash)] != nil
+		p.mu.Unlock()
+		if running {
 			return true
 		}
 	}
 	if s.svc == nil {
 		return false
 	}
-	if !s.svc.playTrialsMu.TryLock() {
+	if !lockSoon(ctx, &s.svc.playTrialsMu, patient) {
 		return true
 	}
 	tracked := s.svc.playTrials[leaseKey{s.providerID, id}] != nil
 	s.svc.playTrialsMu.Unlock()
 	return tracked
+}
+
+// lockRetries are the pauses before each further try of a busy lock off a
+// caller's path: about a second in all.
+var lockRetries = []time.Duration{5 * time.Millisecond, 20 * time.Millisecond, 75 * time.Millisecond, 200 * time.Millisecond, 600 * time.Millisecond}
+
+// lockSoon takes mu if it is free; if patient, it tries again after each
+// of lockRetries before giving up. It never blocks on mu itself.
+func lockSoon(ctx context.Context, mu *sync.Mutex, patient bool) bool {
+	if mu.TryLock() {
+		return true
+	}
+	if !patient {
+		return false
+	}
+	for _, d := range lockRetries {
+		t := time.NewTimer(d)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+		if mu.TryLock() {
+			return true
+		}
+	}
+	return false
 }
 
 // report counts the removal with today's outcome. An ack still queued at
@@ -166,7 +226,7 @@ type ClaimShadowKey struct {
 	Why       string // the policy's reason
 	Committed bool   // the claim's ack row had committed at the decision
 	Late      bool   // it committed only after the decision
-	Veto      string // what kept it today before any delete: "config", "in-use" or ""
+	Veto      string // what kept it today before any delete: "config", "in-use", "rule" or ""
 	Today     string // what today's code did: removed, remove-failed or kept
 }
 

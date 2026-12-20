@@ -26,7 +26,7 @@ func sameInstalledRecord(a, b Record) bool {
 	return runtimeRecordFor(a) == runtimeRecordFor(b) &&
 		a.Enabled == b.Enabled && a.Shadow == b.Shadow && a.Verified == b.Verified &&
 		a.SourceKind == b.SourceKind && a.Name == b.Name &&
-		slices.Equal(a.RolesOff, b.RolesOff) &&
+		slices.Equal(a.RolesOff, b.RolesOff) && a.Manifest.SourceScope() == b.Manifest.SourceScope() &&
 		a.ReplaceLibraries == b.ReplaceLibraries
 }
 
@@ -200,6 +200,7 @@ func (m *Manager) broadcast(ctx context.Context, refresh ...string) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer cancel()
 	m.store.invalidateSettings()
+	m.store.invalidateHostAccess()
 	if err := m.reconcileInstalled(ctx, refreshInstalled(false, refresh)); err != nil {
 		m.log.Warn("plugins: refresh installed plugins", "err", err)
 	}
@@ -280,7 +281,16 @@ func (m *Manager) SubscribeInvalidations() func() {
 			m.closeHostedPlaybackTCPScopes()
 		}
 	})
-	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) { refresh(nil) })
+	unsubscribeSettingsStore := m.deps.Bus.Subscribe(pluginSettingsStoreInvalidation, func([]byte) {
+		m.store.invalidateSettings()
+	})
+	// A resync means any number of invalidations may have been missed, so it
+	// must do everything a settings invalidation does, not just refresh:
+	// hosted playback scopes opened under the old settings close too.
+	unsubscribeResync := m.deps.Bus.Subscribe(clusterbus.TopicResync, func([]byte) {
+		m.closeHostedPlaybackTCPScopes()
+		refresh(nil)
+	})
 	unsubscribePlugins := m.deps.Bus.Subscribe(pluginRecordsInvalidation, func(payload []byte) {
 		origin, owners, targeted := strings.Cut(string(payload), "\n")
 		if m.busOrigin != "" && origin == m.busOrigin {
@@ -299,6 +309,7 @@ func (m *Manager) SubscribeInvalidations() func() {
 		unsubscribeHostAccess()
 		unsubscribePlugins()
 		unsubscribeSettings()
+		unsubscribeSettingsStore()
 		unsubscribeResync()
 		retryWG.Wait()
 	}
@@ -386,7 +397,7 @@ func (m *Manager) runtimeAtRecord(ctx context.Context, r Record, key string) (Ru
 		return rt, epoch, nil
 	}
 	if len(r.ManifestRaw) != 0 {
-		current, err := m.store.record(ctx, r.ID)
+		current, err := m.store.cachedRecord(ctx, r.ID)
 		if err != nil {
 			return nil, 0, err
 		}

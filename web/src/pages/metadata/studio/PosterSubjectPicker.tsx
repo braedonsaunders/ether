@@ -69,7 +69,7 @@ export function PosterSubjectPicker({
     const ctl = new AbortController();
     const timer = window.setTimeout(() => {
       api
-        .searchCatalog(needle, undefined, 16, ctl.signal)
+        .searchCatalog(needle, undefined, 16, ctl.signal, true)
         .then((items) => {
           if (ctl.signal.aborted) return;
           const deduped = [...new Map(items.map((item) => [item.key, item])).values()];

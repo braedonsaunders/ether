@@ -810,6 +810,9 @@ func pluginData(p PluginInfo) map[string]any {
 	m := map[string]any{
 		"id": p.ID, "name": truncate(p.Name, 120), "enabled": p.Enabled, "health": p.Health,
 	}
+	if p.RoleSettings != nil {
+		m["roleSettings"] = p.RoleSettings
+	}
 	if p.Version != "" {
 		m["version"] = p.Version
 	}

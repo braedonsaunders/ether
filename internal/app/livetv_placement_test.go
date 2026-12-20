@@ -109,9 +109,16 @@ func TestLiveTVOnlyNodeAdvertisesPrivateReadiness(t *testing.T) {
 			}
 		}
 	}
-	waitForAdvertisement(false)
+	waitForAdvertisement(true)
+	if err := server.cfg.RefreshShared(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := server.cfg.Get().LiveTV.NodeID; got != workerID {
+		t.Fatalf("automatic Live TV placement = %q, want %q", got, workerID)
+	}
 	if err := server.cfg.Update(func(c *config.Config) error {
-		c.LiveTV.NodeID = workerID
+		c.LiveTV.NodeID = ""
+		c.LiveTV.ServerNodes = true
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -119,7 +126,7 @@ func TestLiveTVOnlyNodeAdvertisesPrivateReadiness(t *testing.T) {
 	if err := worker.cfg.RefreshShared(ctx); err != nil {
 		t.Fatal(err)
 	}
-	waitForAdvertisement(true)
+	waitForAdvertisement(false)
 }
 
 func TestLiveTVPlacementNeverSelectsAnUnassignedWorker(t *testing.T) {

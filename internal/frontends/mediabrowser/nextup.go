@@ -95,3 +95,49 @@ func (i *instance) watchOrderEpisodePage(r *http.Request, v *frontend.Viewer, sh
 	}
 	return frontend.Page{Items: items[start:end], Total: len(items), TotalExact: true}, true
 }
+
+// Refresh the authorized episode metadata together. An omitted title retains
+// the metadata Next Up already selected, including scheduled episodes.
+func (i *instance) refreshNextUpEpisodes(r *http.Request, viewer *frontend.Viewer, page []frontend.Title, seriesScoped bool) {
+	var keys []frontend.RatingKey
+	for _, title := range page {
+		if title.Type == frontend.TypeEpisode {
+			keys = append(keys, title.Key)
+		}
+	}
+	if len(keys) == 0 {
+		return
+	}
+	stored := make(map[frontend.RatingKey]frontend.Title, len(keys))
+	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
+		ctx := frontend.WithLocalResponse(r.Context())
+		titles, err := batch.BatchTitles(ctx, viewer, keys)
+		if err != nil {
+			return
+		}
+		for _, title := range titles {
+			stored[title.Key] = title
+		}
+	} else {
+		for _, key := range keys {
+			if title, ok := i.storedListTitle(r, viewer, key); ok {
+				stored[key] = title
+			}
+		}
+	}
+	for n, title := range page {
+		fresh := stored[title.Key]
+		if title.Type != frontend.TypeEpisode || fresh.Type != frontend.TypeEpisode {
+			continue
+		}
+		if seriesScoped {
+			// The series lookup already projected the viewer's episode order.
+			fresh.ShowKey, fresh.ParentKey = title.ShowKey, title.ParentKey
+			fresh.Season, fresh.SeasonTitle, fresh.Episode = title.Season, title.SeasonTitle, title.Episode
+		}
+		if fresh.ShowTitle == "" {
+			fresh.ShowTitle = title.ShowTitle
+		}
+		page[n] = fresh
+	}
+}

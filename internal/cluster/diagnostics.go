@@ -5,6 +5,7 @@ import "time"
 // Diagnostics are heartbeat-carried observations, never placement authority.
 // Missing counters mean unmeasured; zero is reserved for an actual observation.
 type Diagnostics struct {
+	OS                string       `json:"os,omitempty"`
 	Clock             *ClockStatus `json:"clock,omitempty"`
 	SampledAt         time.Time    `json:"sampledAt"`
 	ReadyExisting     bool         `json:"readyExisting"`

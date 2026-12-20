@@ -13,7 +13,12 @@ import { Link } from "react-router-dom";
 import { getLocale, localized, t, tn } from "../../i18n";
 import { translateConfigMessage } from "../../lib/config-fields";
 import { formatNumber } from "../../lib/format";
-import { problemReason, type ProblemLogLine, type TimelineEntry } from "../../lib/problems";
+import {
+  problemReason,
+  problemText,
+  type ProblemLogLine,
+  type TimelineEntry,
+} from "../../lib/problems";
 
 import { supportEvidenceText, supportOutcomeText } from "./supportEvidence";
 
@@ -184,7 +189,14 @@ function TimelineStep({
   let message = entry.textKey
     ? t(entry.textKey)
     : translateConfigMessage(supportEvidenceText(entry.text));
-  if (entry.text === "The account is answering again")
+  if (entry.kind === "recovery" && !entry.text) message = t("Resolved");
+  else if (entry.kind === "occurrence" && entry.detail?.cacheBlocked === "true")
+    message = problemText("problems.system.disk_low.cache.headline", {}, entry.text);
+  else if (entry.kind === "occurrence" && entry.detail?.volume === "data")
+    message = problemText("problems.system.disk_low.data.headline", {}, entry.text);
+  else if (entry.kind === "occurrence" && entry.detail?.volume?.startsWith("cache"))
+    message = problemText("problems.system.disk_low.headline", {}, entry.text);
+  else if (entry.text === "The account is answering again")
     message = t("The account is answering again");
   else if (entry.text === "This play was affected by the account pause")
     message = t("This play was affected by the account pause");
@@ -205,7 +217,7 @@ function TimelineStep({
     message = t("The shared folder is no longer used for the database");
   const beforeRecording = entry.detail?.beforeRecording === "true";
   const detail = Object.entries(entry.detail ?? {}).filter(([key, value]) => {
-    if (key === "beforeRecording") return false;
+    if (key === "beforeRecording" || key === "volume" || key === "cacheBlocked") return false;
     if (reason) return Boolean(value) && (key === "viewer" || key === "note");
     return !playId || (key !== "playId" && key !== "sessionId");
   });

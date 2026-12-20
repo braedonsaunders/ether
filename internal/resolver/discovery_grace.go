@@ -12,9 +12,10 @@ import (
 )
 
 const (
-	discoveryHistoryTTL   = 24 * time.Hour
-	maxDiscoveryHistories = 1024
-	preferredDebridGrace  = 3 * time.Second
+	discoveryHistoryTTL     = 24 * time.Hour
+	maxDiscoveryHistories   = 1024
+	preferredDiscoveryGrace = 3 * time.Second
+	coldSlateGrace          = time.Second
 )
 
 // Comparable searches share evidence across titles without mixing movies,
@@ -51,12 +52,13 @@ func (q discoveryQuality) compare(other discoveryQuality, heightBreaksTies bool)
 }
 
 type discoveryAnswer struct {
-	at           time.Time
-	results      int
-	best         discoveryQuality
-	hasCandidate bool
-	partial      bool
-	lag          time.Duration // time after the first source with a ranked release
+	at             time.Time
+	results        int
+	best           discoveryQuality
+	hasCandidate   bool
+	partial        bool
+	nonTorrentOnly bool
+	lag            time.Duration // time after the first source with a ranked release
 }
 
 func (s *Service) recordDiscoveryAnswers(query discoveryQueryKind, answers map[string]discoveryAnswer) {
@@ -121,6 +123,20 @@ func (s *Service) discoverySourceMayImprove(query discoveryQueryKind, id string,
 	return samples < sourceWaitSkipAfter && late < 3
 }
 
+// addonMayReturnTorrent uses the latest complete, nonempty answer for a
+// comparable search. With no such evidence, keep the source kind's default.
+func (s *Service) addonMayReturnTorrent(query discoveryQueryKind, id string, now time.Time) bool {
+	s.sourceWaitMu.Lock()
+	defer s.sourceWaitMu.Unlock()
+	history := s.discoveryHistory[discoveryHistoryKey{query, id}]
+	for _, answer := range slices.Backward(history) {
+		if now.Sub(answer.at) <= discoveryHistoryTTL && !answer.partial && answer.results > 0 {
+			return !answer.nonTorrentOnly
+		}
+	}
+	return true
+}
+
 // atDiscoveryQualityCeiling uses the owner's quality order, including grouped
 // qualities and the effective profile ceiling. Without an order, the maximum
 // resolution is the ceiling.
@@ -155,13 +171,19 @@ func (p *searchPreparation) atDiscoveryQualityCeiling(lead candidate) bool {
 // discovery delay for an eligible lead; validation and fallback gates
 // still apply at their normal handoff sites.
 func (p *searchPreparation) discoveryHandoffReady(round *sourceRound, lead candidate, elapsed, window time.Duration) bool {
+	if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDiscoveryGrace &&
+		!lead.rel.IsIPTVVOD() && !core.IsSpeculative(p.ctx) && !core.SpeculativeIndexerWork(p.ctx) && !core.IsBackgroundCheck(p.ctx) &&
+		preferredSource(p.svc.resolverCfg().SourcePreference) == PreferIPTV &&
+		round.preferredSourceNeedsWindow(PreferIPTV, time.Now(), p.all) {
+		return false
+	}
 	if elapsed >= window {
-		if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDebridGrace &&
+		if round != nil && !round.query.usenetOnly && window == rankedSourceGrace && elapsed < preferredDiscoveryGrace &&
 			lead.rel.Protocol == core.ProtocolUsenet && !core.IsSpeculative(p.ctx) &&
 			!core.SpeculativeIndexerWork(p.ctx) && !core.IsBackgroundCheck(p.ctx) &&
 			p.svc.resolverCfg().SourcePreference == PreferDebrid {
 			now := time.Now()
-			if now.Sub(p.first) < preferredDebridGrace && round.preferredDebridNeedsWindow(now, p.all) {
+			if now.Sub(p.first) < preferredDiscoveryGrace && round.preferredSourceNeedsWindow(PreferDebrid, now, p.all) {
 				p.waitedForPreferredDebrid = true
 				return false
 			}
@@ -175,16 +197,17 @@ func (p *searchPreparation) discoveryHandoffReady(round *sourceRound, lead candi
 		return false
 	}
 	if p.atDiscoveryQualityCeiling(lead) {
-		return round == nil || !round.otherClassNeedsWindow(lead.rel, time.Now())
+		return p.svc.knownCached(lead.rel) || round == nil || !round.otherClassNeedsWindow(lead.rel, time.Now())
 	}
 	return round != nil && !round.pendingMayImprove(lead, time.Now())
 }
 
-func (r *sourceRound) preferredDebridNeedsWindow(now time.Time, arrived []core.Release) bool {
+func (r *sourceRound) preferredSourceNeedsWindow(preference string, now time.Time, arrived []core.Release) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, src := range r.sources {
-		if !src.torrent {
+		if preference == PreferIPTV && id != core.XtreamVODIndexerID ||
+			preference == PreferDebrid && (!src.torrent || src.nonTorrentOnly && !src.partial) {
 			continue
 		}
 		// A positive status can arrive just before the source publishes its batch.
@@ -203,8 +226,8 @@ func (r *sourceRound) otherClassNeedsWindow(lead core.Release, now time.Time) bo
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	leadKind := r.sources[lead.IndexerID].kind
-	for _, src := range r.sources {
-		if src.kind == "" || src.kind == leadKind {
+	for id, src := range r.sources {
+		if r.notWaited[id] || src.kind == "" || src.kind == leadKind {
 			continue
 		}
 		first := r.firstRows[src.kind]
@@ -225,7 +248,7 @@ func (r *sourceRound) pendingMayImprove(lead candidate, now time.Time) bool {
 	for id, src := range r.sources {
 		switch {
 		case src.status == "":
-			if r.svc.discoverySourceMayImprove(r.query, id, lead, now) {
+			if !r.notWaited[id] && r.svc.discoverySourceMayImprove(r.query, id, lead, now) {
 				return true
 			}
 		case src.results > 0 && now.Sub(src.at) < sourceWaitSettle:

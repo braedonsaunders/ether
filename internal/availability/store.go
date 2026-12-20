@@ -44,6 +44,10 @@ ALTER TABLE availability_feeds ADD COLUMN catchup_front_offset INTEGER NOT NULL 
 ALTER TABLE availability_releases ADD COLUMN check_at BIGINT NOT NULL DEFAULT 0;
 ALTER TABLE availability_releases ADD COLUMN check_result TEXT NOT NULL DEFAULT '';
 ALTER TABLE availability_releases ADD COLUMN check_scope TEXT NOT NULL DEFAULT '';`)
+	store.Register("availability", 17, `CREATE INDEX availability_title_attempt
+ ON availability_releases(rating_key,last_attempt_at,check_at,first_seen,attempts)
+ WHERE last_attempt_at>0 OR attempts>0 OR check_at>0;`)
+	store.Register("availability", 16, `ALTER TABLE availability_releases ADD COLUMN last_attempt_at BIGINT NOT NULL DEFAULT 0;`)
 	store.Register("availability", 12, `ALTER TABLE availability_releases ADD COLUMN check_identity TEXT NOT NULL DEFAULT '';`)
 	store.Register("availability", 8, `ALTER TABLE availability_budget ADD COLUMN last_spent BIGINT NOT NULL DEFAULT 0;`)
 
@@ -144,6 +148,12 @@ CREATE TABLE availability_hidden_retired (
 	// title, every minute. Own component: availability is pinned to the
 	// delivered schema boundary.
 	store.RegisterAfter("availability_retention", "availability")
+	store.RegisterAfter("availability_console_reads", "availability_check_policy")
+	store.Register("availability_console_reads", 1, `
+CREATE INDEX availability_releases_state ON availability_releases(state);
+CREATE INDEX availability_console_checks ON availability_title_checks(gate_policy,kind,rating_key,checked_at);
+`)
+
 	store.Register("availability_retention", 1, `CREATE INDEX availability_feed_items_seen ON availability_feed_items(seen_at); CREATE INDEX availability_releases_last_seen ON availability_releases(last_seen);`)
 	// Invalidate and the console evidence projection look releases up by
 	// checked_id; without an index every call scanned the whole table.
@@ -157,6 +167,9 @@ CREATE TABLE availability_hidden_retired (
 	store.Register("availability_retention", 6, `
 CREATE INDEX availability_releases_home_order ON availability_releases(policy,first_verified DESC,rating_key,id,source_id) WHERE state='verified';
 CREATE INDEX availability_releases_home_title ON availability_releases(policy,rating_key,first_verified,id,source_id) WHERE state='verified';`)
+	store.Register("availability_retention", 7, "SELECT 1;")
+	store.RegisterDialect("availability_retention", 7, store.Postgres, `
+CREATE INDEX availability_feed_match_order ON availability_feed_items(match_title,seen_at DESC,source_id,id);`)
 	store.Register("availability", 7, `ALTER TABLE availability_feeds ADD COLUMN last_new_at BIGINT NOT NULL DEFAULT 0;`)
 	store.Register("availability", 6, hiddenMigration)
 	// covered_since: since when a feed's head polls have overlapped without a
@@ -313,6 +326,9 @@ func observationDigest(r core.Release) string {
 // remember records an observed release candidate without opening its gate.
 func (s *Service) remember(ctx context.Context, f core.ReleaseFeed, t core.Title, r core.Release, policy string) error {
 	_, err := s.rememberRevision(ctx, f, t, r, policy)
+	if errors.Is(err, errFeedGenerationMigrated) || errors.Is(err, store.ErrAvailabilityPolicyChanged) {
+		return nil
+	}
 	return err
 }
 
@@ -335,7 +351,25 @@ func (s *Service) writeObservation(ctx context.Context, f core.ReleaseFeed, t co
 		digest = observationDigest(r)
 	}
 	args := append([]any{r.ID, t.Key, f.ID, f.Generation, raw, t.Title, r.Name, cmp.Or(r.Protocol, f.Protocol), now, now, t.Popularity, policy, digest, releaseCheckIdentity(r, f.Protocol)}, guardArgs...)
-	err = s.db.QueryRowContext(ctx, observationUpsert(1, guard)+` RETURNING revision`, args...).Scan(&revision)
+	query := observationUpsert(1, guard) + ` RETURNING revision`
+	if legacyFeedWrite(f) || store.NeedsAvailabilityPolicyFence(s.db, policy) {
+		tx, finish, err := s.beginPolicyWrite(ctx, policy)
+		if err != nil {
+			return 0, err
+		}
+		defer finish()
+		if err := s.guardLegacyFeedWrite(ctx, tx, f); err != nil {
+			return 0, err
+		}
+		if err := tx.QueryRowContext(ctx, query, args...).Scan(&revision); err != nil {
+			return 0, err
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, err
+		}
+	} else {
+		err = s.db.QueryRowContext(ctx, query, args...).Scan(&revision)
+	}
 	if err == nil {
 		s.publishConsoleEvidence(ctx, t.Key, r, f.ID, policy, -1)
 	}
@@ -378,11 +412,12 @@ func (s *Service) completeObservation(ctx context.Context, q queued, state, reas
 	if c != nil {
 		at, result, scope = c.at, c.result, c.scope
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET state=?,reason=?,verified_at=?,checked_id=?,
+	res, err := s.execPolicyWrite(ctx, policy, `UPDATE availability_releases SET state=?,reason=?,verified_at=?,checked_id=?,
  check_at=COALESCE(?,check_at),check_result=COALESCE(?,check_result),check_scope=COALESCE(?,check_scope),
  first_verified=CASE WHEN first_verified=0 AND ?>0 THEN ? ELSE first_verified END,
+ last_attempt_at=CASE WHEN ?>0 THEN ? ELSE last_attempt_at END,
  policy=?,next_check=?,attempts=attempts+? WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=?`,
-		state, reason, verified, checkedID, at, result, scope, verified, verified, policy, next, attempts, q.id, q.key, q.source, q.generation, q.revision)
+		state, reason, verified, checkedID, at, result, scope, verified, verified, attempts, s.now().Unix(), policy, next, attempts, q.id, q.key, q.source, q.generation, q.revision)
 	if err != nil {
 		return false, err
 	}
@@ -511,7 +546,7 @@ func (s *Service) prune(ctx context.Context) error {
 }
 
 func benign(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrBudgetExhausted)
+	return errors.Is(err, store.ErrAvailabilityPolicyChanged) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, core.ErrBudgetExhausted)
 }
 
 // feedState is a feed's last head release, last scheduled head poll, last
@@ -561,13 +596,13 @@ func safeReason(err error) string {
 func (s *Service) retentionCutoff() time.Time { return s.now().Add(-367 * 24 * time.Hour) }
 
 func (s *Service) deferObservation(ctx context.Context, q queued, policy string, next int64) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE availability_releases SET next_check=?,policy=?
+	_, err := s.execPolicyWrite(ctx, policy, `UPDATE availability_releases SET next_check=?,policy=?
  WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=?`, next, policy, q.id, q.key, q.source, q.generation, q.revision)
 	return err
 }
 
-func (s *Service) dropDueObservation(ctx context.Context, q queued, now int64) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM availability_releases
+func (s *Service) dropDueObservation(ctx context.Context, q queued, policy string, now int64) error {
+	_, err := s.execPolicyWrite(ctx, policy, `DELETE FROM availability_releases
  WHERE id=? AND rating_key=? AND source_id=? AND generation=? AND revision=? AND next_check<=?`, q.id, q.key, q.source, q.generation, q.revision, now)
 	return err
 }

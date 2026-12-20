@@ -32,7 +32,7 @@ func TestKeepWaitSites(t *testing.T) {
 	}
 	root := "../.."
 	scope := map[string]bool{}
-	for _, name := range strings.Fields("resolver newznab debrid cardigann stremio animemap tmdb tvdb livetv catalog plugins/adapters") {
+	for _, name := range strings.Fields("resolver newznab debrid cardigann stremio animemap tmdb tvdb livetv catalog plugins/adapters plugins/catalogue") {
 		scope["internal/"+name] = true
 	}
 	err = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {

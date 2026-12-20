@@ -35,7 +35,10 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 	// Feed polls are re-tagged as feed by the indexer manager.
 	ctx = core.WithIndexerPurpose(ctx, core.IndexerPurposeAvailability)
 	if kind == verifyCheck {
-		ctx = core.WithUnattendedMedia(ctx)
+		ctx = core.WithMeteredUsenetBody(core.WithUnattendedMedia(ctx))
+		if s.d.Active != nil && s.d.Active() {
+			ctx = core.WithPlaybackUsenetCheck(ctx)
+		}
 	}
 	if (kind == verifyCheck && s.checksEnabled(cfg)) || (kind == channelSearch && cfg.Verify) {
 		ctx = core.WithSpeculativeGrabs(ctx)
@@ -52,8 +55,8 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			return nil
 		}
 		live := s.cfg().Availability
-		if s.d.Active != nil && s.d.Active() && !feed {
-			return context.Canceled
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if (feed && kind != channelSearch && !live.Monitor) || (!feed && !s.checksEnabled(live)) {
 			return context.Canceled
@@ -79,7 +82,7 @@ func (s *Service) budgetContext(ctx context.Context, kind requestKind) context.C
 			}
 		}
 		budgets := s.budgets()
-		sources := s.d.Feeds.FeedSources()
+		sources := s.feedSources()
 		receipt := core.BackgroundReceiptFrom(ctx)
 		if f, ok := sourceByID(sources, source); ok && resource == "hit" {
 			// Stage hand-backs locally until every allowance and the pacing
@@ -240,7 +243,7 @@ func (s *Service) pageRoom(ctx context.Context, f core.ReleaseFeed, budgets conf
 		}
 	}
 	var feeds []core.ReleaseFeed
-	for _, src := range s.d.Feeds.FeedSources() {
+	for _, src := range s.feedSources() {
 		if !src.UnlimitedDailyLimit || budgets.CustomBudgets() {
 			feeds = append(feeds, src)
 		}

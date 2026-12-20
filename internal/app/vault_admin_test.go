@@ -2,6 +2,7 @@ package app
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
@@ -183,5 +185,51 @@ func TestVaultReleasesResolvesIndexerNamesAndSortsServerSide(t *testing.T) {
 	}
 	if code, _ := get(url.Values{"cursor": {"not-a-cursor"}}); code != http.StatusBadRequest {
 		t.Fatalf("invalid cursor status=%d, want 400", code)
+	}
+}
+
+func TestVaultFetchesListsTheDownloadRecord(t *testing.T) {
+	db := store.OpenTest(t)
+	m := newznab.NewManager(db, nil, newznab.Options{})
+	t.Cleanup(m.Close)
+	at := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC).UnixMilli()
+	for i, title := range []int64{int64(core.MovieKey(603)), 0} {
+		if _, err := db.ExecContext(t.Context(), `INSERT INTO newznab_fetches(id,fetched_at,duration_ms,indexer_id,release_id,link_alias,name,size,title_key,show_key,purpose,requests,outcome,status,vault_key)
+			VALUES(?,?,12,'idx','rel','link:ab','Film.1999',10,?,0,'playback',1,'downloaded',0,'nzb:k')`, fmt.Sprint("f", i), at+int64(i), title); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := &App{indexers: m}
+	mux := http.NewServeMux()
+	a.registerVaultAdmin(mux)
+	get := func(query string) (int, newznab.FetchPage) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/vault/fetches"+query, nil))
+		var page newznab.FetchPage
+		if rec.Code == http.StatusOK {
+			if err := json.NewDecoder(rec.Body).Decode(&page); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return rec.Code, page
+	}
+	if code, page := get(""); code != 200 || len(page.Fetches) != 2 || page.Fetches[0].ID != "f1" || page.Fetches[1].VaultKey != "nzb:k" {
+		t.Fatalf("list %d %+v", code, page)
+	}
+	if code, page := get(fmt.Sprintf("?title=%d", core.MovieKey(603))); code != 200 || len(page.Fetches) != 1 || page.Fetches[0].ID != "f0" {
+		t.Fatalf("title filter %d %+v", code, page)
+	}
+	code, page := get("?limit=1")
+	if code != 200 || len(page.Fetches) != 1 || page.Next == "" {
+		t.Fatalf("first page %d %+v", code, page)
+	}
+	if code, rest := get("?limit=1&cursor=" + url.QueryEscape(page.Next)); code != 200 || len(rest.Fetches) != 1 || rest.Fetches[0].ID != "f0" {
+		t.Fatalf("second page %d %+v", code, rest)
+	}
+	for _, bad := range []string{"?cursor=x", "?limit=0", "?limit=501", "?title=-3"} {
+		if code, _ := get(bad); code != http.StatusBadRequest {
+			t.Fatalf("%s = %d", bad, code)
+		}
 	}
 }

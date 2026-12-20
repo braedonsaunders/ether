@@ -23,21 +23,23 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/google/uuid"
 )
 
 // result is one timed request.
 type Result struct {
-	SchemaVersion  int           `json:"schemaVersion,omitempty"`
-	Phase          string        `json:"phase"`
-	Client         string        `json:"client"`
-	Surface        string        `json:"surface"`
-	Route          string        `json:"route,omitempty"`
-	Step           string        `json:"step"`
-	Class          string        `json:"class"`
-	Viewer         string        `json:"viewer"`
-	Tag            string        `json:"tag"`
-	Status         int           `json:"status"`
-	ExpectedStatus int           `json:"expectedStatus,omitempty"`
+	SchemaVersion  int    `json:"schemaVersion,omitempty"`
+	Phase          string `json:"phase"`
+	Client         string `json:"client"`
+	Surface        string `json:"surface"`
+	Route          string `json:"route,omitempty"`
+	Step           string `json:"step"`
+	Class          string `json:"class"`
+	Viewer         string `json:"viewer"`
+	Tag            string `json:"tag"`
+	Status         int    `json:"status"`
+	ExpectedStatus int    `json:"expectedStatus,omitempty"`
+	retryAfter     bool
 	Bytes          int           `json:"bytes"`
 	BodySHA        string        `json:"bodySha256,omitempty"`
 	Dur            time.Duration `json:"dur"`
@@ -226,7 +228,11 @@ func (r *Runner) runClient(ctx context.Context, phase string, c Client, v Viewer
 	}
 }
 
-func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st Step) {
+func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st Step) Result {
+	return r.doAt(ctx, phase, c, s, st, r.basePort)
+}
+
+func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, st Step, basePort int) Result {
 	if r.before != nil {
 		r.before(ctx, phase, c.Name, st.Name)
 	}
@@ -267,7 +273,7 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		}
 		res.Skipped = "missing {" + missing + "}"
 		r.record(res)
-		return
+		return res
 	}
 	fullPath := path
 	if r.shared {
@@ -280,9 +286,9 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	if body != "" {
 		reader = strings.NewReader(body)
 	}
-	port := r.basePort + c.Port
+	port := basePort + c.Port
 	if r.shared {
-		port, path = r.basePort, c.SharedPrefix+path
+		port, path = basePort, c.SharedPrefix+path
 	}
 	httpClient := r.http
 	if st.ColdLineup {
@@ -303,13 +309,18 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	if err != nil {
 		res.Err = err.Error()
 		r.record(res)
-		return
+		return res
 	}
 	req.Header = c.Headers(&session{Viewer: s.Viewer, vars: vars})
 	if st.Headers != nil {
 		st.Headers(req.Header, vars)
 	}
 	req.Header.Set("X-Ether-Perf-Tag", tag)
+	if st.ColdHome && c.Surface == "plex" {
+		// Client ID is intentionally absent from Plex's Home key. Use an
+		// otherwise inert parameter so every sample starts with a cache miss.
+		req.URL.RawQuery += "&etherPerfHomeBuild=" + uuid.NewString()
+	}
 	if body != "" && req.Header.Get("Content-Type") == "" && json.Valid([]byte(body)) {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -331,7 +342,7 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	if err != nil {
 		res.Dur, res.Err = time.Since(start), err.Error()
 		r.record(res)
-		return
+		return res
 	}
 	buf, err := io.ReadAll(resp.Body)
 	resp.Body.Close()
@@ -367,13 +378,13 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		if decodeErr != nil {
 			res.Err = "could not decode gzip: " + decodeErr.Error()
 			r.record(res)
-			return
+			return res
 		}
 	}
 	if err != nil && !streamWindowEnded {
 		res.Err = err.Error()
 		r.record(res)
-		return
+		return res
 	}
 	if measure && bodyComplete {
 		res.GzipBytes = gzipSize(buf)
@@ -388,7 +399,12 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 		}
 	}
 	res.Bytes = len(buf)
-	if st.Accept != nil && !st.Accept(buf) {
+	if delay, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && delay > 0 {
+		res.retryAfter = true
+	}
+	if st.ColdHome && resp.Header.Get("X-Ether-Home-Partial") == "1" {
+		res.Err = "cold Home did not complete"
+	} else if st.Accept != nil && !st.Accept(buf) {
 		res.Err = "protocol rejected the request"
 	}
 	if bodyComplete {
@@ -412,6 +428,7 @@ func (r *Runner) do(ctx context.Context, phase string, c Client, s *session, st 
 	}
 	r.saveBody(res, buf)
 	r.record(res)
+	return res
 }
 
 // SetBefore runs fn before each request: the gate waits there for the

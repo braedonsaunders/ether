@@ -549,6 +549,14 @@ func (i *instance) genreItems(r *http.Request, viewer *frontend.Viewer, title fr
 	if err != nil {
 		return out
 	}
+	var numbers map[string]int32
+	if i.protocol == "emby" {
+		allowed := make([]string, 0, len(authorized))
+		for name := range authorized {
+			allowed = append(allowed, name)
+		}
+		numbers = i.embyFacetNumbers(r.Context(), "genre", allowed)
+	}
 	for _, name := range names {
 		id := authorized[name]
 		if id == "" {
@@ -556,11 +564,10 @@ func (i *instance) genreItems(r *http.Request, viewer *frontend.Viewer, title fr
 		}
 		var wireID any = id
 		if i.protocol == "emby" {
-			compact, err := i.embyFacetNumber(r.Context(), "genre", name)
-			if err != nil || compact <= 0 {
-				continue
+			wireID = embyFacetFallback("genre", name)
+			if compact := numbers[name]; compact > 0 {
+				wireID = compact
 			}
-			wireID = compact
 		}
 		out = append(out, map[string]any{"Id": wireID, "Name": name})
 	}
@@ -661,9 +668,7 @@ func (i *instance) boxSetDTO(collection frontend.Collection) map[string]any {
 // prefetchSeriesFacts reads the page's series studios together and remembers
 // missing or inaccessible parents before shaping individual rows.
 func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
-	source, ok := i.host.Experience.(interface {
-		BatchTitles(context.Context, *frontend.Viewer, []frontend.RatingKey) ([]frontend.Title, error)
-	})
+	source, ok := i.host.Experience.(frontend.TitleBatchReader)
 	if !ok {
 		return
 	}
@@ -684,7 +689,10 @@ func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer,
 		seen[key] = true
 		keys = append(keys, key)
 	}
-	parents, err := source.BatchTitles(r.Context(), viewer, keys)
+	if len(keys) == 0 {
+		return
+	}
+	parents, err := seriesDisplayTitles(r.Context(), source, viewer, keys)
 	if err != nil {
 		return
 	}
@@ -696,6 +704,15 @@ func (i *instance) prefetchSeriesFacts(r *http.Request, viewer *frontend.Viewer,
 	}
 }
 
+func seriesDisplayTitles(ctx context.Context, source frontend.TitleBatchReader, viewer *frontend.Viewer, keys []frontend.RatingKey) ([]frontend.Title, error) {
+	if display, ok := source.(interface {
+		BatchSeriesDisplayTitles(context.Context, *frontend.Viewer, []frontend.RatingKey) ([]frontend.Title, error)
+	}); ok {
+		return display.BatchSeriesDisplayTitles(ctx, viewer, keys)
+	}
+	return source.BatchTitles(ctx, viewer, keys)
+}
+
 // fillSeriesTitles copies each episode or season's show title onto the row
 // when the list item did not carry it. A batch serves the page.
 func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, titles []frontend.Title) {
@@ -703,31 +720,73 @@ func (i *instance) fillSeriesTitles(r *http.Request, viewer *frontend.Viewer, ti
 		return
 	}
 	names := map[frontend.RatingKey]string{}
+	studios, _ := r.Context().Value(seriesStudioCacheKey{}).(map[frontend.RatingKey]string)
 	if batch, ok := i.host.Experience.(frontend.TitleBatchReader); ok {
 		var keys []frontend.RatingKey
+		wantsName := make(map[frontend.RatingKey]bool)
 		for _, title := range titles {
-			if title.ShowTitle != "" || (title.Type != "episode" && title.Type != "season") {
+			if title.Type != "episode" && title.Type != "season" {
 				continue
 			}
 			show := parentShowKey(title)
-			if _, seen := names[show]; show != 0 && !seen {
+			if show == 0 {
+				continue
+			}
+			_, studioLoaded := studios[show]
+			needStudio := i.protocol == "jellyfin" && studios != nil && !studioLoaded
+			wantsName[show] = wantsName[show] || title.ShowTitle == ""
+			if _, seen := names[show]; !seen && (wantsName[show] || needStudio) {
 				keys = append(keys, show)
 				names[show] = ""
 			}
 		}
 		if len(keys) > 0 {
-			parents, _ := batch.BatchTitles(r.Context(), viewer, keys)
-			// Keep the stored lookup as a fallback for catalogue shows that
-			// the batch reader could not supply.
-			for _, key := range keys {
-				if !key.IsPluginKey() {
-					delete(names, key)
+			parents, err := seriesDisplayTitles(r.Context(), batch, viewer, keys)
+			published := frontend.PublishedAvailability(r.Context()) && err == nil
+			if !published {
+				// Older title readers can omit catalogue rows that the point
+				// lookup knows about.
+				for _, key := range keys {
+					if !key.IsPluginKey() {
+						delete(names, key)
+					}
 				}
 			}
 			for _, parent := range parents {
+				i.rememberSeriesStudio(r, parent.Key, parent.Studios)
 				if parent.Title != "" && (parent.Type == "" || parent.Type == "show") {
 					names[parent.Key] = parent.Title
-					i.rememberSeriesStudio(r, parent.Key, parent.Studios)
+				}
+			}
+			if published {
+				// The stored point lookup waived discovery-only rules. Give
+				// those parents the same second chance in one batch.
+				var missing []frontend.RatingKey
+				for _, key := range keys {
+					if wantsName[key] && names[key] == "" && !key.IsPluginKey() {
+						missing = append(missing, key)
+					}
+				}
+				if len(missing) > 0 {
+					ctx := frontend.WithDirectLookup(r.Context())
+					fallback, err := seriesDisplayTitles(ctx, batch, viewer, missing)
+					if err == nil {
+						for _, parent := range fallback {
+							if parent.Type == "" || parent.Type == "show" {
+								names[parent.Key] = parent.Title
+								i.rememberSeriesStudio(r, parent.Key, parent.Studios)
+							}
+						}
+					} else {
+						for _, key := range missing {
+							delete(names, key)
+						}
+					}
+				}
+			}
+			if err == nil {
+				for _, key := range keys {
+					i.rememberSeriesStudio(r, key, nil)
 				}
 			}
 		}
@@ -1393,6 +1452,7 @@ func (i *instance) jellyfinEditions(r *http.Request, viewer *frontend.Viewer, ti
 				continue
 			}
 			id = handle
+			i.listed.remember(scope, handle, title.Key)
 		}
 		source := i.mediaSourceDTO(id, version.Media)
 		if len(versions) > 1 {

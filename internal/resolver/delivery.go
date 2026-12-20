@@ -30,11 +30,7 @@ func (s *Service) ObserveSlowPlaybackSource(title core.RatingKey, r core.Release
 	if r.ID == "" || path == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if err := s.storeSlowPlayback(ctx, playbackSourceKey{title, slowPlaybackPath{r.ID, path}}, s.now().Add(slowPlaybackRetention).Unix()); err != nil {
-		s.logger().Warn("could not remember slow playback", "error", err)
-	}
+	s.rememberSlowPlayback(playbackSourceKey{title, slowPlaybackPath{r.ID, path}}, s.now())
 }
 
 func (s *Service) ObserveRecoveredPlaybackSource(title core.RatingKey, r core.Release) {

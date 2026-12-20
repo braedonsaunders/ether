@@ -328,6 +328,8 @@ export interface SettingsSchema {
 }
 
 export interface SourceMeta {
+  /** Where Ether offers the source. Defaults to shared. */
+  scope?: "own" | "shared";
   class: "debrid" | "usenet" | "indexer" | "direct";
   abilities?: string[];
   limits?: Record<string, unknown>;
@@ -354,6 +356,8 @@ export interface FileCoverageResponse {
 export interface SourceSearchMeta {
   categories: number[];
   lookups?: string[];
+  /** Lets Ether send scheduled and warm-up category searches. Defaults to false. */
+  background?: boolean;
 }
 
 export interface ChannelsMeta {
@@ -1183,15 +1187,23 @@ export interface SetupStep {
   optional?: boolean;
   grant?: "folders";
   appToken?: string;
-  pairing?: SetupPairing;
+  pairing?: SetupPairing | AdapterSetupPairing;
   link?: string;
   linkLabel?: string;
 }
 
 /** Two distinct plugin routes under /ether/v1/setup/<step>/. */
 export interface SetupPairing {
+  adapter?: never;
   start: string;
   poll: string;
+}
+
+/** Key of this plugin's frontend adapter with pairingPaths. */
+export interface AdapterSetupPairing {
+  adapter: string;
+  start?: never;
+  poll?: never;
 }
 
 export interface SetupMeta {
@@ -1331,7 +1343,7 @@ export interface NZBIdentity {
 }
 
 export interface SourceQuery {
-  /** Caller-owned media kind whose search categories Ether should use. */
+  /** Caller-owned media kind whose search categories Ether should use. Use it instead of category to include the library’s own source. */
   mediaKind?: string;
   kind:
     | "indexer_search"
@@ -1837,6 +1849,7 @@ export interface EtherManifestBlock {
 }
 
 export interface Manifest {
+  adult?: boolean;
   id: string;
   version: string;
   minEther?: string;

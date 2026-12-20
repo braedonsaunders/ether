@@ -106,6 +106,13 @@ type TitleFact struct {
 	Value string `json:"value"`
 }
 
+// PosterBrand describes a show's original network or a movie's first production company.
+type PosterBrand struct {
+	ID       int    `json:"id,omitempty"`
+	Name     string `json:"name,omitempty"`
+	LogoPath string `json:"logoPath,omitempty"`
+}
+
 // Title is a catalogue item: movie, show, season or episode. Image paths are
 // TMDB paths ("/abc.jpg"); the front end turns them into URLs.
 type Title struct {
@@ -117,6 +124,10 @@ type Title struct {
 
 	// AwaitingEpisodeRelease marks a metadata-only episode in a client listing.
 	AwaitingEpisodeRelease bool `json:"-"`
+
+	// Season summary counts are provisional until the episode mirror commits.
+	SeasonSummaryOnly         bool `json:"-"`
+	SeasonSummaryEpisodeCount int  `json:"-"`
 
 	AttachedSource bool `json:"-"`
 	ManualArtwork  int  `json:"-"`
@@ -226,8 +237,9 @@ type Title struct {
 	Runtime                     time.Duration `json:"runtime,omitempty"`
 	Status                      string        `json:"status,omitempty"` // TMDB status: Released, In Production, Ended...
 
-	Genres   []string `json:"genres,omitempty"`
-	Keywords []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
+	Genres             []string `json:"genres,omitempty"`
+	PlayedCreditsScene string   `json:"-"`                  // Positive evidence from a played movie.
+	Keywords           []string `json:"keywords,omitempty"` // TMDB keywords (lower-case), for content-based recommendations
 	// AlternativeTitles are other names the title goes by (TMDB alternative
 	// titles: romanized originals, regional and working titles). Release
 	// matching only; never serialized (additive). Episodes and seasons carry
@@ -273,6 +285,8 @@ type Title struct {
 	StillPath    string `json:"stillPath,omitempty"` // episodes
 	LogoPath     string `json:"logoPath,omitempty"`
 	ThumbPath    string `json:"-"` // plugin item 16:9 thumb role when present
+	// PosterBrand is the original TV network or the first movie production company.
+	PosterBrand *PosterBrand `json:"-"`
 	// TitledBackdropPath holds the best language-tagged landscape artwork path
 	// captured alongside title details, with TitledBackdropLanguage recording its
 	// ISO 639-1 tag.
@@ -442,7 +456,9 @@ var (
 	ErrBudgetExhausted     = errors.New("indexer daily budget exhausted")
 	ErrIndexerHostBusy     = errors.New("indexer host busy")
 	ErrStreamLimit         = errors.New("stream limit reached")
+	ErrPlexSignInRejected  = errors.New("This device's Plex sign-in wasn't accepted")
 	ErrUnauthorized        = errors.New("unauthorized")
+	ErrForbidden           = errors.New("frontend: forbidden")
 	// ErrPolicyUnconfirmed means the durable policy store could not be read.
 	// Callers may keep an unrestricted cached decision. Restricted viewers fail closed.
 	ErrPolicyUnconfirmed = errors.New("policy store unavailable")
@@ -488,13 +504,28 @@ type PlaybackRejectionReason uint8
 
 const PlaybackRejectionSceneDateMismatch PlaybackRejectionReason = 1
 
-// ErrNoCopyFound reports that a search returned no releases.
+// ErrNoCopyFound reports that a search found no copies of the requested title.
 var ErrNoCopyFound error = noCopyFoundError{}
 
 type noCopyFoundError struct{}
 
 func (noCopyFoundError) Error() string { return "No copy was found" }
 func (noCopyFoundError) Unwrap() error { return ErrNotAvailable }
+
+// OnlyDifferentTitlesError carries the owner's reason for a no-copy outcome.
+type OnlyDifferentTitlesError struct {
+	// Title is the parsed name of the search's sole candidate, when known.
+	Title string
+}
+
+func (e *OnlyDifferentTitlesError) Error() string {
+	if e.Title != "" {
+		return fmt.Sprintf("The only copy found was for a different title (%s).", e.Title)
+	}
+	return "The search only found copies for other titles."
+}
+
+func (*OnlyDifferentTitlesError) Unwrap() error { return ErrNoCopyFound }
 
 // NoProfileReleaseError carries the quality profile used for a search with no match.
 type NoProfileReleaseError struct {
@@ -697,6 +728,8 @@ type User struct {
 	// Timestamps are internal identity metadata and do not change existing wire JSON.
 	CreatedAt time.Time `json:"-"`
 	UpdatedAt time.Time `json:"-"`
+	// DefaultVelaSkinID is the optional default for this viewer’s Vela profile.
+	DefaultVelaSkinID string `json:"-"`
 	// Delegated marks short-lived server credentials; these never grant owner access.
 	Delegated bool `json:"-"`
 	// PlexRestricted marks a managed Plex Home profile.
@@ -759,9 +792,14 @@ func embeddedImageSubtitleFormat(codec string) string {
 }
 
 type ClientCaps struct {
+	// RestartSourceID carries an authenticated delivery binding's previous
+	// source ID into local playback accounting.
+	RestartSourceID string `json:"-"`
+	// RestartRangeStart is the requested byte position of a continuing part.
+	RestartRangeStart int64 `json:"-"`
 	// NoDeviceFit selects a source for storage or availability without a playback device.
 	NoDeviceFit                  bool       `json:"-"`
-	Screen                       ScreenSize `json:"screen,omitzero"`
+	Screen                       ScreenSize `json:"-"`
 	ImageSubtitleWindowsExplicit bool       `json:"imageSubtitleWindowsExplicit,omitempty"`
 	// StaticRead scopes a MediaBrowser file fallback to its own playback slot.
 	StaticRead         bool `json:"-"`
@@ -774,6 +812,10 @@ type ClientCaps struct {
 	// DV81Declared records an affirmative 8.1 declaration from a client
 	// whose protocol represents Dolby Vision variants outside that list.
 	DV81Declared bool `json:"dv81Declared,omitempty"`
+	// DV81FMP4HLS allows preserving Dolby Vision 8.1 video in fMP4 HLS.
+	DV81FMP4HLS bool `json:"dv81Fmp4Hls,omitempty"`
+	// DV81Unsupported records a profile's explicit refusal of DV 8.1.
+	DV81Unsupported bool `json:"dv81Unsupported,omitempty"`
 	// DVProfilesForced records an owner-forced non-empty Dolby Vision profile list.
 	DVProfilesForced bool `json:"-"`
 	// ForcedOverrideApplied records a runtime declaration replaced by an owner edit.
@@ -915,6 +957,9 @@ type ClientCaps struct {
 	// videoDecoders=h264{resolution:1080} declaration. MaxHeight stays the
 	// ceiling of the tallest codec the client decodes (additive).
 	VideoMaxHeights map[string]int `json:"videoMaxHeights,omitempty"`
+	// VideoMaxBitrates bounds one decoder or transcode target codec when
+	// a profile declares per-codec video.bitrate limits (additive).
+	VideoMaxBitrates map[string]int `json:"videoMaxBitrates,omitempty"`
 
 	// SegmentedSurroundOff keeps Dolby/DTS/TrueHD audio out of
 	// segmented output because a start stalled on it for this client.

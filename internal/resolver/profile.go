@@ -565,9 +565,6 @@ func decideProfile(q config.Quality, caps core.ClientCaps, user *core.User, targ
 		caps.MaxHeight = caps.DownloadSourceMaxHeight
 	}
 	caps, eff := applyClientRules(q, caps, user, target)
-	if eff.choice.source == ProfileFromRule || caps.QualityRuleMaxHeight > 0 || caps.QualityRuleMaxBitrateKbps > 0 {
-		caps.Screen = core.ScreenSize{}
-	}
 	prof := eff.choice.profile
 	// Deep-copy slices so callers cannot mutate config.
 	prof.PreferredLanguages = append([]string(nil), prof.PreferredLanguages...)

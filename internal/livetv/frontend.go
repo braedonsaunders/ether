@@ -472,6 +472,14 @@ func (h liveTVHost) LogoKey() []byte {
 	return nil
 }
 
+func (h liveTVHost) SampleOnNow(ctx context.Context, u *frontend.User, now time.Time, limit int) ([]frontend.LiveTVChannel, []frontend.LiveTVProgramme, error) {
+	cs, ps, err := h.s.OnNowSample(ctx, u, now, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	return toFrontendChannels(cs), toFrontendProgrammes(ps), nil
+}
+
 func (h liveTVHost) FilterDiscovery(ctx context.Context, u *frontend.User, ps []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, []frontend.LiveTVChannel, error) {
 	var err error
 	ctx, _, err = h.s.withPolicy(ctx, u)

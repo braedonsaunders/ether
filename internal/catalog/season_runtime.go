@@ -20,9 +20,9 @@ SELECT COALESCE(
   (SELECT episode_count FROM catalog_order_seasons
    WHERE show_key=? AND provider=? AND order_kind=? AND season=? AND episode_count>0),
   (SELECT MAX(child_count) FROM catalog_titles
-   WHERE show_key=? AND season=? AND type='season' AND child_count>0 AND ?),
+   WHERE show_key=? AND season=? AND type='season' AND child_count>0 AND ?<>0),
   (SELECT COUNT(*) FROM catalog_titles
-   WHERE show_key=? AND season=? AND type='episode' AND ?)
+   WHERE show_key=? AND season=? AND type='episode' AND ?<>0)
 )`, show, order.Source, order.Kind, t.Season,
 		show, t.Season, order == tmdbAired,
 		show, t.Season, order == tmdbAired).Scan(&count)

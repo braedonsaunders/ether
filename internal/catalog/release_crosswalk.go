@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"time"
@@ -17,7 +18,7 @@ import (
 
 var tvdbAired = core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderAired}
 
-const releaseCrosswalkVersion = 2
+const releaseCrosswalkVersion = 3
 
 func init() {
 	// Keep this derived cache separate from episode identities and rating keys.
@@ -52,8 +53,8 @@ func crosswalkOrder(order core.EpisodeOrder) bool {
 		!(order.Source == core.MetadataTVDB && (order.Kind == core.OrderAired || order.Kind == "official"))
 }
 
-// ReleaseCrosswalk reads the show metadata cache. Foreground release discovery
-// can fill an absent entry for episodes mirrored before the cache existed.
+// ReleaseCrosswalk reads the show metadata cache. Old versions rebuild in the
+// background. Foreground release discovery can fill absent or expired entries.
 func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, req core.SearchRequest, cachedOnly bool) (core.ReleaseNumbering, error) {
 	order := req.EffectiveEpisodeOrder()
 	if !crosswalkOrder(order) || showKey.Kind() != core.KindShow || req.ManualQuery != "" {
@@ -70,6 +71,10 @@ func (c *Catalog) ReleaseCrosswalk(ctx context.Context, showKey core.RatingKey, 
 	show, err := c.storedTitle(ctx, showKey)
 	if err != nil {
 		return core.ReleaseNumbering{}, err
+	}
+	if store.CatalogueRead(ctx) || previous.Version != 0 && previous.Version != releaseCrosswalkVersion {
+		c.refreshReleaseCrosswalkLater(ctx, show, order)
+		return previous.numbering(req), nil
 	}
 	walk, err := c.ensureReleaseCrosswalk(ctx, show, order)
 	if err != nil && previous.Different {
@@ -240,10 +245,17 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, inferAbsolute bool
 	for _, ep := range aired {
 		airedNames[name(ep)] = true
 	}
+	beforeDate := maps.Clone(matched)
 	match(func(i int) string { return day(shown[i]) }, func(j int) string { return day(aired[j]) }, func(i, j int) bool {
 		a, b := name(shown[i]), name(aired[j])
 		return compatible(i, j) && (a == b || !(a != "" && airedNames[a] || b != "" && shownNames[b]))
 	})
+	dateOnly := map[int]bool{}
+	for i := range matched {
+		if _, alreadyMatched := beforeDate[i]; !alreadyMatched {
+			dateOnly[i] = true
+		}
+	}
 	match(func(i int) string { return name(shown[i]) }, func(j int) string { return name(aired[j]) }, compatible)
 	// TMDB aired episodes have no explicit absolute number. Infer a shared
 	// ordinal only when the complete regular lists have equal lengths and
@@ -277,7 +289,7 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, inferAbsolute bool
 	// Providers often list a season identically while sharing no evidence:
 	// translated or placeholder titles, absent or shifted dates. Episodes
 	// still unmatched in such a season keep their shared coordinate.
-	matchSameSeasonNumbers(shown, aired, matched, used, compatible)
+	matchSameSeasonNumbers(shown, aired, matched, dateOnly, compatible)
 	// Both lists are sorted by season and episode. Identical coordinates
 	// establish a shared order unless a stronger match points elsewhere
 	// or the episodes at those coordinates have conflicting provider IDs.
@@ -308,11 +320,9 @@ func buildReleaseCrosswalk(shown, aired []core.EpisodeDetail, inferAbsolute bool
 	return walk
 }
 
-// matchSameSeasonNumbers pairs unmatched episodes by coordinate in every
-// regular season whose episode numbers are identical on both sides. A season
-// touched by a stronger match between different coordinates is left alone:
-// its unmatched episodes may have moved as well.
-func matchSameSeasonNumbers(shown, aired []core.EpisodeDetail, matched map[int]int, used map[int]bool, compatible func(int, int) bool) {
+// matchSameSeasonNumbers pairs regular seasons with identical coordinates
+// and compatible IDs when the existing matches support the shared order.
+func matchSameSeasonNumbers(shown, aired []core.EpisodeDetail, matched map[int]int, dateOnly map[int]bool, compatible func(int, int) bool) {
 	index := func(eps []core.EpisodeDetail) (map[int]map[core.EpisodeNumber]int, map[int]bool) {
 		seasons, repeated := map[int]map[core.EpisodeNumber]int{}, map[int]bool{}
 		for i, ep := range eps {
@@ -330,14 +340,26 @@ func matchSameSeasonNumbers(shown, aired []core.EpisodeDetail, matched map[int]i
 	shownSeasons, shownRepeated := index(shown)
 	airedSeasons, airedRepeated := index(aired)
 	moved := map[int]bool{}
+	kept, dateMoves := map[int]int{}, map[int]int{}
 	for i, j := range matched {
-		if a, b := numberOf(shown[i]), numberOf(aired[j]); a != b {
+		a, b := numberOf(shown[i]), numberOf(aired[j])
+		switch {
+		case a == b:
+			kept[a.Season]++
+		case a.Season == b.Season && dateOnly[i]:
+			dateMoves[a.Season]++
+		default:
 			moved[a.Season], moved[b.Season] = true, true
 		}
 	}
 	for season, left := range shownSeasons {
 		right := airedSeasons[season]
 		if season <= 0 || moved[season] || shownRepeated[season] || airedRepeated[season] || len(left) != len(right) {
+			continue
+		}
+		// Shifted air dates can cause a stray join in an otherwise aligned
+		// season. Keep date-only moves when the matched evidence is split.
+		if weak := dateMoves[season]; weak > 0 && weak >= kept[season] {
 			continue
 		}
 		same := true
@@ -350,10 +372,10 @@ func matchSameSeasonNumbers(shown, aired []core.EpisodeDetail, matched map[int]i
 		if !same {
 			continue
 		}
+		// No joins enter or leave this season. Replacing each pair together
+		// also reclaims the slots held by the discarded date-only moves.
 		for n, i := range left {
-			if _, ok := matched[i]; !ok && !used[right[n]] {
-				matched[i], used[right[n]] = right[n], true
-			}
+			matched[i] = right[n]
 		}
 	}
 }
@@ -484,11 +506,15 @@ func (c *Catalog) cacheReleaseCrosswalk(ctx context.Context, show *core.Title, o
 	if scheduleRefresh(ctx) || !crosswalkOrder(order) || scene == nil || !scene.Configured() {
 		return
 	}
-	key := fmt.Sprintf("release-crosswalk:%d:%s:%s", show.Key, order.Source, order.Kind)
 	if core.MetadataRefreshRequested(ctx) {
 		_, _ = c.ensureReleaseCrosswalk(ctx, show, order)
 		return
 	}
+	c.refreshReleaseCrosswalkLater(ctx, show, order)
+}
+
+func (c *Catalog) refreshReleaseCrosswalkLater(ctx context.Context, show *core.Title, order core.EpisodeOrder) {
+	key := fmt.Sprintf("release-crosswalk:%d:%s:%s", show.Key, order.Source, order.Kind)
 	if c.refreshMissed(key) {
 		return
 	}

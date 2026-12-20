@@ -238,8 +238,11 @@ type Engine struct {
 	flights      map[flightKey]*flight
 	persisting   map[persistKey]*persisting
 	cacheWriters map[string]int
+	persistBytes int64         // decoded bytes charged to active disk writes, guarded by mu
+	persistRoom  chan struct{} // closed when a writer releases its charge, guarded by mu
 	clearingDisk map[string]chan struct{}
-	wg           sync.WaitGroup // fetch goroutines
+	wg           sync.WaitGroup // fetch and persistence work
+	memoryDone   chan struct{}  // lifetime of the cache trim loop
 	closed       bool
 
 	fetches, fetchedBytes, hotHits, cacheHits, missing, coalesced, active atomic.Int64
@@ -346,6 +349,7 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 		flights:       map[flightKey]*flight{},
 		persisting:    map[persistKey]*persisting{},
 		cacheWriters:  map[string]int{},
+		persistRoom:   make(chan struct{}),
 		clearingDisk:  map[string]chan struct{}{},
 		discLayouts:   disccache.New(opts.DiscLayoutCacheDir, 256<<20),
 	}
@@ -354,7 +358,24 @@ func New(fetcher core.ArticleFetcher, cache core.SegmentCache, opts Options, log
 	e.UpdateArticlePrefix(opts.ArticlePrefix)
 	e.playMaxSpans = playMaxSpans
 	e.UpdateParallelism(opts.ReadAheadParallel, opts.ReadParallel, opts.PrefetchParallel)
+	e.memoryDone = make(chan struct{})
+	go e.trimHotBuffer()
 	return e
+}
+
+// Trim even when playback pauses and there are no new cache insertions.
+func (e *Engine) trimHotBuffer() {
+	defer close(e.memoryDone)
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-ticker.C:
+			e.hot.trim()
+		}
+	}
 }
 
 // UpdateParallelism changes, live, how many article fetches each source
@@ -396,6 +417,10 @@ func (e *Engine) Close() error {
 	e.mu.Unlock()
 	e.cancel()
 	e.wg.Wait()
+	if e.memoryDone != nil {
+		<-e.memoryDone
+	}
+	e.hot.evict(nil, nil)
 	return nil
 }
 
@@ -487,6 +512,9 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), priority, releaseID)
 	if err != nil {
 		e.release(rel)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
 		if IsRejection(err) {
 			err = fmt.Errorf("%w: %w", core.ErrReleaseRejected, err)
 		}
@@ -501,6 +529,39 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	if e.repairOptions().Enabled && !core.DiscPrewarm(ctx) && rel.par2IndexFile() != nil {
 		e.warmRepair(rel, releaseID)
 	}
+	if p.kind == kindArchiveRaw {
+		if !openStart.IsZero() {
+			e.log.Debug("stream: release opened",
+				"release_ref", logredact.Fingerprint(releaseID),
+				"kind", p.kind,
+				"size", p.size,
+				"restored", p.restored,
+				"duration", time.Since(openStart),
+			)
+		}
+		return e.openArchiveVolumesSource(rel, p, releaseID, liveStart, missingStart), nil
+	}
+	src := newSource(e, rel, p, releaseID)
+	if p.hasRARGap() {
+		src.reportResolvedLayout = sync.OnceFunc(func() { e.reportOpenedLayout(p, releaseID, feedbackID) })
+	} else {
+		e.reportOpenedLayout(p, releaseID, feedbackID)
+	}
+	src.liveStart, src.missingStart = liveStart, missingStart
+	if !openStart.IsZero() {
+		e.log.Debug("stream: release opened",
+			"release_ref", logredact.Fingerprint(releaseID),
+			"kind", p.kind,
+			"size", p.size,
+			"restored", p.restored,
+			"duration", time.Since(openStart),
+		)
+	}
+	return src, nil
+}
+
+func (e *Engine) reportOpenedLayout(p *plan, releaseID, feedbackID string) {
+	rel := p.rel
 	if cb := e.opts.OnLayout; cb != nil && rel.doc.MetaValue(nzb.MetaRuntimeExcluded) == "" && !p.restored && !p.rawNonVideo && p.kind != kindArchiveRaw && (e.opts.WantLayout == nil || e.opts.WantLayout(feedbackID)) {
 		p.report.Do(func() {
 			e.mu.Lock()
@@ -517,30 +578,6 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 			})
 		})
 	}
-	if p.kind == kindArchiveRaw {
-		if !openStart.IsZero() {
-			e.log.Debug("stream: release opened",
-				"release_ref", logredact.Fingerprint(releaseID),
-				"kind", p.kind,
-				"size", p.size,
-				"restored", p.restored,
-				"duration", time.Since(openStart),
-			)
-		}
-		return e.openArchiveVolumesSource(rel, p, releaseID, liveStart, missingStart), nil
-	}
-	src := newSource(e, rel, p, releaseID)
-	src.liveStart, src.missingStart = liveStart, missingStart
-	if !openStart.IsZero() {
-		e.log.Debug("stream: release opened",
-			"release_ref", logredact.Fingerprint(releaseID),
-			"kind", p.kind,
-			"size", p.size,
-			"restored", p.restored,
-			"duration", time.Since(openStart),
-		)
-	}
-	return src, nil
 }
 
 // openArchiveVolumesSource builds an archiveVolumesSource backed by either one
@@ -668,6 +705,7 @@ func (e *Engine) trimReleasesLocked() {
 		prev := el.Prev()
 		rel := el.Value.(*release)
 		if rel.refs <= 0 && rel.repairMu.TryLock() {
+			rel.trimmed = true
 			e.relLRU.Remove(el)
 			delete(e.releases, rel.digest)
 			if rel.repair != nil {

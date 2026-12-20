@@ -542,6 +542,17 @@ func (s *Service) applyChangeBatch(ctx context.Context, root Root, batch []Chang
 			return false, err
 		}
 	}
+	paths := make([]string, 0, 2*len(batch))
+	for _, change := range batch {
+		for _, raw := range []string{change.Entry.RelPath, change.FromRelPath} {
+			if rel, err := NormalizeRelPath(raw); err == nil {
+				paths = append(paths, rel)
+			}
+		}
+	}
+	if err := s.publishLocalPartsAtPaths(ctx, tx, root.ID, paths); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
@@ -881,6 +892,14 @@ func (s *Service) ApplyProposals(ctx context.Context, rootID int64, props []Prop
 			err = personal.finishSQLite(ctx, tx)
 		}
 		if err != nil {
+			return err
+		}
+		paths := make([]string, 0, hi-lo)
+		for _, p := range props[lo:hi] {
+			rel, _ := NormalizeRelPath(p.RelPath) // applyProposalTx validated it.
+			paths = append(paths, rel)
+		}
+		if err := s.publishLocalPartsAtPaths(ctx, tx, root.ID, paths); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {

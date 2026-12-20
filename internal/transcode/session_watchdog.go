@@ -13,6 +13,9 @@ type runWatchdog struct {
 	frame    int64
 	out      time.Duration
 	segments int
+
+	startupCheckedAt time.Time
+	startupInputWait time.Duration
 }
 
 func (w *runWatchdog) check(s *Session, r *run) {
@@ -44,7 +47,33 @@ func (w *runWatchdog) check(s *Session, r *run) {
 	burnPreload := r.textBurn && readTimeout > 0 && progress.Frame == 0 && r.produced == 0 &&
 		age < burnPreloadGrace && r.burnInput.flowing(now, r.started, readTimeout)
 	decodeFlowing := r.decodeCorruption != nil && timeout > 0 && r.decodeInput.flowing(now, timeout)
-	if s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped && !r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && !burnPreload && budget > 0 && age >= budget {
+	startup := s.isDASH() && !s.liveInput && !s.closed && s.cur == r && !r.finished && !r.stopped &&
+		!r.stalled && !r.paused && r.hw && !s.forceCPU && !s.inputFailed && r.produced == 0 && budget > 0
+	deviceFailed := false
+	if startup {
+		if w.startupCheckedAt.IsZero() {
+			w.startupCheckedAt = r.started
+		}
+		var inputWaiting bool
+		if r.startupInput != nil {
+			inputWaiting = r.startupInput.EncoderInputWaitingForData()
+		} else {
+			inputWaiting = s.stalledInputLocked(r.startSeg)
+		}
+		if inputWaiting {
+			// A response with no source bytes ready cannot feed FFmpeg.
+			// Leave its encoder running and exclude the wait from its budget.
+			w.startupInputWait += now.Sub(w.startupCheckedAt)
+			deviceFailed = age >= budget && r.stderr != nil && r.hardwareInit.failed(r.stderr.String())
+			if !deviceFailed {
+				w.startupCheckedAt = now
+				w.at = now
+				return
+			}
+		}
+	}
+	w.startupCheckedAt = now
+	if startup && (deviceFailed || !burnPreload && age-w.startupInputWait >= budget) {
 		select {
 		case <-r.proc.Done():
 			return

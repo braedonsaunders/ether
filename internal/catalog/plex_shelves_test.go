@@ -2,11 +2,14 @@ package catalog
 
 import (
 	"context"
-	"github.com/braedonsaunders/ether/internal/core"
-	_ "github.com/braedonsaunders/ether/internal/state"
 	"math/rand/v2"
+	"slices"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
+	_ "github.com/braedonsaunders/ether/internal/state"
 )
 
 func TestPlexShelfDeepPageAndCount(t *testing.T) {
@@ -190,6 +193,11 @@ func TestPlexOnDeckWindowMatchesWholeHistory(t *testing.T) {
 	c.SetNow(func() time.Time { return now })
 	since := now.Add(-16 * 7 * 24 * time.Hour)
 	rnd := rand.New(rand.NewPCG(7, 36))
+	var titles []upsertItem
+	var watchArgs []any
+	addTitle := func(title core.Title, browsable bool) {
+		titles = append(titles, upsertItem{t: title, o: upsertOpts{browsable: browsable}})
+	}
 	when := func() int64 {
 		switch rnd.IntN(5) {
 		case 0:
@@ -201,20 +209,15 @@ func TestPlexOnDeckWindowMatchesWholeHistory(t *testing.T) {
 		}
 	}
 	watch := func(key core.RatingKey) {
-		t.Helper()
 		offset, count := int64(0), 1
 		if rnd.IntN(4) == 0 {
 			offset, count = time.Minute.Nanoseconds()*int64(1+rnd.IntN(30)), 0
 		}
-		if _, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_offset_ns,view_count,last_viewed_at) VALUES(1,?,?,?,?)`, int64(key), offset, count, when()); err != nil {
-			t.Fatal(err)
-		}
+		watchArgs = append(watchArgs, int64(key), offset, count, when())
 	}
 	aired := since.Add(-500 * 24 * time.Hour)
 	for show := int64(1); show <= 60; show++ {
-		if err := c.UpsertTitle(ctx, core.Title{Key: core.ShowKey(show), Type: core.TypeShow, Title: "Show", Released: aired}, true); err != nil {
-			t.Fatal(err)
-		}
+		addTitle(core.Title{Key: core.ShowKey(show), Type: core.TypeShow, Title: "Show", Released: aired}, true)
 		seasons := 1 + rnd.IntN(3)
 		for season := 1; season <= seasons; season++ {
 			released := aired
@@ -223,9 +226,7 @@ func TestPlexOnDeckWindowMatchesWholeHistory(t *testing.T) {
 			}
 			for ep := 1; ep <= 4; ep++ {
 				key := core.EpisodeKey(show, season, ep)
-				if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeEpisode, ShowKey: core.ShowKey(show), Season: season, Episode: ep, Title: "Episode", Released: released}, false); err != nil {
-					t.Fatal(err)
-				}
+				addTitle(core.Title{Key: key, Type: core.TypeEpisode, ShowKey: core.ShowKey(show), Season: season, Episode: ep, Title: "Episode", Released: released}, false)
 				if season == 1 && rnd.IntN(2) == 0 {
 					watch(key)
 				}
@@ -234,11 +235,20 @@ func TestPlexOnDeckWindowMatchesWholeHistory(t *testing.T) {
 	}
 	for movie := int64(1); movie <= 80; movie++ {
 		key := core.MovieKey(1000 + movie)
-		if err := c.UpsertTitle(ctx, core.Title{Key: key, Type: core.TypeMovie, Title: "Movie", Released: aired}, true); err != nil {
-			t.Fatal(err)
-		}
+		addTitle(core.Title{Key: key, Type: core.TypeMovie, Title: "Movie", Released: aired}, true)
 		if rnd.IntN(2) == 0 {
 			watch(key)
+		}
+	}
+	if err := c.upsertSummaryChunks(ctx, titles); err != nil {
+		t.Fatal(err)
+	}
+	const watchColumns = 4
+	const watchBatchRows = 200 // Keep each insert below SQLite's 999-bind limit.
+	for args := range slices.Chunk(watchArgs, watchBatchRows*watchColumns) {
+		values := strings.TrimSuffix(strings.Repeat("(1,?,?,?,?),", len(args)/watchColumns), ",")
+		if _, err := c.db.ExecContext(ctx, `INSERT INTO state_watch(user_id,rating_key,view_offset_ns,view_count,last_viewed_at) VALUES`+values, args...); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if _, err := c.db.ExecContext(ctx, `INSERT INTO state_continue_hidden(user_id,item_key) VALUES(1,?)`, int64(core.ShowKey(3))); err != nil {

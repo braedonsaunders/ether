@@ -211,7 +211,7 @@ func (s *Server) liveGuideDaySnapshot(ctx context.Context, viewer *frontend.User
 			s.wg.Add(1)
 			go func() {
 				defer s.wg.Done()
-				workerCtx, cancel := context.WithTimeout(s.ctx, 2*time.Minute)
+				workerCtx, cancel := context.WithTimeout(frontend.CarryQueryStats(s.ctx, ctx), 2*time.Minute)
 				defer cancel()
 				snapshot, err := s.buildLiveGuideDay(workerCtx, user, dayStart, dayEnd, queryFrom)
 				c.mu.Lock()

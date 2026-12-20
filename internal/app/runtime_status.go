@@ -1,6 +1,7 @@
 package app
 
 import (
+	"runtime"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
@@ -109,40 +110,15 @@ func (a *App) nodeDiagnostics() *cluster.Diagnostics {
 	return d
 }
 
-// fullServerClockSkewWarn matches SKEW_WARN_NS in the cluster console.
-// Full servers without an active private offload runtime have no pairwise
-// placement clock bound (Bound is 0 and ClockBoundKnown is false), so they
-// warn only when measured skew exceeds this threshold. When auto-managed
-// transcode offload is active, the node enables a 2 s pairwise bound and
-// enforces ClockReady until offload deactivates.
+// Servers without private playback use this advisory threshold. The actual
+// private playback admission limit comes from the configured pairwise bound.
 const fullServerClockSkewWarn = 2 * time.Second
 
-// fullServerDiagnostics is readiness for a cluster node started without a
-// deployment file: the Docker, desktop and binary installs that join with a
-// token. Readiness is the public listener itself: it serves existing streams
-// once it is open, and takes new ones unless the node drains or its clock is
-// too far off the database's. Without this the console has nothing to show for
-// these nodes and reports "Playback readiness is not reported" for every one
-// of them.
 func (a *App) fullServerDiagnostics() *cluster.Diagnostics {
 	serving := a.serving.Load()
 	draining := a.nodeDraining()
 	d := &cluster.Diagnostics{SampledAt: time.Now().UTC(), ReadyExisting: serving, AcceptingNew: serving && !draining, Draining: draining}
-	if clock, ok := a.cluster.(interface{ ClockStatus() cluster.ClockStatus }); ok {
-		sample := clock.ClockStatus()
-		if !sample.SampledAt.IsZero() {
-			d.Clock = &sample
-		}
-		if sample.Bound > 0 {
-			if !sample.SampledAt.IsZero() && !sample.Ready {
-				d.AcceptingNew = false
-				d.ReadinessReason = "clock_skew"
-			}
-		} else if !sample.SampledAt.IsZero() && (sample.ClockSkew > fullServerClockSkewWarn || sample.ClockSkew < -fullServerClockSkewWarn) {
-			d.AcceptingNew = false
-			d.ReadinessReason = "clock_skew"
-		}
-	}
+	a.addClockDiagnostics(d)
 	a.addFullServerTranscodeDiagnostics(d)
 	a.addSourceDiagnostics(d)
 	a.attachSystemLoadDiagnostics(d)
@@ -221,17 +197,27 @@ func (a *App) attachSystemLoadDiagnostics(d *cluster.Diagnostics) {
 	}
 }
 
-// addClockDiagnostics attaches this node's clock sample. A clock outside the
-// bound stops new work and names the reason.
+// addClockDiagnostics mirrors the private playback gate or reports an advisory
+// on a full server without a private playback clock bound.
 func (a *App) addClockDiagnostics(d *cluster.Diagnostics) {
 	clock, ok := a.cluster.(interface{ ClockStatus() cluster.ClockStatus })
 	if !ok {
 		return
 	}
 	sample := clock.ClockStatus()
-	d.Clock = &sample
-	if !sample.Ready {
-		d.AcceptingNew = false
+	d.OS = runtime.GOOS
+	bounded := (a.deployment != nil && !a.deployment.autoManaged) || sample.BoundKnown || sample.Bound > 0
+	if bounded || !sample.SampledAt.IsZero() {
+		d.Clock = &sample
+	}
+	if bounded {
+		if reason := sample.AdmissionIssue(); reason != "" {
+			d.AcceptingNew = false
+			if d.ReadinessReason == "" {
+				d.ReadinessReason = reason
+			}
+		}
+	} else if sample.OffsetExceeds(fullServerClockSkewWarn) {
 		d.ReadinessReason = "clock_skew"
 	}
 }

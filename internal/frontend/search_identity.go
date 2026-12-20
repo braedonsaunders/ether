@@ -8,12 +8,19 @@ func MergeSearchTitleIdentities(leading, rest []Title) ([]Title, int) {
 	if len(leading)+len(rest) == 0 {
 		return rest, 0
 	}
+	items, prefix := MergeSearchTitleKeys(leading, rest)
+	items, prefix = distinctSearchTitles(items, prefix, searchCatalogueKey)
+	return distinctSearchTitles(items, prefix, searchExternalGUID)
+}
+
+// MergeSearchTitleKeys merges rows with the same source key. A caller that
+// resolves catalogue identity after applying source policy can defer the
+// cross-source identity decisions until then.
+func MergeSearchTitleKeys(leading, rest []Title) ([]Title, int) {
 	items := make([]Title, 0, len(leading)+len(rest))
 	items = append(items, leading...)
 	items = append(items, rest...)
-	items, prefix := distinctSearchTitles(items, len(leading), func(t Title) RatingKey { return t.Key })
-	items, prefix = distinctSearchTitles(items, prefix, searchCatalogueKey)
-	return distinctSearchTitles(items, prefix, searchExternalGUID)
+	return distinctSearchTitles(items, len(leading), func(t Title) RatingKey { return t.Key })
 }
 
 func distinctSearchTitles[K comparable](items []Title, prefix int, identity func(Title) K) ([]Title, int) {

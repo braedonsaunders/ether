@@ -217,7 +217,7 @@ func (i *instance) playbackStart(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err == nil {
-				err = fmt.Errorf("offer %q item %d version %q detail %q", b.FileID, offer.Target.Item, offer.Target.VersionHandle, offer.Target.DetailSource)
+				err = fmt.Errorf("offer for item %d has an invalid selector", offer.Target.Item)
 			}
 			i.versionUnavailable(w, err, "resolve source offer")
 			return
@@ -565,11 +565,8 @@ func (i *instance) resolveLiveFile(r *http.Request, v *frontend.Viewer, fileID s
 	if _, err := ids.ParseGUID(ids.Channel, fileID); err == nil {
 		channelGUID = fileID
 	} else if isLiveChannelFileID(fileID) {
-		if chID, guid := i.resolveLiveChannelFileID(r.Context(), v, fileID); chID != "" {
-			return chID, true, nil
-		} else if guid != "" {
-			channelGUID = guid
-		} else {
+		channelGUID = i.resolveLiveChannelFileID(r.Context(), fileID)
+		if channelGUID == "" {
 			return "", false, frontend.ErrNotFound
 		}
 	} else {
@@ -588,19 +585,28 @@ func (i *instance) resolveLiveFile(r *http.Request, v *frontend.Viewer, fileID s
 	return ch.ID, true, nil
 }
 
-func (i *instance) resolveLiveChannelFileID(ctx context.Context, _ *frontend.Viewer, fileID string) (string, string) {
-	n, err := ids.ParseDecimal(fileID)
-	if err != nil || !isLiveChannelFileID(fileID) {
-		return "", ""
+func (i *instance) resolveLiveChannelFileID(ctx context.Context, fileID string) string {
+	if !isLiveChannelFileID(fileID) {
+		return ""
 	}
-	guid, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(n-liveChannelFileBit))
+	n, _ := ids.ParseDecimal(fileID)
+	guid, err := i.host.IDs.Resolve(ctx, "silo", "live-channel", int32(n-compactSplit))
+	if err == nil {
+		if _, err := ids.ParseGUID(ids.Channel, guid); err == nil {
+			return guid
+		}
+		return ""
+	}
+	if n <= derivedStart || !errors.Is(err, frontend.ErrNotFound) {
+		return ""
+	}
+	channelID, err := i.host.IDs.Resolve(ctx, "xtream", "channel", int32(n-derivedStart))
 	if err != nil {
-		return "", ""
+		return ""
 	}
-	if _, err = ids.ParseGUID(ids.Channel, guid); err != nil {
-		return "", ""
-	}
-	return "", guid
+	guid, _ = ids.StringGUID(ids.Channel, channelID)
+	// The caller still checks the selected channel against this viewer.
+	return guid
 }
 
 func siloMediaURL(sessionID string, format frontend.StreamFormat) string {
@@ -1932,7 +1938,8 @@ func (i *instance) siloTracks(in siloTrackInputs) (selected, subtitle map[string
 			continue
 		}
 		trackID := "file:" + in.start.FileID + ":subtitle:" + strconv.Itoa(ordinal)
-		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": false, "delivery": "burn_in_only"}
+		hearingImpaired := track.HearingImpaired != nil && *track.HearingImpaired
+		entry := map[string]any{"track_id": trackID, "combined_index": ordinal, "source": "embedded", "codec": track.Codec, "language": track.Language, "label": track.Title, "forced": track.Forced, "default": track.Default, "hearing_impaired": hearingImpaired, "delivery": "burn_in_only"}
 		if track.External {
 			entry["source"] = "external"
 		}

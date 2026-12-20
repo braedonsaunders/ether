@@ -153,6 +153,11 @@ func (c *Cache) Stats() Stats {
 }
 
 func (c *Cache) check() {
+	c.refreshBudget()
+	c.trim(max(0, c.limit-c.reserved))
+}
+
+func (c *Cache) refreshBudget() {
 	if c.requested.Load() == 0 {
 		c.limit, c.growth = 0, 0
 		return
@@ -169,7 +174,6 @@ func (c *Cache) check() {
 	// for file reads that may still be allocating outside the cache lock.
 	c.growth = max(0, headroom-c.reserved)
 	c.limit = max(0, min(c.requested.Load(), capacity, used+headroom-c.reserved))
-	c.trim(max(0, c.limit-c.reserved))
 }
 
 func (c *Cache) trim(target int64) {
@@ -190,6 +194,16 @@ func (c *Cache) Get(key Key) any {
 	defer c.mu.Unlock()
 	e, _ := c.items.Get(key)
 	return e.value
+}
+
+// Has reports residency without refreshing the entry's recency.
+func (c *Cache) Has(key Key) bool {
+	if c == nil || c.requested.Load() == 0 {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.items.Contains(key)
 }
 
 func (c *Cache) Remove(key Key) {
@@ -214,10 +228,6 @@ func (c *Cache) RemoveRelease(id string) {
 }
 
 func (c *Cache) Put(key Key, value any, size int64) {
-	c.put(key, value, size, nil)
-}
-
-func (c *Cache) put(key Key, value any, size int64, aliases map[string]struct{}) {
 	if c == nil || c.requested.Load() == 0 {
 		return
 	}
@@ -231,13 +241,6 @@ func (c *Cache) put(key Key, value any, size int64, aliases map[string]struct{})
 	}
 	c.growth -= cost
 	c.store(key, value, size)
-	if key.Kind == Usenet && c.usenetKeys[key.ID] > 0 && c.usenetAliases[key.ID] == nil && len(aliases) > 0 {
-		linked := make(map[string]struct{}, len(aliases))
-		for id := range aliases {
-			linked[id] = struct{}{}
-		}
-		c.usenetAliases[key.ID] = linked
-	}
 }
 
 func (c *Cache) remove(key Key) {

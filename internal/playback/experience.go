@@ -33,6 +33,7 @@ type experienceState struct {
 	clientStart time.Time // Jellyfin start can arrive before media delivery
 	pictureAt   time.Time
 	pausedAt    time.Time
+	pausedOpen  bool
 	startPaused time.Duration
 	failure     string
 
@@ -170,10 +171,14 @@ func (e *experienceState) observeJellyfinStart(now time.Time, pos time.Duration,
 func (e *experienceState) observeStart(now time.Time, explicit bool, pos time.Duration, state string) {
 	if explicit {
 		if state == "paused" {
+			e.pausedOpen = true
 			if e.pausedAt.IsZero() {
 				e.pausedAt = now
 			}
 			return
+		}
+		if state == "playing" || state == "buffering" {
+			e.pausedOpen = false
 		}
 		if !e.pausedAt.IsZero() {
 			e.startPaused += max(0, now.Sub(e.pausedAt))
@@ -214,7 +219,7 @@ func (e *experienceState) snapshot(now time.Time) *core.PlayExperience {
 	if e.requestedAt.IsZero() && !e.reported {
 		return nil
 	}
-	out := &core.PlayExperience{Requested: true, StartTime: -1, RequestedAt: e.requestedAt, StartFailure: e.failure, StartupStalled: e.startupStalled, BufferEvents: e.events, Buffering: e.buffered}
+	out := &core.PlayExperience{Requested: true, PausedOpen: e.pausedOpen && e.pictureAt.IsZero(), StartTime: -1, RequestedAt: e.requestedAt, StartFailure: e.failure, StartupStalled: e.startupStalled, BufferEvents: e.events, Buffering: e.buffered}
 	if !e.pictureAt.IsZero() && e.failure == "" {
 		out.Pictured, out.PicturedAt, out.StartPaused = true, e.pictureAt, e.startPaused
 		if !e.requestedAt.IsZero() {
@@ -310,9 +315,9 @@ func (m *Manager) NotePlayerFailure(id string) {
 		return
 	}
 	s.mu.Lock()
-	pictured := !s.exp.pictureAt.IsZero()
+	started := !s.exp.pictureAt.IsZero() || s.startupMediaDeliveredLocked()
 	existing := s.exp.failure
-	if !pictured && existing == "" {
+	if !started && existing == "" {
 		s.exp.noteRequest(s.startedAt)
 	}
 	s.mu.Unlock()
@@ -320,7 +325,7 @@ func (m *Manager) NotePlayerFailure(id string) {
 		return
 	}
 	const reason = "Playback failed"
-	if pictured {
+	if started {
 		m.emitEvent("error", s, errors.New(reason))
 		return
 	}
@@ -335,7 +340,7 @@ func (m *Manager) NoteStalledStart(id string) {
 		return
 	}
 	s.mu.Lock()
-	if s.closed || s.caps.NoPlaybackTelemetry || s.viewing.watched > 0 {
+	if s.closed || s.caps.NoPlaybackTelemetry || s.viewing.watched > 0 || s.startupMediaDeliveredLocked() {
 		s.mu.Unlock()
 		return
 	}
@@ -354,7 +359,8 @@ func (m *Manager) noteFailedStart(id, message, reason string, refusal bool) {
 	if s := m.lookup(id); s != nil && reason != "" {
 		clean := OwnerError(errors.New(reason))
 		s.mu.Lock()
-		if s.closed || s.caps.NoPlaybackTelemetry || !s.exp.pictureAt.IsZero() {
+		if s.closed || s.caps.NoPlaybackTelemetry || !s.exp.pictureAt.IsZero() ||
+			(!refusal && s.startupMediaDeliveredLocked()) {
 			s.mu.Unlock()
 			return
 		}

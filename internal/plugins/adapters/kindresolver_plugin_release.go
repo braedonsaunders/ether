@@ -47,6 +47,12 @@ func pluginReleaseOf(hint *core.ReleaseHint) *core.PluginReleaseRef {
 	return ref
 }
 
+type pluginReleaseConsumerKey struct{}
+
+func withPluginReleaseConsumer(ctx context.Context, pluginID string) context.Context {
+	return context.WithValue(ctx, pluginReleaseConsumerKey{}, pluginID)
+}
+
 // pluginReleaseSource checks that a handed-back reference names an enabled
 // source plugin that declared category searches; a caller cannot point
 // Ether at any other plugin's routes.
@@ -60,6 +66,9 @@ func (r *KindResolver) pluginReleaseSource(ctx context.Context, ref core.PluginR
 	rec, err := r.mgr.Get(ctx, ref.Plugin)
 	if err != nil || !rec.Enabled || rec.Manifest.SourceSearch() == nil {
 		return plugins.Record{}, fmt.Errorf("plugin release from %s: %w", ref.Plugin, core.ErrSourceUnavailable)
+	}
+	if consumer, _ := ctx.Value(pluginReleaseConsumerKey{}).(string); rec.Manifest.SourceScope() == "own" && consumer != rec.ID {
+		return plugins.Record{}, core.ErrSourceUnavailable
 	}
 	return rec, nil
 }

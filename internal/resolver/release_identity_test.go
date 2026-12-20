@@ -86,6 +86,43 @@ func (h *identityTestHealth) checkedIDs() []string {
 	return append([]string(nil), h.checks...)
 }
 
+func TestCanceledPlaybackPersistsConfirmedMissingNZB(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	play, cancel := context.WithCancel(core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback))
+	defer cancel()
+	health := preparedHealthFunc(func(context.Context, []byte) (bool, error) {
+		cancel()
+		return false, core.ErrSampledArticlesAbsent
+	})
+	svc := New(nil, health, db, testCfg(), Options{})
+	defer svc.Close()
+	data := sampleNZBXML("poster", 1600000000, "missing@example.com")
+	release := core.Release{ID: "routed", Protocol: core.ProtocolUsenet}
+	res := &core.Resolution{Release: release, NZB: data}
+	if err := svc.VerifyPlaybackResolution(play, res); !errors.Is(err, core.ErrArticleMissing) {
+		t.Fatalf("playback check = %v, want missing", err)
+	}
+	if err := svc.flushBookkeeping(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cid := nzb.ContentID(data)
+	var got string
+	if err := db.QueryRowContext(ctx, "SELECT content_id FROM resolver_bad WHERE release_id=?", release.ID).Scan(&got); err != nil || got != cid || cid == "" {
+		t.Fatalf("bad release content ID = %q, %v, want %q", got, err, cid)
+	}
+	reloaded := New(nil, nil, db, testCfg(), Options{})
+	defer reloaded.Close()
+	other := core.Release{ID: "direct", Protocol: core.ProtocolUsenet, ContentID: cid}
+	if !reloaded.isBadRelease(other) || !reloaded.recentlyFailedRelease(other) {
+		t.Fatal("both durable marks must apply to the same NZB on another route")
+	}
+}
+
 func sampleNZBXML(poster string, unixSec int64, msgIDs ...string) []byte {
 	var segs string
 	for i, id := range msgIDs {

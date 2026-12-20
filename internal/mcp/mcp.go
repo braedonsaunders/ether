@@ -299,21 +299,19 @@ func (s *Server) callTool(ctx context.Context, r *http.Request, p tools.Principa
 			return nil, &rpcError{Code: -32602, Message: "arguments must be an object"}
 		}
 	}
-	start := s.now()
-	audit := AuditEvent{Tool: params.Name, ViewerID: p.ViewerID, Scopes: p.Scopes, RequestID: requestID}
-	defer func() {
-		audit.Duration = s.now().Sub(start)
-		if s.opts.Audit != nil {
-			s.opts.Audit(ctx, audit)
-		}
-	}()
-
 	tool, ok := s.opts.Catalogue.Lookup(ctx, p, params.Name)
 	if !ok {
-		audit.Status = "denied"
 		// A read-scope token never sees write tools, exactly like the
 		// agent loop: unknown and forbidden look the same.
 		return nil, &rpcError{Code: -32602, Message: "Unknown tool: " + params.Name}
+	}
+	audit := AuditEvent{Tool: params.Name, ViewerID: p.ViewerID, Scopes: p.Scopes, RequestID: requestID}
+	if !tool.ReadOnly && s.opts.Audit != nil {
+		start := s.now()
+		defer func() {
+			audit.Duration = s.now().Sub(start)
+			s.opts.Audit(ctx, audit)
+		}()
 	}
 	callCtx, cancel := context.WithTimeout(ctx, s.opts.ToolTimeout)
 	defer cancel()
@@ -395,16 +393,16 @@ func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Pr
 		return toolResult(map[string]any{"error": tools.SafeMessage(err)}, true)
 	}
 	if hasTranscript && messageID != "" {
-		detailParts := make([]any, 0, len(prop.Details))
-		for _, d := range prop.Details {
-			detailParts = append(detailParts, map[string]any{"label": d.Label, "value": d.Value})
+		transcriptInput := prop.TranscriptInput
+		if transcriptInput == nil {
+			transcriptInput = input
 		}
 		parts := []map[string]any{
 			{
 				"type":       "tool-" + tool.Name,
 				"toolCallId": "call_" + appr.ID,
 				"state":      "output-available",
-				"input":      input,
+				"input":      transcriptInput,
 				"output": map[string]any{
 					"status":     "pending_approval",
 					"approvalId": appr.ID,
@@ -416,7 +414,7 @@ func (s *Server) proposalResult(ctx context.Context, r *http.Request, p tools.Pr
 				"approvalId":    appr.ID,
 				"categoryLabel": prop.Category,
 				"description":   prop.Description,
-				"details":       detailParts,
+				"details":       json.RawMessage(details),
 				"status":        "pending",
 			},
 		}

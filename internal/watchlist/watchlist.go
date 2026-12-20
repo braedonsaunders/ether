@@ -112,11 +112,12 @@ type RowScope struct {
 }
 
 type Options struct {
-	HomeScopes   func(context.Context, *core.User, core.Row) []RowScope
-	Rows         func(context.Context, *core.User) []core.Row
-	User         func(context.Context, int64) (*core.User, error)
-	Availability func(context.Context, *core.Title) (ready, handled bool, err error)
-	OnAdded      func() // wakes the bounded intent consumer after membership commits
+	HomeMembership func(context.Context, core.LibraryID) (string, []any, error)
+	HomeScopes     func(context.Context, *core.User, core.Row) []RowScope
+	Rows           func(context.Context, *core.User) []core.Row
+	User           func(context.Context, int64) (*core.User, error)
+	Availability   func(context.Context, *core.Title) (ready, handled bool, err error)
+	OnAdded        func() // wakes the bounded intent consumer after membership commits
 
 	Community        *plextv.CommunityClient
 	OwnerToken       func(context.Context) (string, error)
@@ -1128,7 +1129,8 @@ func (s *Service) resolve(ctx context.Context, cfg Settings, u *core.User, title
 	if cfg.Notify || cfg.Prewarm {
 		job = core.WithSpeculativeGrabs(job)
 	}
-	// Watchlist checks ask only the primary query.
+	// Reuse saved sources. The speculative grant lets validation try
+	// saved NZBs, while the indexer layer refuses new downloads.
 	res, err := s.o.Resolver.Resolve(core.WithUnattendedSearch(job), core.ResolveRequest{Title: title, User: u, Client: caps})
 	if err != nil {
 		return nil, err

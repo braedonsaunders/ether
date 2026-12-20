@@ -47,9 +47,17 @@ import { StatusDot } from "../components/status";
 import { getLocale, localized, t, tn } from "../i18n";
 import { api } from "../lib/api";
 import type { ActivityDay, RowInsight, Viewer } from "../lib/contract";
-import { fixed, formatNumber, formatPercent, formatRate, relativeTime } from "../lib/format";
+import {
+  fixed,
+  formatClockTime,
+  formatNumber,
+  formatPercent,
+  formatRate,
+  relativeTime,
+} from "../lib/format";
 import {
   channelLabel,
+  isAwaySession,
   isPausedSession,
   isPlayingSession,
   reservationLabel,
@@ -278,8 +286,10 @@ function NowPlayingPanel({
   nodeName?: (s: NowPlaying) => string | undefined;
   onSelect: (id: string) => void;
 }) {
-  const activeSessions = sessions.filter(isPlayingSession);
-  const pausedCount = sessions.filter(isPausedSession).length;
+  const visibleSessions = sessions.filter((s) => !isAwaySession(s));
+  const awaySessions = sessions.filter(isAwaySession);
+  const activeSessions = visibleSessions.filter(isPlayingSession);
+  const pausedCount = visibleSessions.filter(isPausedSession).length;
   const total = activeSessions.reduce((n, s) => n + s.speedBps, 0);
   return (
     <DashboardPanel
@@ -308,23 +318,47 @@ function NowPlayingPanel({
         <LoadingRows rows={2} />
       ) : error ? (
         <ErrorPanel error={error} onRetry={onRetry} />
-      ) : sessions.length === 0 ? (
-        <EmptyState
-          icon={<MonitorPlay />}
-          title={t("Nothing playing")}
-          className="min-h-full rounded-none border-0 bg-transparent px-0 py-6"
-        />
       ) : (
-        <ul className="space-y-3">
-          {sessions.map((s) => (
-            <SessionCard
-              key={s.id || s.key}
-              s={s}
-              node={nodeName?.(s)}
-              onOpen={() => onSelect(s.id || s.key)}
+        <>
+          {visibleSessions.length === 0 ? (
+            <EmptyState
+              icon={<MonitorPlay />}
+              title={t("Nothing playing")}
+              className={cn(
+                "rounded-none border-0 bg-transparent px-0 py-6",
+                awaySessions.length === 0 && "min-h-full",
+              )}
             />
-          ))}
-        </ul>
+          ) : (
+            <ul className="space-y-3">
+              {visibleSessions.map((s) => (
+                <SessionCard
+                  key={s.id || s.key}
+                  s={s}
+                  node={nodeName?.(s)}
+                  onOpen={() => onSelect(s.id || s.key)}
+                />
+              ))}
+            </ul>
+          )}
+          {awaySessions.length > 0 ? (
+            <ul
+              className={cn(
+                "divide-y divide-border/60 border-t border-border pt-2",
+                visibleSessions.length > 0 && "mt-3",
+              )}
+            >
+              {awaySessions.map((s) => (
+                <SessionCard
+                  key={s.id || s.key}
+                  s={s}
+                  node={nodeName?.(s)}
+                  onOpen={() => onSelect(s.id || s.key)}
+                />
+              ))}
+            </ul>
+          ) : null}
+        </>
       )}
     </DashboardPanel>
   );
@@ -333,6 +367,30 @@ function NowPlayingPanel({
 function SessionCard({ s, node, onOpen }: { s: NowPlaying; node?: string; onOpen: () => void }) {
   const title = useTitle(s.key);
   const displayTitle = title?.title ?? s.title;
+  if (isAwaySession(s)) {
+    const since = formatClockTime(s.pausedAt ?? s.startedAt);
+    return (
+      <li
+        onClick={(e) => {
+          if ((e.target as Element | null)?.closest?.("button, a")) return;
+          onOpen();
+        }}
+        className="flex cursor-pointer items-center justify-between gap-3 rounded-md px-2 py-1.5 text-xs text-fg-muted transition hover:bg-surface-hover"
+      >
+        <button
+          type="button"
+          data-stream-open
+          onClick={onOpen}
+          className="min-w-0 truncate text-left font-medium text-fg hover:underline focus-visible:outline-none"
+        >
+          {displayTitle}
+        </button>
+        <span className="shrink-0 truncate">
+          {t("Paused on {device} since {time}", { device: s.device, time: since })}
+        </span>
+      </li>
+    );
+  }
   const channel = channelLabel(s);
   const playbackLabel = s.isLive
     ? t("Live")
@@ -573,11 +631,11 @@ function HealthRow({ h, fix = false }: { h: HealthItem; fix?: boolean }) {
 function Readout({ label, value, detail }: { label: string; value: ReactNode; detail: ReactNode }) {
   return (
     <div className="min-w-0 border-l border-border-subtle pl-3 first:border-l-0 first:pl-0">
-      <dt className="truncate text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
+      <dt className="wrap-anywhere text-[11px] font-medium uppercase tracking-wide text-fg-subtle">
         {label}
       </dt>
-      <dd className="truncate text-xl font-semibold text-fg">{value}</dd>
-      <dd className="truncate text-xs text-fg-muted">{detail}</dd>
+      <dd className="wrap-anywhere text-xl font-semibold text-fg">{value}</dd>
+      <dd className="wrap-anywhere text-xs text-fg-muted">{detail}</dd>
     </div>
   );
 }
@@ -615,12 +673,15 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
   const na = error ? "—" : undefined;
   return (
     <DashboardPanel
-      title={t("Activity · last 30 days")}
+      title={<span className="whitespace-normal">{t("Activity · last 30 days")}</span>}
       icon={<BarChart3 size={16} />}
-      className={asTable ? "overflow-clip" : undefined}
+      className={cn(
+        "@container [&>header>h3>span:first-child]:shrink-0",
+        asTable && "overflow-clip",
+      )}
       bodyClassName="flex flex-col gap-3 @5xl:overflow-y-auto"
       actions={
-        <div className="flex items-center gap-1">
+        <div className="flex shrink-0 items-center gap-1">
           <div
             role="radiogroup"
             aria-label={t("Metric")}
@@ -657,7 +718,7 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
         <Skeleton className="h-44 w-full" />
       ) : (
         <>
-          <dl className="grid shrink-0 grid-cols-3 gap-3">
+          <dl className="grid shrink-0 grid-cols-2 gap-3 @sm:grid-cols-3">
             <Readout
               label={t("Plays · 30 days")}
               value={na ?? formatNumber(totals.plays, 0)}

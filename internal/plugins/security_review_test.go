@@ -437,7 +437,7 @@ func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
 	}
 	man := baseManifest()
 	man.Ether.Stremio = true
-	man.Ether.Permissions.Network = []string{"allowed.example.net"}
+	man.Ether.Permissions.Network = []string{"allowed.example.net", "*.cdn.example.net", "port.example.net:8443"}
 	raw, err := json.Marshal(man)
 	if err != nil {
 		t.Fatal(err)
@@ -488,6 +488,29 @@ func TestLiveStreamAuthorizationUsesInstalledPluginKind(t *testing.T) {
 	allowed.Host = "allowed.example.net"
 	if _, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, &allowed); !guarded || err != nil {
 		t.Fatal("a native playback grant must still use guarded egress")
+	}
+	for _, tc := range []struct {
+		host    string
+		allowed bool
+	}{
+		{"allowed.example.net.", true},
+		{"edge.CDN.example.net.", true},
+		{"port.example.net.:8443", true},
+		{"port.example.net.:443", false},
+		{"cdn.example.net.", false},
+		{"edge.cdn.example.net.other.example.", false},
+		{"unlisted.example.net.", false},
+	} {
+		hop := *target
+		hop.Host = tc.host
+		_, guarded, err := env.m.AuthorizeLiveStreamURL(ctx, native.ID, &hop)
+		if tc.allowed {
+			if err != nil || !guarded {
+				t.Errorf("declared host %s denied: %v", tc.host, err)
+			}
+		} else if !errors.Is(err, ErrPermissionDenied) || guarded {
+			t.Errorf("ungranted host %s admitted: %v", tc.host, err)
+		}
 	}
 	p, err = env.m.PreviewInstall(ctx, Source{Kind: "url", URL: "https://addon.example.net/manifest.json",
 		Manifest: []byte(`{"id":"test.addon","version":"1.0.0","name":"Test add-on","resources":["stream"],"types":["tv"]}`)})

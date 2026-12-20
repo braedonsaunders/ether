@@ -298,3 +298,7 @@ func (i *instance) image(r *http.Request, l login, key frontend.RatingKey, chann
 	}
 	return base + "/image/" + secret
 }
+
+func (i *instance) BackgroundSignals() []<-chan struct{} {
+	return []<-chan struct{}{i.exports.Idle(), i.lineups.Idle()}
+}

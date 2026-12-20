@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"io"
 	"testing"
 	"time"
 
@@ -55,10 +56,25 @@ func TestCinemaFeatureStartsClockAfterIntros(t *testing.T) {
 	}
 	h.m.NotePlayRequest(feature.ID, requested)
 	h.m.JellyfinSessionProgress(feature.ID, 0, "playing", true)
+	s := h.m.lookup(feature.ID)
+	g := s.current()
+	const firstMedia = 4096
+	g.mu.Lock()
+	g.info.StartupMedia = core.MediaByteSpan{Start: firstMedia, End: 100_000}
+	g.info.Estimated = false
+	g.mu.Unlock()
+	if err := h.m.streamClientRange(ctx, io.Discard, s, g, 0, firstMedia, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if p, ok := h.m.Session(feature.ID); !ok || p.Experience == nil || p.StartupMediaServed || p.Experience.Pictured {
+		t.Fatalf("header write started the feature clock: %+v", p)
+	}
 	h.clock.Advance(1500 * time.Millisecond)
-	h.m.lookup(feature.ID).recordMediaBytes(100_000, h.clock.Now())
+	if err := h.m.streamClientRange(ctx, io.Discard, s, g, firstMedia, 1, false, false, nil); err != nil {
+		t.Fatal(err)
+	}
 	p, ok := h.m.Session(feature.ID)
-	if !ok || p.Experience == nil || !p.Experience.Pictured || p.Experience.StartFailure != "" ||
+	if !ok || !p.StartupMediaServed || p.Experience == nil || !p.Experience.Pictured || p.Experience.StartFailure != "" ||
 		p.Experience.StartTime != 1500*time.Millisecond {
 		t.Fatalf("expected 1.5s TTFF from feature request to media, got %+v", p)
 	}

@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,14 +26,18 @@ import (
 )
 
 // tierTMDB answers detail fetches for any id, counting them: opening a
-// title the tier migration removed stores it again through Get.
+// title the tier migration removed stores it again through Get. direct
+// records, per movie id, whether the fetch ran for a direct open of that
+// title (core.ColdDetail), which a request waits for.
 type tierTMDB struct {
 	searchDown
 	fetches atomic.Int32
+	direct  sync.Map
 }
 
-func (f *tierTMDB) MovieDetails(_ context.Context, id int64) (*tmdb.MovieDetails, error) {
+func (f *tierTMDB) MovieDetails(ctx context.Context, id int64) (*tmdb.MovieDetails, error) {
 	f.fetches.Add(1)
+	f.direct.Store(id, core.ColdDetail(ctx, core.MovieKey(id)))
 	return &tmdb.MovieDetails{Movie: tmdb.Movie{ID: id, Title: fmt.Sprintf("Film %d", id), ReleaseDate: "2001-02-03", Popularity: 0.4, VoteCount: 2}}, nil
 }
 
@@ -74,6 +79,9 @@ func TestTierMigrationKeepsEveryTouchedTitle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Drain catalogue background readers before the database closes; a
+	// late connection keeps the SQLite file locked on Windows.
+	t.Cleanup(cat.Close)
 
 	// The library: 3,000 movies and 400 shows (two seasons of three
 	// episodes each), most of them long tail as an Off mirror stored them.

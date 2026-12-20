@@ -31,6 +31,12 @@ func (a liveTestIDs) Compact(_ context.Context, surface, kind, ref string) (int3
 	}
 	return 1, nil
 }
+func (a liveTestIDs) LookupBatch(_ context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	if surface == "silo" && kind == "live-channel" && len(refs) == 1 && refs[0] == a.guid {
+		return map[string]int32{a.guid: 1}, nil
+	}
+	return nil, nil
+}
 func (a liveTestIDs) Resolve(_ context.Context, surface, kind string, n int32) (string, error) {
 	if surface != "silo" || kind != "live-channel" || n != 1 {
 		return "", errors.New("unknown compact ID")
