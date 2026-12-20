@@ -42,3 +42,9 @@ func (a *App) keepReconcile() *runner.Reconcile {
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,
 	}.Pass}
 }
+
+func (a *App) startKeep(ctx context.Context, start func(func())) {
+	if a.keepRunner.Store != nil {
+		start(func() { a.keepRunner.Run(ctx) })
+	}
+}
