@@ -13,8 +13,8 @@ import (
 // Reconciliation of open Keep adds: what one pass finds for a due dispatch
 // (Accounts.Evidence) and the pure reducer from it to the settlement's
 // input (Reduce). The rule: if the add's own content is on its account, it
-// is there; a clean lookup that misses closes this add attempt only; any
-// other answer waits.
+// is there; a clean miss or an account removed from configuration closes
+// this add attempt only. Other answers wait.
 
 // reconcileRequests bounds the by-id lookups and detail reads one pass
 // sends to one account, beside its one shared reading.
@@ -30,13 +30,14 @@ var (
 )
 
 // ReconcileSources supplies a pass's reads: debrid.Service's
-// ObserveKeepAccounts, LookupKeepItem and ReadKeepClaim, and the database
-// clock (keep.Store.DatabaseTime).
+// ObserveKeepAccounts, LookupKeepItem, ReadKeepClaim, KeepAccountConfigured
+// and the database clock (keep.Store.DatabaseTime).
 type ReconcileSources struct {
-	Observe func(context.Context, func(context.Context) (time.Time, error)) []debrid.Observation
-	Lookup  func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
-	Claim   func(ctx context.Context, claimID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error)
-	Clock   func(context.Context) (time.Time, error)
+	Configured func(providerID, kind, credentialFP string) bool
+	Observe    func(context.Context, func(context.Context) (time.Time, error)) []debrid.Observation
+	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
+	Claim      func(ctx context.Context, claimID, installID, providerID, credentialFP, hash string) (debrid.KeepClaim, bool, error)
+	Clock      func(context.Context) (time.Time, error)
 }
 
 // Accounts is one pass's view of the accounts: one reading of every
@@ -92,10 +93,17 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 		return ev
 	}
 	if d.ClaimID != "" {
-		ev.Claim, ev.ClaimFound, ev.ClaimErr = a.src.Claim(ctx, d.ClaimID, d.ProviderID, d.CredentialFP, d.ContentKey)
+		ev.Claim, ev.ClaimFound, ev.ClaimErr = a.src.Claim(ctx, d.ClaimID, d.InstallID, d.ProviderID, d.CredentialFP, d.ContentKey)
 		if ev.ClaimErr != nil {
 			return ev
 		}
+	}
+	// A missing observation alone says nothing about configuration.
+	if !a.src.Configured(d.ProviderID, d.ProviderKind, d.CredentialFP) {
+		if at, err := a.src.Clock(ctx); err == nil {
+			ev.NoAccountAt = at
+		}
+		return ev
 	}
 	k := accountOf(d)
 	if kind, id := recorded(d); id != "" {
@@ -132,6 +140,8 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 
 // Evidence is what one pass found for one open dispatch.
 type Evidence struct {
+	// NoAccountAt is the database time of a confirmed configuration mismatch.
+	NoAccountAt time.Time
 	// Asked: the row records an item or queue entry and the lookup was
 	// asked (or refused by the budget); LookupAt is the database time read
 	// before it.
@@ -157,10 +167,14 @@ type Evidence struct {
 // (by-id Gone with no viable row of the hash under another id in the pass's
 // reading, or no such hash in a reading that walked cleanly within its
 // bound): Absent, and a failed item by id under the same proviso: Failed; which closes this add attempt and nothing else. Anything
-// else, a claims read that failed included, waits (ReadFailed).
+// else waits (ReadFailed), except a confirmed account change (ItemNoAccount).
 func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	in := keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadFailed}}
 	if ev.ClaimErr != nil || d.Unreadable {
+		return in
+	}
+	if !ev.NoAccountAt.IsZero() {
+		in.Reading = keep.Reading{State: keep.ReadLookup, At: ev.NoAccountAt, Item: keep.ItemNoAccount}
 		return in
 	}
 	if ev.ClaimFound {
@@ -349,6 +363,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	if best.verdict == present {
 		return best
 	}
+	// Assume Real-Debrid's newest 16,000 rows reach back to this add's authorized_at.
 	if o.Coverage == debrid.CoverageComplete && o.Err == nil || o.Coverage == debrid.CoveragePartial && listBudgetStop(o.Err) {
 		return found{verdict: missing, at: o.At}
 	}
