@@ -203,7 +203,7 @@ func newKindTestHarness(t *testing.T, liveTimeout time.Duration, httpClient *htt
 	}
 }
 
-func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *experience.Service {
+func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol, configure ...func(*experience.ServiceDeps)) *experience.Service {
 	t.Helper()
 	get := func(_ context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {
 		if title, ok := h.titles[k]; ok {
@@ -220,7 +220,7 @@ func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *e
 		return get(ctx, nil, k)
 	}, nil, nil, builtins)
 
-	svc, err := experience.NewService(experience.ServiceDeps{
+	deps := experience.ServiceDeps{
 		Active: func(_ context.Context, id int64) (*core.User, error) {
 			if u, ok := h.users[id]; ok {
 				cp := *u
@@ -284,7 +284,11 @@ func (h *kindTestHarness) experienceFor(t *testing.T, protocol core.Protocol) *e
 		Enrich: func(_ context.Context, _ *core.User, _ frontend.ItemRequest, title *core.Title) (frontend.ItemDetail, error) {
 			return frontend.ItemDetail{Title: *title}, nil
 		},
-	})
+	}
+	for _, configure := range configure {
+		configure(&deps)
+	}
+	svc, err := experience.NewService(deps)
 	if err != nil {
 		t.Fatal(err)
 	}

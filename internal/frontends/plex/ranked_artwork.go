@@ -208,20 +208,15 @@ func rankedDisplayImageMeta(pr *Request, items []model.Metadata, wide bool) *mod
 }
 
 func paintRankedCollection(pr *Request, mc *model.MediaContainer, offset int, wide bool) {
-	if offset >= frontend.RankedRowSize {
-		mc.Metadata = nil
-	} else {
-		mc.Metadata = mc.Metadata[:min(len(mc.Metadata), frontend.RankedRowSize-offset)]
+	// The Home preview and its numbered artwork stop at ten. The collection
+	// or hub has already paged its full membership and set the wire total.
+	if offset < 0 || offset >= frontend.RankedRowSize || plainRankedArtwork(pr) {
+		return
 	}
-	if !plainRankedArtwork(pr) && rankedMetadataOffset(pr, mc.Metadata, offset, wide) {
-		mc.Meta = rankedDisplayImageMeta(pr, mc.Metadata, wide)
+	ranked := mc.Metadata[:min(len(mc.Metadata), frontend.RankedRowSize-offset)]
+	if rankedMetadataOffset(pr, ranked, offset, wide) {
+		mc.Meta = rankedDisplayImageMeta(pr, ranked, wide)
 	}
-	total := frontend.RankedRowSize
-	if mc.TotalSize != nil {
-		total = min(total, *mc.TotalSize)
-	}
-	mc.Size = len(mc.Metadata)
-	mc.SetPage(min(offset, total), total)
 }
 
 // serveRankedPlaceholder preserves the existing upcoming-collection artwork

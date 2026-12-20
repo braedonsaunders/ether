@@ -368,6 +368,8 @@ GET /api/problems
 POST /api/problems/resolve-all
 GET /api/problems/summary
 GET /api/problems/{id}
+GET /api/support/captures/{id}
+GET /api/support/captures/{id}/archive
 POST /api/problems/{id}/mute
 POST /api/problems/{id}/reopen
 POST /api/problems/{id}/resolve

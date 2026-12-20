@@ -269,6 +269,7 @@ func (t *Tracker) Fail(f Failure, attempt int, retry time.Duration) {
 			at := t.now().UTC().Add(retry)
 			s.RetryAt = &at
 		}
+
 	})
 }
 

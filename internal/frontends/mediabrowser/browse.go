@@ -20,6 +20,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/paging"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/reading"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/route"
 	kitsort "github.com/braedonsaunders/ether/internal/frontend/kit/sort"
@@ -695,7 +696,7 @@ func (i *instance) browseRoutes() error {
 		}
 	}
 	detail := func(w http.ResponseWriter, r *http.Request) {
-		r = withSeriesStudioCache(r)
+		r = withBrowseMemo(withSeriesStudioCache(r.WithContext(withListVersionScope(reqmemo.WithPageSnapshot(r.Context())))))
 		v, token, err := i.viewer(r)
 		if err != nil || v == nil {
 			http.Error(w, "Unauthorized", 401)
@@ -721,7 +722,7 @@ func (i *instance) browseRoutes() error {
 		releaseID := ""
 		if err != nil {
 			if i.host.VersionHandles != nil {
-				if scope, e := i.versionScope(r, v); e == nil {
+				if scope, ok := i.listScope(r, v); ok {
 					if target, e := i.host.VersionHandles.Resolve(i.identityContext(r), scope, wireID); e == nil && target.Item != 0 {
 						key, versionID, releaseID, err = target.Item, wireID, target.Release, nil
 					} else if target, ok := i.resolveListedItem(r, scope, wireID); ok {
@@ -747,9 +748,14 @@ func (i *instance) browseRoutes() error {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
+		r = r.WithContext(frontend.WithTitleTrackDetail(r.Context(), key))
 		d, err := i.host.Experience.Item(frontend.WithColdDetail(i.identityContext(r), key), frontend.ItemRequest{Viewer: v, Device: device(r), Key: key})
 		if err != nil {
-			http.NotFound(w, r)
+			if key.Kind() == frontend.KindShow && (errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrDetailPending)) {
+				writeShowLookupError(w, r, err)
+			} else {
+				http.NotFound(w, r)
+			}
 			return
 		}
 		rokuChapters := i.protocol == "jellyfin" && isJellyfinRoku(device(r)) && fieldSet(r)["chapters"]
@@ -820,6 +826,7 @@ func (i *instance) browseRoutes() error {
 			dto["EnableMediaSourceDisplay"] = false
 		}
 		if !mbIsBookItem(d.Title) && (len(d.Versions) > 0 || d.Title.Type == "movie" || d.Title.Type == "episode") {
+			r = r.WithContext(frontend.WithTitleTrackDetail(r.Context(), d.Title.Key))
 			sources := i.detailSources(r, v, token, &d, key, versionID, releaseID)
 			sourceDetail := d
 			if versionID != "" && i.protocol == "jellyfin" {
@@ -952,6 +959,11 @@ func (i *instance) browseRoutes() error {
 	if err := add("GET", "/Library/VirtualFolders", i.virtualFolders); err != nil {
 		return err
 	}
+	if i.protocol == "jellyfin" {
+		if err := add("GET", "/Library/PhysicalPaths", i.physicalLibraryPaths); err != nil {
+			return err
+		}
+	}
 	if err := i.clientCompatibilityRoutes(); err != nil {
 		return err
 	}
@@ -1056,6 +1068,7 @@ func parseIncludedItemTypes(r *http.Request, q *frontend.ItemQuery) {
 }
 
 func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
+	search := strings.TrimSpace(firstListValue(route.Query(r.URL.Query(), "SearchTerm"))) != ""
 	q.Sort, q.Desc, q.SeriesTitleSort, q.EpisodeTitleTieBreak = "", false, false, false
 	// SortBy and SortOrder are lists. Clients send them comma-joined
 	// (SortBy=CommunityRating,SortName) or repeated
@@ -1065,13 +1078,11 @@ func itemSort(r *http.Request, q *frontend.ItemQuery, collection bool) {
 		for _, part := range strings.Split(value, ",") {
 			key := strings.TrimSpace(part)
 			order, ok := kitsort.Order(key)
-			if collection {
-				switch strings.ToLower(key) {
-				case "random":
-					order, ok = frontend.SortRandom, true
-				case "playcount":
-					order, ok = frontend.SortPlayCount, true
-				}
+			switch {
+			case (collection || search) && strings.EqualFold(key, "random"):
+				order, ok = frontend.SortRandom, true
+			case collection && strings.EqualFold(key, "playcount"):
+				order, ok = frontend.SortPlayCount, true
 			}
 			if !ok {
 				continue
@@ -1268,6 +1279,9 @@ func (i *instance) pageWithVersion(w http.ResponseWriter, r *http.Request, v *fr
 }
 
 func (i *instance) pageWithCount(w http.ResponseWriter, r *http.Request, v *frontend.Viewer, page frontend.Page, offset int, anchor frontend.RatingKey, version string, count *bool) {
+	if page.Expanding {
+		w.Header().Set("Cache-Control", "no-store")
+	}
 	if !beginItemPage(w, r) {
 		return
 	}
@@ -1444,11 +1458,23 @@ func (i *instance) children(w http.ResponseWriter, r *http.Request) {
 	perftrace.CataloguePhase(r.Context(), "season_children")
 	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), key), v, device(r), key, q)
 	if err != nil {
-		http.Error(w, "Unavailable", 503)
+		writeShowLookupError(w, r, err)
 		return
 	}
 	i.nameChildSeries(r, v, key, &page)
 	i.page(w, r, v, page, q.Offset)
+}
+
+func writeShowLookupError(w http.ResponseWriter, r *http.Request, err error) {
+	if errors.Is(err, frontend.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrDetailPending) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Retry-After", "2")
+	}
+	http.Error(w, "Unavailable", http.StatusServiceUnavailable)
 }
 
 func (i *instance) search(w http.ResponseWriter, r *http.Request) {
@@ -1880,6 +1906,9 @@ func (i *instance) items(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if countOnly {
+		if page.Expanding {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		i.replyItems(w, r, i.queryResult([]any{}, page.Total, offset))
 		return
 	}
@@ -2261,14 +2290,24 @@ func (i *instance) episodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	i.seriesPlayQuery(r, v, &q)
-	page, err := i.host.Experience.Children(frontend.WithColdDetail(r.Context(), requested), v, device(r), key, q)
-	if err != nil {
-		if errors.Is(err, frontend.ErrNotFound) {
-			http.NotFound(w, r)
-			return
-		}
-		http.Error(w, "Unavailable", 503)
+	ctx := frontend.WithColdDetail(r.Context(), requested)
+	pending := func() bool { return false }
+	if requested == key && key.Kind() == frontend.KindShow && q.Season == nil && !q.FilterByProviderIDs {
+		ctx, pending = frontend.WithPendingEpisodeList(ctx, key)
+		ctx = frontend.WithCompleteEpisodeList(ctx, key)
+	}
+	page, err := i.host.Experience.Children(ctx, v, device(r), key, q)
+	if errors.Is(err, frontend.ErrDetailPending) {
+		w.Header().Set("Cache-Control", "no-store")
+		i.pageWithVersion(w, r, v, frontend.Page{}, q.Offset, q.StartAt, version)
 		return
+	}
+	if err != nil {
+		writeShowLookupError(w, r, err)
+		return
+	}
+	if pending() {
+		w.Header().Set("Cache-Control", "no-store")
 	}
 	i.pageWithVersion(w, r, v, page, q.Offset, q.StartAt, version)
 }

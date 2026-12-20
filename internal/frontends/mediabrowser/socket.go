@@ -228,6 +228,10 @@ func (i *instance) socket(w http.ResponseWriter, r *http.Request) {
 			if event.Type == "LibraryChanged" && event.Item != 0 {
 				id := ids.RatingKeyGUID(event.Item)
 				data := map[string]any{"ItemsAdded": []string{id}, "ItemsUpdated": []string{}, "ItemsRemoved": []string{}, "FoldersAddedTo": []string{}, "FoldersRemovedFrom": []string{}, "CollectionFolders": []string{}}
+				if event.Cause == frontend.EventCauseItemUpdated {
+					data["ItemsAdded"] = []string{}
+					data["ItemsUpdated"] = []string{id}
+				}
 				if len(event.RowIDs) > 0 {
 					folders := make([]string, 0, len(event.RowIDs))
 					for _, rowID := range event.RowIDs {

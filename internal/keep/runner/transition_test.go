@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -324,6 +325,50 @@ func TestCoverageFollowsVerdicts(t *testing.T) {
 		got := resolve(keep.Job{Coverage: "old"}, event{result: tc.result})
 		if got.Coverage != tc.want {
 			t.Errorf("%v: coverage %q, want %q", tc.result.Verdict, got.Coverage, tc.want)
+		}
+	}
+}
+
+// No step result is written already due: every job left waiting either
+// waits passively or is due strictly after the time it was written, so the
+// loop never re-runs a job in a busy loop.
+func TestNoResultIsDueWhenWritten(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	past := now.Add(-time.Minute)
+	for _, tc := range []struct {
+		name string
+		r    Result
+	}{
+		{"retry", Result{Verdict: Retry}},
+		{"downloading", Result{Verdict: Downloading}},
+		{"awaiting add", Result{Verdict: AwaitingAdd}},
+		{"picked", Result{Verdict: Picked}},
+		{"unreleased, no date", Result{Verdict: Unreleased}},
+		{"unreleased, date passed", Result{Verdict: Unreleased, ReleaseDate: past}},
+		{"unreleased, date now", Result{Verdict: Unreleased, ReleaseDate: now}},
+		{"account unreadable", Result{Verdict: AccountUnreadable}},
+		{"unverified", Result{Verdict: Unverified}},
+		{"slot wait", Result{Err: core.ErrWaitingForSlot}},
+		{"cooldown already over", Result{Err: &core.SourceCooldownError{Until: past, Cause: core.ErrSourceUnavailable}}},
+		{"cooldown ending now", Result{Err: &core.SourceCooldownError{Until: now, Cause: core.ErrSourceUnavailable}}},
+		{"plain error", Result{Err: errors.New("timeout")}},
+		{"permanent error", Result{Err: Permanent(core.ErrNotFound)}},
+	} {
+		for _, reason := range []string{"", keep.ReasonPicked} {
+			for _, jitter := range []float64{0, 0.999} {
+				j := keep.Job{ID: 1, Status: keep.JobRunning, OwnerNode: "a", LeaseUntil: now.Add(time.Minute), Reason: reason, WaitingSince: now.Add(-48 * time.Hour)}
+				next, ok := transition(j, event{action: finish, node: "a", now: now, current: true, result: tc.r, jitter: jitter})
+				if !ok {
+					t.Fatalf("%s: not applied", tc.name)
+				}
+				switch {
+				case next.Status == keep.JobDone:
+				case next.Status == keep.JobParked && next.WaitUntil.Equal(keep.Passive):
+				case next.Status == keep.JobParked && next.WaitUntil.After(now) && !next.RetryAt.After(next.WaitUntil):
+				default:
+					t.Errorf("%s (reason %q): written %s, retry %v, wait %v at %v", tc.name, reason, next.Status, next.RetryAt, next.WaitUntil, now)
+				}
+			}
 		}
 	}
 }

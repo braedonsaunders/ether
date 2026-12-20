@@ -4,7 +4,7 @@ import { AddStremioCatalogue, SourceIcon, catalogueGroups } from "../libraries/C
 import { useStreamEvent } from "../../lib/stream";
 import { isPluginDescriptor, setPluginEnabled, textOf, useRegistry } from "../../lib/extend";
 import { InstalledPluginDrawer } from "../plugins/InstalledPluginDrawer";
-import { ArrIntegrations, useArrIntegrations } from "./ArrIntegrations";
+import { ArrIntegrations, ArrRemovalNotice, useArrIntegrations } from "./ArrIntegrations";
 import { SubtitleCheck } from "./SubtitleCheck";
 import { IntegrationSetupFooter } from "../../components/IntegrationSetupFooter";
 import { Badge, Button, SettingsSection, Spinner, Switch, toast } from "@braedonsaunders/appkit-ui";
@@ -1148,6 +1148,9 @@ export function ConnectedServices({
   const metadataCards = (["tmdb", "tvdb"] as const).map((source) => metadataCatalogue(source));
   return (
     <>
+      {arr.removal ? (
+        <ArrRemovalNotice removal={arr.removal} onDismiss={() => arr.setRemoval(null)} />
+      ) : null}
       <Drawer
         open={ratingsSetup}
         onClose={() => setRatingsSetup(false)}

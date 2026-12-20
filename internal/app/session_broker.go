@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/disc"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/compactids"
 	"github.com/braedonsaunders/ether/internal/operatorpolicy"
 	playlimits "github.com/braedonsaunders/ether/internal/playback"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/resolver"
 	"github.com/braedonsaunders/ether/internal/sessions"
 	"github.com/braedonsaunders/ether/internal/state"
@@ -216,6 +218,10 @@ func (a *App) newSessionBroker(events *sessions.EventBus) (*sessions.Broker, err
 			return ""
 		},
 		MediaLookup: func(ctx context.Context, v *core.Viewer, _ core.Device, key core.RatingKey) (*core.Title, error) {
+			app := core.LiveApp(ctx)
+			if reqmemo.PageSnapshot(ctx) && frontend.QuietIdentity(ctx) && (app == "jellyfin" || app == "emby") {
+				ctx = catalog.WithPageTitleSnapshots(ctx)
+			}
 			return a.admissionSessionTitle(ctx, v, key, visibility, true)
 		},
 		Playback: playback, Transcoder: tc, Progress: a.state, SourceHistory: a.state,
@@ -391,6 +397,24 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 	if a.libraries == nil || (a.spikeLibrary != nil && key.Kind() == core.KindLocal) {
 		return a.sessionTitle(ctx, v, key, visibility, cached)
 	}
+	readLibraries := a.libraries.ListCurrent
+	if retained {
+		readLibraries = a.libraries.ListRetained
+	}
+	var libs []core.Library
+	var loadedLibraries bool
+	if key.Kind() == core.KindMovie && a.safety != nil {
+		var err error
+		libs, err = readLibraries(ctx)
+		if err != nil {
+			return nil, err
+		}
+		loadedLibraries = true
+		local, err := a.sessionLocalMovie(ctx, v, key, libs)
+		if local != nil || err != nil {
+			return local, err
+		}
+	}
 	visibility.SectionFor = nil
 	if a.safety != nil {
 		visibility.Policy = sessionSafetyPolicy{a}
@@ -399,14 +423,11 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 	if err != nil {
 		return nil, err
 	}
-	var libs []core.Library
-	if retained {
-		libs, err = a.libraries.ListRetained(ctx)
-	} else {
-		libs, err = a.libraries.ListCurrent(ctx)
-	}
-	if err != nil {
-		return nil, err
+	if !loadedLibraries {
+		libs, err = readLibraries(ctx)
+		if err != nil {
+			return nil, err
+		}
 	}
 	for _, lib := range libs {
 		if lib.Hidden || lib.Source == core.LibraryPlugin || lib.RulesBroken || !frontend.SectionAllowed(v, int(lib.ID)) {
@@ -414,6 +435,13 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		}
 		if lib.MediaType != "" && string(lib.MediaType) != titleMedia(title) {
 			continue
+		}
+		if loadedLibraries && lib.FolderOnly() {
+			sources := lib.BrowseSources()
+			if len(sources) == 1 && core.IsLocalCatalogueSource(sources[0]) {
+				// This library already ran the shared movie admission above.
+				continue
+			}
 		}
 		published := false
 		for protocol := range libraryPresentations {
@@ -441,6 +469,29 @@ func (a *App) librarySessionTitle(ctx context.Context, v *core.Viewer, key core.
 		}
 	}
 	return nil, core.ErrNotFound
+}
+
+// sessionLocalMovie applies the shared movie policy using the durable library
+// set the broker chose for either new admission or already-admitted streams.
+func (a *App) sessionLocalMovie(ctx context.Context, viewer *core.User, key core.RatingKey, libs []core.Library) (*core.Title, error) {
+	read := func(protocol core.Protocol) (*core.Title, error) {
+		deps := a.experienceLibraryDeps(protocol)
+		deps.LocalMovieLibraryList = func(context.Context) ([]core.Library, error) { return libs, nil }
+		titles, err := experience.BindLocalMovieTitles(deps)(ctx, viewer, []core.RatingKey{key})
+		if title, ok := titles[key]; ok {
+			return &title, nil
+		}
+		return nil, err
+	}
+	if protocol := titleProtocol(ctx); protocol != "" {
+		return read(protocol)
+	}
+	for protocol := range libraryPresentations {
+		if title, err := read(protocol); title != nil || err != nil {
+			return title, err
+		}
+	}
+	return nil, nil
 }
 
 // Library publication is evaluated separately from mandatory viewer safety.

@@ -630,7 +630,6 @@ func TestUpsertBatchNamesOffendingItemOnDBError(t *testing.T) {
 	if isPG {
 		// This fixture needs exclusive DDL locks to inject write errors.
 		<-s.playlistIndexDone
-		<-s.searchUpgradeDone
 	}
 
 	const libID = core.LibraryID(98)

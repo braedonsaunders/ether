@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -265,24 +266,56 @@ func (m *Manager) SetupBlockers(ctx context.Context, pluginID string) ([]string,
 	if e == nil || e.Contributes.Setup == nil {
 		return nil, nil
 	}
-	state, err := m.SetupState(ctx, pluginID)
+	byStep, err := m.store.setupStatuses(ctx, pluginID)
 	if err != nil {
 		return nil, err
-	}
-	byStep := map[string]SetupStepState{}
-	for _, st := range state {
-		byStep[st.Step] = st
 	}
 	var blocked []string
 	for _, step := range e.Contributes.Setup.Steps {
 		if !step.Required || step.Optional {
 			continue
 		}
-		if st := byStep[step.Key]; st.Status != SetupOK && st.Status != SetupSkipped {
+		if status := byStep[step.Key]; status != SetupOK && status != SetupSkipped {
 			blocked = append(blocked, step.Key)
 		}
 	}
 	return blocked, nil
+}
+
+// A publication read may check several kinds and plugins. Share their
+// small setup state in one statement and keep mutation callers on a point read.
+func (s *storage) setupStatuses(ctx context.Context, plugin string) (map[string]string, error) {
+	if !reqmemo.Active(ctx) {
+		states, err := s.setupState(ctx, plugin)
+		if err != nil {
+			return nil, err
+		}
+		out := make(map[string]string, len(states))
+		for _, state := range states {
+			out[state.Step] = state.Status
+		}
+		return out, nil
+	}
+	statuses, err := reqmemo.Snapshot(ctx, fmt.Sprintf("plugin-setup-statuses:%p", s), func() (map[string]map[string]string, error) {
+		rows, err := s.db.QueryContext(ctx, `SELECT plugin,step,status FROM plugins_setup`)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := make(map[string]map[string]string)
+		for rows.Next() {
+			var plugin, step, status string
+			if err := rows.Scan(&plugin, &step, &status); err != nil {
+				return nil, err
+			}
+			if out[plugin] == nil {
+				out[plugin] = make(map[string]string)
+			}
+			out[plugin][step] = status
+		}
+		return out, rows.Err()
+	})
+	return statuses[plugin], err
 }
 
 func setupStepOf(r Record, key string) (SetupStep, bool) {

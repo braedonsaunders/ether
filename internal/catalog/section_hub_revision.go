@@ -27,7 +27,73 @@ func init() {
 CREATE OR REPLACE FUNCTION catalog_home_sources_revision() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN PERFORM catalog_queue_section_hub_revision('movie', 0); RETURN NULL; END; $$;
 `)
+	// Version 2 makes the pending queue append-only and publishes it once
+	// at commit. Upserting this transaction's single pending row per title
+	// made every update walk that row's growing chain of versions inside
+	// the transaction, so a bulk catalogue write was quadratic. Title
+	// inserts are also queued once per statement.
+	store.Register(component, 2, "SELECT 1;")
+	store.RegisterDialect(component, 2, store.Postgres, sectionHubAppendOnlySQL)
+	store.RegisterLocalTable("catalog_section_hub_publish")
+	store.RegisterRestore("catalog_section_hub_publish", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
+		return nil, nil
+	}, "catalog_section_hub_publish")
 }
+
+// The queue is empty outside a transaction, so changing its key is O(1).
+const sectionHubAppendOnlySQL = `
+ALTER TABLE catalog_section_hub_pending DROP CONSTRAINT IF EXISTS catalog_section_hub_pending_pkey;
+CREATE INDEX IF NOT EXISTS catalog_section_hub_pending_xid ON catalog_section_hub_pending(xid);
+CREATE TABLE IF NOT EXISTS catalog_section_hub_publish (xid BIGINT PRIMARY KEY);
+CREATE OR REPLACE FUNCTION catalog_queue_section_hub_revisions(kind TEXT, changes BIGINT, loss BIGINT) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ INSERT INTO catalog_section_hub_pending
+ VALUES (txid_current(), CASE WHEN kind='movie' THEN changes ELSE 0 END, CASE WHEN kind='movie' THEN loss ELSE 0 END,
+                         CASE WHEN kind='show' THEN changes ELSE 0 END, CASE WHEN kind='show' THEN loss ELSE 0 END);
+ INSERT INTO catalog_section_hub_publish(xid) VALUES (txid_current()) ON CONFLICT (xid) DO NOTHING;
+END $$;
+CREATE OR REPLACE FUNCTION catalog_queue_section_hub_revision(kind TEXT, loss INTEGER) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM catalog_queue_section_hub_revisions(kind, 1, loss);
+END $$;
+CREATE OR REPLACE FUNCTION catalog_publish_section_hub_revision() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE movie_changes BIGINT; movie_loss BIGINT; show_changes BIGINT; show_loss BIGINT;
+BEGIN
+ DELETE FROM catalog_section_hub_publish WHERE xid=NEW.xid;
+ WITH taken AS (DELETE FROM catalog_section_hub_pending WHERE xid=NEW.xid RETURNING *)
+ SELECT COALESCE(SUM(taken.movie_generation),0),COALESCE(SUM(taken.movie_visibility),0),
+  COALESCE(SUM(taken.show_generation),0),COALESCE(SUM(taken.show_visibility),0)
+ INTO movie_changes,movie_loss,show_changes,show_loss FROM taken;
+ -- A mixed movie and show transaction always takes the movie lock first.
+ IF movie_changes>0 THEN
+  UPDATE catalog_section_hub_revision
+  SET generation=generation+movie_changes, visibility=visibility+movie_loss
+  WHERE media='movie';
+ END IF;
+ IF show_changes>0 THEN
+  UPDATE catalog_section_hub_revision
+  SET generation=generation+show_changes, visibility=visibility+show_loss
+  WHERE media='show';
+ END IF;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS catalog_publish_section_hub_revision ON catalog_section_hub_pending;
+DROP TRIGGER IF EXISTS catalog_publish_section_hub_revision ON catalog_section_hub_publish;
+CREATE CONSTRAINT TRIGGER catalog_publish_section_hub_revision
+ AFTER INSERT ON catalog_section_hub_publish DEFERRABLE INITIALLY DEFERRED
+ FOR EACH ROW EXECUTE FUNCTION catalog_publish_section_hub_revision();
+CREATE OR REPLACE FUNCTION section_hubs_catalog_titles_insert_rows() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM catalog_queue_section_hub_revisions(inserted.media, inserted.titles, 0)
+ FROM (SELECT CASE WHEN type='movie' THEN 'movie' ELSE 'show' END AS media, COUNT(*) AS titles
+  FROM ether_section_hub_inserted GROUP BY 1 ORDER BY 1) inserted;
+ RETURN NULL;
+END $$;
+DROP TRIGGER IF EXISTS section_hubs_catalog_titles_insert ON catalog_titles;
+DROP FUNCTION IF EXISTS section_hubs_catalog_titles_insert();
+CREATE OR REPLACE TRIGGER section_hubs_catalog_titles_insert_rows AFTER INSERT ON catalog_titles
+ REFERENCING NEW TABLE AS ether_section_hub_inserted FOR EACH STATEMENT EXECUTE FUNCTION section_hubs_catalog_titles_insert_rows();
+`
 
 // A title trigger must not hold a shared revision row while the transaction
 // can still wait for other title keys. Accumulate the exact increments in

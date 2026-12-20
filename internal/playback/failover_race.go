@@ -98,10 +98,11 @@ func (m *Manager) fetchAlternate(ctx context.Context, alt core.Release, fetch fu
 type tentativeStartupProbeKey struct{}
 
 type raceResult struct {
-	alt   core.Release
-	g     *generation
-	err   error
-	fetch bool
+	alt         core.Release
+	g           *generation
+	err         error
+	interrupted bool
+	fetch       bool
 }
 
 // raceAlternates opens untried alternates concurrently, keeping width in
@@ -112,11 +113,6 @@ type raceResult struct {
 // a release, so the sequential failover tries them one after another.
 func (m *Manager) raceAlternates(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool) (*generation, []string, error) {
 	return m.raceGenerations(ctx, s, tried, alternates, fallback, width, accept, prefer, true, nil)
-}
-
-func alternativeCheckInterrupted(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) ||
-		errors.Is(err, core.ErrPlaybackSourceTimeout)
 }
 
 func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []string, alternates []core.Release, fallback func(int64) core.MediaInfo, width int, accept func(context.Context, *generation) error, prefer func(*generation) bool, swap bool, budget *failoverBudget) (*generation, []string, error) {
@@ -141,7 +137,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		rctx = context.WithValue(rctx, tentativeStartupProbeKey{}, true)
 	}
 	results := make(chan raceResult, len(cands))
-	altSel, altFallback, screen := s.alternateMeta()
+	altSel, altFallback, allowScreenEncodeLimit := s.alternateMeta()
 	next, running := 0, 0
 	launch := func() {
 		alt := cands[next]
@@ -152,12 +148,16 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		budget.charge()
 		running++
 		go func() {
+			publish := func(result raceResult) {
+				result.interrupted = rctx.Err() != nil
+				results <- result
+			}
 			nzb, err := m.fetchAlternate(rctx, alt, m.deps.FetchNZB)
 			if err != nil {
-				results <- raceResult{alt: alt, err: err, fetch: true}
+				publish(raceResult{alt: alt, err: err, fetch: true})
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, AllowScreenEncodeLimit: allowScreenEncodeLimit, Title: s.ident.key, Release: alt, NZB: nzb, ResolvedAt: m.now()}
 			var persisted *probeCache
 			if !swap {
 				persisted = m.persistedProbe(rctx, s.ident.userID, s.ident.key, alt.ID, nzb)
@@ -176,7 +176,7 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 					err = e
 				}
 			}
-			results <- raceResult{alt: alt, g: g, err: err}
+			publish(raceResult{alt: alt, g: g, err: err})
 		}()
 	}
 	// A cancelled caller (a stopped session) starts no provider requests.
@@ -243,8 +243,6 @@ func (m *Manager) raceGenerations(ctx context.Context, s *session, tried []strin
 		}
 		if transientDatabaseOpen(r.err) {
 			databaseErr = r.err
-		} else if alternativeCheckInterrupted(r.err) {
-			lastErr = r.err
 		} else {
 			failed = append(failed, r.alt.ID)
 			lastErr = r.err
@@ -300,7 +298,7 @@ func (m *Manager) drainRace(s *session, results chan raceResult, n int) {
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !transientDatabaseOpen(r.err) && !alternativeCheckInterrupted(r.err) && !isNeedsEncodingRejection(r.err):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !r.interrupted && !isNeedsEncodingRejection(r.err):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)
@@ -318,6 +316,7 @@ type initialRaceResult struct {
 	preferOK    bool
 	audioReject bool
 	err         error
+	interrupted bool
 	fetch       bool
 }
 
@@ -367,17 +366,14 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	if m.deps.FetchNZB == nil || len(alternates) == 0 {
 		return initialRaceOutcome{remaining: alternates, allUncached: true}
 	}
-	m.mu.Lock()
-	openFailed := make(map[string]bool, len(m.openFailures[s.ident.key]))
-	for id := range m.openFailures[s.ident.key] {
-		openFailed[id] = true
+	pref, _ := m.preferredRelease(s)
+	if ownerReleaseSwitch(openCtx) {
+		pref = ""
 	}
-	if core.IsExplicitVersionSlotSelector(s.prefer) {
-		for _, id := range m.staleReleasesLocked(s.ident.key, m.now()) {
-			openFailed[id] = true
-		}
-	}
-	m.mu.Unlock()
+	req, _, _ := m.sourceSelectionExclusions(core.ResolveRequest{
+		Prefer: s.prefer, PreferredOnly: s.exact, Exclude: tried, ExcludeReleases: audioRejected,
+	}, s.ident.key, pref)
+	exclusions := req.ReleaseExclusions()
 
 	audioSearch := core.PlaybackAudioSearch(openCtx)
 	var cands, remaining []core.Release
@@ -391,8 +387,8 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 			continue
 		}
 		if alt.ID == "" || !m.ownerPinAllows(s, alt.ID) || gate.blocks(alt.ID) || !m.channelSourceAllowed(s, alt) ||
-			slices.Contains(tried, alt.ID) || slices.Contains(s.caps.BroadcastExclude, alt.ID) ||
-			openFailed[alt.ID] || m.titleReleaseRejected(openCtx, s.ident.key, alt) || audioExcluded(audioRejected, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
+			slices.Contains(s.caps.BroadcastExclude, alt.ID) || exclusions.Match(alt) != core.ReleaseNotExcluded ||
+			m.titleReleaseRejected(openCtx, s.ident.key, alt) || !m.releaseMatchesTitle(openCtx, alt, s.title) {
 			continue
 		}
 		if m.releaseNamesakeRejected(openCtx, s, alt) {
@@ -442,33 +438,47 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 	}
 	rctx, cancel := context.WithCancel(core.WithIndexerPurpose(openCtx, core.IndexerPurposePlayback))
 	results := make(chan initialRaceResult, len(cands))
-	altSel, altFallback, screen := s.alternateMeta()
+	altSel, altFallback, allowScreenEncodeLimit := s.alternateMeta()
 	hasNext := len(cands)+len(remaining) > 1
+	rememberStartup := !s.exact && isAutoVersionSelector(s.prefer)
 	next, running := 0, 0
 	launch := func() {
 		alt := cands[next]
 		next++
 		running++
 		go func() {
+			publish := func(result initialRaceResult) {
+				result.interrupted = rctx.Err() != nil
+				results <- result
+			}
 			fetchCtx, cancelFetch := coldAlternateFetchContext(rctx, s, alt, hasNext)
 			nzb, err := m.fetchAlternate(fetchCtx, alt, m.deps.FetchNZB)
 			cancelFetch()
 			if err != nil {
-				results <- initialRaceResult{alt: alt, err: err, fetch: true}
+				publish(initialRaceResult{alt: alt, err: err, fetch: true})
 				return
 			}
-			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, Screen: screen, Title: s.ident.key, Release: alt, NZB: nzb, HealthVerified: len(verifiedAlternate(rctx, alt)) > 0, ResolvedAt: m.now()}
+			res := &core.Resolution{VersionSelector: altSel, QualityFallback: altFallback, AllowScreenEncodeLimit: allowScreenEncodeLimit, Title: s.ident.key, Release: alt, NZB: nzb, HealthVerified: len(verifiedAlternate(rctx, alt)) > 0, ResolvedAt: m.now()}
 			if len(res.NZB) > 0 {
 				res.Release.SourceHash = fmt.Sprintf("%x", sha256.Sum256(res.NZB))
 			}
-			if m.titleReleaseRejected(rctx, s.ident.key, res.Release) || audioExcluded(audioRejected, res.Release) {
-				results <- initialRaceResult{alt: res.Release, err: core.ErrReleaseRejected}
+			if m.titleReleaseRejected(rctx, s.ident.key, res.Release) || excludedResolution(exclusions, res) {
+				publish(initialRaceResult{alt: res.Release, err: core.ErrReleaseRejected})
 				return
 			}
 			cached := m.persistedProbe(rctx, s.ident.userID, s.ident.key, res.Release.ID, res.NZB)
 			g, err := m.openInitialGeneration(rctx, s, res, fallback, cached)
 			if err != nil {
-				results <- initialRaceResult{alt: res.Release, err: err}
+				if rememberStartup && !m.ownerChoiceCovers(s, res.Release.ID) && m.ctx.Err() == nil {
+					if openCtx.Err() == nil && rctx.Err() == nil && shouldRememberTransientOpenFailure(err, false) {
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, err)
+					} else if playbackAttemptTimedOut(openCtx) {
+						// The attempt deadline firing on this candidate is
+						// the remembering event, however long the open ran.
+						m.noteTransientAttemptFailure(s.ident.key, s.title, res, openCtx.Err())
+					}
+				}
+				publish(initialRaceResult{alt: res.Release, err: err})
 				return
 			}
 			if m.videoOff(s.caps) {
@@ -482,14 +492,14 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 						Detail:  reason,
 					})
 					m.dropGeneration(g)
-					results <- initialRaceResult{alt: res.Release, err: refusal}
+					publish(initialRaceResult{alt: res.Release, err: refusal})
 					return
 				}
 			}
 			burned := m.knownHardSubbed(rctx, g)
 			if burned && m.hardSubtitleBlocked(rctx, res.Release) {
 				m.dropGeneration(g)
-				results <- initialRaceResult{alt: res.Release, err: core.ErrReleaseRejected}
+				publish(initialRaceResult{alt: res.Release, err: core.ErrReleaseRejected})
 				return
 			}
 			info := g.infoSnapshot()
@@ -497,7 +507,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				m.noteSelectionProbe(s.ident.key, res, info)
 				m.log.Info("trying next candidate", "release", res.Release.Name, "reason", reqReason)
 				m.dropGeneration(g)
-				results <- initialRaceResult{alt: res.Release, audioReject: true, err: errors.New(reqReason)}
+				publish(initialRaceResult{alt: res.Release, audioReject: true, err: errors.New(reqReason)})
 				return
 			}
 			audioOK := s.offer.Release.ID != "" || m.probedAudioAcceptable(s, profile, info)
@@ -505,7 +515,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 				m.noteSelectionProbe(s.ident.key, res, info)
 			}
 			preferOK := !burned && audioOK
-			results <- initialRaceResult{alt: res.Release, g: g, burned: burned, preferOK: preferOK, audioReject: !audioOK}
+			publish(initialRaceResult{alt: res.Release, g: g, burned: burned, preferOK: preferOK, audioReject: !audioOK})
 		}()
 	}
 	for running < width && canRace(cands, next, running) && openCtx.Err() == nil {
@@ -626,7 +636,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		out.failed = append(out.failed, r.alt.ID)
 		if r.audioReject {
 			out.audioRejected = append(out.audioRejected, r.alt)
-		} else if !isPlaybackFileFailure(r.err) && !errors.Is(r.err, core.ErrReleaseIdentity) && !errors.Is(r.err, core.ErrVersionUnavailable) && !errors.Is(r.err, context.DeadlineExceeded) && !errors.Is(r.err, core.ErrPlaybackSourceTimeout) && !errors.Is(r.err, core.ErrDebridThrottled) {
+		} else if !isPlaybackFileFailure(r.err) && !errors.Is(r.err, core.ErrReleaseIdentity) && !errors.Is(r.err, core.ErrVersionUnavailable) && !errors.Is(r.err, core.ErrDebridThrottled) {
 			out.staleFailed = append(out.staleFailed, r.alt.ID)
 		}
 		if !errors.Is(r.err, core.ErrWrongContent) {
@@ -636,9 +646,7 @@ func (m *Manager) raceInitialAlternates(openCtx context.Context, s *session, pro
 		cooldown.Add(r.err)
 		out.unsettled = out.unsettled || !settledCooldownCandidate(r.err)
 		out.allUncached = out.allUncached && errors.Is(r.err, core.ErrNotCached)
-		if alternativeCheckInterrupted(r.err) {
-			m.log.Debug("alternate playback check did not finish", "session", s.id, "release", r.alt.ID)
-		} else if !core.SourceRetryAt(r.err).IsZero() {
+		if !core.SourceRetryAt(r.err).IsZero() {
 			// The account transition already records this refusal.
 		} else if r.fetch {
 			m.log.Warn("alternate nzb fetch failed", "session", s.id, "release", r.alt.Name, "err", r.err)
@@ -678,7 +686,7 @@ func (m *Manager) drainInitialRace(s *session, results chan initialRaceResult, n
 			switch {
 			case r.err == nil && r.g != nil:
 				m.dropGeneration(r.g)
-			case r.err != nil && !transientDatabaseOpen(r.err) && !alternativeCheckInterrupted(r.err) && !errors.Is(r.err, errRuntimeMismatchDeferred):
+			case r.err != nil && !transientDatabaseOpen(r.err) && !r.interrupted && !errors.Is(r.err, errRuntimeMismatchDeferred):
 				s.mu.Lock()
 				if !slices.Contains(s.tried, r.alt.ID) {
 					s.tried = append(s.tried, r.alt.ID)

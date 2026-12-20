@@ -26,3 +26,25 @@ func LibraryVisibilityScope(ctx context.Context) (Filter, bool) {
 	f, ok := ctx.Value(libraryVisibilityScopeKey{}).(Filter)
 	return f, ok
 }
+
+type homeOwnedEpisodeSourcesKey struct{}
+
+// WithHomeOwnedEpisodeSources records the admitted sources for shows that
+// the viewer can reach only through owned libraries.
+func WithHomeOwnedEpisodeSources(ctx context.Context, bySource map[string][]RatingKey) context.Context {
+	if len(bySource) == 0 {
+		return ctx
+	}
+	byShow := make(map[RatingKey][]string)
+	for source, shows := range bySource {
+		for _, show := range shows {
+			byShow[show] = append(byShow[show], source)
+		}
+	}
+	return context.WithValue(ctx, homeOwnedEpisodeSourcesKey{}, byShow)
+}
+
+func HomeOwnedEpisodeSources(ctx context.Context) map[RatingKey][]string {
+	byShow, _ := ctx.Value(homeOwnedEpisodeSourcesKey{}).(map[RatingKey][]string)
+	return byShow
+}

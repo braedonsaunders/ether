@@ -331,7 +331,7 @@ func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where stri
 		if err != nil {
 			return err
 		}
-		result, err := db.ExecContext(ctx, `DELETE FROM `+table+` WHERE rowid IN
+		result, err := db.ExecContext(store.WithSQLiteBackgroundWriter(ctx), `DELETE FROM `+table+` WHERE rowid IN
 			(SELECT rowid FROM `+table+` WHERE `+where+` LIMIT ?)`, key, guideImportBatch)
 		release()
 		if err != nil {
@@ -339,9 +339,6 @@ func deleteGuideImportBatches(ctx context.Context, db *sql.DB, table, where stri
 		}
 		n, err := result.RowsAffected()
 		if err != nil || n < guideImportBatch {
-			return err
-		}
-		if err := yieldGuideWriter(ctx); err != nil {
 			return err
 		}
 	}
@@ -433,49 +430,24 @@ func execGuideImportBatch(ctx context.Context, db *sql.DB, query string, args ..
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, query, args...)
+	_, err = db.ExecContext(store.WithSQLiteBackgroundWriter(ctx), query, args...)
 	release()
-	if err != nil {
-		return err
-	}
-	return yieldGuideWriter(ctx)
-}
-
-func yieldGuideWriter(ctx context.Context) error {
-	timer := time.NewTimer(time.Millisecond)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-timer.C:
-		return nil
-	}
+	return err
 }
 
 // SQLite admits short follow-up writes through the background writer gate.
 func (s *Service) sqliteGuideWriter(ctx context.Context, sourceID string) guideImportWriter {
 	return func(write func(*sql.Tx) error) error {
-		release, err := store.BackgroundWrite(ctx, s.o.DB)
-		if err != nil {
-			return err
-		}
-		defer release()
-		tx, err := s.o.DB.BeginTx(ctx, nil)
-		if err != nil {
-			return err
-		}
-		defer tx.Rollback()
-		var exists bool
-		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_sources WHERE id=?)`, sourceID).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return core.ErrNotFound
-		}
-		if err := write(tx); err != nil {
-			return err
-		}
-		return tx.Commit()
+		return store.RunBackgroundTx(ctx, s.o.DB, func(tx *sql.Tx) error {
+			var exists bool
+			if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM livetv_sources WHERE id=?)`, sourceID).Scan(&exists); err != nil {
+				return err
+			}
+			if !exists {
+				return core.ErrNotFound
+			}
+			return write(tx)
+		})
 	}
 }
 

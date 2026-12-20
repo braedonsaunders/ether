@@ -179,18 +179,42 @@ func (c *Catalog) ArtworkTitles(ctx context.Context, keys []core.RatingKey) (map
 			out[key] = t
 		}
 	}
+	held := make(map[core.RatingKey]core.Title)
+	var candidates []core.RatingKey
 	for _, key := range keys {
 		if _, ok := out[key]; ok {
 			continue
 		}
-		t, dateUnknown, held := c.heldTitle(key)
-		if !held || !(c.cachedListVisible(&t) || (dateUnknown && !t.Adult)) {
+		if _, seen := held[key]; seen {
 			continue
 		}
-		// Only hits held in memory need a second lookup. A stored title
-		// dropped by CachedGetMany must never re-enter through memory.
-		if _, err := c.loadByKey(ctx, key); errors.Is(err, core.ErrNotFound) {
-			out[key] = t
+		title, dateUnknown, ok := c.heldTitle(key)
+		if ok && (c.cachedListVisible(&title) || (dateUnknown && !title.Adult)) {
+			held[key] = title
+			candidates = append(candidates, key)
+		}
+	}
+	if len(candidates) > 0 {
+		// A stored title excluded by CachedGetMany must not regain
+		// artwork access through a held summary. Only existence matters.
+		filter, args := c.keyMembership("key", false, candidates)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), "SELECT key FROM catalog_titles WHERE "+filter, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var key core.RatingKey
+			if err := rows.Scan(&key); err != nil {
+				return nil, err
+			}
+			delete(held, key)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		for key, title := range held {
+			out[key] = title
 		}
 	}
 	return out, nil

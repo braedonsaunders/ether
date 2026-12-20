@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"math/rand/v2"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -105,12 +106,31 @@ ON CONFLICT(id) DO UPDATE SET revision = excluded.revision`, rev)
 }
 
 func (s *Service) commitCatalogueWrite(ctx context.Context, tx *sql.Tx) error {
-	return commitCatalogueChange(ctx, tx, false)
-}
-
-func commitCatalogueChange(ctx context.Context, tx *sql.Tx, schemaChanged bool) error {
-	if err := advanceCatalogueRevision(ctx, tx, schemaChanged); err != nil {
+	deferred, err := commitCatalogueMarks(ctx, tx, store.DialectOf(s.db), false)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	// A write that marked more items than one transaction should carry
+	// leaves them to online work.
+	s.submitShelfWork(deferred...)
+	return nil
+}
+
+func commitCatalogueChange(ctx context.Context, tx *sql.Tx, d store.Dialect, schemaChanged bool) error {
+	_, err := commitCatalogueMarks(ctx, tx, d, schemaChanged)
+	return err
+}
+
+// commitCatalogueMarks brings the shelf index up to date with the items the
+// transaction changed, publishes the new revision and commits. It returns
+// the libraries whose marks it left for online work.
+func commitCatalogueMarks(ctx context.Context, tx *sql.Tx, d store.Dialect, schemaChanged bool) ([]core.LibraryID, error) {
+	deferred, err := maintainShelfMarks(ctx, tx, d)
+	if err != nil {
+		return nil, err
+	}
+	if err := advanceCatalogueRevision(ctx, tx, schemaChanged); err != nil {
+		return nil, err
+	}
+	return deferred, tx.Commit()
 }

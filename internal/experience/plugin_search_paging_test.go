@@ -41,7 +41,7 @@ func TestPluginLibrarySearchPagesAreStable(t *testing.T) {
 	for page := 0; page < 5; page++ {
 		q := frontend.ItemQuery{Limit: 50, Offset: page * 50}
 		q.Filter.Query = "love"
-		res, err := svc.readPluginLibraryItems(ctx, viewer, lib, q, nil)
+		res, err := svc.readPluginLibraryItems(ctx, viewer, lib, q)
 		if err != nil {
 			t.Fatal(err)
 		}

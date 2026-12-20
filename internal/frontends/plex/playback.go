@@ -496,6 +496,9 @@ func (p playRequest) sameSettings(other playRequest) bool {
 // admitted decision already requires segmented delivery. All other controls still
 // have to match, including the right to direct-stream and the chosen tracks.
 func (p playRequest) sameHLSStartSettings(expected playRequest, entry *transcodeEntry, pr *Request, rebound bool) bool {
+	if plexAndroidTVClient(pr) && !p.sameHLSAudioSettings(expected) {
+		return false
+	}
 	if entry != nil && appleTVDV81Remux(entry.info, entry.decision, entry.caps) {
 		if !frontend.CanCopyDV81InFMP4HLS(entry.info.Video(), p.caps) ||
 			!slices.Equal(p.caps.HLSContainers, expected.caps.HLSContainers) {
@@ -518,6 +521,18 @@ func (p playRequest) sameHLSStartSettings(expected playRequest, entry *transcode
 		return p.sameReboundSettings(expected)
 	}
 	return p.sameSettings(expected)
+}
+
+// Omitted loader profiles have already been inherited. An explicit update
+// must replace the audio contract even when the transcode session ID matches.
+func (p playRequest) sameHLSAudioSettings(other playRequest) bool {
+	return p.client.profileName == other.client.profileName &&
+		p.client.profileExtra == other.client.profileExtra &&
+		p.client.clientCapabilities == other.client.clientCapabilities &&
+		slices.Equal(p.caps.AudioCodecs, other.caps.AudioCodecs) &&
+		slices.Equal(p.caps.TranscodeAudioCodecs, other.caps.TranscodeAudioCodecs) &&
+		slices.Equal(p.caps.AudioLimits, other.caps.AudioLimits) &&
+		p.caps.SegmentedSurroundOff == other.caps.SegmentedSurroundOff
 }
 
 // sameReboundSettings applies the stricter match needed when a start uses a
@@ -1366,7 +1381,8 @@ func (s *Server) reportPlaybackFailure(ctx context.Context, pr *Request, p *play
 	if p.refuseConversion {
 		ctx = frontend.WithClientConversionDisabled(ctx)
 	}
-	if reporter, ok := s.playback().(frontend.PlaybackFailureReporter); ok {
+	if reporter, ok := s.playback().(frontend.PlaybackFailureReporter); ok && err != nil {
+		markPlayAttemptReported(ctx)
 		reporter.ReportPlaybackFailure(ctx, pr.User, p.key, title, p.caps, err)
 	}
 }
@@ -1741,6 +1757,15 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 		}
 		if p.protocol == frontend.ProtocolDASH && ps.Info.Video() != nil {
 			applyDASHAACChannelLimit(pr, &p.caps)
+		}
+		if p.mde && p.protocol == frontend.ProtocolHLS && plexAndroidTVClient(pr) && ps.Info.Video() != nil {
+			// MDE bypasses the audio limits of the legacy device profile.
+			// Apply an explicit FLAC limit without assuming one by default.
+			if channels := profileAudioChannelLimit(pr.ProfileExtra, p.protocol, "flac"); channels > 0 {
+				p.caps.AudioLimits = append(p.caps.AudioLimits, frontend.AudioLimit{
+					Codec: "flac", Name: "audio.channels", Type: "upperBound", Value: channels,
+				})
+			}
 		}
 		// A quality re-decision sends directStream=0 against the previous Media.
 		// When source selection chose a release that already fits the explicit
@@ -2959,10 +2984,19 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		expected.sessionID = p.sessionID
 	}
 	settingsMatch := p.sameHLSStartSettings(expected, entry, startPR, reboundPrior)
-	if settingsMatch && !reboundPrior && entry != nil && entry.started && ps != nil && ps.ReplacementRestartHeight == 0 &&
+	if ok && !reboundPrior && entry != nil && entry.started && ps != nil && ps.ReplacementRestartHeight == 0 &&
 		!entry.requested.restartEncoder && entry.offset == p.offset {
 		if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil && !frontend.OutputStopped(existing) {
-			if waited, err := frontend.WaitHLSHeaderRecovery(ctx, existing); waited {
+			// The admitted source fields are stored by prepare, not supplied
+			// by the loader. The source binding was checked above.
+			resume := p
+			resume.sourceRevision, resume.sourceRelease = expected.sourceRevision, expected.sourceRelease
+			reuse := resume.sameHLSStartSettings(expected, entry, startPR, false) && frontend.ResumeHLSStart(existing)
+			var err error
+			if !reuse && settingsMatch {
+				reuse, err = frontend.WaitHLSHeaderRecovery(ctx, existing)
+			}
+			if reuse {
 				if err != nil {
 					w.Header().Set("Retry-After", "1")
 					writePlaybackStatus(w, http.StatusServiceUnavailable)
@@ -2989,6 +3023,9 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				diff = p.settingsDiff(expected)
 			}
+		}
+		if ok && entry != nil && !reboundPrior && plexAndroidTVClient(startPR) && !p.sameHLSAudioSettings(expected) {
+			diff = append(diff, "audio profile")
 		}
 		s.log.Info("start re-preparing", "key", p.key, "session", p.sessionID, "hasEntry", ok, "hasSession", ps != nil, "reboundPrior", reboundPrior, "diff", diff,
 			"directPlay", p.opts.DirectPlay, "priorDirectPlay", expected.opts.DirectPlay,
@@ -3034,7 +3071,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	decideStarted := time.Now()
 	dec := frontend.OutputDecision(entry.decision, func() frontend.Decision {
 		opts := entry.opts
-		opts.ScreenMaxHeight = ps.Screen.ReleaseCeiling()
+		opts.ScreenMaxHeight = ps.Resolution.ScreenEncodeHeight(entry.caps.Screen)
 		opts.Protocol = frontend.ProtocolHLS
 		opts.DirectPlay = false
 		opts.DirectStream = opts.DirectStream || p.opts.DirectPlay
@@ -3050,6 +3087,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	decideDur := time.Since(decideStarted)
 	if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil {
 		if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset && !frontend.OutputStopped(existing) {
+			frontend.ResumeHLSStart(existing)
 			dec = liveSessionDecision(existing, dec)
 			s.rebindSessionTranscode(entry)
 			s.notePlexEncoder(p.sessionID, frontend.StreamHLS, dec, p.offset)
@@ -3141,6 +3179,13 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dec = liveSessionDecision(hs, dec)
+	if plexAndroidTVClient(startPR) && dec.AudioCodec != "" && !dec.AudioCopy {
+		s.log.Info("Plex HLS audio converted", "session", p.sessionID, "codec", dec.AudioCodec,
+			"channels", dec.AudioChannels, "declaredTargets", streamingAudioTarget(startPR.ProfileExtra, p.protocol),
+			"requestedTargets", entry.requested.caps.TranscodeAudioCodecs, "outputTargets", entry.caps.TranscodeAudioCodecs,
+			"decoderCodecs", entry.caps.AudioCodecs, "audioLimits", entry.caps.AudioLimits,
+			"surroundStallHint", entry.caps.SegmentedSurroundOff, "reason", dec.Reason)
+	}
 	s.bindTranscodeStarted(entry, dec, p.offset)
 	s.saveRestartHLS(ctx, entry, hs, hlsRequest)
 	s.notePlexEncoder(p.sessionID, frontend.StreamHLS, dec, p.offset)
@@ -3702,8 +3747,9 @@ func (s *Server) handleTranscodeStop(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTranscodeSessions(w http.ResponseWriter, r *http.Request) {
 	mc := &model.MediaContainer{}
 	u := FromContext(r.Context()).User
+	now := s.now()
 	for _, e := range s.sessions.list() {
-		if !u.IsOwner && e.user.ID != u.ID {
+		if (!u.IsOwner && e.user.ID != u.ID) || s.isAwaySessionEntry(e, now) {
 			continue
 		}
 		if te, ok := s.activeTranscodeForSession(e); ok {

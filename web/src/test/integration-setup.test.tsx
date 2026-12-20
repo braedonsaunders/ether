@@ -262,7 +262,9 @@ it("manages multiple Radarr instances inline, and hides the tab after the last i
   expect(screen.queryByRole("tab", { name: "Radarr" })).toBeNull();
   fireEvent.click(setup);
   expect(await screen.findByRole("dialog", { name: "Set up Radarr" })).toBeVisible();
-  expect(calls(fake, "DELETE", "/arr-integrations/")).toHaveLength(2);
+  expect(
+    calls(fake, "POST", "/arr-integrations/").filter((call) => call.path.endsWith("/remove")),
+  ).toHaveLength(2);
 });
 
 it("opens a catalogue plugin and PosterFlow as integration tabs", async () => {

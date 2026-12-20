@@ -1554,6 +1554,8 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	a.bindRestart(ctx, cancel)
+	// A specialist has no public listener to wait for.
+	a.nowListening()
 	defer a.stopCluster()
 	var background backgroundGroup
 	defer a.stopStep("background jobs", startup.StopWork{Kind: "jobs"}, background.Wait)
@@ -1566,6 +1568,9 @@ func (a *App) runAutoSpecialist(ctx context.Context) error {
 	}
 	stopPlacement := a.startLiveTVPlacement(ctx)
 	defer a.stopStep("live TV placement", startup.StopWork{Kind: "live_tv"}, stopPlacement)
+	if a.stats != nil {
+		background.start(func() { a.stats.Run(ctx) })
+	}
 	background.start(func() { lane.Run(ctx, a.log.With("component", "lane")) })
 	background.start(func() { a.runNodeControl(ctx) })
 	if a.fetcher != nil {

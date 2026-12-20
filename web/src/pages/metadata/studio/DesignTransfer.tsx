@@ -1,8 +1,8 @@
-import { Button, Input, Textarea } from "@braedonsaunders/appkit-ui";
+import { Button, Input, Select, Textarea } from "@braedonsaunders/appkit-ui";
 import { useEffect, useId, useRef, useState } from "react";
 import { Drawer } from "../../../components/Drawer";
 import { t } from "../../../i18n";
-import { apiFetch } from "../../../lib/api";
+import { ApiError, apiFetch, errorMessage } from "../../../lib/api";
 import {
   applyPresetById,
   applyStyleOverride,
@@ -16,20 +16,28 @@ export type DesignImportFormat = "ether" | "kometa";
 type ImportResult = {
   design: StyleOverride;
   ratingSources: string[] | null;
-  imported?: string[];
-  skipped?: string[];
-  adjusted?: string[];
+  report?: OverlayImport[];
+};
+
+type OverlayImport = {
+  name: string;
+  status: "ready" | "adjusted" | "skipped";
+  reason?: "age_rating" | "closest" | "condition" | "external_file" | "no_match";
+};
+
+type ImportReview = ImportResult & {
+  libraries?: (ImportResult & { name: string })[];
 };
 
 export function downloadStudioDesign(settings: Overlays, name: string) {
-  const { canvas, ...design } = snapshotAsStyleOverride(settings);
+  const { canvas, ratingSources = null, ...design } = snapshotAsStyleOverride(settings);
   const { elements = [], ...layout } = canvas ?? {};
   const file = {
     name,
     schemaVersion: 1,
     elements,
     design: { ...design, canvas: layout },
-    ratingSources: settings.ratingSources,
+    ratingSources,
   };
   const url = URL.createObjectURL(
     new Blob([JSON.stringify(file, null, 2)], {
@@ -70,6 +78,21 @@ export function importStudioDraft(
   };
 }
 
+function overlayImportDetail(reason: OverlayImport["reason"]) {
+  switch (reason) {
+    case "age_rating":
+      return t("Uses Ether’s age rating.");
+    case "closest":
+      return t("Uses the closest Ether settings.");
+    case "condition":
+      return t("Uses rules Ether cannot copy.");
+    case "external_file":
+      return t("This overlay is in another file.");
+    case "no_match":
+      return t("Ether has no matching overlay.");
+  }
+}
+
 export function DesignImportDrawer({
   format,
   onClose,
@@ -81,11 +104,20 @@ export function DesignImportDrawer({
 }) {
   const kometa = format === "kometa";
   const fileID = useId();
-  const yamlID = useId();
+  const pasteID = useId();
+  const libraryID = useId();
   const request = useRef<AbortController | null>(null);
   const [file, setFile] = useState<File>();
-  const [yaml, setYAML] = useState("");
-  const [result, setResult] = useState<ImportResult>();
+  const [paste, setPaste] = useState("");
+  const [reviewed, setReviewed] = useState<ImportReview>();
+  const [source, setSource] = useState("");
+  const libraries = reviewed?.libraries ?? [];
+  const result = libraries.length
+    ? source === "file"
+      ? reviewed
+      : libraries[Number(source)]
+    : reviewed;
+  const report = result?.report ?? [];
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   useEffect(() => () => request.current?.abort(), []);
@@ -95,28 +127,32 @@ export function DesignImportDrawer({
     request.current?.abort();
     request.current = controller;
     setBusy(true);
-    setResult(undefined);
+    setReviewed(undefined);
     setError("");
     try {
       if (file && file.size > 256 * 1024) {
         setError(t("This file is too large."));
         return;
       }
-      const body = file ? await file.text() : yaml;
+      const text = file ? await file.text() : paste;
       if (controller.signal.aborted) return;
-      const parsed = await apiFetch<ImportResult>(`/discovery/overlays/import/${format}`, {
+      const parsed = await apiFetch<ImportReview>(`/discovery/overlays/import/${format}`, {
         method: "POST",
-        headers: { "Content-Type": "text/plain; charset=utf-8" },
-        body,
+        body: JSON.stringify({ text }),
         signal: controller.signal,
       });
-      if (!controller.signal.aborted) setResult(parsed);
-    } catch {
+      if (!controller.signal.aborted) {
+        setSource(parsed.libraries?.length ? "0" : "");
+        setReviewed(parsed);
+      }
+    } catch (err) {
       if (!controller.signal.aborted) {
         setError(
-          kometa
-            ? t("Could not read the Kometa overlays. Check the YAML and try again.")
-            : t("This file is not a supported Ether preset."),
+          err instanceof ApiError
+            ? err.code === "studio_import"
+              ? t(err.message)
+              : errorMessage(err)
+            : t("Ether could not read the file."),
         );
       }
     } finally {
@@ -143,70 +179,100 @@ export function DesignImportDrawer({
             disabled={busy}
             onChange={(event) => {
               setFile(event.currentTarget.files?.[0]);
-              setResult(undefined);
+              setReviewed(undefined);
               setError("");
             }}
           />
         </div>
-        {kometa && !file ? (
+        {!file ? (
           <div className="space-y-2">
-            <label htmlFor={yamlID} className="text-sm font-medium">
-              {t("Or paste Kometa YAML")}
+            <label htmlFor={pasteID} className="text-sm font-medium">
+              {kometa ? t("Or paste Kometa YAML") : t("Or paste an Ether preset")}
             </label>
             <Textarea
-              id={yamlID}
+              id={pasteID}
               rows={9}
-              value={yaml}
+              value={paste}
               maxLength={256 * 1024}
               disabled={busy}
               onChange={(event) => {
-                setYAML(event.target.value);
-                setResult(undefined);
+                setPaste(event.target.value);
+                setReviewed(undefined);
                 setError("");
               }}
             />
           </div>
+        ) : null}
+        {kometa ? (
+          <p className="text-sm text-fg-muted">
+            {t("Remove passwords and API keys before importing.")}
+          </p>
         ) : null}
         {error ? (
           <p role="alert" className="text-sm text-danger">
             {error}
           </p>
         ) : null}
+        {libraries.length > 0 ? (
+          <div className="space-y-2">
+            <label htmlFor={libraryID} className="text-sm font-medium">
+              {t("Source library")}
+            </label>
+            <Select
+              id={libraryID}
+              sheetTitle={t("Source library")}
+              value={source}
+              onChange={(event) => setSource(event.currentTarget.value)}
+            >
+              {libraries.map((library, index) => (
+                <option key={index} value={String(index)}>
+                  {library.name}
+                </option>
+              ))}
+              {reviewed?.report?.length ? (
+                <option value="file">{t("Overlays outside libraries")}</option>
+              ) : null}
+            </Select>
+          </div>
+        ) : null}
         {result && kometa ? (
           <div className="space-y-2 text-sm" role="status">
-            {(result.imported?.length ?? 0) > 0 ? (
-              <p>
-                {t("Ready to add {overlays}.", { overlays: result.imported?.join(", ") ?? "" })}
-              </p>
-            ) : (
+            {report.every((row) => row.status === "skipped") ? (
               <p>{t("No overlays could be added.")}</p>
-            )}
-            {result.skipped?.length ? (
-              <p>
-                {t(
-                  "Skipped {overlays}. Ether has no matching overlay or the design refers to another file.",
-                  { overlays: result.skipped.join(", ") },
-                )}
-              </p>
             ) : null}
-            {result.adjusted?.length ? (
-              <p>
-                {t("Used the closest Ether settings for {overlays}. Some styles or rules differ.", {
-                  overlays: [...new Set(result.adjusted)].join(", "),
-                })}
-              </p>
-            ) : null}
+            <ul className="divide-y divide-line">
+              {report.map((row, index) => {
+                const detail = overlayImportDetail(row.reason);
+                return (
+                  <li key={index} className="py-2">
+                    <div className="flex items-start justify-between gap-3">
+                      <span className="min-w-0 break-words font-medium">
+                        {row.name || t("Overlay")}
+                      </span>
+                      <span className="shrink-0 text-fg-muted">
+                        {row.status === "ready"
+                          ? t("Ready")
+                          : row.status === "adjusted"
+                            ? t("Adjusted")
+                            : t("Skipped")}
+                      </span>
+                    </div>
+                    {detail ? <p className="mt-1 text-fg-muted">{detail}</p> : null}
+                  </li>
+                );
+              })}
+            </ul>
           </div>
         ) : null}
         <div className="flex gap-2">
           <Button
             variant="outline"
-            disabled={busy || (!file && !yaml.trim())}
+            disabled={busy || (!file && !paste.trim())}
             onClick={() => void review()}
           >
             {busy ? t("Reading file…") : t("Review import")}
           </Button>
-          {result && (!kometa || result.imported?.length) ? (
+          {result && (!kometa || report.some((row) => row.status !== "skipped")) ? (
             <Button onClick={() => onApply(result)}>{t("Use design")}</Button>
           ) : null}
         </div>

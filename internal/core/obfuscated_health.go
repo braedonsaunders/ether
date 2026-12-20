@@ -41,7 +41,7 @@ func ObfuscatedHealthContext(ctx context.Context) (context.Context, context.Canc
 	if budget.onUse != nil {
 		budget.onUse()
 	}
-	work, cancel := context.WithDeadline(context.WithoutCancel(ctx), budget.end)
+	work, cancel := WithUsenetHealthDeadline(context.WithoutCancel(ctx), budget.end)
 	stop := context.AfterFunc(budget.parent, cancel)
 	if budget.parent.Err() != nil {
 		cancel()

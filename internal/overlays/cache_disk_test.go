@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 )
 
 func TestPosterDiskPressureEvictsOldDesignBeforeCurrentLRU(t *testing.T) {
@@ -20,7 +19,9 @@ func TestPosterDiskPressureEvictsOldDesignBeforeCurrentLRU(t *testing.T) {
 	// Hold a measured floor cap equivalent to two posters, without filling
 	// a real disk. The old design is deliberately newer than the current one.
 	size := int64(len(data) + cacheHeaderSize)
-	cache.diskCap, cache.diskMeasured = 2*size, time.Now()
+	cache.diskUsage = func(string) (total, free int64, err error) {
+		return 100 * size, 7*size - cache.diskBytes, nil
+	}
 	for _, key := range []string{current, old, incoming} {
 		if _, err := cache.get(context.Background(), key, func(context.Context) ([]byte, error) {
 			return data, nil

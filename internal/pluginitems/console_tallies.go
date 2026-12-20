@@ -3,9 +3,11 @@ package pluginitems
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strconv"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -110,9 +112,17 @@ type consoleKinds struct {
 	byKey     map[[2]string]KindRecord
 }
 
-// WithConsoleKinds snapshots only the kinds referenced by Libraries page
-// rows. Tab defaults and row decorations can reuse the same declarations.
+// WithConsoleKinds supplies the declarations needed for a library list.
 func (s *Service) WithConsoleKinds(ctx context.Context, libraries []core.Library) (context.Context, error) {
+	return s.WithLibraryKinds(ctx, libraries)
+}
+
+// WithLibraryKinds shares configured library declarations across read stages.
+// A browse transaction still uses its own catalogue snapshot.
+func (s *Service) WithLibraryKinds(ctx context.Context, libraries []core.Library) (context.Context, error) {
+	if s.snapshot(ctx) != nil {
+		return ctx, nil
+	}
 	var keys [][3]string
 	for _, lib := range libraries {
 		if lib.IsPluginBacked() {
@@ -126,28 +136,38 @@ func (s *Service) WithConsoleKinds(ctx context.Context, libraries []core.Library
 	if err != nil {
 		return ctx, err
 	}
+	kinds, err := reqmemo.Snapshot(ctx, fmt.Sprintf("plugin-library-kinds:%p:%s", s, raw), func() (consoleKinds, error) {
+		return s.loadLibraryKinds(ctx, string(raw))
+	})
+	if err != nil {
+		return ctx, err
+	}
+	return context.WithValue(ctx, consoleKindsKey{}, kinds), nil
+}
+
+func (s *Service) loadLibraryKinds(ctx context.Context, raw string) (consoleKinds, error) {
 	wanted := `SELECT CAST(json_extract(value,'$[0]') AS INTEGER),json_extract(value,'$[1]'),json_extract(value,'$[2]') FROM json_each(?)`
 	if store.DialectOf(s.db) == store.Postgres {
 		wanted = `SELECT CAST(value->>0 AS BIGINT),value->>1,value->>2 FROM json_array_elements(CAST(? AS JSON))`
 	}
 	rows, err := s.db.QueryContext(ctx, `WITH wanted(library_id,plugin_id,kind_key) AS (`+wanted+`) `+
 		kindRecordSelect+` WHERE k.library_id IN (SELECT library_id FROM wanted)
-        OR (k.plugin_id,k.kind_key) IN (SELECT plugin_id,kind_key FROM wanted)`, string(raw))
+        OR (k.plugin_id,k.kind_key) IN (SELECT plugin_id,kind_key FROM wanted)`, raw)
 	if err != nil {
-		return ctx, err
+		return consoleKinds{}, err
 	}
 	defer rows.Close()
 	kinds := consoleKinds{byLibrary: make(map[core.LibraryID]KindRecord), byKey: make(map[[2]string]KindRecord)}
 	for rows.Next() {
 		rec, err := s.scanKind(rows)
 		if err != nil {
-			return ctx, err
+			return consoleKinds{}, err
 		}
 		kinds.byLibrary[rec.LibraryID] = rec
 		kinds.byKey[[2]string{rec.PluginID, rec.KindKey}] = rec
 	}
 	if err := rows.Err(); err != nil {
-		return ctx, err
+		return consoleKinds{}, err
 	}
-	return context.WithValue(ctx, consoleKindsKey{}, kinds), nil
+	return kinds, nil
 }

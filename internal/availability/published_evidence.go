@@ -14,6 +14,12 @@ type publishedEvidenceReader interface {
 
 type publishedEvidenceMemoKey struct{}
 
+type publishedEvidenceScope struct {
+	memo                 *core.SearchMemo
+	gateRevision         string
+	visibilityGeneration uint64
+}
+
 type publishedEvidenceMemo struct {
 	mu   sync.Mutex
 	keys map[core.RatingKey]core.PublishedDiscoveryEvidence
@@ -23,15 +29,15 @@ type publishedEvidenceMemo struct {
 // evidence. Title policy, scope, dates and playback pins are still evaluated
 // for each projection. Fresh policy proofs use an unmarked context.
 func (s *Service) readPublishedEvidence(ctx context.Context, reader publishedEvidenceReader, shows, releases []core.RatingKey, f core.Filter) (map[core.RatingKey]core.PublishedDiscoveryEvidence, error) {
-	memo, _ := ctx.Value(publishedEvidenceMemoKey{}).(*core.SearchMemo)
-	if memo == nil {
+	scope, _ := ctx.Value(publishedEvidenceMemoKey{}).(publishedEvidenceScope)
+	if scope.memo == nil {
 		return reader.PublishedDiscoveryEvidence(ctx, shows, releases, f)
 	}
-	id := fmt.Sprintf("published-discovery:%p:%s:%d:%d:%d:%d:%d:%t:%t:%t",
-		s, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff, f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired, f.DigitalDiscovery, f.DigitalDateEvidence)
-	value, ok := memo.Load(id)
+	id := fmt.Sprintf("published-discovery:%p:%s:%d:%s:%d:%d:%d:%d:%d:%t:%t:%t",
+		s, scope.gateRevision, scope.visibilityGeneration, f.GatePolicy, f.GateRev, f.GateNow, f.ShowGateCutoff, f.EpisodeGateCutoff, f.GateSeedCutoff, f.GateShowAired, f.DigitalDiscovery, f.DigitalDateEvidence)
+	value, ok := scope.memo.Load(id)
 	if !ok {
-		value = memo.LoadOrStore(id, &publishedEvidenceMemo{keys: make(map[core.RatingKey]core.PublishedDiscoveryEvidence)})
+		value = scope.memo.LoadOrStore(id, &publishedEvidenceMemo{keys: make(map[core.RatingKey]core.PublishedDiscoveryEvidence)})
 	}
 	batch := value.(*publishedEvidenceMemo)
 	batch.mu.Lock()

@@ -4,11 +4,17 @@ import (
 	"context"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/admin"
 	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
+	"github.com/braedonsaunders/ether/internal/plugins"
+	"github.com/braedonsaunders/ether/internal/plugins/adapters"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
-func (a *App) buildAvailability() error {
+func (a *App) buildAvailability(upgradeState func() availability.FeedUpgradeState) error {
 	if a.resolver != nil {
 		a.catalog.SetPlaybackPins(a.resolver.HasPlaybackPin)
 	}
@@ -28,14 +34,15 @@ func (a *App) buildAvailability() error {
 			}
 		}
 	}
-	s, err := availability.New(availability.Deps{Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
+	s, err := availability.New(availability.Deps{FeedUpgradeState: upgradeState, Clustered: a.clustered(), DB: a.db, Config: a.cfg.Read, ConfigGeneration: a.cfg.Generation, Feeds: a.indexers, Catalog: a.catalog, Validator: a.resolver,
 		CacheCheck: a.debrid.CheckCached, CacheCheckFiles: a.debrid.CheckCachedFiles, CachedRelease: a.debrid.KnownCachedRelease, PackFiles: a.debrid.CachedPackMatcher, Search: func(ctx context.Context, req core.SearchRequest) ([]core.Release, error) {
 			if a.indexers == nil {
 				return nil, nil
 			}
 			return a.indexers.Search(core.WithCachedIndexerSearch(ctx), req)
 		}, Active: func() bool { return len(a.playback.Sessions()) > 0 },
-		Seal: func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
+		VerifyContext: a.playback.AvailabilityVerifyContext,
+		Seal:          func(raw string) (string, error) { return a.cfg.Seal("availability-release", []byte(raw)) },
 		Open: func(raw string) (string, error) {
 			b, e := a.cfg.Unseal("availability-release", raw)
 			return string(b), e
@@ -62,12 +69,124 @@ func (a *App) buildAvailability() error {
 	}
 	return err
 }
+
+func (a *App) watchesAvailabilityUpgrade() bool {
+	return a.clustered() && store.DialectOf(a.db) == store.Postgres
+}
+
+const availabilityUpgradeBackoff = time.Minute
+
+// The additive schema follows normal startup deferral. The data upgrade
+// waits separately while old full servers still use the shared evidence.
+func (a *App) upgradeAvailabilityFeeds(ctx context.Context, lastUnreadableWarning *time.Time) (availability.FeedUpgradeState, error) {
+	state := availability.FeedUpgradeWaitingForPeers
+	done, err := availability.FeedPolicyMigrated(ctx, a.db)
+	if err != nil {
+		return state, err
+	}
+	if done {
+		if err := a.restoreAvailabilityAddonSources(ctx); err != nil {
+			return state, err
+		}
+		return availability.FeedUpgradeComplete, nil
+	}
+	err = a.withStartupMigrationLock(ctx, func() error {
+		done, err := availability.FeedPolicyMigrated(ctx, a.db)
+		if err != nil {
+			return err
+		}
+		if done {
+			if err := a.restoreAvailabilityAddonSources(ctx); err != nil {
+				return err
+			}
+			state = availability.FeedUpgradeComplete
+			return nil
+		}
+		if a.watchesAvailabilityUpgrade() {
+			peers, err := a.cluster.Nodes(ctx)
+			if err != nil {
+				return err
+			}
+			self := a.cluster.Self().ID
+			for _, peer := range peers {
+				if peer.ID != self && peer.Caps.Roles.FullServer() && peer.Migrations["availability"] < 14 {
+					firstResults, err := availability.FirstResultFingerprintsActive(ctx, a.db)
+					if firstResults {
+						state = availability.FeedUpgradeWaitingForFirstResultPeers
+					}
+					return err
+				}
+			}
+		}
+		saved := a.cfg.Read()
+		records, unreadable, err := plugins.LoadSourceUpgradeRecords(ctx, a.db, a.cfg)
+		if err != nil {
+			return err
+		}
+		indexers := make([]config.Indexer, 0, len(saved.Indexers))
+		for _, row := range saved.Indexers {
+			indexers = append(indexers, saved.IndexerWithProwlarrKey(row))
+		}
+		addons := adapters.PluginSourceRows(records, saved.PluginIndexers, true)
+		indexers = adapters.OrderSourceRows(indexers, addons)
+		if err := availability.MigrateFeedGenerations(ctx, a.db, newznab.FeedGenerationUpgrades(indexers)); err != nil {
+			return err
+		}
+		state = availability.FeedUpgradePolicyPending
+		if unreadable != nil {
+			if !a.watchesAvailabilityUpgrade() {
+				a.log.Warn("Some add-on sources could not be read for the availability upgrade; they will retry on restart", "error", unreadable)
+			} else if time.Since(*lastUnreadableWarning) >= availabilityUpgradeBackoff {
+				a.log.Warn("Some add-on sources could not be read for the availability upgrade", "error", unreadable)
+				*lastUnreadableWarning = time.Now()
+			}
+			return nil
+		}
+
+		runtime := admin.RuntimeSourceConfig(saved)
+		runtime.Indexers = adapters.OrderSourceRows(runtime.Indexers, adapters.PluginSourceRows(records, saved.PluginIndexers, false))
+		if err := availability.MigrateFeedPolicy(ctx, a.db, saved, newznab.FeedPolicySources(runtime.EffectiveIndexers())); err != nil {
+			return err
+		}
+		if a.pluginsRT == nil {
+			a.applyAddonIndexerConfig(ctx, runtime)
+		}
+		state = availability.FeedUpgradeComplete
+		return nil
+	})
+	return state, err
+}
+
+// A peer may have migrated while this node could not load its plugin host.
+// Adopt the marker with the same configured source identities as the peer.
+func (a *App) restoreAvailabilityAddonSources(ctx context.Context) error {
+	if a.pluginsRT != nil {
+		return nil
+	}
+	records, _, err := plugins.LoadSourceUpgradeRecords(ctx, a.db, a.cfg)
+	if err != nil {
+		return err
+	}
+	runtime := admin.RuntimeSourceConfig(a.cfg.Read())
+	runtime.Indexers = adapters.OrderSourceRows(runtime.Indexers, adapters.PluginSourceRows(records, runtime.PluginIndexers, false))
+	a.applyAddonIndexerConfig(ctx, runtime)
+	return nil
+}
+
 func (a *App) discoveredReleases(ctx context.Context, t *core.Title) []core.Release {
 	if a.availability == nil {
 		return nil
 	}
 	return a.availability.Candidates(ctx, t)
 }
+
+func (a *App) savedVersionCandidates(ctx context.Context, t *core.Title) []core.Release {
+	if a.availability == nil {
+		return nil
+	}
+	return a.availability.VersionCandidates(ctx, t)
+}
+
 func (a *App) beginReleaseObservation(ctx context.Context, t *core.Title, r core.Release) func(context.Context, core.Release) error {
 	if a.availability == nil {
 		return nil

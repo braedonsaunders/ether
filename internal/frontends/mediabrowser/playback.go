@@ -1587,7 +1587,7 @@ func mediaStreams(streams []frontend.StreamInfo) []any {
 			}
 			if s.Type == "subtitle" {
 				m["IsForced"] = effective.Partial
-				m["IsHearingImpaired"] = effective.SDH
+				m["IsHearingImpaired"] = streamFlag(effective.SDH, s.HearingImpaired)
 			}
 		}
 		if s.Original != nil {
@@ -1880,7 +1880,7 @@ func (i *instance) timeline(w http.ResponseWriter, r *http.Request, stopped, sta
 	if stopped {
 		state = "stopped"
 	}
-	report := frontend.Timeline{Started: started, SourceError: stopped && body.Failed, PlaybackID: body.PlaySessionId, Position: time.Duration(ticks) * 100 * time.Nanosecond, Duration: time.Duration(runtime) * 100 * time.Nanosecond, State: state}
+	report := frontend.Timeline{Started: started, UserAction: started || stopped || isMediaBrowserUserActionEvent(body.EventName), SourceError: stopped && body.Failed, PlaybackID: body.PlaySessionId, Position: time.Duration(ticks) * 100 * time.Nanosecond, Duration: time.Duration(runtime) * 100 * time.Nanosecond, State: state}
 	if !started && !stopped {
 		report.AudioStreamIndex = body.AudioStreamIndex
 		report.SubtitleStreamIndex = body.SubtitleStreamIndex
@@ -2394,4 +2394,13 @@ func (i *instance) liveTuneError(w http.ResponseWriter, r *http.Request, err err
 	}
 	w.Header().Set("X-Ether-LiveTV-Error", detail.Code)
 	jsonReply(w, map[string]any{"MediaSources": []any{}, "PlaySessionId": "", "ErrorCode": code, "Message": detail.Message, "LiveTVErrorCode": detail.Code})
+}
+
+func isMediaBrowserUserActionEvent(eventName string) bool {
+	switch strings.ToLower(strings.TrimSpace(eventName)) {
+	case "pause", "unpause", "play", "stop", "seek", "audiotrackchange", "subtitletrackchange", "qualitychange":
+		return true
+	default:
+		return false
+	}
 }

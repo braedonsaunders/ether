@@ -77,7 +77,7 @@ func (i *instance) versions(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	proj, err := i.titleVersionsProjection(r.Context(), v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
+	proj, err := i.titleVersionsProjection(frontend.WithTitleTrackDetail(r.Context(), d.Title.Key), v, dev, d.Title, declared.Client, activeVersion{intent: versionDeliveryIntent(c, negotiated)})
 	if err != nil {
 		fail(w, err, r)
 		return
@@ -840,6 +840,11 @@ func formatVersionItem(handle string, v frontend.ReleaseVariant, languages strin
 	}
 	if audio != nil {
 		item["audio"] = audio
+	}
+	if probed {
+		if summary := mediaSummary(frontend.ItemDetail{Tracks: v.Info.Streams}); summary != nil {
+			item["mediaSummary"] = summary
+		}
 	}
 	if source != "" {
 		item["source"] = source

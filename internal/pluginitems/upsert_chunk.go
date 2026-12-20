@@ -327,7 +327,10 @@ func prepareUpsertChunk(ctx context.Context, q queryer, kind KindRecord, chunk [
 	var parentTally *parentTallyTracker
 	if len(kind.Decl.Levels) >= 2 && kind.LibraryID > 0 {
 		leafLevels := kind.Decl.LeafLevels()
-		parentTally = newParentTallyTracker(q, kind.LibraryID, leafLevels, existing)
+		parentTally, err = newParentTallyTracker(ctx, q, kind, leafLevels, existing)
+		if err != nil {
+			return nil, err
+		}
 		primeParentRefs := make([]core.ItemRef, 0, len(chunk))
 		primeLeafRefs := make([]core.ItemRef, 0, len(chunk))
 		for i := range chunk {
@@ -652,7 +655,7 @@ func (s *Service) applyUpsertChunk(ctx context.Context, tx *sql.Tx, kind KindRec
 		displayLevel, ratingKind, browseIndex, browseDisc := titleRankProjection(*it)
 
 		if isPG {
-			args := []any{string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
+			args := []any{string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, TrackOrderKey(*it, p.parentRef),
 				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
 				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording, displayLevel, ratingKind, browseIndex, browseDisc}
 			args = append(args, postgresSearchDocumentArgs(it.Title, v.SearchFields, v.SearchPeople)...)
@@ -737,7 +740,7 @@ INSERT INTO plugin_items(
 	browse_item_index = excluded.browse_item_index,
 	browse_disc = excluded.browse_disc,
 	recording    = excluded.recording`,
-				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, trackOrderKey(*it, p.parentRef),
+				string(it.Ref), seq, pluginID, kindKey, int64(kind.LibraryID), it.ID, p.parentRef, it.Level, it.Index, TrackOrderKey(*it, p.parentRef),
 				it.Title, it.SortTitle, it.Summary, it.Year, it.Released, it.Rating, p.ratingLevel, p.playableInt, it.ChildCount, it.LeafCount,
 				p.unavailableStr, p.hintsStr, p.fieldsStr, it.ETag, addedAt, nowUnix, seenAt, pinInt, p.hash, it.Recording, displayLevel, ratingKind, browseIndex, browseDisc,
 			); err != nil {

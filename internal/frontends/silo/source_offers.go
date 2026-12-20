@@ -70,6 +70,9 @@ func (i *instance) sourceVersions(r *http.Request, scope frontend.VersionScope, 
 }
 
 func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.VersionScope, key frontend.RatingKey, versions []frontend.Version) ([]frontend.Version, []frontend.SourceOffer, error) {
+	if source, ok := i.host.SourceOffers.(frontend.ListedSourceOffers); ok && len(versions) > 0 {
+		return source.IssueListedSourceOffers(r.Context(), scope, key, versions)
+	}
 	targets := make([]frontend.SourceOfferTarget, 0, len(versions))
 	if len(versions) > 0 {
 		releases := make([]string, 0, len(versions))
@@ -81,20 +84,23 @@ func (i *instance) issueListedSourceOffers(r *http.Request, scope frontend.Versi
 			return nil, nil, frontend.ErrSourceGone
 		}
 		ctx := frontend.WithQuietIdentity(r.Context())
-		handles, err := batch.IssueBatch(ctx, scope, key, releases)
-		if errors.Is(err, frontend.ErrNotFound) {
-			// The batch refuses every version when one is not in the
-			// authorization listing, and that listing is built from this
-			// surface's play caps while the detail's comes from the device
-			// floor. A played title's resume choice is caps dependent, so its
-			// menus can differ by a version. Like the Jellyfin and Vela
-			// version lists, issue each version on its own and leave out the
-			// ones the viewer cannot be issued, instead of failing the page
-			// ("Failed to load details" on every already-played title).
-			handles, err = map[string]string{}, nil
-			for _, release := range releases {
-				if handle, e := i.host.VersionHandles.Issue(ctx, scope, key, release); e == nil && handle != "" {
-					handles[release] = handle
+		var handles map[string]string
+		var err error
+		if source, ok := i.host.VersionHandles.(frontend.AvailableVersionHandles); ok {
+			handles, err = source.IssueAvailableVersions(ctx, scope, key, releases)
+			if errors.Is(err, frontend.ErrNotFound) {
+				// The former point fallback also admitted no versions.
+				err = nil
+			}
+		} else {
+			handles, err = batch.IssueBatch(ctx, scope, key, releases)
+			if errors.Is(err, frontend.ErrNotFound) {
+				// Older hosts expose only the all-or-nothing batch.
+				handles, err = map[string]string{}, nil
+				for _, release := range releases {
+					if handle, e := i.host.VersionHandles.Issue(ctx, scope, key, release); e == nil && handle != "" {
+						handles[release] = handle
+					}
 				}
 			}
 		}

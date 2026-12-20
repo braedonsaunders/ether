@@ -138,10 +138,12 @@ type Cache struct {
 	expPending map[string][]byte
 	expWriting bool
 
-	evictMu sync.Mutex // serialises passes that free space; taken before floorMu
-	floorMu sync.Mutex // guards diskFn and floor; taken before mu
-	diskFn  DiskUsageFunc
-	floor   floorStat
+	evictMu       sync.Mutex // serialises passes that free space; taken before floorMu
+	floorMu       sync.Mutex // guards diskFn and floor; taken before mu
+	diskFn        DiskUsageFunc
+	fileDiskFn    DiskUsageFunc
+	floor         floorStat
+	measuredFloor diskLimit // last admission sample, a hint for playback planning
 
 	protMu     sync.Mutex
 	protFn     func() map[string]bool
@@ -509,7 +511,7 @@ func (c *Cache) PutParts(releaseID string, segment int, head, data []byte) error
 		}
 	}
 	lease := ""
-	if pool != nil {
+	if pool != nil || (c.shared != nil && c.shared.smb != nil) {
 		var err error
 		lease, err = c.reserveSegment(pool, size)
 		if err != nil {
@@ -701,6 +703,11 @@ func (c *Cache) Usage() (used, budget int64) {
 // free-space floor's last measured cap when that is lower. -1 means
 // unbounded; 0 means the policy retains no media bytes (mode off).
 func (c *Cache) UsageLimit() int64 {
+	if c.shared != nil {
+		if fallback := c.shared.localFallback(); fallback != nil {
+			return fallback.UsageLimit()
+		}
+	}
 	c.floorMu.Lock()
 	floorCap, floorOK := c.floor.cap, c.floor.ok
 	c.floorMu.Unlock()
@@ -708,6 +715,9 @@ func (c *Cache) UsageLimit() int64 {
 	defer c.mu.Unlock()
 	if c.policy.Mode == "off" {
 		return 0
+	}
+	if sample := c.measuredFloor; sample.valid {
+		return usageLimit(c.budget, max(sample.bytes, 0), true)
 	}
 	return usageLimit(c.budget, floorCap, floorOK)
 }
@@ -1383,7 +1393,7 @@ func (c *Cache) shouldWakeEvictLocked(nowNs int64) bool {
 			return true
 		}
 	}
-	if c.floorEnabled {
+	if c.floorEnabled && c.files == nil {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
 			return true
 		}
@@ -1408,7 +1418,7 @@ func (c *Cache) shouldWakeSharedEvict(used int64) bool {
 			return true
 		}
 	}
-	if c.floorEnabled {
+	if c.floorEnabled && c.files == nil {
 		if !c.floorOKSnap || nowNs-c.floorAtNs >= int64(floorStatEvery) {
 			return true
 		}
@@ -1521,6 +1531,9 @@ func (c *Cache) evict() {
 		return
 	}
 	if c.shared != nil {
+		if c.shared.smb != nil && c.shared.localFallback() == nil {
+			c.shared.log(c.shared.trimDiskSpace(false, false))
+		}
 		c.shared.sweep(false)
 		return
 	}
@@ -1532,16 +1545,16 @@ func (c *Cache) evict() {
 func (c *Cache) evictLocal(watermarked bool) {
 	c.evictMu.Lock()
 	defer c.evictMu.Unlock()
-	c.evictLocalTarget(watermarked, -1, time.Time{})
+	c.evictLocalTarget(watermarked, false, -1, time.Time{})
 }
 
 // evictLocalTarget requires evictMu.
-func (c *Cache) evictLocalTarget(watermarked bool, need int64, cutoff time.Time) (int64, error) {
+func (c *Cache) evictLocalTarget(watermarked, forceFloor bool, need int64, cutoff time.Time) (int64, error) {
 	c.drainPendingUnlinks()
 	var floorCap int64
 	var floorOK bool
 	if need < 0 {
-		floorCap, floorOK = c.floorCap(c.localUsed)
+		floorCap, floorOK = c.floorCap(c.localUsed, forceFloor)
 	}
 	c.mu.Lock()
 	if c.closed {

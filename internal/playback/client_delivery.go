@@ -3,6 +3,7 @@ package playback
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 )
@@ -114,7 +115,37 @@ func (m *Manager) AutomaticSourceMatchesPin(ctx context.Context, title *core.Tit
 	if choice != "" && choice == releaseID {
 		return true
 	}
+	if title != nil && user != nil && user.ID > 0 && !caps.Download && caps.BroadcastBitrateKbps == 0 &&
+		!core.DiscNavigation(ctx) && m.resume != nil && m.ResumeInProgress(ctx, user.ID, title.Key) &&
+		m.savedResumeMatchesRelease(ctx, user, title, caps, releaseID) {
+		return true
+	}
 	return title == nil || !m.rememberedSourceSlow(ctx, title.Key, release)
+}
+
+func (m *Manager) savedResumeMatchesRelease(ctx context.Context, user *core.User, title *core.Title, caps core.ClientCaps, releaseID string) bool {
+	if releaseID == "" || user == nil || title == nil || m.resume == nil {
+		return false
+	}
+	lang := strings.TrimSpace(title.Language)
+	profile := m.selectReadProfile(ctx, caps, user, title.Key)
+	if res := m.resumeResolution(ctx, user.ID, title.Key, profile, caps, lang); res != nil && res.Release.ID == releaseID {
+		return true
+	}
+	if !caps.Remote && m.deps.SelectProfile != nil {
+		rcaps := caps
+		rcaps.Remote = true
+		limit := m.config().Transcode.RemoteMaxBitrateKbps
+		if limit > 0 && (rcaps.MaxBitrateKbps == 0 || limit < rcaps.MaxBitrateKbps) {
+			rcaps.MaxBitrateKbps = limit
+		}
+		if remote := m.selectReadProfile(ctx, rcaps, user, title.Key); profileKey(remote) != profileKey(profile) {
+			if res := m.resumeResolution(ctx, user.ID, title.Key, remote, rcaps, lang); res != nil && res.Release.ID == releaseID {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (m *Manager) mayHaveLocalFile(ctx context.Context, req core.ResolveRequest) bool {

@@ -179,7 +179,7 @@ type Postgres struct {
 	clampSuppressed uint64
 	lastPrune       time.Time
 	holdUntil       time.Time
-	busUp           bool
+	busUp           atomic.Bool
 	clock           clockGuard
 	lastBeatOK      time.Time
 	beatReceipt     time.Time // process-local monotonic time of the last successful write
@@ -364,9 +364,7 @@ func (p *Postgres) Channel() string {
 
 // BusConnected reports whether the LISTEN connection is up.
 func (p *Postgres) BusConnected() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.busUp
+	return p.busUp.Load()
 }
 
 // Health is the runtime's own state for diagnostics.
@@ -385,7 +383,7 @@ func (p *Postgres) Health() Health {
 	clock := p.ClockStatus()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Health{Channel: p.Channel(), BusConnected: p.busUp, LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
+	return Health{Channel: p.Channel(), BusConnected: p.BusConnected(), LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
 }
 
 // HeartbeatAge observes this process's successful heartbeat writes without a
@@ -421,6 +419,24 @@ func (p *Postgres) Publish(ctx context.Context, topic string, payload []byte) er
 		return nil
 	}
 	if _, err := p.db.ExecContext(ctx, `SELECT pg_notify(?, ?)`, ch, msg); err != nil {
+		return fmt.Errorf("cluster: publish %s: %w", topic, err)
+	}
+	return nil
+}
+
+// PublishTx queues an event for the other nodes on tx, which must be a
+// transaction on this cluster's database: PostgreSQL sends it at commit.
+// Before Start it does nothing.
+func (p *Postgres) PublishTx(ctx context.Context, tx *sql.Tx, topic string, payload []byte) error {
+	msg, err := encodeEnvelope(topic, p.local.Identity.NodeID, p.inc, payload)
+	if err != nil {
+		return err
+	}
+	ch := p.Channel()
+	if ch == "" {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_notify(?, ?)`, ch, msg); err != nil {
 		return fmt.Errorf("cluster: publish %s: %w", topic, err)
 	}
 	return nil
@@ -1319,15 +1335,15 @@ func (p *Postgres) StepDown(ctx context.Context) {
 
 // ---- event bus ---------------------------------------------------------------
 
-func (p *Postgres) setBusUp(up bool) {
-	p.mu.Lock()
-	p.busUp = up
-	p.mu.Unlock()
+func (p *Postgres) busDisconnected() {
+	if p.busUp.Swap(false) {
+		p.bus.deliver(TopicDisconnected, nil)
+	}
 }
 
 func (p *Postgres) listenLoop(ctx context.Context) {
 	defer p.wg.Done()
-	defer p.setBusUp(false)
+	defer p.busDisconnected()
 	backoff := p.o.MinBackoff
 	first := true
 	sleep := func() bool {
@@ -1362,8 +1378,6 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			}
 			continue
 		}
-		p.setBusUp(true)
-		p.busFail.OK()
 		// Resync after every LISTEN, the first one included: components
 		// fill their caches before the node joins (and Start may give up
 		// waiting for the bus or be retried), so events other nodes sent
@@ -1375,12 +1389,14 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			p.log.Debug("cluster: event bus reconnected; resynchronising caches")
 		}
 		p.bus.deliver(TopicResync, nil)
+		p.busUp.Store(true)
+		p.busFail.OK()
 		p.busOnce.Do(func() { close(p.busReady) })
 		first = false
 		backoff = p.o.MinBackoff
 		err = p.receive(ctx, conn)
+		p.busDisconnected()
 		conn.Close(context.Background())
-		p.setBusUp(false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1437,7 +1453,7 @@ func (p *Postgres) dispatch(raw string) {
 	if env.Inc == p.inc {
 		return // our own Publish, already delivered locally
 	}
-	if env.Topic == TopicResync {
+	if env.Topic == TopicResync || env.Topic == TopicDisconnected {
 		return // local-only
 	}
 	p.bus.deliver(env.Topic, payload)
@@ -1452,6 +1468,10 @@ func (p *Postgres) connect(ctx context.Context, role string, params map[string]s
 	// A config copied from a live connection carries that connection's
 	// notification buffer hook; pgx installs a fresh one when nil.
 	cfg.OnNotification = nil
+	// It also carries the pool's per-connection commit tracer and notice
+	// hook. Leader and bus connections must not share them.
+	cfg.Tracer = nil
+	cfg.OnNotice = nil
 	rp := map[string]string{}
 	for k, v := range cfg.RuntimeParams {
 		rp[k] = v

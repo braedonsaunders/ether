@@ -70,6 +70,7 @@ type Status struct {
 
 	ClusterStatus string               `json:"clusterStatus,omitempty"`
 	NodeWAN       *WANCheck            `json:"nodeWan,omitempty"`
+	HealthWAN     *WANCheck            `json:"healthWan,omitempty"`
 	RemoteAccess  bool                 `json:"remoteAccess"`
 	Reachability  *remote.Reachability `json:"reachability,omitempty"`
 	UPnP          remote.MappingStatus `json:"upnp"`
@@ -216,6 +217,10 @@ type Registrar struct {
 
 	// reachTargets is the URI set the last self-check probed.
 	reachTargets []string
+	// Health keeps the last decisive result per route when a probe times out.
+	healthChecks      map[string]WANCheck
+	healthIdentity    string
+	healthRoutesSince time.Time
 }
 
 // rejectedRetry spaces out friend syncs while plex.tv rejects the token.
@@ -1622,9 +1627,11 @@ func (r *Registrar) CheckReachability(ctx context.Context) remote.Reachability {
 	defer r.reachMu.Unlock()
 	cfg := r.o.Config.Read()
 	uris := r.reachURIs(cfg)
+	started := r.o.Now()
 	res := r.o.Reach.Check(ctx, uris, cfg.Server.MachineIdentifier)
 	r.mu.Lock()
 	if ctx.Err() == nil {
+		r.recordHealthChecks(cfg.Server.MachineIdentifier, uris, started, res.Results)
 		r.st.Reachability = &res
 		r.reachTargets = uris
 	}

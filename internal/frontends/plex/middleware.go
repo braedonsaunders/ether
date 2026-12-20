@@ -15,7 +15,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/frontend/kit/clientnet"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/requestlog"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
-	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/go-chi/chi/v5"
 )
@@ -131,7 +130,15 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 			defer s.svc().support.EndSample()
 		}
 		sr := &requestlog.Recorder{ResponseWriter: w, Sampling: sample}
+		var attempt *playAttempt
+		if isPlayAttemptRequest(r) {
+			attempt = &playAttempt{}
+			r = r.WithContext(context.WithValue(r.Context(), playAttemptKey{}, attempt))
+		}
 		next.ServeHTTP(sr, r)
+		if attempt != nil {
+			s.reportPlayResponseFailure(r, sr.Status, sr.Header(), attempt)
+		}
 		// Routes registered directly on chi, including client mutations, do
 		// not pass through the read and wildcard trace wrappers.
 		if trace := perftrace.FromContext(r.Context()); trace != nil && trace.Registration == "" {
@@ -142,17 +149,25 @@ func (s *Server) requestLog(next http.Handler) http.Handler {
 		s.observeRequest(r, sr, time.Since(start))
 		s.notifyRequestLog(r, sr.Status)
 		if sr.Status == http.StatusUnauthorized {
-			peer := FromContext(r.Context()).RemoteIP
+			pr := FromContext(r.Context())
+			peer := pr.RemoteIP
 			if !peer.IsValid() {
 				peer, _ = clientnet.PeerAddr(r)
 			}
+			safe := func(value string) string { return plexDiagnosticField(pr.Token, value) }
+			device := requestlog.UnauthorizedDevice{
+				ClientID: safe(pr.ClientID), Product: safe(pr.Product), Platform: safe(pr.Platform),
+				Device: safe(pr.Device), DeviceName: safe(pr.DeviceName),
+			}
 			if failures != nil {
-				failures.Record(peer)
+				failures.RecordDevice(peer, device)
 			}
 			if log.Enabled(r.Context(), slog.LevelDebug) {
 				log.DebugContext(r.Context(), "request unauthorized", "method", r.Method,
-					"path", logredact.String(r.URL.Path), "params", logredact.String(queryParamNames(r.URL.Query())),
-					"agent", logredact.String(r.UserAgent()), "peer", peer.String())
+					"path", safe(r.URL.Path), "params", safe(queryParamNames(r.URL.Query())),
+					"agent", safe(r.UserAgent()), "peer", peer.String(), "client", device.ClientID,
+					"product", device.Product, "platform", device.Platform, "device", device.Device,
+					"deviceName", device.DeviceName)
 			}
 			return
 		}
@@ -206,6 +221,9 @@ func (s *Server) parse(next http.Handler) http.Handler {
 			return
 		}
 		ctx := withRequest(r.Context(), pr)
+		if r.Method == http.MethodGet || r.Method == http.MethodHead {
+			ctx = frontend.WithClientRead(ctx)
+		}
 		ctx = frontend.WithBrowseScope(ctx, browseScope(r, pr))
 		if s.plexMetaOn() {
 			ctx = frontend.WithPlexSaferRating(ctx)
@@ -239,9 +257,20 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		}
 		pr := FromContext(r.Context())
 		if pr.Token == "" && r.URL.Path == "/photo/:/transcode" {
-			if u, err := url.Parse(photoQueryValue(r.URL.Query(), "url")); err == nil && signedLiveLogoMatch(u) != nil {
-				next.ServeHTTP(w, r)
-				return
+			if u, err := url.Parse(photoQueryValue(r.URL.Query(), "url")); err == nil {
+				if signedLiveLogoMatch(u) != nil {
+					next.ServeHTTP(w, r)
+					return
+				}
+				// Some clients attach their token only to the nested image
+				// URL. Accept it for local plugin artwork when the outer
+				// request supplies no token, then run normal authentication.
+				local := u.Scheme == "" && u.Host == ""
+				sameHost := (u.Scheme == "http" || u.Scheme == "https") &&
+					strings.EqualFold(withoutDefaultPort(u.Scheme, u.Host), withoutDefaultPort(u.Scheme, r.Host))
+				if u.User == nil && (local || sameHost) && pluginMetadataImagePath(u.Path) {
+					pr.Token = u.Query().Get("X-Plex-Token")
+				}
 			}
 		}
 		if pr.Token != "" && s.getHost().Identity != nil {
@@ -263,7 +292,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 								checked = r.WithContext(withAcceptance(r.Context(), receipt))
 							}
 							if !s.acceptanceCurrent(checked) {
-								writeHTTPError(w, http.StatusUnauthorized)
+								refusePlexSignIn(w, r)
 								return
 							}
 							if s.forwardPlexMedia(w, checked, id) {
@@ -283,7 +312,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 					r = r.WithContext(withAcceptance(r.Context(), receipt))
 				}
 				if !s.acceptanceCurrent(r) {
-					writeHTTPError(w, http.StatusUnauthorized)
+					refusePlexSignIn(w, r)
 					return
 				}
 				if !s.forwardedOwnerPolicy(r, pr) {
@@ -299,13 +328,16 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 				s.noteAuthenticatedClient(r, pr)
 				frontend.ServeCatalogueViewer(w, withAuthenticatedViewer(r, pr), u.ID, next)
 				return
+			case errors.Is(err, frontend.ErrPlexUnreachable):
+				writeHTTPError(w, http.StatusServiceUnavailable)
+				return
 			case err == nil, errors.Is(err, frontend.ErrUnauthorized), errors.Is(err, frontend.ErrNotFound):
 				// Stale or unknown token: playlist/segment reads may still
 				// pass with a live stream grant or minted read capability.
 			case errors.Is(err, r.Context().Err()):
 				return
 			default:
-				s.log.Warn("authentication failed", "err", err)
+				s.log.Warn("Plex authentication is temporarily unavailable")
 				writeHTTPError(w, http.StatusServiceUnavailable)
 				return
 			}
@@ -320,7 +352,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 		}
 		if authorized {
 			if !s.acceptanceCurrent(r) {
-				writeHTTPError(w, http.StatusUnauthorized)
+				refusePlexSignIn(w, r)
 				return
 			}
 			if !s.forwardedOwnerPolicy(r, pr) {
@@ -347,7 +379,7 @@ func (s *Server) authenticate(next http.Handler) http.Handler {
 			frontend.ServeCatalogueViewer(w, withAuthenticatedViewer(r, pr), u.ID, next)
 			return
 		}
-		writeHTTPError(w, http.StatusUnauthorized)
+		refusePlexSignIn(w, r)
 	})
 }
 
@@ -711,6 +743,8 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		s.write(w, r, mc)
 	case errors.Is(err, frontend.ErrNotFound):
 		writeHTTPError(w, http.StatusNotFound)
+	case errors.Is(err, frontend.ErrForbidden):
+		writeHTTPError(w, http.StatusForbidden)
 	case errors.Is(err, frontend.ErrUnauthorized):
 		writeHTTPError(w, http.StatusUnauthorized)
 	case errors.Is(err, frontend.ErrStreamLimit), errors.Is(err, frontend.ErrTooManyTranscodes):
@@ -743,6 +777,9 @@ func (s *Server) writeErr(w http.ResponseWriter, r *http.Request, err error) {
 		writeHTTPError(w, http.StatusServiceUnavailable)
 	case errors.Is(err, r.Context().Err()):
 		// client gone; nothing useful to write
+	case errors.Is(err, context.Canceled):
+		w.Header().Set("Retry-After", notAvailableRetryAfter)
+		writeHTTPError(w, http.StatusServiceUnavailable)
 	default:
 		s.log.Warn("request failed", "path", r.URL.Path, "err", err)
 		writeHTTPError(w, http.StatusInternalServerError)

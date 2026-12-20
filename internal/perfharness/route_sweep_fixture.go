@@ -20,6 +20,12 @@ func sweepDiscoverString(variable, field string) func(map[string]string, []byte)
 	}
 }
 
+// SweepStudio is assigned to the sweep's released movie fixture.
+const SweepStudio = "Sweep Studio"
+
+// SweepVelaTitleRow is the stocked Home title row visited by the sweep.
+const SweepVelaTitleRow = "rmatmovi0"
+
 func sweepFixtureSteps(client Client) []Step {
 	switch client.Surface {
 	case "console":
@@ -59,6 +65,7 @@ func sweepFixtureSteps(client Client) []Step {
 		}
 	case "plex":
 		return []Step{
+			{Name: "sweep movie studio", Path: "/library/sections/{movieSection}/studio?type=1", Discover: discoverSweepPlexStudio},
 			{Name: "sweep named movie collection",
 				Path: "/library/sections/{movieSection}/collection?title=Fixture+collection+001&X-Plex-Container-Size=1",
 				Discover: func(vars map[string]string, body []byte) {
@@ -79,10 +86,56 @@ func sweepFixtureSteps(client Client) []Step {
 			{Name: "sweep playlists", Path: "/playlists?limit=24", Discover: discoverMatrixVelaID("velaPlaylist")},
 			{Name: "sweep playlist entry", Path: "/playlists/{velaPlaylist}?limit=24", Discover: discoverMatrixVelaEntry},
 			{Name: "sweep collection handle", Path: "/libraries/{movieLibrary}/collections?limit=1", Discover: discoverMatrixVelaCollection},
-			{Name: "sweep rows", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows},
+			{Name: "sweep rows", Path: "/rows?limit=24", Discover: discoverSweepVelaRows},
 		}
 	}
 	return nil
+}
+
+func discoverSweepPlexStudio(vars map[string]string, body []byte) {
+	var response struct {
+		MediaContainer struct {
+			Directory []struct{ Title, Key string }
+		}
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return
+	}
+	for _, studio := range response.MediaContainer.Directory {
+		if studio.Title == SweepStudio && studio.Key != "" {
+			// Percent-encoded spaces work in both the facet path and query.
+			vars["studio"] = url.PathEscape(studio.Key)
+			return
+		}
+	}
+}
+
+func discoverSweepVelaRows(vars map[string]string, body []byte) {
+	discoverMatrixVelaRows(vars, body)
+	delete(vars, "velaHomeRow")
+	var response struct {
+		Items []struct {
+			ID, Key string
+			Items   []struct {
+				Kind         string
+				ReceiptToken string
+			}
+		}
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return
+	}
+	for _, row := range response.Items {
+		if row.Key != SweepVelaTitleRow || row.ID == "" {
+			continue
+		}
+		for _, item := range row.Items {
+			if item.Kind == "title" && item.ReceiptToken != "" {
+				vars["velaHomeRow"] = url.PathEscape(row.ID)
+				return
+			}
+		}
+	}
 }
 
 func sweepVelaScratchSignIn() Step {
@@ -103,33 +156,69 @@ func sweepPlexHistoryDiscovery(movie core.RatingKey) Step {
 
 func sweepPlexHubDiscovery() Step {
 	return Step{Name: "sweep movie hub handles", Path: "/hubs/sections/{movieSection}?count=12&includeMeta=1&excludeFields=summary&includeLibraryPlaylists=1",
-		Discover: func(vars map[string]string, body []byte) {
-			var response struct {
-				MediaContainer struct {
-					Hub []struct {
-						Key  string `json:"key"`
-						ID   string `json:"hubIdentifier"`
-						More bool   `json:"more"`
+		Discover: DiscoverStockedPlexHub}
+}
+
+// DiscoverStockedPlexHub follows the advertised Recently Added movie shelf.
+// Both fixture sizes stock that shelf; arbitrary "more" rows may end at page one.
+func DiscoverStockedPlexHub(vars map[string]string, body []byte) {
+	var response struct {
+		MediaContainer struct {
+			Hub []struct {
+				Key  string `json:"key"`
+				ID   string `json:"hubIdentifier"`
+				More bool   `json:"more"`
+			}
+		}
+	}
+	if json.Unmarshal(body, &response) != nil {
+		return
+	}
+	for _, hub := range response.MediaContainer.Hub {
+		if strings.HasPrefix(hub.ID, "movie.toprated.genre.") {
+			setOnce(vars, "movieGenreHub", url.PathEscape(hub.ID))
+		}
+		id, _, _ := strings.Cut(hub.ID, "@")
+		if id != "movie.recentlyadded."+vars["movieSection"] || !hub.More || !strings.HasPrefix(hub.Key, "/") {
+			continue
+		}
+		link, err := url.Parse(hub.Key)
+		if err != nil || link.Host != "" {
+			continue
+		}
+		for _, page := range []struct{ variable, start string }{{"hubMore", "0"}, {"hubMoreP2", "24"}} {
+			query := link.Query()
+			query.Set("X-Plex-Container-Start", page.start)
+			query.Set("X-Plex-Container-Size", "24")
+			link.RawQuery = query.Encode()
+			setOnce(vars, page.variable, link.String())
+		}
+	}
+}
+
+// Fixture-backed reads must exercise the populated route, including the
+// second hub page. Leave ordinary sweep status and body checks in place.
+func sweepFixtureContract(step Step) Step {
+	switch {
+	case step.Path == "{hubMore}" || step.Path == "{hubMoreP2}" ||
+		strings.Contains(step.Path, "{studio}"):
+		step.ExpectedStatus = http.StatusOK
+		if sweepMethod(step) == http.MethodGet {
+			step.Accept = func(body []byte) bool {
+				var page struct {
+					MediaContainer struct {
+						Metadata []json.RawMessage
 					}
 				}
+				return json.Unmarshal(body, &page) == nil && len(page.MediaContainer.Metadata) > 0
 			}
-			if json.Unmarshal(body, &response) != nil {
-				return
-			}
-			for _, hub := range response.MediaContainer.Hub {
-				if strings.HasPrefix(hub.ID, "movie.toprated.genre.") {
-					setOnce(vars, "movieGenreHub", url.PathEscape(hub.ID))
-				}
-				if hub.ID == "movie.recentlyadded."+vars["movieSection"] && hub.More && strings.HasPrefix(hub.Key, "/") {
-					sep := "?"
-					if strings.Contains(hub.Key, "?") {
-						sep = "&"
-					}
-					setOnce(vars, "hubMore", hub.Key+sep+"X-Plex-Container-Start=0&X-Plex-Container-Size=24")
-					setOnce(vars, "hubMoreP2", hub.Key+sep+"X-Plex-Container-Start=24&X-Plex-Container-Size=24")
-				}
-			}
-		}}
+		}
+	case strings.Contains(step.Path, "{velaPageCollection}") ||
+		strings.Contains(step.Path, "{velaHomeRow}") ||
+		strings.Contains(step.Path, "{plexHistory}"):
+		step.ExpectedStatus = http.StatusOK
+	}
+	return step
 }
 
 // Use the same producers as the client matrix, but run them immediately
@@ -141,11 +230,9 @@ func sweepClientFixtureSteps(request sweepRequest, vars map[string]string) []Ste
 		switch {
 		case request.key.Method == http.MethodDelete && strings.Contains(path, "{plexHistory}"):
 			delete(vars, "plexHistory")
-			movie := core.MovieKey(SweepAnchorMovie + 1)
-			return []Step{
-				{Name: "sweep record a disposable Plex play", Path: "/:/scrobble?key=" + movie.String() + "&identifier=com.plexapp.plugins.library"},
-				sweepPlexHistoryDiscovery(movie),
-			}
+			// The snapshot includes an owner history entry for this movie.
+			// Every DELETE gets its own restored copy of the entry.
+			return []Step{sweepPlexHistoryDiscovery(core.MovieKey(SweepAnchorMovie))}
 		case strings.Contains(path, "{matrixPlexPlaylist"):
 			delete(vars, "matrixPlexPlaylist")
 			delete(vars, "matrixPlexPlaylistArt")

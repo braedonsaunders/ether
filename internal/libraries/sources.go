@@ -32,7 +32,17 @@ CREATE TABLE libraries_catalogue_state (source_id TEXT PRIMARY KEY, refreshed BI
 	const mig18 = `ALTER TABLE libraries_catalogue_state ADD COLUMN kind_counts TEXT NOT NULL DEFAULT '';`
 	store.Register("libraries", 18, mig18)
 	store.RegisterDialect("libraries", 18, store.Postgres, mig18)
+	// Local catalogue membership stores the matched title key when the file
+	// is matched. Unmatched personal entries have their own published keys.
+	const component = "libraries_search_source_keys"
+	store.RegisterAfter(component, "libraries")
+	store.Register(component, 1, `CREATE VIEW libraries_search_local_titles AS
+		SELECT source_id,key AS canonical_key FROM libraries_catalogue_members
+		WHERE source_id LIKE 'local:%';`)
 }
+
+// SourcesChanged publishes changes committed by a coordinated settings update.
+func (s *Service) SourcesChanged() { s.changed() }
 
 // SetSources records validated registry references. Validation against enabled
 // declarations belongs to the application registry, outside the library store.

@@ -34,6 +34,21 @@ func (f stepFunc) Run(ctx context.Context, j keep.Job) Result { return f(ctx, j)
 
 var reason = keep.Reason{Reason: "owner", Source: "1"}
 
+// endWaits ends every timed wait as if its deadline passed, keeping the
+// stored deadline (due_at) in step with the job's wait.
+func endWaits(t *testing.T, db *sql.DB, where string) {
+	t.Helper()
+	must(db.ExecContext(t.Context(), `UPDATE keep_jobs SET park='',wait_until=0,due_at=retry_at WHERE status='waiting'`+where))
+}
+
+// testStore opens a store whose database clock stands at epoch: no test
+// depends on the database's real clock.
+func testStore(db *sql.DB) *keep.Store {
+	s := keep.NewStore(db, nil)
+	s.SetDatabaseClock((&fakeClock{at: epoch}).database)
+	return s
+}
+
 func seed(t *testing.T, s *keep.Store) keep.Job {
 	ctx := t.Context()
 	k := must(s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, reason))
@@ -53,7 +68,7 @@ func TestTwoWorkers(t *testing.T) {
 		a = store.OpenTest(t)
 		b = a
 	}
-	s := keep.NewStore(a, nil)
+	s := testStore(a)
 	j := seed(t, s)
 	type response struct {
 		w   worker
@@ -62,7 +77,7 @@ func TestTwoWorkers(t *testing.T) {
 	}
 	start := make(chan struct{})
 	results := make(chan response, 2)
-	for _, w := range []worker{{store: s, node: "a"}, {store: keep.NewStore(b, nil), node: "b"}} {
+	for _, w := range []worker{{store: s, node: "a"}, {store: testStore(b), node: "b"}} {
 		// Pin two PostgreSQL sessions before either worker starts. SQLite
 		// serializes writers at BEGIN, so use separate file-backed pools.
 		var tx *sql.Tx
@@ -122,7 +137,7 @@ func TestTwoWorkers(t *testing.T) {
 }
 
 func TestLeaderRestart(t *testing.T) {
-	s := keep.NewStore(store.OpenTest(t), nil)
+	s := testStore(store.OpenTest(t))
 	w := worker{store: s, node: "a"}
 	j := must(w.advance(t.Context(), seed(t, s), claim, Result{}))
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "a"}}, nil)
@@ -163,10 +178,16 @@ func TestCancelStep(t *testing.T) {
 	for _, action := range []string{"unkeep", "supersede", "settings", "binding"} {
 		t.Run(action, func(t *testing.T) {
 			ctx := t.Context()
-			s := keep.NewStore(store.OpenTest(t), nil)
+			s := testStore(store.OpenTest(t))
 			w := worker{store: s, node: "a"}
 			j := must(w.advance(ctx, seed(t, s), claim, Result{}))
-			poll, heartbeat := make(chan time.Time), make(chan time.Time)
+			wake, heartbeat, checked := newSignal(), make(chan time.Time), make(chan struct{}, 8)
+			w.wake = wake
+			w.seams = &seams{read: func(name string) {
+				if name == "lease-check" {
+					checked <- struct{}{}
+				}
+			}}
 			started := make(chan struct{})
 			step := stepFunc(func(ctx context.Context, _ keep.Job) Result {
 				close(started)
@@ -174,17 +195,17 @@ func TestCancelStep(t *testing.T) {
 				return Result{Verdict: Matched}
 			})
 			done := make(chan error, 1)
-			go func() { done <- w.run(ctx, j, step, poll, heartbeat) }()
+			go func() { done <- w.run(ctx, j, step, wake.next(), heartbeat) }()
 			<-started
-			tick := func(ch chan time.Time) {
-				select {
-				case ch <- time.Time{}:
-				case err := <-done:
-					t.Fatal(err)
-				}
+			select {
+			case heartbeat <- time.Time{}:
+			case err := <-done:
+				t.Fatal(err)
 			}
-			tick(heartbeat)
-			tick(poll) // renewal completed, this check can race the edit below
+			// A wake before the edit only checks the lease; it is still
+			// valid. The loop takes it after the renewal has committed.
+			wake.poke()
+			<-checked
 			renewed := must(s.Job(ctx, j.ID))
 			if renewed.Revision <= j.Revision {
 				t.Fatal("no renewal")
@@ -199,12 +220,10 @@ func TestCancelStep(t *testing.T) {
 			case "settings":
 				must(s.Update(ctx, must(s.Get(ctx, j.KeepID))))
 			}
-			var err error
-			select {
-			case poll <- time.Time{}:
-				err = <-done
-			case err = <-done:
-			}
+			// The edit's own commit does not wake this store (no hook is
+			// set); the runner's wake does.
+			wake.poke()
+			err := <-done
 			if !errors.Is(err, keep.ErrStale) {
 				t.Fatal(err)
 			}
@@ -221,7 +240,7 @@ func TestCancelStep(t *testing.T) {
 func TestPublishFence(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
-	s := keep.NewStore(db, nil)
+	s := testStore(db)
 	must(db.ExecContext(ctx, `INSERT INTO cluster_leader(id,epoch,node_id,acquired_at) VALUES(1,2,'a',1)`))
 	w := worker{store: s, node: "a", epoch: 2}
 	j := must(w.advance(ctx, seed(t, s), claim, Result{}))
@@ -242,7 +261,7 @@ func TestPublishFence(t *testing.T) {
 	if b.HoldID == 0 || j.BindingRevision != b.Revision || j.Status != keep.JobParked || j.Outcome != keep.JobDownloading {
 		t.Fatal(b, j)
 	}
-	must(db.ExecContext(ctx, `UPDATE keep_jobs SET wait_until=0`))
+	endWaits(t, db, "")
 	j = must(w.advance(ctx, j, claim, Result{}))
 	check(t, s.Unbind(ctx, b))
 	j = must(w.advance(ctx, j, finish, r))
@@ -254,13 +273,13 @@ func TestPublishFence(t *testing.T) {
 func TestParkAndResume(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
-	s := keep.NewStore(db, nil)
+	s := testStore(db)
 	w := worker{store: s, node: "a"}
 	j := seed(t, s)
 	const pick = `{"v":1,"source":"index","release":"wanted"}`
 	for _, v := range []Verdict{Picked, AccountUnreadable, AwaitingAdd, Matched} {
-		must(db.ExecContext(ctx, `UPDATE keep_jobs SET wait_until=0`))
-		check(t, w.pass(ctx, time.Now, func() Step {
+		endWaits(t, db, "")
+		_, _, _, err := w.pass(ctx, time.Now, func() Step {
 			return stepFunc(func(_ context.Context, in keep.Job) Result {
 				choice := "substitute"
 				if v == Picked {
@@ -268,7 +287,8 @@ func TestParkAndResume(t *testing.T) {
 				}
 				return Result{Verdict: v, ResumeRelease: choice, Attempts: []keep.Attempt{{ReleaseID: "wanted", Outcome: "seen"}}}
 			})
-		}))
+		})
+		check(t, err)
 		got := must(s.Job(ctx, j.ID))
 		if got.Adds != 0 || got.Tried != 1 || len(got.Attempts) != 1 || got.ResumeRelease != pick {
 			t.Fatal(got)
@@ -289,7 +309,7 @@ func TestParkAndResume(t *testing.T) {
 func TestRecoverySweep(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
-	s := keep.NewStore(db, nil)
+	s := testStore(db)
 	for _, a := range []action{recoverExpired, restart} {
 		for _, node := range []string{"a", "b"} {
 			for _, expired := range []bool{false, true} {
@@ -349,7 +369,7 @@ func backlog(t *testing.T, s *keep.Store, n int) keep.Job {
 func TestPassRechecksCannotStarveWish(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
-	s := keep.NewStore(db, nil)
+	s := testStore(db)
 	w := worker{store: s, node: "a"}
 	wish := backlog(t, s, 128)
 	seen := map[int64]int{}
@@ -361,7 +381,7 @@ func TestPassRechecksCannotStarveWish(t *testing.T) {
 		}
 		// Simulate previous downloads becoming due again during the pass.
 		if len(seen)%64 == 0 {
-			must(db.ExecContext(ctx, `UPDATE keep_jobs SET wait_until=0 WHERE status='waiting'`))
+			endWaits(t, db, "")
 		}
 		if later.ID == 0 {
 			k := must(s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(2)}, reason))
@@ -369,7 +389,8 @@ func TestPassRechecksCannotStarveWish(t *testing.T) {
 		}
 		return Result{Verdict: Downloading}
 	})
-	check(t, w.pass(ctx, time.Now, func() Step { return step }))
+	_, _, _, err := w.pass(ctx, time.Now, func() Step { return step })
+	check(t, err)
 	if seen[wish.ID] != 1 || len(seen) != 129 || seen[later.ID] != 0 {
 		t.Fatalf("visited %d jobs, wish %d times, later arrival %d", len(seen), seen[wish.ID], seen[later.ID])
 	}
@@ -382,13 +403,13 @@ func TestPassRechecksCannotStarveWish(t *testing.T) {
 
 func TestPassSharesAcrossPages(t *testing.T) {
 	ctx := t.Context()
-	s := keep.NewStore(store.OpenTest(t), nil)
+	s := testStore(store.OpenTest(t))
 	w := worker{store: s, node: "a"}
 	wish := backlog(t, s, 65)
 	now := time.Unix(1000, 0)
 	var reused, refreshed bool
 	visited := 0
-	check(t, w.pass(ctx, func() time.Time { return now }, func() Step {
+	_, _, _, err := w.pass(ctx, func() time.Time { return now }, func() Step {
 		var loaded bool
 		return stepFunc(func(_ context.Context, j keep.Job) Result {
 			visited++
@@ -405,7 +426,8 @@ func TestPassSharesAcrossPages(t *testing.T) {
 			loaded = true
 			return Result{Verdict: Matched}
 		})
-	}))
+	})
+	check(t, err)
 	if !reused || !refreshed {
 		t.Fatalf("shared across pages %v, refreshed at five minutes %v", reused, refreshed)
 	}
@@ -414,7 +436,7 @@ func TestPassSharesAcrossPages(t *testing.T) {
 func TestReloadDuringPublish(t *testing.T) {
 	ctx := t.Context()
 	db := store.OpenTest(t)
-	s := keep.NewStore(db, nil)
+	s := testStore(db)
 	w := worker{store: s, node: "local"}
 	j := must(w.advance(ctx, seed(t, s), claim, Result{}))
 	step := stepFunc(func(context.Context, keep.Job) Result {
@@ -428,10 +450,43 @@ func TestReloadDuringPublish(t *testing.T) {
 	if next.OwnerNode != "" || !next.LeaseUntil.IsZero() || next.Status != keep.JobParked || next.Outcome != keep.JobWaiting {
 		t.Fatal("stale lease", next)
 	}
-	must(db.ExecContext(ctx, "UPDATE keep_jobs SET wait_until=0"))
+	endWaits(t, db, "")
 	next = must(w.advance(ctx, next, claim, Result{}))
 	check(t, w.run(ctx, next, stepFunc(func(context.Context, keep.Job) Result { return Result{Verdict: Matched} }), nil, nil))
 	if got := must(s.Job(ctx, j.ID)); got.Status != keep.JobDone {
 		t.Fatal(got)
+	}
+}
+
+// A settings change releases a permanent park with the current revisions.
+// A second change before the claim then leaves it exactly as a queued job:
+// the claim cancels it, and no successor starts until an owner action, as
+// for a queued job behind a settings change.
+func TestReleasedParkThenSettingsChange(t *testing.T) {
+	for _, parked := range []bool{false, true} {
+		ctx := t.Context()
+		db := store.OpenTest(t)
+		s := testStore(db)
+		w := worker{store: s, node: "a"}
+		k := must(s.Add(ctx, keep.Keep{TitleKey: core.MovieKey(1)}, reason))
+		j := keep.Job{KeepID: k.ID, Kind: keep.JobAdd}
+		if parked {
+			j.Status, j.WaitUntil, j.Park = keep.JobParked, keep.Passive, keep.ParkPermanent
+		}
+		j = must(s.AddJob(ctx, j))
+		for range 2 {
+			k = must(s.Update(ctx, must(s.Get(ctx, k.ID))))
+		}
+		j = must(s.Job(ctx, j.ID))
+		// A released park waits on no deadline: it is due like a queued job.
+		if j.Park != "" || j.Status == keep.JobParked && !j.WaitUntil.IsZero() || j.Status != keep.JobQueued && j.Status != keep.JobParked {
+			t.Fatalf("parked %v: after two settings changes %+v, want a job due now", parked, j)
+		}
+		got := must(w.advance(ctx, j, claim, Result{}))
+		var active int
+		check(t, db.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_jobs WHERE keep_id=? AND status IN ('queued','running','waiting')`, k.ID).Scan(&active))
+		if got.Status != keep.JobCancelled || active != 0 {
+			t.Fatalf("parked %v: claim gave %v with %d active jobs, want cancelled and none", parked, got.Status, active)
+		}
 	}
 }

@@ -9,8 +9,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"modernc.org/sqlite"
 )
 
 // RunUpgradeIO runs on a disposable thread. Returning without unlocking it
@@ -31,25 +29,13 @@ func RunUpgradeIO(work func()) {
 // the original cache with no extra work on their page reads.
 var scanThreads sync.Map
 
-type upgradePageCache struct{ sqlite.PageCache }
-type scanCache struct {
-	sqlite.Cache
-	wait func()
-}
-
-func (p upgradePageCache) Create(size, extra int, purgeable bool) (sqlite.Cache, error) {
-	cache, err := p.PageCache.Create(size, extra, purgeable)
-	if err == nil && purgeable {
+func upgradePageCacheWait(purgeable bool) func() {
+	if purgeable {
 		if wait, ok := scanThreads.Load(upgradeThreadID()); ok {
-			return &scanCache{cache, wait.(func())}, nil
+			return wait.(func())
 		}
 	}
-	return cache, err
-}
-
-func (c *scanCache) Fetch(key uint32, mode sqlite.FetchMode) sqlite.Page {
-	c.wait()
-	return c.Cache.Fetch(key, mode)
+	return nil
 }
 
 type scanWaitKey struct{}

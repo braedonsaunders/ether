@@ -3,6 +3,7 @@ package usenet
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -206,7 +207,12 @@ func (r *hedgeRace) wasted(n int64) {
 	}
 }
 
-var errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+var errHedgeDialSkipped = errors.New("usenet: no spare handshake slot for hedge")
+
+var (
+	errBodyRaceSettled = errors.New("usenet: another attempt delivered the article")
+	errPrimaryHedged   = fmt.Errorf("usenet: hedge overtook primary: %w", errBodyRaceSettled)
+)
 
 type hedgeResult struct {
 	part *yenc.Part
@@ -313,7 +319,7 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 			primary, primaryErr, timerC = nil, r.err, nil
 		case r := <-hedged:
 			if r.err == nil {
-				pcancelCause(errBodyRaceSettled)
+				pcancelCause(errPrimaryHedged)
 				ok = true
 				return r.part, nil
 			}
@@ -321,6 +327,12 @@ func (f *Fetcher) bodyLive(ctx context.Context, id string, groups []string, prog
 				return nil, primaryErr
 			}
 			hedged = nil
+			if errors.Is(r.err, errHedgeDialSkipped) {
+				hcancel(nil)
+				hcancel = nil
+				timer.Reset(h.policy.recheck)
+				timerC = timer.C
+			}
 		case <-timerC:
 			timerC = nil
 			consider()
@@ -352,7 +364,6 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 		return nil, nil
 	}
 	race.setTarget(target)
-	target.hedges.Add(1)
 	hctx, hcancel := context.WithCancelCause(ctx)
 	// A provider reload or shutdown abandons the hedge rather than waiting.
 	stop := context.AfterFunc(target.ctx, func() { hcancel(context.Cause(target.ctx)) })
@@ -363,6 +374,12 @@ func (f *Fetcher) startHedge(ctx context.Context, id string, groups []string, pr
 		defer h.release(id)
 		start := debuggate.Start(hctx, f.log)
 		part, wire, err := target.hedgeBody(hctx, id, groups)
+		if errors.Is(err, errHedgeDialSkipped) {
+			race.setTarget(nil)
+			out <- hedgeResult{err: err}
+			return
+		}
+		target.hedges.Add(1)
 		target.reportPlaybackTimeout(hctx, err)
 		if err == nil {
 			err = validateArticleSlot(hctx, part)
@@ -436,6 +453,9 @@ func (f *Fetcher) hedgeTarget(id string, primary *pool, hint *core.ProviderMissH
 			if p == primary || ((p.cfg.Backfill || p.cfg.Metered) && !backfill) || slices.Contains(known, p.key) {
 				continue
 			}
+			if hint != nil && hint.LacksWholeFile(p.key) {
+				continue // the sequential fallback still asks this provider
+			}
 			if p.reserveHedge(minSamples, blocksWindow) {
 				return p
 			}
@@ -481,7 +501,8 @@ func (p *pool) reserveHedge(minSamples int, blocksWindow bool) bool {
 	}
 	neededDials := max(0, p.limit.hedgeReserved+1-len(p.idle))
 	if neededDials > 0 {
-		if now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
+		if p.handshakesLocked()+neededDials > maxPoolHandshakes || p.limit.liveDialWaiters > 0 ||
+			now.Before(p.limit.dialAfter) || now.Before(p.limit.hedgeDialAfter) ||
 			p.live+p.closingLocked(now)+neededDials > p.effectiveLocked() {
 			p.mu.Unlock()
 			p.sem.Release(core.PriorityLive)
@@ -584,7 +605,10 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		}
 	})
 	defer stop()
-	stopPool := context.AfterFunc(p.ctx, cancel)
+	stopPool := context.AfterFunc(p.ctx, func() {
+		cancel()
+		_ = c.nc.SetDeadline(aLongTimeAgo)
+	})
 	defer stopPool()
 	if err := p.ctx.Err(); err != nil {
 		return nil, err
@@ -595,7 +619,9 @@ func (p *pool) decodeHedge(ctx context.Context, c *Conn, id string) (*yenc.Part,
 		return nil, err
 	}
 	limit := articleDecodeLimit(ctx)
-	part, err := c.BodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)})
+	part, err := c.bodyDecode(readCtx, id, &yenc.DecodeOptions{MaxSize: articleDecodeSize(p.o.MaxArticleSize, limit)}, func() bool {
+		return ctx.Err() != nil || readCtx.Err() != nil
+	}, p.canDrainBody)
 	return part, articleDecodeError(err, p.o.MaxArticleSize, limit)
 }
 

@@ -139,6 +139,7 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 	built := append(builtin.All(deps), a.arrTools()...)
 	built = append(built, a.directoryTools()...)
 	built = append(built, a.viewerContactTools()...)
+	built = append(built, a.clientDiagnosticsTool())
 	built = append(built, a.startFreshTool())
 	built = append(built, a.viewerManagementTools()...)
 	if err := c.Register(built...); err != nil {
@@ -156,6 +157,8 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 // literal extend.T("...") calls so web/scripts/i18n.mjs extracts every title.
 func builtinToolLabel(name, fallback string) extend.Text {
 	switch name {
+	case "client_diagnostics":
+		return extend.T("Diagnostics from this device")
 	case "start_fresh":
 		return extend.T("Start fresh")
 	case "usenet_staged_health":
@@ -587,8 +590,17 @@ func (r *appResolverService) Block(ctx context.Context, req resolver.BlockReques
 	return entry, err
 }
 
+// PinnableRelease is LookupRelease without the history fallback.
+func (r *appResolverService) PinnableRelease(id string) (core.Release, bool) {
+	return r.a.resolver.LookupRelease(id)
+}
+
 func (r *appResolverService) PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error {
-	rel, ok := r.LookupRelease(releaseID)
+	// Pin only a complete release from recent search results. LookupRelease's
+	// history fallback returns a display stub without protocol or transport
+	// fields; pinning it makes playback treat the release as Usenet and fail
+	// with no failover. Flow pins (appFlowReleases.PinRelease) already do this.
+	rel, ok := r.PinnableRelease(releaseID)
 	if !ok {
 		return resolver.ErrUnknownRelease
 	}

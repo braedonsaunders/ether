@@ -381,6 +381,23 @@ export function ProblemList({
                 mobileRole: "meta",
                 sortValue: (p) => p.subject.name,
                 cell: (p) => {
+                  if (p.client) {
+                    return (
+                      <span className="block min-w-0 break-words">
+                        <span className="block">
+                          {[p.client.device, p.client.viewer].filter(Boolean).join(" · ")}
+                        </span>
+                        <span className="block text-xs text-fg-muted">
+                          {[
+                            p.client.reportId,
+                            p.client.appVersion && `${t("App version")} ${p.client.appVersion}`,
+                          ]
+                            .filter(Boolean)
+                            .join(" · ")}
+                        </span>
+                      </span>
+                    );
+                  }
                   const counts = affectedCounts(p);
                   return (
                     <span className="block min-w-0">

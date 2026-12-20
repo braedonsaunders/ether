@@ -116,7 +116,17 @@ func (s surfaceLiveTV) CreateLiveRecordingRule(ctx context.Context, v *core.View
 	if err != nil {
 		return frontend.LiveRecordingRuleResult{}, err
 	}
-	rule, job, outcome, err := s.app.livetv.DVRCreateSeriesForAiring(s.withApp(ctx), u, programmeID)
+	ctx = s.withApp(ctx)
+	if s.app.liveTVRemote() {
+		in := liveTVWorkFor(ctx, u)
+		in.ID = programmeID
+		return callLiveTVWorker[frontend.LiveRecordingRuleResult](ctx, s.app, "dvr-create-rule", in)
+	}
+	return s.app.createLiveRecordingRule(ctx, u, programmeID)
+}
+
+func (a *App) createLiveRecordingRule(ctx context.Context, u *core.User, programmeID string) (frontend.LiveRecordingRuleResult, error) {
+	rule, job, outcome, err := a.livetv.DVRCreateSeriesForAiring(ctx, u, programmeID)
 	if err != nil {
 		return frontend.LiveRecordingRuleResult{}, liveRecordError(err)
 	}

@@ -276,8 +276,7 @@ func TestShelfGenerationAcrossNodesAndRestart(t *testing.T) {
 						Revision: func(context.Context, *core.User) (experience.HomeRevision, error) {
 							return experience.HomeRevision{Viewer: "shared-viewer", Policy: 1}, nil
 						},
-						Config:         func() uint64 { return counter },
-						NoProviderWait: completeShelfScreen,
+						Config: func() uint64 { return counter },
 					}
 				}
 			}

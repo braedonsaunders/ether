@@ -18,10 +18,18 @@ type ownerPlayback struct {
 }
 
 func (p ownerPlayback) Sessions() []*core.PlaySession {
-	out := p.localSessions()
-	if p.app.liveTVRemote() {
+	return p.sessionsWhere(core.SessionVisible)
+}
+
+func (p ownerPlayback) consoleSessions() []*core.PlaySession {
+	return p.sessionsWhere(core.SessionConsoleVisible)
+}
+
+func (p ownerPlayback) sessionsWhere(keep func(*core.PlaySession) bool) []*core.PlaySession {
+	out := p.localSessionsWhere(keep)
+	if p.app != nil && p.app.liveTVRemote() {
 		for _, s := range p.app.placedViewingSessions() {
-			if core.SessionVisible(s) {
+			if keep(s) {
 				out = append(out, s)
 			}
 		}
@@ -30,7 +38,7 @@ func (p ownerPlayback) Sessions() []*core.PlaySession {
 	if p.app != nil && p.app.playback != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		for _, s := range p.app.playback.RemoteSessions(ctx) {
-			if core.SessionVisible(s) {
+			if keep(s) {
 				out = append(out, s)
 			}
 		}
@@ -40,7 +48,7 @@ func (p ownerPlayback) Sessions() []*core.PlaySession {
 }
 
 // activeSessions returns only actively playing sessions under the shared
-// liveness rule (excluding paused, starting/abandoned, idle, and stopped).
+// liveness rule (excluding paused, away, starting/abandoned, idle, and stopped).
 func (p ownerPlayback) activeSessions() []*core.PlaySession {
 	all := p.Sessions()
 	out := make([]*core.PlaySession, 0, len(all))
@@ -65,9 +73,18 @@ func (p ownerPlayback) activeLocalSessions() []*core.PlaySession {
 }
 
 // localSessions is this node's share of Sessions: in-memory snapshots only,
-// no cluster calls, so the console stream can watch it cheaply. Both Overview
-// and Activity use the same liveness filter.
+// no cluster calls, excluding away sessions.
 func (p ownerPlayback) localSessions() []*core.PlaySession {
+	return p.localSessionsWhere(core.SessionVisible)
+}
+
+// localConsoleSessions includes non-expired away sessions so Overview and
+// Activity can render them outside the active Now Playing list.
+func (p ownerPlayback) localConsoleSessions() []*core.PlaySession {
+	return p.localSessionsWhere(core.SessionConsoleVisible)
+}
+
+func (p ownerPlayback) localSessionsWhere(keep func(*core.PlaySession) bool) []*core.PlaySession {
 	var live []*core.PlaySession
 	backends := []core.Playback{p.Playback}
 	if p.app != nil {
@@ -140,7 +157,7 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 				if row.UserID == resumed.UserID && row.Key == resumed.Key &&
 					row.Client.Protocol == resumed.Client.Protocol &&
 					(row.ClientID == resumed.ClientID || row.Client.ClientID == resumed.ClientID) &&
-					core.SessionVisible(row) {
+					keep(row) {
 					matched = true
 					break
 				}
@@ -165,7 +182,7 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 			}
 			if i, ok := seen[id]; ok {
 				source := rows[i]
-				if !core.SessionPaused(source) && !core.SessionActiveStream(source) {
+				if !core.SessionPaused(source) && !core.SessionAway(source) && !core.SessionActiveStream(source) {
 					row := *source
 					row.PreparedOnly = false
 					row.Liveness = core.SessionLivenessPlaying
@@ -185,7 +202,7 @@ func (p ownerPlayback) localSessions() []*core.PlaySession {
 	}
 	out := make([]*core.PlaySession, 0, len(rows))
 	for _, s := range rows {
-		if core.SessionVisible(s) {
+		if keep(s) {
 			out = append(out, s)
 		}
 	}
@@ -199,7 +216,7 @@ func liveProgrammeSource(s *core.PlaySession) bool {
 }
 
 func (p ownerPlayback) Session(id string) (*core.PlaySession, bool) {
-	for _, s := range p.Sessions() {
+	for _, s := range p.consoleSessions() {
 		if s.ID == id {
 			return s, true
 		}

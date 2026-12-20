@@ -221,6 +221,9 @@ func (i *instance) backfillShelves(r *http.Request, v *frontend.Viewer, token st
 				continue
 			}
 			appendRowPage(shelf, page)
+			if len(row.Entries) > 0 {
+				noteBootstrapRow(r, reqs[k])
+			}
 			done[n] = len(row.Entries) == 0
 		}
 	}

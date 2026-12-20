@@ -3,120 +3,28 @@ package plex
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/homefilter"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/lru"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
 
-// homeSharedEntry carries only shared discovery candidate hubs across a
-// client's per-directory Home fan-out, never mixed household recommendation
-// rows or authorized wire metadata. Every section filters its own media type
-// and visibility before rendering.
-type homeSharedEntry struct {
-	done      chan struct{}
-	seen      map[string]bool
-	expires   time.Time
-	discovery []frontend.Hub
-	err       error
-	filter    *homefilter.Snapshot
-}
-
-func (s *Server) sharedDiscovery(ctx context.Context, pr *Request, hc frontend.HubContext, directory, pinned string, discoveryCount int) ([]frontend.Hub, *homefilter.Snapshot, error) {
+func (s *Server) homeDiscovery(ctx context.Context, pr *Request, count int) ([]frontend.Hub, *homefilter.Snapshot) {
 	filter := &homefilter.Snapshot{}
-	load := func() ([]frontend.Hub, error) {
-		ctx := homefilter.With(ctx, filter)
-		var discovery []frontend.Hub
-		// The caller attributes candidates to each authorized library block.
-		// Filtering here by the default section would lose custom-library titles.
-		vis := s.visibilityCtx(ctx)
-		vis.SectionFor = nil
-		for _, spec := range s.discoveryHubsFor(ctx, pr, discoveryCount, false, vis) {
-			discovery = append(discovery, spec.Hub)
-		}
-		if homeRowsPartial(ctx) {
-			return discovery, context.DeadlineExceeded
-		}
-		return discovery, nil
+	ctx = homefilter.With(ctx, filter)
+	vis := s.visibilityCtx(ctx)
+	// The caller attributes candidates to each authorized library block.
+	vis.SectionFor = nil
+	specs := s.discoveryHubsFor(ctx, pr, count, false, vis)
+	rows := make([]frontend.Hub, 0, len(specs))
+	for _, spec := range specs {
+		rows = append(rows, spec.Hub)
 	}
-	if pr.User == nil || hc.ClientID == "" {
-		discovery, err := load()
-		return discovery, filter, err
-	}
-	u := pr.User
-	key := fmt.Sprintf("%d|%t|%q|%v|%q|%q|%q|%q|%q|%q|%t|%s|%d|%q", u.ID, u.IsOwner, u.MaxContentRating, u.AllowedLibraries, hc.ClientID, hc.SessionID, hc.Product, hc.Platform, hc.Device, hc.Daypart, hc.Weekend, hc.Now.Format("2006-01-02"), discoveryCount, pinned)
-	now := time.Now()
-	s.homeSharedMu.Lock()
-	if s.homeShared == nil {
-		s.homeShared = make(map[string]*homeSharedEntry)
-	}
-	for k, e := range s.homeShared {
-		if !e.expires.IsZero() && now.After(e.expires) {
-			delete(s.homeShared, k)
-		}
-	}
-	if e := s.homeShared[key]; e != nil && !e.seen[directory] {
-		e.seen[directory] = true
-		s.homeSharedMu.Unlock()
-		select {
-		case <-e.done:
-			if e.err != nil && ctx.Err() == nil {
-				discovery, err := load()
-				return discovery, filter, err
-			}
-			return e.discovery, e.filter, e.err
-		case <-ctx.Done():
-			return nil, nil, ctx.Err()
-		}
-	}
-	if len(s.homeShared) >= 8 {
-		for k := range s.homeShared {
-			delete(s.homeShared, k)
-			break
-		}
-	}
-	e := &homeSharedEntry{done: make(chan struct{}), seen: map[string]bool{directory: true}, filter: filter}
-	s.homeShared[key] = e
-	s.homeSharedMu.Unlock()
-	completed := false
-	defer func() {
-		if completed {
-			return
-		}
-		s.homeSharedMu.Lock()
-		e.err = errors.New("home discovery build interrupted")
-		if s.homeShared[key] == e {
-			delete(s.homeShared, key)
-		}
-		close(e.done)
-		s.homeSharedMu.Unlock()
-	}()
-	discovery, err := load()
-	size := 0
-	for _, h := range discovery {
-		size += len(h.Items)
-	}
-	cacheable := err == nil && len(discovery) <= 64 && size <= 512
-	if cacheable {
-		encoded, encodeErr := json.Marshal(discovery)
-		cacheable = encodeErr == nil && len(encoded) <= 1<<20
-	}
-	s.homeSharedMu.Lock()
-	e.discovery, e.err = discovery, err
-	e.expires = time.Now().Add(10 * time.Second)
-	if !cacheable {
-		if s.homeShared[key] == e {
-			delete(s.homeShared, key)
-		}
-	}
-	close(e.done)
-	completed = true
-	s.homeSharedMu.Unlock()
-	return discovery, filter, err
+	return rows, filter
 }
 
 // A hub page still needs the complete candidate selection for cross-row
@@ -129,6 +37,11 @@ type hubCandidateKey struct {
 	section, count                               int
 }
 
+type hubCandidateResult struct {
+	hubs    []hubSpec
+	pending bool
+}
+
 type hubCandidateSnapshot struct {
 	hubs  []hubSpec
 	until time.Time
@@ -136,7 +49,7 @@ type hubCandidateSnapshot struct {
 }
 
 func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, count int, kind string, load func(context.Context) ([]hubSpec, error)) ([]hubSpec, error) {
-	if pr.User == nil {
+	if pr.User == nil || pr.ClientID == "" {
 		return load(ctx)
 	}
 	rev, supported, err := s.homeRevision(ctx, pr.User)
@@ -145,14 +58,11 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 	}
 	hard, soft := s.homeStamps(ctx, pr, rev, "hubs")
 	key := hubCandidateKey{
-		scope: s.shelfScopeHash(pr, rev), viewerRevision: rev.Viewer, client: pr.ClientID, session: pr.SessionID,
+		scope: s.shelfScopeHash(pr, rev), viewerRevision: rev.MembershipStamp(), client: pr.ClientID, session: pr.SessionID,
+		// The hard stamp includes the shared RecommendationRevision.
 		hard: hard, soft: soft, section: section, count: count, kind: kind,
 	}
-	shared, err := s.hubCandidates.Do(ctx, key, func(ctx context.Context) ([]hubSpec, error) {
-		if pr.ClientID == "" {
-			return load(ctx)
-		}
-
+	shared, err := s.hubCandidates.Do(ctx, key, func(ctx context.Context) (hubCandidateResult, error) {
 		s.homeSharedMu.Lock()
 		if s.hubCandidateCache == nil {
 			s.hubCandidateCache = lru.New(lru.Options[hubCandidateKey, hubCandidateSnapshot]{
@@ -163,11 +73,13 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 		entry, hit := s.hubCandidateCache.Get(key)
 		s.homeSharedMu.Unlock()
 		if hit && time.Now().Before(entry.until) {
-			return entry.hubs, nil
+			return hubCandidateResult{hubs: entry.hubs}, nil
 		}
 
-		hubs, err := load(ctx)
-		if err == nil && ctx.Err() == nil && len(hubs) > 0 {
+		var pending atomic.Bool
+		hubs, err := load(frontend.WithFullHomeWorkPending(ctx, func() { pending.Store(true) }))
+		result := hubCandidateResult{hubs: hubs, pending: pending.Load()}
+		if !result.pending && err == nil && ctx.Err() == nil && len(hubs) > 0 {
 			// The viewer limit can make a fan-out arrive in waves. Keep
 			// just enough of the completed candidate set for the next wave.
 			if wire, encodeErr := json.Marshal(hubs); encodeErr == nil && len(wire) <= 1<<20 {
@@ -178,10 +90,14 @@ func (s *Server) sharedHubCandidates(ctx context.Context, pr *Request, section, 
 				s.homeSharedMu.Unlock()
 			}
 		}
-		return hubs, err
+		return result, err
 	})
+	if shared.pending {
+		frontend.ReportHomeWorkPending(ctx)
+		responseexpiry.From(ctx).MarkPartial()
+	}
 	// Each caller gets its own slices for policy projection and painting.
-	hubs := slices.Clone(shared)
+	hubs := slices.Clone(shared.hubs)
 	for i := range hubs {
 		hubs[i].Items = slices.Clone(hubs[i].Items)
 		hubs[i].Backfill = slices.Clone(hubs[i].Backfill)
