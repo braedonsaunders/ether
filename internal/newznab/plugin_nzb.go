@@ -664,7 +664,7 @@ func (c *Client) nzbRefusal(ctx context.Context, r core.Release) error {
 		if id == "" {
 			continue
 		}
-		if until := c.nzbStoreFailures[id]; now.Before(until) {
+		if f := c.nzbStoreFailures[id]; now.Before(f.until) {
 			return vault.ErrPayloadMissing
 		}
 		if until := c.nzbRefusals[id]; now.Before(until) {

@@ -41,7 +41,7 @@ import {
   type StagedBackup,
   type StartupStatus,
 } from "../lib/ops";
-import { phaseText, restoreRestartFailureReason } from "../lib/startup-text";
+import { phaseText, restoreRestartFailureReason, stopDetail } from "../lib/startup-text";
 
 const SIGN_IN_TIMEOUT_MS = 10 * 60 * 1000;
 
@@ -129,7 +129,9 @@ export default function Startup({ onReady }: { onReady: () => void }) {
   };
   const waitingForDatabase =
     status?.phase === "waiting_database" && !status.databaseMove && !restoring;
-  usePageTitle([failed ? t("Couldn't start") : t("Starting")]);
+  usePageTitle([
+    failed ? t("Couldn't start") : state.step === "stopping" ? t("Stopping Ether") : t("Starting"),
+  ]);
   if (waitingForDatabase) return <DatabaseUnavailable host={status.database?.host} />;
   const headline = !status
     ? t("Connecting to Ether…")
@@ -161,10 +163,12 @@ export default function Startup({ onReady }: { onReady: () => void }) {
           <h1 className="mt-5 text-xl font-semibold tracking-tight text-fg" aria-live="polite">
             {headline}
           </h1>
-          <p className="mt-1 text-sm text-fg-muted">
+          <p className="mt-1 text-sm text-fg-muted" aria-live="polite">
             {failed
               ? t("Here's what happened and how to fix it.")
-              : t("The console opens by itself as soon as Ether is ready.")}
+              : state.step === "stopping" && status
+                ? stopDetail(status)
+                : t("The console opens by itself as soon as Ether is ready.")}
           </p>
         </div>
         {restoring ? null : failed && status && restoreFailure ? (
@@ -179,7 +183,7 @@ export default function Startup({ onReady }: { onReady: () => void }) {
           <StartFailure status={status} detail={recoverable ? detail : undefined} />
         ) : (
           <Card className="reveal p-5 shadow-lg sm:p-6">
-            {status?.databaseMove?.kind === "move" ? (
+            {state.step !== "stopping" && status?.databaseMove?.kind === "move" ? (
               <DatabaseMoveProgress {...status.databaseMove} />
             ) : status ? (
               <ServerProgress kind="startup" state={state} />

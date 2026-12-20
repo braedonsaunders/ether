@@ -167,10 +167,10 @@ func (i *instance) issuePersonGrantsFor(r *http.Request, token string, people []
 		targets := make([]frontend.PersonImageTarget, 0, len(people))
 		positions := make([]int, 0, len(people))
 		for n, person := range people {
-			if person.ArtworkItem == 0 || person.ArtworkItem.IsPluginKey() {
+			if person.ArtworkItem == 0 {
 				continue
 			}
-			if img, ok := personPortrait(person); ok {
+			if img, ok := personPortrait(person); ok && (img.Kind == frontend.ImagePerson || person.ArtworkItem.IsPluginKey()) {
 				targets = append(targets, frontend.PersonImageTarget{Item: person.ArtworkItem, Image: img})
 				positions = append(positions, n)
 				imgs[n] = img
@@ -185,20 +185,7 @@ func (i *instance) issuePersonGrantsFor(r *http.Request, token string, people []
 				}
 			}
 		}
-		// The batch admits catalogue credits only; people from plugin
-		// library items are granted one at a time, which checks the item.
-		for n, person := range people {
-			if grants[n] != "" || person.ArtworkItem == 0 || !person.ArtworkItem.IsPluginKey() {
-				continue
-			}
-			img, ok := personPortrait(person)
-			if !ok {
-				continue
-			}
-			if grant, err := i.host.ImageGrants.Issue(r.Context(), frontend.ImageGrantRequest{Credential: token, Device: device(r), Item: person.ArtworkItem, Image: img}); err == nil && grant != "" {
-				grants[n], imgs[n] = grant, img
-			}
-		}
+
 		return grants, imgs
 	}
 	for n, person := range people {

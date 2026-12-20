@@ -242,41 +242,23 @@ func (s *Service) CachedMany(ctx context.Context, keys []core.RatingKey) map[cor
 		return nil
 	}
 	out := make(map[core.RatingKey]Cached, len(uniq))
-	const chunkSize = 200
-	for start := 0; start < len(uniq); start += chunkSize {
-		end := start + chunkSize
-		if end > len(uniq) {
-			end = len(uniq)
-		}
-		chunk := uniq[start:end]
-		var b strings.Builder
-		b.WriteString(`SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (`)
-		args := make([]any, 0, len(chunk))
-		for i, k := range chunk {
-			if i > 0 {
-				b.WriteByte(',')
-			}
-			b.WriteByte('?')
-			args = append(args, int64(k))
-		}
-		b.WriteByte(')')
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), b.String(), args...)
-		if err != nil {
+	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), uniq)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT rating_key,guid,payload,fetched_at FROM plexmeta_titles WHERE rating_key IN (`+source+`)`, arg)
+	if err != nil {
+		return out
+	}
+	for rows.Next() {
+		var rk int64
+		var guid, raw string
+		var at int64
+		if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
 			continue
 		}
-		for rows.Next() {
-			var rk int64
-			var guid, raw string
-			var at int64
-			if err := rows.Scan(&rk, &guid, &raw, &at); err != nil {
-				continue
-			}
-			if cached, ok := decodeCached(raw, guid, at); ok {
-				out[core.RatingKey(rk)] = cached
-			}
+		if cached, ok := decodeCached(raw, guid, at); ok {
+			out[core.RatingKey(rk)] = cached
 		}
-		_ = rows.Close()
 	}
+	_ = rows.Close()
 	return out
 }
 

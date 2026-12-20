@@ -13,6 +13,8 @@ import (
 	"net/http"
 	"os"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // StrongETag formats a deterministic strong quoted ETag (`"<20 hex>"`) from
@@ -45,6 +47,9 @@ func serve(w http.ResponseWriter, r *http.Request, name, identity string, size i
 	}
 	if identity != "" && size >= 0 && w.Header().Get("ETag") == "" {
 		w.Header().Set("ETag", StrongETag(identity, size, modTime))
+	}
+	if w.Header().Get(core.EncoderPacedHeader) == "" {
+		core.SetMediaPaced(w, false)
 	}
 	http.ServeContent(w, r, name, modTime, content)
 }

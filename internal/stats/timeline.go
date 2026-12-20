@@ -1055,7 +1055,7 @@ func (s *Service) PlayTimeline(ctx context.Context, id string) (*PlayTimeline, e
 		e.Detail = clampTimelineText(e.Detail)
 		if e.Type == "event" && (e.Kind == "decision" || e.Kind == "quality") &&
 			!strings.HasPrefix(e.Message, "Delivery: Direct play") {
-			e.ReasonKind, e.ReasonDetail = classifyReason(e.Detail)
+			e.ReasonKind, e.ReasonDetail = classifyTimelineReason(e.Message, e.Detail)
 		}
 		if e.Seq > maxSeq {
 			maxSeq = e.Seq

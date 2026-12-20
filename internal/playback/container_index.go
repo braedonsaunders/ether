@@ -104,6 +104,10 @@ func containerIndexWithSourceErr(ctx context.Context, src io.ReaderAt, size int6
 	} else {
 		pts, source, err = r.mp4()
 	}
+	return normalizeContainerIndex(pts, source, size, err)
+}
+
+func normalizeContainerIndex(pts []IndexPoint, source core.KeyframeIndexSource, size int64, err error) ([]IndexPoint, core.KeyframeIndexSource, error) {
 	rawLen := len(pts)
 	sort.Slice(pts, func(i, j int) bool {
 		if pts[i].Offset == pts[j].Offset {
@@ -225,33 +229,9 @@ func (r *indexReader) mp4() ([]IndexPoint, core.KeyframeIndexSource, error) {
 				if e != nil {
 					return nil, "", e
 				}
-				as, e := atoms(b)
-				if e != nil {
-					return nil, "", e
-				}
-				hasMvex := child(b, "mvex") != nil
-				scale := mp4Scale(child(b, "mvhd"))
-				var fallbackPts []IndexPoint
-				var fallbackExact bool
-				for _, a := range as {
-					if a.kind == "trak" {
-						if p, exactSTSS, e := mp4Track(a.data, r.size, scale); e == nil && len(p) > 0 {
-							if len(p) == 1 && !exactSTSS && len(fallbackPts) == 0 {
-								fallbackPts, fallbackExact = p, exactSTSS
-								continue
-							}
-							if !hasMvex && exactSTSS {
-								return p, core.KeyframeIndexMP4STSS, nil
-							}
-							return p, "", nil
-						}
-					}
-				}
-				if len(fallbackPts) > 0 {
-					if !hasMvex && fallbackExact {
-						return fallbackPts, core.KeyframeIndexMP4STSS, nil
-					}
-					return fallbackPts, "", nil
+				p, source, e := mp4MoovIndex(b, r.size)
+				if e != nil || len(p) > 0 {
+					return p, source, e
 				}
 			} else {
 				p, exactSTSS, e := r.mp4LargeMoov(off+head, off+size)
@@ -281,6 +261,38 @@ func (r *indexReader) mp4() ([]IndexPoint, core.KeyframeIndexSource, error) {
 		return sidxPts, core.KeyframeIndexMP4SIDX, nil
 	}
 	return nil, "", errIndex
+}
+
+func mp4MoovIndex(b []byte, size int64) ([]IndexPoint, core.KeyframeIndexSource, error) {
+	as, e := atoms(b)
+	if e != nil {
+		return nil, "", e
+	}
+	hasMvex := child(b, "mvex") != nil
+	scale := mp4Scale(child(b, "mvhd"))
+	var fallbackPts []IndexPoint
+	var fallbackExact bool
+	for _, a := range as {
+		if a.kind == "trak" {
+			if p, exactSTSS, e := mp4Track(a.data, size, scale); e == nil && len(p) > 0 {
+				if len(p) == 1 && !exactSTSS && len(fallbackPts) == 0 {
+					fallbackPts, fallbackExact = p, exactSTSS
+					continue
+				}
+				if !hasMvex && exactSTSS {
+					return p, core.KeyframeIndexMP4STSS, nil
+				}
+				return p, "", nil
+			}
+		}
+	}
+	if len(fallbackPts) > 0 {
+		if !hasMvex && fallbackExact {
+			return fallbackPts, core.KeyframeIndexMP4STSS, nil
+		}
+		return fallbackPts, "", nil
+	}
+	return nil, "", nil
 }
 
 // mp4LargeMoov indexes MP4s whose full moov exceeds indexBudget (common on

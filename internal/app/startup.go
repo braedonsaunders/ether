@@ -287,6 +287,7 @@ func (a *App) importRestoredDump(ctx context.Context) error {
 			a.tracker.Work(name, done, total)
 		}
 	})
+	ctx = context.WithValue(ctx, arrMigrationDirectory{}, a.opts.DataDir)
 	imported, err := backup.ImportPending(ctx, a.db, a.opts.DataDir)
 	a.tracker.Work("", 0, 0)
 	if err != nil {

@@ -1,9 +1,12 @@
 package plex
 
 import (
+	"net/http"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/go-chi/chi/v5/middleware"
 )
 
 const (
@@ -11,6 +14,52 @@ const (
 	stallTextOther = "This version can't play on this device. Choose another version, such as 1080p."
 	stallTextAudio = "This device couldn't play this version's surround audio. Play it again to hear it in stereo."
 )
+
+func appleTVDV81Remux(info frontend.MediaInfo, d frontend.Decision, caps frontend.ClientCaps) bool {
+	return d.Kind == frontend.DecisionRemux && d.VideoCopy && d.Container == frontend.ContainerFMP4 &&
+		!d.StripDolbyVision && frontend.CanCopyDV81InFMP4HLS(info.Video(), caps)
+}
+
+// A failed opening request may produce no Plex timeline at all. Track startup
+// on the encoder binding so a later seek or an older request cannot set a hint.
+type dv81Opening struct {
+	mu       sync.Mutex
+	playlist bool
+	segment  bool
+}
+
+func (s *Server) watchDV81Opening(w http.ResponseWriter, r *http.Request, e *transcodeEntry, playlist bool) (http.ResponseWriter, func()) {
+	opening := e.requested.dv81Opening
+	if opening == nil || r.Method != http.MethodGet {
+		return w, func() {}
+	}
+	wrapped := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
+	return wrapped, func() {
+		opening.mu.Lock()
+		defer opening.mu.Unlock()
+		if opening.segment || (playlist && opening.playlist) {
+			return
+		}
+		switch wrapped.Status() {
+		case http.StatusOK, http.StatusPartialContent:
+			if wrapped.BytesWritten() == 0 {
+				return
+			}
+			if playlist {
+				opening.playlist = true
+			} else {
+				opening.segment = true
+			}
+		case http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			if r.Context().Err() != nil {
+				return
+			}
+			if current, ok := s.transcodes.get(e.id); ok && current.requested.dv81Opening == opening {
+				s.starts.Remember(frontend.StartHintKey{UserID: e.userID, ClientID: e.clientID, Key: e.key}, s.now())
+			}
+		}
+	}
+}
 
 // guardedStart reports whether stalled-start protection covers a session:
 // Non-AVC video, Dolby Vision sources, Plex for iOS, and Plex for Android

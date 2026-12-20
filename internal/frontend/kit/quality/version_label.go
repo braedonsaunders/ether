@@ -130,7 +130,10 @@ func VerifiedVariantLabel(v core.ReleaseVariant) string {
 
 // VariantDisplay keeps known source facts separate from playback estimates.
 func VariantDisplay(v core.ReleaseVariant, movie bool) frontend.VersionDisplay {
-	out := frontend.VersionDisplay{Label: VariantLabel(v), FileLabel: FileVersionLabel(v), Size: VersionPayloadSize(0, v.Info)}
+	out := frontend.VersionDisplay{
+		Label: VariantLabel(v), FileLabel: FileVersionLabel(v), Size: VersionPayloadSize(0, v.Info),
+		ReleaseInfo: v.Release.Info, Availability: v.Availability,
+	}
 	r := v.Release
 	if r.ID == "" || strings.HasPrefix(r.ID, frontend.VersionSelectorPrefix) {
 		return out

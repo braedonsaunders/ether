@@ -172,7 +172,7 @@ func pendingQueue(err error) (*queuedPending, bool) {
 func (e *pendingError) Error() string   { return e.err.Error() }
 func (e *pendingError) Unwrap() []error { return []error{e.err, ErrPending} }
 
-// pending marks err (core.ErrNotCached) as a download left on the account.
+// pending marks an acquisition error as a download left on the account.
 func pending(torrentID string, err error) error {
 	if torrentID == "" {
 		return err
@@ -210,6 +210,7 @@ type AcquireRequest struct {
 	mediaAccount      string
 	provider          Provider
 	reconcileTransfer bool // an unconfirmed transfer permits only a cache hit
+	cachedOnlyBefore  bool // CachedOnly before reconciliation forced it (handedBack restores it)
 	InfoHash          string
 	Magnet            string
 	torrentData       []byte
@@ -257,6 +258,26 @@ func (r AcquireRequest) cleanupAdded(ctx context.Context, reason claimReason, ad
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 	return r.removeTrial(ctx, att, reason, id, r.mayRemove, remove)
+}
+
+// finishCancelledTrial settles an acknowledged, unfinished add when its caller
+// stops waiting. Preserve the cancellation and name the pending item only if
+// cleanup leaves it on the account. Use the provider's regular cleanup so
+// the removal gate has the same ownership checks and detached context.
+func (r AcquireRequest) finishCancelledTrial(ctx context.Context, err error, id string, unfinishedAdd bool, cleanup func(claimReason) bool) error {
+	if !unfinishedAdd || !acquireCancelled(ctx, err) {
+		return err
+	}
+	if !r.CachedOnly {
+		r.claims.attemptFor(id).noteTrial(reasonUncachedTrial)
+	} else if cleanup(reasonUncachedTrial) {
+		return err
+	}
+	return pending(id, err)
+}
+
+func acquireCancelled(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() != nil && (errors.Is(err, ctx.Err()) || errors.Is(err, context.Cause(ctx)))
 }
 
 // recordPositionalCache leaves unanswered hashes unknown.
@@ -639,6 +660,42 @@ func logProviderHTTPError(ctx context.Context, key string, status int, body []by
 	logProviderResponse(ctx, key, status, code, msg)
 }
 
+// lastCheck is every provider mutation's last check, where the request
+// leaves: after pacing and the claim writes, before every attempt. An add
+// (or a Debridge stream, which provisions) passes the dispatch guard and
+// queues its claim row; a selection passes Keep's selection boundary; a
+// delete the removal rule allowed is checked a last time. A Play's request
+// meets only the checks it met before (no Keep ticket: no Keep check).
+func lastCheck(ctx context.Context, r apiRequest, class string) error {
+	if t := keepTicketOf(ctx); t != nil && (class == "add" || class == "select" || r.path == "/v1/streams") {
+		if err := t.admittedHere(ctx); err != nil {
+			return t.deny(err)
+		}
+		if r.pace != nil && r.pace != t.pacer {
+			// The request is paced by another account than the admitted add's.
+			return t.deny(errKeepOtherOp)
+		}
+	}
+	if class == "add" || r.path == "/v1/streams" {
+		if err := guardDispatch(ctx); err != nil {
+			return err
+		}
+		if r.dispatched != nil {
+			*r.dispatched = true
+		}
+		claimSend(ctx) // queues the add's claim row right before it leaves; never waits
+	}
+	if class == "select" {
+		if err := guardSelect(ctx, r); err != nil {
+			return err
+		}
+		if r.dispatched != nil {
+			*r.dispatched = true
+		}
+	}
+	return guardRemove(ctx)
+}
+
 // call performs an API request and returns the status and body. Errors
 // never include the request URL: several providers take the key as a
 // query parameter.
@@ -688,7 +745,11 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if auth != nil {
 		auth(req)
 	}
-	if r.paced && req.Method != http.MethodGet && req.Method != http.MethodHead {
+	mutation := req.Method != http.MethodGet && req.Method != http.MethodHead
+	// A Keep mutation leaves once, paced or not: the transport may not
+	// replay it on its own.
+	once := r.paced || mutation && keepSent(ctx)
+	if once && mutation {
 		req.GetBody = nil
 	}
 	pace := r.pace
@@ -704,6 +765,8 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 			defer release()
 		}
 		pace.noteAttempt(ctx, class, r.retry)
+	}
+	if pace != nil || once && mutation {
 		replayCtx, cancel := context.WithCancelCause(ctx)
 		defer cancel(nil)
 		var connectionSeen atomic.Bool
@@ -714,11 +777,14 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 				}
 				// net/http can internally replay on a reused connection.
 				// Mutations must return control to the provider adapter.
+				if once && mutation {
+					cancel(fmt.Errorf("%w: API mutation replay interrupted", ErrTransport))
+					return
+				}
+				if pace == nil {
+					return
+				}
 				if r.paced {
-					if req.Method != http.MethodGet && req.Method != http.MethodHead {
-						cancel(fmt.Errorf("%w: API mutation replay interrupted", ErrTransport))
-						return
-					}
 					_, release, err := pace.reserve(replayCtx, false)
 					if err != nil {
 						cancel(err)
@@ -742,14 +808,8 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	// Provider API endpoints are fixed. Redirects would bypass pacing and
 	// could forward authentication to an unintended endpoint.
 	claimed := class == "add" || r.path == "/v1/streams"
-	if claimed {
-		if err := guardDispatch(ctx); err != nil {
-			return 0, nil, err
-		}
-		if r.dispatched != nil {
-			*r.dispatched = true
-		}
-		claimSend(ctx) // queues the add's claim row right before it leaves; never waits
+	if err := lastCheck(ctx, r, class); err != nil {
+		return 0, nil, err
 	}
 	client := *hc
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }

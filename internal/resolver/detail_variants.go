@@ -13,6 +13,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/clientreg"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 // A detail view may label already configured choices, but must not run release
@@ -28,13 +29,13 @@ type detailVariantSnapshot struct {
 }
 
 type detailVariantTitleKey struct {
-	MoviePublishCutoff time.Time
-	Key                core.RatingKey
-	ShowKey            core.RatingKey
-	Runtime            time.Duration
-	Language           string
-	Countries          []string
-	Search             core.SearchRequest
+	MoviePublication releasepolicy.MoviePublication
+	Key              core.RatingKey
+	ShowKey          core.RatingKey
+	Runtime          time.Duration
+	Language         string
+	Countries        []string
+	Search           core.SearchRequest
 }
 
 type detailVariantUserKey struct {
@@ -56,6 +57,7 @@ type detailVariantCacheKey struct {
 	PresentedAudioLanguages []string
 	Prefer                  string
 	Exclude                 []string
+	SetAsideSlow            []string
 	Limit                   int
 	Slots                   bool
 
@@ -66,13 +68,13 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	ck := detailVariantCacheKey{
 		ClientDeliveryBudgetKbps: req.ClientDeliveryBudgetKbps,
 		Title: detailVariantTitleKey{
-			MoviePublishCutoff: moviePublishCutoff(req.Title),
-			Key:                req.Title.Key,
-			ShowKey:            req.Title.ShowKey,
-			Runtime:            req.Title.Runtime,
-			Language:           req.Title.Language,
-			Countries:          req.Title.Countries,
-			Search:             s.titleSearchRequest(req.Title),
+			MoviePublication: releasepolicy.MoviePublicationFor(req.Title, s.now()),
+			Key:              req.Title.Key,
+			ShowKey:          req.Title.ShowKey,
+			Runtime:          req.Title.Runtime,
+			Language:         req.Title.Language,
+			Countries:        req.Title.Countries,
+			Search:           s.titleSearchRequest(req.Title),
 		},
 		Client:                  req.Client,
 		PlayedRelease:           req.PlayedRelease,
@@ -80,6 +82,7 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 		PresentedAudioLanguages: req.PresentedAudioLanguages,
 		Prefer:                  req.Prefer,
 		Exclude:                 req.Exclude,
+		SetAsideSlow:            req.SetAsideSlow,
 		Limit:                   limit,
 		Slots:                   slots,
 	}
@@ -101,8 +104,8 @@ func (s *Service) detailVariantKey(req core.ResolveRequest, limit int, slots boo
 	}
 	// Gob preserves server-only caps, but walks maps in random order.
 	// Put the decoder maps in the deterministic JSON portion of the key.
-	decoderMaps := []any{ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights}
-	ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights = nil, nil, nil
+	decoderMaps := []any{ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights, ck.Client.VideoMaxBitrates}
+	ck.Client.VideoProfiles, ck.Client.VideoLevels, ck.Client.VideoMaxHeights, ck.Client.VideoMaxBitrates = nil, nil, nil, nil
 	var keyBuf bytes.Buffer
 	if err := gob.NewEncoder(&keyBuf).Encode(ck); err != nil {
 		return [32]byte{}, err
@@ -133,7 +136,7 @@ type versionRanking struct {
 func (s *Service) versionRankingKey(req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, pinID string) ([32]byte, bool) {
 	videoOff, _ := s.transcodeSettingsFor(req.Client)
 	if videoOff || req.Client.Protocol != "vela" || req.Client.Download || !core.IsAutoVersionSelector(req.Prefer) ||
-		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases) != 0 {
+		req.PreferredOnly || pinID != "" || len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) != 0 {
 		return [32]byte{}, false
 	}
 	req.Prefer, req.PlayedRelease, req.PlayedSelector, req.PresentedAudioLanguages = "", "", "", nil
@@ -347,6 +350,13 @@ func (s *Service) cacheDetailVariantsAt(key [32]byte, req core.ResolveRequest, v
 	entry.until = now.Add(ttl)
 	entry.searchExpires = searchExpires
 	return versions
+}
+
+// CachedVersionSlotSources returns the concrete sources behind lightweight
+// list slots, using the same cached ranking as the listed menu.
+func (s *Service) CachedVersionSlotSources(ctx context.Context, req core.ResolveRequest, limit int) []core.ReleaseVariant {
+	req = s.withClientDeliveryBudget(req)
+	return s.filterCachedLocalVariants(ctx, req, s.cachedSlotMenu(req, limit))
 }
 
 // cachedSlotMenu reuses a ranked menu on cheap list reads without running

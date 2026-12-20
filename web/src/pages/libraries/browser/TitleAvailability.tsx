@@ -448,7 +448,7 @@ function Sources({
         : String(left).localeCompare(String(right));
     return descending ? -comparison : comparison;
   });
-  const pin = result.data.pin;
+  const { pin, runtimeConsensus } = result.data;
 
   return (
     <section className="catalog-sources" aria-label={t("What Ether would play")}>
@@ -474,6 +474,14 @@ function Sources({
                 ? null
                 : t("No releases found on your indexers.")}
           </p>
+          {runtimeConsensus ? (
+            <p>
+              {t("Releases agree on {actual} min. Ether uses that instead of {expected} min.", {
+                actual: runtimeConsensus.releaseMinutes,
+                expected: runtimeConsensus.catalogueMinutes,
+              })}
+            </p>
+          ) : null}
         </div>
         <div className="catalog-sources-actions">
           <Button

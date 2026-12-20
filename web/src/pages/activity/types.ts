@@ -1,4 +1,3 @@
-import type { ScreenSize } from "../../lib/screen";
 import { t } from "../../i18n";
 import type { EtherUser } from "../../lib/types";
 
@@ -56,7 +55,6 @@ export type AttemptOutcome = {
 export type Play = {
   audioEffects?: number;
   attemptOutcome?: AttemptOutcome;
-  screen?: ScreenSize;
   id: string;
   releaseId?: string;
   releaseName?: string;
@@ -76,6 +74,7 @@ export type Play = {
   platform: string;
   decision: string;
   deliveryKind?: string;
+  reasonKind?: ReasonKind;
   deliveryProcessor?: string;
   softwareEncodeReason?: string;
   deliveryHeight?: number;
@@ -132,8 +131,10 @@ export type ReasonKind =
   | "subtitles"
   | "container"
   | "hdr"
+  | "startup_recovery"
   | "client_setting"
   | "server_delivery"
+  | "mp4_interleave"
   | "other";
 
 /** Viewer-experience measures for one household or viewer over a window. */
@@ -280,7 +281,14 @@ export function networkReasonLabel(reason?: string): string {
     : (reason ?? "");
 }
 
+const mp4InterleaveReason = "Remuxed because the file's audio and video are stored far apart";
+
+export function mp4InterleaveRemuxLabel(): string {
+  return t("Remuxed because the file's audio and video are stored far apart");
+}
+
 export function streamDeliveryReasonLabel(reason: string): string {
+  if (reason.includes(mp4InterleaveReason)) return mp4InterleaveRemuxLabel();
   return reason.replace("Ether chose HLS delivery", t("Ether chose how to stream this video"));
 }
 

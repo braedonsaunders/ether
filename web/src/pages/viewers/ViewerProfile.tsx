@@ -222,6 +222,7 @@ export default function ViewerProfile() {
       </div>
     );
   const name = viewerName(v);
+  const hasDetails = v.profilePinRequired !== undefined || v.defaultVelaSkinId !== undefined;
   const life = viewerLifecycle(v);
   // Watchlist, alerts and connected apps need server access; a viewer kept
   // for imported history (or paused / unshared) has none of them.
@@ -264,7 +265,7 @@ export default function ViewerProfile() {
       }
       actions={
         <>
-          {!isPhone && v.profilePinRequired !== undefined && (
+          {!isPhone && hasDetails && (
             <Button size="sm" variant="outline" onClick={() => setDetailsViewer(id)}>
               {t("Details")}
             </Button>
@@ -281,7 +282,7 @@ export default function ViewerProfile() {
             rebuilding={refreshing}
             onPreviewHome={() => setTab("home")}
             onOpenDetails={() => setDetailsViewer(id)}
-            showDetailsInMenu={isPhone && v.profilePinRequired !== undefined}
+            showDetailsInMenu={isPhone && hasDetails}
           />
         </>
       }
@@ -447,7 +448,7 @@ export default function ViewerProfile() {
           ) : null}
         </div>
       )}
-      {detailsViewer === id && v.profilePinRequired !== undefined && (
+      {detailsViewer === id && hasDetails && (
         <ViewerDetailsDrawer
           key={id}
           id={id}
@@ -455,6 +456,7 @@ export default function ViewerProfile() {
           isOwner={v.isOwner}
           photo={v.thumb}
           rating={v.ageLimit ?? ""}
+          defaultVelaSkinId={v.defaultVelaSkinId}
           onChanged={async () => {
             await viewer.reload();
             setSettingsRev((n) => n + 1);

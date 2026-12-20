@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1115,6 +1116,36 @@ func TestMultiEpisodeNoDuplicatesAndVersionGroups(t *testing.T) {
 	mrels, err := svc.LocalReleases(ctx, movieID, -1, 0)
 	if err != nil || len(mrels) != 2 || mrels[0].Size != 40_000 || mrels[1].Size != 10_000 {
 		t.Fatalf("version group releases = %+v, %v", mrels, err)
+	}
+
+	// A single page can mix movies, episodes sharing the same file, and
+	// known misses without changing release order or version identity.
+	for _, viewer := range []*core.Viewer{nil, {ID: 1, AllowedLibraries: []core.LibraryID{8}}} {
+		page := svc.WithReleasePage(ctx, viewer, []core.SearchRequest{
+			{Type: core.TypeMovie, IDs: core.IDs{TMDB: 603}},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 2},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 3},
+			{Type: core.TypeEpisode, IDs: core.IDs{TMDB: 100}, Season: 1, Episode: 4},
+		})
+		for _, slot := range []struct {
+			id              localmedia.TitleIdentity
+			season, episode int
+		}{
+			{movieID, -1, 0}, {showID, 1, 2}, {showID, 1, 3}, {showID, 1, 4},
+		} {
+			want, err := svc.LocalReleases(core.WithCatalogViewer(ctx, viewer), slot.id, slot.season, slot.episode)
+			if err != nil {
+				t.Fatal(err)
+			}
+			readCtx, stats := store.WithQueryStats(core.WithCatalogViewer(page, viewer))
+			got, err := svc.LocalReleases(readCtx, slot.id, slot.season, slot.episode)
+			if err != nil || !reflect.DeepEqual(got, want) {
+				t.Fatalf("slot %v versions = %+v (%v), want %+v", slot, got, err, want)
+			}
+			if stats.Queries() > 0 {
+				t.Fatalf("slot %v reread the database after preparation", slot)
+			}
+		}
 	}
 }
 

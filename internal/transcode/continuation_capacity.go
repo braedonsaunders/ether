@@ -104,11 +104,11 @@ func continuationCommand(spec runSpec) Command {
 	}
 }
 
-// An unmeasured software encoder can be tried at HD or below. Larger
-// pictures need a realtime sample for the actual codec and processing route.
+// An unmeasured software encoder can normally be tried at HD or below.
+// Sessions that opt in can try the requested picture size and measure it.
 func softwareEncodeFits(spec runSpec, speed float64) bool {
 	pic := spec.hardwareLoad()
-	return speed >= 1 || speed == 0 && pic.width <= 1920 && pic.height <= 1080
+	return speed >= 1 || speed == 0 && (spec.tryUnmeasuredSoftware || pic.width <= 1920 && pic.height <= 1080)
 }
 
 // Source replacement checks whether an existing UHD contract can still
@@ -119,7 +119,7 @@ func (m *Manager) softwareUHDNeedsDownshift(spec runSpec) bool {
 		return false
 	}
 	speed := m.measuredEncodeSpeed(spec, continuationCommand(spec))
-	return speed < 1
+	return speed < 1 && (speed > 0 || !spec.tryUnmeasuredSoftware)
 }
 
 func (m *Manager) softwareUHDDownshift(spec runSpec) runSpec {

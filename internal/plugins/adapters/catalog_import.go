@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS collections_addon_imports (
 	store.Register("collections_addon_imports", 2, `UPDATE collections_addon_imports SET targets_json = CASE WHEN targets_json LIKE '%"collectionsTab":false%' THEN '{"browseInApps":false}' ELSE '{"browseInApps":true}' END WHERE targets_json NOT LIKE '%browseInApps%';`)
 	store.Register("collections_addon_imports", 3, `ALTER TABLE collections_addon_imports DROP COLUMN enabled;
 ALTER TABLE collections_addon_imports DROP COLUMN targets_json;`)
+	store.Register("collections_addon_imports", 4, `CREATE INDEX collections_addon_imports_created ON collections_addon_imports(created_at,addon_id);`)
 
 }
 
@@ -165,19 +166,13 @@ func (ci *CatalogImporter) List(ctx context.Context) (*core.AddonCatalogImportLi
 	if err != nil {
 		return nil, err
 	}
-	specs, err := ci.cols.ListSpecsLight(ctx)
+	addonIDs := make([]string, 0, len(subs))
+	for _, sub := range subs {
+		addonIDs = append(addonIDs, sub.AddonID)
+	}
+	managedByAddon, removedByAddon, err := ci.cols.AddonImportCounts(ctx, addonIDs)
 	if err != nil {
 		return nil, err
-	}
-	managedByAddon := map[string]int{}
-	removedByAddon := map[string]int{}
-	for _, sp := range specs {
-		if sp.AddonSync != nil && sp.AddonSync.AddonID != "" {
-			managedByAddon[sp.AddonSync.AddonID]++
-			if sp.AddonSync.Removed {
-				removedByAddon[sp.AddonSync.AddonID]++
-			}
-		}
 	}
 	recs, err := ci.mgr.List(ctx)
 	if err != nil {

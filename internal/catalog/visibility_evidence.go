@@ -5,6 +5,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type visibilityEvidenceKey struct{}
@@ -74,16 +75,13 @@ func (c *Catalog) PrepareVisibilityEvidence(ctx context.Context, viewer *core.Us
 		var scope string
 		scope, scopeArgs = ownedViewerLibraryScope(viewer)
 		ownedSQL = "(t.adult=0 AND (EXISTS " + c.arrDownloadMatchSQL(scope) +
-			" OR EXISTS " + localLibraryMatchSQL(scope) + "))"
+			" OR " + localLibraryMatchSQL(scope) + "))"
 	}
-	filter, keyArgs := c.keyMembership("t.key", false, keys)
-	args := make([]any, 0, 2*len(scopeArgs)+len(keyArgs))
+	args := []any{ratingKeyJSON(keys)}
 	args = append(args, scopeArgs...)
 	args = append(args, scopeArgs...)
-	args = append(args, keyArgs...)
 	err := func() error {
-		rows, err := c.db.QueryContext(ctx, "SELECT t.key,"+detailSQL+","+ownedSQL+","+releaseSQL+
-			" FROM catalog_titles t WHERE "+filter, args...)
+		rows, err := store.QueryRead(ctx, c.metadataReader(ctx), keyedTitleRows(c.db, "t.key,"+detailSQL+","+ownedSQL+","+releaseSQL, "", ""), args...)
 		if err != nil {
 			return err
 		}
@@ -99,6 +97,7 @@ func (c *Catalog) PrepareVisibilityEvidence(ctx context.Context, viewer *core.Us
 		return rows.Err()
 	}()
 	if err != nil {
+		core.ReportIncompleteDetailRows(ctx)
 		for _, key := range keys {
 			facts[key] = titleVisibilityEvidence{detailChecked: strict, ownedChecked: owned, releaseChecked: digital}
 		}

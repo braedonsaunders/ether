@@ -8,7 +8,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/availability"
+	"github.com/braedonsaunders/ether/internal/catalog"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontends/plex"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/sync/semaphore"
@@ -65,12 +69,9 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	regular := withDeadline(admission, nil)
 	authenticated := withDeadline(nil, nil)
 	bulk := withDeadline(sqliteBulkAdmission, sqliteBulkRender)
-	var smallHome, plexHome http.Handler
+	var smallHome http.Handler
 	if (surface == "plex" || surface == "jellyfin" || surface == "emby") && smallCatalogueHost() {
-		smallHome = homeResponseHandler(surface, serve(nil, nil), true, false)
-	}
-	if surface == "plex" {
-		plexHome = homeResponseHandler(surface, serve(nil, nil), smallHome != nil, true)
+		smallHome = homeResponseHandler(surface, serve(nil, nil), true)
 	}
 	var reserve *semaphore.Weighted
 	if len(reserves) != 0 {
@@ -85,6 +86,20 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 	// Keep listing and home capacity separate for each authenticated viewer.
 	var homeViewers, listingViewers catalogueViewerSlots
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if surface == "plex" && plex.MetadataPublicationRead(r) {
+			ctx := r.Context()
+			if sqliteReadGate != nil {
+				release := sqliteReadGate.ClientRequest()
+				defer func() { release() }()
+				ctx = core.WithPublicationWaitScope(ctx, func(wait func() error) error {
+					release()
+					defer func() { release = sqliteReadGate.ClientRequest() }()
+					return wait()
+				})
+			}
+			next.ServeHTTP(w, r.WithContext(ctx))
+			return
+		}
 		if sqliteReadGate != nil && (r.Method != http.MethodGet && r.Method != http.MethodHead || catalogueDeadlineRoute(surface, r) || mediaBrowserProgrammeList(surface, r) || (surface == "plex" && plexEnrichmentReadRoute(r))) {
 			defer sqliteReadGate.ClientRequest()()
 		}
@@ -102,7 +117,7 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
-		hubOverview := plexHome != nil && plexHubOverview(surface, r)
+		hubOverview := plexHubOverview(surface, r)
 		floorHome := smallHome != nil && smallHostHomeRoute(surface, r)
 		if !hubOverview && !floorHome && !catalogueDeadlineRoute(surface, r) {
 			// Direct metadata and queue responses render viewer state outside
@@ -162,14 +177,18 @@ func catalogueDeadline(surface string, next http.Handler, admission, sqliteBulkA
 		} else if sqliteReadGate != nil {
 			ctx = sqliteReadGate.ReaderContext(sqliteReadGate.Context(ctx))
 		}
-		if hubOverview {
-			plexHome.ServeHTTP(w, r.WithContext(ctx))
-			return
+		if catalogueRowSnapshotRoute(surface, r.URL.Path) {
+			ctx = catalog.WithPageTitleSnapshots(ctx)
+			ctx = availability.WithDiscoveryMemo(frontend.WithPublishedAvailability(ctx))
 		}
-		if floorHome {
+		if hubOverview && smallHome != nil {
+			ctx = frontend.WithSmallHostHomeRead(ctx)
+		}
+		if floorHome && !hubOverview {
 			smallHome.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
+
 		if gate != nil {
 			perftrace.CataloguePhase(ctx, "admission")
 			wait, cancel := context.WithTimeout(ctx, admissionBudget)
@@ -234,11 +253,13 @@ func catalogueDeadlineRoute(surface string, r *http.Request) bool {
 	case "plex":
 		return path == "/library/sections" || strings.HasPrefix(path, "/library/sections/") ||
 			path == "/hubs" || strings.HasPrefix(path, "/hubs/") ||
+			path == "/library/search" || path == "/search" ||
 			(strings.HasPrefix(path, "/library/metadata/") && (strings.HasSuffix(path, "/children") || strings.HasSuffix(path, "/allLeaves")))
 	case "jellyfin", "emby":
 		path = mediaBrowserCataloguePath(surface, path)
-		return path == "userviews" || path == "items" || path == "items/latest" ||
+		return path == "userviews" || path == "items" || path == "items/latest" || path == "search/hints" ||
 			path == "items/resume" || path == "useritems/resume" || path == "shows/nextup" ||
+			(strings.HasPrefix(path, "items/") && strings.HasSuffix(path, "/similar")) ||
 			(strings.HasPrefix(path, "shows/") && (strings.HasSuffix(path, "/seasons") || strings.HasSuffix(path, "/episodes"))) ||
 			(strings.HasPrefix(path, "users/") && (strings.HasSuffix(path, "/items") || strings.HasSuffix(path, "/views") ||
 				strings.HasSuffix(path, "/items/latest") || strings.HasSuffix(path, "/items/resume")))
@@ -276,14 +297,39 @@ func mediaBrowserLatestPath(path string) bool {
 	return path == "items/latest" || strings.HasPrefix(path, "users/") && strings.HasSuffix(path, "/items/latest")
 }
 
+// Keep row assembly, admission and artwork on the same title set.
+func catalogueRowSnapshotRoute(surface, path string) bool {
+	switch surface {
+	case "silo":
+		path = strings.TrimPrefix(path, "/silo")
+		return strings.HasPrefix(path, "/api/v2/home/sections") ||
+			strings.HasPrefix(path, "/api/v2/library/") && strings.Contains(path, "/sections")
+	case "vela":
+		path = strings.TrimPrefix(path, "/vela/v0")
+		return path == "/bootstrap" || path == "/rows" || strings.HasPrefix(path, "/rows/") ||
+			strings.HasPrefix(path, "/libraries/") && strings.HasSuffix(path, "/rows")
+	case "stremio":
+		parts := strings.SplitN(strings.TrimPrefix(strings.TrimPrefix(path, "/stremio/"), "/"), "/", 5)
+		return len(parts) >= 4 && parts[1] == "catalog" && strings.TrimSuffix(parts[3], ".json") == "ether-continue"
+	}
+	return false
+}
+
 // Catalogue home reads can use the capacity reserved from long listings.
 func catalogueHomeRoute(surface, path string) bool {
 	switch surface {
 	case "plex":
-		return path == "/hubs" || strings.HasPrefix(path, "/hubs/")
+		// Search is interactive typing, not a bulk listing: it must use
+		// the reserved reader capacity and count as client activity so
+		// post-upgrade index builds yield to it. /library/search and
+		// /search previously matched no route here and queued on the
+		// shared read/write pool behind maintenance work.
+		return path == "/hubs" || strings.HasPrefix(path, "/hubs/") ||
+			path == "/library/search" || path == "/search" ||
+			strings.HasPrefix(path, "/library/sections/") && (strings.HasSuffix(path, "/search") || strings.HasSuffix(path, "/autocomplete"))
 	case "jellyfin", "emby":
 		path = mediaBrowserCataloguePath(surface, path)
-		return mediaBrowserLatestPath(path) || path == "userviews" ||
+		return mediaBrowserLatestPath(path) || path == "userviews" || path == "search/hints" ||
 			strings.HasSuffix(path, "/views") || strings.HasSuffix(path, "/resume") || path == "shows/nextup"
 	case "vela":
 		path = strings.TrimPrefix(path, "/vela/v0")

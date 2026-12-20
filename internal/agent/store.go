@@ -58,6 +58,9 @@ DROP INDEX agent_messages_thread;
 CREATE UNIQUE INDEX agent_messages_thread ON agent_messages(thread_id, seq);
 `)
 	store.Register("agent", 3, `ALTER TABLE agent_approvals ADD COLUMN outcome TEXT NOT NULL DEFAULT '{}';`)
+	// Scrub decisions recorded by versions that retained the sealed credential.
+	store.Register("agent", 4, `UPDATE agent_approvals SET input=json_remove(input,'$.password') WHERE tool_name='viewer_create' AND status<>'pending';`)
+	store.RegisterDialect("agent", 4, store.Postgres, `UPDATE agent_approvals SET input=((input::jsonb) - 'password')::text WHERE tool_name='viewer_create' AND status<>'pending';`)
 }
 
 func newID(prefix string) string {
@@ -89,6 +92,7 @@ type Approval struct {
 	Details                           json.RawMessage
 	Status, DecisionNote              string
 	FailureReason                     string
+	ConsoleInviteURL                  string `json:"-"`
 	// Result is returned to the editor, and persisted for reversible changes.
 	Result map[string]any
 	Undo   json.RawMessage
@@ -336,7 +340,13 @@ func (s *Store) GetApproval(ctx context.Context, id string) (Approval, bool, err
 // ClaimApproval atomically prevents multiple decisions or applications, even
 // when requests arrive at different cluster nodes.
 func (s *Store) ClaimApproval(ctx context.Context, id string) (bool, error) {
-	result, err := s.db.ExecContext(ctx, `UPDATE agent_approvals SET status='applying' WHERE id=? AND status='pending'`, id)
+	// DecideApproval has the replay input in memory. Remove the sealed
+	// password at claim time so a crash during application cannot leave it
+	// behind, and the same operation also covers rejection.
+	withoutPassword := store.JSONRemove(store.DialectOf(s.db), "input", "password")
+	result, err := s.db.ExecContext(ctx, `UPDATE agent_approvals SET status='applying',
+  input=CASE WHEN tool_name='viewer_create' THEN `+withoutPassword+` ELSE input END
+  WHERE id=? AND status='pending'`, id)
 	if err != nil {
 		return false, err
 	}

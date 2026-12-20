@@ -363,9 +363,72 @@ func decodeIntroDBCache(raw string) ([]Marker, error) {
 	return ranges, nil
 }
 
+type markerPageKey struct{}
+type markerPage struct {
+	service *Service
+	rows    map[core.RatingKey]map[int64]string
+}
+
+// WithCachedMarkerPage reads unexpired cached marker rows for the titles a
+// page may render. An empty entry records a cache miss for all runtimes.
+func (s *Service) WithCachedMarkerPage(ctx context.Context, keys []core.RatingKey) context.Context {
+	if s == nil || s.o.DB == nil || len(keys) == 0 {
+		return ctx
+	}
+	if enabled, _, _, _ := s.lookup(); !enabled {
+		return ctx
+	}
+	ids := make([]int64, 0, len(keys))
+	page := markerPage{service: s, rows: make(map[core.RatingKey]map[int64]string, len(keys))}
+	for _, key := range keys {
+		if _, seen := page.rows[key]; !seen {
+			ids = append(ids, int64(key))
+			page.rows[key] = nil
+		}
+	}
+	encoded, _ := json.Marshal(ids)
+	keysSQL := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.o.DB) == store.Postgres {
+		keysSQL = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.o.DB),
+		`SELECT rating_key,runtime_ms,ranges FROM markers_cache WHERE rating_key IN (`+keysSQL+`) AND expires_at>?`,
+		string(encoded), s.o.Now().Unix())
+	if err != nil {
+		return ctx
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var runtime int64
+		var raw string
+		if err := rows.Scan(&key, &runtime, &raw); err != nil {
+			return ctx
+		}
+		if page.rows[key] == nil {
+			page.rows[key] = make(map[int64]string)
+		}
+		page.rows[key][runtime] = raw
+	}
+	if rows.Err() != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, markerPageKey{}, page)
+}
+
 func (s *Service) cached(ctx context.Context, key core.RatingKey, d time.Duration) ([]Marker, bool, error) {
 	if s.o.DB == nil {
 		return nil, false, nil
+	}
+	if page, ok := ctx.Value(markerPageKey{}).(markerPage); ok && page.service == s {
+		if byRuntime, seen := page.rows[key]; seen {
+			raw, found := byRuntime[d.Milliseconds()]
+			if !found {
+				return nil, false, nil
+			}
+			out, err := decodeIntroDBCache(raw)
+			return out, err == nil, err
+		}
 	}
 	var raw string
 	var exp int64

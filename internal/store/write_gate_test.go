@@ -154,3 +154,91 @@ func TestWriteGateWithoutWaitNeverQueues(t *testing.T) {
 	}
 	g.release()
 }
+
+// Foreground arrival overtakes a fill that
+// queued first. The active writer still owns the gate until it releases.
+func TestWriteGateForegroundOvertakesBackground(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	if err := g.acquire(WithSQLiteBackgroundWriter(ctx)); err != nil {
+		t.Fatal(err)
+	}
+	held := true
+	defer func() {
+		if held {
+			g.release()
+		}
+	}()
+
+	acquired := make(chan string, 2)
+	write := func(ctx context.Context, name string) {
+		if err := g.acquire(ctx); err != nil {
+			acquired <- err.Error()
+			return
+		}
+		acquired <- name
+		g.release()
+	}
+	go write(WithSQLiteBackgroundWriter(ctx), "background")
+	waitFor(t, "background writer queued", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.background.Len() == 1
+	})
+	go write(ctx, "foreground")
+	waitFor(t, "foreground writer queued", func() bool {
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		return g.foreground.Len() == 1
+	})
+	select {
+	case name := <-acquired:
+		t.Fatalf("%q acquired before the active writer released", name)
+	default:
+	}
+
+	g.release()
+	held = false
+	for _, want := range []string{"foreground", "background"} {
+		select {
+		case got := <-acquired:
+			if got != want {
+				t.Fatalf("acquired %q, want %q", got, want)
+			}
+		case <-ctx.Done():
+			t.Fatalf("%q did not get a turn", want)
+		}
+	}
+}
+
+// A foreground waiter that arrives mid-round cannot extend the round.
+func TestWriteGateCapsForegroundRound(t *testing.T) {
+	g := &writeGate{slot: make(chan struct{}, 1)}
+	g.slot <- struct{}{}
+	first := writerWaiter{ready: make(chan struct{}), sequence: 1}
+	second := writerWaiter{ready: make(chan struct{}), sequence: 2}
+	background := writerWaiter{ready: make(chan struct{})}
+	late := writerWaiter{ready: make(chan struct{}), sequence: 3}
+	g.foreground.PushBack(first)
+	g.foreground.PushBack(second)
+	g.background.PushBack(background)
+	handoff := func(want writerWaiter) {
+		t.Helper()
+		g.handoffLocked()
+		select {
+		case <-want.ready:
+		default:
+			t.Fatal("expected waiter to receive the writer slot")
+		}
+	}
+	handoff(first)
+	g.foreground.PushBack(late)
+	handoff(second)
+	handoff(background)
+	handoff(late)
+	g.handoffLocked()
+	if len(g.slot) != 0 {
+		t.Fatal("writer slot retained after the queues drained")
+	}
+}

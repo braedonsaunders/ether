@@ -59,8 +59,10 @@ func TestSQLiteAuthV4PreservesDeliveredSessions(t *testing.T) {
 	if after.token != 1 || after.delegation != 1 {
 		t.Fatalf("token %d delegation %d", after.token, after.delegation)
 	}
-	if after.authVersion != 14 || after.sessionVersion != 1 {
-		t.Fatalf("versions auth=%d sessions=%d", after.authVersion, after.sessionVersion)
+	// Opening the historical fixture applies every currently shipped auth migration.
+	wantAuth := store.KnownMigrations()["auth"]
+	if after.authVersion != wantAuth || after.sessionVersion != 1 {
+		t.Fatalf("versions auth=%d (want %d) sessions=%d (want 1)", after.authVersion, wantAuth, after.sessionVersion)
 	}
 	var fkParent, onDelete string
 	if err := db.QueryRowContext(ctx, `SELECT "table", on_delete FROM pragma_foreign_key_list('auth_sessions')`).Scan(&fkParent, &onDelete); err != nil {

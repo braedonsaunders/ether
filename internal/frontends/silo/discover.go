@@ -197,6 +197,7 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 		}
 		overlays, batched = i.editionOverlays(r, v, keys)
 		artwork = i.sectionArtwork(r, v, credential, titles)
+		r = r.WithContext(i.host.WithReleaseSummaryPage(r.Context(), titles, i.host.BrowseClock()))
 	}
 	badges := make(map[frontend.RatingKey]string)
 	for _, entry := range row.Entries {

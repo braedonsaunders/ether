@@ -138,6 +138,31 @@ type IndexerUsage struct {
 	AgeSamples  int64  `json:"ageSamples"`
 }
 
+type IndexerActivity struct {
+	Searches    int64 `json:"searches"`
+	Successes   int64 `json:"successes"`
+	Grabs       int64 `json:"grabs"`
+	GrabSuccess int64 `json:"grabSuccess"`
+	LatencyMS   int64 `json:"latencyMs"`
+}
+
+// IndexerActivityThisMonth reads only the named indexer's daily totals.
+func (s *Service) IndexerActivityThisMonth(ctx context.Context, indexer string) (IndexerActivity, error) {
+	var activity IndexerActivity
+	today := s.opts.Now().UTC().Format("2006-01-02")
+	err := s.db.QueryRowContext(ctx, `
+		SELECT CAST(COALESCE(SUM(searches), 0) AS BIGINT),
+		       CAST(COALESCE(SUM(successes), 0) AS BIGINT),
+		       CAST(COALESCE(SUM(grabs), 0) AS BIGINT),
+		       CAST(COALESCE(SUM(grab_success), 0) AS BIGINT),
+		       CAST(COALESCE(SUM(latency_ms), 0) AS BIGINT)
+		FROM stats_indexer_days
+		WHERE indexer = ? AND day BETWEEN ? AND ?
+	`, indexer, today[:7]+"-01", today).
+		Scan(&activity.Searches, &activity.Successes, &activity.Grabs, &activity.GrabSuccess, &activity.LatencyMS)
+	return activity, err
+}
+
 func (s *Service) IndexerMonth(ctx context.Context) ([]IndexerUsage, error) {
 	out := []IndexerUsage{}
 	rows, err := s.db.QueryContext(ctx, `SELECT indexer,CAST(SUM(CASE WHEN requests>=searches+grabs THEN requests ELSE searches+grabs END) AS BIGINT),CAST(SUM(cache_hits) AS BIGINT),CAST(SUM(searches) AS BIGINT),CAST(SUM(successes) AS BIGINT),CAST(SUM(grabs) AS BIGINT),CAST(SUM(grab_success) AS BIGINT),CAST(SUM(budgets) AS BIGINT),CAST(SUM(latency_ms) AS BIGINT),CAST(SUM(age_seconds) AS BIGINT),CAST(SUM(age_samples) AS BIGINT) FROM stats_indexer_days WHERE day>=? GROUP BY indexer`, s.opts.Now().UTC().Format("2006-01")+"-01")

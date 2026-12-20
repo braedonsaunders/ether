@@ -101,6 +101,20 @@ CREATE TRIGGER vault_library_stats_change AFTER INSERT OR UPDATE OR DELETE ON va
 	store.Register("vault", 17, "SELECT 1;")
 	store.RegisterDialect("vault", 17, store.Postgres, postgresFunction)
 	store.Register("vault", 18, `CREATE INDEX vault_plugin_nzbs ON vault_releases(key) WHERE `+pluginNZBKeyFilter+`;`)
+	store.Register("vault", 20, "SELECT 1;")
+	// The stats and source triggers share a transaction-scoped row lock.
+	// Take it before any release row lock, including for direct SQL writers
+	// and writes that only affect derived state later in the transaction.
+	store.RegisterDialect("vault", 20, store.Postgres, `
+CREATE FUNCTION vault_lock_library_writes() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+ PERFORM id FROM vault_library_stats WHERE id=1 FOR UPDATE;
+ RETURN NULL;
+END;
+$$;
+CREATE TRIGGER vault_library_write_lock BEFORE INSERT OR UPDATE OR DELETE ON vault_releases
+ FOR EACH STATEMENT EXECUTE FUNCTION vault_lock_library_writes();
+`)
 	store.RegisterLocalTable("vault_library_counts")
 	store.RegisterLocalTable("vault_library_stats")
 	store.RegisterRestore("vault_library_stats", func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {

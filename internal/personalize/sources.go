@@ -30,7 +30,7 @@ const (
 	KindNewlyAvailMovies   = "newly-available-movies"
 	KindNewlyAvailEpisodes = "newly-available-episodes"
 	KindYearReview         = "year-in-review"
-	kindPluginFacet        = "plugin-facet" // a plugin library's automatic facet candidates
+	KindPluginFacet        = "plugin-facet" // a plugin library's automatic facet candidates
 )
 
 // Source picker groups (core.RowSourceInfo.Group).
@@ -287,6 +287,22 @@ func plainDescription(s string) string {
 	return s
 }
 
+func pluginFacetHub(id string) bool {
+	rest, ok := strings.CutPrefix(id, "plugin:")
+	if !ok {
+		return false
+	}
+	view, rest, ok := strings.Cut(rest, ":")
+	if _, err := strconv.ParseUint(view, 10, 63); err != nil || view == "0" || !ok {
+		return false
+	}
+	if tab, ok := strings.CutPrefix(rest, "tab:"); ok {
+		_, rest, _ = strings.Cut(tab, ":")
+	}
+	field, value, ok := strings.Cut(strings.TrimPrefix(rest, "facet:"), ":")
+	return strings.HasPrefix(rest, "facet:") && ok && field != "" && value != ""
+}
+
 // sourceOf names the page source a served row comes from: its source
 // kind and the parameter that tells rows of that kind apart, when any
 // (a collection's id, a shelf's key). Rows built for a page carry their
@@ -318,7 +334,7 @@ func sourceOf(hubID, kind string) (source, param string) {
 		case rest == "rating":
 			return KindTopRated, ""
 		default:
-			return kindPluginFacet, ""
+			return KindPluginFacet, ""
 		}
 	case core.IsLiveHomeSource(hubID):
 		return hubID, ""

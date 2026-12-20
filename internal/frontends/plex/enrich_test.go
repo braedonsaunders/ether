@@ -459,18 +459,23 @@ func (s *failingRelatedSlots) VersionSlots(ctx context.Context, req core.Resolve
 	return nil, nil
 }
 
-func TestRelatedVersionTimeoutKeepsTitleDetail(t *testing.T) {
+func TestRelatedVersionTimeoutKeepsTitleDetailAndHealthyShelf(t *testing.T) {
 	f := newFixture()
 	defer f.srv.Close()
-	f.srv.recommender().(*fakeRecommender).related = []core.Hub{{
-		ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Items: []core.Title{alien},
-	}}
+	f.srv.recommender().(*fakeRecommender).related = []core.Hub{
+		{ID: "movie.similar", Title: "More Like This", Type: core.TypeMovie, Items: []core.Title{alien}},
+		{ID: "movie.recommendations", Title: "Recommendations", Type: core.TypeShow, Items: []core.Title{breakingBad}},
+	}
 	slots := &failingRelatedSlots{fakeVariantResolver: &fakeVariantResolver{}}
 	f.srv.setVariants(slots)
 
 	rec := f.get(t, "/library/metadata/"+fightClub.Key.String()+"?includeRelated=1")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), fightClub.Title) || slots.calls.Load() != 1 {
 		t.Fatalf("title detail status=%d related slot calls=%d body=%s", rec.Code, slots.calls.Load(), rec.Body.String())
+	}
+	if body := rec.Body.String(); !strings.Contains(body, `hubIdentifier="movie.recommendations"`) ||
+		strings.Contains(body, `hubIdentifier="movie.similar"`) {
+		t.Fatalf("expected only the healthy related shelf: %s", body)
 	}
 }
 

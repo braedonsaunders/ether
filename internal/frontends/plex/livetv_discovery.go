@@ -2,7 +2,9 @@ package plex
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sort"
 	"strings"
@@ -10,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 	"github.com/braedonsaunders/ether/internal/frontends/plex/model"
 	"github.com/go-chi/chi/v5"
 )
@@ -319,28 +322,123 @@ func (s *Server) buildLiveDiscovery(ctx context.Context, viewer *frontend.User) 
 }
 
 func (s *Server) liveDiscoveryItems(r *http.Request, id string, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
-	snapshot := s.liveDiscoverySnapshot(r.Context(), FromContext(r.Context()).User)
+	viewer := FromContext(r.Context()).User
+	if id != "all" {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVGuideShelfReader); ok {
+			now := s.now()
+			from, until := now, now.Add(26*time.Hour)
+			if id == "tonight" {
+				from = time.Date(now.Year(), now.Month(), now.Day(), 18, 0, 0, 0, now.Location())
+				if !now.Before(from.Add(8 * time.Hour)) {
+					from = from.AddDate(0, 0, 1)
+				}
+				until = from.Add(8 * time.Hour)
+			} else if encoded, ok := strings.CutPrefix(id, "genre-"); ok {
+				raw, err := base64.RawURLEncoding.DecodeString(encoded)
+				if err != nil {
+					return nil, nil, frontend.ErrNotFound
+				}
+				id = string(raw)
+			}
+			items, channels, err := reader.GuideShelf(r.Context(), viewer, from, until, id, limit)
+			byID := make(map[string]frontend.LiveTVChannel, len(channels))
+			for _, ch := range channels {
+				byID[ch.ID] = ch
+			}
+			return items, byID, err
+		}
+	}
+	if id == "all" && buildingHomeScreen(r.Context()) {
+		if reader, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler); ok {
+			items, channels, err := s.liveDiscoverySample(r, reader, s.now(), limit)
+			if err != nil {
+				responseexpiry.Note(r.Context(), s.now())
+			}
+			return items, channels, err
+		}
+	}
+	snapshot := s.liveDiscoverySnapshot(r.Context(), viewer)
+	items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, id, limit)
+	if id != "all" {
+		return items, channels, err
+	}
+	now := s.now()
+	for _, p := range items {
+		if p.ID != "" && liveProgrammeOnAir(p, now) {
+			return items, channels, err
+		}
+	}
+	// A cold build, expired airings or a temporarily unavailable category
+	// index must not hide the current guide.
+	sampler, ok := s.svc().liveTV.(frontend.LiveTVOnNowSampler)
+	if !ok || !s.liveTVEnabled() || viewer == nil || !s.svc().liveTV.VisibleTo(r.Context(), viewer) {
+		return items, channels, err
+	}
+	current, currentChannels, sampleErr := s.liveDiscoverySample(r, sampler, now, limit)
+	if sampleErr == nil && len(current) > 0 {
+		return current, currentChannels, nil
+	}
+	return items, channels, err
+}
+
+func (s *Server) liveDiscoveryBucketItems(r *http.Request, snapshot *liveDiscoverySnapshot, id string, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
 	if snapshot == nil {
 		return nil, nil, frontend.ErrNotAvailable
 	}
 	for _, b := range snapshot.buckets {
 		if b.id == id {
-			policy, ok := s.svc().liveTV.(frontend.LiveTVDiscoveryPolicy)
-			if !ok {
-				return nil, nil, frontend.ErrNotAvailable
-			}
-			// Recheck current policy, including future programme ratings, before every
-			// response. Cached viewer data never grants access after a policy edit.
-			items, channels, err := policy.FilterDiscovery(r.Context(), FromContext(r.Context()).User, b.items[:min(limit, len(b.items))])
-			byID := map[string]frontend.LiveTVChannel{}
-			for _, c := range channels {
-				byID[c.ID] = c
-			}
-			return items, byID, err
+			return s.filterLiveDiscovery(r, b.items[:min(limit, len(b.items))])
 		}
 	}
 	return nil, nil, frontend.ErrNotFound
 }
+
+func (s *Server) filterLiveDiscovery(r *http.Request, candidates []frontend.LiveTVProgramme) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
+	policy, ok := s.svc().liveTV.(frontend.LiveTVDiscoveryPolicy)
+	if !ok {
+		return nil, nil, frontend.ErrNotAvailable
+	}
+	// Both prepared shelves and the current sample honor the current viewer's
+	// channel, group and programme restrictions.
+	items, channels, err := policy.FilterDiscovery(r.Context(), FromContext(r.Context()).User, candidates)
+	byID := make(map[string]frontend.LiveTVChannel, len(channels))
+	for _, c := range channels {
+		byID[c.ID] = c
+	}
+	return items, byID, err
+}
+
+func (s *Server) liveDiscoverySample(r *http.Request, sampler frontend.LiveTVOnNowSampler, now time.Time, limit int) ([]frontend.LiveTVProgramme, map[string]frontend.LiveTVChannel, error) {
+	channels, programmes, err := sampler.SampleOnNow(r.Context(), FromContext(r.Context()).User, now, limit)
+	if err != nil {
+		return nil, nil, err
+	}
+	byChannel := make(map[string]frontend.LiveTVProgramme, len(programmes))
+	for _, p := range programmes {
+		if liveProgrammeOnAir(p, now) {
+			byChannel[p.ChannelID] = p
+		}
+	}
+	sort.SliceStable(channels, func(i, j int) bool {
+		if channels[i].Number != channels[j].Number {
+			return compareChannelNum(channels[i].Number, channels[j].Number)
+		}
+		return channels[i].ID < channels[j].ID
+	})
+	candidates := make([]frontend.LiveTVProgramme, 0, len(channels))
+	for _, c := range channels {
+		if p, ok := byChannel[c.ID]; ok {
+			candidates = append(candidates, p)
+		}
+	}
+	for _, c := range channels {
+		if _, ok := byChannel[c.ID]; !ok {
+			candidates = append(candidates, frontend.LiveTVProgramme{ChannelID: c.ID})
+		}
+	}
+	return s.filterLiveDiscovery(r, candidates)
+}
+
 func (s *Server) liveDiscoveryToMetadata(r *http.Request, ps []frontend.LiveTVProgramme, cs map[string]frontend.LiveTVChannel) []model.Metadata {
 	r = s.withProgrammeGuideLogos(r, ps, cs)
 	out := make([]model.Metadata, 0, len(ps))
@@ -415,6 +513,10 @@ func (s *Server) liveDiscoveryMetadata(r *http.Request, captured *[]frontend.Liv
 		}
 	}
 	ps, cs, err := s.liveDiscoveryItems(r, id, liveDiscoveryItemsMax)
+	if errors.Is(err, frontend.ErrNotFound) && strings.HasPrefix(id, "genre-") {
+		// A valid genre can fall out of the current guide between visits.
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}

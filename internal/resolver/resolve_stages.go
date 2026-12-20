@@ -97,10 +97,10 @@ func (s *Service) validateAutoSlate(ctx context.Context, candidates []candidate,
 	return -1, nil, errors.Join(retryErr, err)
 }
 
-// rescueCandidates is the single discovery/ranking path for both empty-search
-// and failed-health rescues. It never reconsiders already observed releases.
+// rescueCandidates runs the slot's rescue without reconsidering releases
+// the primary search already saw.
 func (s *Service) rescueCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, profile core.QualityProfile, seen []core.Release, trace *Trace, pinID, trigger string) ([]candidate, []core.Release, bool, error) {
-	return s.rankRescue(ctx, req, search, profile, seen, trace, pinID, trigger, s.discoverRescue(ctx, search))
+	return s.rankRescue(ctx, req, search, profile, seen, trace, pinID, trigger, s.discoverRescue(ctx, search, false, nil))
 }
 
 type rescueAnswer struct {
@@ -109,14 +109,28 @@ type rescueAnswer struct {
 	elapsed  time.Duration
 }
 
-func (s *Service) discoverRescue(ctx context.Context, search core.SearchRequest) rescueAnswer {
+const rescueSkippedPath = "rescue-skipped"
+
+func (a rescueAnswer) shareable() bool {
+	return a.path != rescueSkippedPath && a.path != "budget-exhausted"
+}
+
+func (s *Service) discoverRescue(ctx context.Context, search core.SearchRequest, freshBudget bool, skipLive func() bool) rescueAnswer {
 	started := time.Now()
-	if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
+	if deadline := usenetDiscoveryDeadline(ctx); !deadline.IsZero() {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	} else if freshBudget {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, playStartDeadline)
+		defer cancel()
+	} else if pool, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool); pool != nil && !pool.playDeadline.IsZero() {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithDeadline(ctx, pool.playDeadline)
 		defer cancel()
 	}
-	releases, path := s.searchRescue(ctx, search)
+	releases, path := s.searchRescueWithPolicy(ctx, search, skipLive)
 	return rescueAnswer{releases: releases, path: path, elapsed: time.Since(started)}
 }
 
@@ -161,6 +175,7 @@ func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey,
 	nzb, err := attempt.nzb, attempt.err
 	ct := &trace.Candidates[cand.trace]
 	ct.Attempted = true
+	ct.grabAttempted = attempt.grabAttempted
 	ct.FetchDuration = attempt.fetchDuration
 	if attempt.outcome != attemptReady {
 		if ctx.Err() != nil {
@@ -183,7 +198,7 @@ func (s *Service) fetchOptimisticUsenet(ctx context.Context, key core.RatingKey,
 	var rejectErr error
 	var reason string
 	if key != 0 {
-		reason = s.rankRejection(rankEnv{}, key, attempt.rel)
+		reason = s.rankRejection(ctx, rankEnv{}, key, attempt.rel)
 	}
 	switch {
 	case s.ExecutableRelease(attempt.rel):
@@ -262,7 +277,7 @@ func (s *Service) resolvePreferred(ctx context.Context, req core.ResolveRequest,
 		reason := candidateReason(trace, pinID)
 		note(PinRejected, reason, "rejected: "+reason)
 		if req.PreferredOnly {
-			return out, core.ErrNotAvailable
+			return out, missingPreferredError(ctx, req.Prefer, trace)
 		}
 		s.log.Info("preferred release not among candidates; using normal ranking", "title", req.Title.Key, "preferred_ref", logredact.Fingerprint(prefer))
 		return out, nil

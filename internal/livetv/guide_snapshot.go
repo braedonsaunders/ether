@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/store"
 	"golang.org/x/sync/semaphore"
 )
@@ -639,14 +640,18 @@ func (s *Service) prepareVirtualChannels(ctx context.Context, missing []Channel,
 	waitTimer := s.newTimer(wait)
 	defer waitTimer.Stop()
 	for _, f := range flights {
+		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-f.done:
+			finishWait()
 			if f.err != nil {
 				return errVirtualGuidePreparing
 			}
 		case <-waitTimer.C:
+			finishWait()
 			return errVirtualGuidePreparing
 		case <-ctx.Done():
+			finishWait()
 			return ctx.Err()
 		}
 	}
@@ -709,6 +714,9 @@ func (s *Service) withOnNowVirtual(ctx context.Context, cs []Channel) (context.C
 		}
 	}
 	s.virtualGuide.mu.RUnlock()
+	if len(missing) > 0 {
+		core.ReportHomeWorkPending(ctx)
+	}
 	if s.serviceContext() != nil {
 		compiled := &guideCompileCache{}
 		for _, c := range missing {
@@ -819,6 +827,11 @@ func (s *Service) invalidateGuide() (warm bool) {
 // RefreshGuide invalidates snapshots and waits for a warm or actively
 // demanded guide to rebuild. Viewer reads never call this method.
 func (s *Service) RefreshGuide(ctx context.Context) error {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	if !s.enabled(ctx) {
 		return ctx.Err()
 	}

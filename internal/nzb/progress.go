@@ -87,7 +87,7 @@ func observeOpeningSegments(input io.Reader, observe func(string, time.Time, boo
 				}
 			}
 			if len(path) == 4 && path[1] == "file" && path[2] == "segments" && path[3] == "segment" && ((media && remaining > 0) || (par2 && !par2Found)) {
-				if par2 {
+				if par2 || remaining == 2 {
 					first := false
 					for _, attr := range t.Attr {
 						first = first || attr.Name.Local == "number" && attr.Value == "1"

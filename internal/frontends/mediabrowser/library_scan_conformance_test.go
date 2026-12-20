@@ -60,15 +60,20 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 				t.Fatal(err)
 			}
 			scan := &mediaScanFixture{
-				locations: map[core.LibraryID][]string{1: {"/tv"}, 2: {"/movies"}},
-				paths:     map[frontend.RatingKey]string{series: "/tv/The Show", movie: "/movies/The Film"},
+				locations: map[core.LibraryID][]string{
+					1: {"/tv"}, 2: {"/movies"}, 3: {"/movies"}, 4: {"/tv"}, 5: {"/local"},
+				},
+				paths: map[frontend.RatingKey]string{series: "/tv/The Show", movie: "/movies/The Film"},
 			}
 			exp := frontendtest.Experience{
 				ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 					return []frontend.View{
-						{ID: "1", LibraryID: 1, Name: "TV", Type: core.TypeShow},
-						{ID: "2", LibraryID: 2, Name: "Films", Type: core.TypeMovie},
-						{ID: "3", LibraryID: 3, Name: "Catalogue", Type: core.TypeMovie, Virtual: true},
+						{ID: "1", LibraryID: 1, Name: "TV Shows", Type: core.TypeShow},
+						{ID: "2", LibraryID: 2, Name: "Movies", Type: core.TypeMovie},
+						{ID: "3", LibraryID: 3, Name: "Radarr", Type: core.TypeMovie, Virtual: true},
+						{ID: "4", LibraryID: 4, Name: "Sonarr", Type: core.TypeShow, Virtual: true},
+						{ID: "5", LibraryID: 5, Name: "Local folders", Type: "folders", Virtual: true},
+						{ID: "6", LibraryID: 6, Name: "One Pace", Type: core.TypeShow, Virtual: true, PluginID: "test.one-pace", KindKey: "series"},
 					}, nil
 				},
 				LibraryItemsFunc: func(_ context.Context, v *frontend.Viewer, _ frontend.Device, scope string, q frontend.ItemQuery) (core.Page, error) {
@@ -169,19 +174,26 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 			if err := json.Unmarshal(virtual.Body.Bytes(), &virtualFolders); err != nil {
 				t.Fatal(err)
 			}
-			if len(media.Items) != 3 || len(virtualFolders) != 3 {
-				t.Fatalf("expected three media folders and three virtual folders, got %d and %d", len(media.Items), len(virtualFolders))
+			wantLocations := [][]string{{"/tv"}, {"/movies"}, {"/movies"}, {"/tv"}, {"/local"}, {}}
+			if len(media.Items) != len(wantLocations) || len(virtualFolders) != len(wantLocations) {
+				t.Fatalf("expected six media folders and six virtual folders, got %d and %d", len(media.Items), len(virtualFolders))
 			}
 			byID := make(map[string]folderPaths, len(virtualFolders))
 			for _, folder := range virtualFolders {
 				byID[folder.ItemID] = folder.folderPaths
 			}
-			assertPaths := func(id string, folder folderPaths, want []string) {
+			assertPaths := func(id string, folder folderPaths, want []string, wantOptions bool) {
 				t.Helper()
 				if id == "" || folder.Locations == nil || !slices.Equal(folder.Locations, want) {
 					t.Fatalf("folder %q Locations: got %v, want %v", id, folder.Locations, want)
 				}
 				infos := folder.LibraryOptions.PathInfos
+				if !wantOptions {
+					if infos != nil {
+						t.Fatalf("folder %q unexpectedly included PathInfos: %v", id, infos)
+					}
+					return
+				}
 				if infos == nil || len(infos) != len(want) {
 					t.Fatalf("folder %q PathInfos: got %v, want %v", id, infos, want)
 				}
@@ -191,24 +203,26 @@ func TestArrMediaBrowserConnectionConformance(t *testing.T) {
 					}
 				}
 			}
-			for idx, want := range [][]string{{"/tv"}, {"/movies"}, {}} {
+			for idx, want := range wantLocations {
 				item := media.Items[idx]
-				// Jellyfin's MediaFolders are plain BaseItemDto rows; paths live
-				// on VirtualFolders. Sonarr resolves series through /Items.
-				if protocol == "jellyfin" {
-					if item.ID == "" || item.Locations != nil || item.LibraryOptions.PathInfos != nil {
-						t.Fatalf("jellyfin media folder %q carries VirtualFolders fields: %+v", item.ID, item.folderPaths)
-					}
-				} else {
-					assertPaths(item.ID, item.folderPaths, want)
-				}
-				assertPaths(item.ID, byID[item.ID], want)
+				assertPaths(item.ID, item.folderPaths, want, protocol == "emby")
+				assertPaths(item.ID, byID[item.ID], want, true)
 			}
 			if protocol == "jellyfin" {
 				requireJellyfinSpec(t, "GET", "/Library/MediaFolders", folders)
 				requireJellyfinSpec(t, "GET", "/Library/VirtualFolders", virtual)
+				const physicalPath = "/Library/PhysicalPaths"
+				call("GET", physicalPath, "", "", http.StatusUnauthorized)
+				call("GET", physicalPath, "member-grant", "", http.StatusForbidden)
+				physical := call("GET", physicalPath, token, "", http.StatusOK)
+				var paths []string
+				if err := json.Unmarshal(physical.Body.Bytes(), &paths); err != nil || !slices.Equal(paths, []string{"/local", "/movies", "/tv"}) {
+					t.Fatalf("physical paths: %v %s", err, physical.Body.String())
+				}
+				requireJellyfinSpec(t, "GET", physicalPath, physical)
 			}
 
+			// Sonarr's GetPaths reads Path and ProviderIds from /Items.
 			for _, tc := range []struct {
 				kind, provider, providerID string
 				key                        frontend.RatingKey

@@ -38,35 +38,28 @@ type playbackSourceKey struct {
 	slowPlaybackPath
 }
 
-func (s *Service) storeSlowPlayback(ctx context.Context, key playbackSourceKey, expires int64) error {
-	if s.db == nil {
-		s.delivery.mu.Lock()
-		defer s.delivery.mu.Unlock()
-		if s.delivery.slow == nil {
-			s.delivery.slow = make(map[playbackSourceKey]int64)
-		}
-		if _, exists := s.delivery.slow[key]; !exists {
-			now := s.now().Unix()
-			boundMap(s.delivery.slow, 256, func(expiry int64) bool { return expiry <= now })
-		}
-		s.delivery.slow[key] = max(s.delivery.slow[key], expires)
-		return nil
+// New delivery verdicts are process-local. Only older versions wrote them
+// to resolver_slow_playback.
+func (s *Service) rememberSlowPlayback(key playbackSourceKey, now time.Time) {
+	s.delivery.mu.Lock()
+	defer s.delivery.mu.Unlock()
+	if s.delivery.slow == nil {
+		s.delivery.slow = make(map[playbackSourceKey]int64)
 	}
-	_, err := s.db.ExecContext(ctx, `
-INSERT INTO resolver_slow_playback (rating_key, release_id, source_path, expires_at)
-VALUES (?, ?, ?, ?)
-ON CONFLICT (rating_key, release_id, source_path) DO UPDATE SET expires_at=excluded.expires_at
-WHERE resolver_slow_playback.expires_at < excluded.expires_at`, int64(key.title), key.releaseID, key.source, expires)
-	return err
+	if _, exists := s.delivery.slow[key]; !exists {
+		boundMap(s.delivery.slow, 256, func(expiry int64) bool { return expiry <= now.Unix() })
+	}
+	s.delivery.slow[key] = max(s.delivery.slow[key], now.Add(slowPlaybackRetention).Unix())
 }
 
 func (s *Service) clearSlowPlayback(ctx context.Context, key playbackSourceKey) error {
+	s.delivery.mu.Lock()
+	delete(s.delivery.slow, key)
+	s.delivery.mu.Unlock()
 	if s.db == nil {
-		s.delivery.mu.Lock()
-		delete(s.delivery.slow, key)
-		s.delivery.mu.Unlock()
 		return nil
 	}
+	// A confirmed burst also clears any verdict written before the upgrade.
 	_, err := s.db.ExecContext(ctx, `DELETE FROM resolver_slow_playback WHERE rating_key=? AND release_id=? AND source_path=?`,
 		int64(key.title), key.releaseID, key.source)
 	return err
@@ -77,18 +70,18 @@ func (s *Service) readSlowPlayback(ctx context.Context, title core.RatingKey, re
 		return nil, nil
 	}
 	out := make(map[slowPlaybackPath]int64)
-	if s.db == nil {
-		s.delivery.mu.Lock()
-		defer s.delivery.mu.Unlock()
-		for key, expires := range s.delivery.slow {
-			if key.title == title && expires > now {
-				out[key.slowPlaybackPath] = expires
-			}
+	s.delivery.mu.Lock()
+	for key, expires := range s.delivery.slow {
+		if key.title == title && expires > now {
+			out[key.slowPlaybackPath] = expires
 		}
+	}
+	s.delivery.mu.Unlock()
+	if s.db == nil {
 		return out, nil
 	}
-	// Bound the SQL parameter count even for a large search result. The
-	// primary key covers the title and release filter.
+	// Existing installations may still have pre-upgrade verdicts. Read
+	// those until they expire, without renewing them on disk.
 	const batchSize = 500
 	for start := 0; start < len(releaseIDs); start += batchSize {
 		batch := releaseIDs[start:min(start+batchSize, len(releaseIDs))]
@@ -101,21 +94,21 @@ func (s *Service) readSlowPlayback(ctx context.Context, title core.RatingKey, re
 SELECT release_id, source_path, expires_at FROM resolver_slow_playback
 WHERE rating_key=? AND expires_at>? AND release_id IN (`+store.Placeholders(len(batch))+`)`, args...)
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 		for rows.Next() {
 			var path slowPlaybackPath
 			var expiry int64
 			if err := rows.Scan(&path.releaseID, &path.source, &expiry); err != nil {
 				rows.Close()
-				return nil, err
+				return out, err
 			}
-			out[path] = expiry
+			out[path] = max(out[path], expiry)
 		}
 		err = rows.Err()
 		rows.Close()
 		if err != nil {
-			return nil, err
+			return out, err
 		}
 	}
 	return out, nil

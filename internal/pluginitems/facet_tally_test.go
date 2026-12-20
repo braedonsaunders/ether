@@ -506,11 +506,16 @@ func TestMigration17BackfillFromPre17Schema(t *testing.T) {
 DROP TRIGGER IF EXISTS plugin_title_genres_insert;
 DROP TRIGGER IF EXISTS plugin_title_genres_update;
 DROP TRIGGER IF EXISTS plugin_title_genres_delete;
+DROP TRIGGER IF EXISTS plugin_projected_text_insert;
+DROP TRIGGER IF EXISTS plugin_projected_text_update;
+DROP TRIGGER IF EXISTS plugin_projected_text_delete;
 `
 	if store.DialectOf(db) == store.Postgres {
 		titleGenreRollback = `
 DROP TRIGGER IF EXISTS plugin_title_genres_sync ON plugin_items;
 DROP FUNCTION IF EXISTS plugin_sync_title_genres();
+DROP TRIGGER IF EXISTS plugin_projected_text_sync ON plugin_items;
+DROP FUNCTION IF EXISTS plugin_sync_projected_text();
 `
 		if _, err := db.ExecContext(ctx, `
 DROP TRIGGER plugin_item_search_title ON plugin_items;
@@ -524,7 +529,69 @@ DROP FUNCTION plugin_search_vector(text, tsvector);
 	if _, err := db.ExecContext(ctx, titleGenreRollback); err != nil {
 		t.Fatalf("rollback title genre triggers: %v", err)
 	}
+	for _, field := range shelfRatingSorts {
+		for _, dir := range []string{"ASC", "DESC"} {
+			if _, err := db.ExecContext(ctx, "DROP INDEX IF EXISTS "+shelfRatingIndex(field, dir)); err != nil {
+				t.Fatalf("rollback shelf rating index: %v", err)
+			}
+		}
+	}
+	// These triggers belong to their source tables, so dropping the
+	// maintained shelf tables alone would leave dangling trigger bodies.
+	for _, trigger := range []struct{ table, suffix string }{
+		{"plugin_item_fields", "shelf_release_add"},
+		{"plugin_item_fields", "shelf_release_remove"},
+		{"plugin_item_fields", "shelf_release_replace"},
+		{"plugin_items", "shelf_release_move"},
+		{"plugin_items", "shelf_release_remove"},
+		{"plugin_item_parts", "shelf_count_add"},
+		{"plugin_item_parts", "shelf_count_delete"},
+		{"plugin_item_parts", "shelf_count_move"},
+		{"plugin_item_members", "shelf_count_add"},
+		{"plugin_item_members", "shelf_count_delete"},
+		{"plugin_item_members", "shelf_count_move"},
+		{"plugin_items", "shelf_count_activate"},
+		{"plugin_items", "shelf_count_deactivate"},
+		{"plugin_items", "shelf_admission_add"},
+		{"plugin_items", "shelf_admission_remove"},
+		{"plugin_items", "shelf_admission_change"},
+		{"plugin_item_fields", "shelf_admission_add"},
+		{"plugin_item_fields", "shelf_admission_remove"},
+		{"plugin_item_fields", "shelf_admission_change"},
+		{"plugin_facet_number_count", "shelf_prefix_add"},
+		{"plugin_facet_number_count", "shelf_prefix_change"},
+		{"plugin_facet_number_count", "shelf_prefix_remove"},
+		{"plugin_facet_number_count", "shelf_prefix_sync"},
+		{"plugin_facet_number_count", "shelf_prefix_mark"},
+	} {
+		name := trigger.table + "_" + trigger.suffix
+		ddl := "DROP TRIGGER IF EXISTS " + name
+		if store.DialectOf(db) == store.Postgres {
+			ddl += " ON " + trigger.table + "; DROP FUNCTION IF EXISTS " + name + "();"
+		}
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			t.Fatalf("rollback shelf trigger %s: %v", name, err)
+		}
+	}
+	if store.DialectOf(db) == store.Postgres {
+		if _, err := db.ExecContext(ctx, "ALTER TABLE plugin_facet_number_count DROP COLUMN shelf_prefix_counted"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, stmt := range []string{
+		`DROP INDEX IF EXISTS plugin_collection_facet_counts_order`,
+		`DROP TABLE IF EXISTS plugin_shelf_text_release`,
+		`DROP INDEX IF EXISTS plugin_item_members_reverse`,
+		`DROP TABLE IF EXISTS plugin_shelf_item_count`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_facet`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_facet_count`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_collection`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_policy`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_viewer`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_dirty`,
+		`DROP TABLE IF EXISTS plugin_shelf_admission_recording_viewer`,
+		`DROP TABLE IF EXISTS plugin_shelf_number_prefix_count`,
 		`DROP TABLE IF EXISTS plugin_item_person_tally`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_count`,
 		`DROP INDEX IF EXISTS plugin_item_field_tally_name`,
@@ -559,6 +626,14 @@ DROP FUNCTION plugin_search_vector(text, tsvector);
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_field`,
 		`ALTER TABLE plugin_kinds DROP COLUMN person_tally_id`,
 		`DROP TABLE IF EXISTS plugin_title_genres`,
+		`DROP TABLE IF EXISTS plugin_projected_text_facts`,
+		`DROP TABLE IF EXISTS plugin_projected_text_written`,
+		`ALTER TABLE plugin_resolutions DROP COLUMN winner_generation`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_order'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_backfill'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_shelf_projection_seek'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_projected_text_backfill'`,
+		`DELETE FROM schema_migrations WHERE component = 'plugin_projected_text_seek'`,
 		fmt.Sprintf(`DELETE FROM schema_migrations WHERE component = 'pluginitems' AND version >= 17 AND version NOT IN (%d, %d, %d)`, numericFacetMigrationVersion, numericFacetBatchMigrationVersion, numericFacetGuardMigrationVersion),
 	} {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {

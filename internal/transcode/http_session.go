@@ -547,6 +547,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 
 	needFull := rangeNeedsFullSpool(r.Header.Get("Range")) || r.Method == http.MethodHead
 	sp.mu.Lock()
+	completeAtRequest := sp.done
 	if needFull {
 		for !sp.done && r.Context().Err() == nil {
 			sp.cond.Wait()
@@ -569,6 +570,7 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 		http.Error(w, "transcode failed", http.StatusBadGateway)
 		return true
 	}
+	core.SetMediaPaced(w, !completeAtRequest)
 	if done {
 		w.Header().Set("Content-Type", contentType)
 		w.Header().Set("Cache-Control", "no-store")
@@ -621,6 +623,8 @@ func (s *httpSession) serveAudioSpool(w http.ResponseWriter, r *http.Request) bo
 }
 
 func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// Each path records pacing after its own request snapshot, where it
+	// writes its headers.
 	if s.serveAudioSpool(w, r) || s.serveProgressiveMux(w, r) {
 		return
 	}
@@ -643,6 +647,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodHead {
 		contentType := httpContentType(s.req.Info, s.req.Decision)
 		s.mu.Unlock()
+		core.SetMediaPaced(w, false)
 		writeHTTPHeaders(w, contentType)
 		return
 	}
@@ -886,6 +891,7 @@ func (s *httpSession) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var copyErr error
 		clientWriteFailed := false
 		if n > 0 {
+			core.SetMediaPaced(w, true)
 			writeHTTPHeaders(w, httpContentType(spec.Info, spec.Decision))
 			_, hardware := spec.videoEncoder()
 			status := spec.deliveredEncoderStatus(hardware)

@@ -40,7 +40,11 @@ func (m *Manager) replaceGeneration(ctx context.Context, s *session, old, next *
 	if s.redirect.pending() {
 		s.redirect.relay = true
 	}
+	if s.startupDeliveryActiveLocked() {
+		s.startupDeliveryInterrupted = true
+	}
 	s.cur = next
+	s.outputViewing = outputViewingClock{}
 	s.failovers++
 	s.mu.Unlock()
 	m.reg.poke()

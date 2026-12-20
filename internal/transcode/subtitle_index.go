@@ -70,7 +70,6 @@ const (
 )
 
 const (
-	mkvCues          = 0x1c53bb6b
 	mkvCuePoint      = 0xbb
 	mkvCueTime       = 0xb3
 	mkvCueTrackPos   = 0xb7

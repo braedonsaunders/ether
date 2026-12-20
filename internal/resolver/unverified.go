@@ -6,6 +6,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"reflect"
 	"slices"
 	"sync"
 	"time"
@@ -27,11 +28,6 @@ const unverifiedReason = "played unverified after health checks timed out"
 // consumed playStartDeadline.
 const minForegroundHealthCheck = 3 * time.Second
 
-// A foreground NZB can already warm its provider and STAT opening articles
-// during the grab. After a slow grab, reserve time for the confirmed layout
-// and remaining sample without starting a fresh three-second floor.
-const minUsenetHealthAfterGrab = time.Second
-
 // unverifiedPool collects, for one Resolve call, the candidates whose NZB
 // was fetched but whose health check timed out. A congested provider can
 // time out every check while it is still serving articles; when nothing
@@ -42,6 +38,7 @@ type unverifiedPool struct {
 	mu           sync.Mutex
 	nzbs         map[string][]byte // release id -> fetched NZB
 	verified     map[string][]byte // checked payloads available for immediate opening
+	obfuscated   map[string]bool   // Play checks that needed multi-file identification
 	unsafeLayout map[string]bool   // layout rejected or still unidentified
 	previous     map[string][]byte // prior capped passes, read-only
 	final        bool
@@ -155,6 +152,7 @@ func (s *Service) explicitPickHealthMode(ctx context.Context, rcfg config.Resolv
 }
 
 func withUnverifiedPool(ctx context.Context) (context.Context, *unverifiedPool) {
+	ctx = core.WithUsenetConnectWait(ctx)
 	previous, final := core.ValidationPass(ctx)
 	p := &unverifiedPool{nzbs: map[string][]byte{}, final: final}
 	if previous != nil {
@@ -234,39 +232,93 @@ func supersedesTimeout(c CandidateTrace) bool {
 // withForegroundHealthDeadline caps an interactive source health check to
 // the play-start target (with a minForegroundHealthCheck floor so a healthy
 // candidate still gets a fair chance to verify after slow discovery).
+// NNTP connection-setup handshakes are excluded from the check budget.
 // Never extends an earlier parent deadline.
 func withForegroundHealthDeadline(ctx context.Context) (context.Context, context.CancelFunc) {
-	return withHealthDeadline(ctx, minForegroundHealthCheck)
+	return withHealthDeadline(ctx, minForegroundHealthCheck, false)
 }
 
-func withHealthDeadline(ctx context.Context, minimum time.Duration) (context.Context, context.CancelFunc) {
+func withHealthDeadline(ctx context.Context, minimum time.Duration, local bool) (context.Context, context.CancelFunc) {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
 	if p == nil || p.playDeadline.IsZero() {
 		return ctx, func() {}
 	}
-	if core.PlexTapPreparation(ctx) {
-		// A tap-time health check is an early signal. An inconclusive result
-		// follows the normal opening/failover path without the foreground floor.
-		const tapHealthBudget = 1250 * time.Millisecond
-		cutoff := time.Now().Add(tapHealthBudget)
-		if time.Now().Before(p.playDeadline) && p.playDeadline.Before(cutoff) {
-			cutoff = p.playDeadline
-		}
-		return context.WithDeadline(ctx, cutoff)
-	}
-	cutoff := p.playDeadline
+	waited, _ := core.UsenetConnectWaitTime(ctx)
+	cutoff := p.playDeadline.Add(waited)
 	if floor := time.Now().Add(minimum); cutoff.Before(floor) {
 		cutoff = floor
+	}
+	if ordinary, ok := ctx.Value(rankedCandidateDeadlineKey{}).(time.Time); ok {
+		ordinaryEnd := ordinary
+		if base, ok := ctx.Value(rankedCandidateConnectWaitKey{}).(time.Duration); ok && waited > base {
+			ordinaryEnd = ordinaryEnd.Add(waited - base)
+		}
+		if ordinaryEnd.Before(cutoff) {
+			cutoff = ordinaryEnd
+		}
 	}
 	if parent, ok := ctx.Deadline(); ok && !parent.After(cutoff) {
 		return ctx, func() {}
 	}
-	return context.WithDeadline(ctx, cutoff)
+	if local {
+		return core.WithLocalStartupTimeout(ctx, time.Until(cutoff), nil)
+	}
+	return core.WithUsenetHealthDeadline(ctx, cutoff)
+}
+
+// Opaque archives can spend the entire ordinary check identifying volumes.
+// Allow one absolute window for the Play, including discovery and checks of
+// backup copies, within the normal validation budget.
+const obfuscatedPlayBudget = 14 * time.Second
+
+func obfuscatedPlayDeadline(ctx context.Context, rel core.Release) time.Time {
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil || p.playDeadline.IsZero() || ctx.Value(autoPlayChecksKey{}) == nil ||
+		core.SpeculativeIndexerWork(ctx) || channelAvailabilityCheck(ctx) ||
+		core.PlaybackAudioSearch(ctx) != nil || core.IsOwnerPinnedRelease(ctx, rel.ID) ||
+		protocolOf(rel) != core.ProtocolUsenet || vault.KeyOf(rel) != "" ||
+		rel.OpensOnDemand() || rel.GrantedLocalFile() {
+		return time.Time{}
+	}
+	waited, _ := core.UsenetConnectWaitTime(ctx)
+	return p.playDeadline.Add(waited + obfuscatedPlayBudget - playStartDeadline)
+}
+
+func noteObfuscatedPlayCheck(ctx context.Context, id string) {
+	p := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.obfuscated == nil {
+		p.obfuscated = make(map[string]bool)
+	}
+	p.obfuscated[id] = true
+}
+
+// Called only while the lead is still checking. Equivalent Usenet copies
+// keep their existing hedge, while a worse route waits for the lead's verdict.
+func holdForObfuscatedLead(ctx context.Context, lead, backup candidate) bool {
+	if protocolOf(lead.rel) == protocolOf(backup.rel) && earlyEquivalent(lead, backup) {
+		return false
+	}
+	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.obfuscated[lead.rel.ID]
 }
 
 func pastPlayDeadline(ctx context.Context) bool {
 	p, _ := ctx.Value(unverifiedPoolKey{}).(*unverifiedPool)
-	return p != nil && !p.playDeadline.IsZero() && !time.Now().Before(p.playDeadline)
+	if p == nil || p.playDeadline.IsZero() {
+		return false
+	}
+	waited, active := core.UsenetConnectWaitTime(ctx)
+	if active {
+		return false
+	}
+	return !time.Now().Before(p.playDeadline.Add(waited))
 }
 
 func hasUnverified(ctx context.Context) bool {
@@ -285,7 +337,7 @@ func hasUnverified(ctx context.Context) bool {
 // so launching further validation waves would push cold start toward the
 // 25 s validationBudget instead of handing off to lastResort.
 func pastPlayDeadlineWithUnverified(ctx context.Context) bool {
-	return (core.PlexTapPreparation(ctx) || pastPlayDeadline(ctx)) && hasUnverified(ctx)
+	return pastPlayDeadline(ctx) && hasUnverified(ctx)
 }
 
 // noteValidation keeps a timed-out candidate's NZB for the last resort.
@@ -379,6 +431,68 @@ func checkInterrupted(err error, allowCancel bool) bool {
 	return errors.As(err, &ne) && ne.Timeout()
 }
 
+func preferCheckedTimeoutFallback(ctx context.Context, tr *Trace) bool {
+	return !manualHealthFallback(ctx) && playbackSearch(ctx) && (core.ExplicitPlay(ctx) || tr.Failover) &&
+		!core.IsBackgroundCheck(ctx) && !core.IsSpeculative(ctx) && !core.SpeculativeIndexerWork(ctx)
+}
+
+// verifiedBeforeFallback reuses checks already owned by this resolve. Give
+// pending checks one shared grace window, without launching another check.
+func (s *Service) verifiedBeforeFallback(ctx context.Context, p *unverifiedPool, key core.RatingKey, ranked []candidate, tr *Trace) *core.Resolution {
+	wait, cancel := context.WithTimeout(ctx, readySourceBudget)
+	defer cancel()
+	for ctx.Err() == nil {
+		pending := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(wait.Done())}}
+		p.mu.Lock()
+		verified := maps.Clone(p.verified)
+		unsafe := maps.Clone(p.unsafeLayout)
+		p.mu.Unlock()
+		for i, c := range ranked {
+			ct := &tr.Candidates[c.trace]
+			if unsafe[c.rel.ID] || core.IsOwnerPinnedRelease(ctx, c.rel.ID) || c.rel.OpensOnDemand() ||
+				supersedesTimeout(*ct) || s.recentlyFailedRelease(c.rel) || s.isBadRelease(c.rel) {
+				continue
+			}
+			payload := verified[c.rel.ID]
+			if c.prepared != nil && len(payload) == 0 {
+				select {
+				case <-c.prepared.done:
+					v := c.prepared.result
+					if v.healthy && v.err == nil && v.healthChecked && v.stagedHealth == nil && v.rel.ID == c.rel.ID {
+						payload = v.nzb
+					} else if (v.healthChecked && v.err == nil && !v.healthy) || permanentFailure(v.err) {
+						// This check settled a timeout with a confirmed failure.
+						ct.Attempted, ct.HealthChecked, ct.Rejected, ct.err = true, v.healthChecked, true, v.err
+						ct.Reason = "health: unhealthy"
+						if v.err != nil {
+							ct.Reason = candidateErrorReason(v.err)
+						}
+						p.mu.Lock()
+						delete(p.nzbs, c.rel.ID)
+						p.mu.Unlock()
+					} else {
+						noteValidation(ctx, c.rel, v)
+					}
+				default:
+					pending = append(pending, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(c.prepared.done)})
+				}
+			}
+			if len(payload) == 0 || s.usenetVerdictRejected(c.rel, payload) || s.checkReleaseChoice(ctx, c.rel, payload) != nil {
+				continue
+			}
+			ct.Attempted, ct.HealthChecked, ct.Healthy, ct.reusedVerified = true, true, true, true
+			ct.Rejected, ct.err, ct.Reason, ct.stagedHealth = false, nil, "", nil
+			tr.Err = ""
+			return s.acceptResolution(ctx, key, ranked, i, payload, tr)
+		}
+		if len(pending) == 1 || wait.Err() != nil {
+			break
+		}
+		reflect.Select(pending)
+	}
+	return nil
+}
+
 // lastResort commits to the best-ranked candidate whose checks were only
 // inconclusive, when no candidate verified. ranked is every candidate this
 // call considered, best first (a viewer's or owner's preferred release
@@ -387,14 +501,14 @@ func checkInterrupted(err error, allowCancel bool) bool {
 // Background checks (availability validation) never take it: for them an
 // unverified release is no answer.
 func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.RatingKey, ranked []candidate, tr *Trace) *core.Resolution {
-	if ctx.Err() != nil || core.IsBackgroundCheck(ctx) {
+	if p == nil || ctx.Err() != nil || core.IsBackgroundCheck(ctx) {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	explicitPick := manualHealthFallback(ctx)
 	nzbFor := func(c candidate) []byte {
-		if p.unsafeLayout[c.rel.ID] {
+		if p.unsafeLayout[c.rel.ID] || supersedesTimeout(tr.Candidates[c.trace]) {
 			return nil
 		}
 		if nzb := p.nzbs[c.rel.ID]; len(nzb) > 0 {
@@ -421,11 +535,18 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		base.fallbacks = nil
 		expanded = append(expanded, base)
 		for _, fb := range c.fallbacks {
-			if len(nzbFor(fb)) > 0 {
-				fbCopy := fb
-				fbCopy.fallbacks = nil
-				expanded = append(expanded, fbCopy)
-			}
+			fb.fallbacks = nil
+			expanded = append(expanded, fb)
+		}
+	}
+	if preferCheckedTimeoutFallback(ctx, tr) && slices.ContainsFunc(expanded, func(c candidate) bool {
+		return !core.IsOwnerPinnedRelease(ctx, c.rel.ID) && len(nzbFor(c)) > 0
+	}) {
+		p.mu.Unlock()
+		res := s.verifiedBeforeFallback(ctx, p, key, expanded, tr)
+		p.mu.Lock()
+		if res != nil || ctx.Err() != nil {
+			return res
 		}
 	}
 	for _, c := range expanded {
@@ -439,6 +560,9 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 		}
 		var keep []candidate
 		for _, o := range expanded {
+			if len(nzbFor(o)) == 0 && !slices.ContainsFunc(ranked, func(k candidate) bool { return k.rel.ID == o.rel.ID }) {
+				continue
+			}
 			if !slices.ContainsFunc(keep, func(k candidate) bool { return k.rel.ID == o.rel.ID }) {
 				keep = append(keep, o)
 			}
@@ -462,6 +586,7 @@ func (s *Service) lastResort(ctx context.Context, p *unverifiedPool, key core.Ra
 			core.ExplicitPlay(ctx) && playbackSearch(ctx) && !core.DiscNavigation(ctx) &&
 			!core.IsOwnerPinnedRelease(ctx, c.rel.ID) && protocolOf(c.rel) == core.ProtocolUsenet &&
 			!debrid.IsPayload(nzb) && !c.rel.GrantedLocalFile() && !c.rel.OpensOnDemand()
+		res.UnverifiedPlaybackFallback = res.DeferredPlaybackHealth
 		if c.fallback || c.belowScore {
 			res.QualityFallback = qualityFallbackReason(c.rel, tr)
 			tr.Downgrade = res.QualityFallback

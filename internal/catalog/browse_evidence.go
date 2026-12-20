@@ -51,6 +51,14 @@ func groupBrowseEvidence(g *core.FilterGroup) bool {
 	return false
 }
 
+type consoleEvidenceRevisionKey struct{}
+
+// WithConsoleEvidenceRevision invalidates console caches at the next indexed
+// expiry or evidence write without hashing every title that has evidence.
+func WithConsoleEvidenceRevision(ctx context.Context) context.Context {
+	return context.WithValue(ctx, consoleEvidenceRevisionKey{}, true)
+}
+
 // browseEvidenceRevision shares a membership check between wire and SQL
 // caches. Nested selectors check the full predicate because an episode can
 // change the membership of its parent title.
@@ -58,6 +66,16 @@ func (c *Catalog) browseEvidenceRevision(ctx context.Context, f core.Filter, now
 	expiry := responseexpiry.From(ctx)
 	if !directBrowseEvidence(f) && !otherBrowseEvidence(f) {
 		return "", nil
+	}
+	if console, _ := ctx.Value(consoleEvidenceRevisionKey{}).(bool); console {
+		gen := c.evidenceGen.Load()
+		until, err := c.anyEvidenceBoundary(ctx, now)
+		if err != nil {
+			return "", err
+		}
+		expiry.Depend(responseexpiry.Checks{func(context.Context) bool { return c.evidenceGen.Load() == gen }})
+		noteTitleUnionExpiry(ctx, until)
+		return fmt.Sprintf("|evidence:%d:%d", gen, until), nil
 	}
 	complex := otherBrowseEvidence(f)
 	config := c.config()

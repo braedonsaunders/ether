@@ -115,16 +115,41 @@ func TestAssembledScreensAreMemoised(t *testing.T) {
 	if h.cat.callCount("get") == gets {
 		t.Fatal("Continue Watching changed but the memo was reused")
 	}
-	// So does a layout change.
-	gets = h.cat.callCount("get")
+	// A layout change publishes a new assembly even when the saved page
+	// has no rows that need catalogue data.
+	memoForLayout := func(layout uint64) *memoEntry {
+		h.e.memoMu.Lock()
+		defer h.e.memoMu.Unlock()
+		var entry *memoEntry
+		for key, candidate := range h.e.memo {
+			if key.page != core.PageHome || key.user != u.ID || key.layout != layout {
+				continue
+			}
+			if entry != nil {
+				t.Fatalf("multiple Home assemblies for layout revision %d", layout)
+			}
+			entry = candidate
+		}
+		return entry
+	}
+	previousLayout := h.e.layoutVersion()
 	mustSavePage(t, h.e, rpage(core.PageHome))
+	layout := h.e.layoutVersion()
+	if layout == previousLayout || memoForLayout(layout) != nil {
+		t.Fatal("saving a layout should advance its revision without assembling Home")
+	}
 	hubs, _ := h.e.HomeHubsFor(ctx, &u, hc, 12)
 	for _, hb := range hubs {
 		if hb.ID == "home.top10" {
 			t.Fatal("layout change ignored by the memo")
 		}
 	}
-	if h.cat.callCount("get") == gets {
-		t.Fatal("layout change did not re-assemble")
+	entry := memoForLayout(layout)
+	if entry == nil {
+		t.Fatal("layout change did not publish a new assembly")
+	}
+	h.e.HomeHubsFor(ctx, &u, hc, 12)
+	if memoForLayout(layout) != entry {
+		t.Fatal("a repeated Home load replaced the assembly for the same layout revision")
 	}
 }

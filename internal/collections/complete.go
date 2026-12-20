@@ -12,14 +12,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
 )
 
-// ListComplete builds every eligible collection or returns an error. Unlike
-// List, it never suppresses refresh or franchise-list failures; consumers that
-// advertise an exact total must not use a partial result.
+// ListComplete lists every eligible collection that can be served. A row
+// waiting for its first build contributes no visible members to the total.
+// Other read failures propagate so callers can report an accurate total.
 func (s *Service) ListComplete(ctx context.Context, user *core.User, typ core.MediaType) ([]core.Collection, error) {
 	return s.listCompleteUntil(ctx, user, typ, nil)
 }
 
-// ListOwnedComplete builds every eligible non-franchise collection (built-in,
+// ListOwnedComplete lists eligible non-franchise collections (built-in,
 // owner and ephemeral) without materializing TMDB franchises, and reports
 // whether TMDB franchises also belong to typ for this server configuration.
 func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ core.MediaType) ([]core.Collection, bool, error) {
@@ -28,22 +28,30 @@ func (s *Service) ListOwnedComplete(ctx context.Context, user *core.User, typ co
 		return nil, false, err
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].builtin && !rows[j].builtin })
-	out := make([]core.Collection, 0)
-	for _, row := range rows {
-		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
-			continue
-		}
-		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
-		if err != nil {
-			return nil, false, fmt.Errorf("collections: complete list: %w", err)
-		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
-			out = append(out, s.collectionFor(ctx, row.withMembership(ms), user, typ, keys))
-		}
+	out, err := s.completeOwnedHeaders(ctx, rows, user, typ)
+	if err != nil {
+		return nil, false, err
 	}
 	out = append(out, s.listEphemeral(user, typ)...)
 	hideFranchises := s.catCfg != nil && s.catCfg().HideFranchiseCollections
 	return out, !hideFranchises && (typ == "" || typ == core.TypeMovie), nil
+}
+
+// completeOwnedHeaders resolves shared member facts once for a complete list.
+func (s *Service) completeOwnedHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType) ([]core.Collection, error) {
+	eligible := make([]*specRow, 0, len(rows))
+	match := core.RequestedCollectionListOptions(ctx).MatchTitle
+	for _, row := range rows {
+		if visible(row, user) && row.spec.BrowseInApps && typeMatches(row.spec, typ) &&
+			(match == nil || match(row.spec.Name)) {
+			eligible = append(eligible, row)
+		}
+	}
+	headers, err := s.completeCollectionHeaders(ctx, eligible, user, typ, core.RequestedCollectionListOptions(ctx).CountOnly)
+	if err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(headers, func(c core.Collection) bool { return c.ChildCount == 0 }), nil
 }
 
 // IncludesFranchises reports whether the configured listing adds franchises
@@ -132,12 +140,16 @@ func (s *Service) visitOwned(ctx context.Context, user *core.User, typ core.Medi
 }
 
 func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType) ([]core.Collection, error) {
+	return s.completeCollectionHeaders(ctx, rows, user, typ, true)
+}
+
+func (s *Service) completeCollectionHeaders(ctx context.Context, rows []*specRow, user *core.User, typ core.MediaType, allowHeads bool) ([]core.Collection, error) {
 	var coldIDs []int64
 	var remaining []*specRow
 	var remainingIndexes []int
-	cold := s.idx.current() == nil && s.plainMemberViewer(user)
+	useHeads := allowHeads && (core.PublishedCollectionReads(ctx) || s.idx.current() == nil) && s.plainMemberViewer(user)
 	for i, row := range rows {
-		if cold && s.plainPersistedMembers(row) {
+		if useHeads && s.plainPersistedMembers(row) {
 			coldIDs = append(coldIDs, row.id)
 		} else {
 			remaining = append(remaining, row)
@@ -154,7 +166,14 @@ func (s *Service) collectionHeaders(ctx context.Context, rows []*specRow, user *
 		served[i] = heads[row.id].Keys
 	}
 	if len(remaining) > 0 {
-		batch, members, err := s.servedMembersBatch(ctx, remaining, user)
+		var sections []core.MediaType
+		if typ != "" {
+			sections = make([]core.MediaType, len(remaining))
+			for i := range sections {
+				sections[i] = typ
+			}
+		}
+		batch, members, err := s.servedSectionMembersBatch(ctx, remaining, user, sections)
 		if err != nil {
 			return nil, err
 		}
@@ -242,10 +261,22 @@ func (s *Service) plainMemberViewer(user *core.User) bool {
 // servedMembersBatch shares catalogue and watch-state reads across a batch
 // while applying each collection's own rules and ordering.
 func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user *core.User) ([][]core.RatingKey, []*memberSet, error) {
+	return s.servedSectionMembersBatch(ctx, rows, user, nil)
+}
+
+// servedSectionMembersBatch is servedMembersBatch for callers that keep only
+// one section of each row's served members: sections[i], when set, is the
+// type the caller passes row i's members through sectionKeysFor. A mixed
+// collection seen from the Movies or TV tab drops its other members before
+// their titles are hydrated, so a Shows listing never reads the plugin items
+// or movies it would discard. The served keys are the same as sectioning
+// afterwards; sectionFirst says when that holds.
+func (s *Service) servedSectionMembersBatch(ctx context.Context, rows []*specRow, user *core.User, sections []core.MediaType) ([][]core.RatingKey, []*memberSet, error) {
 	if err := s.preloadMembers(ctx, rows); err != nil {
 		return nil, nil, err
 	}
 	members := make([]*memberSet, len(rows))
+	serving := make([]*memberSet, len(rows))
 	served := make([][]core.RatingKey, len(rows))
 	dynamic := make([]bool, len(rows))
 	var all [2][]core.RatingKey
@@ -260,11 +291,29 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 			served[i], members[i], dynamic[i] = keys, ms, true
 			continue
 		}
-		ms, err := s.membersFor(ctx, row, true)
+		first := i < len(sections) && sectionFirst(row.spec, sections[i])
+		var ms *memberSet
+		var err error
+		if first {
+			// Only plugin members carry item tokens, and a Movies or TV
+			// section keeps none of them: resolving the tokens would read
+			// every plugin member only to discard it.
+			ms, err = s.membersForRaw(ctx, row, true)
+		} else {
+			ms, err = s.membersFor(ctx, row, true)
+		}
+		if errors.Is(err, errNotBuilt) {
+			dynamic[i] = true // There is no published membership to include yet.
+			continue
+		}
 		if err != nil {
 			return nil, nil, fmt.Errorf("collections: complete list: %w", err)
 		}
 		members[i] = ms
+		if first {
+			ms = ms.servingOnly(sectionKeys(ms.keys, sections[i]))
+		}
+		serving[i] = ms
 		if includesFuture(row.spec) {
 			groups[i] = 1
 		}
@@ -293,7 +342,13 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 	state := s.stateDep()
 	if user != nil && state != nil {
 		seen := make(map[core.RatingKey]bool)
-		for _, ms := range members {
+		for i, ms := range members {
+			if serving[i] != nil {
+				ms = serving[i]
+			}
+			if ms == nil {
+				continue
+			}
 			pr := ms.personalRules()
 			if len(pr.include)+len(pr.exclude) == 0 {
 				continue
@@ -315,19 +370,40 @@ func (s *Service) servedMembersBatch(ctx context.Context, rows []*specRow, user 
 		}
 	}
 	for i, row := range rows {
-		if dynamic[i] || len(members[i].keys) == 0 {
+		if dynamic[i] || len(serving[i].keys) == 0 {
 			continue
 		}
 		if statusErr != nil {
-			pr := members[i].personalRules()
+			pr := serving[i].personalRules()
 			if len(pr.include)+len(pr.exclude) > 0 {
 				continue
 			}
 		}
-		keys := s.serveMembersWithStatuses(ctx, row, user, members[i], snapshots[groups[i]], statuses, true)
+		keys := s.serveMembersWithStatuses(ctx, row, user, serving[i], snapshots[groups[i]], statuses, true)
 		served[i] = keys
 	}
 	return served, members, nil
+}
+
+// sectionFirst reports whether serving a mixed collection's section members
+// gives the same keys as serving every member and sectioning the result.
+// Release, visibility and personal-rule filters judge each member alone, so
+// they commute with the section; a member limit, a rotation window and the
+// personal taste order all depend on the members around a key, so those
+// collections are still served whole.
+func sectionFirst(sp core.CollectionSpec, section core.MediaType) bool {
+	return sp.MediaType == MediaMixed && (section == core.TypeMovie || section == core.TypeShow) &&
+		sp.Limit <= 0 && sp.Sort != "personal" && !rotatingCollection(sp)
+}
+
+// servingOnly is ms restricted to keys for one serve. It shares the build's
+// identity and rules but never enters the member cache.
+func (ms *memberSet) servingOnly(keys []core.RatingKey) *memberSet {
+	if len(keys) == len(ms.keys) {
+		return ms
+	}
+	return &memberSet{keys: keys, personal: ms.personal, personalX: ms.personalX, unshared: ms.unshared, spec: ms.spec,
+		builtAt: ms.builtAt, changedAt: ms.changedAt, hash: ms.hash, loadedAt: ms.loadedAt, partialBuild: ms.partialBuild}
 }
 
 // preloadMembers fills cold persisted membership in one batch. Live and
@@ -375,17 +451,25 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return rows[i].builtin && !rows[j].builtin })
 	out := make([]core.Collection, 0)
-	for _, row := range rows {
-		if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
-			continue
-		}
-		keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+	if accept == nil {
+		out, err = s.completeOwnedHeaders(ctx, rows, user, typ)
 		if err != nil {
-			return nil, fmt.Errorf("collections: complete list: %w", err)
+			return nil, err
 		}
-		if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
-			c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
-			if accept != nil {
+	} else {
+		for _, row := range rows {
+			if !visible(row, user) || !row.spec.BrowseInApps || !typeMatches(row.spec, typ) {
+				continue
+			}
+			keys, ms, err := s.serveWithMembers(ctx, row, user, true)
+			if errors.Is(err, errNotBuilt) {
+				continue
+			}
+			if err != nil {
+				return nil, fmt.Errorf("collections: complete list: %w", err)
+			}
+			if len(keys) > 0 && (row.spec.MediaType != MediaMixed || typ == "" || len(s.sectionKeysFor(ctx, keys, typ)) > 0) {
+				c := s.collectionFor(ctx, row.withMembership(ms), user, typ, keys)
 				yes, e := accept(c)
 				if e != nil {
 					return nil, e
@@ -393,8 +477,6 @@ func (s *Service) listCompleteUntil(ctx context.Context, user *core.User, typ co
 				if yes {
 					return []core.Collection{c}, nil
 				}
-			} else {
-				out = append(out, c)
 			}
 		}
 	}

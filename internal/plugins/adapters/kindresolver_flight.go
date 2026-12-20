@@ -99,7 +99,7 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 		}
 		rctx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
 		var queryLog *core.SearchLog
-		if r.recordsKindTrace(ctx) {
+		if !priorityProbe && r.recordsKindTrace(ctx) {
 			rctx, queryLog = core.WithSearchLog(rctx)
 		}
 		rctx, state := withResolveSearchState(rctx)
@@ -155,12 +155,16 @@ func (r *KindResolver) resolveSourcesFlight(ctx context.Context, rec pluginitems
 			// A mixed reply includes a request-bound fallback. Resolve again on
 			// the next play so a completed job can supply its prepared source.
 			if !priorityProbe && callCap == 0 && len(hostRefused) == 0 && fl.result.pendingFallback == nil && (source == "" || play) && fl.err == nil && len(fl.result.sources) > 0 && rctx.Err() == nil && !state.answeredPartial() {
-				r.storeCandidates(fk, fl.result.sources)
 				if source == "" && len(exclude) == 0 && r.items != nil {
-					_ = r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources,
+					err := r.items.SavePartCandidates(rctx, item.Ref, partIdx, fl.result.sources,
 						func(saved, cand core.PlayableSource) bool {
 							return playableSourceRelease(saved, item.Title).ID == playableSourceRelease(cand, item.Title).ID
-						})
+						}, candidateParts(item, partIdx, fl.result.sources)...)
+					if err == nil {
+						r.storeCandidates(fk, fl.result.sources)
+					}
+				} else {
+					r.storeBoundCandidates(rctx, item, partIdx, fk, fl.result.sources)
 				}
 			}
 		}()

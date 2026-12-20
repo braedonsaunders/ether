@@ -3,6 +3,7 @@ package localmedia
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -13,9 +14,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/localmedia/scan"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // multiFileSource is a core.MediaSource over several files read as
@@ -30,9 +33,10 @@ type multiFileSource struct {
 	name      string
 	releaseID string
 
-	mu     sync.Mutex
-	failed bool
-	onFail func()
+	mu               sync.Mutex
+	failed           bool
+	onFail           func()
+	startupRootCheck func(context.Context) error
 }
 
 var (
@@ -207,7 +211,49 @@ func (s *Service) openSource(ctx context.Context, fileID int64, guid, releaseID 
 	if f.Kind == KindStrm || f.Unreadable || f.MatchState == StateIgnored {
 		return nil, core.ErrNotAvailable
 	}
-	hook := s.failHook(root, fileID)
+	if root.Network {
+		return s.openPlaybackFiles(ctx, full, root, f, stack, releaseID)
+	}
+	checkRoot := func(ctx context.Context) error {
+		checkCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+		defer cancel()
+		current, err := s.GetRoot(checkCtx, root.ID)
+		if errors.Is(err, ErrNotFound) || err == nil && (!current.Online || current.generation != root.generation) {
+			return ErrRootOffline
+		}
+		return nil
+	}
+	return core.RunLocalStartupIO(ctx, func() error { return checkRoot(ctx) }, func(src core.MediaSource) {
+		_ = src.Close()
+	}, func() (core.MediaSource, error) {
+		src, err := s.openPlaybackFiles(ctx, full, root, f, stack, releaseID)
+		switch src := src.(type) {
+		case *multiFileSource:
+			if src != nil {
+				src.startupRootCheck = checkRoot
+			}
+		case *singleFileSource:
+			src.startupRootCheck = checkRoot
+		}
+		return src, err
+	})
+}
+
+func (s *multiFileSource) ReadLocalStartup(ctx context.Context) error {
+	if s.startupRootCheck == nil {
+		return nil
+	}
+	_, err := core.RunLocalStartupIO(ctx, func() error { return s.startupRootCheck(ctx) }, nil, func() (struct{}, error) {
+		return struct{}{}, core.ReadLocalStartupByte(s)
+	})
+	if errors.Is(err, ErrRootOffline) {
+		return core.ErrLocalRootOffline
+	}
+	return err
+}
+
+func (s *Service) openPlaybackFiles(ctx context.Context, full string, root Root, f File, stack stackManifest, releaseID string) (core.MediaSource, error) {
+	hook := s.failHook(root, f.ID)
 	open := s.fileOpener(ctx, root)
 	if len(stack.members) > 0 {
 		return stack.open(root.Path, path.Base(f.RelPath), releaseID, hook, open)
@@ -322,26 +368,65 @@ func ParseSidecarRef(ref string) (fileID int64, id int, ok bool) {
 // subtitle streams (spec item 7), with language and forced/SDH
 // flags, in the same shape provider sidecars take.
 func (s *Service) SidecarStreams(ctx context.Context, fileID int64) ([]core.StreamInfo, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT sc.relpath, sc.language, sc.forced, sc.sdh, sc.is_default, i.sidecar_id
+	if page, ok := ctx.Value(releasePageKey{}).(releasePage); ok && page.service == s {
+		if tracks, found := page.sidecars[fileID]; found {
+			return tracks, page.sidecarErr
+		}
+	}
+	out := make(map[int64][]core.StreamInfo, 1)
+	err := s.readSidecarStreams(ctx, []int64{fileID}, out)
+	return out[fileID], err
+}
+
+// SidecarStreamsMany reads the stored tracks for a set of selected files.
+func (s *Service) SidecarStreamsMany(ctx context.Context, fileIDs []int64) (map[int64][]core.StreamInfo, error) {
+	out := make(map[int64][]core.StreamInfo, len(fileIDs))
+	var missing []int64
+	page, havePage := ctx.Value(releasePageKey{}).(releasePage)
+	for _, id := range fileIDs {
+		if _, known := out[id]; known {
+			continue
+		}
+		out[id] = nil
+		if tracks, found := page.sidecars[id]; havePage && page.service == s && found && page.sidecarErr == nil {
+			out[id] = tracks
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	err := s.readSidecarStreams(ctx, missing, out)
+	return out, err
+}
+
+func (s *Service) readSidecarStreams(ctx context.Context, ids []int64, out map[int64][]core.StreamInfo) error {
+	if len(ids) == 0 {
+		return nil
+	}
+	encoded, _ := json.Marshal(ids)
+	keys := `SELECT value FROM json_each(?)`
+	if store.DialectOf(s.db) == store.Postgres {
+		keys = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT sc.file_id, sc.relpath, sc.language, sc.forced, sc.sdh, sc.is_default, i.sidecar_id
 		FROM local_sidecars sc JOIN local_sidecar_ids i ON i.file_id=sc.file_id AND i.relpath=sc.relpath
-		WHERE sc.file_id=? ORDER BY sc.relpath`, fileID)
+		WHERE sc.file_id IN (`+keys+`) ORDER BY sc.file_id, sc.relpath`, string(encoded))
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
-	var out []core.StreamInfo
 	for rows.Next() {
 		var sc Sidecar
+		var fileID int64
 		var forced, sdh, def, id int
-		if err := rows.Scan(&sc.RelPath, &sc.Language, &forced, &sdh, &def, &id); err != nil {
-			return nil, err
+		if err := rows.Scan(&fileID, &sc.RelPath, &sc.Language, &forced, &sdh, &def, &id); err != nil {
+			return err
 		}
 		sc.Forced, sc.SDH, sc.Default = forced != 0, sdh != 0, def != 0
 		if stream, ok := textSidecarStream(fileID, id, sc); ok {
-			out = append(out, stream)
+			out[fileID] = append(out[fileID], stream)
 		}
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
 
 func textSidecarStream(fileID int64, id int, sc Sidecar) (core.StreamInfo, bool) {
@@ -359,6 +444,7 @@ func textSidecarStream(fileID int64, id int, sc Sidecar) (core.StreamInfo, bool)
 		hi := true
 		st.HearingImpaired = &hi
 	}
+	st.InferSubtitleHearingImpaired()
 	return st, true
 }
 

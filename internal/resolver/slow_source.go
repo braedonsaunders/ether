@@ -198,12 +198,13 @@ type sourceRound struct {
 }
 
 type roundSource struct {
-	name, kind string
-	torrent    bool
-	status     string
-	results    int
-	partial    bool
-	at         time.Time
+	name, kind     string
+	torrent        bool
+	status         string
+	results        int
+	partial        bool
+	nonTorrentOnly bool
+	at             time.Time
 }
 
 // watchSources follows each source's answer in a viewer's Play search. It
@@ -225,16 +226,19 @@ func (p *searchPreparation) watchSources(ctx context.Context, req core.SearchReq
 	round.query = discoveryQueryKind{media: req.Type, profile: p.profile.ComputeSelectionKey(), category: req.Category, categoryKey: req.CategoryKey,
 		anime: req.Anime, daily: req.Daily, pack: req.Type == core.TypeEpisode && req.Episode <= 0,
 		aliasesOnly: req.ReleaseAliasesOnly, usenetOnly: req.UsenetOnly}
+	debridAvailable := !req.UsenetOnly && p.svc.torrentPlaybackAvailable()
 	for _, e := range listed {
 		if e.IndexerID == "" {
 			continue
 		}
 		torrent := e.TorrentSource
 		switch e.Kind {
-		case "torznab", "stremio", "zilean", "addon":
+		case "torznab", "zilean":
 			torrent = true
+		case "stremio", "addon":
+			torrent = debridAvailable && p.svc.addonMayReturnTorrent(round.query, e.IndexerID, round.started)
 		}
-		round.sources[e.IndexerID] = roundSource{name: e.Indexer, kind: e.Kind, torrent: torrent}
+		round.sources[e.IndexerID] = roundSource{name: e.Indexer, kind: e.Kind, torrent: debridAvailable && torrent}
 		if notWaited[e.IndexerID] {
 			round.notWaited[e.IndexerID] = true
 		}
@@ -290,6 +294,7 @@ func (r *sourceRound) observe(st core.IndexerSearchStatus) {
 		return
 	}
 	src.status, src.results, src.at, src.partial = st.Status, st.Results, now, st.SourcePartial
+	src.nonTorrentOnly = st.NonTorrentOnly
 	r.sources[st.IndexerID] = src
 	skipped := st.Status == core.IndexerStatusSkipped
 	if !r.notWaited[st.IndexerID] && !skipped && now.After(r.lastWaited) {
@@ -482,7 +487,7 @@ func (p *searchPreparation) noteSourceAnswers(ctx context.Context, round *source
 		if partial && !found {
 			continue
 		}
-		sample := discoveryAnswer{at: src.at, results: src.results, best: q, hasCandidate: found, partial: partial}
+		sample := discoveryAnswer{at: src.at, results: src.results, best: q, hasCandidate: found, partial: partial, nonTorrentOnly: src.nonTorrentOnly}
 		if !firstUseful.IsZero() {
 			sample.lag = src.at.Sub(firstUseful)
 		}

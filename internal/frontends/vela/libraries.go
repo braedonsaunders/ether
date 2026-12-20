@@ -1,6 +1,7 @@
 package vela
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/url"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
 )
 
@@ -655,6 +657,9 @@ func markLandscapeRows(rows []frontend.Row, view frontend.View) {
 }
 
 func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
+	// Keep the grant record shared by the cursor and artwork checks for the
+	// duration of this page. Each check still validates its own scope.
+	r = r.WithContext(reqmemo.WithPageSnapshot(r.Context()))
 	v, token, err := i.viewer(r)
 	if err != nil {
 		fail(w, err, r)
@@ -751,7 +756,15 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		r = r.WithContext(frontend.WithLibraryJumpRead(r.Context()))
 	}
 	r = r.WithContext(frontend.WithLibraryCardPage(frontend.WithClientCatalogueCount(r.Context())))
-	page, err := i.host.Experience.LibraryItems(frontend.WithPluginLibraryOpen(r.Context()), v, requestDevice(r), id, q)
+	// Read the continuation alongside ordinary catalogue pages. A small
+	// library can have an exact cheap total while a large one does not.
+	// Both should use the same indexed read for the page boundary.
+	readQuery := q
+	inPageLookahead := seekable && c.Offset+q.Limit <= offsetLimit
+	if inPageLookahead {
+		readQuery.Limit++
+	}
+	page, err := i.host.Experience.LibraryItems(frontend.WithPluginLibraryOpen(r.Context()), v, requestDevice(r), id, readQuery)
 	if c.After != 0 && errors.Is(err, frontend.ErrSeekUnavailable) {
 		fail(w, frontend.ErrLiveGuideStale, r)
 		return
@@ -765,7 +778,8 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 		fail(w, err, r)
 		return
 	}
-	if len(page.Items) > q.Limit {
+	hasExtra := len(page.Items) > q.Limit
+	if hasExtra {
 		page.Items = page.Items[:q.Limit]
 	}
 	markLandscapeTitles(page.Items, view)
@@ -799,9 +813,9 @@ func (i *instance) libraryItems(w http.ResponseWriter, r *http.Request) {
 	}
 	if more {
 		exact := page.TotalExact && page.Total >= 0
-		hasMore := exact && nextOffset < page.Total
+		hasMore := hasExtra || (exact && nextOffset < page.Total)
 		deepSeek := !personal && nextOffset > offsetLimit
-		if !exact || (hasMore && deepSeek) {
+		if (!exact && !inPageLookahead) || (hasMore && deepSeek) {
 			// A total can prove there are more items without proving that
 			// the indexed reader can continue from this boundary.
 			nextQuery := q
@@ -893,18 +907,16 @@ func (i *instance) libraryJump(w http.ResponseWriter, r *http.Request) {
 		cache(w, r, empty)
 		return
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
+	id := r.PathValue("id")
+	view, err := i.loadRowLibrary(r, v, id)
+	if errors.Is(err, frontend.ErrNotFound) {
+		problem(w, 404, "not-found", "not_found")
+		return
+	}
 	if err != nil {
 		fail(w, err, r)
 		return
 	}
-	id := r.PathValue("id")
-	idx := slices.IndexFunc(views, func(view frontend.View) bool { return view.ID == id })
-	if idx < 0 {
-		problem(w, 404, "not-found", "not_found")
-		return
-	}
-	view := views[idx]
 	q, _, _, errCode := libraryQuery(r, view, i.offeredLibraryWire(view))
 	if errCode == 404 {
 		problem(w, 404, "not-found", "not_found")
@@ -1121,23 +1133,14 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	views, err := i.host.Experience.Views(r.Context(), v)
-	if err != nil {
-		fail(w, err, r)
+	id := r.PathValue("id")
+	view, err := i.loadRowLibrary(r, v, id)
+	if errors.Is(err, frontend.ErrNotFound) {
+		problem(w, 404, "not-found", "not_found")
 		return
 	}
-	id := r.PathValue("id")
-	var view frontend.View
-	found := false
-	for _, candidate := range views {
-		if candidate.ID == id {
-			view = candidate
-			found = true
-			break
-		}
-	}
-	if !found {
-		problem(w, 404, "not-found", "not_found")
+	if err != nil {
+		fail(w, err, r)
 		return
 	}
 	tabID := strings.TrimSpace(r.URL.Query().Get("tab"))
@@ -1166,6 +1169,12 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		c, err := i.readLiveCursor(r, scope, hashJSON([]any{"library-rows", id, tabID, pageLimit}))
+		if err != nil {
+			fail(w, err, r)
+			return
+		}
+		// Plugin cursors use the complete library publication revision.
+		views, err := i.host.Experience.Views(r.Context(), v)
 		if err != nil {
 			fail(w, err, r)
 			return
@@ -1222,7 +1231,7 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 	if !noCursor(w, r) {
 		return
 	}
-	sub := r.Clone(r.Context())
+	sub := r.Clone(context.WithValue(r.Context(), rowLibraryViewKey{}, view))
 	sub.SetPathValue("id", "")
 	q := url.Values{}
 	q.Set("placement", string(frontend.PlacementLibrary))
@@ -1252,13 +1261,15 @@ func (i *instance) libraryRows(w http.ResponseWriter, r *http.Request) {
 	cache(w, r, object{"items": rows, "continuation": continuation})
 }
 
+func collectionNeedsLogo(c frontend.Collection) bool {
+	return c.Key.IsHomeNetwork() || c.BrandColor != "" || c.LogoIsWordmark
+}
+
 func (i *instance) collectionsWire(r *http.Request, v *frontend.Viewer, token string, cols []frontend.Collection) ([]object, error) {
 	art := map[frontend.RatingKey][]object{}
 	if len(cols) > 0 && i.host.ImageGrants != nil {
 		kinds := []string{frontend.ImagePoster, frontend.ImageBackdrop}
-		if slices.ContainsFunc(cols, func(c frontend.Collection) bool {
-			return c.Key.IsHomeNetwork() || c.BrandColor != "" || c.LogoIsWordmark
-		}) {
+		if slices.ContainsFunc(cols, collectionNeedsLogo) {
 			kinds = append(kinds, frontend.ImageLogo)
 		}
 		if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {

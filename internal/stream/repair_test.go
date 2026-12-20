@@ -429,7 +429,7 @@ func TestRepairedSpanStoredOnce(t *testing.T) {
 		}
 		if !unique[seg] {
 			unique[seg] = true
-			charged += int64(len(seg.data))
+			charged += int64(cap(seg.data))
 		}
 	}
 	used := e.hot.used

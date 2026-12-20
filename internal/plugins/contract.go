@@ -106,6 +106,7 @@ var ReservedCapabilities = map[Capability]bool{
 // add-on. Every Stremio rule (resources, ids, catalogs, extras) is the
 // library's, reached through Stremio().
 type Manifest struct {
+	Adult         bool                  `json:"adult,omitempty"`
 	ID            string                `json:"id"`
 	Version       string                `json:"version"`
 	MinEther      string                `json:"minEther,omitempty"`
@@ -122,7 +123,13 @@ type Manifest struct {
 	Ether         *EtherBlock           `json:"ether,omitempty"`
 	// rolesOff are capabilities the owner switched off on the installed
 	// record (Record.RolesOff); EffectiveEther leaves them out.
-	rolesOff []Capability
+	rolesOff    []Capability
+	sourceScope string
+}
+
+// MarketplaceAdult also recognizes the existing Stremio manifest flag.
+func (m Manifest) MarketplaceAdult() bool {
+	return m.Adult || m.BehaviorHints.Adult
 }
 
 // Stremio is the manifest's Stremio part.
@@ -398,6 +405,8 @@ type PosterBadgeSetMeta struct {
 
 // SourceMeta is mandatory for stream_source.
 type SourceMeta struct {
+	// Scope controls where Ether offers this source. Empty means shared.
+	Scope     string          `json:"scope,omitempty"`
 	Class     string          `json:"class"` // debrid|usenet|indexer|direct
 	Abilities []string        `json:"abilities,omitempty"`
 	Limits    json.RawMessage `json:"limits,omitempty"`
@@ -435,6 +444,8 @@ type FileCoverageResponse struct {
 type SourceSearchMeta struct {
 	Categories []int    `json:"categories"`
 	Lookups    []string `json:"lookups,omitempty"`
+	// Background allows live category searches during unattended work.
+	Background bool `json:"background,omitempty"`
 }
 
 // MaxSourceSearchCategories and MaxSourceSearchLookups bound a declaration.
@@ -1406,10 +1417,11 @@ type SetupStep struct {
 	LinkLabel     string            `json:"linkLabel,omitempty"`
 }
 
-// SetupPairing declares the two plugin routes for a device pairing step.
+// SetupPairing selects an Ether adapter or two distinct plugin-issued routes.
 type SetupPairing struct {
-	Start string `json:"start"` // POST returns a SetupPairingChallenge.
-	Poll  string `json:"poll"`  // POST returns a SetupPairingResult.
+	Adapter string `json:"adapter,omitempty"` // Key of this plugin's frontend adapter with pairingPaths.
+	Start   string `json:"start,omitempty"`   // POST returns a SetupPairingChallenge.
+	Poll    string `json:"poll,omitempty"`    // POST returns a SetupPairingResult.
 }
 
 // Request is one HTTP-shaped call from Ether to a plugin (SPEC §5.1.2).
@@ -1423,6 +1435,8 @@ type Request struct {
 	Query    map[string]string `json:"query,omitempty"`
 	// SearchPurpose is Ether-owned metadata for hosted source searches.
 	SearchPurpose string `json:"-"`
+	// SourceConsumer marks a remote call that needs an authenticated source callback.
+	SourceConsumer bool `json:"-"`
 	// RepeatedQuery holds every value of query keys that appeared more than
 	// once on a frontend adapter request (Subsonic sends id=1&id=2). Hosted
 	// runtimes deliver those keys as arrays; the remote wire keeps Query's
@@ -1989,15 +2003,16 @@ type ClientCaps struct {
 
 // CatalogueArtifact is a resolved version from the signed plugin catalogue (WS12).
 type CatalogueArtifact struct {
-	MinEther     string
-	ID           string
-	Version      string
-	URL          string
-	SHA256       string
-	Icon         string
-	Kind         Kind
-	Permissions  Permissions
-	Capabilities []Capability
+	MarketplaceID string
+	MinEther      string
+	ID            string
+	Version       string
+	URL           string
+	SHA256        string
+	Icon          string
+	Kind          Kind
+	Permissions   Permissions
+	Capabilities  []Capability
 }
 
 // Catalogue is the signed catalogue hook used by the owner API, install

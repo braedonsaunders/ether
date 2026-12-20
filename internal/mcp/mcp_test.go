@@ -65,6 +65,8 @@ func (s *stubServices) LookupRelease(id string) (core.Release, bool) {
 	}
 	return core.Release{}, false
 }
+
+func (s *stubServices) PinnableRelease(id string) (core.Release, bool) { return s.LookupRelease(id) }
 func (s *stubServices) Block(ctx context.Context, req resolver.BlockRequest, reason string) (resolver.BlockEntry, error) {
 	s.blocked = append(s.blocked, req.ReleaseID)
 	return resolver.BlockEntry{ReleaseID: req.ReleaseID, Reason: reason}, nil
@@ -351,8 +353,8 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 
 	_, resListBody := postRPC(t, h, "tok-read", "resources/list", nil)
 	resources := resListBody["result"].(map[string]any)["resources"].([]any)
-	if len(resources) != 5 {
-		t.Fatalf("expected 5 static resources, got %d", len(resources))
+	if len(resources) != 6 {
+		t.Fatalf("expected 6 static resources, got %d", len(resources))
 	}
 
 	_, schemaReadBody := postRPC(t, h, "tok-read", "resources/read", map[string]any{"uri": "ether://schemas/plugin-manifest"})
@@ -421,6 +423,18 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 	})
 	if explainReadBody["error"] != nil {
 		t.Fatalf("quality_explain failed for read token: %v", explainReadBody)
+	}
+
+	_, invalidRead := postRPC(t, h, "tok-read", "tools/call", map[string]any{
+		"name":      "title_details",
+		"arguments": map[string]any{},
+	})
+	invalidResult, _ := invalidRead["result"].(map[string]any)
+	if invalidResult["isError"] != true {
+		t.Fatalf("expected missing title key to fail: %v", invalidRead)
+	}
+	if len(audits) != 0 {
+		t.Fatalf("read and denied calls created audit events: %+v", audits)
 	}
 
 	// 5. Full scope sees every read tool plus the write tools; calling a write
@@ -501,7 +515,13 @@ func TestMCPBoundaryAuthResourcesAndScopes(t *testing.T) {
 		t.Fatalf("expected pending_approval, got %v", secStructured)
 	}
 
-	if len(audits) == 0 {
-		t.Fatal("expected audit events to be recorded")
+	wantAudits := []string{"release_blocklist", "quality_rule_add", "collection_favorite_set", "source_add_stremio"}
+	if len(audits) != len(wantAudits) {
+		t.Fatalf("expected one audit event per write proposal: %+v", audits)
+	}
+	for i, want := range wantAudits {
+		if audits[i].Tool != want || audits[i].Status != "proposal" {
+			t.Fatalf("audit %d = %+v, want proposal for %s", i, audits[i], want)
+		}
 	}
 }

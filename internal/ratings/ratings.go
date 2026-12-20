@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/egress"
@@ -29,6 +30,8 @@ import (
 const Redacted = "[configured]"
 
 func init() {
+	store.Register("ratings", 2, "")
+	store.RegisterDialect("ratings", 2, store.Postgres, store.PostgresCacheInvalidationSQL("ratings_settings", "invalidate:ratings-settings"))
 	store.Register("ratings", 1, `CREATE TABLE ratings_settings(id INTEGER PRIMARY KEY CHECK(id=1),value TEXT NOT NULL);CREATE TABLE ratings_cache(item_key INTEGER NOT NULL,provider TEXT NOT NULL,value TEXT NOT NULL,updated INTEGER NOT NULL,PRIMARY KEY(item_key,provider));`)
 }
 
@@ -66,8 +69,9 @@ type Options struct {
 }
 
 type Service struct {
-	db *sql.DB
-	o  Options
+	settingsCache *clusterbus.Snapshot[Settings]
+	db            *sql.DB
+	o             Options
 
 	flights flight.Group[refreshKey, lookupResult]
 	// Publication serializes cache and catalogue writes with settings saves.
@@ -105,25 +109,48 @@ func New(db *sql.DB, o Options) *Service {
 		active: make(map[core.RatingKey]*refreshState), cooldown: make(map[string]*ProviderError),
 	}
 }
+
+// CacheSettings enables process-wide settings reads for the running service.
+func (s *Service) CacheSettings(bus clusterbus.Bus) func() {
+	var ttl time.Duration
+	if store.DialectOf(s.db) == store.Postgres {
+		ttl = 5 * time.Second
+	}
+	s.settingsCache = clusterbus.NewSnapshot[Settings](bus, "ratings-settings", ttl)
+	return s.settingsCache.Close
+}
+
 func (s *Service) settings(ctx context.Context) (Settings, error) {
 	if snap, ok := ctx.Value(settingsSnapshotKey{s}).(settingsSnapshot); ok {
 		return snap.value, snap.err
 	}
-	return readSettings(ctx, s.db, s.o.Sealer)
+	if s.settingsCache == nil {
+		return readSettings(ctx, s.db, s.o.Sealer)
+	}
+	return s.settingsCache.Read(ctx, func() (Settings, error) {
+		row, err := loadSettings(ctx, s.db)
+		return decodeSettings(row, err, s.o.Sealer)
+	})
+}
+
+func loadSettings(ctx context.Context, db *sql.DB) (storedSettings, error) {
+	var raw string
+	err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedSettings{}, nil
+	}
+	return storedSettings{raw: raw, ok: err == nil}, err
 }
 
 func readSettings(ctx context.Context, db *sql.DB, sealer config.FieldSealer) (Settings, error) {
-	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", Missing: "tmdb", CacheHours: 168}
-	// Rendering a list asks for the settings once per item; read the row
-	// once per request.
-	row, e := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
-		var raw string
-		err := db.QueryRowContext(ctx, `SELECT value FROM ratings_settings WHERE id=1`).Scan(&raw)
-		if errors.Is(err, sql.ErrNoRows) {
-			return storedSettings{}, nil
-		}
-		return storedSettings{raw: raw, ok: err == nil}, err
+	row, err := reqmemo.Do(ctx, fmt.Sprintf("ratings:settings:%p", db), func() (storedSettings, error) {
+		return loadSettings(ctx, db)
 	})
+	return decodeSettings(row, err, sealer)
+}
+
+func decodeSettings(row storedSettings, e error, sealer config.FieldSealer) (Settings, error) {
+	v := Settings{Provider: "omdb", Critic: "tomatoes", Audience: "imdb", Missing: "tmdb", CacheHours: 168}
 	if e != nil {
 		return v, e
 	}
@@ -216,6 +243,9 @@ func (s *Service) MigrateSecrets(ctx context.Context) (int, error) {
 		return 0, e
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 && s.settingsCache != nil {
+		s.settingsCache.Changed()
+	}
 	return int(n), nil
 }
 func (s *Service) Settings(ctx context.Context) (Settings, error) {
@@ -314,6 +344,10 @@ func (s *Service) SaveSettings(ctx context.Context, v Settings) error {
 		clear(s.cooldown)
 		clear(s.retryAt)
 		s.qmu.Unlock()
+		reqmemo.Forget(ctx, fmt.Sprintf("ratings:settings:%p", s.db))
+		if s.settingsCache != nil {
+			s.settingsCache.Changed()
+		}
 	}
 	return e
 }
@@ -332,9 +366,9 @@ func (s *Service) Cached(ctx context.Context, t *core.Title) ([]Badge, error) {
 		return nil, e
 	}
 	if snap, ok := ctx.Value(pageSnapshotKey{s}).(pageSnapshot); ok && snap.provider == cacheProvider(cfg) {
-		if source, checked := snap.checked[t.Key]; checked && source == sourceOf(t) {
-			if bs, hit := snap.badges[t.Key]; hit {
-				return append([]Badge{}, bs...), nil
+		if row, checked := snap.rows[t.Key]; checked {
+			if row.fresh(cfg, sourceOf(t), s.o.Now()) {
+				return append([]Badge{}, row.entry.Badges...), nil
 			}
 			return nil, nil
 		}
@@ -368,43 +402,41 @@ func (s *Service) CachedMany(ctx context.Context, titles []core.Title) (map[core
 		}
 		seen[title.Key] = sourceOf(&title)
 	}
+	rows, err := s.readCachePage(ctx, keys, cacheProvider(cfg))
+	if err != nil {
+		return nil, err
+	}
 	now := s.o.Now()
-	if len(keys) > 0 {
-		numeric := make([]int64, len(keys))
-		for n, k := range keys {
-			numeric[n] = int64(k)
-		}
-		data, err := json.Marshal(numeric)
-		if err != nil {
-			return nil, err
-		}
-		source := "SELECT value FROM json_each(?)"
-		if store.DialectOf(s.db) == store.Postgres {
-			source = "SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))"
-		}
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), `SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, cacheProvider(cfg), string(data))
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var key, updated int64
-			var raw string
-			if err = rows.Scan(&key, &raw, &updated); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			row := decodeCache(raw, updated)
-			if row.fresh(cfg, seen[core.RatingKey(key)], now) {
-				out[core.RatingKey(key)] = row.entry.Badges
-			}
-		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
+	for key, row := range rows {
+		if row.fresh(cfg, seen[key], now) {
+			out[key] = row.entry.Badges
 		}
 	}
 	return out, nil
+}
+
+func (s *Service) readCachePage(ctx context.Context, keys []core.RatingKey, provider string) (map[core.RatingKey]cacheRow, error) {
+	out := make(map[core.RatingKey]cacheRow, len(keys))
+	if s.db == nil || len(keys) == 0 {
+		return out, nil
+	}
+	source, arg := store.IntegerKeyRows(store.DialectOf(s.db), keys)
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db),
+		`SELECT item_key,value,updated FROM ratings_cache WHERE provider=? AND item_key IN (`+source+`)`, provider, arg)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var updated int64
+		var raw string
+		if err := rows.Scan(&key, &raw, &updated); err != nil {
+			return nil, err
+		}
+		out[key] = decodeCache(raw, updated)
+	}
+	return out, rows.Err()
 }
 
 // parseOMDb returns the badges and OMDb's "Rated" (IMDb's US certificate;

@@ -533,7 +533,7 @@ func logQuery(snap finishSnap) LogQuery {
 		Until:           snap.finished,
 		DeviceKey:       snap.deviceKey,
 		MaxLines:        maxLogLines,
-		IncludeWarnings: true,
+		IncludeWarnings: len(snap.clientJSON) == 0,
 		WarningFrom:     snap.started,
 	}
 	seenS := map[string]struct{}{}

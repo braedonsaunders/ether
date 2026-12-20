@@ -102,13 +102,13 @@ func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, ke
 }
 
 func (m *Manager) reportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error, requested time.Time) {
-	if m.deps.Events == nil || user == nil || !events.ReportablePlaybackFailure(ctx, caps, err) {
+	if m.deps.Events == nil || (user == nil && !errors.Is(err, core.ErrPlexSignInRejected)) || !events.ReportablePlaybackFailure(ctx, caps, err) {
 		return
 	}
 	if core.ClientConversionDisabled(ctx) {
 		err = frontend.ReportClientConversionRefusal(err, m.videoTranscodingOff())
 	}
-	if title == nil && key != 0 {
+	if user != nil && title == nil && key != 0 {
 		if lookup, ok := m.deps.Catalog.(core.StoredTitleLookup); ok {
 			title, _ = lookup.StoredTitle(ctx, key)
 		}

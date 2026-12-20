@@ -21,7 +21,7 @@ import {
   ShieldCheck,
   Store,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Artwork } from "../../components/Artwork";
 import { Drawer } from "../../components/Drawer";
 import { ToolbarMultiPicker } from "../../components/ToolbarPicker";
@@ -33,6 +33,7 @@ import { applyPluginUpdate } from "./applyPluginUpdate";
 import { confirmLibraryRebuild } from "./rebuildLibrary";
 import { invalidateRegistry } from "../../lib/extend";
 import { useStreamEvent } from "../../lib/stream";
+import { MarketplaceControls } from "./MarketplaceControls";
 import { PermissionSheet, RuntimeLimitsCard } from "./PermissionSheet";
 import { safeHref } from "../../viewspec/cells";
 import {
@@ -78,6 +79,7 @@ export function CatalogueTab({
   onBrowseDirectories?: () => void;
 }) {
   const { locale } = useLocale();
+  const loadSequence = useRef(0);
   const [entries, setEntries] = useState<CatalogueEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [configured, setConfigured] = useState(true);
@@ -102,9 +104,10 @@ export function CatalogueTab({
 
   const loadCatalogue = useCallback(async (quiet = false, signal?: AbortSignal) => {
     if (!quiet) setLoading(true);
+    const sequence = ++loadSequence.current;
     try {
       const res = await apiFetch<CatalogueResponse>("/plugins/catalogue", { signal });
-      if (signal?.aborted) return;
+      if (signal?.aborted || sequence !== loadSequence.current) return;
       const list = Array.isArray(res?.entries) ? res.entries : [];
       const isConfigured = res?.configured !== false;
       const failedInitialFetch =
@@ -112,15 +115,19 @@ export function CatalogueTab({
       setEntries(list);
       setConfigured(isConfigured);
       setFetchFailed(failedInitialFetch);
-      setSelected((prev) => (prev ? (list.find((e) => e.id === prev.id) ?? prev) : null));
+      setSelected((prev) =>
+        prev
+          ? (list.find((e) => e.id === prev.id && e.marketplaceId === prev.marketplaceId) ?? null)
+          : null,
+      );
       return res;
     } catch {
-      if (signal?.aborted || quiet) return;
+      if (signal?.aborted || sequence !== loadSequence.current || quiet) return;
       setEntries([]);
       setConfigured(true);
       setFetchFailed(true);
     } finally {
-      if (!quiet && !signal?.aborted) setLoading(false);
+      if (!signal?.aborted && sequence === loadSequence.current) setLoading(false);
     }
   }, []);
 
@@ -138,9 +145,10 @@ export function CatalogueTab({
         return;
       try {
         await apiFetch("/plugins/catalogue/refresh?ifStale=1", { method: "POST", signal });
-        if (!signal.aborted) await loadCatalogue(true, signal);
       } catch {
-        // Keep the cached cards. The owner can still retry with Refresh.
+        // Other marketplaces may still have refreshed successfully.
+      } finally {
+        if (!signal.aborted) await loadCatalogue(true, signal);
       }
     })();
     return () => controller.abort();
@@ -161,6 +169,7 @@ export function CatalogueTab({
       await loadCatalogue(true);
     } catch (e) {
       setRefreshErr(errorMessage(e));
+      await loadCatalogue(true);
     } finally {
       setRefreshing(false);
     }
@@ -197,7 +206,11 @@ export function CatalogueTab({
     if (selected && !selected.installed) {
       apiFetch<InstallPreview>("/plugins/install/preview", {
         method: "POST",
-        body: JSON.stringify({ kind: "catalogue", id: selected.id }),
+        body: JSON.stringify({
+          kind: "catalogue",
+          id: selected.id,
+          marketplaceId: selected.marketplaceId,
+        }),
       })
         .then((result) => {
           if (active) setPreview(result);
@@ -237,6 +250,7 @@ export function CatalogueTab({
         body: JSON.stringify({
           kind: "catalogue",
           id: selected.id,
+          marketplaceId: selected.marketplaceId,
           reviewFingerprint: preview.reviewFingerprint,
           replaceLibraries: rebuildConfirmation ? true : undefined,
           rebuildConfirmation,
@@ -304,6 +318,15 @@ export function CatalogueTab({
 
   const headerActions = (
     <>
+      <MarketplaceControls
+        onChanged={(showAdultContent) => {
+          if (!showAdultContent) {
+            setEntries((current) => current.filter((entry) => !entry.adult));
+            setSelected((current) => (current?.adult ? null : current));
+          }
+          void loadCatalogue(true);
+        }}
+      />
       <a
         href={SUBMIT_PLUGIN_URL}
         target="_blank"
@@ -537,6 +560,7 @@ export function CatalogueTab({
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2.5 text-[11px] text-fg-subtle">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <Badge>{kindLabel(entry.kind)}</Badge>
+                    {entry.marketplaceName ? <Badge>{entry.marketplaceName}</Badge> : null}
                     {entry.category && categoryLabel(entry.category) !== kindLabel(entry.kind) ? (
                       <Badge>{categoryLabel(entry.category)}</Badge>
                     ) : null}
@@ -623,6 +647,7 @@ export function CatalogueTab({
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
                   <h3 className="text-base font-semibold text-fg">{selected.name}</h3>
+                  {selected.marketplaceName ? <Badge>{selected.marketplaceName}</Badge> : null}
                   <Badge variant="success">
                     <ShieldCheck size={11} aria-hidden /> {t("Reviewed")}
                   </Badge>

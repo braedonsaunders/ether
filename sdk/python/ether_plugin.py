@@ -104,6 +104,12 @@ class SetupPairing(TypedDict):
     poll: str
 
 
+class AdapterSetupPairing(TypedDict):
+    """Key of this plugin's frontend adapter with pairingPaths."""
+
+    adapter: str
+
+
 class SetupStep(_SetupStepRequired, total=False):
     label: str
     hint: str
@@ -122,7 +128,7 @@ class SetupStep(_SetupStepRequired, total=False):
     optional: bool
     grant: Literal["folders"]
     appToken: str
-    pairing: SetupPairing
+    pairing: Union[SetupPairing, AdapterSetupPairing]
     link: str
     linkLabel: str
 

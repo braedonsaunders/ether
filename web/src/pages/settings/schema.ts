@@ -1061,7 +1061,7 @@ export const DEBRID: FieldGroup[] = localized(() => [
         kind: "bytes",
         unit: "MiB",
         help: t(
-          "Requests start at 512 KiB for a fast first byte and grow up to this size; at most 64 MiB. At 0, requests are up to 8 MiB, except that on a host that is slow to start, read-ahead and a seek may ask for up to 64 MiB in one request.",
+          "Leave at 0 to let Ether choose. When playback is smooth, Ether can ask for 8, 16, 32, then 64 MiB at a time. Downloads and background work can use up to 128 MiB at a time. Ether spaces out TorBox requests to the same server. Set a value above 0, up to 64 MiB, to limit how much Ether asks for in each request.",
         ),
       },
       {

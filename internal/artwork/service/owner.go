@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/store"
 	_ "golang.org/x/image/webp"
 )
 
@@ -64,7 +66,15 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 		t   *core.Title
 		err error
 	)
-	if a.isPersonalKey(req.Item) {
+	if req.Item.IsPluginKey() {
+		if a.PluginItem == nil {
+			return core.ErrNotFound
+		}
+		t, _, err = a.PluginItem(ctx, req.Viewer, req.Device, req.Item)
+		if err != nil || t == nil || t.Key != req.Item {
+			return core.ErrNotFound
+		}
+	} else if a.isPersonalKey(req.Item) {
 		t, err = a.PersonalItem(ctx, req.Viewer, req.Device, req.Item)
 		if err != nil || t == nil {
 			return core.ErrNotFound
@@ -87,6 +97,11 @@ func (a Source) upload(ctx context.Context, req frontend.ArtworkRequest, kind st
 			return err
 		}
 		defer tx.Rollback()
+		if (t.Type == core.TypeSeason || t.Type == core.TypeEpisode) && store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+			if _, err := store.LockCatalogueShows(ctx, tx, nil, []int64{int64(req.Item)}); err != nil {
+				return err
+			}
+		}
 		bits := map[string]int{frontend.ImagePoster: core.ManualPoster, frontend.ImageBackdrop: core.ManualBackdrop, frontend.ImageLogo: core.ManualLogo, frontend.ImageStill: core.ManualStill}
 		res, err := tx.ExecContext(ctx, `UPDATE catalog_titles SET manual_artwork=manual_artwork | ? WHERE key=? AND (manual_type<>'' OR type='episode' AND ?='still')`, bits[kind], req.Item, kind)
 		if err != nil {
@@ -299,7 +314,7 @@ func (a Source) OwnerArtwork(ctx context.Context, req frontend.ArtworkRequest, k
 			return nil, "", core.ErrNotFound
 		}
 	}
-	if err != nil || t == nil || t.Key != req.Item || (!personal && !t.IsReleased(a.now())) {
+	if err != nil || t == nil || t.Key != req.Item || (!personal && !t.IsReleased(a.now()) && !frontend.LocalMovieArtworkAllowed(ctx, req.Viewer, req.Item)) {
 		return nil, "", core.ErrNotFound
 	}
 	return a.ReadTitleOwnerArtwork(ctx, t, kind)
@@ -376,10 +391,14 @@ func (a Source) selectedOwnerPath(ctx context.Context, key core.RatingKey, kind 
 
 // OwnerArtworkVersion uses file metadata, never reading image bytes on a list.
 func (a Source) OwnerArtworkVersion(t *core.Title, kind string) string {
+	return a.OwnerArtworkVersionContext(context.Background(), t, kind)
+}
+
+func (a Source) OwnerArtworkVersionContext(ctx context.Context, t *core.Title, kind string) string {
 	if t == nil {
 		return ""
 	}
-	ctx := frontend.WithArtworkTitle(context.Background(), t)
+	ctx = frontend.WithArtworkTitle(ctx, t)
 	stamp := ""
 	if t.ManualArtwork != 0 {
 		stamp = a.manualArtworkStamp(ctx, t.Key, kind)
@@ -464,9 +483,57 @@ func manualArtworkKind(kind string) bool {
 	return kind == frontend.ImagePoster || kind == frontend.ImageBackdrop || kind == frontend.ImageLogo || kind == frontend.ImageStill
 }
 
+type manualArtworkPageKey struct{}
+
+func (a Source) WithOwnerArtworkPage(ctx context.Context, titles []core.Title) context.Context {
+	if a.ManualArtworkDB == nil || a.OwnerEnabled != nil && !a.OwnerEnabled() {
+		return ctx
+	}
+	stamps := make(map[core.RatingKey]map[string]string)
+	var keys []core.RatingKey
+	for _, title := range titles {
+		if title.ManualArtwork != 0 && stamps[title.Key] == nil {
+			keys = append(keys, title.Key)
+			stamps[title.Key] = make(map[string]string)
+		}
+	}
+	if len(keys) == 0 {
+		return ctx
+	}
+	encoded, err := json.Marshal(keys)
+	if err != nil {
+		return ctx
+	}
+	query := `SELECT key,kind,stamp FROM catalog_manual_artwork WHERE key IN (SELECT value FROM json_each(?))`
+	if store.DialectOf(a.ManualArtworkDB) == store.Postgres {
+		query = `SELECT key,kind,stamp FROM catalog_manual_artwork WHERE key IN (SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON)))`
+	}
+	rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, a.ManualArtworkDB), query, string(encoded))
+	if err != nil {
+		return ctx
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		var kind, stamp string
+		if err := rows.Scan(&key, &kind, &stamp); err != nil {
+			return ctx
+		}
+		stamps[key][kind] = stamp
+	}
+	if rows.Err() != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, manualArtworkPageKey{}, stamps)
+}
+
 func (a Source) manualArtworkStamp(ctx context.Context, key core.RatingKey, kind string) string {
 	if a.ManualArtworkDB == nil || !manualArtworkKind(kind) || a.OwnerEnabled != nil && !a.OwnerEnabled() {
 		return ""
+	}
+	page, _ := ctx.Value(manualArtworkPageKey{}).(map[core.RatingKey]map[string]string)
+	if stamps, ok := page[key]; ok {
+		return stamps[kind]
 	}
 	var stamp string
 	_ = a.ManualArtworkDB.QueryRowContext(ctx, `SELECT stamp FROM catalog_manual_artwork WHERE key=? AND kind=?`, key, kind).Scan(&stamp)

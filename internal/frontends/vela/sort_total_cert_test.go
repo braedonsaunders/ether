@@ -88,7 +88,7 @@ func TestVelaLibrarySortTotalAndCertificateCountry(t *testing.T) {
 		}
 	}
 
-	exp := detailColdService(t, experience.ServiceDeps{
+	exp := detailColdService(t, db, experience.ServiceDeps{
 		Browse:       cat.Browse,
 		CountWatched: cat.CountWatched,
 		Get: func(ctx context.Context, _ *core.User, k core.RatingKey) (*core.Title, error) {

@@ -426,6 +426,23 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 		req.Header.Set("X-Plex-Token", "test-owner")
 		w := httptest.NewRecorder()
 		a.Handler().ServeHTTP(w, req)
+		// Initial token acceptance and the receipt recheck before serving
+		// both consult the shared authentication epoch. Keep a fixed one-row budget for
+		// each lookup and preserve the original budget for section work.
+		var epochReads, epochRows int64
+		for _, statement := range stats.Statements() {
+			if statement.SQL == "SELECT epoch FROM auth_plex_epoch WHERE id=1" {
+				epochReads += statement.Count
+				epochRows += statement.Rows
+			}
+		}
+		if epochReads != 2 || epochRows != 2 {
+			t.Fatalf("Plex epoch lookups = %d statements, %d rows, want 2 of each", epochReads, epochRows)
+		}
+		if stats.Writes() != 0 || stats.WriteTransactions() != 0 {
+			t.Fatalf("Plex section GET wrote: %d statements, %d transactions", stats.Writes(), stats.WriteTransactions())
+		}
+		sectionQueries := stats.Queries() - epochReads
 		var body struct {
 			MediaContainer struct {
 				Hub []struct {
@@ -443,10 +460,10 @@ func TestPlexMovieSectionRefreshesAfterRelevantWrites(t *testing.T) {
 				for _, item := range row.Metadata {
 					keys = append(keys, item.RatingKey)
 				}
-				return keys, stats.Queries()
+				return keys, sectionQueries
 			}
 		}
-		return nil, stats.Queries()
+		return nil, sectionQueries
 	}
 	initial, _ := read("")
 	if len(initial) != 4 {

@@ -27,6 +27,13 @@ func backfillCollectionRatingKeys(ctx context.Context, tx *sql.Tx) error {
 }
 
 func init() {
+	// Standard kind items have no catalogue-ID contract. Their allocated
+	// sequence is their stable identity, including for rows already stored.
+	const searchComponent = "pluginitems_search_source_keys"
+	store.RegisterAfter(searchComponent, "pluginitems")
+	store.Register(searchComponent, 1, `CREATE VIEW plugin_search_items AS
+		SELECT i.seq, `+pluginRatingKeySQL("i.seq")+` AS canonical_key FROM plugin_items i;`)
+
 	// Keep the old migration receipt readable for databases and backups made
 	// with the preview branch. Version 71 owns the schema on both engines.
 	const legacyComponent = "pluginitems_rating_key_order"

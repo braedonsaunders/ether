@@ -74,6 +74,7 @@ type payloadStore struct {
 	releaseDone              chan struct{}
 	releaseRunning           bool
 	releaseStop              chan struct{}
+	releaseRetryTimer        func() (<-chan time.Time, func())
 	db                       *sql.DB
 	dir, domain, incarnation string
 	file                     *os.File
@@ -963,15 +964,23 @@ func (p *payloadStore) runReleases() {
 			}
 			continue
 		}
-		timer := time.NewTimer(time.Second)
+		var retry <-chan time.Time
+		var stop func()
+		if p.releaseRetryTimer != nil {
+			retry, stop = p.releaseRetryTimer()
+		} else {
+			timer := time.NewTimer(time.Second)
+			retry, stop = timer.C, func() { timer.Stop() }
+		}
 		select {
 		case <-p.releaseStop:
-			timer.Stop()
+			stop()
 			p.mu.Lock()
 			p.stopReleasesLocked()
 			p.mu.Unlock()
 			return
-		case <-timer.C:
+		case <-retry:
+			stop()
 		}
 	}
 }

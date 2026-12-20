@@ -637,6 +637,19 @@ func (s *Session) PreferAdaptiveOpening(previous core.HLSRung, budgetKbps int) s
 			}
 		}
 	}
+	// Restarting Auto can step down from the active rendition, but a
+	// delivery estimate cannot skip viable intermediate renditions.
+	if s.velaRungSwitch && budgetKbps > 0 && !autoQualityChanged(s.decision.Reason) && previous.Bandwidth > opening.Bandwidth {
+		for _, candidate := range rungs {
+			// The rebuilt ladder has already admitted the codec and range.
+			if candidate.Bandwidth < previous.Bandwidth && candidate.Bandwidth > opening.Bandwidth &&
+				(previous.Width <= 0 || candidate.Width <= previous.Width) &&
+				(previous.Height <= 0 || candidate.Height <= previous.Height) {
+				opening = candidate
+				break
+			}
+		}
+	}
 	s.preferredOpeningRendition = opening.ID
 	if s.runSeq == 0 && s.primedOpeningRendition == "" {
 		// The demand-driven opening remains eligible for the existing
@@ -998,6 +1011,11 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 	}
 	s.mu.Lock()
 	t := s.rungTrack(rungID)
+	if t >= 0 && (s.closed && s.fixedVelaQuality() || !s.allowsFixedVelaTrack(t)) {
+		s.mu.Unlock()
+		s.writeMediaStartError(w, "playlist", t, InitSegment, errStartInterrupted)
+		return
+	}
 	if t < 0 || s.closed || !s.rungWithinAdaptiveCapLocked(t) {
 		s.mu.Unlock()
 		http.NotFound(w, r)
@@ -1021,6 +1039,11 @@ func (s *Session) ServeRungPlaylist(w http.ResponseWriter, r *http.Request, rung
 		}
 	}
 
+	if s.closed && s.fixedVelaQuality() || !s.allowsFixedVelaTrack(t) {
+		s.mu.Unlock()
+		s.writeMediaStartError(w, "playlist", t, InitSegment, errStartInterrupted)
+		return
+	}
 	if s.closed || s.failedRungs[t] {
 		s.mu.Unlock()
 		http.NotFound(w, r)
@@ -1088,7 +1111,33 @@ func dashRepsLadder(info core.MediaInfo, primary core.Decision, rungs []rung) []
 var _ core.HLSLadderSession = (*Session)(nil)
 var _ core.GoodputSession = (*Session)(nil)
 
-// PrepareRung requests the existing ladder's segment; it creates no parallel encoder.
+func (s *Session) fixedVelaQuality() bool {
+	return s.fixedVelaTrack.Load() != 0
+}
+
+func (s *Session) allowsFixedVelaTrack(track int) bool {
+	fixed := s.fixedVelaTrack.Load()
+	return fixed == 0 || fixed == int32(track+1)
+}
+
+// SetFixedVelaRung commits the selection on the existing segment clock.
+func (s *Session) SetFixedVelaRung(id string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.rungTrack(id)
+	if s.closed || t < 0 || s.failedRungs[t] || !s.rungWithinAdaptiveCapLocked(t) {
+		return false
+	}
+	if s.fixedVelaTrack.Load() != int32(t+1) {
+		s.fixedVelaTrack.Store(int32(t + 1))
+		s.wantTrack = t
+		s.fixedVelaMediaStartAt = time.Time{}
+		s.broadcastLocked()
+	}
+	return true
+}
+
+// PrepareRung requests the existing ladder's segment.
 func (s *Session) PrepareRung(ctx context.Context, id string, position time.Duration) error {
 	s.mu.Lock()
 	t := s.rungTrack(id)
@@ -1097,6 +1146,10 @@ func (s *Session) PrepareRung(ctx context.Context, id string, position time.Dura
 		n = s.plan.IndexAt(position - s.base)
 	}
 	videoOff := s.videoTranscodingOff() && t >= 0 && t < len(s.rungs) && s.rungs[t].decision.EncodesVideo(s.info)
+	if t >= 0 && !videoOff && !s.allowsFixedVelaTrack(t) {
+		defer s.mu.Unlock()
+		return s.prepareFixedFallbackLocked(ctx, t, n)
+	}
 	s.mu.Unlock()
 	if t < 0 {
 		return core.ErrNotAvailable

@@ -62,7 +62,6 @@ export function CacheOverview({
     let cause = "";
     if (codes.has("playing")) cause = "playing";
     else if (codes.has("paused")) cause = "paused";
-    else if (pins.includes("playback:live")) cause = "playing";
     else if (pins.includes("playback:inprogress")) cause = "playback:inprogress";
     else if (pins.includes("owner")) cause = "owner";
     else if (pins.includes("preloaded")) cause = "preloaded";
@@ -80,19 +79,25 @@ export function CacheOverview({
           [
             t("On disk"),
             s ? formatBytes(used) : "—",
-            s?.shared
-              ? s.clustered
-                ? tn(
+            !s
+              ? "—"
+              : s.shared
+                ? s.clustered
+                  ? tn(
+                      s.releases.length,
+                      "{count} release in the shared pool",
+                      "{count} releases in the shared pool",
+                    )
+                  : tn(
+                      s.releases.length,
+                      "{count} release on the NAS",
+                      "{count} releases on the NAS",
+                    )
+                : tn(
                     s.releases.length,
-                    "{count} release in the shared pool",
-                    "{count} releases in the shared pool",
-                  )
-                : tn(s.releases.length, "{count} release on the NAS", "{count} releases on the NAS")
-              : tn(
-                  s?.releases.length ?? 0,
-                  "{count} release on this node",
-                  "{count} releases on this node",
-                ),
+                    "{count} release on this node",
+                    "{count} releases on this node",
+                  ),
           ],
           [
             t("Disk hit rate"),
@@ -216,6 +221,16 @@ export function CacheOverview({
               </div>
             </div>
           </div>
+          {s?.posters && (
+            <p className="text-sm text-fg-muted">
+              {tn(
+                s.posters.count,
+                "Posters: {size} · {count} poster",
+                "Posters: {size} · {count} posters",
+                { size: formatBytes(s.posters.bytes) },
+              )}
+            </p>
+          )}
           <MemoryCacheSettings
             memory={s?.memory}
             savedBytes={memoryBytes}

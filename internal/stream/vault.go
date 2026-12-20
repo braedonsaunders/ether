@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"path"
+	"slices"
 
 	"github.com/braedonsaunders/ether/internal/archive"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -187,6 +188,9 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		infos := append([]volInfo(nil), q.info...)
 		flags := append([]bool(nil), q.verified...)
 		q.mu.Unlock()
+		if snapshot == nil {
+			return nil
+		}
 		for i, pf := range q.vols {
 			if seen[pf.idx] {
 				continue
@@ -210,7 +214,11 @@ func (p *plan) vaultLayout(ctx context.Context, cacheID string) *vault.Layout {
 		m := vault.Member{Name: name, Size: q.size, Stored: true}
 		var prefix [256]byte
 		want := int(min(q.size, int64(len(prefix))))
-		if n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo); err == nil && n == want {
+		n, err := readPlan(ctx, b.e, b.rel, q, prefix[:want], 0, b.prio, b.fo)
+		if err != nil {
+			return nil
+		}
+		if n == want {
 			m.PrefixHash = fmt.Sprintf("%x", sha256.Sum256(prefix[:n]))
 		}
 		_, episodes := releaseparse.ParseEpisodeMember(name)
@@ -347,6 +355,11 @@ func (b *builder) restore(ctx context.Context, l *vault.Layout) (*plan, error) {
 	p.member = m.Name
 	p.lay = lay
 	p.restored = true
+	if kind == kindRAR && slices.Contains(verified, false) {
+		p.uniformRAR = true
+		p.rarTail = len(verified)
+		p.extendRARAnchors()
+	}
 	first := m.Extents[0]
 	pf := b.rel.files[first.File]
 	seg, err := b.e.segment(ctx, b.rel, pf, 0, b.prio, b.fo)

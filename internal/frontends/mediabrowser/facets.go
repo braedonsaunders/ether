@@ -96,10 +96,19 @@ func (i *instance) facets(kind string) http.HandlerFunc {
 		}
 		items := make([]any, 0, len(page))
 		typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio", "person": "Person", "tag": "Tag"}[kind]
+		var numbers map[string]int32
+		if kind != "person" && i.protocol == "emby" {
+			keys := make([]string, len(page))
+			for n, facet := range page {
+				keys[n] = facet.Key
+			}
+			numbers = i.embyFacetNumbers(r.Context(), kind, keys)
+		}
 		for _, facet := range page {
 			id := facet.ID
-			if kind != "person" && i.protocol == "emby" {
-				if compact, err := i.embyFacetNumber(r.Context(), kind, facet.Key); err == nil && compact > 0 {
+			if i.protocol == "emby" && kind != "person" {
+				id = embyFacetFallback(kind, facet.Key)
+				if compact := numbers[facet.Key]; compact > 0 {
 					id = ids.Decimal(int64(compact))
 				}
 			}
@@ -247,11 +256,13 @@ func (i *instance) resolveItemFacetFilters(r *http.Request, q *frontend.ItemQuer
 	case len(people) == 1:
 		q.Filter.Person = people[0]
 	case len(people) > 1:
-		// Jellyfin ORs PersonIds. Plugin libraries filter by one person
-		// only, so a choice that names a plugin person stays refused.
-		for _, n := range people {
-			if frontend.IsPluginPersonID(n) {
-				return strconv.ErrSyntax
+		// Ranked search supports an OR across all requested credit IDs.
+		// A plugin browse page still accepts only one plugin person.
+		if !slices.ContainsFunc(route.Query(r.URL.Query(), "SearchTerm"), func(term string) bool { return strings.TrimSpace(term) != "" }) {
+			for _, n := range people {
+				if frontend.IsPluginPersonID(n) {
+					return strconv.ErrSyntax
+				}
 			}
 		}
 		q.Filter.Person = 0
@@ -301,7 +312,7 @@ func (i *instance) resolvePersonalFacet(r *http.Request, v *frontend.Viewer, she
 		}
 		return frontend.FacetValue{}, frontend.ErrNotFound
 	}
-	if _, err := strconv.ParseInt(id, 10, 32); err == nil && i.protocol == "emby" {
+	if isEmbyFacetRef(id) && i.protocol == "emby" {
 		refKind, name, err := i.embyFacetRef(ctx, id)
 		if err != nil || (refKind != kind && !(kind == "genre" && refKind == "musicgenre")) {
 			return frontend.FacetValue{}, frontend.ErrNotFound
@@ -322,7 +333,7 @@ func (i *instance) resolvePersonalFacet(r *http.Request, v *frontend.Viewer, she
 
 func (i *instance) resolveFacetFilter(r *http.Request, viewer *frontend.Viewer, view, kind, id string) (frontend.FacetValue, error) {
 	ctx := r.Context()
-	if _, err := strconv.ParseInt(id, 10, 32); err != nil || i.protocol != "emby" || kind == "person" {
+	if !isEmbyFacetRef(id) || i.protocol != "emby" || kind == "person" {
 		return i.host.Experience.ResolveFacet(ctx, viewer, device(r), view, kind, id)
 	}
 	refKind, name, err := i.embyFacetRef(ctx, id)
@@ -372,17 +383,16 @@ func (i *instance) facetByName(kind string) http.HandlerFunc {
 			http.NotFound(w, r)
 			return
 		}
-		id, err := i.embyFacetNumber(r.Context(), kind, title)
-		if err != nil || id <= 0 {
-			http.Error(w, "Unavailable", 503)
-			return
+		id := embyFacetFallback(kind, title)
+		if compact, err := i.embyFacetNumber(r.Context(), kind, title); err == nil && compact > 0 {
+			id = ids.Decimal(int64(compact))
 		}
-		i.writeFacetDetail(w, ids.Decimal(int64(id)), title, kind)
+		i.writeFacetDetail(w, id, title, kind)
 	}
 }
 
 func (i *instance) writeFacetDetail(w http.ResponseWriter, id, title, kind string) {
-	typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio"}[kind]
+	typeName := map[string]string{"genre": "Genre", "musicgenre": "MusicGenre", "studio": "Studio", "tag": "Tag"}[kind]
 	jsonReply(w, map[string]any{"Id": id, "Name": title, "Type": typeName, "ServerId": i.info.ID, "IsFolder": true,
 		"UserData": i.userDataDTO(id, frontend.WatchStatus{})})
 }

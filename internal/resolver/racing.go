@@ -38,7 +38,9 @@ type candidate struct {
 	rel                core.Release
 	trace              int
 	verified           bool
-	langOK             bool            // declares no audio, or an accepted audio language (acceptedAudio)
+	langOK             bool // declares no audio, or an accepted audio language (acceptedAudio)
+	subtitlesProbed    bool
+	subtitlesMissing   bool
 	hasViewerSubtitles bool            // has evidence of subtitles in a configured viewer language
 	trackPreference    int             // evidence for the profile's preferred or original audio
 	audioKnownWrong    bool            // the release declares its audio languages and the wanted one is absent
@@ -81,6 +83,7 @@ type validation struct {
 	healthy, healthChecked        bool
 	stagedHealth                  *core.StagedHealth
 	healthCached                  bool // answered by the verified cache, not a check
+	grabAttempted                 bool
 	fetchDuration, healthDuration time.Duration
 }
 
@@ -362,7 +365,8 @@ func (s *Service) resolutionSkipping(key core.RatingKey, cands []candidate, winn
 	})
 	limit := s.maxCandidates()
 	if cands[winner].autoVideo != autoVideoUnranked {
-		res.VideoCopyAlternates = make(map[string]bool, limit)
+		res.VideoCopyAlternates = make(map[string]bool, limit+1)
+		res.VideoCopyAlternates[res.Release.ID] = cands[winner].autoVideo == autoVideoCopy
 	}
 	for _, alt := range alternates {
 		if len(res.Alternates) >= limit {
@@ -386,6 +390,7 @@ func (s *Service) applyFallbackValidations(ctx context.Context, tr *Trace, fbs [
 		if fv.trace >= 0 && fv.trace < len(tr.Candidates) {
 			ct := &tr.Candidates[fv.trace]
 			ct.Attempted = true
+			ct.grabAttempted = fv.val.grabAttempted
 			ct.FetchDuration = fv.val.fetchDuration
 			ct.HealthDuration = fv.val.healthDuration
 			ct.stagedHealth = fv.val.stagedHealth
@@ -605,6 +610,7 @@ func (s *Service) validateCandidates(ctx context.Context, cands []candidate, tr 
 			}
 			ct := &tr.Candidates[cands[v.index].trace]
 			ct.Attempted = true
+			ct.grabAttempted = v.grabAttempted
 			ct.FetchDuration = v.fetchDuration
 			ct.HealthDuration = v.healthDuration
 			ct.stagedHealth = v.stagedHealth

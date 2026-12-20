@@ -399,12 +399,13 @@ func ChargeUnits(ctx context.Context, units int64) error {
 
 // Limits bound one plugin. Zero fields take the defaults in normalize.
 type Limits struct {
-	MemoryBytes uint64        // per instance; default 32 MiB, max wasm32 4 GiB
-	Deadline    time.Duration // per handle call; default 30s
-	UnitBudget  int64         // per handle call; default UnitsForDeadline(Deadline)
-	Stremio     bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
-	Busy        func() bool   // background work yields while playback or host load is high
-	PoolSize    int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
+	MemoryBytes         uint64        // per instance; default 32 MiB, max wasm32 4 GiB
+	Deadline            time.Duration // per handle call; default 30s
+	UnitBudget          int64         // per handle call; default UnitsForDeadline(Deadline)
+	IsolateSourceSearch bool          // Give a library plugin its own source search lane.
+	Stremio             bool          // plugin answers Stremio add-on routes (uses StremioDeadline)
+	Busy                func() bool   // background work yields while playback or host load is high
+	PoolSize            int           // instances per pool; default DefaultPoolSize (2), default ceiling DefaultPoolCeiling (4), max MaxPoolSize (16)
 	// Hot-path budgets. A manifest may lower these, never raise them:
 	// normalize clamps to the defaults below.
 	RankPerCandidate time.Duration // default (and max) 2ms
@@ -1339,6 +1340,8 @@ type Plugin struct {
 	caps             caps
 	svc              *pool
 	keepSvc, keepHot *pool
+	sourceSvc        *pool
+	sourceVersion    uint64 // Owned by the single source search lease.
 	keepSettings     func(context.Context, bool) (Request, error)
 	keepAccept       func(Response) error
 	settingsVersion  atomic.Uint64
@@ -1369,6 +1372,12 @@ func (p *Plugin) initPools(makeSvc, makeHot func(context.Context) (instance, err
 		p.keepVersion = 0
 		return makeSvc(ctx)
 	})
+	if p.lim.IsolateSourceSearch {
+		p.sourceSvc = newPool(1, func(ctx context.Context) (instance, error) {
+			p.sourceVersion = 0
+			return makeSvc(ctx)
+		})
+	}
 	p.keepHot = newWarmPool(1, makeHot)
 	p.keepHot.retry = keepHotRetry
 	p.svc = newPool(p.lim.PoolSize, makeSvc)
@@ -1395,12 +1404,12 @@ func (p *Plugin) SettingsCommitted() {
 	p.settingsVersion.Add(1)
 }
 
-func (p *Plugin) configureKeep(ctx context.Context, in instance) error {
+func (p *Plugin) configureIsolated(ctx context.Context, in instance, current *uint64) error {
 	version := p.settingsVersion.Load()
-	if p.keepSettings == nil || version == p.keepVersion {
+	if p.keepSettings == nil || version == *current {
 		return nil
 	}
-	req, err := p.keepSettings(ctx, p.keepVersion > 0)
+	req, err := p.keepSettings(ctx, *current > 0)
 	if err != nil {
 		return err
 	}
@@ -1426,7 +1435,7 @@ func (p *Plugin) configureKeep(ctx context.Context, in instance) error {
 			return err
 		}
 	}
-	p.keepVersion = version
+	*current = version
 	return nil
 }
 
@@ -1495,6 +1504,9 @@ func (p *Plugin) Close() error {
 		p.keepSvc.close()
 		p.keepHot.close()
 	}
+	if p.sourceSvc != nil {
+		p.sourceSvc.close()
+	}
 	if p.svc != nil {
 		p.svc.close()
 	}
@@ -1542,8 +1554,11 @@ func (p *Plugin) acquireLane(ctx context.Context, lane chan struct{}, noWait boo
 func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, out Outcome, callRetErr error) {
 	keep := core.KeepWork(ctx)
 	svc := p.svc
+	var configVersion *uint64
 	if keep {
-		svc = p.keepSvc
+		svc, configVersion = p.keepSvc, &p.keepVersion
+	} else if p.sourceSvc != nil && IsSourceSearchPath(req.Path) {
+		svc, configVersion = p.sourceSvc, &p.sourceVersion
 	}
 	start := time.Now()
 	out = Outcome{Status: StatusOK}
@@ -1706,8 +1721,8 @@ func (p *Plugin) CallDetailed(ctx context.Context, req Request) (resp Response, 
 		}
 		svc.putLease(in, leaseID, healthy)
 	}()
-	if keep {
-		if err := p.configureKeep(callCtx, in); err != nil {
+	if configVersion != nil {
+		if err := p.configureIsolated(callCtx, in, configVersion); err != nil {
 			out.Status = StatusError
 			return Response{}, out, err
 		}

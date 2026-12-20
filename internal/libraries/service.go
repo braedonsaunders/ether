@@ -14,6 +14,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debuggate"
 	"github.com/braedonsaunders/ether/internal/libraryfilter"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -749,7 +750,22 @@ func (s *Service) Delete(ctx context.Context, id core.LibraryID) error {
 }
 
 // ListCurrent bypasses the presentation cache for admission decisions.
-func (s *Service) ListCurrent(ctx context.Context) ([]core.Library, error) { return s.listDB(ctx) }
+func (s *Service) ListCurrent(ctx context.Context) ([]core.Library, error) {
+	if !reqmemo.PageSnapshot(ctx) {
+		return s.listDB(ctx)
+	}
+	libs, err := reqmemo.Snapshot(ctx, fmt.Sprintf("libraries:current:%p", s), func() ([]core.Library, error) {
+		return s.listDB(ctx)
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]core.Library, len(libs))
+	for i, lib := range libs {
+		out[i] = cloneLibrary(lib)
+	}
+	return out, nil
+}
 
 // RestorePluginLibrary is an explicit owner action. Keeping the original row
 // preserves item references, owner settings and the exact plugin/kind identity.

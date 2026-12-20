@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"sync"
 
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/ramcache"
 )
 
@@ -83,56 +84,65 @@ func (h *hotBuffer) has(k segKey) bool {
 func (h *hotBuffer) put(k segKey, s *segData, aliases ...map[string]struct{}) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// A repaired span can cover many keys. Keep its existing shared
-	// accounting in the small hot buffer.
-	if !s.repairedSpan {
+	// Preserve the first resident copy and its position in the LRU.
+	if h.items[k] != nil {
+		return
+	}
+	if s.repairedSpan {
+		// Repaired spans stay in the local buffer, where their aliases
+		// share a single byte charge.
+		if h.extended.Has(k.memoryKey()) {
+			return
+		}
+	} else {
 		var owners map[string]struct{}
 		if len(aliases) > 0 {
 			owners = aliases[0]
 		}
-		h.extended.PutUsenet(k.memoryKey(), s, int64(cap(s.data))+int64(len(s.name)), owners)
-	} else {
-		h.extended.Remove(k.memoryKey())
-	}
-	if h.limit <= 0 || int64(len(s.data)) > h.limit {
-		// The old slot is superseded even when its replacement cannot fit.
-		if el := h.items[k]; el != nil {
-			h.remove(el)
+		if h.extended.PutUsenet(k.memoryKey(), s, int64(cap(s.data))+int64(len(s.name)), owners) {
+			return
 		}
+	}
+	limit := h.budget()
+	if limit <= 0 || int64(cap(s.data)) > limit {
 		return
 	}
-	if el, ok := h.items[k]; ok {
-		old := el.Value.(*hotEntry)
-		if old.seg != s {
-			h.release(old.seg)
-			h.retain(s)
-			old.seg = s
-		}
-		h.ll.MoveToFront(el)
-	} else {
-		h.items[k] = h.ll.PushFront(&hotEntry{key: k, seg: s})
-		h.retain(s)
-	}
-	for h.used > h.limit {
-		el := h.ll.Back()
-		if el == nil {
-			break
-		}
-		h.remove(el)
+	h.items[k] = h.ll.PushFront(&hotEntry{key: k, seg: s})
+	h.retain(s)
+	h.trimLocked(limit)
+}
+
+// budget also caps the near read-ahead window, so readers do not fill a
+// window larger than the buffer can hold.
+func (h *hotBuffer) budget() int64 {
+	return max(0, min(h.limit, hoststat.OptionalMemoryLimit()/8))
+}
+
+func (h *hotBuffer) trim() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.trimLocked(h.budget())
+}
+
+func (h *hotBuffer) trimLocked(limit int64) {
+	for h.used > limit {
+		h.remove(h.ll.Back())
 	}
 }
 
 func (h *hotBuffer) retain(s *segData) {
 	if h.refs[s] == 0 {
-		h.used += int64(len(s.data))
+		h.used += int64(cap(s.data))
 	}
 	h.refs[s]++
 }
 
 func (h *hotBuffer) release(s *segData) {
+	// These refs count cached keys only. Readers and lent slices hold Go
+	// references of their own, so releasing a key only changes accounting.
 	if h.refs[s]--; h.refs[s] <= 0 {
 		delete(h.refs, s)
-		h.used -= int64(len(s.data))
+		h.used -= int64(cap(s.data))
 	}
 }
 

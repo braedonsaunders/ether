@@ -194,6 +194,9 @@ func (i *instance) catalog(w http.ResponseWriter, r *http.Request) {
 	if genre := extra.Get("genre"); genre != "" {
 		q.Filter.Genres = []string{genre}
 	}
+	if extra.Get("search") != "" {
+		r = r.WithContext(frontend.WithSearchMemo(frontend.WithPublishedAvailability(r.Context())))
+	}
 	device := deviceFor(credential)
 	key := catalogQueryKey{viewerID: viewer.ID, deviceID: device.ID, typ: typ, id: catalogID,
 		skip: q.Offset, genre: extra.Get("genre"), search: extra.Get("search")}
@@ -280,8 +283,11 @@ func (i *instance) renderCatalog(w http.ResponseWriter, r *http.Request, credent
 			previewItems = append(previewItems, card.title)
 		}
 	}
-	posters := i.artwork(r, credential, viewer, device, titles)
-	backdrops := i.backdropArtwork(r, credential, viewer, device, previewItems)
+	posters, backdrops, batched := i.host.CatalogArtwork(r.Context(), i.imageBase(r), credential, device, titles, previewItems)
+	if !batched {
+		posters = i.artwork(r, credential, viewer, device, titles)
+		backdrops = i.backdropArtwork(r, credential, device, previewItems)
+	}
 	metas := make([]map[string]any, 0, len(cards))
 	for _, card := range cards {
 		title := card.title

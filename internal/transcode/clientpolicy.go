@@ -179,6 +179,7 @@ func ApplyForcedOverrides(c core.ClientCaps, model string, overrides []core.Clie
 		}
 		if o.MaxBitrateKbps > 0 {
 			c.MaxBitrateKbps = o.MaxBitrateKbps
+			c.VideoMaxBitrates = nil
 			c.DefaultRemoteBitrate = false
 			c.OwnerPlayback.Bitrate = true
 		}

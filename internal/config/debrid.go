@@ -76,10 +76,9 @@ type Debrid struct {
 	// RemoveUncached deletes torrents Ether added that turned out not to be
 	// cached, keeping the owner's account clean (CachedOnly only).
 	RemoveUncached bool `json:"removeUncached"`
-	// ChunkBytes caps one HTTP range request (0 = 8 MiB). Requests start
-	// small for a fast first byte and grow towards this size. Left at 0,
-	// read-ahead and a seek's first request to a host with a measured slow
-	// start may use that host's adaptive span, up to 64 MiB.
+	// ChunkBytes explicitly caps an HTTP range request. At zero, ordinary
+	// demand uses up to 8 MiB, sequential read-ahead and slow-host seeks can
+	// reach 64 MiB, and bulk ranges can reach 128 MiB.
 	ChunkBytes int64 `json:"chunkBytes,omitempty"`
 	// ReadAheadChunks fixes the sequential read-ahead window in chunks
 	// (0 = adaptive to measured throughput; negative disables read-ahead).

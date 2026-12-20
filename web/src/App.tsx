@@ -76,7 +76,7 @@ import { prefersReducedMotion } from "./components/ContinuumAssembly";
 import { CommandSearch } from "./components/CommandSearch";
 import { HeaderServerName } from "./components/HeaderServerName";
 import { ExplainProvider } from "./components/Explain";
-import { WatchButton } from "./components/WatchButton";
+import { WatchButton, WebPlayerAvailability } from "./components/WatchButton";
 import { AskEther } from "./components/agent/AskEther";
 import { Drawer } from "./components/Drawer";
 import { ErrorPanel } from "./components/feedback";
@@ -990,7 +990,9 @@ function Gate({ onReady }: { onReady: (animation?: boolean, version?: string) =>
   }
   return (
     <AppProvider boot={boot} reloadBoot={loadBoot}>
-      <Shell />
+      <WebPlayerAvailability enabled={!boot.admins}>
+        <Shell />
+      </WebPlayerAvailability>
       {(boot.authenticated || !boot.authRequired) && boot.hasSeasons ? <SeasonLayer /> : null}
       {boot.setupComplete && boot.authenticated && boot.version && boot.version !== "dev" ? (
         <AutomaticWhatsNew key={boot.version} version={boot.version} />

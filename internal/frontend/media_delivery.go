@@ -23,6 +23,16 @@ func TrackEncodedResponse(w http.ResponseWriter, r *http.Request, playback Playb
 	return w, func() {}
 }
 
+// ObserveStartupSegment binds a video segment response to its source playback.
+func ObserveStartupSegment(r *http.Request, playback Playback, playID string, videoSegment bool) *http.Request {
+	if r.Method == http.MethodGet && videoSegment {
+		if tracker, ok := playback.(interface{ TrackStartupSegment(string) func() }); ok {
+			return r.WithContext(core.WithStartupSegment(r.Context(), tracker.TrackStartupSegment(playID)))
+		}
+	}
+	return r
+}
+
 // TrackExtraResponse meters an authenticated clip when the host supports it.
 func TrackExtraResponse(source any, w http.ResponseWriter, r *http.Request, row PlaySession) (http.ResponseWriter, *http.Request, func()) {
 	if tracker, ok := source.(interface {

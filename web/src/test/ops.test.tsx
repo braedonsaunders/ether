@@ -89,11 +89,30 @@ describe("reconnect state machine", () => {
   it("waits for viewers before stopping", () => {
     let s = reconnectInit(OLD, true, 0);
     expect(s.step).toBe("waiting");
+    s = run(s, { type: "unreachable", at: 10 });
+    expect(s.step).toBe("waiting");
     s = run(s, { type: "status", status: status("ready", OLD) });
     expect(s.step).toBe("waiting");
     s = run(s, { type: "status", status: status("stopping", OLD) });
     expect(s.step).toBe("stopping");
     expect(stepState("waiting", s)).toBe("complete");
+  });
+
+  it("keeps the first observed stop time across polls and switches to the new start", () => {
+    const first = status("stopping", OLD);
+    let s = run(reconnectInit(null, false, 0), {
+      type: "status",
+      status: first,
+      at: 1000,
+    });
+    expect(s.stopObservedAt).toBe(1000);
+    expect(reconnectSteps("startup", s)).toEqual(["stopping", "starting", "done"]);
+    s = run(s, { type: "unreachable", at: 2000 }, { type: "status", status: first, at: 3000 });
+    expect(s.stopObservedAt).toBe(1000);
+    s = run(s, { type: "status", status: status("starting_services", NEW), at: 4000 });
+    expect(s.step).toBe("starting");
+    expect(s.stopObservedAt).toBeNull();
+    expect(s.status?.started).toBe(NEW);
   });
 
   it("marks a failed start on the starting step", () => {

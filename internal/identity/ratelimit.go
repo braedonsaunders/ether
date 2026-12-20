@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -120,6 +121,10 @@ type LoginLimiter struct {
 	perIP, perIdentityIP int
 	namespace            string
 	onLimited            atomic.Pointer[func(RateLimitEvent)]
+
+	readMu    sync.Mutex
+	readPolls map[string]readPollBucket
+	readPrune time.Time
 }
 
 // SetOnLimited installs an optional non-blocking observer notified whenever
@@ -283,8 +288,7 @@ RETURNING attempts,window_start,app_name`, key, now, l.namespace, kind, remote, 
 	if err = tx.Commit(); err != nil {
 		return false, 0, err
 	}
-	// The poll limiter is used by read endpoints. App maintenance sweeps
-	// those buckets separately from the required admission writes.
+	// App maintenance sweeps persistent polling buckets separately.
 	if l.namespace != "poll" {
 		_, _ = l.Cleanup(ctx, 16)
 	}

@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/diagnostics"
 	"github.com/braedonsaunders/ether/internal/events"
 )
 
@@ -80,7 +81,8 @@ type Affected struct {
 
 // Summary is one row of the Problems list.
 type Summary struct {
-	ID string `json:"id"`
+	Client *diagnostics.ClientCaptureInfo `json:"client,omitempty"`
+	ID     string                         `json:"id"`
 	// Ref is the short reference the console shows ("P-12"). It never
 	// reaches a player.
 	Ref      string `json:"ref,omitempty"`
@@ -223,9 +225,15 @@ type Options struct {
 	Changed func()
 	// Actions are the fixes Ether can run itself, by name.
 	Actions map[string]Action
+	// ResolveLibrarySyncName looks up the display name for a stored plugin label.
+	ResolveLibrarySyncName  func(ctx context.Context, libraryID, label string) string
+	ResolveLibrarySyncNames func(context.Context, []Subject) map[string]map[string]string
 	// RunMarker is a file whose presence at start means the last run ended
 	// without a clean stop. Empty skips the check.
-	RunMarker   string
+	RunMarker string
+	// Version is this build's version, kept in the run marker so the next
+	// start can tell an update from other stops.
+	Version     string
 	ActivePlays func() []InterruptedPlay
 	Now         func() time.Time
 	Logger      *slog.Logger
@@ -242,6 +250,7 @@ type Service struct {
 	mutes        map[string]bool
 	pending      map[string]pendingSignals
 	playFailures map[string]Occurrence
+	sourceHealth map[string]record
 	focus        map[string]focusState
 
 	badge   atomic.Pointer[Badge]
@@ -254,6 +263,11 @@ type Service struct {
 	wg        sync.WaitGroup
 	started   bool
 	sub       *events.Subscription
+
+	// markerMu guards the run marker and the stop request it records.
+	markerMu sync.Mutex
+	marker   *runMarker
+	stopping time.Time
 }
 
 type focusState struct {

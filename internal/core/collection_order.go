@@ -81,6 +81,7 @@ func (o CollectionOrderRequest) SQL(sortTitle string) string {
 type CollectionListOptions struct {
 	MatchTitle func(string) bool
 	CountOnly  bool
+	ExistsOnly bool
 }
 
 type collectionListOptionsKey struct{}
@@ -92,6 +93,18 @@ func WithCollectionListOptions(ctx context.Context, options CollectionListOption
 func RequestedCollectionListOptions(ctx context.Context) CollectionListOptions {
 	options, _ := ctx.Value(collectionListOptionsKey{}).(CollectionListOptions)
 	return options
+}
+
+// WithPublishedCollectionReads keeps a collection request on saved membership.
+func WithPublishedCollectionReads(ctx context.Context) context.Context {
+	return context.WithValue(ctx, publishedCollectionReadsKey{}, true)
+}
+
+type publishedCollectionReadsKey struct{}
+
+func PublishedCollectionReads(ctx context.Context) bool {
+	published, _ := ctx.Value(publishedCollectionReadsKey{}).(bool)
+	return published
 }
 
 type collectionOrderKey struct{}

@@ -208,6 +208,15 @@ func (a *assembly) countHeld(out []core.HomeRow) {
 	a.homeDeduped = len(keys)
 }
 
+type appPageKeysOnlyKey struct{}
+
+// AppPageKeysOnly reports when the caller uses the rendered row identities
+// solely to deduplicate titles from the library's Recently Added feed.
+func AppPageKeysOnly(ctx context.Context) bool {
+	keysOnly, _ := ctx.Value(appPageKeysOnlyKey{}).(bool)
+	return keysOnly
+}
+
 // recentlyAddedHomeKeys finds the Home titles to skip before picking
 // the library's recency window.
 func (e *Engine) recentlyAddedHomeKeys(ctx context.Context, user *core.User, hc core.HubContext, pl *pagePlan) map[core.RatingKey]bool {
@@ -215,7 +224,8 @@ func (e *Engine) recentlyAddedHomeKeys(ctx context.Context, user *core.User, hc 
 		return nil
 	}
 	hc.SectionID = 0
-	home, ok, err := e.opts.AppPageRows(core.WithRowPreviewObserver(ctx, nil), user, core.PageHome, hc, libraryCardWindow)
+	ctx = context.WithValue(core.WithRowPreviewObserver(ctx, nil), appPageKeysOnlyKey{}, true)
+	home, ok, err := e.opts.AppPageRows(ctx, user, core.PageHome, hc, libraryCardWindow)
 	if !ok || err != nil {
 		return nil
 	}

@@ -94,6 +94,14 @@ func (h *fakeHomeEnv) ListViewers(_ context.Context) ([]builtin.ViewerSummary, e
 	return out, nil
 }
 
+func (h *fakeHomeEnv) ViewerIdentities(context.Context) ([]core.User, error) {
+	out := make([]core.User, 0, len(h.viewers))
+	for _, viewer := range h.viewers {
+		out = append(out, viewer)
+	}
+	return out, nil
+}
+
 func (h *fakeHomeEnv) GetViewer(_ context.Context, id int64) (*core.User, *builtin.ViewerSummary, error) {
 	u, ok := h.viewers[id]
 	if !ok {

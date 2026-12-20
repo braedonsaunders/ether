@@ -59,8 +59,14 @@ func TestHomePlaylistViewAdvertisesPlaylistCollectionType(t *testing.T) {
 
 func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	played := map[frontend.RatingKey]bool{2: true}
-	hidden := map[int64]bool{}
+	var interactionsMu sync.Mutex
 	var interactions []frontend.RowInteraction
+	snapshotInteractions := func() []frontend.RowInteraction {
+		interactionsMu.Lock()
+		defer interactionsMu.Unlock()
+		return slices.Clone(interactions)
+	}
+	var hideSecond atomic.Bool
 	exp := frontendtest.Experience{
 		ViewsFunc: func(context.Context, *frontend.Viewer) ([]frontend.View, error) {
 			return []frontend.View{{ID: "1", Name: "Movies", Type: "movie"}, {ID: "2", Name: "TV Shows", Type: "show"}}, nil
@@ -75,7 +81,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 			first := frontend.Title{Key: 2, Type: "movie", Title: "Zebra"}
 			second := frontend.Title{Key: 3, Type: "movie", Title: "Apple"}
 			third := frontend.Title{Key: 4, Type: "show", Title: "Shown"}
-			if hidden[req.Viewer.ID] {
+			if req.Viewer.ID == 2 && hideSecond.Load() {
 				second = frontend.Title{}
 			}
 			because := frontend.Row{ID: "home.because.dune", Title: "Because you watched Dune", Kind: "because-you-watched", Purpose: frontend.RowRecommendation, Handle: "because", Rank: 1, Entries: []frontend.RowEntry{{Kind: frontend.RowEntryTitle, Title: &first}, {Kind: frontend.RowEntryTitle, Title: &second}}}
@@ -109,6 +115,8 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 			return frontend.ItemDetail{Title: frontend.Title{Key: 3, Type: "movie", Title: "Apple"}}, nil
 		},
 		ReportRowInteractionFunc: func(_ context.Context, interaction frontend.RowInteraction) error {
+			interactionsMu.Lock()
+			defer interactionsMu.Unlock()
 			interactions = append(interactions, interaction)
 			return nil
 		},
@@ -137,6 +145,7 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		t.Cleanup(func() { _ = inst.Close(context.Background()) })
 		return inst
 	}
 	call := func(inst frontend.Instance, method, path, body string) *httptest.ResponseRecorder {
@@ -201,8 +210,9 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if folder.Code != 200 || json.Unmarshal(folder.Body.Bytes(), &folderItem) != nil || folderItem["Name"] != "Because you watched Dune" || folderItem["ChildCount"] != float64(2) {
 		t.Fatal(folder.Code, folder.Body.String())
 	}
-	sawImpression, sawPlay := false, false
-	for _, interaction := range interactions {
+	owner.(*instance).flushBackground()
+	sawImpression := false
+	for _, interaction := range snapshotInteractions() {
 		if interaction.Handle == "because" && interaction.Kind == frontend.RowImpression && interaction.Protocol == "jellyfin" {
 			sawImpression = true
 		}
@@ -211,21 +221,23 @@ func TestPersonalHomeViewsAreStableRankedAndAttributed(t *testing.T) {
 	if playing.Code != 204 {
 		t.Fatal(playing.Code, playing.Body.String())
 	}
-	for _, interaction := range interactions {
-		if interaction.Handle == "because" && interaction.Kind == frontend.RowPlay {
-			sawPlay = true
-		}
+	reported := snapshotInteractions()
+	plays := func(events []frontend.RowInteraction) []frontend.RowInteraction {
+		return slices.DeleteFunc(slices.Clone(events), func(event frontend.RowInteraction) bool {
+			return event.Kind != frontend.RowPlay
+		})
 	}
-	if !sawImpression || !sawPlay {
-		t.Fatal(interactions)
+	firstPlays := plays(reported)
+	if !sawImpression || len(firstPlays) != 1 || firstPlays[0].Handle != "because" {
+		t.Fatal(reported)
 	}
 	retry := call(owner, http.MethodPost, "/Sessions/Playing", `{"PlaySessionId":"s","ItemId":"`+browsed.Items[1]["Id"].(string)+`"}`)
-	if retry.Code != 204 || interactions[len(interactions)-1].Handle != "because" ||
-		interactions[len(interactions)-2].Handle != interactions[len(interactions)-1].Handle ||
-		interactions[len(interactions)-1].Kind != frontend.RowPlay {
-		t.Fatalf("retry did not report the same play receipt: %d %v", retry.Code, interactions)
+	reported = snapshotInteractions()
+	retriedPlays := plays(reported)
+	if retry.Code != 204 || len(retriedPlays) != 2 || retriedPlays[1].Handle != firstPlays[0].Handle {
+		t.Fatalf("retry did not report the same play receipt: %d %v", retry.Code, reported)
 	}
-	hidden[2] = true
+	hideSecond.Store(true)
 	restricted := mount(2, nil)
 	// Another viewer's shelf id yields nothing: an empty list, the same as a
 	// shelf of this viewer's that has since gone, never the other's titles.

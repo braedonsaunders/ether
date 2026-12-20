@@ -122,6 +122,21 @@ type Service struct {
 	claims *claimWriter
 	// claimsStart is when this run started, for the stale-row sweep.
 	claimsStart time.Time
+	// keepAdds switches Keep adds per provider class (keep_admission.go).
+	keepAdds keepSwitch
+	// keepBeforeSend, when set by a test, runs at the last check before a
+	// Keep add request leaves.
+	keepBeforeSend func()
+	// keepMemory is Keep's own refusal state without a database.
+	keepMemory keepMemory
+	// cleanups tracks the removal work running off any caller: the startup
+	// runs of finishClaimCleanup and the deferred removal decisions. Close
+	// cancels them (life) and waits for them; none starts once it began.
+	cleanups   sync.WaitGroup
+	lifeMu     sync.Mutex
+	life       context.Context
+	lifeEnd    context.CancelFunc
+	lifeClosed bool
 
 	cdnEdges knownCDNEdges
 
@@ -131,6 +146,10 @@ type Service struct {
 	playTrialsMu  sync.Mutex
 	playTrials    map[leaseKey]*playTrial
 	removedTrials *lru.Cache[leaseKey, struct{}]
+	// pendingRemovals are deletes not sent yet, one entry per item while
+	// any of them is pending; a take-up meanwhile marks it, and no delete
+	// of the item is sent.
+	pendingRemovals map[removalKey]*pendingRemoval
 
 	payloadMetaMu sync.RWMutex
 	payloadMeta   map[string]CachedFileMeta // payloadKey or bt:<hash> -> already-fetched file metadata
@@ -386,6 +405,7 @@ func NewService(cfg config.Debrid, opts Options) *Service {
 	s.claims.markStale(opts.InstallID, "", s.claimsStart)
 	s.UpdateConfig(cfg)
 	s.preloadPayloadMeta()
+	s.startClaimCleanup("")
 	return s
 }
 
@@ -2592,6 +2612,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// its own providerOpTimeout, move the breaker.
 	parent := ctx
 	observe := func(err error) {
+		if keepSent(parent) && !keepCountsForPlay(err) {
+			return // a Keep add's failure never counts against the provider for Play
+		}
 		if err == nil || parent.Err() == nil {
 			s.observe(e, err)
 		}
@@ -2613,6 +2636,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		remembered = e.api.answer(ctx, answerKey{hash: hash}, e.api.now())
 		if err := remembered.refusal(); err != nil && (remembered.verdict != answerCold || !download && base.TorrentID == "") {
 			e.api.noteRemembered()
+			keepNoteAnswer(ctx, err) // a remembered refusal met by a Keep add is Keep's too
 			return Payload{}, err
 		}
 	}
@@ -2675,6 +2699,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	// and its cached-only Acquire can then only read, never add.
 	cacheOnlyBackground := false
 	if torrentID == "" && !addAllowed(ctx, lane.SiteAcquireAdd, e.laneClass()) {
+		if keepSent(ctx) {
+			// An admitted Keep add the gate refused stops here: no cache
+			// read, add or link follows.
+			return Payload{}, keepGateRefusal(ctx)
+		}
 		fast, ok := e.p.(backgroundCacheOnlyProvider)
 		if !ok || !fast.supportsBackgroundCacheOnly() {
 			if PlayCacheOnly(ctx) {
@@ -2748,7 +2777,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	req.claims = s.claimScope(e, hash, claimDownload, !claimDownload || req.CachedOnly)
 	if s.db != nil && s.clusterNode() != nil {
-		ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx) && (isDebridge || e.config().Kind == config.DebridPremiumize)})
+		ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx) && (isDebridge || e.config().Kind == config.DebridPremiumize), log: s.log})
 	}
 	findDuration = time.Since(findStarted)
 	claimStarted := time.Now()
@@ -2781,6 +2810,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		defer release()
 	}
 	claimDuration = time.Since(claimStarted)
+	// An existing item this acquisition adopts (found, remembered, held or
+	// named by another node's add) is taken up: a delete of it still
+	// pending here is not sent.
+	s.takeUp(e.accountFP(), torrentID)
 	readyStarted := time.Now()
 	acquire := func() (*Acquired, error) {
 		if req.Private && !req.privateChecked {
@@ -2798,14 +2831,51 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		acquireProvider := e.p.Acquire
 		if strings.HasPrefix(e.config().Kind, "plugin:") {
 			// Plugins dispatch outside call. Check ownership inside the
-			// hash lock, after adopting any existing account item.
+			// hash lock, after adopting any existing account item. A
+			// plugin may still add when given an item id, so a Keep-marked
+			// acquisition needs an admitted add (its ticket) and passes the
+			// add gate and the guard either way.
 			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
-				if r.TorrentID == "" {
+				t := keepTicketOf(ctx)
+				if t == nil && core.KeepWork(ctx) {
+					// Explicit Play carrying a Keep mark stays Play's.
+					return nil, errKeepUnadmitted
+				}
+				if t != nil {
+					if err := t.admittedHere(ctx); err != nil {
+						return nil, t.deny(err)
+					}
+					if e.config().ID != t.providerID || !strings.EqualFold(r.InfoHash, t.hash) {
+						return nil, t.deny(errKeepOtherOp)
+					}
+					// The add gate's Keep answer for the plugin's add (its
+					// re-check and switch), as at call()'s add site; plugins
+					// have no lane site of their own, so it is not reported.
+					if r := laneOf(ctx); keepAddGate(ctx, &r, lane.PluginProvider) != lane.Yes {
+						return nil, keepGateRefusal(ctx)
+					}
+				}
+				guarded := r.TorrentID == "" || t != nil
+				if guarded {
 					if err := guardDispatch(ctx); err != nil {
 						return nil, err
 					}
 				}
-				return e.p.Acquire(ctx, r)
+				acq, err := e.p.Acquire(ctx, r)
+				if guarded {
+					keepPluginAnswered(ctx, err)
+				}
+				return acq, err
+			}
+		}
+		if keepSent(ctx) {
+			// A Keep refusal is classified as the provider answered it,
+			// before any conversion below.
+			provider := acquireProvider
+			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
+				acq, err := provider(ctx, r)
+				keepNoteAnswer(ctx, err)
+				return acq, err
 			}
 		}
 		var acq *Acquired
@@ -2833,10 +2903,15 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return nil, core.ErrBudgetExhausted
 		}
 		var slate *debridgeSlateError
-		if !errors.As(err, &slate) {
+		if !errors.As(err, &slate) && !keepRefusedHere(ctx, err) {
+			// A pending item the provider named is taken up before a
+			// private miss hides its id.
+			s.takeUp(e.accountFP(), pendingTorrent(err))
 			err = wrapPrivateNotCached(req.Private && !core.HasTorrentTrackers(req.Magnet), err)
 		}
 		switch {
+		case keepSent(ctx):
+			// Keep's refusals and successes are Keep's alone (keep_refusals.go).
 		case errors.Is(err, ErrAddRefused):
 			if duration := e.addRefused(s.now()); duration > 0 {
 				s.log.Warn("debrid provider adds paused", "provider", cleanDiagnostic(displayName(e.config()), e.config().APIKey), "reason", "repeated add refusals", "duration", duration, "release", cleanDiagnostic(base.Release, e.config().APIKey), "infohash", cleanDiagnostic(base.InfoHash, e.config().APIKey))
@@ -2849,8 +2924,16 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	}
 	acq, err := acquire()
 	_, isQueuedPending := pendingQueue(err)
-	if err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending && addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) &&
-		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err) {
+	readd := err != nil && !skipReadd && torrentID != "" && pendingTorrent(err) == "" && !isQueuedPending &&
+		(errors.Is(err, ErrGone) || e.api == nil && errors.Is(err, core.ErrNotCached)) && !refusal(err)
+	if readd && !addAllowed(ctx, lane.SiteAcquireReadd, e.laneClass()) {
+		readd = false
+		if keepSent(ctx) {
+			// The re-add's gate refused an admitted Keep add: as at the first gate.
+			err = keepGateRefusal(ctx)
+		}
+	}
+	if readd {
 		// The remembered torrent is gone or lacks the wanted file: add anew.
 		// One still downloading (pending) stays as it is.
 		req.TorrentID = ""
@@ -2860,12 +2943,17 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		if cerr == nil {
 			defer release()
 			req.TorrentID = id
+			s.takeUp(e.accountFP(), id)
 			acq, err = acquire()
 		} else {
 			err = cerr
 		}
 	}
 	readyDuration = time.Since(readyStarted)
+	// A pending item the provider named (found, reconciled or answered for
+	// an add of a hash it already held) is taken up as well; a trial whose
+	// own item's delete is pending names none.
+	s.takeUp(e.accountFP(), pendingTorrent(err))
 	if errors.Is(err, errAddsPaused) {
 		// Skipped without a provider call: says nothing about the torrent.
 		return Payload{}, err
@@ -2876,6 +2964,10 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		return Payload{}, fmt.Errorf("%s: %w", displayName(e.config()), err)
 	}
 	observe(err)
+	if keepRefusedHere(ctx, err) {
+		// Remembered by Keep alone: Play's marks stay as they were.
+		return Payload{}, err
+	}
 	if errors.Is(err, ErrAddRefused) {
 		// Not evidence about the torrent (it may be the account's add
 		// throttle): skip it briefly, in memory only, and do not queue it
@@ -2931,7 +3023,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		dl, err = e.link(ctx, p.handle())
 	}
 	linkDuration = time.Since(linkWallStarted)
+	keepNoteAnswer(ctx, err)
 	observe(err)
+	if keepRefusedHere(ctx, err) {
+		return Payload{}, err // the file's refusal is Keep's alone
+	}
 	if err != nil {
 		if errors.Is(err, ErrBlockedFile) {
 			e.count(func(st *ProviderStats) { st.Blocked++ })
@@ -3207,6 +3303,10 @@ func (e *entry) link(ctx context.Context, h Handle) (DirectLink, error) {
 
 // relink regenerates a link on the payload's own provider.
 func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, error) {
+	return s.relinkWithValidation(ctx, e, p, nil)
+}
+
+func (s *Service) relinkWithValidation(ctx context.Context, e *entry, p Payload, validate func(Payload) error) (Payload, error) {
 	if err := e.acquire(ctx); err != nil {
 		return p, err
 	}
@@ -3218,7 +3318,7 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 			if hash == "" {
 				hash = p.TorrentID
 			}
-			ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx)})
+			ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx), log: s.log})
 			release, err := s.claimReuse(ctx, e, hash)
 			if err != nil {
 				e.release()
@@ -3247,6 +3347,11 @@ func (s *Service) relink(ctx context.Context, e *entry, p Payload) (Payload, err
 		p.URL, p.Expires, p.RefreshAt, p.noCache, p.OnReplayEdge, p.Redirectable = dl.URL, dl.Expires, dl.refreshAt, dl.noCache, false, dl.redirectable
 		s.attestProviderLink(e.p, &p)
 		e.count(func(st *ProviderStats) { st.LinksRefreshed++ })
+		if validate != nil {
+			if err := validate(p); err != nil {
+				return p, err
+			}
+		}
 		s.savePayload(ctx, p)
 		return p, nil
 	}

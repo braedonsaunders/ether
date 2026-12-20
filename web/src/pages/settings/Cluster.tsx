@@ -50,7 +50,7 @@ import { pagedTableLabels } from "../../i18n/appkit-labels";
 import { localized, t, t as translateSetupMessage, tn } from "../../i18n";
 import { api, ApiError, errorMessage, uuid } from "../../lib/api";
 import { databaseApi } from "../../lib/database";
-import { fixed, formatDateTime, parseTime, relativeTime } from "../../lib/format";
+import { fixed, formatDateTime, formatNumber, parseTime, relativeTime } from "../../lib/format";
 import { useAsync, useInterval, type AsyncState } from "../../lib/hooks";
 import type {
   ClusterConsole,
@@ -72,7 +72,7 @@ export const CLUSTER_POLL_MS = 10_000;
 
 /** A node is live within 20 s of its last heartbeat; older means the database is unreachable. */
 const HEARTBEAT_STALE_MS = 20_000;
-/** Clock differences beyond this confuse liveness and token expiry. */
+/** Clock warning threshold for older servers that only report the offset. */
 const SKEW_WARN_NS = 2e9;
 
 type NodeRolePreset = "full" | "transcode" | "delivery" | "source" | "server" | "livetv";
@@ -378,7 +378,7 @@ export function clusterWarnings(s: ClusterStatus, now: Date = new Date()): strin
           "This node's event connection to the database is down, so changes made on other nodes may reach it late.",
         ),
       );
-    if (Math.abs(h.clockSkewNs ?? 0) > SKEW_WARN_NS)
+    if (!h.clock && Math.abs(h.clockSkewNs ?? 0) > SKEW_WARN_NS)
       out.push(
         tn(
           Math.round(Math.abs(h.clockSkewNs) / 1e9),
@@ -665,6 +665,57 @@ function RollingUpdatesDrawer({ onClose }: { onClose: () => void }) {
   );
 }
 
+function clockReason(reason?: string): boolean {
+  return reason === "clock_skew" || reason?.startsWith("clock_check_") === true;
+}
+
+function clockHealthSummary(n: ClusterNode, diagnostics: ClusterDiagnostics): string {
+  const reason = diagnostics.readinessReason ?? "";
+  const clock = diagnostics.clock;
+  const estimate = clock && !clock.sampleUnavailable && parseTime(clock.sampledAt);
+  const offset = clock?.clockSkewNs ?? 0;
+  const seconds = formatNumber(Math.abs(offset) / 1e9, 3);
+  const measured =
+    estimate && offset > 0
+      ? t("Clock is about {seconds} s ahead of the database.", { seconds })
+      : estimate && offset < 0
+        ? t("Clock is about {seconds} s behind the database.", { seconds })
+        : "";
+  const sync =
+    reason === "clock_skew" && clock
+      ? [
+          t("Turn on automatic time sync on {node}.", { node: nodeName(n) }),
+          diagnostics.os === "windows"
+            ? t("Windows: Settings → Time & language → Date & time → Sync now.")
+            : diagnostics.os === "linux"
+              ? t("Linux: enable systemd-timesyncd or chrony.")
+              : "",
+        ]
+          .join(" ")
+          .trim()
+      : "";
+  const impact =
+    clock?.boundKnown || (clock?.boundNs ?? 0) > 0
+      ? t(
+          "This node pauses new shared playback work, stream hand-offs, and renewals. Shared streams can stop when their time runs out.",
+        )
+      : "";
+  return [
+    reason === "clock_skew" && measured ? "" : readinessReason(reason),
+    measured,
+    sync,
+    impact,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+// Clock diagnostics travel with the database-stamped heartbeat. A node clock
+// that is ahead can put its own diagnostic timestamp in the browser's future.
+function clockDiagnosticFresh(d: ClusterDiagnostics | undefined): boolean {
+  return d?.clock?.sampleUnavailable !== undefined && clockReason(d.readinessReason);
+}
+
 /** Mock observations are opt-in at the mock-build boundary, never peer runtime evidence. */
 export function clusterNodeHealth(
   s: ClusterStatus,
@@ -682,7 +733,11 @@ export function clusterNodeHealth(
   )
     return observation.level;
   const diagnostic = n.caps?.diagnostics;
-  if (diagnostic && nodeStatusFresh(n) && runtimeFresh(diagnostic.sampledAt))
+  if (
+    diagnostic &&
+    nodeStatusFresh(n) &&
+    (clockDiagnosticFresh(diagnostic) || runtimeFresh(diagnostic.sampledAt))
+  )
     return !diagnostic.readyExisting ? "error" : diagnostic.readinessReason ? "warn" : "ok";
   const runtime = nodeRuntime(s, n);
   return runtime && runtimeFresh(runtime.runtimeSampledAt)
@@ -732,30 +787,35 @@ export function nodeHealthItem(
       href: nodeHref(n, "status"),
     };
   }
-  const reason = n.caps?.diagnostics?.readinessReason;
+  const diagnostics = n.caps?.diagnostics;
+  const reason = diagnostics?.readinessReason;
   const selfRt = status ? nodeRuntime(status, n) : undefined;
   const selfFresh = !cached && !!selfRt && runtimeFresh(selfRt.runtimeSampledAt, now);
   const diagFresh =
     !cached && !!n.caps?.diagnostics && runtimeFresh(n.caps.diagnostics.sampledAt, now);
+  const clockSummary =
+    diagnostics && clockReason(reason) && (diagFresh || clockDiagnosticFresh(diagnostics))
+      ? clockHealthSummary(n, diagnostics)
+      : "";
   if (level === "error")
     return {
       ...base,
       level: "error",
-      summary: reason ? readinessReason(reason) : t("Runtime unavailable"),
+      summary: clockSummary || (reason ? readinessReason(reason) : t("Runtime unavailable")),
       href: nodeHref(n, reason && IDENTITY_REASONS.includes(reason) ? "roles" : "status"),
     };
   if (n.draining || (selfFresh && selfRt.draining) || (diagFresh && n.caps?.diagnostics?.draining))
     return {
       ...base,
       level: "warn",
-      summary: t("Not taking new streams"),
+      summary: [t("Not taking new streams"), clockSummary].filter(Boolean).join(" "),
       href: nodeHref(n, "settings"),
     };
   if (reason && level === "warn")
     return {
       ...base,
       level,
-      summary: readinessReason(reason),
+      summary: clockSummary || readinessReason(reason),
       href: nodeHref(n, IDENTITY_REASONS.includes(reason) ? "roles" : "status"),
     };
   return {
@@ -1947,7 +2007,7 @@ function NodeDrawer({
   const d = node.caps?.diagnostics;
   const live = !cached && nodeStatusFresh(node, now);
   const diagFresh = live && !!d && runtimeFresh(d.sampledAt, now);
-  const rt = selfFresh ? selfRt : diagFresh ? d : undefined;
+  const rt = selfFresh ? selfRt : diagFresh || (live && clockDiagnosticFresh(d)) ? d : undefined;
   const remoteCount = remoteTranscodeCount(node, cached, console);
   const cpuMem = diagFresh ? formatCpuMem(d) : null;
   const behind = isNodeBehind(status, node);
@@ -2121,9 +2181,13 @@ function NodeDrawer({
               <div className="min-w-0">
                 <dt className="text-xs text-fg-muted">{t("Clock skew")}</dt>
                 <dd className="mt-0.5 tabular-nums">
-                  {diagFresh && runtimeFresh(d.clock.sampledAt, now)
-                    ? t("{value} ms", { value: Math.round(d.clock.clockSkewNs / 1e6) })
-                    : t("Stale status")}
+                  {live && d.clock.sampleUnavailable === true
+                    ? t("Could not check the clock against the database.")
+                    : live &&
+                        (d.clock.sampleUnavailable === false ||
+                          (diagFresh && runtimeFresh(d.clock.sampledAt, now)))
+                      ? t("{value} ms", { value: Math.round(d.clock.clockSkewNs / 1e6) })
+                      : t("Stale status")}
                 </dd>
               </div>
             ) : null}
@@ -2690,6 +2754,12 @@ function readinessReason(reason: string): string {
       return t("Node identity or roles need attention");
     case "clock_skew":
       return t("Clock skew");
+    case "clock_check_unavailable":
+      return t("Could not check the clock against the database.");
+    case "clock_check_uncertain":
+      return t("The time check was too imprecise to tell whether the clocks agree.");
+    case "clock_check_pending":
+      return t("Waiting for the clocks to agree on two checks.");
     case "credential_rotation_failed":
       return t("Credentials need attention");
     default:

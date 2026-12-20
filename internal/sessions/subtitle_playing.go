@@ -69,8 +69,8 @@ func (s *brokerSession) matchesMediaSource(handle string, defaultSource bool) bo
 	if handle == "" {
 		return true
 	}
-	handle = normalizeVersionHandle(handle)
-	return handle != "" && (handle == s.versionHandle || handle == s.detailSource)
+	return (s.versionHandle != "" && normalizeVersionHandle(handle) == s.versionHandle) ||
+		(s.detailSource != "" && normalizeDetailSource(handle) == s.detailSource)
 }
 
 // enqueueSubtitleWork performs no network or SQL. It runs once per source generation of a broker

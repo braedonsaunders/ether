@@ -3,6 +3,7 @@ package experience
 import (
 	"context"
 	"errors"
+	"slices"
 	"sort"
 	"time"
 
@@ -49,31 +50,55 @@ func (s *Service) appendScheduled(ctx context.Context, v *core.User, parent *cor
 	}
 	now := time.Now()
 	extra := []core.Title{}
-	for _, season := range seasons {
-		episodes, err := s.d.Scheduled(ctx, season.Key)
-		if errors.Is(err, core.ErrNotFound) {
-			continue
+	var batch map[core.RatingKey][]core.Title
+	var batched bool
+	if s.d.ScheduledSeasonBatch != nil && parent.Type == core.TypeShow && core.PublishedAvailability(ctx) {
+		keys := make([]core.RatingKey, 0, len(seasons))
+		for _, season := range seasons {
+			keys = append(keys, season.Key)
 		}
+		var err error
+		batch, batched, err = s.d.ScheduledSeasonBatch(ctx, parent.Key, keys)
 		if err != nil {
 			return nil, err
 		}
-		for _, episode := range episodes {
-			if seen[episode.Key] || episode.Type != core.TypeEpisode || !episodeInSeason(episode, season.Key) {
+	}
+	var candidates []core.Title
+	for _, season := range seasons {
+		episodes := batch[season.Key]
+		if !batched {
+			var err error
+			episodes, err = s.d.Scheduled(ctx, season.Key)
+			if errors.Is(err, core.ErrNotFound) {
 				continue
 			}
-			if episode.Released.IsZero() || !episode.Released.After(now) {
-				continue
-			}
-			if !s.scheduledAllowed(ctx, v, &episode) {
-				continue
-			}
-			ok, err := s.matchesUserQuery(ctx, v, episode, q)
 			if err != nil {
 				return nil, err
 			}
-			if !ok {
+		}
+		for _, episode := range episodes {
+			if seen[episode.Key] || episode.Type != core.TypeEpisode || !episodeInSeason(episode, season.Key) ||
+				episode.Released.IsZero() || !episode.Released.After(now) {
 				continue
 			}
+			if !s.scheduledPlayable(ctx, v, &episode) {
+				continue
+			}
+			candidates = append(candidates, episode)
+		}
+	}
+	listed := s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), candidates)
+	allowed := make(map[core.RatingKey]bool, len(listed))
+	for _, episode := range listed {
+		allowed[episode.Key] = true
+	}
+	candidates = slices.DeleteFunc(candidates, func(episode core.Title) bool { return !allowed[episode.Key] })
+	filtered, err := s.filterTitleCandidates(ctx, v, candidates, q)
+	if err != nil {
+		return nil, err
+	}
+	for _, episode := range filtered {
+		if !seen[episode.Key] {
 			seen[episode.Key] = true
 			extra = append(extra, episode)
 		}
@@ -321,15 +346,17 @@ func (s *Service) scheduleBlocked(ctx context.Context, v *core.User, show core.R
 	return err != nil || grouped[show]
 }
 
-func (s *Service) scheduledAllowed(ctx context.Context, v *core.User, title *core.Title) bool {
+func (s *Service) scheduledPlayable(ctx context.Context, v *core.User, title *core.Title) bool {
 	if title == nil || s.d.Visibility.SectionFor == nil {
 		return false
 	}
 	id, ok := s.d.Visibility.SectionFor(title.Type)
-	if !ok || !SectionAllowed(v, id) || !s.d.Visibility.Playable(ctx, v, title) {
-		return false
-	}
-	return len(s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), []core.Title{*title})) > 0
+	return ok && SectionAllowed(v, id) && s.d.Visibility.Playable(ctx, v, title)
+}
+
+func (s *Service) scheduledAllowed(ctx context.Context, v *core.User, title *core.Title) bool {
+	return s.scheduledPlayable(ctx, v, title) &&
+		len(s.d.Visibility.Listed(core.WithCatalogViewer(ctx, v), []core.Title{*title})) > 0
 }
 
 func (s *Service) vibeMembers(ctx context.Context, v *core.User, query string, q frontend.ItemQuery) ([]core.Title, error) {

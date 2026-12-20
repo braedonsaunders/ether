@@ -5,6 +5,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
@@ -57,5 +58,25 @@ func TestViewerPlaybackErrorsKeepDiagnosticsPrivate(t *testing.T) {
 	err := errors.Join(core.ErrKindCandidatesRejected, errors.New("private token=secret"))
 	if !WritePlaybackSourceProblem(w, err, "en") || strings.TrimSpace(w.Body.String()) != PlaybackUnavailableMessage("en") {
 		t.Fatalf("unexpected playback error: %q", w.Body.String())
+	}
+}
+
+func TestPlaybackPausedLimitMessageLocales(t *testing.T) {
+	languages := []string{
+		"en", "de", "es", "fr", "it", "ja", "ko", "nl", "nb", "pl",
+		"pt-BR", "ru", "sv", "tr", "uk", "zh-CN", "zh-TW", "da", "fi", "cs",
+	}
+	en := PlaybackPausedLimitMessage(20*time.Minute, "en")
+	if en != "Playback was paused for more than 20 minutes, so it was stopped." {
+		t.Fatalf("en pause limit message = %q", en)
+	}
+	for _, locale := range languages[1:] {
+		got := PlaybackPausedLimitMessage(20*time.Minute, locale)
+		if got == "" || got == en || !strings.Contains(got, "20") || strings.Contains(got, "{minutes}") {
+			t.Errorf("%s pause limit message = %q", locale, got)
+		}
+	}
+	if got := PlaybackPausedLimitMessage(30*time.Second, "en"); !strings.Contains(got, " 1 ") {
+		t.Fatalf("sub-minute pause limit message = %q, want clamped to 1 minute", got)
 	}
 }

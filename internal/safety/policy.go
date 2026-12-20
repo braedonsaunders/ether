@@ -533,10 +533,11 @@ func (s *Service) TitleFacts(u *core.User) core.TitleFacts {
 }
 
 func (s *Service) Allowed(u *core.User, t *core.Title) bool {
-	return s.allowedInContext(context.Background(), u, t)
+	return s.ScheduledAllowedInContext(context.Background(), u, t)
 }
 
-func (s *Service) allowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
+// ScheduledAllowedInContext applies the direct catalogue and safety policy using prepared evidence.
+func (s *Service) ScheduledAllowedInContext(ctx context.Context, u *core.User, t *core.Title) bool {
 	if s.catalogAllowed != nil && !s.catalogAllowed(ctx, u, t) {
 		return false
 	}
@@ -838,7 +839,7 @@ func (s *Service) DiscoveryAllowed(u *core.User, t *core.Title) bool {
 }
 
 func (s *Service) DiscoveryAllowedContext(ctx context.Context, u *core.User, t *core.Title) bool {
-	return s.allowedInContext(ctx, u, t) && (s.catalogBrowseAllowed == nil || s.catalogBrowseAllowed(ctx, u, t))
+	return s.ScheduledAllowedInContext(ctx, u, t) && (s.catalogBrowseAllowed == nil || s.catalogBrowseAllowed(ctx, u, t))
 }
 
 // LabelSources reports which shared-label stores direct title policy checks.

@@ -43,6 +43,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 	if !betterOnly || preferredHeight >= 720 {
 		libraryReq := req
 		libraryReq.Exclude = nil
+		libraryReq.SetAsideSlow = nil
 		library, _, _, _ = s.libraryCandidates(ctx, libraryReq, search, profile, "", nil, true)
 		viewerCtx := ctx
 		if req.User != nil {
@@ -63,7 +64,7 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 				if ctx.Err() != nil || len(pool) >= maxPool {
 					return
 				}
-				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) ||
+				if r.ID == "" || seen[r.ID] || slices.Contains(req.Exclude, r.ID) || slices.Contains(req.SetAsideSlow, r.ID) ||
 					!core.SameReleaseCut(r.Info, primary.Release.Info) ||
 					(include != nil && !include(r)) {
 					continue
@@ -78,11 +79,20 @@ func (s *Service) playbackAlternates(ctx context.Context, req core.ResolveReques
 		if len(req.Client.VideoCodecs) > 0 {
 			// A large queue of HD encodes must not fill the pool before
 			// we see the releases that could copy video on this device.
+			var releases []core.Release
+			for _, list := range results {
+				for _, rel := range list {
+					if hd(rel) {
+						releases = append(releases, rel)
+					}
+				}
+			}
+			probeCtx := s.withProbePage(ctx, releases)
 			add(func(r core.Release) bool {
 				if !hd(r) {
 					return false
 				}
-				if info, ok := s.probedMediaFor(r); ok {
+				if info, ok := s.probedMediaIn(probeCtx, r); ok {
 					if v := info.Video(); v != nil {
 						return req.Client.SupportsVideo(v.Codec)
 					}

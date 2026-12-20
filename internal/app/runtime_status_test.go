@@ -146,13 +146,13 @@ func TestFullServerClusterNodePublishesReadiness(t *testing.T) {
 
 	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: 5 * time.Second, SampledAt: clockSampledAt}
 	d = a.nodeDiagnostics()
-	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" || d.Clock == nil || d.Clock.ClockSkew != 5*time.Second {
+	if !d.ReadyExisting || !d.AcceptingNew || d.ReadinessReason != "clock_skew" || d.Clock == nil || d.Clock.ClockSkew != 5*time.Second {
 		t.Fatalf("clock skew not reported: %+v", d)
 	}
 
 	member.clock = cluster.ClockStatus{Ready: false, Reason: "clock_skew", ClockSkew: -5 * time.Second, SampledAt: clockSampledAt}
 	d = a.nodeDiagnostics()
-	if !d.ReadyExisting || d.AcceptingNew || d.ReadinessReason != "clock_skew" {
+	if !d.ReadyExisting || !d.AcceptingNew || d.ReadinessReason != "clock_skew" {
 		t.Fatalf("negative clock skew not reported: %+v", d)
 	}
 

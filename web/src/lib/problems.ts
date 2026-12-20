@@ -10,6 +10,7 @@ import { API_BASE, apiBlob, apiFetch } from "./api";
 import type { HealthLevel } from "./health";
 import { translateConfigMessage } from "./config-fields";
 import { PROBLEM_TEXT } from "./problemText";
+import { differentTitleReason } from "./quality-fallback";
 import { useStreamEvent } from "./stream";
 
 export type ProblemSeverity = "critical" | "warning" | "info";
@@ -19,6 +20,7 @@ export interface ProblemSummary {
   id: string;
   /** Short reference shown in the console ("P-12"); never sent to players. */
   ref?: string;
+  client?: { reportId: string; viewer: string; device: string; appVersion: string };
   type: string;
   severity: ProblemSeverity;
   status: ProblemStatus;
@@ -169,7 +171,7 @@ export function normalizeProblem(p: Problem): Problem {
 const NO_COPY_FOUND = "No copy was found";
 
 export function problemReason(reason: string): string {
-  return reason === NO_COPY_FOUND ? t("No copy was found") : reason;
+  return reason === NO_COPY_FOUND ? t("No copy was found") : differentTitleReason(reason) || reason;
 }
 
 /** Problem copy in the active language; the server's English when the key is unknown. */
@@ -192,7 +194,9 @@ export function problemText(
 }
 
 export const problemHeadline = (p: ProblemSummary) =>
-  problemText(p.headlineKey, p.headlineParams, p.headline);
+  p.client
+    ? t("Diagnostics from this device")
+    : problemText(p.headlineKey, p.headlineParams, p.headline);
 
 export const problemLine = (line: ProblemLine) =>
   problemText(line.labelKey, line.labelParams, line.label);

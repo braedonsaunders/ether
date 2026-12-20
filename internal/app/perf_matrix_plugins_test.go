@@ -193,7 +193,7 @@ func (fixture perfMusicFixture) install(ctx context.Context, a *App, viewer *per
 	return err
 }
 
-func installPerfMatrixVelaCatalogue(ctx context.Context, a *App, viewer perfharness.Viewer, artwork []byte) error {
+func installPerfMatrixVelaCatalogue(ctx context.Context, a *App, viewer perfharness.Viewer, artwork []byte, sweepFactor ...int) error {
 	const manifest = `{
 		"id":"community.example.matrixcatalogue","name":"Matrix Catalogue","version":"1.0.0",
 		"ether":{
@@ -238,6 +238,23 @@ func installPerfMatrixVelaCatalogue(ctx context.Context, a *App, viewer perfharn
 	items := []core.KindItem{
 		{ID: "track-1", Level: "track", Title: "Fixture soundtrack 1", Playable: true, Released: 1577836800, Recording: "isrc:USAAA2600001", Fields: map[string]json.RawMessage{"genre": json.RawMessage(`"Drama"`), "contentRating": json.RawMessage(`"G"`)}},
 		{ID: "track-2", Level: "track", Title: "Fixture soundtrack 2", Playable: true, Released: 1577836800, Recording: "isrc:USAAA2600001", Fields: map[string]json.RawMessage{"genre": json.RawMessage(`"Drama"`), "contentRating": json.RawMessage(`"G"`)}},
+	}
+	if len(sweepFactor) != 0 {
+		const dramaTracks = 100
+		classical := map[string]json.RawMessage{
+			"genre": json.RawMessage(`"Classical"`), "contentRating": json.RawMessage(`"G"`),
+		}
+		for i := 2; i < dramaTracks*sweepFactor[0]; i++ {
+			item := items[1]
+			item.ID = fmt.Sprintf("sweep-track-%04d", i)
+			item.Title = fmt.Sprintf("Sweep track %04d", i)
+			if i >= dramaTracks {
+				// Keep the same Drama shelf while growing the music library.
+				// Otherwise cloning one track makes a narrow facet broad.
+				item.Fields = classical
+			}
+			items = append(items, item)
+		}
 	}
 	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, rec.ID, "music", items); err != nil {
 		return err
@@ -304,7 +321,7 @@ func installPerfMatrixSports(ctx context.Context, a *App) error {
 	return nil
 }
 
-func installPerfMatrixMediaBrowserMusic(ctx context.Context, a *App, viewer perfharness.Viewer) error {
+func installPerfMatrixMediaBrowserMusic(ctx context.Context, a *App, viewer perfharness.Viewer, sweepFactor ...int) error {
 	const manifest = `{
 		"id":"community.example.matrixalbums","name":"Matrix albums","version":"1.0.0",
 		"ether":{"protocol":1,"kind":"content","summary":"Synthetic artists and lyrics","runtime":{"kind":"hosted","entry":"plugin.js"},
@@ -336,6 +353,14 @@ func installPerfMatrixMediaBrowserMusic(ctx context.Context, a *App, viewer perf
 	items := []core.KindItem{
 		{ID: "artist", Level: "artist", Title: "Matrix artist", Released: 1577836800, Fields: fields},
 		{ID: "song", Level: "track", ParentID: "artist", Title: "Matrix song", Playable: true, Released: 1577836800, Fields: fields},
+	}
+	if len(sweepFactor) != 0 {
+		for i := 2; i < 100*sweepFactor[0]; i++ {
+			item := items[1]
+			item.ID = fmt.Sprintf("sweep-track-%04d", i)
+			item.Title = fmt.Sprintf("Sweep track %04d", i)
+			items = append(items, item)
+		}
 	}
 	if _, err := a.pluginsRT.pluginitems.UpsertItems(ctx, rec.ID, "music", items); err != nil {
 		return err

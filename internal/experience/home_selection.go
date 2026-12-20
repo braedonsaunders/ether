@@ -60,8 +60,8 @@ type homeVisibilityKey struct{}
 
 type homeVisibility struct {
 	viewer  *core.User
-	known   map[core.RatingKey]core.Title
-	allowed map[core.RatingKey]bool
+	known   map[core.RatingKey][]core.Title
+	allowed map[core.RatingKey][]core.Title
 }
 
 // CandidateVisibility prepares visibility before ranking, then answers the
@@ -70,30 +70,39 @@ func CandidateVisibility(ctx context.Context, vis Visibility) (context.Context, 
 	prepare := func(ctx context.Context, viewer *core.User, pool []core.Title) context.Context {
 		batch := homeVisibility{
 			viewer:  viewer,
-			known:   make(map[core.RatingKey]core.Title, len(pool)),
-			allowed: make(map[core.RatingKey]bool, len(pool)),
+			known:   make(map[core.RatingKey][]core.Title, len(pool)),
+			allowed: make(map[core.RatingKey][]core.Title, len(pool)),
 		}
 		var unique []core.Title
 		for _, title := range pool {
-			if _, seen := batch.known[title.Key]; !seen {
-				batch.known[title.Key] = title
+			if !containsTitleProjection(batch.known[title.Key], &title) {
+				batch.known[title.Key] = append(batch.known[title.Key], title)
 				unique = append(unique, title)
 			}
 		}
 		for _, title := range vis.VisibleTitles(ctx, viewer, unique) {
-			batch.allowed[title.Key] = true
+			batch.allowed[title.Key] = append(batch.allowed[title.Key], title)
 		}
 		return context.WithValue(ctx, homeVisibilityKey{}, batch)
 	}
 	allow := func(ctx context.Context, viewer *core.User, title *core.Title) bool {
 		if batch, ok := ctx.Value(homeVisibilityKey{}).(homeVisibility); ok && batch.viewer == viewer && title != nil {
-			if known, found := batch.known[title.Key]; found && reflect.DeepEqual(known, *title) {
-				return batch.allowed[title.Key]
+			if containsTitleProjection(batch.known[title.Key], title) {
+				return containsTitleProjection(batch.allowed[title.Key], title)
 			}
 		}
 		return vis.Visible(ctx, viewer, title)
 	}
 	return core.WithCandidateTitlePreparation(ctx, prepare), allow
+}
+
+func containsTitleProjection(titles []core.Title, target *core.Title) bool {
+	for i := range titles {
+		if reflect.DeepEqual(&titles[i], target) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s HomeSelection) Filter(ctx context.Context, viewer *core.User, hubs []core.Hub) []core.Hub {

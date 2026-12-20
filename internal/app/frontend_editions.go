@@ -3,9 +3,12 @@ package app
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/contentrating"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/experience"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/localmedia"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
@@ -17,11 +20,18 @@ type surfaceEditions struct {
 	surface string
 }
 
-func (s surfaceEditions) Editions(ctx context.Context, _ *core.Viewer, _ core.Device, key core.RatingKey) ([]frontend.Version, error) {
+func (s surfaceEditions) editionContext(ctx context.Context) context.Context {
+	if s.surface != "" {
+		return core.WithLiveApp(ctx, s.surface)
+	}
+	return ctx
+}
+
+func (s surfaceEditions) Editions(ctx context.Context, viewer *core.Viewer, _ core.Device, key core.RatingKey) ([]frontend.Version, error) {
 	if !localEditionsEnabled || s.app == nil {
 		return nil, nil
 	}
-	title, err := s.app.catalog.CachedGet(ctx, key)
+	title, err := s.app.cachedViewerTitle(s.editionContext(ctx), viewer, key)
 	if err != nil || title == nil {
 		return nil, nil
 	}
@@ -54,12 +64,12 @@ func probedFileName(label string) string {
 	}
 }
 
-func (s surfaceEditions) EditionsMany(ctx context.Context, _ *core.Viewer, _ core.Device, keys []core.RatingKey) (map[core.RatingKey][]frontend.Version, error) {
+func (s surfaceEditions) EditionsMany(ctx context.Context, viewer *core.Viewer, _ core.Device, keys []core.RatingKey) (map[core.RatingKey][]frontend.Version, error) {
 	out := map[core.RatingKey][]frontend.Version{}
 	if !localEditionsEnabled || s.app == nil || s.app.catalog == nil || len(keys) == 0 {
 		return out, nil
 	}
-	titles, err := s.app.catalog.CachedGetMany(ctx, keys)
+	titles, err := s.app.cachedViewerTitles(s.editionContext(ctx), viewer, keys)
 	if err != nil {
 		return nil, err
 	}
@@ -183,6 +193,31 @@ func (s surfaceEditions) VersionDiscoveryOnPlay(ctx context.Context, viewer *cor
 	}
 }
 
+// LookupTitlePage returns display facts without preparing a playback session.
+func (s surfaceEditions) LookupTitlePage(ctx context.Context, req core.ResolveRequest, searchAll bool) (core.MediaInfo, bool) {
+	if s.app == nil || s.app.resolver == nil || req.Title == nil || s.app.isKindPlaybackKey(req.Title.Key) {
+		return core.MediaInfo{}, false
+	}
+	if !searchAll {
+		ctx = core.WithUnattendedSearch(ctx)
+	}
+	req.User = s.app.withEffectiveLanguages(ctx, req.User)
+	copies := s.app.resolver.TitlePageCopies(ctx, req, searchAll)
+	if len(copies) == 0 || ctx.Err() != nil {
+		return core.MediaInfo{}, false
+	}
+	if searchAll || s.app.playback == nil {
+		return copies[0].Info, true
+	}
+	copy := s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, copies[:1])[0]
+	if copy.Info.Estimated && ctx.Err() == nil {
+		if info, ok := s.app.playback.ReadTitlePageTorrent(ctx, copy.Release); ok {
+			return info, true
+		}
+	}
+	return copy.Info, ctx.Err() == nil
+}
+
 func (s surfaceEditions) RefillSearchCache(t *core.Title) <-chan struct{} {
 	if s.app == nil || s.app.resolver == nil || t == nil || s.app.isKindPlaybackKey(t.Key) {
 		return nil
@@ -245,6 +280,39 @@ func (s surfaceEditions) StoredKindMedia(ctx context.Context, viewer *core.Viewe
 	return s.app.pluginsRT.kindResolver.StoredFileMedia(core.WithLiveApp(ctx, s.surface), viewer, key)
 }
 
+func (s surfaceEditions) StoredKindMediaPage(ctx context.Context, viewer *core.Viewer, keys []core.RatingKey) map[core.RatingKey]core.MediaInfo {
+	a := s.app
+	if a == nil || a.pluginsRT == nil || a.pluginsRT.kindResolver == nil || viewer == nil {
+		return nil
+	}
+	catalog := a.pluginsRT.kindCatalog
+	if catalog == nil {
+		return nil
+	}
+	ctx = core.WithLiveApp(ctx, s.surface)
+	return a.pluginsRT.kindResolver.StoredFileMediaPage(ctx, viewer, keys, func(ctx context.Context, parents []core.RatingKey) map[core.RatingKey]bool {
+		if len(parents) == 0 {
+			return nil
+		}
+		user, err := a.users.PolicyUser(ctx, viewer.ID)
+		if err != nil || user == nil {
+			return nil
+		}
+		items, err := catalog.ItemsMany(core.WithNoContainerExpand(ctx), parents)
+		if err != nil {
+			return nil
+		}
+		for key, item := range items {
+			rating := item.Title.ContentRating
+			if (user.MaxContentRating != "" && rating != "" && contentrating.Exceeds(rating, user.MaxContentRating)) ||
+				!experience.TitleAllowed(a.safety, user, &item.Title) {
+				delete(items, key)
+			}
+		}
+		return a.pluginLibraryGrants(ctx, catalog, user, items)
+	})
+}
+
 func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveRequest, max int, labels bool) ([]core.ReleaseVariant, error) {
 	if s.app == nil {
 		return nil, nil
@@ -296,14 +364,52 @@ func (s surfaceEditions) VersionSlots(ctx context.Context, req core.ResolveReque
 	}
 	req.StepAside = s.stepAsideHolds(req.Client.Protocol, req.Title)
 	versions, err := s.app.resolver.VersionSlots(ctx, req, max, labels)
-	if err == nil && labels && s.app.playback != nil {
-		versions = s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, versions)
-		applyMenuResume(req, versions, resume)
+	if err == nil && s.app.playback != nil {
+		if labels {
+			versions = s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, versions)
+			applyMenuResume(req, versions, resume)
+		} else if req.Title != nil && core.CanReadTitleTrackFacts(ctx, req.Title.Key) && s.app.cfg.Read().RemuxDB.Enabled {
+			s.enrichListedVersionFacts(ctx, req, max, versions)
+		}
 	}
 	if labels {
 		s.app.projectVersionAudio(ctx, req, versions)
 	}
 	return versions, err
+}
+
+// enrichListedVersionFacts uses the concrete cached releases to look up
+// tracks while retaining each lightweight slot's issued identity.
+func (s surfaceEditions) enrichListedVersionFacts(ctx context.Context, req core.ResolveRequest, max int, versions []core.ReleaseVariant) {
+	if len(versions) == 0 {
+		return
+	}
+	cached := s.app.resolver.CachedVersionSlotSources(ctx, req, max)
+	sources := slices.Clone(versions)
+	for i := range sources {
+		v := &sources[i]
+		if v.Release.ID != "" && !strings.HasPrefix(v.Release.ID, core.VersionSelectorPrefix) {
+			continue
+		}
+		if at := slices.IndexFunc(cached, func(candidate core.ReleaseVariant) bool {
+			return candidate.ID == v.ID && candidate.Release.ID != "" && !strings.HasPrefix(candidate.Release.ID, core.VersionSelectorPrefix)
+		}); at >= 0 {
+			*v = cached[at]
+		}
+	}
+	facts := s.app.playback.WithCachedVariantInfo(ctx, req.User, req.Title, sources)
+	for i := range facts {
+		if facts[i].Info.ExternalProbe {
+			versions[i].Info, versions[i].SourceEstimate = facts[i].Info, facts[i].SourceEstimate
+		}
+	}
+}
+
+func (s surfaceEditions) CachedDiscVariants(ctx context.Context, observed map[core.RatingKey]core.ReleaseVariant) map[core.RatingKey][]core.ReleaseVariant {
+	if s.app == nil || s.app.resolver == nil {
+		return nil
+	}
+	return s.app.resolver.CachedDiscVariants(ctx, observed)
 }
 
 func (s surfaceEditions) ViewerChoiceFor(ctx context.Context, viewer *core.Viewer, title *core.Title) (*core.ViewerChoiceSummary, error) {
@@ -353,7 +459,17 @@ func (s surfaceEditions) CheckReleaseChoice(ctx context.Context, req core.Resolv
 	return s.app.resolver.CheckReleaseChoice(ctx, req, release, actual)
 }
 
-func (s surfaceEditions) LookupReleaseChoice(key core.RatingKey, id string) (core.Release, bool) {
+func (s surfaceEditions) LookupReleaseChoice(ctx context.Context, key core.RatingKey, id string) (core.Release, bool) {
+	if rel, ok := s.lookupRecentRelease(key, id); ok {
+		return rel, true
+	}
+	if s.app != nil && s.app.availability != nil {
+		return s.app.availability.Candidate(ctx, key, id)
+	}
+	return core.Release{}, false
+}
+
+func (s surfaceEditions) lookupRecentRelease(key core.RatingKey, id string) (core.Release, bool) {
 	if s.app == nil || s.app.resolver == nil {
 		return core.Release{}, false
 	}

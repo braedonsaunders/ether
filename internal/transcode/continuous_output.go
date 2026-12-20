@@ -376,7 +376,9 @@ func (s *continuousSegmentIndex) serveFile(w http.ResponseWriter, r *http.Reques
 	if mp4 {
 		ctype = "video/mp4"
 	}
+	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", ctype)
+	armSegmentDeadline(w)
 	http.ServeContent(w, r, name, at, body)
 }
 

@@ -17,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/plugins/wasm"
 	"github.com/braedonsaunders/ether/internal/textclip"
@@ -311,7 +312,7 @@ func (r *ExpandJobRunner) call(ctx context.Context, req Request) (Response, erro
 	done := make(chan result, 1)
 	go func() {
 		runtime.LockOSThread()
-		lowerJobPriority()
+		hoststat.LowerWorkerPriority()
 		response, err := r.m.Call(WithBackgroundCall(ctx), r.pluginID, req)
 		done <- result{response, err}
 	}()
@@ -875,7 +876,7 @@ func (m *Manager) startJob(pluginID string, body, initial json.RawMessage, suffi
 			finished := make(chan result)
 			go func() {
 				runtime.LockOSThread()
-				lowerJobPriority()
+				hoststat.LowerWorkerPriority()
 				response, err := m.Call(callCtx, pluginID, req)
 				finished <- result{response, err}
 			}()

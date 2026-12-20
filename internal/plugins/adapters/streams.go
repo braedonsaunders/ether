@@ -223,9 +223,11 @@ func (s *StreamSources) Stats(ctx context.Context) []SourceStats {
 	return out
 }
 
-// HasEnabledPlugins reports whether at least one stream_source plugin is enabled.
+// HasEnabledPlugins reports whether an enabled plugin can serve shared searches.
 func (s *StreamSources) HasEnabledPlugins(ctx context.Context) bool {
-	return len(s.enabledPlugins(ctx)) > 0
+	return slices.ContainsFunc(s.enabledPlugins(ctx), func(r plugins.Record) bool {
+		return r.Manifest.SourceScope() == "shared"
+	})
 }
 
 // MissingSources implements the debrid/resolver sourceInventory contract.
@@ -298,7 +300,7 @@ func (s *StreamSources) folderPluginIDs(ctx context.Context) ([]string, bool) {
 	complete := true
 	var ids []string
 	for _, rec := range records {
-		if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) ||
+		if !rec.Enabled || !rec.Manifest.HasCapability(plugins.CapStreamSource) || rec.Manifest.SourceScope() == "own" ||
 			rec.Manifest.Ether == nil || !strings.EqualFold(rec.Manifest.Ether.Permissions.Folders, "read") {
 			continue
 		}
@@ -337,7 +339,7 @@ func (s *StreamSources) MayHaveLocalFile(ctx context.Context, req core.SearchReq
 func isReservedLocalGUID(guid string) bool {
 	// "arr-file:" is retired (0.4): no code mints it, and an
 	// untrusted source must never smuggle one in.
-	return strings.HasPrefix(guid, "local-file:") || strings.HasPrefix(guid, "arr-file:")
+	return core.IsReservedLocalGUID(guid)
 }
 
 func dropReservedLocalGUIDs(rels []core.Release) []core.Release {
@@ -800,12 +802,46 @@ func (s *StreamSources) remoteFileSize(ctx context.Context, id, file string) (in
 // filepath.EvalSymlinks on both root and target) to a regular file inside one
 // of the owner-granted folder roots.
 func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath string) (string, os.FileInfo, error) {
+	folders, err := s.localFileFolders(ctx, pluginID)
+	if err != nil {
+		return "", nil, err
+	}
+	return validateGrantedFile(ctx, pluginID, rawPath, folders)
+}
+
+func (s *StreamSources) localFileFolders(ctx context.Context, pluginID string) ([]string, error) {
 	s.mu.RLock()
 	mgr := s.mgr
 	s.mu.RUnlock()
 	if mgr == nil {
-		return "", nil, plugins.ErrUnavailable
+		return nil, plugins.ErrUnavailable
 	}
+	rec, err := mgr.Get(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	if !rec.Enabled {
+		return nil, plugins.ErrDisabled
+	}
+	if rec.Manifest.Ether == nil || rec.Manifest.RuntimeKind() != "hosted" || rec.Manifest.Ether.Permissions.Folders != "read" {
+		return nil, fmt.Errorf("%w: plugin does not declare folders: read permission", plugins.ErrPermissionDenied)
+	}
+	grants, err := mgr.GrantsOf(ctx, pluginID)
+	if err != nil {
+		return nil, err
+	}
+	for _, rev := range grants.Revoked {
+		if rev == "folders" {
+			return nil, fmt.Errorf("%w: folders permission is revoked", plugins.ErrPermissionDenied)
+		}
+	}
+	if len(grants.Folders) == 0 {
+		return nil, fmt.Errorf("%w: no folders granted to plugin", plugins.ErrPermissionDenied)
+	}
+	return grants.Folders, nil
+}
+
+func validateGrantedFile(ctx context.Context, pluginID, rawPath string, folders []string) (string, os.FileInfo, error) {
 	rawPath = strings.TrimSpace(rawPath)
 	if rawPath == "" {
 		return "", nil, fmt.Errorf("%w: empty file path", plugins.ErrPermissionDenied)
@@ -816,35 +852,12 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 		}
 	}
 
-	rec, err := mgr.Get(ctx, pluginID)
-	if err != nil {
-		return "", nil, err
-	}
-	if !rec.Enabled {
-		return "", nil, plugins.ErrDisabled
-	}
-	if rec.Manifest.Ether == nil || rec.Manifest.RuntimeKind() != "hosted" || rec.Manifest.Ether.Permissions.Folders != "read" {
-		return "", nil, fmt.Errorf("%w: plugin does not declare folders: read permission", plugins.ErrPermissionDenied)
-	}
-	grants, err := mgr.GrantsOf(ctx, pluginID)
-	if err != nil {
-		return "", nil, err
-	}
-	for _, rev := range grants.Revoked {
-		if rev == "folders" {
-			return "", nil, fmt.Errorf("%w: folders permission is revoked", plugins.ErrPermissionDenied)
-		}
-	}
-	if len(grants.Folders) == 0 {
-		return "", nil, fmt.Errorf("%w: no folders granted to plugin", plugins.ErrPermissionDenied)
-	}
-
 	type validated struct {
 		path string
 		info os.FileInfo
 	}
-	res, err := runFSWithContext(ctx, nil, func() (validated, error) {
-		for _, root := range grants.Folders {
+	res, err := runGrantedFileIO(ctx, nil, func() (validated, error) {
+		for _, root := range folders {
 			root = strings.TrimSpace(root)
 			if root == "" {
 				continue
@@ -901,6 +914,13 @@ func (s *StreamSources) validateLocalFile(ctx context.Context, pluginID, rawPath
 		return "", nil, err
 	}
 	return res.path, res.info, nil
+}
+
+func runGrantedFileIO[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
+	if ctx != nil && core.LocalStartupIOAllowed(ctx) {
+		return core.RunLocalStartupIO(ctx, nil, cleanup, fn)
+	}
+	return runFSWithContext(ctx, cleanup, fn)
 }
 
 func runFSWithContext[T any](ctx context.Context, cleanup func(T), fn func() (T, error)) (T, error) {
@@ -960,7 +980,7 @@ func (s *StreamSources) openGrantedLocalFile(ctx context.Context, pluginID, reso
 			return nil, plugins.ErrPermissionDenied
 		}
 	}
-	return runFSWithContext(ctx, func(f *os.File) {
+	return runGrantedFileIO(ctx, func(f *os.File) {
 		if f != nil {
 			_ = f.Close()
 		}
@@ -1005,7 +1025,7 @@ func (s *StreamSources) enabledPlugins(ctx context.Context) []plugins.Record {
 		if !r.Enabled {
 			continue
 		}
-		if r.Manifest.EffectiveEther().Kind != plugins.KindSource || !r.Manifest.HasCapability(plugins.CapStreamSource) {
+		if !r.Manifest.HasCapability(plugins.CapStreamSource) {
 			continue
 		}
 		out = append(out, r)
@@ -1483,6 +1503,13 @@ func (l *localFileSource) ReadAtContext(ctx context.Context, p []byte, off int64
 		}
 	}
 	return l.file.ReadAt(p, off)
+}
+
+func (l *localFileSource) ReadLocalStartup(ctx context.Context) error {
+	_, err := core.RunLocalStartupIO(ctx, nil, nil, func() (struct{}, error) {
+		return struct{}{}, core.ReadLocalStartupByte(l)
+	})
+	return err
 }
 
 func (l *localFileSource) Size() int64           { return l.size }

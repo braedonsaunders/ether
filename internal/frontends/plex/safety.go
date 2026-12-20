@@ -164,6 +164,9 @@ func (s *Server) visibilityCtx(ctx context.Context) frontend.Visibility {
 		return movie.ID, movieOK
 	}
 	vis := s.visibilityWithSectionFor(sectionFor)
+	if reader, ok := s.exp().(frontend.LocalMovieReader); ok {
+		vis.LocalMovies = reader.ReadLocalMovieTitles
+	}
 	if _, ok := s.exp().(frontend.LibraryScopeReader); ok {
 		vis.PrepareTitleChecks = s.preparePlaybackTitleScopes
 		vis.TitleScope = func(ctx context.Context, u *frontend.User, t *frontend.Title) (context.Context, bool) {
@@ -254,7 +257,7 @@ func (s *Server) prepareOpenableTitles(ctx context.Context, vis frontend.Visibil
 		playable := make([]frontend.Title, 0, len(available))
 		for _, t := range available {
 			_, admitted := shelfMember(ctx, t.Key)
-			if (local || admitted || s.admittedTitle(&t)) && vis.Playable(ctx, u, &t) {
+			if (local || admitted || s.admittedTitle(&t) || vis.LocalMovieAllowed(ctx, u, t.Key)) && vis.Playable(ctx, u, &t) {
 				playable = append(playable, t)
 			}
 		}
@@ -289,6 +292,9 @@ func (s *Server) visibleTitleWith(ctx context.Context, vis frontend.Visibility, 
 	if t == nil {
 		return false
 	}
+	if vis.LocalMovieAllowed(ctx, u, t.Key) {
+		return s.plexMetaRatingAllowed(ctx, u, t)
+	}
 	if _, local := localLibraryScope(ctx); !local && !s.admittedTitle(t) {
 		return false
 	}
@@ -311,6 +317,9 @@ func (s *Server) visibleCreditTitles(ctx context.Context, vis frontend.Visibilit
 	visible := make(map[frontend.RatingKey]bool, len(titles))
 	_, local := localLibraryScope(ctx)
 	ctx = frontend.WithCatalogViewer(ctx, u)
+	if policy, ok := vis.Policy.(frontend.VisibilityEvidencePreparer); ok && len(titles) > 0 {
+		ctx = policy.PrepareVisibilityEvidence(ctx, u, titles)
+	}
 	rowVis := vis
 	if vis.TitleScope != nil {
 		rowVis.TitleScope, rowVis.SectionFor = nil, nil
@@ -496,12 +505,14 @@ func (s *Server) withSeriesRows(ctx context.Context, u *frontend.User, ts []fron
 	if rows, ok := s.catalog().(frontend.VisibilityRowsCatalog); ok {
 		parents, err := rows.CachedVisibilityRows(ctx, shows, s.visibilityCtx(ctx).TitleFacts(u))
 		if err == nil {
-			merged := make(map[frontend.RatingKey]frontend.Title, len(have)+len(parents))
+			merged := make(map[frontend.RatingKey]frontend.Title, len(have)+len(shows))
 			for k, t := range have {
 				merged[k] = t
 			}
-			for k, t := range parents {
-				merged[k] = t
+			// An absent parent is a result of this batch too. A later card must
+			// not retry its lookup one at a time.
+			for _, k := range shows {
+				merged[k] = parents[k]
 			}
 			return context.WithValue(ctx, seriesRowsKey{}, merged)
 		}

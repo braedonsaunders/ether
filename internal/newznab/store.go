@@ -434,12 +434,25 @@ func (c *Client) reserveRequest(ctx context.Context, kind string, timeout time.D
 // Give lease contention its own identity while preserving the host-busy error.
 var errBudgetLeaseHeld = fmt.Errorf("%w", core.ErrIndexerHostBusy)
 
+// backgroundCategoryHitKey authorizes a search hit for the client whose
+// category backend opted in. The normal background budgets still apply.
+type backgroundCategoryHitKey struct{}
+
 // reserveBudget is the shared ceiling gate for backend and guarded HTTP
 // requests. It claims a slot atomically across nodes. Guarded HTTP returns
 // the slot if the request never went out.
 func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Duration) (func(sent bool) error, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	caller := ctx
+	if capsCaller, _, caps := capsRequest(ctx); caps {
+		caller = capsCaller
+	}
+	backgroundCategoryHit := kind == "hit" && caller.Value(backgroundCategoryHitKey{}) == c &&
+		!core.ExplicitCachedIndexerSearch(caller)
+	if core.WarmingUsesKnownSources(caller) && !backgroundCategoryHit {
+		return nil, core.ErrForegroundOnly
 	}
 	manual := core.IndexerPurpose(ctx) == core.IndexerPurposeTest
 	if !manual {
@@ -855,7 +868,7 @@ func (c *Client) cachePut(ctx context.Context, key string, results []core.Releas
 	}
 	cfg := c.Config()
 	c.cacheWriter.put(&searchCacheWrite{client: c, cfg: cfg, indexer: indexerIDFor(cfg), identity: searchIdentity(cfg),
-		key: key, results: searchCacheSnapshot(results), private: private, expires: exp, elapsedExpiry: time.Now().Add(ttl)})
+		key: key, results: searchCacheSnapshot(results), private: private, keys: c.identityKeys(), expires: exp, elapsedExpiry: time.Now().Add(ttl)})
 }
 
 // --- caps cache ---
