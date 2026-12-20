@@ -27,12 +27,10 @@ import (
 //
 // For direct play, playback keeps a lead up to date (SetReadAheadLead): the
 // bytes from the playhead to the read-ahead target, sized with the title's
-// time map. The lead caps the fill, and only the part beyond the depth above
+// time map. Only the part beyond the depth above
 // is bounded by this source's share of the room the cache can admit without
 // evicting (core.SegmentCacheRoom), split evenly between the playing sources
-// holding a lead: planned end = min(reader + lead, max(depth end, uncovered
-// start + room share)). Unknown or no room leaves the depth as it is. With a
-// lead, a reader needs no minimum consumption to start.
+// holding a lead. A shorter lead leaves the ordinary depth unchanged.
 //
 // With the default streaming parallelism (usenet.readAheadParallel and
 // prefetchParallel left untouched) it fetches in batches (playAheadBatch):
@@ -583,8 +581,7 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 		return nil, 0, 0, false
 	}
 	for _, cur := range s.cursors {
-		// With a lead the reader is playing: it needs no minimum consumption.
-		if (cur.consumed >= minConsumed || lead > 0) && now.Sub(cur.used) < playIdle && (c == nil || cur.used.After(c.used)) {
+		if cur.consumed >= minConsumed && now.Sub(cur.used) < playIdle && (c == nil || cur.used.After(c.used)) {
 			c = cur
 		}
 	}
@@ -598,8 +595,7 @@ func (s *source) playTarget() (c *cursor, from, to int64, ok bool) {
 	}
 	to = min(c.next+depth, s.plan.size)
 	if lead > 0 {
-		// The lead caps; beyond the depth, no more new bytes than the room.
-		to = min(c.next+lead, s.plan.size, max(to, from+room))
+		to = min(c.next+max(depth, lead), s.plan.size, max(to, from+room))
 	}
 	if end := s.plan.beforeRARGap(c.next, to); end < to {
 		to = end

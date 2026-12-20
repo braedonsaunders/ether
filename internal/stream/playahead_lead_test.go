@@ -39,10 +39,6 @@ func goalCursor(t *testing.T, src *source) *cursor {
 	return src.cursors[0]
 }
 
-// planned end = min(reader + lead, max(depth end, uncovered start + room
-// share)). The lead always caps; only the part beyond the depth is bounded by
-// the room, split evenly between the playing sources holding a lead, so
-// unknown or no room keeps the depth.
 func TestReadAheadLeadTarget(t *testing.T) {
 	synctest.Test(t, testLeadTarget)
 }
@@ -71,7 +67,8 @@ func testLeadTarget(t *testing.T) {
 		{"room below the depth keeps the depth", 18 << 20, 1 << 20, -1, func(int64) int64 { return today }},
 		{"two viewers with leads split the room", 18 << 20, 16 << 20, 1, func(from int64) int64 { return from + 8<<20 }},
 		{"a viewer without a lead takes no share", 18 << 20, 16 << 20, 0, func(from int64) int64 { return from + 16<<20 }},
-		{"a lead short of the depth caps it", today - c.next - 1, 64 << 20, -1, func(int64) int64 { return today - 1 }},
+		{"short lead keeps the depth", today - c.next - 1, 64 << 20, -1, func(int64) int64 { return today }},
+		{"lead equal to depth", today - c.next, 64 << 20, -1, func(int64) int64 { return today }},
 		{"a lead past the end of the file", 100 << 20, 1 << 30, -1, func(int64) int64 { return playSize }},
 	} {
 		func() {
@@ -99,39 +96,48 @@ func testLeadTarget(t *testing.T) {
 	}
 }
 
-// With a lead, the reader starts the fill without the minimum consumption
-// other readers need.
-func TestReadAheadLeadNeedsNoMinimumConsumption(t *testing.T) {
-	f := newFakeFetcher()
-	e := playEngine(t, f, &roomCache{})
-	src := goalSource(t, f, e, "start.mkv")
-	c := goalCursor(t, src)
-	src.mu.Lock()
-	c.consumed = 0 // just opened at the playhead
-	src.mu.Unlock()
-	for _, lead := range []int64{0, 20 << 20} {
-		src.playLead.Store(lead)
-		if _, _, _, ok := src.playTarget(); ok != (lead > 0) {
-			t.Fatalf("lead %d: target %v", lead, ok)
+func TestReadAheadLeadReaderSelection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &stallFetcher{fakeFetcher: newFakeFetcher(), release: make(chan struct{})}
+		cache := &roomCache{}
+		cache.room.Store(10 << 20)
+		src := goalSource(t, f.fakeFetcher, playEngine(t, f, cache), "start.mkv")
+		c := goalCursor(t, src)
+		synctest.Wait()
+		src.playLead.Store(20 << 20)
+		c.consumed = 0
+		if _, _, _, ok := src.playTarget(); ok {
+			t.Error("cold reader took fill")
 		}
-	}
-	// So with a lead the freshest reader is served, also a short side read
-	// (an index at the end of the file) after a reader that has consumed more.
-	src.mu.Lock()
-	c.consumed = 32 << 20
-	side := &cursor{next: playSize - 1<<20, used: c.used.Add(time.Second)}
-	src.cursors = append(src.cursors, side)
-	src.mu.Unlock()
-	for _, lead := range []int64{0, 20 << 20} {
-		src.playLead.Store(lead)
-		want := c
-		if lead > 0 {
-			want = side
+		c.consumed = playMinConsumed
+		go src.playAheadBatch()
+		synctest.Wait()
+		if f.stalled.Load() == 0 {
+			t.Fatal("no batch")
 		}
-		if got, _, _, ok := src.playTarget(); !ok || got != want {
-			t.Fatalf("lead %d: served %p, want %p", lead, got, want)
+		for _, off := range []int64{playSize - 1<<20, 10 << 20} {
+			time.Sleep(time.Nanosecond)
+			side := &cursor{next: off, used: time.Now(), consumed: 1024}
+			src.cursors = append(src.cursors, side)
+			time.Sleep(playReplan)
+			synctest.Wait()
+			if got, _, _, _ := src.playTarget(); got != c || f.canceled.Load() != 0 {
+				t.Error("short side read took fill")
+			}
 		}
-	}
+		seek := src.cursors[2]
+		seek.consumed = playMinConsumed
+		time.Sleep(playReplan)
+		synctest.Wait()
+		if got, _, _, _ := src.playTarget(); got != seek || f.canceled.Load() == 0 {
+			t.Error("seek did not move fill")
+		}
+		src.plan.rarGap = true
+		src.plan.lay = &layout{ext: []extent{{inner: 12 << 20, size: 1 << 20}, {}}}
+		if _, _, end, _ := src.playTarget(); end != 12<<20 {
+			t.Errorf("planned past gap: %d", end)
+		}
+	})
 }
 
 // 0 withdraws the lead; a source without a cache takes none.
