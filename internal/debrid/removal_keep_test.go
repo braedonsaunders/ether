@@ -1591,7 +1591,7 @@ func TestKeepRemovalParity(t *testing.T) {
 func TestKeepRemovalOtherClaim(t *testing.T) {
 	for _, c := range ruleClasses {
 		for _, hooked := range []bool{false, true} {
-			for _, state := range []string{"refused", "sent", "unclear", "acked", "exact"} {
+			for _, state := range []string{"refused", "declined", "duplicate", "lookup failed", "legacy", "server error", "sent", "unclear", "acked", "exact"} {
 				t.Run(fmt.Sprintf("%s/hook=%t/%s", c.kind, hooked, state), func(t *testing.T) {
 					got := runRuleRow(t, c.kind, func(e *ruleEnv) {
 						db := e.scope.w.db
@@ -1601,13 +1601,36 @@ func TestKeepRemovalOtherClaim(t *testing.T) {
 							e.scope.svc = s
 						}
 						other := claimTestScope(db, c.kind, true)
+						if state == "duplicate" {
+							// A second node got a duplicate but could not find the
+							// item yet, as on TorBox before the first trial cleans up.
+							e.after = func(e *ruleEnv) {
+								other.nodeID = "second"
+								a := other.begin()
+								a.send(e.ctx)
+								a.answer(409, time.Time{})
+								a.fail(errDuplicateTorrent)
+								flushClaims(e.t, other.w)
+							}
+							return
+						}
 						if state == "exact" {
 							other.hash = strings.Repeat("b", 40)
 						}
 						a := other.begin()
 						a.send(e.ctx)
 						switch state {
-						case "refused":
+						case "refused", "legacy":
+							a.answer(400, time.Time{})
+							a.fail(core.ErrReleaseRejected)
+						case "declined":
+							a.answer(451, time.Time{})
+							a.fail(ErrAddRefused)
+						case "lookup failed":
+							a.answer(200, time.Time{})
+							a.fail(errors.Join(errDuplicateTorrent, ErrBlockedHash))
+						case "server error":
+							a.answer(503, time.Time{})
 							a.fail(core.ErrReleaseRejected)
 						case "unclear":
 							a.fail(ErrTransport)
@@ -1617,8 +1640,13 @@ func TestKeepRemovalOtherClaim(t *testing.T) {
 							a.ack(e.ans)
 						}
 						flushClaims(e.t, other.w)
+						if state == "legacy" {
+							if _, err := db.ExecContext(e.ctx, `UPDATE debrid_claims SET evidence='' WHERE claim_id=?`, a.id); err != nil {
+								e.t.Fatal(err)
+							}
+						}
 					})
-					want := c.deletes && (!hooked || state == "refused")
+					want := c.deletes && (!hooked || state == "refused" || state == "declined")
 					if got != boolInt(want) {
 						t.Fatalf("deletes %d, want %t", got, want)
 					}
