@@ -355,38 +355,52 @@ func projectStoredPostings(keys, lexemes, join string, franchise, postgres bool)
 
 // projectStoredPostingsOf is projectStoredPostings with the predicate that
 // selects a title's searched names (fields 0 to 3) given by the caller.
+//
+// A franchise's names are posted under each of its listed members (f:
+// grams), with the member's kind and rank, as the member's own names are:
+// a franchise list is then walked in rank order like any title list, and
+// a member's rank change, alias or deletion moves its franchise postings
+// with its own. A title's projection holds both. The franchise projection
+// (franchise) holds only the franchise postings of the members of the
+// collections keys selects.
 func projectStoredPostingsOf(keys, lexemes, join, titleFields string, franchise, postgres bool) string {
-	from := "CROSS JOIN json_each(ether_lexeme_terms(n.words," + fmt.Sprint(flagInt(franchise)) + ")) AS term"
+	from := "CROSS JOIN json_each(ether_lexeme_terms(n.words,n.franchise)) AS term"
 	gram, tier := `term.value->>'Gram'`, `CAST(term.value->>'Tier' AS INTEGER)`
+	own, named, collation, inner := "0", "1", "", " CROSS JOIN "
+	if postgres {
+		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words,n.franchise) AS term"
+		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
+		own, named, collation, inner = "FALSE", "TRUE", postgresLexemeCollation, " JOIN "
+	}
 	fields := titleFields + " AND " + searchWithoutAlias("n.key")
 	group := ",t.type,t.year,t.released_ts,t.release_epoch,t.manual_type,t.popularity,t.vote_count"
-	kind, year, undated, collation := "t.type", "t.year", searchPostingUndated("t"), ""
-	if postgres {
-		from = "CROSS JOIN LATERAL ether_lexeme_terms(n.words," + fmt.Sprint(franchise) + ") AS term"
-		gram, tier = "(term.gram COLLATE \"C\")", "term.tier"
-		collation = postgresLexemeCollation
-	}
-	minTier := "MIN(" + tier + ")"
+	kind, year, undated := "t.type", "t.year", searchPostingUndated("t")
 	band, rank := searchImpactBand("t"), searchImpactRank("t")
-	if franchise {
-		fields = "n.field=5"
-		join, group, kind, year, undated, band, rank = "", "", "''", "0", "0", "0", "0"
-	}
-	keyFilter := ""
+	keyFilter, memberFilter := "", ""
 	if keys != "" {
 		keyFilter = "n.key" + keys + " AND "
+		memberFilter = keyFilter
+		if franchise {
+			memberFilter = "n.collection_id" + keys + " AND "
+		}
 	}
-	var wordSource string
+	// Members are probed by key (a title's) or by collection (a
+	// franchise's), and their franchise's names by the collection.
+	franchiseLexemes := strings.Replace(lexemes, "catalog_search_lexemes n", "catalog_search_lexemes fl", 1)
+	words := "fl.words"
+	franchiseNames := "SELECT n.key,CASE WHEN substr(" + words + ",length(" + words + ")-10)" + collation + "=' collection' THEN substr(" +
+		words + ",1,length(" + words + ")-11) ELSE " + words + " END AS words," + named + " AS franchise " +
+		"FROM catalog_search_franchise_members n" + inner + franchiseLexemes + " ON fl.key=n.collection_id AND fl.field=5 WHERE " +
+		memberFilter + searchWithoutAlias("n.key")
+	wordSource := franchiseNames
 	if !franchise {
-		wordSource = "SELECT key,words FROM (SELECT key,words,ROW_NUMBER() OVER (PARTITION BY key ORDER BY field,id) AS ordinal FROM (" +
+		wordSource = "SELECT key,words," + own + " AS franchise FROM (SELECT key,words,ROW_NUMBER() OVER (PARTITION BY key ORDER BY field,id) AS ordinal FROM (" +
 			"SELECT n.key,n.words,n.field,n.id,ROW_NUMBER() OVER (PARTITION BY n.key,n.words ORDER BY n.field,n.id) AS pick " +
 			"FROM " + lexemes + " WHERE " + keyFilter + fields +
-			") named WHERE pick=1) distinct_names WHERE ordinal<=" + fmt.Sprint(searchMaxNames)
-	} else {
-		wordSource = "SELECT key,CASE WHEN substr(words,length(words)-10)" + collation + "=' collection' THEN substr(words,1,length(words)-11) ELSE words END AS words " +
-			"FROM " + lexemes + " WHERE " + keyFilter + fields
+			") named WHERE pick=1) distinct_names WHERE ordinal<=" + fmt.Sprint(searchMaxNames) +
+			" UNION ALL " + franchiseNames
 	}
-	return "SELECT " + gram + " AS gram,n.key AS key," + minTier + " AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
+	return "SELECT " + gram + " AS gram,n.key AS key," + "MIN(" + tier + ") AS tier," + kind + " AS kind," + year + " AS year," + undated + " AS undated," +
 		band + " AS band," + rank + " AS impact FROM (" + wordSource + ") n" + join +
 		" " + from + " GROUP BY " + gram + ",n.key" + group
 }
@@ -396,9 +410,12 @@ func storedPostingsRebuildSQL(keys string, franchise, postgres bool) (string, st
 }
 
 func storedPostingsChanges(index, keys, projected string, franchise, postgres bool) (string, string) {
-	scope := "substr(gram,1,2)<>'f:'"
+	// A title's projection holds every posting of the title. A franchise's
+	// holds the franchise postings of its members; a title that left it
+	// drops them with its own rebuild.
+	scope := "(key" + keys + ")"
 	if franchise {
-		scope = "substr(gram,1,2)='f:'"
+		scope = "key IN (SELECT m.key FROM catalog_search_franchise_members m WHERE m.collection_id" + keys + ") AND substr(gram,1,2)='f:'"
 	}
 	collation := ""
 	if postgres {
@@ -406,7 +423,7 @@ func storedPostingsChanges(index, keys, projected string, franchise, postgres bo
 	}
 	// Keep postings present before and after a rename. Their counters and
 	// spelling signatures only change when a document joins or leaves a range.
-	deleteSQL := "DELETE FROM catalog_search_postings" + index + " WHERE (key" + keys + ") AND " + scope +
+	deleteSQL := "DELETE FROM catalog_search_postings" + index + " WHERE " + scope +
 		" AND (key,gram" + collation + ") NOT IN (SELECT next_postings.key,next_postings.gram" + collation + " FROM (" + projected + ") next_postings)"
 	insertSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band,impact) " + projected +
 		" ORDER BY 1,2 ON CONFLICT(gram,key) DO UPDATE SET tier=excluded.tier,kind=excluded.kind,year=excluded.year,undated=excluded.undated," +

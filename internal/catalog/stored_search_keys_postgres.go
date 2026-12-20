@@ -7,8 +7,7 @@ import (
 
 // renderPostgresPostingRanks reads what renderRankedPostingRanks reads, row
 // for row, in a statement that does not grow with the query: its text
-// depends only on the media types, whether franchise names are searched and
-// the viewer's rules.
+// depends only on the media types and the viewer's rules.
 //
 // PostgreSQL plans every execution of a statement with parameters again
 // (a generic plan cannot know a page's gram, and costs more), and planning
@@ -16,28 +15,28 @@ import (
 // ms to plan on an idle server (75 to 150 ms on a loaded one) for a 1 ms
 // read. Here the arms are rows of parameter arrays,
 // and one LATERAL read of each shape (the whole list, the walk of its
-// tiers, a franchise) runs once per arm row. Each arm's filter is data too
+// tiers) runs once per arm row. A franchise list is a list of its members'
+// postings (projectStoredPostingsOf), read the same way. Each arm's filter is data too
 // (storedArmFilter), so neither the terms of a query nor its corrections
 // add to the statement. Each read is a subquery the planner cannot pull up
 // (LIMIT, or OFFSET 0), so every arm row drives its own index range: pulled
 // up, a whole-list read joins the arm rows to the posting table instead.
 func (c *Catalog) renderPostgresPostingRanks(arms []storedPostingArm, visible string, visibleArgs []any, prefix int, count bool) storedLexemeRankSource {
 	type block struct {
-		kinds     string
-		franchise bool
-		arms      []storedPostingArm
+		kinds string
+		arms  []storedPostingArm
 	}
 	var blocks []*block
 	for _, arm := range arms {
 		var into *block
 		for _, b := range blocks {
-			if b.kinds == arm.kinds && b.franchise == arm.franchise {
+			if b.kinds == arm.kinds {
 				into = b
 				break
 			}
 		}
 		if into == nil {
-			into = &block{kinds: arm.kinds, franchise: arm.franchise}
+			into = &block{kinds: arm.kinds}
 			blocks = append(blocks, into)
 		}
 		into.arms = append(into.arms, arm)
@@ -45,7 +44,7 @@ func (c *Catalog) renderPostgresPostingRanks(arms []storedPostingArm, visible st
 	var chunks []string
 	var args []any
 	for _, b := range blocks {
-		sql, bind := c.renderPostgresPostingBlock(b.arms, b.kinds, b.franchise, visible, visibleArgs, prefix, count)
+		sql, bind := c.renderPostgresPostingBlock(b.arms, b.kinds, visible, visibleArgs, prefix, count)
 		chunks = append(chunks, sql)
 		args = append(args, bind...)
 	}
@@ -66,7 +65,6 @@ type postgresPostingArms struct {
 	rangeLo, rangeHi                                  []string
 	probeFilter, probeTerm, needleFilter, needleTerm  []int64
 	needle                                            []string
-	filtered                                          bool
 }
 
 func newPostgresPostingArms(arms []storedPostingArm) *postgresPostingArms {
@@ -125,9 +123,6 @@ func newPostgresPostingArms(arms []storedPostingArm) *postgresPostingArms {
 				probe = 1
 			}
 		}
-		if f.terms != nil || f.infix != "" || f.words != "" || f.yearOp != 0 || f.notGram != "" {
-			a.filtered = true
-		}
 		a.lo, a.hi, a.strict, a.ranged = append(a.lo, lo), append(a.hi, hi), append(a.strict, strict), append(a.ranged, ranged)
 		a.name = append(a.name, int64(arm.nameRank))
 		a.base = append(a.base, int64(storedPostingBase[min(arm.tier, len(storedPostingBase)-1)]))
@@ -174,23 +169,18 @@ func postgresArmGram(alias string) string {
 	return alias + ".gram>=a.lo AND " + alias + ".gram<a.hi AND (a.strict=0 OR " + alias + ".gram>a.lo)"
 }
 
-func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds string, franchise bool, visible string, visibleArgs []any, prefix int, count bool) (string, []any) {
+func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds string, visible string, visibleArgs []any, prefix int, count bool) (string, []any) {
 	rows := newPostgresPostingArms(arms)
 	from, args := rows.from()
 	tail := func(kind string) (string, []any) {
 		where := []string{kind + " IN (" + kinds + ")"}
 		var bind []any
-		if franchise && !count {
-			where = append(where, franchiseListed)
-		}
 		if !count && visible == "" {
 			where = append(where, "t.adult=0", searchWithoutAlias("t.key"))
 		}
-		if !franchise || rows.filtered {
-			filter, filterArgs := rows.filter()
-			where = append(where, filter)
-			bind = append(bind, filterArgs...)
-		}
+		filter, filterArgs := rows.filter()
+		where = append(where, filter)
+		bind = append(bind, filterArgs...)
 		if visible != "" {
 			where = append(where, visible)
 			bind = append(bind, visibleArgs...)
@@ -199,11 +189,7 @@ func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds stri
 	}
 	name := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END ELSE a.name_rank END"
 	base := "CASE WHEN a.coverage=1 THEN CASE p.tier WHEN 0 THEN 1000 WHEN 1 THEN 960 WHEN 2 THEN 840 WHEN 3 THEN 720 ELSE 570 END ELSE a.base END"
-	rank := "p.impact"
-	if franchise {
-		rank = searchImpactRank("t")
-	}
-	score := "(" + base + "+" + rank + ")/1000.0"
+	score := "(" + base + "+p.impact)/1000.0"
 	if count {
 		score = "CASE WHEN a.coverage=1 THEN CASE WHEN p.tier<=2 THEN 1.0 ELSE 0.5 END WHEN a.tier<=" +
 			strconv.Itoa(postingNameStart) + " THEN 1.0 ELSE 0.5 END"
@@ -215,29 +201,12 @@ func (c *Catalog) renderPostgresPostingBlock(arms []storedPostingArm, kinds stri
 	if count {
 		join, key = "", "p.key"
 	}
-	if franchise {
-		if count {
-			join = " CROSS JOIN LATERAL (SELECT key FROM catalog_search_franchise_members WHERE collection_id=p.key OFFSET 0) AS member"
-			key, kind = "member.key", "'movie'"
-		} else {
-			join = " CROSS JOIN LATERAL (SELECT * FROM catalog_titles WHERE collection_id=p.key OFFSET 0) AS t"
-			kind = "t.type"
-		}
-	}
 	columns := "SELECT " + key + " AS key," + name + " AS name_rank," + score + " AS score"
 	if count || prefix <= 0 {
 		where, bind := tail(kind)
 		args = append(args, bind...)
 		return "SELECT r.key,r.name_rank,r.score FROM " + from + " CROSS JOIN LATERAL (" + columns +
 			" FROM catalog_search_postings p" + join + " WHERE " + postgresArmGram("p") + " AND " + where + " OFFSET 0) AS r", args
-	}
-	if franchise {
-		where, bind := tail(kind)
-		args = append(args, bind...)
-		args = append(args, prefix)
-		return "SELECT r.key,r.name_rank,r.score FROM " + from + " CROSS JOIN LATERAL (" + columns +
-			" FROM catalog_search_postings p" + join + " WHERE " + postgresArmGram("p") + " AND " + where +
-			" GROUP BY 1,2,3 ORDER BY score DESC,key LIMIT ?) AS r", args
 	}
 	// A list of at most read postings is read whole and ranked; a longer
 	// one is walked tier by tier in stored rank order (the probe decides).

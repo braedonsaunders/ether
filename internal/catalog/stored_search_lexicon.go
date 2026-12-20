@@ -256,8 +256,6 @@ func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error 
 		ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id`
 	titlePostingsSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band,impact) " +
 		storedPostingsProjectedSQL("", false, true) + " ON CONFLICT(gram,key) DO NOTHING"
-	franchisePostingsSQL := "INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band,impact) " +
-		storedPostingsProjectedSQL("", true, true) + " ON CONFLICT(gram,key) DO NOTHING"
 	frequencySQL := `INSERT INTO catalog_search_frequency(gram,documents,movies,shows,seasons,episodes,undated_movies,undated_shows)
 		SELECT gram,COUNT(*),
 		 COALESCE(SUM(CASE WHEN kind COLLATE "C"='movie' THEN 1 ELSE 0 END),0),
@@ -284,7 +282,6 @@ func rebuildPostgresStoredLexiconRestore(ctx context.Context, tx *sql.Tx) error 
 	if err := store.RebuildPostgresRestoreTables(ctx, tx, storedLexiconProjectionTables, append(statements,
 		membersSQL,
 		titlePostingsSQL,
-		franchisePostingsSQL,
 		frequencySQL,
 		spellingsSQL,
 	)...); err != nil {
@@ -558,11 +555,12 @@ func (c *Catalog) fillStoredLexiconBatch(ctx context.Context, tx *sql.Tx, dialec
 	// lexemes, postings, and progress together.
 	bound := fmt.Sprintf("t.key>%d AND t.key<=%d", last, high)
 	titleKeys := " IN (SELECT t.key FROM catalog_titles t WHERE " + bound + ")"
-	franchiseKeys := " IN (SELECT t.collection_id FROM catalog_titles t WHERE " + bound + " AND t.collection_id>0)"
 	pg := dialect == store.Postgres
+	// A title's postings include its franchise's (projectStoredPostingsOf):
+	// the batch's members first, then their postings.
 	members := "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT t.key,t.collection_id FROM catalog_titles t WHERE " +
 		bound + " AND t.type='movie' AND t.adult=0 AND t.collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;\n"
-	if _, err := tx.ExecContext(ctx, members+rebuildStoredPostings(titleKeys, false, pg)+rebuildStoredPostings(franchiseKeys, true, pg)); err != nil {
+	if _, err := tx.ExecContext(ctx, members+rebuildStoredPostings(titleKeys, false, pg)); err != nil {
 		return false, err
 	}
 	_, err = tx.ExecContext(ctx, "UPDATE catalog_search_lexicon_progress SET last_key=? WHERE id=1", high)
@@ -579,26 +577,18 @@ func (c *Catalog) fillSQLiteStoredLexiconRange(ctx context.Context, tx *sql.Tx, 
 		return err
 	}
 	const bound = "t.key>? AND t.key<=?"
-	const titleKeys = ">? AND n.key<=?"
-	const franchiseKeys = " IN (SELECT t.collection_id FROM catalog_titles t NOT INDEXED WHERE " + bound + " AND t.collection_id>0)"
 	const members = "INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT t.key,t.collection_id FROM catalog_titles t NOT INDEXED WHERE " +
 		bound + " AND t.type='movie' AND t.adult=0 AND t.collection_id>0 ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id"
 	if _, err := tx.ExecContext(ctx, members, last, high); err != nil {
 		return err
 	}
-	for _, scope := range []struct {
-		postingKeys, lexemeKeys string
-		franchise               bool
-	}{
-		{">? AND key<=?", titleKeys, false},
-		{franchiseKeys, franchiseKeys, true},
-	} {
-		projected := c.sqliteBoundedPostingsSQL(scope.lexemeKeys, scope.franchise)
-		remove, upsert := storedPostingsChanges("", scope.postingKeys, projected, scope.franchise, false)
-		if _, err := tx.ExecContext(ctx, remove, last, high, last, high); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, upsert, last, high); err != nil {
+	// A title's postings include its franchise's (projectStoredPostingsOf).
+	// The projection reads the range twice: the titles' names and their
+	// franchises' names.
+	projected := c.sqliteBoundedPostingsSQL(">?1 AND n.key<=?2", false)
+	remove, upsert := storedPostingsChanges("", ">?1 AND key<=?2", projected, false, false)
+	for _, statement := range []string{remove, upsert} {
+		if _, err := tx.ExecContext(ctx, statement, last, high); err != nil {
 			return err
 		}
 	}

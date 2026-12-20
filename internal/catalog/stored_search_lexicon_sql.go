@@ -111,7 +111,7 @@ CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_update
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_title_delete AFTER DELETE ON catalog_titles BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
- DELETE FROM catalog_search_postings WHERE key=OLD.key AND substr(gram,1,2)<>'f:';
+ DELETE FROM catalog_search_postings WHERE key=OLD.key;
  DELETE FROM catalog_search_pending WHERE key=OLD.key AND kind IN ('title','impact');
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_alt_insert AFTER INSERT ON catalog_alt_titles BEGIN
@@ -131,7 +131,8 @@ CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_insert AFTER INSER
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_delete AFTER DELETE ON catalog_franchises BEGIN
  DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
- DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND substr(gram,1,2)='f:';
+ DELETE FROM catalog_search_postings WHERE key IN (SELECT m.key FROM catalog_search_franchise_members m WHERE m.collection_id=OLD.collection_id)
+  AND substr(gram,1,2)='f:';
  DELETE FROM catalog_search_pending WHERE key=OLD.collection_id AND kind='franchise';
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_stored_lexicon_franchise_update AFTER UPDATE OF collection_id,name,member_count ON catalog_franchises
@@ -153,7 +154,7 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_update AFTER UPDATE
  INSERT INTO catalog_search_franchise_members(key,collection_id) SELECT NEW.key,NEW.collection_id
  WHERE NEW.type='movie' AND NEW.adult=0 AND NEW.collection_id>0
  ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;
-END;
+ ` + queue("title", "OLD.key", "OLD.key<>NEW.key") + queue("title", "NEW.key", "1") + `END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_franchise_member_delete AFTER DELETE ON catalog_titles
  WHEN OLD.collection_id>0 BEGIN
  DELETE FROM catalog_search_franchise_members WHERE key=OLD.key;
@@ -166,14 +167,14 @@ CREATE TRIGGER IF NOT EXISTS catalog_search_posting_title_impact
  ` + queue("impact", "NEW.key", "1") + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_alias_insert AFTER INSERT ON catalog_identity_alias BEGIN
- DELETE FROM catalog_search_postings WHERE key=NEW.old_key AND substr(gram,1,2)<>'f:';
+ DELETE FROM catalog_search_postings WHERE key=NEW.old_key;
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_alias_delete AFTER DELETE ON catalog_identity_alias BEGIN
  ` + queue("title", "OLD.old_key", "1") + `
 END;
 CREATE TRIGGER IF NOT EXISTS catalog_search_alias_update AFTER UPDATE OF old_key ON catalog_identity_alias
  WHEN OLD.old_key<>NEW.old_key BEGIN
- DELETE FROM catalog_search_postings WHERE key=NEW.old_key AND substr(gram,1,2)<>'f:';
+ DELETE FROM catalog_search_postings WHERE key=NEW.old_key;
  ` + queue("title", "OLD.old_key", "1") + `
 END;
 `
@@ -229,7 +230,7 @@ BEGIN
  IF TG_OP<>'INSERT' THEN
   DELETE FROM catalog_search_lexemes WHERE key=OLD.key AND field<>5;
   IF TG_OP='DELETE' OR OLD.key<>NEW.key THEN
-   DELETE FROM catalog_search_postings WHERE key=OLD.key AND substr(gram,1,2)<>'f:';
+   DELETE FROM catalog_search_postings WHERE key=OLD.key;
   END IF;
  END IF;
  IF TG_OP<>'DELETE' THEN
@@ -276,7 +277,8 @@ BEGIN
  IF TG_OP<>'INSERT' THEN
   DELETE FROM catalog_search_lexemes WHERE key=OLD.collection_id AND field=5;
   IF TG_OP='DELETE' OR OLD.collection_id<>NEW.collection_id THEN
-   DELETE FROM catalog_search_postings WHERE key=OLD.collection_id AND substr(gram,1,2)='f:';
+   DELETE FROM catalog_search_postings WHERE key IN (SELECT m.key FROM catalog_search_franchise_members m WHERE m.collection_id=OLD.collection_id)
+    AND substr(gram,1,2)='f:';
   END IF;
  END IF;
  IF TG_OP<>'DELETE' THEN
@@ -290,7 +292,7 @@ CREATE OR REPLACE TRIGGER catalog_stored_lexicon_franchise AFTER INSERT OR DELET
 CREATE OR REPLACE FUNCTION ether_refresh_search_impact() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
  UPDATE catalog_search_postings SET band=` + searchImpactBand("NEW") + `,impact=` + searchImpactRank("NEW") + `,
- year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key AND substr(gram,1,2)<>'f:';
+ year=NEW.year,undated=` + searchPostingUndated("NEW") + ` WHERE key=NEW.key;
  RETURN NULL;
 END $$;
 CREATE OR REPLACE TRIGGER catalog_search_posting_title_impact AFTER UPDATE OF popularity,vote_count,year,released_ts,release_epoch,manual_type ON catalog_titles
@@ -311,6 +313,11 @@ BEGIN
    INSERT INTO catalog_search_franchise_members(key,collection_id) VALUES(NEW.key,NEW.collection_id)
    ON CONFLICT(key) DO UPDATE SET collection_id=excluded.collection_id;
   END IF;
+  -- A title's postings include its franchise's names. A new title's
+  -- lexeme trigger, which runs after this one, writes them.
+  IF TG_OP='UPDATE' THEN
+   ` + rebuildStoredPostings("=NEW.key", false, true) + `
+  END IF;
  END IF;
  RETURN NULL;
 END $$;
@@ -321,7 +328,7 @@ CREATE OR REPLACE FUNCTION ether_sync_search_alias() RETURNS trigger LANGUAGE pl
 BEGIN
  IF TG_OP='UPDATE' AND OLD.old_key=NEW.old_key THEN RETURN NULL; END IF;
  IF TG_OP<>'DELETE' THEN
-  DELETE FROM catalog_search_postings WHERE key=NEW.old_key AND substr(gram,1,2)<>'f:';
+  DELETE FROM catalog_search_postings WHERE key=NEW.old_key;
  END IF;
  IF TG_OP<>'INSERT' THEN
   ` + rebuildStoredPostings("=OLD.old_key", false, true) + `

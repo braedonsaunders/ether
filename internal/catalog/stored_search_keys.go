@@ -723,8 +723,8 @@ func storedPostingTiers(gram string) []int {
 //     the best of those: no title outside them can rank above the page. A
 //     range walks the short-prefix list that holds it and probes the range by
 //     key; a posting's rank is its title's, the same in both lists.
-//   - A franchise list is read whole: its members are ranked by their own
-//     titles' ranks, which no franchise posting holds in order.
+//   - A franchise list is a list of its members' postings, read the same
+//     way.
 //
 // One bounded probe picks the branch, so the statement shape never depends
 // on the data.
@@ -735,9 +735,6 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 	for _, arm := range arms {
 		name := fmt.Sprint(arm.nameRank)
 		rank := "p.impact"
-		if arm.franchise {
-			rank = searchImpactRank("t")
-		}
 		base := strconv.Itoa(storedPostingBase[min(arm.tier, len(storedPostingBase)-1)])
 		if arm.coverage {
 			name = "CASE p.tier WHEN 0 THEN 2 WHEN 1 THEN 1 ELSE 0 END"
@@ -761,22 +758,8 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 		if count {
 			join, key = "", "p.key"
 		}
-		if arm.franchise {
-			if count {
-				// Franchise postings address collections. The covering
-				// membership table expands them without another title join,
-				// probed by each posting's collection, never scanned.
-				join = ordered + "catalog_search_franchise_members member ON member.collection_id=p.key"
-				key, kind = "member.key", "'movie'"
-			} else {
-				join = ordered + "catalog_titles t ON t.collection_id=p.key"
-				kind = "t.type"
-			}
-		}
+		// A franchise's postings are its listed members' (projectStoredPostingsOf).
 		tailWhere := []string{kind + " IN (" + arm.kinds + ")"}
-		if arm.franchise && !count {
-			tailWhere = append(tailWhere, franchiseListed)
-		}
 		var tailArgs []any
 		if !count && visible == "" {
 			tailWhere = append(tailWhere, "t.adult=0", searchWithoutAlias("t.key"))
@@ -805,14 +788,6 @@ func (c *Catalog) renderRankedPostingRanks(arms []storedPostingArm, visible stri
 		group := ""
 		if arm.gramEnd != "" {
 			group = " GROUP BY 1,2,3"
-		}
-		if arm.franchise {
-			args = append(args, gramBind...)
-			args = append(args, tailArgs...)
-			args = append(args, prefix)
-			chunks = append(chunks, "SELECT * FROM ("+columns+" FROM catalog_search_postings p"+join+
-				" WHERE "+gramPred+" AND "+tailSQL+group+" ORDER BY score DESC,key LIMIT ?) AS posting_franchise")
-			continue
 		}
 		probePred, probeBind := arm.gramWhere("c")
 		read := max(storedPostingCompleteRead, prefix)

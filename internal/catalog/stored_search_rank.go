@@ -25,6 +25,12 @@ import (
 //   - Version 2 ranks the postings written before version 1, in chunks, after
 //     the server listens. Readers keep the previous ranking until it is
 //     recorded (storedRankReady), and then switch in one step.
+//   - Version 3 installs the writers that post a franchise's names under
+//     each listed member, ranked as the member (projectStoredPostingsOf),
+//     and version 4 moves the franchise postings written before it, posted
+//     under the collection and unranked, in chunks after the server
+//     listens. Readers keep the previous ranking until version 4 is
+//     recorded.
 //   - storedSearchRankOrder serves a list in rank order, also after the
 //     server listens and after version 2: PostgreSQL builds an index, and
 //     SQLite moves the postings into a table clustered in that order.
@@ -34,6 +40,8 @@ const (
 	storedSearchRankComponent = "catalog_search_rank"
 	storedSearchRankColumn    = 1
 	storedSearchRankBackfill  = 2
+	storedSearchRankWriters   = 3
+	storedSearchRankFranchise = 4
 	storedSearchRankOrder     = "catalog_search_rank_order"
 	// About 5,000 postings: a title has some 25 (the swap turn, swapBatch).
 	storedSearchRankBatch = 200
@@ -59,6 +67,12 @@ func init() {
 	store.Register(storedSearchRankComponent, storedSearchRankBackfill, "")
 	store.RegisterSQLiteChunks(storedSearchRankComponent, storedSearchRankBackfill, rankStoredPostingsChunks(store.SQLite))
 	store.RegisterPostgresChunks(storedSearchRankComponent, storedSearchRankBackfill, rankStoredPostingsChunks(store.Postgres))
+	store.Register(storedSearchRankComponent, storedSearchRankWriters, "")
+	store.RegisterSQLiteApply(storedSearchRankComponent, storedSearchRankWriters, installRankedFranchiseWriters(store.SQLite))
+	store.RegisterPostgresApply(storedSearchRankComponent, storedSearchRankWriters, installRankedFranchiseWriters(store.Postgres))
+	store.Register(storedSearchRankComponent, storedSearchRankFranchise, "")
+	store.RegisterSQLiteChunks(storedSearchRankComponent, storedSearchRankFranchise, rankFranchisePostingsChunks(store.SQLite))
+	store.RegisterPostgresChunks(storedSearchRankComponent, storedSearchRankFranchise, rankFranchisePostingsChunks(store.Postgres))
 
 	// Version 1 orders the postings by rank: PostgreSQL builds the rank
 	// index (a deferred index), SQLite moves the postings into a table
@@ -149,6 +163,88 @@ func rankStoredPostingsChunk(ctx context.Context, tx *sql.Tx, dialect store.Dial
 	return strconv.FormatInt(last.Int64, 10), false, nil
 }
 
+// installRankedFranchiseWriters replaces the writers of a database whose
+// stored search is installed (a new one installs them with it).
+func installRankedFranchiseWriters(dialect store.Dialect) func(context.Context, *sql.Tx) error {
+	return func(ctx context.Context, tx *sql.Tx) error {
+		if dialect == store.Postgres {
+			exists, err := storedPostingTableExists(ctx, tx, dialect)
+			if err != nil || !exists {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, postgresLexiconTriggers())
+			return err
+		}
+		var installed bool
+		if err := tx.QueryRowContext(ctx, sqliteStoredLexiconInstalled).Scan(&installed); err != nil || !installed {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, sqliteLexiconLegacyTriggerDrops+
+			"DROP TRIGGER IF EXISTS catalog_search_franchise_member_update;\n"+
+			sqliteStoredPostingTriggers+sqliteLexiconTriggers())
+		return err
+	}
+}
+
+// storedFranchiseMoveBatch is how many collections one chunk moves: a
+// listed franchise has a handful of members and names.
+const storedFranchiseMoveBatch = 100
+
+// rankFranchisePostingsChunks moves the franchise postings written before
+// version 3, a batch of collections at a time: their postings under the
+// collection (kind ”) leave, and the franchise's members get theirs. A
+// collection whose franchise is gone has no members to post. The first
+// chunk, which an online upgrade runs before the server listens, does no
+// work.
+func rankFranchisePostingsChunks(dialect store.Dialect) func(context.Context, *sql.Tx, string) (string, bool, error) {
+	return func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		if cursor == "" {
+			return "start", false, nil
+		}
+		exists, err := storedPostingTableExists(ctx, tx, dialect)
+		if err != nil || !exists {
+			return "", true, err
+		}
+		collation := ""
+		if dialect == store.Postgres {
+			collation = postgresLexemeCollation
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT DISTINCT key FROM catalog_search_postings
+			WHERE gram`+collation+`>='f:' AND gram`+collation+`<'f;' AND kind='' ORDER BY key LIMIT ?`, storedFranchiseMoveBatch)
+		if err != nil {
+			return "", false, err
+		}
+		var ids []string
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return "", false, err
+			}
+			ids = append(ids, strconv.FormatInt(id, 10))
+		}
+		if err := rows.Close(); err != nil {
+			return "", false, err
+		}
+		if len(ids) == 0 {
+			return "", true, nil
+		}
+		keys := " IN (" + strings.Join(ids, ",") + ")"
+		if _, err := tx.ExecContext(ctx, `DELETE FROM catalog_search_postings WHERE key`+keys+
+			` AND gram`+collation+`>='f:' AND gram`+collation+`<'f;' AND kind=''`); err != nil {
+			return "", false, err
+		}
+		remove, upsert := storedPostingsChanges("", keys, projectStoredPostings(keys, "catalog_search_lexemes n",
+			orderedJoinFor(dialect)+"catalog_titles t ON t.key=n.key", true, dialect == store.Postgres), true, dialect == store.Postgres)
+		for _, statement := range []string{remove, upsert} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return "", false, err
+			}
+		}
+		return "next", false, nil
+	}
+}
+
 const storedRankReadyKey = "catalog:stored-search-rank-ready"
 
 // storedRankReady reports whether every posting carries its stored rank, so
@@ -162,7 +258,7 @@ func (c *Catalog) storedRankReady(ctx context.Context) bool {
 		if c.storedRankDone.Load() {
 			return true, nil
 		}
-		applied, err := store.Applied(ctx, c.db, storedSearchRankComponent, storedSearchRankBackfill)
+		applied, err := store.Applied(ctx, c.db, storedSearchRankComponent, storedSearchRankFranchise)
 		if err != nil || !applied {
 			// Not yet (or not readable now): the previous ranking.
 			return false, nil

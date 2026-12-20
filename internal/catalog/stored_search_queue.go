@@ -128,13 +128,13 @@ FROM ` + queue + ` CROSS JOIN catalog_franchises f ON f.collection_id=q.key
 WHERE q.kind='franchise' AND q.id<=?1 AND f.member_count>=2 AND f.name<>''
 ON CONFLICT(key,field,name) DO NOTHING`
 	remove, upsert = storedPostingsChanges(postings, queued("franchise"),
-		projectStoredPostings(queued("franchise"), lexemes, "", true, false), true, false)
+		projectStoredPostings(queued("franchise"), lexemes, " CROSS JOIN catalog_titles t ON t.key=n.key", true, false), true, false)
 	q.franchises = []string{names, remove, upsert}
 
 	impact := "(SELECT " + searchImpactBand("t") + "," + searchImpactRank("t") + ",t.year," + searchPostingUndated("t") +
 		" FROM catalog_titles t WHERE t.key=catalog_search_postings.key)"
 	q.impacts = []string{`UPDATE catalog_search_postings` + postings + ` SET (band,impact,year,undated)=` + impact + `
-WHERE key` + queued("impact") + ` AND substr(gram,1,2)<>'f:' AND (band,impact,year,undated) IS DISTINCT FROM ` + impact + `
+WHERE key` + queued("impact") + ` AND (band,impact,year,undated) IS DISTINCT FROM ` + impact + `
 AND EXISTS(SELECT 1 FROM catalog_titles t WHERE t.key=catalog_search_postings.key)`}
 
 	q.done = []string{

@@ -22,6 +22,8 @@ func TestStoredSearchRankIsWrittenKeptAndBackfilled(t *testing.T) {
 		{Key: core.MovieKey(41), Type: core.TypeMovie, Title: "Rank Zero", Released: released},
 		{Key: core.MovieKey(42), Type: core.TypeMovie, Title: "Rank Some", Released: released, Popularity: 7, VoteCount: 30},
 		{Key: core.MovieKey(43), Type: core.TypeMovie, Title: "Rank Top", Released: released, Popularity: 900, VoteCount: 90000},
+		{Key: core.MovieKey(44), Type: core.TypeMovie, Title: "Saga One", Released: released, Popularity: 3, VoteCount: 40, CollectionID: 77, CollectionName: "Rank Saga Collection"},
+		{Key: core.MovieKey(45), Type: core.TypeMovie, Title: "Saga Two", Released: released, Popularity: 60, VoteCount: 5000, CollectionID: 77, CollectionName: "Rank Saga Collection"},
 	}
 	if err := c.upsertMany(ctx, titles, upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
@@ -41,12 +43,34 @@ func TestStoredSearchRankIsWrittenKeptAndBackfilled(t *testing.T) {
 		}
 	}
 	check("written")
+	// A franchise's names are posted under each member, with its rank.
+	checkFranchise := func(when string) {
+		t.Helper()
+		for _, title := range titles[3:] {
+			want := quantizeSearchImpactRank(title.Popularity, title.VoteCount)
+			var impact int64
+			if err := c.db.QueryRowContext(ctx, `SELECT impact FROM catalog_search_postings WHERE gram='f:n:ranksaga' AND key=? AND kind='movie'`,
+				title.Key).Scan(&impact); err != nil || impact != want {
+				t.Fatalf("%s: %s franchise posting rank = %d (%v), want %d", when, title.Title, impact, err, want)
+			}
+		}
+		var collections int
+		if err := c.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_postings WHERE substr(gram,1,2)='f:' AND kind=''`).Scan(&collections); err != nil || collections != 0 {
+			t.Fatalf("%s: %d franchise postings still under the collection (%v)", when, collections, err)
+		}
+	}
+	checkFranchise("written")
 
 	titles[0].Popularity, titles[0].VoteCount = 50, 2000
 	if err := c.upsertMany(ctx, titles[:1], upsertOpts{detail: true, browsable: true}); err != nil {
 		t.Fatal(err)
 	}
 	check("after a popularity change")
+	titles[3].Popularity, titles[3].VoteCount = 400, 60000
+	if err := c.upsertMany(ctx, titles[3:4], upsertOpts{detail: true, browsable: true}); err != nil {
+		t.Fatal(err)
+	}
+	checkFranchise("after a member's popularity change")
 
 	if _, err := c.db.ExecContext(ctx, `UPDATE catalog_search_postings SET impact=0`); err != nil {
 		t.Fatal(err)
@@ -74,6 +98,39 @@ func TestStoredSearchRankIsWrittenKeptAndBackfilled(t *testing.T) {
 		cursor = next
 	}
 	check("backfilled")
+
+	// Franchise postings written before they were posted under members
+	// are moved to the members.
+	if _, err := c.db.ExecContext(ctx, `DELETE FROM catalog_search_postings WHERE substr(gram,1,2)='f:'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.db.ExecContext(ctx, `INSERT INTO catalog_search_postings(gram,key,tier,kind,year,undated,band,impact)
+		VALUES('f:n:ranksaga',77,0,'',0,0,0,0),('f:h:ran',77,2,'',0,0,0,0)`); err != nil {
+		t.Fatal(err)
+	}
+	move := rankFranchisePostingsChunks(store.DialectOf(c.db))
+	for cursor, chunks := "", 0; ; chunks++ {
+		if chunks > 10 {
+			t.Fatal("the franchise move did not finish")
+		}
+		tx, err := c.db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, done, err := move(ctx, tx, cursor)
+		if err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		if done {
+			break
+		}
+		cursor = next
+	}
+	checkFranchise("moved")
 }
 
 // An existing SQLite posting table moves into the rank-ordered table online:

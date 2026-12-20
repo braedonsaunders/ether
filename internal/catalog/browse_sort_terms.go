@@ -208,7 +208,12 @@ func (c *Catalog) compileBrowseSort(ctx context.Context, q core.BrowseQuery, ali
 // orderedJoin keeps the driver as SQLite's outer loop. PostgreSQL requires
 // INNER JOIN for a join with an ON clause.
 func (c *Catalog) orderedJoin() string {
-	if store.DialectOf(c.db) == store.Postgres {
+	return orderedJoinFor(store.DialectOf(c.db))
+}
+
+// orderedJoinFor is orderedJoin for a database without a live catalog.
+func orderedJoinFor(dialect store.Dialect) string {
+	if dialect == store.Postgres {
 		return " INNER JOIN "
 	}
 	return " CROSS JOIN "
