@@ -116,12 +116,21 @@ func CheckReadSnapshot(ctx context.Context, db *sql.DB, epoch, version int64, cl
 	return nil
 }
 
-// Fence locks the epoch until commit. PostgreSQL policy triggers update this
-// same row. SQLite explicitly obtains the write lock even on connections that
-// use deferred transactions; it must not rely on a particular DSN.
+// Fence locks the epoch until commit. PostgreSQL policy triggers publish the
+// epoch bump at commit (v12), so a transaction that armed an advance is
+// reported here through its transaction-local setting before the shared row
+// lock is taken. SQLite explicitly obtains the write lock even on connections
+// that use deferred transactions; it must not rely on a particular DSN.
 func Fence(ctx context.Context, db *sql.DB, tx *sql.Tx, expected int64) error {
 	query := `SELECT generation FROM viewer_policy_epoch WHERE id=1`
 	if store.DialectOf(db) == store.Postgres {
+		var advanced bool
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(current_setting('ether.viewer_policy_advanced', true), '') = 'on'`).Scan(&advanced); err != nil {
+			return err
+		}
+		if advanced {
+			return ErrChanged
+		}
 		query += ` FOR SHARE`
 	} else {
 		res, err := tx.ExecContext(ctx, `UPDATE viewer_policy_epoch SET generation=generation WHERE id=1`)
