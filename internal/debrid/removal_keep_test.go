@@ -1544,3 +1544,43 @@ func TestKeepRemovalParity(t *testing.T) {
 		})
 	}
 }
+
+func TestKeepRemovalOtherClaim(t *testing.T) {
+	for _, c := range ruleClasses {
+		for _, hooked := range []bool{false, true} {
+			for _, state := range []string{"refused", "sent", "unclear", "acked", "exact"} {
+				t.Run(fmt.Sprintf("%s/hook=%t/%s", c.kind, hooked, state), func(t *testing.T) {
+					got := runRuleRow(t, c.kind, func(e *ruleEnv) {
+						db := e.scope.w.db
+						if hooked {
+							s := &Service{db: db, cfg: removalOn, playTrials: map[leaseKey]*playTrial{}}
+							s.SetKeepProtected(func(context.Context, KeepRemoval) (bool, error) { return false, nil })
+							e.scope.svc = s
+						}
+						other := claimTestScope(db, c.kind, true)
+						if state == "exact" {
+							other.hash = strings.Repeat("b", 40)
+						}
+						a := other.begin()
+						a.send(e.ctx)
+						switch state {
+						case "refused":
+							a.fail(core.ErrReleaseRejected)
+						case "unclear":
+							a.fail(ErrTransport)
+						case "acked":
+							a.ack(claimAnswer{itemKind: itemTorrent, itemID: "T2"})
+						case "exact":
+							a.ack(e.ans)
+						}
+						flushClaims(e.t, other.w)
+					})
+					want := c.deletes && (!hooked || state == "refused")
+					if got != boolInt(want) {
+						t.Fatalf("deletes %d, want %t", got, want)
+					}
+				})
+			}
+		}
+	}
+}

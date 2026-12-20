@@ -608,9 +608,10 @@ func (a *claimAttempt) othersCommitted(ctx context.Context, id string) bool {
 
 // othersCommittedQuery is two lookups, each served by one index of
 // debrid_claims, that stop at their first match. The hash lookup takes
-// any kind: an add not answered yet names no item.
+// any kind: an add not answered yet names no item. Only a completed
+// refusal rules out another add of the same hash.
 const othersCommittedQuery = `SELECT CASE WHEN EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND item_kind=? AND item_id=? AND claim_id<>?)
- OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND sent_at>=? AND claim_id<>?) THEN 1 ELSE 0 END`
+ OR EXISTS (SELECT 1 FROM debrid_claims WHERE account_fp=? AND info_hash=? AND sent_at>=? AND claim_id<>? AND state<>'refused') THEN 1 ELSE 0 END`
 
 func othersCommittedArgs(account, claim, kind, item, hash string, since int64) []any {
 	return []any{account, kind, item, claim, account, strings.ToLower(hash), since, claim}
