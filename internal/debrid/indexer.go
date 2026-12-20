@@ -477,7 +477,7 @@ func (x *Indexer) SearchWith(ctx context.Context, req core.SearchRequest, arrive
 			break
 		}
 	}
-	if enabled && !anyCached && !hasPack && len(torrents) > 0 && shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx)) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
+	if enabled && !anyCached && !hasPack && len(torrents) > 0 && (core.CompleteDetailSearch(ctx) || shadowed(ctx, lane.SiteSeasonPack, lane.SeasonPacks, lane.CacheChecked, !core.SpeculativeIndexerWork(ctx))) && req.Type == core.TypeEpisode && req.Season > 0 && req.Episode > 0 && ctx.Err() == nil {
 		packCached, packs := x.searchSeasonPacks(ctx, req)
 		for h, ok := range packCached {
 			if ok {

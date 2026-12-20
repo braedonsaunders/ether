@@ -38,6 +38,15 @@ func (s *Service) indexedRecursivePage(ctx context.Context, v *core.User, librar
 	return s.indexedChildPage(ctx, v, library, 0, q)
 }
 
+// The stored child predicates cover catalogue filters on studio, score,
+// certification and runtime without opening each matching series.
+func indexedStudioReleaseQuery(q frontend.ItemQuery) bool {
+	f := q.Filter
+	return q.MediaBrowserTypes && q.Recursive && q.Sort == core.SortReleased && f.Query == "" && len(f.StudioFilters) == 0 &&
+		(f.Studio != "" || len(f.Studios) > 0) &&
+		f.MinRating > 0 && f.MinRuntime > 0 && len(f.ContentRatings) > 0
+}
+
 func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *Library, parentKey core.RatingKey, q frontend.ItemQuery) (core.Page, bool, error) {
 	episodeListing := indexedEpisodeQuery(q) && s.d.StoredEpisodes.HiddenSpecials != nil
 	plainFilter := q.Filter
@@ -50,6 +59,19 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 	// Premiere-date filters apply to the stored episode, not its parent.
 	if len(q.Types) == 1 && q.Types[0] == core.TypeEpisode {
 		plainFilter.ReleasedFilters = nil
+		// These filters are evaluated against the episode row in the
+		// stored-child predicate, so they don't require an expanded tree.
+		if episodeListing {
+			plainFilter.Years = nil
+			plainFilter.YearFrom = 0
+			plainFilter.MinRating = 0
+		}
+	}
+	if indexedStudioReleaseQuery(q) {
+		// Keep the actual predicates for SQL. Test only the remaining
+		// shape for features that need an expanded hierarchy.
+		plainFilter.MinRating, plainFilter.MinRuntime = 0, 0
+		plainFilter.ContentRatings, plainFilter.Studios, plainFilter.Studio = nil, nil, ""
 	}
 	if library == nil || (library.Type != core.TypeShow && library.Type != "") || (!q.Recursive && !(episodeListing && (library.Type == "" || parentKey.Kind() == core.KindSeason))) || q.Limit <= 0 || q.Season != nil || q.StartAt != 0 || q.AdjacentTo != 0 ||
 		!plainRecursiveFilter(plainFilter, library.Type) || s.d.Browse == nil || s.d.PageExclusions == nil || s.d.ParentTitles == nil || !s.d.StoredEpisodes.complete() || (q.Favorite != nil && *q.Favorite) {
@@ -177,7 +199,10 @@ func (s *Service) indexedChildPage(ctx context.Context, v *core.User, library *L
 		}
 		bq := core.BrowseQuery{
 			Filter: filter, Sort: q.Sort, Desc: q.Desc, Offset: offset, Limit: window, NoTotal: q.NoTotal,
-			ListDisplayFacts: filter.Query == "" && typ == core.TypeEpisode && ex.AvailabilityInSQL && (s.d.Protocol == "jellyfin" || s.d.Protocol == "emby"),
+			// Jellyfin's episode artwork and editions read the same page again.
+			// Keep one complete snapshot from the page hydration so those
+			// readers do not need a second cold title and facts batch.
+			ListDisplayFacts: filter.Query == "" && typ == core.TypeEpisode && ex.AvailabilityInSQL && s.d.Protocol == "emby",
 		}
 		if q.Sort.IsLastViewed() {
 			bq.Sort, bq.SortLastViewed, bq.SortViewerID = core.SortTitle, true, v.ID
@@ -326,6 +351,11 @@ func (s *Service) indexedParentEpisodes(ctx context.Context, v *core.User, paren
 		// A single series can use its presentation order and apply rules
 		// before paging. Library-wide requests stay on the bounded index.
 		return core.Page{}, false, nil
+	}
+	if core.CompleteEpisodeList(ctx, parent.Key) && parent.ManualType == "" && s.d.StoredEpisodes.ShowReady != nil {
+		if ready, err := s.d.StoredEpisodes.ShowReady(ctx, parent.Key); !ready || err != nil {
+			return core.Page{}, false, err
+		}
 	}
 	if q.Sort == core.SortEpisodeSequence {
 		if s.d.StoredEpisodes.Customized == nil {

@@ -152,36 +152,42 @@ type row = [numLanes]Cell
 // exist yet). background-kept equals background in every cell: it reads
 // and never adds. A keep add is the ask lane and its add cells; it differs
 // only at the wait and pace cells, where it yields to anyone playing.
+//
+// keep-add and kept-put-back are a Keep add the debrid admission let
+// through. They exist only at the debrid account gate: they add when the
+// admission granted it (its provider class switched on, the job's re-check
+// passed), yield to anyone playing, read the account list, and ask no
+// indexer and no cache-hint source.
 var addTable = [numClasses]row{
-	AddOnly:         {Play: Yes, Prepare: WhenLive, Ask: No, Background: No, BackgroundKept: No},
-	CacheChecked:    {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No},
-	NoItem:          {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No},
-	StreamProvision: {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No},
-	PluginProvider:  {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No},
-	Indexer:         {Play: No, Prepare: No, Ask: No, Background: No, BackgroundKept: No},
+	AddOnly:         {Play: Yes, Prepare: WhenLive, Ask: No, Background: No, BackgroundKept: No, KeepAdd: WhenGranted, KeptPutBack: WhenGranted},
+	CacheChecked:    {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: WhenGranted, KeptPutBack: WhenGranted},
+	NoItem:          {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: WhenGranted, KeptPutBack: WhenGranted},
+	StreamProvision: {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: WhenGranted, KeptPutBack: WhenGranted},
+	PluginProvider:  {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: WhenGranted, KeptPutBack: WhenGranted},
+	Indexer:         {Play: No, Prepare: No, Ask: No, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
 }
 
 // table is every other action; none depends on the provider class.
 var table = [numActions]row{
 	Add:            {}, // see addTable
-	CachedAcquire:  {Play: Yes, Prepare: Yes, Ask: Yes, Background: Yes, BackgroundKept: Yes},
-	Download:       {Play: Yes, Prepare: Yes, Ask: Yes, Background: No, BackgroundKept: No},
-	ListRead:       {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No},
-	SharedListRead: {Play: No, Prepare: No, Ask: No, Background: WhenBudgeted, BackgroundKept: WhenBudgeted},
-	ListWarm:       {Play: WhenPlaybackTag, Prepare: WhenDetail, Ask: WhenPlaybackTag, Background: No, BackgroundKept: No},
-	Wait:           {Play: Waits, Prepare: Yields, Ask: WaitsKeepYields, Background: Yields, BackgroundKept: Yields},
-	OnDemand:       {Play: UnlessNoStreams, Prepare: WhenStreamGrant, Ask: UnlessNoStreams, Background: WhenStreamGrant, BackgroundKept: WhenStreamGrant},
-	PlayHints:      {Play: WhenExplicit, Prepare: No, Ask: No, Background: No, BackgroundKept: No},
-	SearchHints:    {Play: WhenHintTag, Prepare: WhenHintTag, Ask: WhenHintTag, Background: WhenHintTag, BackgroundKept: WhenHintTag},
-	SeasonPacks:    {Play: Yes, Prepare: No, Ask: Yes, Background: No, BackgroundKept: No},
-	Share:          {Play: ShareByTag, Prepare: ShareByTag, Ask: ShareByTag, Background: ShareByTag, BackgroundKept: ShareByTag},
-	GrabShare:      {Play: ShareByTag, Prepare: ShareByTag, Ask: ShareByTag, Background: ShareByTag, BackgroundKept: ShareByTag},
-	Ceiling:        {Play: No, Prepare: Yes, Ask: No, Background: Yes, BackgroundKept: Yes},
-	Pace:           {Play: Waits, Prepare: Yields, Ask: WaitsKeepYields, Background: Yields, BackgroundKept: Yields},
-	LiveSearch:     {Play: UnlessCached, Prepare: UnlessCached, Ask: UnlessCached, Background: UnlessCached, BackgroundKept: UnlessCached},
-	Rescue:         {Play: UnlessCached, Prepare: No, Ask: UnlessCached, Background: No, BackgroundKept: No},
-	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: Yes, Background: WhenGranted, BackgroundKept: No},
-	Burst:          {Play: Yes, Prepare: WhenDetail, Ask: Yes, Background: No, BackgroundKept: No},
+	CachedAcquire:  {Play: Yes, Prepare: Yes, Ask: Yes, Background: Yes, BackgroundKept: Yes, KeepAdd: Yes, KeptPutBack: Yes},
+	Download:       {Play: Yes, Prepare: Yes, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: Yes, KeptPutBack: Yes},
+	ListRead:       {Play: Yes, Prepare: WhenLive, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: Yes, KeptPutBack: Yes},
+	SharedListRead: {Play: No, Prepare: No, Ask: No, Background: WhenBudgeted, BackgroundKept: WhenBudgeted, KeepAdd: No, KeptPutBack: No},
+	ListWarm:       {Play: WhenPlaybackTag, Prepare: WhenDetail, Ask: WhenPlaybackTag, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	Wait:           {Play: Waits, Prepare: Yields, Ask: WaitsKeepYields, Background: Yields, BackgroundKept: Yields, KeepAdd: Yields, KeptPutBack: Yields},
+	OnDemand:       {Play: UnlessNoStreams, Prepare: WhenStreamGrant, Ask: UnlessNoStreams, Background: WhenStreamGrant, BackgroundKept: WhenStreamGrant, KeepAdd: No, KeptPutBack: No},
+	PlayHints:      {Play: WhenExplicit, Prepare: No, Ask: No, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	SearchHints:    {Play: WhenHintTag, Prepare: WhenHintTag, Ask: WhenHintTag, Background: WhenHintTag, BackgroundKept: WhenHintTag, KeepAdd: No, KeptPutBack: No},
+	SeasonPacks:    {Play: Yes, Prepare: No, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	Share:          {Play: ShareByTag, Prepare: ShareByTag, Ask: ShareByTag, Background: ShareByTag, BackgroundKept: ShareByTag, KeepAdd: ShareNone, KeptPutBack: ShareNone},
+	GrabShare:      {Play: ShareByTag, Prepare: ShareByTag, Ask: ShareByTag, Background: ShareByTag, BackgroundKept: ShareByTag, KeepAdd: ShareNone, KeptPutBack: ShareNone},
+	Ceiling:        {Play: No, Prepare: Yes, Ask: No, Background: Yes, BackgroundKept: Yes, KeepAdd: No, KeptPutBack: No},
+	Pace:           {Play: Waits, Prepare: Yields, Ask: WaitsKeepYields, Background: Yields, BackgroundKept: Yields, KeepAdd: Yields, KeptPutBack: Yields},
+	LiveSearch:     {Play: UnlessCached, Prepare: UnlessCached, Ask: UnlessCached, Background: UnlessCached, BackgroundKept: UnlessCached, KeepAdd: No, KeptPutBack: No},
+	Rescue:         {Play: UnlessCached, Prepare: No, Ask: UnlessCached, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: Yes, Background: WhenGranted, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	Burst:          {Play: Yes, Prepare: WhenDetail, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
 }
 
 // Lookup returns the table's cell for lane l doing a on class c.
@@ -195,11 +201,12 @@ func Lookup(l Lane, a Action, c Class) Cell {
 	return table[a][l]
 }
 
-// shareOfTag is the speculative share of r's purpose tag: a detail page
-// nobody waits on counts as a warm-up, an attended warm-up as playback, a
-// speculative playback search as a warm-up; availability grabs share the
-// warm-up allowance.
+// shareOfTag assigns shares to admitted work. Warming restricted to known
+// sources has no share. Availability grabs keep the background allowance.
 func shareOfTag(r Read, grab bool) Cell {
+	if r.KnownSourcesOnly {
+		return ShareNone
+	}
 	unattended := r.Marks&(MarkUnattended|MarkSpeculative) != 0
 	switch {
 	case r.Purpose == PurposeDetail && unattended:

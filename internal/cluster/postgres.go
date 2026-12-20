@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -130,6 +131,8 @@ func duplicateNodeError(nodeID, path string) error {
 // sent while it was down are lost; it is also delivered after the first
 // LISTEN, covering events sent before this node joined the bus.
 type Postgres struct {
+	busSchema string // selected before the listener starts
+
 	o     Options
 	db    *sql.DB
 	local Local
@@ -176,7 +179,7 @@ type Postgres struct {
 	clampSuppressed uint64
 	lastPrune       time.Time
 	holdUntil       time.Time
-	busUp           bool
+	busUp           atomic.Bool
 	clock           clockGuard
 	lastBeatOK      time.Time
 	beatReceipt     time.Time // process-local monotonic time of the last successful write
@@ -361,9 +364,7 @@ func (p *Postgres) Channel() string {
 
 // BusConnected reports whether the LISTEN connection is up.
 func (p *Postgres) BusConnected() bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	return p.busUp
+	return p.busUp.Load()
 }
 
 // Health is the runtime's own state for diagnostics.
@@ -382,7 +383,7 @@ func (p *Postgres) Health() Health {
 	clock := p.ClockStatus()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return Health{Channel: p.Channel(), BusConnected: p.busUp, LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
+	return Health{Channel: p.Channel(), BusConnected: p.BusConnected(), LastHeartbeat: p.lastBeatOK, ClockSkew: clock.ClockSkew, Clock: clock}
 }
 
 // HeartbeatAge observes this process's successful heartbeat writes without a
@@ -465,13 +466,12 @@ func (p *Postgres) Start(ctx context.Context) error {
 		}
 	}
 	p.connCfg = cfg
+	if err := p.db.QueryRowContext(joinCtx, `SELECT current_schema()`).Scan(&p.busSchema); err != nil {
+		return fmt.Errorf("cluster: read schema: %w", err)
+	}
 	ch := p.o.Channel
 	if ch == "" {
-		var schema string
-		if err := p.db.QueryRowContext(joinCtx, `SELECT current_schema()`).Scan(&schema); err != nil {
-			return fmt.Errorf("cluster: read schema: %w", err)
-		}
-		ch = channelFor(schema)
+		ch = channelFor(p.busSchema)
 	}
 	p.channel.Store(&ch)
 	// Do not start listeners or background work until this incarnation owns
@@ -1041,20 +1041,26 @@ func (p *Postgres) RemoveOfflineNode(ctx context.Context, id string) error {
 func (p *Postgres) checkClock(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, p.o.ProbeTimeout)
 	defer cancel()
+	// Pool waits and local guard contention are outside the database round trip.
+	conn, err := p.db.Conn(ctx)
 	var dbUS int64
 	before, monoBefore := p.o.ClockSample()
-	err := p.db.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT)`).Scan(&dbUS)
-	// Commit the final paired sample under the same lock as admissions. Time
-	// spent waiting for it is part of the measured uncertainty, rather than a
-	// stale observation that can rewind or starve the refreshed DB proof.
+	if err == nil {
+		defer conn.Close()
+		err = conn.QueryRowContext(ctx, `SELECT CAST(EXTRACT(EPOCH FROM clock_timestamp()) * 1000000 AS BIGINT)`).Scan(&dbUS)
+	}
+	_, received := p.o.ClockSample()
+
+	// Observe the current wall clock under the lock. A wall step through
+	// this point changes the offset, while time spent waiting does not.
 	p.clock.mu.Lock()
 	after, monoAfter := p.o.ClockSample()
 	previous := p.clock.status.Ready
-	status, step := p.clock.sampleLocked(before, after, monoBefore, monoAfter, time.UnixMicro(dbUS), err == nil)
+	status, step := p.clock.sampleLocked(before, after, monoBefore, monoAfter, time.UnixMicro(dbUS), received, err == nil)
 	p.clock.mu.Unlock()
 	p.logClockStep(step)
 	if previous != status.Ready {
-		p.log.Warn("cluster: clock admission changed", "ready", status.Ready, "reason", status.Reason, "skew", status.ClockSkew, "uncertainty", status.Uncertainty, "bound", status.Bound)
+		p.log.Warn("cluster: clock admission changed", "ready", status.Ready, "reason", status.AdmissionIssue(), "skew", status.ClockSkew, "uncertainty", status.Uncertainty, "bound", status.Bound)
 	}
 }
 
@@ -1329,15 +1335,15 @@ func (p *Postgres) StepDown(ctx context.Context) {
 
 // ---- event bus ---------------------------------------------------------------
 
-func (p *Postgres) setBusUp(up bool) {
-	p.mu.Lock()
-	p.busUp = up
-	p.mu.Unlock()
+func (p *Postgres) busDisconnected() {
+	if p.busUp.Swap(false) {
+		p.bus.deliver(TopicDisconnected, nil)
+	}
 }
 
 func (p *Postgres) listenLoop(ctx context.Context) {
 	defer p.wg.Done()
-	defer p.setBusUp(false)
+	defer p.busDisconnected()
 	backoff := p.o.MinBackoff
 	first := true
 	sleep := func() bool {
@@ -1354,7 +1360,11 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 	for ctx.Err() == nil {
 		conn, err := p.connect(ctx, "bus", nil)
 		if err == nil {
-			if _, err = conn.Exec(ctx, `LISTEN `+pgx.Identifier{p.Channel()}.Sanitize()); err != nil {
+			_, err = conn.Exec(ctx, `LISTEN `+pgx.Identifier{p.Channel()}.Sanitize())
+			if err == nil {
+				_, err = conn.Exec(ctx, `LISTEN ether_cache_invalidation`)
+			}
+			if err != nil {
 				conn.Close(context.Background())
 			}
 		}
@@ -1368,8 +1378,6 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			}
 			continue
 		}
-		p.setBusUp(true)
-		p.busFail.OK()
 		// Resync after every LISTEN, the first one included: components
 		// fill their caches before the node joins (and Start may give up
 		// waiting for the bus or be retried), so events other nodes sent
@@ -1381,12 +1389,14 @@ func (p *Postgres) listenLoop(ctx context.Context) {
 			p.log.Debug("cluster: event bus reconnected; resynchronising caches")
 		}
 		p.bus.deliver(TopicResync, nil)
+		p.busUp.Store(true)
+		p.busFail.OK()
 		p.busOnce.Do(func() { close(p.busReady) })
 		first = false
 		backoff = p.o.MinBackoff
 		err = p.receive(ctx, conn)
+		p.busDisconnected()
 		conn.Close(context.Background())
-		p.setBusUp(false)
 		if ctx.Err() != nil {
 			return
 		}
@@ -1420,9 +1430,17 @@ func (p *Postgres) receive(ctx context.Context, conn *pgx.Conn) error {
 			}
 			continue
 		}
-		if n != nil {
-			p.dispatch(n.Payload)
+		if n == nil {
+			continue
 		}
+		if n.Channel == "ether_cache_invalidation" {
+			schema, topic, ok := strings.Cut(n.Payload, "\n")
+			if ok && schema == p.busSchema && (strings.HasPrefix(topic, "invalidate:") || topic == "catalog-tallies") && validTopic(topic) {
+				p.bus.deliver(topic, nil)
+			}
+			continue
+		}
+		p.dispatch(n.Payload)
 	}
 }
 
@@ -1435,7 +1453,7 @@ func (p *Postgres) dispatch(raw string) {
 	if env.Inc == p.inc {
 		return // our own Publish, already delivered locally
 	}
-	if env.Topic == TopicResync {
+	if env.Topic == TopicResync || env.Topic == TopicDisconnected {
 		return // local-only
 	}
 	p.bus.deliver(env.Topic, payload)
@@ -1450,6 +1468,10 @@ func (p *Postgres) connect(ctx context.Context, role string, params map[string]s
 	// A config copied from a live connection carries that connection's
 	// notification buffer hook; pgx installs a fresh one when nil.
 	cfg.OnNotification = nil
+	// It also carries the pool's per-connection commit tracer and notice
+	// hook. Leader and bus connections must not share them.
+	cfg.Tracer = nil
+	cfg.OnNotice = nil
 	rp := map[string]string{}
 	for k, v := range cfg.RuntimeParams {
 		rp[k] = v

@@ -36,27 +36,36 @@ func (a *App) refreshCatalogStatus(ctx context.Context) bool {
 // grow with the pending deltas and future releases, so dashboard requests
 // only read the published snapshot.
 func (a *App) startCatalogStatus() {
-	a.workers.Start(func(ctx context.Context) {
-		timer := time.NewTimer(0)
+	a.startupWork.Add()
+	if !a.workers.Start(func(ctx context.Context) {
+		a.sampleCatalogStatus(ctx)
+		a.startupWork.Done()
+		timer := time.NewTimer(catalogStatusInterval)
 		defer timer.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
 			case <-timer.C:
+				a.sampleCatalogStatus(ctx)
+				timer.Reset(catalogStatusInterval)
 			}
-			sampleCtx, done, admitted := a.background.Enter(ctx)
-			if !admitted {
-				return
-			}
-			readCtx, cancel := context.WithTimeout(sampleCtx, catalogStatusTimeout)
-			changed := a.refreshCatalogStatus(readCtx)
-			cancel()
-			if changed && a.streamRT != nil && a.streamRT.Subscribers() > 0 {
-				a.streamRT.PublishDashboard(sampleCtx)
-			}
-			done()
-			timer.Reset(catalogStatusInterval)
 		}
-	})
+	}) {
+		a.startupWork.Done()
+	}
+}
+
+func (a *App) sampleCatalogStatus(ctx context.Context) {
+	sampleCtx, done, admitted := a.background.Enter(ctx)
+	if !admitted {
+		return
+	}
+	defer done()
+	readCtx, cancel := context.WithTimeout(sampleCtx, catalogStatusTimeout)
+	changed := a.refreshCatalogStatus(readCtx)
+	cancel()
+	if changed && a.streamRT != nil && a.streamRT.Subscribers() > 0 {
+		a.streamRT.PublishDashboard(sampleCtx)
+	}
 }

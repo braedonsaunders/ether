@@ -37,3 +37,10 @@ func (a *Activity) Idle() <-chan struct{} {
 	defer a.mu.Unlock()
 	return a.idle
 }
+
+// Busy returns the number of active jobs.
+func (a *Activity) Busy() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.busy
+}

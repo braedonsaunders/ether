@@ -128,7 +128,7 @@ export interface LibraryTabPreviewItem {
   year?: number;
   poster?: string;
   posterPath?: string;
-  art?: { role: string; url: string; width?: number; height?: number }[];
+  art?: { role: string; url: string; proxyUrl?: string; width?: number; height?: number }[];
 }
 
 export interface LibraryTabPreviewCollection {
@@ -431,7 +431,7 @@ export interface KindItem {
   playable?: boolean;
   childCount?: number;
   leafCount?: number;
-  art?: { role: string; url: string; width?: number; height?: number }[];
+  art?: { role: string; url: string; proxyUrl?: string; width?: number; height?: number }[];
   fields?: Record<string, unknown>;
   etag?: string;
 }
@@ -476,7 +476,7 @@ export interface SetupStepSpec {
   optional?: boolean;
   grant?: "folders";
   appToken?: string;
-  pairing?: { start: string; poll: string };
+  pairing?: { adapter: string } | { start: string; poll: string };
   link?: string;
   linkLabel?: string;
 }
@@ -802,6 +802,16 @@ export const librariesApi = {
       `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/action?locale=${encodeURIComponent(locale)}`,
       { method: "POST" },
     ),
+  completeAdapterSetupPairing: (
+    plugin: string,
+    step: string,
+    viewerId: number,
+    signal: AbortSignal,
+  ) =>
+    apiFetch<{ paired: boolean }>(
+      `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/complete`,
+      { method: "POST", body: JSON.stringify({ viewerId }), signal },
+    ),
   startSetupPairing: (plugin: string, step: string, locale: string, signal: AbortSignal) =>
     apiFetch<SetupPairingSession>(
       `/plugins-setup/${encodeURIComponent(plugin)}/${encodeURIComponent(step)}/pairing/start?locale=${encodeURIComponent(locale)}`,
@@ -854,7 +864,7 @@ export function publishedTo(lib: Library): string[] {
 
 export function artUrl(item: KindItem, role = "poster"): string {
   const hit = item.art?.find((a) => a.role === role) ?? item.art?.[0];
-  return hit && /^https?:\/\//.test(hit.url) ? hit.url : "";
+  return hit?.proxyUrl ?? (hit && /^https?:\/\//.test(hit.url) ? hit.url : "");
 }
 
 /**

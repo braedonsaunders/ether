@@ -26,9 +26,9 @@ func TestMemoryLimit(t *testing.T) {
 		{"unlimited sentinel ignored", "", 9223372036854771712, 8 * gib, 4 * gib, LimitSourceRAM},
 		{"8GiB ram half", "", 0, 8 * gib, 4 * gib, LimitSourceRAM},
 		{"128GiB ram half", "", 0, 128 * gib, 64 * gib, LimitSourceRAM},
-		{"3GiB ram leaves 1GiB reserve binds at half", "", 0, 3 * gib, 3 * gib / 2, LimitSourceRAM},
-		{"tiny ram bounds the floor", "", 0, 512 << 20, 512 << 20, LimitSourceRAM},
-		{"1GiB ram floor", "", 0, gib, gib, LimitSourceRAM},
+		{"3GiB ram half", "", 0, 3 * gib, 3 * gib / 2, LimitSourceRAM},
+		{"tiny ram leaves half for the host", "", 0, 512 << 20, 256 << 20, LimitSourceRAM},
+		{"1GiB ram half", "", 0, gib, gib / 2, LimitSourceRAM},
 		{"unknown everything", "", 0, 0, 0, LimitSourceNone},
 		{"blank env is not an override", "  ", 0, 8 * gib, 4 * gib, LimitSourceRAM},
 	}

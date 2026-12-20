@@ -121,7 +121,27 @@ restart the sidecar after a disconnection.
 
 ## Device pairing in guided setup
 
-Add a step like this to `ether.contributes.setup.steps`:
+For a frontend adapter that uses Ether-issued codes, add this step to
+`ether.contributes.setup.steps`:
+
+```json
+{
+  "key": "connect-device",
+  "title": "Connect a device",
+  "required": true,
+  "pairing": { "adapter": "reader" }
+}
+```
+
+Use the key of a frontend adapter declared by the same plugin with
+`pairingPaths`. Ether defaults to the owner and lets them choose another viewer,
+approve or deny a device request, or create a one-time code using the adapter's
+`pairingCodeLength`. The QR code contains the adapter's server address. The
+step completes once Ether sees an active grant from pairing on that adapter
+for the selected viewer. The adapter uses its existing pairing handlers and
+needs no setup pairing provider.
+
+If your plugin issues its own codes, add a step like this instead:
 
 ```json
 {

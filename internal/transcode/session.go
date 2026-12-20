@@ -239,8 +239,11 @@ type sessionInput struct {
 	liveDurations        map[int]map[int]time.Duration // live: each published segment's real length (session_playlist.go)
 
 	qualityPinned              bool
+	fixedVelaTrack             atomic.Int32 // track plus one, zero means unpinned
+	fixedVelaMediaStartAt      time.Time    // last encoder start requested by an init or segment GET
 	autoEncodeQuality          bool
 	allowUnmeasuredH264Opening bool
+	tryUnmeasuredSoftware      bool
 	preferredOpeningRendition  string
 	encoderQualityReason       string
 	staticTSQuality            bool
@@ -348,7 +351,7 @@ type sessionDelivery struct {
 	done                []map[int]bool      // finished segments per track
 	inflight            map[int]int         // segment -> in-flight GETs
 	inflightTracks      map[int]map[int]int // segment -> track -> in-flight GETs
-	lastReq             int                 // confirmed playback position used by pruning
+	lastReq             int                 // playback position used by pruning
 	playheadSeq         uint64
 	fetchHead           int
 	hasFetchHead        bool
@@ -477,6 +480,7 @@ type run struct {
 	decodeInput         decodeInput
 	hardwareInit        hardwareInitCheck
 	hardwareFailure     string
+	startupInput        interface{ EncoderInputWaitingForData() bool }
 	textBurn            bool
 	burnInput           consumedInput
 	decodeFallback      string // guarded by Session.mu
@@ -632,7 +636,7 @@ func (s *Session) activitySnapshot(now time.Time) sessionActivitySnapshot {
 	// Allow one producer wait plus the response write. A read that outlives
 	// both bounds cannot pin the session indefinitely.
 	busy := s.mediaReads.Load() > 0 &&
-		now.Sub(time.Unix(0, s.lastMediaReadStart.Load())) <= s.m.opts.segmentTimeout+segmentWriteTimeout
+		now.Sub(time.Unix(0, s.lastMediaReadStart.Load())) <= s.m.SegmentDeliveryTimeout()
 	return sessionActivitySnapshot{
 		idle:          now.Sub(s.LastAccess()),
 		lastMedia:     s.LastMediaAccess(),
@@ -671,12 +675,19 @@ func (s *Session) PlaybackState(state string) {
 			s.log.Info("player paused; retaining output", "retention", retention)
 		}
 		s.lastAccess.Store(now.UnixNano())
+		if !s.releasePausedDASHOpeningLocked() {
+			s.throttleLocked()
+		}
 	case "playing":
+		if s.dash != nil {
+			s.dash.played = true
+		}
 		s.stoppedAt.Store(0)
 		s.lastAccess.Store(now.UnixNano())
 		if s.pausedAt.Swap(0) != 0 {
 			s.log.Info("player resumed")
 		}
+		s.throttleLocked()
 	case "stopped":
 		s.cancelAdjacentWarmLocked()
 		s.playbackReportedAt = time.Time{}
@@ -691,6 +702,9 @@ func (s *Session) PlaybackState(state string) {
 func (s *Session) Decision() core.Decision {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if track := s.fixedVelaTrack.Load(); track > 0 && int(track) <= len(s.rungs) {
+		return s.rungs[track-1].decision
+	}
 	return s.decision
 }
 

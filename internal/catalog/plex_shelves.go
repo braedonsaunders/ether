@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"strings"
 	"time"
@@ -11,7 +12,21 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+const deckPremiereEntity = "2000000000000000+(key-4000000000000000)/10000000"
+const deckPremierePredicate = "type='episode' AND release_known=1 AND key%10000=1 AND (key/10000)%1000>1"
+
 func init() {
+	const component = "catalog_plex_deck_window"
+	store.RegisterAfter(component, "catalog")
+	store.Register(component, 1, `
+CREATE INDEX plex_deck_premieres ON catalog_titles(released_ts,key)
+ WHERE type='episode' AND release_known=1 AND key%10000=1 AND (key/10000)%1000>1;
+`)
+	store.Register(component, 2, `
+DROP INDEX plex_deck_premieres;
+CREATE INDEX plex_deck_premieres_by_entity ON catalog_titles((`+deckPremiereEntity+`),released_ts)
+ WHERE `+deckPremierePredicate+`;
+`)
 	store.Register("catalog_plex_shelf_order", 1, `CREATE INDEX catalog_plex_shelf_order ON catalog_titles(type,released_ts DESC,key ASC); CREATE INDEX catalog_plex_show_order ON catalog_titles(show_key,key);`)
 }
 
@@ -25,7 +40,7 @@ func (c *Catalog) RecentPage(ctx context.Context, q core.BrowseQuery, kinds []co
 		limit = 0
 	}
 	offset := max(q.Offset, 0)
-	branchLimit := min(limit+offset, 10000)
+	branchLimit := min(offset, math.MaxInt-limit) + limit
 	if limit == 0 {
 		branchLimit = 0
 	}
@@ -118,7 +133,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	// The viewer's watch rows are partitioned by entity: a movie is its own
 	// key, an episode belongs to its show.
-	const entityOf = `CASE WHEN w.rating_key>=4000000000000000 AND w.rating_key<5000000000000000 THEN 2000000000000000+(w.rating_key-4000000000000000)/10000000 ELSE w.rating_key END`
+	entityOf := store.LegacyWatchEntitySQL("w.rating_key")
 	const watchable = `((w.rating_key>=1000000000000000 AND w.rating_key<2000000000000000) OR (w.rating_key>=4000000000000000 AND w.rating_key<5000000000000000)) AND (w.view_offset_ns>0 OR w.view_count>0)`
 	// An OFFSET keeps each EXISTS a per-row key probe on PostgreSQL, which
 	// otherwise may hash it: read every browsable movie and every episode
@@ -134,26 +149,26 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 )`
 		args = append([]any{uid}, visibleArgs...)
 	} else {
-		// Within the window only three kinds of entity can reach the deck:
-		// one watched since the window opened (state_watch_last_viewed;
-		// SQLite needs the literal last_viewed_at>0 to use that partial
-		// index with a bound parameter),
-		// one with an undated view (state_watch_undated), and a show with a
-		// season premiere aired inside the window (the recent-episode
-		// index). The ranking below then sees every watch row of those
-		// entities, as the whole history would give it, while the
-		// visibility probes (the expensive part) run only for them: the
-		// materialized step keeps PostgreSQL from probing every row first.
-		active = `WITH candidates AS MATERIALIZED (
- SELECT ` + entityOf + ` AS entity FROM state_watch w WHERE w.user_id=? AND w.last_viewed_at>0 AND w.last_viewed_at>=? AND ` + watchable + `
- UNION SELECT ` + entityOf + ` FROM state_watch w WHERE w.user_id=? AND w.last_viewed_at<=0 AND ` + watchable + `
- UNION SELECT 2000000000000000+(p.key-4000000000000000)/10000000 FROM catalog_titles p WHERE p.type='episode' AND p.release_known=1 AND p.released_ts>=? AND p.key%10000=1 AND (p.key/10000)%1000>1
-), mine AS MATERIALIZED (
- SELECT w.*,` + entityOf + ` AS entity FROM state_watch w WHERE w.user_id=? AND ` + watchable + ` AND ` + entityOf + ` IN (SELECT entity FROM candidates)
-), active AS (
- SELECT w.* FROM mine w WHERE ` + visible + `
+		// Drive the window from the viewer's watch index. Each row belongs to
+		// a candidate entity if it or a sibling has an undated/recent view, or
+		// if the entity has a recent premiere. Probe those indexes directly
+		// instead of materializing and sorting the older entity set.
+		sibling := `SELECT 1 FROM state_watch sibling` + c.indexedBy("plex_deck_watch_entity_time") + `
+   WHERE sibling.user_id=? AND (` + store.LegacyWatchEntitySQL("sibling.rating_key") + `)=(` + entityOf + `)
+    AND (sibling.view_offset_ns>0 OR sibling.view_count>0)
+    AND sibling.rating_key>=4000000000000000 AND sibling.rating_key<5000000000000000`
+		active = `WITH active AS (
+ SELECT w.*,` + entityOf + ` AS entity FROM state_watch w
+ WHERE w.user_id=? AND ` + watchable + ` AND (
+  w.last_viewed_at<=0 OR w.last_viewed_at>=?
+  OR EXISTS(SELECT 1 FROM catalog_titles` + c.indexedBy("plex_deck_premieres_by_entity") + `
+   WHERE (` + deckPremiereEntity + `)= (` + entityOf + `) AND released_ts>=? AND ` + deckPremierePredicate + ` LIMIT 1 OFFSET 0)
+  OR (w.rating_key>=4000000000000000 AND (
+   EXISTS(` + sibling + ` AND sibling.last_viewed_at<=0 LIMIT 1 OFFSET 0)
+   OR EXISTS(` + sibling + ` AND sibling.last_viewed_at>=? LIMIT 1 OFFSET 0)))
+ ) AND ` + visible + `
 )`
-		args = append([]any{uid, since.UnixNano(), uid, since.Unix(), uid}, visibleArgs...)
+		args = append([]any{uid, since.UnixNano(), since.Unix(), uid, uid, since.UnixNano()}, visibleArgs...)
 	}
 	resumable := "view_offset_ns>0 AND NOT " + continueFinishedSQL("active")
 	rest := `, ranked AS (
@@ -242,7 +257,7 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 		}
 		anchors[key] = anchor
 		at[key] = len(keys)
-		keys = append(keys, key)
+		keys = append(keys, int64(key))
 	}
 	if err := clocks.Err(); err != nil {
 		clocks.Close()
@@ -258,7 +273,8 @@ func (c *Catalog) OnDeckPageSince(ctx context.Context, uid int64, offset, limit 
 	}
 	var rows []core.Title
 	if len(keys) > 0 {
-		rows, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE t.key IN (`+placeholders(len(keys))+`)`, keys...)
+		member, args := c.jsonHydrationKeys(keys)
+		rows, err = c.queryTitles(ctx, `SELECT `+prefixedCols("t")+` FROM catalog_titles t WHERE t.key IN (`+member+`)`, args...)
 		slices.SortFunc(rows, func(a, b core.Title) int { return at[a.Key] - at[b.Key] })
 	}
 	return core.WatchPage{Page: core.Page{Items: rows, Total: total}, Anchors: anchors}, err

@@ -66,7 +66,12 @@ func (b *Bus) markPlaybackAttempt(ev *Envelope) bool {
 		title:         cmp.Or(play.TitleKey, ev.Correlation.TitleID),
 		clientAttempt: play.Client.AttemptID,
 	}
-	if key.viewer == 0 || key.device == "" && key.clientAttempt == "" || key.title == "" {
+	// Sign-in refusals have no verified viewer. Deduplicate their retries
+	// separately from every signed-in device, even if no title was supplied.
+	if reasonCode == "plex_sign_in_rejected" && key.title == "" {
+		key.title = reasonCode
+	}
+	if (key.viewer == 0 && reasonCode != "plex_sign_in_rejected") || (key.device == "" && key.clientAttempt == "") || key.title == "" {
 		return false
 	}
 

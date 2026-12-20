@@ -32,6 +32,7 @@ const (
 	RatingLayoutMinimalist = "minimalist"
 	RatingLayoutClean      = "clean"
 	RatingLayoutOff        = "off"
+	RatingLayoutInfoStrip  = "info_strip"
 
 	RatingPaletteTiered = "tiered"
 	RatingPalettePoster = "poster"
@@ -52,6 +53,11 @@ const (
 	RibbonTriggerQuality    = "quality"
 	RibbonTriggerCollection = "collection"
 	RibbonTriggerCustom     = "custom"
+	RibbonTriggerStatus     = "status"
+
+	RibbonContentText          = "text"
+	RibbonContentNetwork       = "network"
+	RibbonContentNetworkStatus = "network_and_label"
 
 	RibbonFinishFrosted = "frosted"
 	RibbonFinishFilled  = "filled"
@@ -63,6 +69,11 @@ const (
 	QualityStyleIconRow    = "icon_row"
 	QualityStyleAgeOnly    = "age_only"
 	QualityStyleOff        = "off"
+
+	AgeRatingBadge  = "badge"
+	AgeRatingText   = "text"
+	AgeRatingNumber = "number"
+	AgeRatingCheck  = "check"
 
 	AgeStyleShield  = "shield"
 	AgeStylePill    = "pill"
@@ -104,6 +115,8 @@ func ScopeFromContext(ctx context.Context) Scope {
 // StyleOverride holds optional field-level overrides applied by a Preset or
 // StyleRule on top of the server's base Settings.
 type StyleOverride struct {
+	CreditsLocal    *bool         `json:"creditsLocal,omitempty"`
+	StatusFrame     *StatusFrame  `json:"statusFrame,omitempty"`
 	Enabled         *bool         `json:"enabled,omitempty"`
 	Status          *bool         `json:"status,omitempty"`
 	Quality         *bool         `json:"quality,omitempty"`
@@ -117,6 +130,7 @@ type StyleOverride struct {
 	Size            string        `json:"size,omitempty"`
 	Accent          string        `json:"accent,omitempty"`
 	RatingStyle     string        `json:"ratingStyle,omitempty"`
+	RatingSources   *[]string     `json:"ratingSources,omitempty"`
 	ArtworkMode     string        `json:"artworkMode,omitempty"`
 	LogoSize        string        `json:"logoSize,omitempty"`
 	Vignette        string        `json:"vignette,omitempty"`
@@ -125,9 +139,11 @@ type StyleOverride struct {
 	RibbonShape     string        `json:"ribbonShape,omitempty"`
 	RibbonFinish    string        `json:"ribbonFinish,omitempty"`
 	RibbonTrigger   string        `json:"ribbonTrigger,omitempty"`
+	RibbonContent   string        `json:"ribbonContent,omitempty"`
 	RibbonText      string        `json:"ribbonText,omitempty"`
 	RibbonColor     string        `json:"ribbonColor,omitempty"`
 	QualityStyle    string        `json:"qualityStyle,omitempty"`
+	AgeRatingFormat string        `json:"ageRatingFormat,omitempty"`
 	AgeStyle        string        `json:"ageStyle,omitempty"`
 	Canvas          *CanvasDesign `json:"canvas,omitempty"`
 	HideDenominator *bool         `json:"hideDenominator,omitempty"`
@@ -161,6 +177,33 @@ func boolPtr(v bool) *bool { return &v }
 // Presets returns the built-in curated Poster Studio presets.
 func Presets() []Preset {
 	presets := []Preset{
+		{
+			ID: "release_frame", Name: "Release frame",
+			Description: "A frame for release updates and a soft strip for scores and age",
+			Override: StyleOverride{
+				Enabled: boolPtr(true), Status: boolPtr(false), Quality: boolPtr(true),
+				Ratings: boolPtr(true), Details: boolPtr(false), AgeRating: boolPtr(true),
+				ArtworkMode: ArtworkModeOriginal, Vignette: VignetteNone,
+				RibbonShape: RibbonShapeOff, QualityStyle: QualityStyleEdgePill,
+				RatingStyle: "sources", RatingLayout: RatingLayoutInfoStrip,
+				RatingSourceFormat: RatingSourceIcon, AgeRatingFormat: AgeRatingCheck,
+				StatusFrame: &StatusFrame{Enabled: true, Thickness: 8, Radius: 22, Shadow: true, Banner: "top"},
+				Canvas:      &CanvasDesign{},
+			},
+		},
+		{
+			ID:          "network_sash",
+			Name:        "Network and show status",
+			Description: "Network logo and show status in the top-left corner",
+			Override: StyleOverride{
+				Enabled: boolPtr(true), Status: boolPtr(true), Quality: boolPtr(true),
+				Ratings: boolPtr(false), Details: boolPtr(false), AgeRating: boolPtr(false),
+				ArtworkMode: ArtworkModeOriginal, Vignette: VignetteNone,
+				RibbonShape: RibbonShapeSash, RibbonFinish: RibbonFinishFilled,
+				RibbonTrigger: RibbonTriggerStatus, RibbonContent: RibbonContentNetworkStatus,
+				RibbonColor: "auto", QualityStyle: QualityStyleEdgePill, Canvas: &CanvasDesign{},
+			},
+		},
 		{
 			ID:          "frosted_notch",
 			Name:        "Frosted Bar + Notch",
@@ -337,6 +380,12 @@ func Presets() []Preset {
 	}
 	for i := range presets {
 		presets[i].Override.RatingSourceFormat = RatingSourceIcon
+		if presets[i].Override.AgeRatingFormat == "" {
+			presets[i].Override.AgeRatingFormat = AgeRatingBadge
+		}
+		if presets[i].Override.StatusFrame == nil {
+			presets[i].Override.StatusFrame = &StatusFrame{}
+		}
 	}
 	return presets
 }
@@ -355,6 +404,16 @@ func presetByID(id string) (Preset, bool) {
 func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	out := base
 	out.Canvas = cloneCanvas(base.Canvas)
+	if ov.RatingSources != nil {
+		out.RatingSources = append([]string{}, (*ov.RatingSources)...)
+	}
+	if ov.CreditsLocal != nil {
+		out.CreditsLocal = *ov.CreditsLocal
+	}
+	if ov.StatusFrame != nil {
+		frame := *ov.StatusFrame
+		out.StatusFrame = &frame
+	}
 	if ov.Enabled != nil {
 		out.Enabled = *ov.Enabled
 	}
@@ -420,6 +479,9 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	if ov.RibbonFinish != "" {
 		out.RibbonFinish = ov.RibbonFinish
 	}
+	if ov.RibbonContent != "" {
+		out.RibbonContent = ov.RibbonContent
+	}
 	if ov.RibbonTrigger != "" {
 		out.RibbonTrigger = ov.RibbonTrigger
 	}
@@ -432,8 +494,8 @@ func ApplyOverride(base Settings, ov StyleOverride) Settings {
 	if ov.QualityStyle != "" {
 		out.QualityStyle = ov.QualityStyle
 	}
-	if ov.AgeStyle != "" {
-		out.AgeStyle = ov.AgeStyle
+	if ov.AgeRatingFormat != "" || ov.AgeStyle != "" {
+		out.AgeRatingFormat, out.AgeStyle = ov.AgeRatingFormat, ov.AgeStyle
 	}
 	if ov.Canvas != nil {
 		out.Canvas = cloneCanvas(ov.Canvas)
@@ -504,7 +566,11 @@ func ResolveSettings(base Settings, library, client string) Settings {
 	if best.Preset != "" {
 		if applied, ok := ApplyPreset(resolved, best.Preset); ok {
 			// Rules inherit the saved design style unless they explicitly override it.
-			applied.RatingSourceFormat = resolved.RatingSourceFormat
+			if best.Preset != "release_frame" {
+				applied.RatingSourceFormat = resolved.RatingSourceFormat
+				applied.AgeRatingFormat = resolved.AgeRatingFormat
+				applied.AgeStyle = resolved.AgeStyle
+			}
 			resolved = applied
 		} else {
 			for _, cp := range base.CustomPresets {
@@ -522,12 +588,53 @@ func ResolveSettings(base Settings, library, client string) Settings {
 // UsesStudioCompositor reports whether settings enable any clean-room Poster
 // Studio visual feature beyond Ether's legacy unset-studio pill renderer.
 func (v Settings) UsesStudioCompositor() bool {
-	if v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" ||
-		v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" ||
-		v.QualityStyle != "" || v.AgeStyle != "" || v.Canvas != nil {
+	if v.StatusFrame.active() || v.ArtworkMode != "" || v.Vignette != "" || v.RatingLayout != "" || v.RibbonShape != "" ||
+		v.networkRibbon() || v.RibbonTrigger != "" || v.RibbonText != "" || v.RibbonColor != "" ||
+		v.QualityStyle != "" || v.AgeStyle != "" || v.isNumericAgeRating() || v.Canvas != nil {
 		return true
 	}
 	return false
+}
+
+func (v Settings) usesRegionalAgeRating() bool {
+	switch v.AgeRatingFormat {
+	case AgeRatingBadge, AgeRatingNumber, AgeRatingCheck:
+		return true
+	}
+	return false
+}
+
+func (v Settings) isNumericAgeRating() bool {
+	return v.AgeRatingFormat == AgeRatingNumber || v.AgeRatingFormat == AgeRatingCheck
+}
+
+func normalizeAgeAppearance(format, style string) (string, string) {
+	format = strings.ToLower(strings.TrimSpace(format))
+	style = strings.ToLower(strings.TrimSpace(style))
+	switch format {
+	case AgeRatingBadge, AgeRatingNumber, AgeRatingCheck:
+		style = ""
+	case AgeRatingText:
+		if style == "" {
+			style = AgeStyleShield
+		}
+	case "":
+		if style != "" {
+			format = AgeRatingText
+		}
+	}
+	return format, style
+}
+
+// studioAgeStyle is the typographic style used when no artwork is painted.
+func (v Settings) studioAgeStyle() string {
+	switch v.AgeRatingFormat {
+	case AgeRatingBadge:
+		return AgeStyleShield
+	case AgeRatingNumber, AgeRatingCheck:
+		return v.AgeRatingFormat
+	}
+	return v.AgeStyle
 }
 
 // ShowAgeRating reports whether content ratings (PG-13, TV-MA, etc.) are
@@ -603,11 +710,12 @@ func normalizeStudioSettings(v Settings) Settings {
 	v.RatingPalette = strings.ToLower(strings.TrimSpace(v.RatingPalette))
 	v.RibbonShape = strings.ToLower(strings.TrimSpace(v.RibbonShape))
 	v.RibbonFinish = strings.ToLower(strings.TrimSpace(v.RibbonFinish))
+	v.RibbonContent = strings.ToLower(strings.TrimSpace(v.RibbonContent))
 	v.RibbonTrigger = strings.ToLower(strings.TrimSpace(v.RibbonTrigger))
 	v.RibbonText = sanitizeLabel(v.RibbonText)
 	v.RibbonColor = strings.ToLower(strings.TrimSpace(v.RibbonColor))
 	v.QualityStyle = strings.ToLower(strings.TrimSpace(v.QualityStyle))
-	v.AgeStyle = strings.ToLower(strings.TrimSpace(v.AgeStyle))
+	v.AgeRatingFormat, v.AgeStyle = normalizeAgeAppearance(v.AgeRatingFormat, v.AgeStyle)
 	v.Canvas = normalizeCanvas(v.Canvas)
 	if len(v.Rules) > 0 {
 		clean := make([]StyleRule, len(v.Rules))
@@ -657,11 +765,12 @@ func normalizeStyleOverride(ov StyleOverride) StyleOverride {
 	ov.RatingPalette = strings.ToLower(strings.TrimSpace(ov.RatingPalette))
 	ov.RibbonShape = strings.ToLower(strings.TrimSpace(ov.RibbonShape))
 	ov.RibbonFinish = strings.ToLower(strings.TrimSpace(ov.RibbonFinish))
+	ov.RibbonContent = strings.ToLower(strings.TrimSpace(ov.RibbonContent))
 	ov.RibbonTrigger = strings.ToLower(strings.TrimSpace(ov.RibbonTrigger))
 	ov.RibbonText = sanitizeLabel(ov.RibbonText)
 	ov.RibbonColor = strings.ToLower(strings.TrimSpace(ov.RibbonColor))
 	ov.QualityStyle = strings.ToLower(strings.TrimSpace(ov.QualityStyle))
-	ov.AgeStyle = strings.ToLower(strings.TrimSpace(ov.AgeStyle))
+	ov.AgeRatingFormat, ov.AgeStyle = normalizeAgeAppearance(ov.AgeRatingFormat, ov.AgeStyle)
 	ov.Canvas = normalizeCanvas(ov.Canvas)
 	return ov
 }
@@ -691,7 +800,7 @@ func validateStudioSettings(v Settings) error {
 		return errors.New("Show the rating source as an icon or text")
 	}
 	switch v.RatingLayout {
-	case "", RatingLayoutPills, RatingLayoutFrostedBar, RatingLayoutScoreBar, RatingLayoutMinimalist, RatingLayoutClean, RatingLayoutOff:
+	case "", RatingLayoutInfoStrip, RatingLayoutPills, RatingLayoutFrostedBar, RatingLayoutScoreBar, RatingLayoutMinimalist, RatingLayoutClean, RatingLayoutOff:
 	default:
 		return errors.New("ratingLayout must be pills, frosted_bar, score_bar, minimalist, clean, or off")
 	}
@@ -711,14 +820,19 @@ func validateStudioSettings(v Settings) error {
 		return errors.New("ribbonFinish must be frosted or filled")
 	}
 	switch v.RibbonTrigger {
-	case "", RibbonTriggerAutomatic, RibbonTriggerNew, RibbonTriggerLeaving, RibbonTriggerTopRated, RibbonTriggerQuality, RibbonTriggerCollection, RibbonTriggerCustom:
+	case "", RibbonTriggerAutomatic, RibbonTriggerNew, RibbonTriggerLeaving, RibbonTriggerTopRated, RibbonTriggerQuality, RibbonTriggerCollection, RibbonTriggerCustom, RibbonTriggerStatus:
 	default:
-		return errors.New("ribbonTrigger must be automatic, new, leaving, top_rated, quality, collection, or custom")
+		return errors.New("ribbonTrigger must be automatic, new, leaving, top_rated, quality, collection, custom, or status")
+	}
+	switch v.RibbonContent {
+	case "", RibbonContentText, RibbonContentNetwork, RibbonContentNetworkStatus:
+	default:
+		return errors.New("Choose text, the network logo, or both")
 	}
 	if utf8.RuneCountInString(v.RibbonText) > 40 {
 		return errors.New("ribbonText must be 40 characters or fewer")
 	}
-	if v.RibbonColor != "" && v.RibbonColor != "artwork" && !validHexColor(v.RibbonColor) {
+	if v.RibbonColor != "" && v.RibbonColor != "artwork" && v.RibbonColor != "auto" && !validHexColor(v.RibbonColor) {
 		return errors.New("ribbonColor must be artwork or a six-digit hex color")
 	}
 	switch v.QualityStyle {
@@ -726,10 +840,18 @@ func validateStudioSettings(v Settings) error {
 	default:
 		return errors.New("qualityStyle must be pills, bookmark, edge_pill, quality_age, icon_row, age_only, or off")
 	}
+	switch v.AgeRatingFormat {
+	case "", AgeRatingBadge, AgeRatingText, AgeRatingNumber, AgeRatingCheck:
+	default:
+		return errors.New("invalid ageRatingFormat")
+	}
 	switch v.AgeStyle {
 	case "", AgeStyleShield, AgeStylePill, AgeStyleMinimal:
 	default:
 		return errors.New("ageStyle must be shield, pill, or minimal")
+	}
+	if err := v.StatusFrame.validate(); err != nil {
+		return err
 	}
 	if len(v.CustomPresets) > 32 {
 		return errors.New("maximum 32 custom presets")

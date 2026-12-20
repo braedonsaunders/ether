@@ -41,6 +41,7 @@ import { PluginActivity } from "./drawer/PluginActivity";
 import { usePluginCalls } from "./drawer/calls";
 import { operatorPolicyReason, healthSummary } from "./drawer/health";
 import { contributionTab, primaryContribution } from "./drawer/kinds";
+import { isIndexerSource, useIndexerActivity } from "./drawer/IndexerActivity";
 import { PluginContributions } from "./drawer/PluginContributions";
 import { PluginOverview } from "./drawer/PluginOverview";
 import { PluginSetup } from "./drawer/PluginSetup";
@@ -439,6 +440,16 @@ export function InstalledPluginDrawer({
     { key: "activity", label: t("Activity") },
   ];
   const active = tabs.some((x) => x.key === tab) ? tab : "overview";
+  const indexerActivity = useIndexerActivity(
+    detail &&
+      detail.id === pluginId &&
+      setupStep === null &&
+      isIndexerSource(detail) &&
+      ((active === "overview" && primary === "stream_source") ||
+        (active === "adds" && detail.enabled))
+      ? detail.id
+      : undefined,
+  );
 
   if (setupStep !== null && detail?.id === pluginId && pluginId)
     return (
@@ -730,6 +741,7 @@ export function InstalledPluginDrawer({
               <PluginOverview
                 detail={detail}
                 calls={calls}
+                indexerActivity={indexerActivity}
                 onClose={onClose}
                 onRetry={retry}
                 onLiveFeeds={setLiveFeeds}
@@ -739,12 +751,22 @@ export function InstalledPluginDrawer({
                 }}
                 onActivity={() => setTab("activity")}
               />
-              {active === "overview" && <PluginConnections pluginId={detail.id} detail={detail} />}
+              <PluginConnections pluginId={detail.id} detail={detail} />
+              {!primary && !!detail.roles?.length && (
+                <PluginContributions
+                  detail={detail}
+                  calls={calls}
+                  indexerActivity={indexerActivity}
+                  onClose={onClose}
+                  onChanged={() => void reload()}
+                />
+              )}
             </>
           ) : active === "adds" ? (
             <PluginContributions
               detail={detail}
               calls={calls}
+              indexerActivity={indexerActivity}
               onClose={onClose}
               onChanged={() => void reload()}
             />

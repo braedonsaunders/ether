@@ -20,8 +20,10 @@ type TitlePoster struct {
 	Key           string // rating key; picks the accent and keys the cache
 	Title         string
 	OriginalTitle string
-	Year          int
-	Show          bool
+	// Subtitle overrides the media label, for example with the station name.
+	Subtitle string
+	Year     int
+	Show     bool
 	// Kind overrides the FILM/SERIES label for non-video media (BOOK,
 	// AUDIOBOOK, ALBUM, SONG, ARTIST, PODCAST).
 	Kind   string
@@ -49,7 +51,9 @@ func (p TitlePoster) Request() PosterRequest {
 		kind = p.Kind
 	}
 	subtitle := kind
-	if p.Year > 0 {
+	if p.Subtitle != "" {
+		subtitle = p.Subtitle
+	} else if p.Year > 0 {
 		subtitle += " · " + strconv.Itoa(p.Year)
 	}
 	title := drawableTitle(p.Title, p.OriginalTitle)

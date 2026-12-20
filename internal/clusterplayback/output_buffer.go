@@ -508,6 +508,7 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 				for name, values := range headers {
 					w.Header()[name] = values
 				}
+				core.SetMediaPaced(w, false)
 				length, _ := strconv.ParseInt(headers.Get("Content-Length"), 10, 64)
 				w.WriteHeader(http.StatusOK)
 				if q.Method != http.MethodHead {
@@ -535,6 +536,7 @@ func (s *bufferedSession) serveRetained(w http.ResponseWriter, q *http.Request, 
 			for name, values := range headers {
 				w.Header()[name] = values
 			}
+			core.SetMediaPaced(w, false)
 			length, _ := strconv.ParseInt(headers.Get("Content-Length"), 10, 64)
 			w.WriteHeader(http.StatusOK)
 			_, _ = io.Copy(w, io.NewSectionReader(lease, 0, length))

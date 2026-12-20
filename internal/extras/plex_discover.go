@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
-	"github.com/braedonsaunders/ether/internal/egress"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/plexextra"
 )
 
@@ -32,7 +31,8 @@ type DiscoverProvider interface {
 
 // PlexDiscoverOptions configures the Plex Discover extras provider.
 type PlexDiscoverOptions struct {
-	BaseURL     string
+	BaseURL string
+	// HTTP optionally supplies a client for tests. A nil Transport uses extras egress.
 	HTTP        *http.Client
 	GUID        func(ctx context.Context, key core.RatingKey) string
 	ResolveGUID func(ctx context.Context, key core.RatingKey) (string, error)
@@ -67,11 +67,13 @@ func NewPlexDiscover(o PlexDiscoverOptions) *PlexDiscover {
 	if base == "" {
 		base = DefaultDiscoverBaseURL
 	}
-	var hc http.Client
+	hc := newExtrasClient(8 * time.Second)
 	if o.HTTP != nil {
-		hc = *o.HTTP
-	} else {
-		hc = *egress.Client(egress.CapDirect, 8*time.Second)
+		injected := *o.HTTP
+		if injected.Transport == nil {
+			injected.Transport = hc.Transport
+		}
+		hc = &injected
 	}
 	// Never forward X-Plex-Token across redirects, and capture Part.key 302s
 	// server-side without following them with auth headers.
@@ -86,7 +88,7 @@ func NewPlexDiscover(o PlexDiscoverOptions) *PlexDiscover {
 	}
 	return &PlexDiscover{
 		baseURL:     base,
-		http:        &hc,
+		http:        hc,
 		guid:        o.GUID,
 		resolveGUID: o.ResolveGUID,
 		cachedGUID:  o.CachedGUID,

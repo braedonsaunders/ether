@@ -64,10 +64,37 @@ func TestEarlyPlayWaitsForRequestedRelease(t *testing.T) {
 }
 
 func (p *slowTailIndexer) SearchWith(ctx context.Context, _ core.SearchRequest, arrived func([]core.Release)) ([]core.Release, error) {
+	p.searches.Add(1)
 	arrived(p.releases)
 	<-ctx.Done() // Represents an indexer whose trailing response never finishes.
 	p.joined.Store(true)
 	return nil, ctx.Err()
+}
+
+func TestUsenetFirstReusesArrivedTorrentAfterOneDiscoveryDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testCfg()
+		cfg.Resolver.SourcePreference = PreferUsenet
+		cfg.Resolver.SourceAlwaysFirst = false
+		releases := routingReleases("The.Signal.1999.1080p.WEB-DL.DDP5.1.H.264-TORRENT")
+		idx := &slowTailIndexer{fakeIndexer: fakeIndexer{releases: releases[1:]}}
+		s := New(idx, fakeHealth{}, nil, cfg, Options{})
+		defer s.Close()
+		s.SetSourceSignals(cachedSet{hashA: true})
+
+		ctx := core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback)
+		start := time.Now()
+		res, err := s.Resolve(ctx, core.ResolveRequest{Title: matrixTitle(), Client: webCaps()})
+		if err != nil || res == nil || res.Release.ID != "torrent" {
+			t.Fatalf("got res=%v err=%v, want the arrived torrent", res, err)
+		}
+		if got := idx.searches.Load(); got != 1 {
+			t.Fatalf("started %d searches, want 1", got)
+		}
+		if elapsed := time.Since(start); elapsed > playStartDeadline+discoveryWindow {
+			t.Fatalf("fallback took %s, want one discovery deadline", elapsed)
+		}
+	})
 }
 
 func TestPlayableCandidateDoesNotWaitForSlowIndexer(t *testing.T) {

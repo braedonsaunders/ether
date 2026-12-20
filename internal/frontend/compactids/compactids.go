@@ -4,6 +4,7 @@ package compactids
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sort"
@@ -218,4 +219,35 @@ func uniqueRefs(refs []string) map[string]bool {
 		out[ref] = true
 	}
 	return out
+}
+
+// LookupBatch reads the published identities. Missing references are left out.
+func (a *Allocator) LookupBatch(ctx context.Context, surface, kind string, refs []string) (map[string]int32, error) {
+	result := make(map[string]int32, len(refs))
+	if len(refs) == 0 {
+		return result, nil
+	}
+	encoded, err := json.Marshal(refs)
+	if err != nil {
+		return nil, err
+	}
+	values := "SELECT value FROM json_each(?)"
+	if store.DialectOf(a.db) == store.Postgres {
+		values = "SELECT jsonb_array_elements_text(CAST(? AS jsonb))"
+	}
+	rows, err := a.db.QueryContext(ctx, "SELECT ref,id FROM frontend_compact_ids WHERE surface=? AND kind=? AND ref IN ("+values+")",
+		surface, kind, string(encoded))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ref string
+		var id int32
+		if err := rows.Scan(&ref, &id); err != nil {
+			return nil, err
+		}
+		result[ref] = id
+	}
+	return result, rows.Err()
 }

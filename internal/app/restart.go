@@ -53,11 +53,29 @@ func (a *App) bindRestart(ctx context.Context, cancel context.CancelFunc) {
 	a.restart.mu.Lock()
 	a.restart.ctx, a.restart.cancel = ctx, cancel
 	a.restart.mu.Unlock()
+	if s := a.shutdown; s != nil {
+		context.AfterFunc(ctx, func() {
+			if a.serving.Load() {
+				s.mu.Lock()
+				defer s.mu.Unlock()
+				s.beginLocked()
+			}
+		})
+	}
 }
 
 // requestRestart stops Run now so the server restarts.
 func (a *App) requestRestart(reason string) {
+	a.requestRestartIfHeld(reason, nil)
+}
+
+// A held restart can be replaced or cancelled while its playback check runs.
+func (a *App) requestRestartIfHeld(reason string, held *restartWait) {
 	a.restart.mu.Lock()
+	if held != nil && a.restart.waiting != held {
+		a.restart.mu.Unlock()
+		return
+	}
 	a.restart.reason = reason
 	cancel := a.restart.cancel
 	if w := a.restart.waiting; w != nil {
@@ -83,6 +101,9 @@ func (a *App) scheduleRestart(reason string, whenIdle bool) error {
 	if a.restart.ctx == nil {
 		return fmt.Errorf("the server is not running")
 	}
+	if a.restart.reason != "" {
+		return nil // Already stopping.
+	}
 	if w := a.restart.waiting; w != nil {
 		close(w.stop)
 	}
@@ -107,12 +128,7 @@ func (a *App) restartWhenIdle(ctx context.Context, w *restartWait) {
 			if a.restartActive() > 0 {
 				continue
 			}
-			a.restart.mu.Lock()
-			current := a.restart.waiting == w
-			a.restart.mu.Unlock()
-			if current {
-				a.requestRestart(w.Reason)
-			}
+			a.requestRestartIfHeld(w.Reason, w)
 			return
 		}
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,12 +40,18 @@ type ArchiveRangeInput struct {
 type VelaOpeningPolicy struct {
 	SustainableKbps     int
 	RouteKbps           int
-	SourceRouteKbps     int
+	SourceRouteKbps     int // Runtime rendition warming only.
 	EpisodeOffset       time.Duration
 	SeedHeight          int
 	MaxWidth, MaxHeight int
 	Uncertain           bool
 	ObserveDelivery     func(int)
+}
+
+// VelaOpeningDecision describes the opening policy in playback decision logs.
+type VelaOpeningDecision struct {
+	RouteKbps int
+	Reason    string
 }
 
 func (p VelaOpeningPolicy) Fits(peakKbps int) bool {
@@ -87,8 +94,16 @@ type HLSRequest struct {
 
 	// PMSDASH selects the single-video PMS manifest and five-second grid for Plex TV apps.
 	PMSDASH bool
+	// JoinAudioFragments writes each DASH audio segment as a single fragment,
+	// for players that stop reading a segment partway through its fragments.
+	JoinAudioFragments bool `json:",omitempty"`
 	// QualityPinned preserves the viewer's chosen video quality during encoder selection.
 	QualityPinned bool `json:",omitempty"`
+	// FixedVelaRung is the selected track in a manual Vela presentation.
+	FixedVelaRung string `json:"-"`
+	// TryUnmeasuredSoftware allows an encode at the requested quality before
+	// there is a speed sample for its software route.
+	TryUnmeasuredSoftware bool `json:",omitempty"`
 	// DASHOriginalQuality keeps an original-quality copy on its negotiated video track.
 	DASHOriginalQuality bool
 
@@ -133,8 +148,12 @@ type HLSRequest struct {
 	// client seeks to first, such as a Jellyfin resume point. The encoder
 	// starts at that segment instead of at zero. Zero starts at the beginning.
 	FirstSegmentAt time.Duration `json:",omitempty"`
-	Ramp           HLSRamp       `json:",omitzero"`
-	Resume         *HLSResume    `json:",omitempty"`
+	// RestartPosition warms an already published HLS timeline at the viewer's
+	// source position without changing the segment grid or playlist origin.
+	RestartPosition time.Duration `json:"-"`
+	RestartSegment  *int          `json:"-"`
+	Ramp            HLSRamp       `json:",omitzero"`
+	Resume          *HLSResume    `json:",omitempty"`
 	// RecoveryStart is trusted composition only; nil preserves legacy behavior.
 	RecoveryStart *RecoveryStart `json:",omitempty"`
 
@@ -337,8 +356,14 @@ type DecideOptions struct {
 	// BudgetedDolbyVisionEncode qualifies the Main10 path for a delivery-budget step down.
 	BudgetedDolbyVisionEncode bool `json:",omitempty"`
 
+	// PreferMP4InterleaveRemux allows a copy-only remux for a streamed MP4 with distant tracks.
+	PreferMP4InterleaveRemux bool `json:",omitempty"`
+
 	DirectPlay   bool // client allows direct play
 	DirectStream bool // client allows remux
+	// PreferHLSCopyContainer selects an explicitly requested HLS container
+	// over direct play when both video and audio can be copied.
+	PreferHLSCopyContainer string `json:",omitempty"`
 	// ServerHLS records when Ether chooses HLS instead of the allowed original delivery.
 	ServerHLS       bool            `json:",omitempty"`
 	MaxBitrateKbps  int             // client-requested cap (maxVideoBitrate)
@@ -385,7 +410,9 @@ type PlaybackArchive struct {
 }
 
 type PlaySession struct {
-	LiveGenres string `json:"-"` // Normalized guide genres when the channel was tuned.
+	// StartupMediaServed reports source media or a complete encoded media segment.
+	StartupMediaServed bool   `json:"-"`
+	LiveGenres         string `json:"-"` // Normalized guide genres when the channel was tuned.
 	// InputFailure is the last source or encoder failure that interrupted this play.
 	InputFailure string `json:"-"`
 	// DeliveredOutput describes the most recent output that served media.
@@ -393,9 +420,11 @@ type PlaySession struct {
 	// Archive identifies a finite Live TV airing or an explicit archive range.
 	Archive        *PlaybackArchive `json:"-"`
 	AttemptOutcome AttemptOutcome   `json:"attemptOutcome,omitzero"`
-	Screen         ScreenSize       `json:"screen,omitzero"`
 	// ActivitySourceID tells the owner projection which play owns encoder demand.
 	ActivitySourceID string `json:"-"`
+
+	// VersionPick identifies an explicitly selected version for play history.
+	VersionPick string `json:"-"`
 
 	PlaybackSource *PlaybackSourceDisplay `json:"playbackSource,omitempty"`
 	AudioFallback  *AudioFallbackTracks   `json:"-"`
@@ -471,12 +500,14 @@ type PlaySession struct {
 	BufferedUntil time.Duration
 	LastActive    time.Time
 	// Liveness is the session's evaluated state under the shared liveness rule
-	// (playing, paused, starting, idle, stopped).
+	// (playing, paused, away, starting, idle, stopped).
 	Liveness SessionLivenessState `json:"liveness,omitempty"`
 	// ViewerState is the last client timeline state: playing, paused, or stopped.
 	ViewerState string `json:"viewerState,omitempty"`
 	// PausedAt is when the client paused; zero unless ViewerState is paused.
 	PausedAt time.Time `json:"pausedAt,omitzero"`
+	// LastActionAt is when the viewer last acted through player controls or advanced playback.
+	LastActionAt time.Time `json:"lastActionAt,omitzero"`
 	// ViewOffset is the client's last reported playhead in milliseconds.
 	// Nil means no timeline has arrived; source bytes do not imply progress.
 	ViewOffset *int64 `json:"viewOffset,omitempty"`
@@ -487,9 +518,15 @@ type PlaySession struct {
 	// timeline reports: the playhead's advance between reports while
 	// playing. PlayedTo is the furthest position it reported while playing
 	// (additive).
-	Watched   time.Duration `json:"watched,omitempty"`
-	PlayedTo  time.Duration `json:"playedTo,omitempty"`
-	Failovers int           // mid-stream release swaps so far
+	Watched  time.Duration `json:"watched,omitempty"`
+	PlayedTo time.Duration `json:"playedTo,omitempty"`
+	// OutputWatched is confirmed playhead advance on the current delivery.
+	OutputWatched time.Duration `json:"-"`
+	// OutputConfirmedAt is when this delivery first reached StartupSuccessProgress.
+	OutputConfirmedAt time.Time `json:"-"`
+	Failovers         int       // mid-stream release swaps so far
+	// StartupDeliveryInterrupted records source trouble during the attempt.
+	StartupDeliveryInterrupted bool `json:"-"`
 	// Origin names where the current release streams from: "Usenet" or the
 	// debrid service, such as "Real-Debrid" (additive).
 	Origin        string `json:"origin,omitempty"`
@@ -518,6 +555,9 @@ type PlaySession struct {
 	// re-derives it (additive).
 	SegmentStart time.Duration `json:"segmentStart,omitempty"`
 }
+
+// StartupSuccessProgress is the confirmed playhead advance needed for a startup success.
+const StartupSuccessProgress = 3 * time.Second
 
 // SoftwareEncodeReason describes why delivered video was encoded on the CPU.
 type SoftwareEncodeReason string
@@ -580,6 +620,11 @@ func (s PlaySession) RedirectConfirmed() bool {
 // MediaDelivered reports whether this session delivered media to the player.
 func (s PlaySession) MediaDelivered() bool {
 	return MediaDelivered(s.BytesServed, s.RedirectConfirmed())
+}
+
+// StartupMediaDelivered reports delivery that can rule out a startup failure.
+func (s PlaySession) StartupMediaDelivered() bool {
+	return s.StartupMediaServed || s.RedirectConfirmed()
 }
 
 // ConfirmMediaRedirect uses the bound source to confirm an advancing report.
@@ -647,6 +692,11 @@ func IsPlaybackDelivery(ctx context.Context) bool {
 // AppStoppedWaiting describes a Play that ended before the app got a picture.
 const AppStoppedWaiting = "The app stopped waiting"
 
+// ErrPlaybackAlreadyStopped records a stream request received after playback stopped.
+var ErrPlaybackAlreadyStopped = errors.New("Playback had already stopped when the app asked for the stream")
+
+const PlaybackAlreadyStoppedCode = "playback_already_stopped"
+
 // PlayExperience measures what the viewer saw (additive).
 type PlayExperience struct {
 	// AttemptMS records the elapsed request time for a failed pre-session attempt.
@@ -654,6 +704,9 @@ type PlayExperience struct {
 	// Requested is set once a play request (decision, start, part or
 	// stream open) or a client timeline reached the source.
 	Requested bool `json:"requested"`
+	// PausedOpen records a client opening at a paused position before its
+	// first picture. A later playing or buffering report resumes the attempt.
+	PausedOpen bool `json:"pausedOpen,omitempty"`
 	// Pictured is set once the client showed a picture; StartTime is the
 	// time from the play request to it, negative when unknown.
 	Pictured  bool          `json:"pictured"`

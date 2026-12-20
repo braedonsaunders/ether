@@ -21,9 +21,11 @@ func capsRequest(ctx context.Context) (caller context.Context, background, caps 
 // fetch, which is re-tagged caps, the lane of its caller.
 func indexerLane(ctx context.Context) lane.Read {
 	if caller, _, caps := capsRequest(ctx); caps {
-		return lane.Of(caller)
+		ctx = caller
 	}
-	return lane.Of(ctx)
+	r := lane.Of(ctx)
+	r.KnownSourcesOnly = core.WarmingUsesKnownSources(ctx)
+	return r
 }
 
 // paceLane is the lane the pacer class is read from. It reads the
@@ -81,8 +83,11 @@ func grabPermitted(ctx context.Context) bool {
 }
 
 // shareCell is the speculative share speculativeRoom holds a request to.
-func shareCell(purpose, kind string) lane.Cell {
-	switch purpose {
+func shareCell(ctx context.Context, kind string) lane.Cell {
+	if core.WarmingUsesKnownSources(ctx) {
+		return lane.ShareNone
+	}
+	switch usagePurpose(ctx) {
 	case core.IndexerPurposeDetail:
 		return lane.ShareDetail
 	case core.IndexerPurposeWarmup:

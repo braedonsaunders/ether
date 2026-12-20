@@ -2,6 +2,8 @@ package catalog
 
 import (
 	"context"
+	"slices"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -33,6 +35,10 @@ func (c *Catalog) playedEpisodesFrom() string {
 // (view_count>0) are returned. showKey, when nonzero, restricts to one
 // series. Ties break by key, so the order is total.
 func (c *Catalog) PlayedEpisodesByLastViewed(ctx context.Context, show core.Filter, userID int64, showKey core.RatingKey, desc bool, offset, limit int) ([]core.Title, error) {
+	return c.playedEpisodesByLastViewed(ctx, show, userID, showKey, desc, offset, limit, core.Title{})
+}
+
+func (c *Catalog) playedEpisodesByLastViewed(ctx context.Context, show core.Filter, userID int64, showKey core.RatingKey, desc bool, offset, limit int, after core.Title) ([]core.Title, error) {
 	if show.IncludeKeys != nil && len(show.IncludeKeys) == 0 {
 		return nil, nil
 	}
@@ -40,12 +46,33 @@ func (c *Catalog) PlayedEpisodesByLastViewed(ctx context.Context, show core.Filt
 	if err != nil {
 		return nil, err
 	}
-	order := "CASE WHEN w.last_viewed_at>0 THEN 0 ELSE 1 END, w.last_viewed_at ASC"
-	if desc {
-		order = "w.last_viewed_at DESC"
+	const undated = "(CASE WHEN w.last_viewed_at>0 THEN 0 ELSE 1 END)"
+	order, index := undated+", w.last_viewed_at ASC", "state_watch_completed_date_asc"
+	columns, specs := []string{undated, "w.last_viewed_at"}, []core.SortSpec{{}, {}}
+	rank := 0
+	if after.LastViewedSortAt <= 0 {
+		rank = 1
 	}
-	q := `SELECT ` + prefixedCols("e") + `, w.last_viewed_at` + c.playedEpisodesFrom() + where + `
-		ORDER BY ` + order + `, e.key ASC LIMIT ? OFFSET ?`
+	values := []any{rank, after.LastViewedSortAt}
+	if desc {
+		order, index = "w.last_viewed_at DESC", "state_watch_completed_date_desc"
+		columns, specs, values = columns[1:], []core.SortSpec{{Desc: true}}, values[1:]
+	}
+	from := c.playedEpisodesFrom()
+	if store.DialectOf(c.db) == store.SQLite {
+		from = " FROM state_watch w INDEXED BY " + index + " CROSS JOIN " + sqliteEpisodeHistoryTitles +
+			" WHERE w.user_id=? AND w.view_count>0 AND e.key=w.rating_key AND "
+	}
+	if after.Key != 0 {
+		boundary := strings.LastIndex(from, " WHERE ")
+		source, predicate := strings.TrimPrefix(from[:boundary], " FROM "), from[boundary+len(" WHERE "):]
+		spans := browseSeekRanges(columns, specs, values, "w.rating_key", false, after.Key)
+		slices.Reverse(spans)
+		return c.readEpisodeSeekRanges(ctx, source, predicate+where, append([]any{userID}, args...),
+			order+", w.rating_key ASC", spans, limit, true)
+	}
+	q := `SELECT ` + prefixedCols("e") + `, w.last_viewed_at` + from + where + `
+		ORDER BY ` + order + `, w.rating_key ASC LIMIT ? OFFSET ?`
 	a := append([]any{userID}, args...)
 	a = append(a, limit, max(offset, 0))
 	return c.queryHistoryTitles(ctx, true, q, a...)

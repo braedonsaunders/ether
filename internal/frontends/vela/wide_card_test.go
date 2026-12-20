@@ -3,12 +3,14 @@ package vela
 import (
 	"context"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/frontendtest"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/rankedstyle"
 )
 
 type velaWideCardSigner struct {
@@ -132,6 +134,23 @@ func TestVelaWideCardSignsBackdropOverlayUnlessCleanBackdrop(t *testing.T) {
 	}
 	if wires[4]["presentation"] != "ranked" {
 		t.Fatalf("ranked wide row presentation = %v, want ranked", wires[4]["presentation"])
+	}
+
+	for _, tc := range []struct {
+		row     object
+		version string
+	}{
+		{wires[3], ""},
+		{wires[4], rankedstyle.Version},
+	} {
+		title := tc.row["items"].([]object)[0]["title"].(object)
+		for _, art := range title["artwork"].([]object) {
+			size := art["sizes"].([]object)[0]
+			u, err := url.Parse(size["url"].(string))
+			if err != nil || u.Query().Get("rs") != tc.version {
+				t.Fatalf("row %s artwork %s: URL %v, want rs=%q", tc.row["id"], art["kind"], size["url"], tc.version)
+			}
+		}
 	}
 
 	// Hero backdrops captured during rowsToWire must stay clean (never overwritten by wideRow).

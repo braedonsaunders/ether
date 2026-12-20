@@ -1343,6 +1343,11 @@ func (s *Service) RefreshSource(ctx context.Context, id string) (Source, error) 
 }
 
 func (s *Service) refreshSource(ctx context.Context, id, reason string) (Source, error) {
+	ctx, done, err := s.admitWork(ctx)
+	if err != nil {
+		return Source{}, err
+	}
+	defer done()
 	if reason != "manual" && !s.Enabled() {
 		return Source{}, core.ErrNotAvailable
 	}

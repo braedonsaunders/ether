@@ -10,15 +10,19 @@ import (
 // canonical season-zero key range bounds the lookup to that show's specials.
 // A watch key present anywhere in the provider order already has a position.
 const effectiveSpecialsCTE = `
- canonical_specials AS (
+ scoped_specials AS MATERIALIZED (
  SELECT o.show_key,o.provider,o.order_kind,t.key,t.episode,t.released_ts,
- COALESCE(NULLIF(s.season_key,0),3000000000000000+h.tmdb_id*10000) AS season_key,
- MAX(t.episode) OVER (PARTITION BY o.show_key,o.provider,o.order_kind) AS canonical_max
+ COALESCE(NULLIF(s.season_key,0),3000000000000000+h.tmdb_id*10000) AS season_key
  FROM special_orders o CROSS JOIN catalog_titles h CROSS JOIN catalog_titles t
  LEFT JOIN catalog_order_seasons s ON s.show_key=o.show_key AND s.provider=o.provider AND s.order_kind=o.order_kind AND s.season=0
  WHERE o.provider<>'tmdb' AND h.key=o.show_key AND h.tmdb_id>0 AND h.key<2900000000000000
  AND t.show_key=o.show_key AND t.type='episode' AND t.season=0
  AND t.key>=4000000000000000+h.tmdb_id*10000000 AND t.key<4000000000010000+h.tmdb_id*10000000
+ ),
+ canonical_specials AS (
+ SELECT scoped_specials.*,
+ MAX(episode) OVER (PARTITION BY show_key,provider,order_kind) AS canonical_max
+ FROM scoped_specials
  ),
  unmatched_specials AS (
  SELECT c.*,EXISTS (SELECT 1 FROM catalog_order_episodes p

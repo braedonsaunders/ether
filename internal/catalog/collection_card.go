@@ -72,6 +72,90 @@ func (c *Catalog) collectionCardQuery(ctx context.Context, f core.Filter, id int
 	return from + " CROSS JOIN catalog_titles t", "t.key=m.key AND (" + seek + ") AND " + where, position, append(bind, args...), nil
 }
 
+// CollectionCardMemberExists compiles admission for persisted catalogue
+// members. It evaluates the current viewer's personal rules and release
+// window before a card consumes a slot in the outer collection page.
+func (c *Catalog) CollectionCardMemberExists(ctx context.Context, f core.Filter, viewer int64) (string, []any, error) {
+	f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
+	f.CatalogCandidates = false
+	released, releasedArgs, err := c.browseWhereMode(f, false)
+	if err != nil {
+		return "", nil, err
+	}
+	future, futureArgs, err := c.browseWhereMode(f, true)
+	if err != nil {
+		return "", nil, err
+	}
+	rules, ruleArgs := c.browseViewerRules(f)
+	if len(rules) > 0 {
+		future += " AND " + strings.Join(rules, " AND ")
+		futureArgs = append(futureArgs, ruleArgs...)
+	}
+	d := store.DialectOf(c.db)
+	mode := "COALESCE(" + store.JSONText(d, "collections_specs.spec_json", "releaseMode") + ",'')"
+	lookahead := "COALESCE(" + store.JSONInt(d, "collections_specs.spec_json", "lookaheadDays") + ",0)"
+	now := c.now()
+	query := `EXISTS (SELECT 1 FROM collections_members m CROSS JOIN catalog_titles t
+		LEFT JOIN state_watch w ON w.user_id=? AND w.rating_key=t.key
+		WHERE m.spec_id=collections_specs.id AND t.key=m.key
+		AND ` + CollectionCardPersonalPredicate(d, "m.shared") + `
+		AND ((` + mode + ` NOT IN ('mixed','upcoming') AND ` + released + `)
+			OR (` + mode + ` IN ('mixed','upcoming') AND ` + future + `
+				AND t.adult=0 AND t.release_known=1 AND t.released_ts<=?+86400*` + lookahead + `
+				AND (` + mode + `<>'upcoming' OR t.released_ts>?))))`
+	args := append([]any{viewer}, releasedArgs...)
+	args = append(args, futureArgs...)
+	return query, append(args, now.Unix(), now.Unix()), nil
+}
+
+// CollectionCardPersonalPredicate evaluates saved watch rules for a member.
+// The caller joins the viewer's state_watch row as w.
+func CollectionCardPersonalPredicate(d store.Dialect, shared string) string {
+	match := "COALESCE(" + store.JSONText(d, "collections_specs.spec_json", "match") + ",'all')"
+	return "(((" + match + "='any' AND (" + shared + "=1 OR " + cardPersonalSQL(d, "rules", false) + ")) OR (" +
+		match + "<>'any' AND " + shared + "=1 AND NOT " + cardPersonalSQL(d, "rules", true) + ")) AND NOT " +
+		cardPersonalSQL(d, "exclude", false) + ")"
+}
+
+func cardPersonalSQL(d store.Dialect, list string, reject bool) string {
+	array := "json_each(collections_specs.spec_json,'$." + list + "') r"
+	if d == store.Postgres {
+		expr := "CAST(collections_specs.spec_json AS json)->'" + list + "'"
+		array = "json_array_elements(CASE WHEN json_typeof(" + expr + ")='array' THEN " + expr + " ELSE CAST('[]' AS json) END) r(value)"
+	}
+	field := store.JSONText(d, "r.value", "field")
+	op := store.JSONText(d, "r.value", "op")
+	value := store.JSONText(d, "r.value", "value")
+	compare := "="
+	if reject {
+		compare = "<>"
+	}
+	return "EXISTS (SELECT 1 FROM " + array + " WHERE " + field + " IN ('watched','inProgress')" +
+		" AND (CASE WHEN " + field + "='watched' THEN COALESCE(w.view_count,0)>0 ELSE" +
+		" COALESCE(w.view_offset_ns,0)>0 OR (COALESCE(w.reading_locator,'')<>'' AND w.reading_fraction>0 AND w.reading_fraction<0.98) END)" + compare +
+		" ((CAST(" + value + " AS TEXT) IN ('1','true')) <> (" + op + "='isNot')))"
+}
+
+// CollectionCardFacetExists applies the ordinary viewer filter to a facet
+// selected by the outer collection document.
+func (c *Catalog) CollectionCardFacetExists(ctx context.Context, f core.Filter, field, value string) (string, []any, error) {
+	f = c.viewerPaging(ctx, normalizeConsoleFilter(f))
+	f.CatalogCandidates = false
+	where, args, err := c.browseWhereMode(f, false)
+	if err != nil {
+		return "", nil, err
+	}
+	probe := func(table, name string) string {
+		match := "LOWER(m." + name + ")=LOWER(" + value + ")"
+		if store.DialectOf(c.db) == store.SQLite {
+			match = "(LOWER(m." + name + ")=unicode_lower(" + value + ") OR m." + name + "_fold=unicode_lower(" + value + "))"
+		}
+		return "EXISTS (SELECT 1 FROM " + table + " m CROSS JOIN catalog_titles t WHERE t.key=m.key AND " + match + " AND " + where + ")"
+	}
+	return "((" + field + "='genre' AND " + probe("catalog_genres", "genre") + ") OR (" +
+		field + "='studio' AND " + probe("catalog_studios", "studio") + "))", append(append([]any(nil), args...), args...), nil
+}
+
 // CollectionCardSample reads one authorized artwork record without loading members.
 func (c *Catalog) CollectionCardSample(ctx context.Context, f core.Filter, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead int) (core.Title, error) {
 	from, where, _, args, err := c.collectionCardQuery(ctx, f, id, facet, value, anyPersonal, releaseMode, lookahead, 0)
@@ -151,6 +235,14 @@ func (c *Catalog) CollectionCardCount(ctx context.Context, f core.Filter, id int
 // keys and hydrates only the requested page. The authored cap selects members
 // in the original order before the client changes their display order.
 func (c *Catalog) SortedCollectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int) (core.Page, error) {
+	return c.collectionCardPage(ctx, filters, query, id, facet, value, anyPersonal, releaseMode, lookahead, cap, false)
+}
+
+func (c *Catalog) AuthoredCollectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int) (core.Page, error) {
+	return c.collectionCardPage(ctx, filters, query, id, facet, value, anyPersonal, releaseMode, lookahead, cap, true)
+}
+
+func (c *Catalog) collectionCardPage(ctx context.Context, filters []core.Filter, query core.BrowseQuery, id int64, facet, value string, anyPersonal *core.FilterGroup, releaseMode string, lookahead, cap int, authored bool) (core.Page, error) {
 	if len(filters) == 0 {
 		return core.Page{TotalExact: true}, nil
 	}
@@ -166,7 +258,7 @@ func (c *Catalog) SortedCollectionCardPage(ctx context.Context, filters []core.F
 	}
 	members := "SELECT * FROM (" + strings.Join(parts, " UNION ALL ") + ") candidates ORDER BY member_position LIMIT ?"
 	args = append(args, cap)
-	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, args)
+	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, args, authored)
 }
 
 // SortedCollectionCardWindow reorders a collection whose authored membership
@@ -183,10 +275,10 @@ func (c *Catalog) SortedCollectionCardWindow(ctx context.Context, query core.Bro
 		values = append(values, "("+strconv.FormatInt(int64(member.Key), 10)+","+strconv.FormatInt(member.Position, 10)+")")
 	}
 	members := "WITH selected(key, member_position) AS (VALUES " + strings.Join(values, ",") + ") SELECT selected.*, t.type FROM selected" + c.orderedJoin() + "catalog_titles t ON t.key=selected.key"
-	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, nil)
+	return c.sortedCollectionMembers(ctx, query, id, releaseMode, members, nil, false)
 }
 
-func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.BrowseQuery, id int64, releaseMode, members string, args []any) (core.Page, error) {
+func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.BrowseQuery, id int64, releaseMode, members string, args []any, authored bool) (core.Page, error) {
 	view := query.Filter
 	view.CatalogViewerID = 0
 	viewType := view.Type
@@ -213,7 +305,12 @@ func (c *Catalog) sortedCollectionMembers(ctx context.Context, query core.Browse
 		return page, nil
 	}
 	from := "(" + members + ") admitted" + c.orderedJoin() + "catalog_titles t ON t.key=admitted.key"
-	order := "admitted.member_position DESC"
+	// Authored pages always keep membership order; other member pages
+	// read it ascending unless the client asked for the reverse.
+	order := "admitted.member_position ASC"
+	if query.Desc && !authored {
+		order = "admitted.member_position DESC"
+	}
 	if len(query.SortTerms) > 0 {
 		query.Filter.CollectionMembers = id
 		sort := c.compileBrowseSort(ctx, query, "t", from)

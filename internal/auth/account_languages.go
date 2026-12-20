@@ -113,7 +113,10 @@ func (s *Service) SyncTrackLanguages(ctx context.Context, user int64) error {
 		return err
 	}
 	if changed {
-		return s.TrackLanguagesCommitted(context.WithoutCancel(ctx))
+		s.gen.Add(1)
+		err := s.refreshViewer(context.WithoutCancel(ctx), user)
+		s.notify("")
+		return err
 	}
 	return nil
 }

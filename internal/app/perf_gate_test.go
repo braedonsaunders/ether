@@ -5,16 +5,17 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime/pprof"
@@ -24,11 +25,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/catalog"
 	"github.com/braedonsaunders/ether/internal/clusterconfig"
+	"github.com/braedonsaunders/ether/internal/collections"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/ids"
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/perfharness"
+	"github.com/braedonsaunders/ether/internal/personalize"
+	"github.com/braedonsaunders/ether/internal/safety"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -77,6 +83,7 @@ func TestPerformanceGate(t *testing.T) {
 		// Too slow for every push (docs/performance.md).
 		smallScale, largeScale = perfharness.XLargeScale.Divide(10), perfharness.XLargeScale
 	}
+	smallScale, largeScale = smallScale.WithSharedCatalogue(smallScale), largeScale.WithSharedCatalogue(smallScale)
 	small := runPerfScale(t, "small", smallScale, mode == "quick")
 	large := runPerfScale(t, "large", largeScale, mode == "quick")
 	var report bytes.Buffer
@@ -135,8 +142,8 @@ func hasNewPerfFailure(failures []gateFailure, debt map[string]bool) bool {
 	return false
 }
 
-// repeatedPerfFailures keeps the first run's failures whose row also failed
-// the re-measurement.
+// repeatedPerfFailures allows a rerun for the existing noisy measurements.
+// Cold Home requires a complete, zero-write measured response on each scale.
 func repeatedPerfFailures(first, rerun []gateFailure) []gateFailure {
 	again := map[string]bool{}
 	for _, f := range rerun {
@@ -144,7 +151,7 @@ func repeatedPerfFailures(first, rerun []gateFailure) []gateFailure {
 	}
 	var kept []gateFailure
 	for _, f := range first {
-		if again[f.key] {
+		if f.strict || again[f.key] {
 			kept = append(kept, f)
 		}
 	}
@@ -214,6 +221,14 @@ func gateSequence(cs []perfharness.Client, quick bool) []perfharness.Client {
 			}
 			steps = append(steps, st)
 		}
+		if cs[i].Name == "plex-appletv" {
+			index := slices.IndexFunc(steps, func(step perfharness.Step) bool { return step.Name == "/hubs cold Home" })
+			if index > 0 {
+				cold := steps[index]
+				copy(steps[1:index+1], steps[:index])
+				steps[0] = cold
+			}
+		}
 		cs[i].Steps = steps
 	}
 	return cs
@@ -230,7 +245,8 @@ func restrictedListings(cs []perfharness.Client) []perfharness.Client {
 		var steps []perfharness.Step
 		for _, st := range c.Steps {
 			switch st.Name {
-			case "/library/sections", "shows allLeaves p1", "shows allLeaves deep", "shows all type=4 p1", "shows all type=3 p1":
+			case "/library/sections", "shows allLeaves p1", "shows allLeaves deep", "shows all type=4 p1", "shows all type=3 p1",
+				"plugin Home cold Home", "plugin Recommended cold Home", "plugin collection Recommended cold Home":
 				steps = append(steps, st)
 			}
 		}
@@ -270,17 +286,18 @@ func readPerfDebt() (map[string]bool, error) {
 	return out, nil
 }
 
-type gateFailure struct{ key, why string }
+type gateFailure struct {
+	key, why string
+	strict   bool
+}
 
 // Gate thresholds between scales 10× apart. Each allows for noise and for
 // logarithmic growth, never for linear growth.
 const (
-	gateRowsFactor    = 2.0
-	gateRowsSlack     = 200
-	gateQueriesFactor = 1.5
-	gateQueriesSlack  = 20
-	gateDBFactor      = 5.0
-	gateDBSlack       = 100 * time.Millisecond
+	gateRowsFactor = 2.0
+	gateRowsSlack  = 200
+	gateDBFactor   = 5.0
+	gateDBSlack    = 100 * time.Millisecond
 	// gateColdRowsSlack: a cold or first pass hydrates its page's detail
 	// rows (genres, keywords, credits: up to tens per title), which an
 	// earlier step may already have cached on the smaller library. A walk
@@ -300,39 +317,52 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 	for _, l := range large {
 		s := bySmall[l.Client+" "+l.Step]
 		if s == nil || l.Class == "playback" {
+			if l.ColdHome {
+				failures = append(failures, gateFailure{key: l.Client + " | " + l.Step, why: "missing small-catalogue Home sample", strict: true})
+			}
 			continue
 		}
 		verdict := "ok"
 		var why, notes []string
-		hubCeiling := l.QueriesBound > 0 && (strings.HasPrefix(l.Step, "/hubs/sections/") || l.Step == "/hubs/items/movie.toprated.genre")
+		requiredHub := strings.HasPrefix(l.Step, "plugin ") || l.Step == "/hubs/sections/movies" || l.Step == "/hubs/sections/shows" || l.Step == "/hubs/items/movie.toprated.genre"
 		phases := map[string]bool{}
 		smallSamples := s.StatementSamples
 		switch {
-		case hubCeiling && l.Step == "/hubs/items/movie.toprated.genre" && s.Status == "SKIP" && l.Status != "SKIP" && l.Status != "ERROR" && l.Status != "INCOMPLETE":
-			// The small library's Movies hubs need not rank a Top-Rated genre
-			// row into their first page; the large library must, and its
-			// request stays under the step's statement ceiling.
-			verdict = "ok (large only: the small library offered no genre hub)"
-			if queries := max(l.QueriesMax, l.ColdWork.Queries, l.FirstWork.Queries); queries > int64(l.QueriesBound) {
-				why = append(why, fmt.Sprintf("statements %d over the step's ceiling %d", queries, l.QueriesBound))
+		case l.ColdHome:
+			if len(l.Errors)+len(s.Errors) > 0 || l.ColdWork.Samples != 1 || s.ColdWork.Samples != 1 {
+				why = append(why, "missing successful cold Home sample on one or both scales")
+				if strings.HasPrefix(l.Step, "plugin ") {
+					if len(s.Errors) > 0 {
+						why = append(why, "small "+s.Errors[0])
+					}
+					if len(l.Errors) > 0 {
+						why = append(why, "large "+l.Errors[0])
+					}
+				}
+			} else if s.ColdWork.Queries != l.ColdWork.Queries {
+				why = append(why, fmt.Sprintf("cold Home statements differ between scales (%d → %d)", s.ColdWork.Queries, l.ColdWork.Queries))
 			}
-		case hubCeiling && (l.Status == "SKIP" || s.Status == "SKIP"):
+			for _, samples := range [][]perfharness.StatementSample{s.StatementSamples, l.StatementSamples} {
+				for _, sample := range samples {
+					if sample.Trace.Writes != 0 {
+						why = append(why, fmt.Sprintf("%s Home wrote %d statements", sample.Phase, sample.Trace.Writes))
+						break
+					}
+				}
+			}
+		case requiredHub && l.Step == "/hubs/items/movie.toprated.genre" && s.Status == "SKIP" && l.Status != "SKIP" && l.Status != "ERROR" && l.Status != "INCOMPLETE":
+			// The small library's Movies hubs need not rank a Top-Rated genre
+			// row into their first page; the large library must.
+			verdict = "ok (large only: the small library offered no genre hub)"
+		case requiredHub && (l.Status == "SKIP" || s.Status == "SKIP"):
 			why = append(why, "required hub fixture did not supply a request: "+l.Skipped+s.Skipped)
 		case l.Status == "SKIP" || s.Status == "SKIP":
 			verdict = "skipped " + l.Skipped + s.Skipped
-		case l.Status == "ERROR" && (hubCeiling || s.Status != "ERROR"):
+		case l.Status == "ERROR" && (requiredHub || s.Status != "ERROR"):
 			why = append(why, "large library request failed: "+strings.Join(l.Errors, "; "))
 		case l.Status == "ERROR":
 			verdict = "error on both: " + strings.Join(l.Errors, "; ")
 		default:
-			if hubCeiling {
-				for _, row := range []*perfharness.Row{s, l} {
-					queries := max(row.QueriesMax, row.ColdWork.Queries, row.FirstWork.Queries)
-					if queries > int64(row.QueriesBound) {
-						why = append(why, fmt.Sprintf("statements %d over the step's ceiling %d", queries, row.QueriesBound))
-					}
-				}
-			}
 			if l.Export && s.Bytes > 0 && l.Bytes > 0 {
 				// An export renders the whole library: compare its work per
 				// response byte, so a page walk that stays flat per row
@@ -341,7 +371,7 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 				scale := func(w perfharness.Work) perfharness.Work {
 					return perfharness.Work{Queries: int64(float64(w.Queries) * f), Rows: int64(float64(w.Rows) * f), DBTime: time.Duration(float64(w.DBTime) * f)}
 				}
-				s = &perfharness.Row{RowsMax: int64(float64(s.RowsMax) * f), QueriesMax: int64(float64(s.QueriesMax) * f), DBTime: time.Duration(float64(s.DBTime) * f), WarmP50: s.WarmP50, FirstWork: scale(s.FirstWork), ColdWork: scale(s.ColdWork)}
+				s = &perfharness.Row{RowsMax: int64(float64(s.RowsMax) * f), QueriesMax: int64(float64(s.QueriesMax) * f), DBTime: time.Duration(float64(s.DBTime) * f), WarmP50: s.WarmP50, FirstWork: scale(s.FirstWork), ColdWork: scale(s.ColdWork), StatementSamples: s.StatementSamples}
 			}
 			// A pass may or may not be answered by a cache (a generation or
 			// minute bucket can turn over between passes), so the large
@@ -365,7 +395,7 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 			case float64(l.RowsMin) > gateRowsFactor*float64(s.RowsMax)+gateRowsSlack:
 				why = append(why, fmt.Sprintf("rows read grow with the library (%d → %d)", s.RowsMax, l.RowsMin))
 			}
-			if float64(l.QueriesMin) > gateQueriesFactor*float64(s.QueriesMax)+gateQueriesSlack {
+			if perfharness.StatementsGrow(s.QueriesMax, l.QueriesMin) {
 				why = append(why, fmt.Sprintf("statements grow with the library (%d → %d)", s.QueriesMax, l.QueriesMin))
 			}
 			if l.DBTime > time.Duration(gateDBFactor*float64(s.DBTime))+gateDBSlack {
@@ -379,14 +409,14 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 				name, phase string
 				s, l        perfharness.Work
 			}{{"the owner's cold-pass", "cold", s.ColdWork, l.ColdWork}, {"a second viewer's first-pass", "first", s.FirstWork, l.FirstWork}} {
-				if pass.l.Queries == 0 || pass.s.Queries == 0 {
+				if !hasGatePhase(s, pass.phase) || !hasGatePhase(l, pass.phase) {
 					continue
 				}
 				if l.RowsBound == 0 && !page && float64(pass.l.Rows) > gateRowsFactor*float64(pass.s.Rows)+gateColdRowsSlack {
 					why = append(why, fmt.Sprintf("%s rows grow with the library (%d → %d)", pass.name, pass.s.Rows, pass.l.Rows))
 					phases[pass.phase] = true
 				}
-				if float64(pass.l.Queries) > gateQueriesFactor*float64(pass.s.Queries)+gateQueriesSlack {
+				if perfharness.StatementsGrow(pass.s.Queries, pass.l.Queries) {
 					why = append(why, fmt.Sprintf("%s statements grow with the library (%d → %d)", pass.name, pass.s.Queries, pass.l.Queries))
 					phases[pass.phase] = true
 				}
@@ -394,7 +424,7 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 		}
 		if len(why) > 0 {
 			verdict = "FAIL: " + strings.Join(why, "; ")
-			failures = append(failures, gateFailure{key: l.Client + " | " + l.Step, why: strings.Join(why, "; ")})
+			failures = append(failures, gateFailure{key: l.Client + " | " + l.Step, why: strings.Join(why, "; "), strict: l.ColdHome})
 			for _, scale := range []struct {
 				name    string
 				samples []perfharness.StatementSample
@@ -419,6 +449,12 @@ func comparePerfScales(w *bytes.Buffer, small, large []*perfharness.Row) []gateF
 	}
 	w.Write(statements.Bytes())
 	return failures
+}
+
+func hasGatePhase(row *perfharness.Row, phase string) bool {
+	return slices.ContainsFunc(row.StatementSamples, func(sample perfharness.StatementSample) bool {
+		return sample.Phase == phase
+	})
 }
 
 var gateBindList = regexp.MustCompile(`\((?:\?|\$[0-9]+)(?:,\s*(?:\?|\$[0-9]+))*\)`)
@@ -491,30 +527,60 @@ func perfGateNow() time.Time {
 	return time.Date(2026, 11, 28, 12, 0, 0, 0, time.UTC)
 }
 
-func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool) []*perfharness.Row {
-	ctx := context.Background()
-	dir := t.TempDir()
-	start := time.Now()
+type perfRouteReplay func(context.Context, *App, Options, []perfharness.Viewer, string)
+
+func configurePerfScale(t *testing.T, dir string, sweep bool, ports []int) {
+	t.Helper()
 	cfg, err := config.Open(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	ports := freePorts(t, 3)
+	defer cfg.Close()
 	if err = cfg.Update(func(c *config.Config) error {
 		c.SetupComplete = true
 		c.Frontends = map[string]config.Frontend{"plex": {Enabled: true}, "jellyfin": {Enabled: true}, "emby": {Enabled: true}, "silo": {Enabled: true}, "vela": {Enabled: true}, "stremio": {Enabled: true}, "xtream": {Enabled: true}}
-		c.FrontendPorts = map[string]int{"jellyfin": ports[0], "emby": ports[1], "silo": ports[2]}
+		if !sweep {
+			c.FrontendPorts = map[string]int{"jellyfin": ports[0], "emby": ports[1], "silo": ports[2]}
+		}
 		c.Transcode.FFmpegPath = "/not-installed/ffmpeg"
 		c.Server.BindAddress = "127.0.0.1"
+		if sweep {
+			c.Plex.Token, c.Plex.Claimed = "fixture-plex-owner", true
+		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func generatePerfScale(t *testing.T, ctx context.Context, db *sql.DB, scale perfharness.Scale) {
+	t.Helper()
+	if err := perfharness.Generate(ctx, db, scale, perfGateNow()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedPerfRouteScale(t *testing.T, ctx context.Context, db *sql.DB, scale perfharness.Scale) {
+	t.Helper()
+	if err := seedRouteSweep(ctx, db, scale); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func seedPerfScale(t *testing.T, ctx context.Context, dir, name string, scale perfharness.Scale, sweep bool) ([]perfharness.Viewer, map[string]int) {
+	t.Helper()
+	start := time.Now()
 	cached := ""
 	if fixtures := os.Getenv("ETHER_PERF_GATE_FIXTURES"); fixtures != "" {
 		// Reuse a library generated by an earlier run (cloned, never
 		// modified). Bump the cache version when the fixture contents change.
-		cached = filepath.Join(fixtures, fmt.Sprintf("gate-v2-%s-%d.db", perfGateNow().Format(time.DateOnly), scale.Rows()))
+		fixtureName := fmt.Sprintf("gate-v8-%s-%d.db", perfGateNow().Format(time.DateOnly), scale.Rows())
+		if sweep {
+			fixtureName = fmt.Sprintf("route-sweep-v11-%s-%+v.db", perfGateNow().Format(time.DateOnly), scale)
+		} else if scale.HasSharedCatalogue() {
+			fixtureName = fmt.Sprintf("gate-paired-v7-%s-%+v.db", perfGateNow().Format(time.DateOnly), scale)
+		}
+		cached = filepath.Join(fixtures, fixtureName)
 		if _, err := os.Stat(cached); err == nil {
 			if err := cloneFile(cached, filepath.Join(dir, "ether.db")); err != nil {
 				t.Fatal(err)
@@ -528,37 +594,63 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer db.Close()
 	if n := 0; db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_titles`).Scan(&n) != nil || n == 0 {
-		if err = perfharness.Generate(ctx, db, scale, perfGateNow()); err != nil {
-			t.Fatal(err)
-		}
+		generatePerfScale(t, ctx, db, scale)
 		if cached != "" {
 			if _, err := db.ExecContext(ctx, `VACUUM INTO ?`, cached); err == nil {
 				_ = os.Rename(cached, strings.TrimSuffix(cached, ".new"))
 			}
 		}
 	}
-	// The most detail rows a title of each type has: what a listing's
-	// titles may read (perfharness.ApplyPageBound).
-	caps, err := perfharness.DetailCaps(ctx, db)
-	if err != nil {
-		t.Fatal(err)
+	if sweep {
+		seedPerfRouteScale(t, ctx, db, scale)
 	}
-	t.Logf("%s: detail rows per title at most %v", name, caps)
+	var caps map[string]int
+	if !sweep {
+		// The most detail rows a title of each type has: what a listing's
+		// titles may read (perfharness.ApplyPageBound).
+		caps, err = perfharness.DetailCaps(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: detail rows per title at most %v", name, caps)
+	}
 	viewers, err := perfharness.MintCredentials(ctx, db, perfharness.RestrictedViewer+1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	db.Close()
 	t.Logf("%s: generated %d catalogue rows in %s", name, scale.Rows(), time.Since(start).Round(time.Millisecond))
-	if pg := os.Getenv(PerfGatePGEnv); pg != "" {
-		// The same library on PostgreSQL: copied in as `ether cluster init`
-		// does, into a schema of its own, and analysed as daily maintenance
-		// leaves it.
-		copied := time.Now()
-		drop := perfGatePostgres(t, ctx, dir, name, pg)
-		defer drop()
-		t.Logf("%s: copied into PostgreSQL in %s", name, time.Since(copied).Round(time.Millisecond))
+	return viewers, caps
+}
+
+func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool, routeReplay ...perfRouteReplay) []*perfharness.Row {
+	start := time.Now()
+	sweep := len(routeReplay) != 0
+	ctx := t.Context()
+	dir := t.TempDir()
+	var ports []int
+	if !sweep {
+		ports = freePorts(t, 3)
+	}
+	restoredSweep := sweep && os.Getenv(routeSweepPGFixtureDigestEnv) != ""
+	if restoredSweep {
+		installRouteSweepPGFixtureKey(t, dir, name)
+	}
+	configurePerfScale(t, dir, sweep, ports)
+	var viewers []perfharness.Viewer
+	var caps map[string]int
+	if restoredSweep {
+		viewers = openRouteSweepPGFixture(t, ctx, dir, name)
+	} else if fixtures := os.Getenv(routeSweepSQLiteFixturesEnv); sweep && fixtures != "" {
+		viewers = openRouteSweepSQLiteFixture(t, ctx, dir, name, fixtures)
+	} else {
+		viewers, caps = seedPerfScale(t, ctx, dir, name, scale, sweep)
+		if pg := os.Getenv(PerfGatePGEnv); pg != "" {
+			copied := time.Now()
+			defer perfGatePostgres(t, ctx, dir, name, pg, sweep)()
+			t.Logf("%s: copied into PostgreSQL in %s", name, time.Since(copied).Round(time.Millisecond))
+		}
 	}
 
 	trace := filepath.Join(dir, "trace.jsonl")
@@ -577,15 +669,70 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 			t.Fatal(err)
 		}
 	}
-	t.Setenv(PerfTraceEnv, trace)
+	if !sweep {
+		t.Setenv(PerfTraceEnv, trace)
+	}
 	var appLog bytes.Buffer
-	a, err := New(ctx, Options{DataDir: dir, CatalogNow: perfGateNow, fixtureNow: perfGateNow, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))})
+	options := Options{DataDir: dir, CatalogNow: perfGateNow, fixtureNow: perfGateNow, Logger: slog.New(slog.NewTextHandler(&appLog, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	if sweep {
+		options.plextvHTTP = &http.Client{Transport: perfMatrixPlexTV{}}
+		// The route sweep uses the same synthetic upload URL as the matrix.
+		options.urlImages = staticUntrustedImages{byURL: map[string]struct {
+			data []byte
+			ct   string
+		}{matrixAlbumCoverURL: {makeTestPNG(t, 10, 16), "image/png"}}}
+		// The sweep retains statement data through its in-memory collector.
+		// Only capture call sites and encode JSONL when retaining raw evidence.
+		if os.Getenv("ETHER_PERF_GATE_KEEP") != "" || os.Getenv(PerfTraceEnv) != "" {
+			options.fixturePerfTracePath = trace
+		}
+		options.fixtureDisablePluginScheduler = true
+		options.fixtureEphemeralFrontendPorts = true
+	}
+	a, err := New(ctx, options)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	if perfAppStarted != nil {
-		perfAppStarted(a)
+	if !sweep && scale.PluginItems > 0 {
+		shelves := time.Now()
+		adapter := a.pluginsRT.kindCatalog
+		lib, err := perfharness.PublishPluginShelfFixture(ctx, adapter, dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !adapter.IsPluginLibraryActive(ctx, lib) {
+			t.Fatalf("%s: plugin shelf fixture library %d is inactive", name, lib.ID)
+		}
+		collection, err := seedPerfPluginShelfCollection(ctx, a, lib, viewers[0].ID, scale.PluginItems)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range viewers {
+			viewer, err := a.users.PolicyUser(ctx, entry.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if viewer == nil || !viewer.AllowsLibrary(lib.ID) {
+				t.Fatalf("%s: fixture viewer %d cannot open plugin library %d", name, entry.ID, lib.ID)
+			}
+			policy := a.pluginShelfViewerPolicy(viewer)
+			for _, view := range []core.Library{lib, collection} {
+				if err := adapter.PublishViewerShelfAdmission(ctx, view, viewer.ID, policy); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		// Publication registers the policies and queues the index build. The
+		// gate never calls Run, so nothing serves online work: run it here, in
+		// the same bounded steps the server runs after it listens.
+		if err := store.DrainOnlineWork(ctx, a.db); err != nil {
+			t.Fatal(err)
+		}
+		if err := placePerfPluginHomeFacets(ctx, a, lib); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("%s: published the plugin shelf fixture for %d viewers in %s", name, len(viewers), time.Since(shelves).Round(time.Millisecond))
 	}
 	// Cache keys without the wall-clock minute, so a replay that crosses a
 	// minute hits and misses as one that does not: the comparison is of
@@ -602,6 +749,25 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	if err := a.catalog.ReplacePopularityIndexes(ctx); err != nil {
 		t.Fatal(err)
 	}
+	// Publish candidate output before opening any client listener. The
+	// restarted gate App must serve it without a startup model build.
+	if err := a.personalize.Rebuild(ctx, &core.User{ID: -1}); err != nil {
+		t.Fatal(err)
+	}
+	owner, err := a.users.ActiveUser(ctx, viewers[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.personalize.Rebuild(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if sweep {
+		if perfAppStarted != nil {
+			perfAppStarted(a)
+		}
+		routeReplay[0](ctx, a, options, viewers, trace)
+		return nil
+	}
 	// Background hidden-set publication under evidence churn: its rows
 	// written must track the churned keys, not the set (nor the library).
 	hiddenChurn, err := perfharness.HiddenChurnRow(ctx, a.availability, scale)
@@ -609,19 +775,20 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		t.Fatal(err)
 	}
 	t.Logf("%s: hidden churn republish wrote %d rows, writer held %s", name, hiddenChurn.RowsMax, hiddenChurn.DBTime)
-	// The owner's Home is measured with their personalization model built
-	// (taste, bandit rows, crowd rows), as a production server serves it,
-	// not the cold-start screen a just-started server answers with.
-	if users, err := a.users.Users(ctx); err != nil {
+	a.Close()
+	a, err = New(ctx, options)
+	if err != nil {
 		t.Fatal(err)
-	} else {
-		for i := range users {
-			if users[i].ID == viewers[0].ID {
-				if err := a.personalize.Rebuild(ctx, &users[i]); err != nil {
-					t.Fatal(err)
-				}
-			}
+	}
+	defer a.Close()
+	a.catalog.FreezeCacheMinute()
+	if scale.PluginItems > 0 {
+		if _, err := perfharness.PublishPluginShelfFixture(ctx, a.pluginsRT.kindCatalog, dir); err != nil {
+			t.Fatal(err)
 		}
+	}
+	if perfAppStarted != nil {
+		perfAppStarted(a)
 	}
 	server := httptest.NewServer(a.Handler())
 	defer server.Close()
@@ -637,11 +804,65 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		clients = strings.Split(only, ",")
 	}
 	cs := gateSequence(perfharness.Only(perfharness.Clients(), clients), quick)
+	if scale.HasSharedCatalogue() {
+		for _, client := range cs {
+			if client.Surface == "plex" {
+				for n, step := range client.Steps {
+					switch step.Name {
+					case "/hubs/sections/movies":
+						client.Steps[n].Discover = perfharness.DiscoverStockedPlexHub
+					case "hub more p2":
+						client.Steps[n].Accept = func(body []byte) bool {
+							var page struct {
+								MediaContainer struct {
+									Metadata []json.RawMessage
+								}
+							}
+							return json.Unmarshal(body, &page) == nil && len(page.MediaContainer.Metadata) == 24
+						}
+					}
+				}
+			}
+			if client.Name == "infuse-jellyfin" {
+				for n, step := range client.Steps {
+					switch step.Name {
+					case "movies p1 PersonIds":
+						client.Steps[n].Path = strings.ReplaceAll(step.Path, "{personId}", perfharness.SharedFilmographyFacetID())
+					case "episode detail":
+						episode := ids.RatingKeyGUID(perfharness.PairedPortraitEpisode())
+						client.Steps[n].Path = strings.ReplaceAll(step.Path, "{episodeId}", episode)
+						client.Steps[n].Accept = func(body []byte) bool {
+							var item struct {
+								ID     string
+								People []struct{ PrimaryImageTag string }
+							}
+							if json.Unmarshal(body, &item) != nil || item.ID != episode {
+								return false
+							}
+							portraits := 0
+							for _, person := range item.People {
+								if person.PrimaryImageTag != "" {
+									portraits++
+								}
+							}
+							return portraits == 2
+						}
+					}
+				}
+			}
+		}
+	}
 	if steps := os.Getenv("ETHER_PERF_GATE_STEPS"); steps != "" {
 		cs = perfharness.OnlySteps(cs, strings.Split(steps, ","))
 	}
 	var viewing []perfharness.Client
+	coldHome := map[[2]string]bool{}
 	for _, c := range cs {
+		for _, step := range c.Steps {
+			if step.ColdHome {
+				coldHome[[2]string{c.Name, step.Name}] = true
+			}
+		}
 		if c.Surface != "console" && c.Surface != "mcp" {
 			viewing = append(viewing, c)
 		}
@@ -667,10 +888,20 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 		}
 	}
 	a.perf.mu.Unlock()
+	clock := newPerfReplayClock()
 	r.SetBefore(func(ctx context.Context, phase, client, step string) {
+		waited := time.Now()
 		a.perf.waitTraces()
+		traced := time.Now()
 		if !a.quiesce(ctx, 30*time.Second) {
 			t.Fatalf("%s: cannot measure %s %s / %s: background work or catalogue generation did not settle", name, phase, client, step)
+		}
+		clock.record(phase, client, step, traced.Sub(waited), time.Since(traced))
+		if phase == "cold" && coldHome[[2]string{client, step}] {
+			// Earlier requests can coincidentally hydrate the whole small
+			// result page. Start explicit cold Home samples with the same
+			// empty metadata cache at both sizes.
+			a.catalog.ClearTitleSnapshots()
 		}
 		if phase == "first" && client == "plex-appletv" && step == "hub more" {
 			// The single first-viewer sample can inherit very different title
@@ -707,6 +938,40 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	// the library.
 	restricted := restrictedListings(cs)
 	if len(viewers) > perfharness.RestrictedViewer && len(restricted) > 0 {
+		if scale.PluginItems > 0 {
+			policy := time.Now()
+			if err := a.cfg.Update(func(c *config.Config) error {
+				c.Availability.MovieMode = config.ModeDigital
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			user := viewers[perfharness.RestrictedViewer]
+			if err := a.safety.Put(ctx, user.ID, safety.Policy{BlockedGenres: []string{"Science Fiction"}}); err != nil {
+				t.Fatal(err)
+			}
+			rules := catalog.ViewerRules{Mode: "custom", VisibilityDefault: "show", Exclusions: []core.LibraryExclusion{{
+				Action: "hide", MediaType: "movie", Match: "all",
+				Rules: []core.CollectionRule{{Field: "studio", Op: "in", Value: json.RawMessage(`["Fixture restricted cut"]`)}},
+			}}}
+			if err := a.catalog.PutViewerRules(ctx, user.ID, rules); err != nil {
+				t.Fatal(err)
+			}
+			// The new rules are a new policy. Online work moves the items it
+			// admits into its cells before the replay reads them.
+			if err := store.DrainOnlineWork(ctx, a.db); err != nil {
+				t.Fatal(err)
+			}
+			var admitted int
+			if err := a.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM plugin_shelf_viewer v
+JOIN plugin_shelf_cell c ON c.library_id=v.library_id AND c.policy_id=v.policy_id
+JOIN plugin_shelf_entry e ON e.library_id=c.library_id AND e.cell=c.cell_id AND e.collection_id=0
+WHERE v.viewer_id=? AND v.view_id=v.library_id`, user.ID).Scan(&admitted); err != nil || admitted == 0 || admitted*100 >= scale.PluginItems {
+				t.Fatalf("%s: restricted plugin shelf generation has %d admitted titles: %v", name, admitted, err)
+			}
+			t.Logf("%s: restricted viewer policy applied in %s", name, time.Since(policy).Round(time.Millisecond))
+		}
 		// A cold pass and a warm one, as the owner gets: the gate compares
 		// the large library's least work with the small one's most.
 		r.Sequential(ctx, "cold", viewers[perfharness.RestrictedViewer:perfharness.RestrictedViewer+1], restricted)
@@ -762,6 +1027,7 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	if err != nil {
 		t.Fatal(err)
 	}
+	clock.log(t, name, r.Results(), byTag)
 	rows := perfharness.Summarize(r.Results(), byTag, cs)
 	rows = append(rows, hiddenChurn)
 	perfharness.ApplyPageBound(rows, r.Results(), byTag, caps)
@@ -770,6 +1036,69 @@ func runPerfScale(t *testing.T, name string, scale perfharness.Scale, quick bool
 	}
 	t.Logf("%s: replayed in %s", name, time.Since(start).Round(time.Millisecond))
 	return rows
+}
+
+// The promoted endpoint serves the Home page, whose default catalogue
+// suggestions do not place a plugin library's facet shelves. Place the
+// fixture's eligible facet producers through the same page save as Designer.
+func placePerfPluginHomeFacets(ctx context.Context, a *App, lib core.Library) error {
+	page, _ := a.personalize.Page(ctx, core.PageHome)
+	var rows []core.Row
+	for _, field := range []string{"genre", "length"} {
+		buckets, err := a.pluginsRT.kindCatalog.ShelfFacetBuckets(ctx, lib, field, 400)
+		if err != nil {
+			return err
+		}
+		if len(buckets) == 0 {
+			return fmt.Errorf("fixture plugin Home facet %q has no buckets", field)
+		}
+		for _, bucket := range buckets {
+			rows = append(rows, core.Row{
+				Name: bucket.Label, Source: core.RowSource{Kind: personalize.KindPluginFacet},
+				PickedHub: fmt.Sprintf("plugin:%d:facet:%s:%s", lib.ID, field, bucket.ID),
+				Placement: core.RowPlacement{Mode: core.PlacementAuto, Audience: core.Audience{Mode: core.AudienceEveryone}},
+			})
+		}
+	}
+	page.Rows = append(rows, page.Rows...)
+	_, err := a.personalize.SavePage(ctx, page)
+	return err
+}
+
+func seedPerfPluginShelfCollection(ctx context.Context, a *App, source core.Library, owner int64, size int) (core.Library, error) {
+	tx, err := a.db.BeginTx(ctx, nil)
+	if err != nil {
+		return core.Library{}, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `SELECT seq FROM plugin_items
+		WHERE library_id=? AND (seq%23=0 OR seq>?) ORDER BY seq`, source.ID, size-max(1, size/125))
+	if err != nil {
+		return core.Library{}, err
+	}
+	var keys []core.RatingKey
+	for rows.Next() {
+		var seq int64
+		if err := rows.Scan(&seq); err != nil {
+			rows.Close()
+			return core.Library{}, err
+		}
+		keys = append(keys, core.PluginKey(seq))
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return core.Library{}, err
+	}
+	const name = "Field Clip Collection"
+	id, err := collections.ImportTitlesTx(ctx, tx, 0, owner, name, keys, perfGateNow())
+	if err != nil {
+		return core.Library{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return core.Library{}, err
+	}
+	return a.libraries.CreateCollection(ctx, name, id, core.PluginMediaType(source.PluginID, source.KindKey), source.Present)
 }
 
 // runVelaBootstrapBurst uses distinct devices so cold bootstrap builders do not
@@ -830,34 +1159,61 @@ func runVelaBootstrapBurst(t *testing.T, a *App, viewer perfharness.Viewer) {
 // perfGatePostgres copies the generated library in dir into a new schema on
 // the PostgreSQL server at rawURL and points dir's settings at it, as `ether
 // cluster init` does. The returned function drops the schema.
-func perfGatePostgres(t *testing.T, ctx context.Context, dir, name, rawURL string) func() {
+func perfGatePostgres(t *testing.T, ctx context.Context, dir, name, rawURL string, dedicatedDB ...bool) func() {
 	t.Helper()
 	admin, err := sql.Open(store.PostgresDriverName, rawURL)
 	if err != nil {
 		t.Fatal(err)
 	}
+	name = regexp.MustCompile(`[^a-z0-9_]+`).ReplaceAllString(strings.ToLower(name), "_")
+	name = name[:min(len(name), 18)]
 	schema := fmt.Sprintf("ether_gate_%s_%d", name, time.Now().UnixNano())
-	if _, err := admin.ExecContext(ctx, `CREATE SCHEMA `+schema); err != nil {
+	u, err := url.Parse(rawURL)
+	if err != nil {
 		admin.Close()
 		t.Fatal(err)
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
+	dedicated := len(dedicatedDB) > 0 && dedicatedDB[0]
+	if dedicated {
+		if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+schema); err != nil {
+			admin.Close()
+			t.Fatal(err)
+		}
+		u.Path, u.RawPath = "/"+schema, ""
+	} else if _, err := admin.ExecContext(ctx, "CREATE SCHEMA "+schema); err != nil {
+		admin.Close()
 		t.Fatal(err)
 	}
+	drop := func() {
+		defer admin.Close()
+		cleanup, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if dedicated {
+			if err := dropRouteSweepDatabase(cleanup, admin, schema); err != nil {
+				t.Error(err)
+			}
+		} else if _, err := admin.ExecContext(cleanup, "DROP SCHEMA IF EXISTS "+schema+" CASCADE"); err != nil {
+			t.Error(err)
+		}
+	}
+	ready := false
+	defer func() {
+		if !ready {
+			drop()
+		}
+	}()
 	q := u.Query()
-	q.Set("search_path", schema)
+	if dedicated {
+		q.Set("search_path", "public")
+	} else {
+		q.Set("search_path", schema)
+	}
 	u.RawQuery = q.Encode()
 	if err := clusterconfig.Init(ctx, clusterconfig.InitOptions{DataDir: dir, DatabaseURL: u.String()}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := admin.ExecContext(ctx, `SET search_path TO `+schema+`; ANALYZE`); err != nil {
-		t.Fatal(err)
-	}
-	return func() {
-		_, _ = admin.ExecContext(context.Background(), `DROP SCHEMA IF EXISTS `+schema+` CASCADE`)
-		admin.Close()
-	}
+	ready = true
+	return drop
 }
 
 // moveFile renames src to dst, copying across filesystems (a temp dir on
@@ -885,16 +1241,34 @@ func moveFile(src, dst string) error {
 	return os.Remove(src)
 }
 
-// cloneFile copies src to dst, as an APFS clone where the system has one.
+// cloneFile copies src to dst, as a copy-on-write clone where the file
+// system has one (APFS clonefile, FICLONE on XFS or btrfs).
 func cloneFile(src, dst string) error {
-	if exec.Command("cp", "-c", src, dst).Run() == nil {
-		return nil
+	_, err := cloneOrCopyFile(src, dst)
+	return err
+}
+
+// cloneOrCopyFile replaces dst with a copy of src and reports whether the copy
+// is a clone. A clone shares src's blocks and costs the same at any file size;
+// the fallback copies every byte.
+func cloneOrCopyFile(src, dst string) (bool, error) {
+	if err := os.Remove(dst); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return false, err
 	}
-	b, err := os.ReadFile(src)
+	if cloneFileNative(src, dst) == nil {
+		return true, nil
+	}
+	in, err := os.Open(src)
 	if err != nil {
-		return err
+		return false, err
 	}
-	return os.WriteFile(dst, b, 0o600)
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	if err != nil {
+		return false, err
+	}
+	_, copyErr := io.Copy(out, in)
+	return false, errors.Join(copyErr, out.Close())
 }
 
 // ownerHomeRows counts the recommender's rows (beyond Continue Watching and

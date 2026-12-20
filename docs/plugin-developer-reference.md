@@ -33,8 +33,8 @@ translation catalogue. No runtime translation or network search is performed.
 
 For device pairing, see the console's `/ether/plugins/reference/settings` guide
 and the [SDK example](../sdk/typescript/README.md#device-pairing-in-guided-setup).
-The generated contract documents the manifest's `SetupPairing` routes and the
-challenge and poll response shapes.
+The generated contract documents the manifest's `SetupPairing` adapter option,
+plugin-issued routes, and challenge and poll response shapes.
 
 Hosted SDK imports must be bundled into the entry artifact before packaging;
 bare imports do not resolve inside the hosted virtual filesystem. Remote and

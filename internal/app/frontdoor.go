@@ -389,14 +389,34 @@ func (f *frontDoor) open(mainHandler, consoleHandler http.Handler) {
 
 // closeGates drains both the main gate and (when bound) the console gate.
 func (f *frontDoor) closeGates(ctx context.Context) {
+	mainIdle, consoleIdle := f.beginCloseGates()
+	drainGates(ctx, mainIdle, consoleIdle)
+}
+
+func (f *frontDoor) beginCloseGates() (mainIdle, consoleIdle <-chan struct{}) {
 	f.consoleMu.Lock()
 	f.consoleApp = nil
 	cg := f.consoleGate
 	f.consoleMu.Unlock()
+	mainIdle = f.gate.BeginClose()
 	if cg != nil {
-		cg.Close(ctx)
+		consoleIdle = cg.BeginClose()
 	}
-	f.gate.Close(ctx)
+	return mainIdle, consoleIdle
+}
+
+func drainGates(ctx context.Context, mainIdle, consoleIdle <-chan struct{}) {
+	if consoleIdle != nil {
+		select {
+		case <-consoleIdle:
+		case <-ctx.Done():
+			return
+		}
+	}
+	select {
+	case <-mainIdle:
+	case <-ctx.Done():
+	}
 }
 
 // setTLS serves TLS with the ready server's certificates.

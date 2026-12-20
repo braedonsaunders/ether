@@ -38,11 +38,13 @@ func (a *App) openMediaFiles(disk segcache.DiskUsageFunc) error {
 		Shared:          shared,
 		CheckVolume:     checkVolume,
 		PoolCapacity:    a.cache.MediaFileCapacity,
-		MakeFileRoom:    a.cache.MakeFileRoom,
-		MakeStagingRoom: a.cache.MakeStagingRoom,
+		PrepareFileRoom: a.cache.PrepareFileRoom,
 	})
 	if err != nil {
 		return err
+	}
+	if a.cache.NASDiskUsage() != nil {
+		a.cache.SetFileDiskUsage(disk)
 	}
 	a.mediaFiles = files
 	a.cache.SetFilePool(files)

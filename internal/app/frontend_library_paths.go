@@ -2,6 +2,8 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -38,7 +40,7 @@ func (a *App) Locations(ctx context.Context) (map[core.LibraryID][]string, error
 		return out, err
 	}
 	connections := a.activeArrSources()
-	arrRoots, cacheErr := a.storedArrLibraryRoots(ctx, connections)
+	arrRoots, rootErr := a.storedArrLibraryRoots(ctx, connections)
 	// TMDB titles can play from Arr-managed folders even when the library
 	// takes its title list from TMDB. Match only the declared media kind.
 	tmdbRoots := map[string][]string{}
@@ -50,13 +52,33 @@ func (a *App) Locations(ctx context.Context) (map[core.LibraryID][]string, error
 		}
 		tmdbRoots[tmdbSource] = append(tmdbRoots[tmdbSource], arrRoots[source]...)
 	}
+	byID := make(map[core.LibraryID]core.Library, len(libs))
 	for _, lib := range libs {
+		byID[lib.ID] = lib
+	}
+	for _, lib := range libs {
+		// Older builtin rows can predate explicit source declarations.
+		if lib.Source == core.LibraryBuiltin && len(lib.Sources) == 0 {
+			source := libraries.TMDBMoviesSource
+			if lib.ID == core.LibraryShows || lib.MediaType == core.TypeShow {
+				source = libraries.TMDBShowsSource
+			}
+			out[lib.ID] = append(out[lib.ID], tmdbRoots[source]...)
+		}
+		if a.db != nil && lib.IsPluginBacked() && slices.Contains(RetiredLocalFoldersPlugins, lib.PluginID) {
+			paths, err := a.retiredPluginFolders(ctx, lib.PluginID)
+			rootErr = errors.Join(rootErr, err)
+			out[lib.ID] = append(out[lib.ID], paths...)
+		}
 		for _, source := range lib.Sources {
 			out[lib.ID] = append(out[lib.ID], localSources[source]...)
 			out[lib.ID] = append(out[lib.ID], arrRoots[source]...)
 			if lib.Source == core.LibraryBuiltin || lib.Source == core.LibraryCatalog {
 				out[lib.ID] = append(out[lib.ID], tmdbRoots[source]...)
 			}
+		}
+		for _, source := range arrLibraryRuleSources(lib, byID) {
+			out[lib.ID] = append(out[lib.ID], arrRoots[source]...)
 		}
 	}
 	for id, paths := range out {
@@ -75,12 +97,56 @@ func (a *App) Locations(ctx context.Context) (map[core.LibraryID][]string, error
 		})
 		slices.Sort(out[id])
 	}
-	return out, cacheErr
+	return out, rootErr
 }
 
-// storedArrLibraryRoots reads the same per-node root discoveries that
-// populate the unpublished on-disk libraries. The connection ties each
-// mapping to the libraries it feeds, independent of those libraries' names.
+// Catalogue rules can select Arr titles without declaring the connection as
+// a source. Membership can favor visibility through a show rule that matches
+// members or a hide rule that matches non-members.
+func arrLibraryRuleSources(lib core.Library, byID map[core.LibraryID]core.Library) []string {
+	if lib.Source != core.LibraryCatalog || lib.RulesBroken || lib.FolderOnly() {
+		return nil
+	}
+	var sources []string
+	var visit func([]core.CollectionRule, string, bool)
+	visit = func(rules []core.CollectionRule, media string, wantMember bool) {
+		for _, rule := range rules {
+			switch {
+			case rule.Field == "group" && (rule.Op == "is" || rule.Op == "in" || rule.Op == "isNot"):
+				var children []core.CollectionRule
+				if json.Unmarshal(rule.Value, &children) == nil {
+					visit(children, media, wantMember != (rule.Op == "isNot"))
+				}
+			case rule.Field == core.RuleFieldLibrary && (wantMember && rule.Op == "is" || !wantMember && rule.Op == "isNot"):
+				var id core.LibraryID
+				if json.Unmarshal(rule.Value, &id) != nil {
+					continue
+				}
+				ref := byID[id]
+				if ref.Source == core.LibraryCatalog && ref.ArrBacked() &&
+					(media == "" || ref.MediaType == "" || media == string(ref.MediaType)) {
+					sources = append(sources, ref.Sources[0])
+				}
+			}
+		}
+	}
+	for _, group := range lib.Rules {
+		if (group.Action != "show" && group.Action != "hide") || core.IsSeasonRule(group) {
+			continue
+		}
+		media := core.NormalizeRuleMediaType(group.MediaType)
+		if media == "" || media == "mixed" {
+			media = string(lib.MediaType)
+		}
+		if lib.MediaType == "" || media == string(lib.MediaType) {
+			visit(group.Rules, media, group.Action == "show")
+		}
+	}
+	return sources
+}
+
+// storedArrLibraryRoots reads paths saved by Arr sync and this node's
+// discovery. A successful empty Arr snapshot supersedes old discoveries.
 func (a *App) storedArrLibraryRoots(ctx context.Context, sources map[string]config.ArrIntegration) (map[string][]string, error) {
 	roots := make(map[string][]string, len(sources))
 	for source, row := range sources {
@@ -89,20 +155,31 @@ func (a *App) storedArrLibraryRoots(ctx context.Context, sources map[string]conf
 	if a.db == nil || len(sources) == 0 {
 		return roots, nil
 	}
-	rows, err := a.db.QueryContext(ctx, `SELECT connection_id,arr_root,ether_root,manual FROM arr_node_roots WHERE node_id=? ORDER BY connection_id,arr_root`, a.clusterNodeID())
+	reported, reportErr := a.readStoredArrReportedRoots(ctx, sources)
+	for source, paths := range reported {
+		for _, path := range paths {
+			roots[source] = append(roots[source], path, manualEtherRoot(sources[source], path))
+		}
+	}
+	rows, err := a.db.QueryContext(ctx, `SELECT connection_id,arr_url,arr_root,ether_root,manual FROM arr_node_roots WHERE node_id=? ORDER BY connection_id,arr_root`, a.clusterNodeID())
 	if err != nil {
-		return roots, err
+		return roots, errors.Join(reportErr, err)
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var id, remote, local string
+		var id, url, remote, local string
 		var manual int
-		if err := rows.Scan(&id, &remote, &local, &manual); err != nil {
-			return roots, err
+		if err := rows.Scan(&id, &url, &remote, &local, &manual); err != nil {
+			return roots, errors.Join(reportErr, err)
 		}
 		source := core.ArrCatalogueSourcePrefix + id
 		row, active := sources[source]
-		if !active {
+		if !active || (url != "" && row.URL != url) {
+			continue
+		}
+		if paths, ok := reported[source]; ok && !slices.ContainsFunc(paths, func(path string) bool {
+			return sameArrPath(path, remote)
+		}) {
 			continue
 		}
 		roots[source] = append(roots[source], remote)
@@ -112,7 +189,31 @@ func (a *App) storedArrLibraryRoots(ctx context.Context, sources map[string]conf
 			roots[source] = append(roots[source], local)
 		}
 	}
-	return roots, rows.Err()
+	return roots, errors.Join(reportErr, rows.Err())
+}
+
+func (a *App) readStoredArrReportedRoots(ctx context.Context, sources map[string]config.ArrIntegration) (map[string][]string, error) {
+	reported := make(map[string][]string, len(sources))
+	rows, err := a.db.QueryContext(ctx, `SELECT connection_id,arr_url,kind,paths FROM arr_reported_roots`)
+	if err != nil {
+		return reported, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, url, kind, data string
+		if err := rows.Scan(&id, &url, &kind, &data); err != nil {
+			return reported, err
+		}
+		source := core.ArrCatalogueSourcePrefix + id
+		if row, ok := sources[source]; ok && row.URL == url && row.Kind == kind {
+			var paths []string
+			if err := json.Unmarshal([]byte(data), &paths); err != nil {
+				return reported, err
+			}
+			reported[source] = paths
+		}
+	}
+	return reported, rows.Err()
 }
 
 func absoluteMediaPath(raw string) bool {

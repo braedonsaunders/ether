@@ -345,12 +345,16 @@ func New(deps Deps) (*Manager, error) {
 		aiSearchCache:     map[string]map[string]aiSearchCacheEntry{},
 		aiSearchInflight:  map[string]*aiSearchFlight{},
 	}
-	// Bound staleness if a shared database write comes from an older node or
-	// its notification is lost. A healthy cluster invalidates immediately.
-	if deps.Bus != nil || store.DialectOf(deps.DB) == store.Postgres {
+	// PostgreSQL commits notify readers of registry and settings changes,
+	// including writes from older nodes. The bus also invalidates on reconnect.
+	// Other shared buses keep the expiry fallback for missed notifications.
+	if deps.Bus != nil && store.DialectOf(deps.DB) != store.Postgres {
 		m.store.settingsCacheTTL = 5 * time.Second
-		m.store.hostAccessCacheTTL = m.store.settingsCacheTTL
 	}
+	if deps.Bus != nil || store.DialectOf(deps.DB) == store.Postgres {
+		m.store.hostAccessCacheTTL = 5 * time.Second
+	}
+	m.store.installed = clusterbus.NewSnapshot[installedRows](nil, "", m.store.settingsCacheTTL)
 	if deps.Bus != nil {
 		m.store.publishHostAccessChange = func(ctx context.Context) {
 			if err := publishHostAccessChange(ctx, deps.Bus, m.busOrigin); err != nil {
@@ -445,11 +449,18 @@ func (m *Manager) isLeader() bool {
 	return m.deps.IsLeader()
 }
 
-const pluginSettingsInvalidation = "invalidate:plugin-settings"
+const (
+	pluginSettingsInvalidation      = "invalidate:plugin-settings"
+	pluginSettingsStoreInvalidation = "invalidate:plugin-settings-store"
+)
 
 // List returns every installed plugin.
 func (m *Manager) List(ctx context.Context) ([]Record, error) {
-	records, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:list:%p", m), func() ([]Record, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	revision := m.store.hostAccessRevision.Load()
+	records, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:list:%p:%d", m, revision), func() ([]Record, error) {
 		return m.store.list(ctx)
 	})
 	records = slices.Clone(records)
@@ -461,15 +472,45 @@ func (m *Manager) List(ctx context.Context) ([]Record, error) {
 
 // Get returns one installed plugin.
 func (m *Manager) Get(ctx context.Context, id string) (Record, error) {
-	r, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:record:%p:%s", m, id), func() (Record, error) {
-		return m.store.record(ctx, id)
+	if err := ctx.Err(); err != nil {
+		return Record{}, err
+	}
+	revision := m.store.hostAccessRevision.Load()
+	r, err := reqmemo.Do(ctx, fmt.Sprintf("plugins:record:%p:%d:%s", m, revision, id), func() (Record, error) {
+		return m.store.cachedRecord(ctx, id)
 	})
 	return m.effectiveRecord(r), err
 }
 
+// IndexerActivityName returns the name used by the daily indexer stats.
+// Read only the public fields so this lookup never migrates stored credentials.
+func (m *Manager) IndexerActivityName(ctx context.Context, id string) (string, error) {
+	var name string
+	var raw []byte
+	err := m.store.db.QueryRowContext(ctx, `SELECT name, manifest FROM plugins_installed WHERE id=?`, id).Scan(&name, &raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var manifest Manifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return "", err
+	}
+	if manifest.Ether == nil || manifest.Ether.Contributes.Source == nil ||
+		manifest.Ether.Contributes.Source.Class != "indexer" || manifest.HasResource("stream") {
+		return "", ErrNotFound
+	}
+	if name == "" {
+		name = config.PluginIndexerID(id)
+	}
+	return name, nil
+}
+
 // HealthOf returns one plugin's health record.
 func (m *Manager) HealthOf(ctx context.Context, id string) (Health, error) {
-	r, err := m.store.record(ctx, id)
+	r, err := m.store.cachedRecord(ctx, id)
 	if err != nil {
 		return Health{}, err
 	}
@@ -482,7 +523,7 @@ func (m *Manager) HealthOf(ctx context.Context, id string) (Health, error) {
 
 // GrantsOf returns one plugin's grants.
 func (m *Manager) GrantsOf(ctx context.Context, id string) (Grants, error) {
-	if _, err := m.store.record(ctx, id); err != nil {
+	if _, err := m.store.cachedRecord(ctx, id); err != nil {
 		return Grants{}, err
 	}
 	return m.store.grants(ctx, id)
@@ -551,6 +592,29 @@ func (m *Manager) ResolveText(ctx context.Context, plugin, key, locale string) (
 	return "", false
 }
 
+// EnglishTextByPlugin loads only the English strings for the requested plugins.
+func (m *Manager) EnglishTextByPlugin(ctx context.Context, ids []string) (map[string]map[string]string, error) {
+	out := make(map[string]map[string]string)
+	if len(ids) == 0 {
+		return out, nil
+	}
+	docs, err := m.store.settingsSnapshot(ctx)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range ids {
+		doc, ok := docs[id]
+		if !ok {
+			continue
+		}
+		var text map[string]map[string]string
+		if json.Unmarshal([]byte(doc.strings), &text) == nil {
+			out[id] = text["en"]
+		}
+	}
+	return out, nil
+}
+
 // --- runtime plumbing ---
 
 func (m *Manager) runtimeFor(ctx context.Context, r Record) (Runtime, error) {
@@ -608,7 +672,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	// instance configured. Play can still open its own runtime concurrently.
 	if core.KeepWork(ctx) {
 		initCtx, cancel := context.WithTimeout(context.Background(), DeadlineFor("/ether/configure"))
-		m.deliverSettings(initCtx, r.ID, rt)
+		m.deliverSettings(withSourceEgress(initCtx, r.Manifest), r.ID, rt)
 		cancel()
 	}
 	m.mu.Lock()
@@ -630,7 +694,7 @@ func (m *Manager) runtimeForWithEpoch(ctx context.Context, r Record) (Runtime, u
 	m.runtimeManifests[r.ID] = r.Manifest
 	m.mu.Unlock()
 	if !core.KeepWork(ctx) {
-		m.deliverSettings(ctx, r.ID, rt)
+		m.deliverSettings(withSourceEgress(ctx, r.Manifest), r.ID, rt)
 	}
 	return rt, epoch, nil
 }
@@ -690,11 +754,11 @@ func (m *Manager) CallStream(ctx context.Context, pluginID string, req Request) 
 	if req.Path == "/ether/subtitles/download" || strings.HasPrefix(req.Path, signInPrefix) {
 		return Response{Status: http.StatusForbidden}, nil, ErrPermissionDenied
 	}
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil {
 		return Response{}, nil, err
 	}
-	if !m.effectiveRecord(r).Enabled {
+	if !m.effectiveRecord(r).Enabled || !r.Manifest.roleAllowsCall(req.Path) {
 		return Response{}, nil, ErrDisabled
 	}
 	rt, err := m.runtimeFor(ctx, r)
@@ -876,10 +940,11 @@ func (m *Manager) RedactDiagnostic(ctx context.Context, pluginID, text string) s
 }
 
 func withSourceEgress(ctx context.Context, man Manifest) context.Context {
-	if man.Ether == nil || man.Ether.Contributes.Source == nil {
+	e := man.EffectiveEther()
+	if man.Ether == nil || e.Contributes.Source == nil {
 		return ctx
 	}
-	switch man.Ether.Contributes.Source.Class {
+	switch e.Contributes.Source.Class {
 	case "debrid":
 		return egress.WithPluginSourceRoute(ctx, egress.CapDebrid)
 	case "usenet":
@@ -924,7 +989,7 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	m.mu.Lock()
 	recordEpoch := m.runtimeEpoch[pluginID]
 	m.mu.Unlock()
-	r, err := m.store.record(ctx, pluginID)
+	r, err := m.store.cachedRecord(ctx, pluginID)
 	if err != nil {
 		return Response{}, err
 	}
@@ -933,6 +998,13 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 	}
 	if !m.effectiveRecord(r).Enabled {
 		return Response{}, ErrDisabled
+	}
+	if !r.Manifest.roleAllowsCall(req.Path) {
+		return Response{}, ErrDisabled
+	}
+	if r.Manifest.Ether != nil && r.Manifest.Ether.Kind == KindContent &&
+		SourceCallbackPath(req.Path) && (req.Method == http.MethodGet || req.Method == http.MethodHead) {
+		ctx = WithDeferredCallRecords(ctx)
 	}
 	if privateSignIn && (r.Shadow || !r.Manifest.HasCapability(CapSignIn)) {
 		return Response{}, ErrPermissionDenied
@@ -1050,16 +1122,33 @@ func (m *Manager) callOnce(ctx context.Context, pluginID string, req Request) (R
 		callTimeout = 2 * deadline
 	}
 	path, _, _ := strings.Cut(req.Path, "?")
-	if strings.HasPrefix(path, "/ether/debrid/") {
+	switch {
+	case strings.HasPrefix(path, "/ether/debrid/"):
 		vctx = egress.WithPluginSourceRoute(vctx, egress.CapDebrid)
-	} else if strings.HasPrefix(path, "/stream/") || strings.HasPrefix(path, "/ether/open/") ||
-		strings.HasPrefix(path, "/ether/nzb/") || wasm.IsSourceSearchPath(path) {
+	case strings.HasPrefix(path, "/ether/metadata/"), strings.HasPrefix(path, "/ether/subtitles/"), strings.HasPrefix(path, "/ether/markers/"):
+		vctx = egress.WithPluginSourceRoute(vctx, egress.CapMetadata)
+	case r.Manifest.Ether != nil && r.Manifest.Ether.Kind == KindContent && !SourceCallbackPath(path) && path != "/ether/source/file-coverage":
+		// The source role does not change the catalogue's network policy.
+	default:
+		// Source plugins may contact their providers from health and
+		// scheduled maintenance handlers as well as from playback routes.
 		vctx = withSourceEgress(vctx, r.Manifest)
 	}
 	cctx, cancel := context.WithTimeout(withCallSearchQuery(withCallPath(vctx, req.Path), searchQuery), callTimeout)
 	defer cancel()
 	releaseClient := m.trackRemoteClientCall(r.Manifest, req.Path)
 	defer releaseClient()
+	req.SourceConsumer = r.Manifest.Ether != nil && r.Manifest.HasCapability(CapStreamSource) &&
+		normLevel(r.Manifest.Ether.Permissions.Sources) != "none"
+	if req.SourceConsumer {
+		attach := ResolveCallback(cctx)
+		cctx = WithResolveCallback(cctx, func(callbackCtx context.Context) context.Context {
+			if attach != nil {
+				callbackCtx = attach(callbackCtx)
+			}
+			return WithCallContext(callbackCtx, path, "")
+		})
+	}
 	resp, err := rt.Call(cctx, req)
 	if sensitiveCallErr != nil {
 		// Plugins may echo input in a diagnostic. Keep only status and timing.
@@ -1672,12 +1761,21 @@ func (m *Manager) recordOK(ctx context.Context, pluginID string) {
 // notice (SPEC WS12, §10). It returns true when an installed plugin was
 // newly disabled or updated with the revocation reason.
 func (m *Manager) Revoke(ctx context.Context, id, reason string) (bool, error) {
+	return m.RevokeMarketplace(ctx, id, reason, nil)
+}
+
+// RevokeMarketplace applies a revocation only while the installed record
+// belongs to its publisher.
+func (m *Manager) RevokeMarketplace(ctx context.Context, id, reason string, applies func(Record) bool) (bool, error) {
 	r, err := m.store.record(ctx, id)
 	if errors.Is(err, ErrNotFound) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
+	}
+	if applies != nil && !applies(r) {
+		return false, nil
 	}
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
@@ -1689,10 +1787,15 @@ func (m *Manager) Revoke(ctx context.Context, id, reason string) (bool, error) {
 		m.closeRuntime(id)
 		return false, nil
 	}
-	r.Enabled = false
-	if err := m.store.upsert(ctx, r); err != nil {
+	res, err := m.store.db.ExecContext(ctx, `UPDATE plugins_installed SET enabled=0, updated_at=?
+ WHERE id=? AND package_revision=? AND marketplace_id=?`, m.now().Unix(), id, r.packageRevision, r.MarketplaceID)
+	if err != nil {
 		return false, err
 	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return false, err
+	}
+	m.store.hostAccessChanged(ctx)
 	m.closeRuntime(id)
 	h.Status = "disabled"
 	h.Reason = healthReason
@@ -1723,7 +1826,7 @@ func (m *Manager) SetEnabled(ctx context.Context, id string, enabled bool) error
 			return err
 		}
 		if cat := m.getCatalogue(); cat != nil {
-			if _, cerr := cat.Resolve(ctx, id, ""); errors.Is(cerr, ErrRevoked) {
+			if _, cerr := resolveMarketplace(ctx, cat, id, "", r.MarketplaceID, true); errors.Is(cerr, ErrRevoked) {
 				return cerr
 			}
 		}
@@ -1775,6 +1878,9 @@ func (m *Manager) SetRoles(ctx context.Context, id string, off []Capability) (Re
 	if err != nil {
 		return Record{}, err
 	}
+	if r.rolesManaged {
+		return Record{}, &ValidationError{[]FieldError{{"roles", "Roles are set by the server environment."}}}
+	}
 	offered := map[Capability]bool{}
 	for _, c := range r.Manifest.AddonRoles() {
 		offered[c] = true
@@ -1804,8 +1910,8 @@ func (m *Manager) SetRoles(ctx context.Context, id string, off []Capability) (Re
 	if err != nil {
 		return Record{}, err
 	}
-	m.broadcast(ctx)
-	return saved, nil
+	m.broadcast(ctx, id)
+	return m.effectiveRecord(saved), nil
 }
 
 // SetShadow turns shadow mode on or off.

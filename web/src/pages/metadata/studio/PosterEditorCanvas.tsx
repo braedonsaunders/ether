@@ -131,7 +131,14 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
       for (const [id, placement] of Object.entries(srcCanvas.objects)) {
         if (!placement) continue;
         if (placement.hidden) hasHiddenLayer = true;
-        objects[id] = {};
+        // Auto color is sampled at the saved placement. Dragging still uses
+        // the current raster until the new placement is committed.
+        objects[id] =
+          id === "network" && srcCanvas.networkColor === "auto"
+            ? { x: placement.x, y: placement.y, scale: placement.scale }
+            : id === "age" && placement.hidden
+              ? { hidden: true }
+              : {};
       }
     }
 
@@ -158,6 +165,10 @@ function stripGeometryForFetch(settings: Overlays): Overlays {
     const out: CanvasDesign = {};
     if (Object.keys(objects).length > 0) out.objects = objects;
     if (elements.length > 0) out.elements = elements;
+    if (srcCanvas.creditsIcon !== undefined) out.creditsIcon = srcCanvas.creditsIcon;
+    if (srcCanvas.creditsBackdrop !== undefined) out.creditsBackdrop = srcCanvas.creditsBackdrop;
+    if (srcCanvas.networkColor !== undefined) out.networkColor = srcCanvas.networkColor;
+    if (srcCanvas.networkBackdrop !== undefined) out.networkBackdrop = srcCanvas.networkBackdrop;
     if (srcCanvas.text !== undefined) out.text = srcCanvas.text;
     if (srcCanvas.shape !== undefined) out.shape = srcCanvas.shape;
     if (Object.keys(out).length > 0) {
@@ -326,10 +337,18 @@ export function PosterEditorCanvas({
 
       const live = dragOverride?.id === entry.id ? dragOverride : null;
       const effScale = live?.scale ?? scale;
-      const x = live ? live.x : (entry.placement.x ?? baseLayer.naturalX);
-      const y = live ? live.y : (entry.placement.y ?? baseLayer.naturalY);
-      const width = live?.width !== undefined ? live.width : baseW * effScale;
-      const height = live?.height !== undefined ? live.height : baseH * effScale;
+      let x = live ? live.x : (entry.placement.x ?? baseLayer.naturalX);
+      let y = live ? live.y : (entry.placement.y ?? baseLayer.naturalY);
+      let width = live?.width ?? baseW * effScale;
+      let height = live?.height ?? baseH * effScale;
+      const safe = baseLayer.safeArea;
+      if (safe) {
+        const fit = Math.min(1, safe.width / width, safe.height / height);
+        width *= fit;
+        height *= fit;
+        x = clamp(x, safe.x, safe.x + safe.width - width);
+        y = clamp(y, safe.y, safe.y + safe.height - height);
+      }
       const opacity = entry.placement.opacity ?? 1;
 
       items.push({
@@ -366,8 +385,9 @@ export function PosterEditorCanvas({
           height: baseLayer.naturalHeight * scale,
         },
         opacity: placement?.opacity ?? 1,
-        locked: Boolean(placement?.locked),
-        name: baseLayer.name ?? baseLayer.id,
+        locked: baseLayer.id === "status-frame" || Boolean(placement?.locked),
+        name:
+          baseLayer.id === "status-frame" ? t("Release frame") : (baseLayer.name ?? baseLayer.id),
       });
     }
 
@@ -384,8 +404,8 @@ export function PosterEditorCanvas({
 
   useEffect(() => {
     if (dragOverride) return;
-    onLayersMeasuredRef.current?.(measuredForPanels);
-  }, [measuredForPanels, dragOverride]);
+    onLayersMeasuredRef.current?.(measuredForPanels, canvas?.ageStylePreviews);
+  }, [measuredForPanels, dragOverride, canvas?.ageStylePreviews]);
 
   const canvasW = canvas?.width || 500;
   const canvasH = canvas?.height || 750;

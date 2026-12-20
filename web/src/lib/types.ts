@@ -1,4 +1,3 @@
-import type { ScreenSize } from "./screen";
 /** Mirrors of the Go config/API types (internal/config, internal/admin). */
 
 import type { ViewerLifecycle } from "./contract";
@@ -629,6 +628,7 @@ export interface EtherConfig {
     refreshInterval: string;
   };
   resolver: {
+    searchAllOnTitleOpen?: boolean;
     healthSamples: number;
     searchCacheTtl: string;
     unavailableCooloff: string;
@@ -1279,6 +1279,8 @@ export interface CandidateTrace {
   score: number;
   rejected: boolean;
   reason?: string;
+  cacheBlock?: string;
+  cachePromoted?: boolean;
   healthChecked: boolean;
   healthy: boolean;
   fetchDuration: number;
@@ -1292,7 +1294,6 @@ export interface CandidateTrace {
   route?: string;
 }
 export interface ResolverTrace {
-  screen?: ScreenSize;
   playbackReason?: string;
   pluginKind?: boolean;
   scheduledChannel?: boolean;
@@ -1395,6 +1396,7 @@ interface ClusterHealth {
   lastHeartbeat?: string;
   /** This node's clock minus the database server's, in nanoseconds. */
   clockSkewNs: number;
+  clock?: ClusterDiagnostics["clock"];
 }
 
 /** Local process observation only. Quota/resources are deliberately not consumed here. */
@@ -1512,6 +1514,7 @@ export interface LoadGPU {
 
 /** GET /system/load: this server's load now and over the last few minutes. */
 export interface SystemLoad {
+  memoryTargetBytes?: number;
   cores: number;
   memTotal: number;
   swapUsed: number;
@@ -1818,7 +1821,10 @@ export interface ClusterDiagnostics {
     ready: boolean;
     reason?: string;
     lastStepNs: number;
+    boundKnown?: boolean;
+    sampleUnavailable?: boolean;
   };
+  os?: string;
   sampledAt: string;
   readyExisting: boolean;
   acceptingNew: boolean;

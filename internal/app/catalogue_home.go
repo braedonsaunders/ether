@@ -52,50 +52,74 @@ func plexHubOverview(surface string, r *http.Request) bool {
 		return true
 	}
 	section, ok := strings.CutPrefix(r.URL.Path, "/hubs/sections/")
-	section = strings.TrimSuffix(section, "/promoted")
+	if ok {
+		section = strings.TrimSuffix(section, "/promoted")
+	} else {
+		section, ok = strings.CutPrefix(r.URL.Path, "/library/sections/")
+		if !ok {
+			return false
+		}
+		section, ok = strings.CutSuffix(section, "/recommended")
+	}
 	return ok && section != "" && !strings.Contains(section, "/")
 }
 
-var plexHubWorkers = make(chan struct{}, 32)
+type homeRegistrationKey struct{}
 
-// Give an exact response a short chance to complete. A single admitted
-// request can continue long enough to publish to the protocol's existing
-// caches, even if its client has already received a partial page. Slots
-// follow actual handler exit, including any uninterruptible SQLite call.
-func homeResponseHandler(surface string, next http.Handler, smallHost, hub bool) http.Handler {
+// The timeout bounds the HTTP response. Home builders in each protocol own
+// their full refresh lifetime. Other small-host Plex reads keep their
+// existing allowance to finish filling their caches.
+func homeResponseHandler(surface string, next http.Handler, smallHost bool) http.Handler {
 	responseBudget, refreshBudget := 3*time.Second, 30*time.Second
-	workers := smallHostHomeWorkers
-	if hub {
-		responseBudget, refreshBudget = 1900*time.Millisecond, 1900*time.Millisecond
-		if !smallHost {
-			workers = plexHubWorkers
-		}
-	}
 	timed := http.TimeoutHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
-		case workers <- struct{}{}:
-			defer func() { <-workers }()
+		case smallHostHomeWorkers <- struct{}{}:
+			defer func() { <-smallHostHomeWorkers }()
 		default:
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		parent := r.Context()
-		if !hub {
+		if surface == "plex" {
 			parent = context.WithoutCancel(parent)
 		}
-		ctx, cancel := context.WithTimeout(parent, refreshBudget)
-		defer cancel()
+		ctx := parent
+		if surface != "plex" {
+			ctx = frontend.WithHomeResponseBudget(ctx, responseBudget)
+		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(parent, refreshBudget)
+			defer cancel()
+		}
 		if smallHost {
 			ctx = frontend.WithSmallHostHomeRead(ctx)
 		}
 		// The response observer can finish while the refresh still renders.
-		ctx = perftrace.WithRequest(ctx, nil)
+		var details perftrace.Request
+		registration, _ := ctx.Value(homeRegistrationKey{}).(*atomic.Pointer[string])
+		if registration != nil {
+			ctx = perftrace.WithRequest(ctx, &details)
+		} else {
+			ctx = perftrace.WithRequest(ctx, nil)
+		}
 		next.ServeHTTP(w, r.WithContext(ctx))
+		if registration != nil {
+			selected := details.Registration
+			registration.Store(&selected)
+		}
 	}), responseBudget, "")
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var partial atomic.Pointer[[]byte]
 		ctx := frontend.WithHomePartial(r.Context(), func(body []byte) { partial.Store(&body) })
+		outer := perftrace.FromContext(ctx)
+		var registration atomic.Pointer[string]
+		if outer != nil {
+			ctx = context.WithValue(ctx, homeRegistrationKey{}, &registration)
+		}
 		timed.ServeHTTP(&homeFallbackWriter{ResponseWriter: w, request: r, surface: surface, partial: &partial}, r.WithContext(ctx))
+		if registration := registration.Load(); registration != nil {
+			outer.Registration = *registration
+		}
 	})
 }
 
@@ -114,6 +138,7 @@ func (w *homeFallbackWriter) WriteHeader(code int) {
 	}
 	w.replaced = true
 	h := w.Header()
+	h.Set("X-Ether-Home-Partial", "1")
 	for _, name := range []string{"Content-Length", "Content-Encoding", "Retry-After", "X-Ether-Media-Error",
 		"X-Plex-Container-Start", "X-Plex-Container-Total-Size", "X-Plex-Content-Original-Length"} {
 		h.Del(name)

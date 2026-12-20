@@ -382,3 +382,22 @@ func (c *brokerCluster) receiveStop(payload []byte) {
 		c.broker.deps.OnEventError(err)
 	}
 }
+
+// HasRemotePlaybackOwner uses the same live-node and session expiry checks as
+// broker control routing before a timeline can revive local activity.
+func (b *Broker) HasRemotePlaybackOwner(ctx context.Context, viewer int64, device string, item core.RatingKey, protocol frontend.Protocol) (bool, error) {
+	if b.cluster == nil {
+		return false, nil
+	}
+	remote, err := b.cluster.remote(ctx)
+	if err != nil {
+		return false, err
+	}
+	for _, row := range remote {
+		s := row.session
+		if s.ViewerID == viewer && s.Device.ID == device && s.Item == item && s.Protocol == protocol {
+			return true, nil
+		}
+	}
+	return false, nil
+}

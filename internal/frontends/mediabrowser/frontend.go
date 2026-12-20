@@ -205,6 +205,9 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 	if err := inst.playbackRoutes(); err != nil {
 		return nil, err
 	}
+	if err := r.Handle(http.MethodGet, "/GetUtcTime", http.HandlerFunc(inst.utcTime)); err != nil {
+		return nil, err
+	}
 	if err := inst.syncPlayRoutes(); err != nil {
 		return nil, err
 	}
@@ -231,6 +234,7 @@ func mount(ctx context.Context, host frontend.Host, machineID string, protocol f
 }
 
 type instance struct {
+	detailBursts  frontend.DetailBurstTracker
 	protocol      frontend.Protocol
 	life          context.Context
 	cancel        context.CancelFunc
@@ -240,6 +244,7 @@ type instance struct {
 	info          PublicInfo
 	router        *route.Router
 	pages         *browseCache
+	homeBuilds    mediaHomeCache
 	itemJSON      itemJSONCache
 	bookFiles     bookFileCache
 	listed        listedParents
@@ -371,8 +376,21 @@ func (i *instance) Close(context.Context) error {
 		i.personal.issueTimer.Stop()
 	}
 	i.personal.mu.Unlock()
+	i.flushBackground()
+	return nil
+}
+
+// flushBackground waits for the current batch of admitted workers without
+// canceling it. Delayed credits enter the tracker when their timer fires.
+func (i *instance) flushBackground() {
 	if idle := i.work.Idle(); idle != nil {
 		<-idle
 	}
-	return nil
+}
+
+func (i *instance) BackgroundSignals() []<-chan struct{} {
+	i.personal.mu.Lock()
+	pending := i.personal.creditsReady
+	i.personal.mu.Unlock()
+	return []<-chan struct{}{pending, i.work.Idle()}
 }

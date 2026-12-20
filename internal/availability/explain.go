@@ -2,6 +2,7 @@ package availability
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -192,36 +193,33 @@ func (s *Service) AwaitingDigitalReleases(ctx context.Context, titles []core.Tit
 	}
 	_, cfg := s.discoverySnap()
 	now := s.now()
-	var keys []core.RatingKey
+	var keys []int64
 	for _, title := range titles {
 		if needsDigitalReleaseNotice(title, cfg, now) {
-			keys = append(keys, title.Key)
-			out[title.Key] = true
+			keys = append(keys, int64(title.Key))
 		}
 	}
 	if len(keys) == 0 {
 		return out, nil
 	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil, err
+	}
+	query := `WITH wanted(rating_key) AS (` + ratingKeyJSONSet(store.DialectOf(s.db)) + `)
+		SELECT w.rating_key FROM wanted w
+		WHERE NOT EXISTS (SELECT 1 FROM availability_releases v WHERE v.rating_key=w.rating_key AND v.state='verified')`
+	args := []any{string(raw)}
 	if cfg.ModeFor(hiddenMovies) == config.ModeDigital {
-		observed := map[core.RatingKey]bool{}
-		s.acceptObservedHomeReleases(ctx, keys, observed)
-		for key := range observed {
-			delete(out, key)
-		}
+		query += ` AND NOT EXISTS (SELECT 1 FROM catalog_home_release_sources h WHERE h.key=w.rating_key)`
 	}
 	if s.hasGateTable {
-		for key := range s.visibleGateKeys(ctx, s.currentGatePolicy(), keys) {
-			delete(out, key)
+		if policy := s.currentGatePolicy(); policy != "" {
+			query += ` AND NOT ` + store.AvailabilityGateVisibleSQL("w.rating_key")
+			args = append(args, policy)
 		}
 	}
-	if len(out) == 0 {
-		return out, nil
-	}
-	args := make([]any, 0, len(out))
-	for key := range out {
-		args = append(args, int64(key))
-	}
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT rating_key FROM availability_releases WHERE rating_key IN (`+store.Placeholders(len(args))+`) AND state='verified'`, args...)
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -231,7 +229,7 @@ func (s *Service) AwaitingDigitalReleases(ctx context.Context, titles []core.Tit
 		if err := rows.Scan(&key); err != nil {
 			return nil, err
 		}
-		delete(out, key)
+		out[key] = true
 	}
 	return out, rows.Err()
 }

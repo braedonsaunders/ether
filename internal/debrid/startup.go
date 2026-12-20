@@ -87,6 +87,18 @@ func (s *Service) matchesReusablePayload(ctx context.Context, p Payload, rel cor
 		(!p.isCompressedZip() || rel.Target != nil && rel.Target.AllowNonVideo)
 }
 
+// CachedPlaybackPayload reads a previously issued playback descriptor. A
+// provider cache hint alone never starts an acquisition in this path.
+func (x *Indexer) CachedPlaybackPayload(ctx context.Context, rel core.Release) []byte {
+	if x == nil || x.svc == nil || rel.Protocol != core.ProtocolTorrent {
+		return nil
+	}
+	if p, ok := x.svc.reusablePayload(WithPlayCacheOnly(ctx), rel); ok {
+		return p.Encode()
+	}
+	return nil
+}
+
 // ReusablePlaybackProviders identifies the concrete account behind a saved
 // torrent payload. It is a ranking hint based on local state. Acquisition
 // still checks the provider and can fall through to the other accounts.

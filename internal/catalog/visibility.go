@@ -32,7 +32,7 @@ func (c *Catalog) visibilityFilter() *libraryfilter.Filter {
 func (c *Catalog) visibleFor(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	id := core.CatalogViewerID(ctx)
 	if t != nil && !c.hasCustomViewerRules(id) && c.isTitleOrShowOwnerIncluded(t) {
-		return c.visibleWith(nil, t)
+		return c.visibleWithContext(ctx, nil, t)
 	}
 	return c.strictVisible(ctx, f, c.strictViewer(id, core.CatalogViewerRestricted(ctx)), t)
 }
@@ -90,7 +90,7 @@ func (c *Catalog) visibleWith(f *libraryfilter.Filter, t *core.Title) bool {
 
 func (c *Catalog) visibleWithContext(ctx context.Context, f *libraryfilter.Filter, t *core.Title) bool {
 	cfg := c.config()
-	return !f.Hidden(t) && (c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
+	return !f.Hidden(t) && (core.DetailCollectionPolicy(ctx) || c.upcomingMovie(t) || cfg.ReleaseMode != config.ModeDigital ||
 		c.homeVisibleAt(ctx, t, c.now(), cfg.HomeReleaseOffsetDays))
 }
 
@@ -145,17 +145,18 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 			missing = append(missing, key)
 		}
 	}
-	enfCol := storedEnforcementSQL("catalog_titles")
-	for part := range store.Chunks(missing, 200) {
-		args := make([]any, len(part))
-		for i, key := range part {
-			args[i] = key
+	if len(missing) > 0 {
+		where, args := c.keyMembership("key", false, missing)
+		query := `SELECT key, content_rating, ` + storedEnforcementSQL("catalog_titles") + `, certifications FROM catalog_titles WHERE ` + where
+		if store.DialectOf(c.db) == store.Postgres {
+			query = keyedTitleRows(c.db, "t.key, t.content_rating, "+storedEnforcementSQL("t")+" AS enforcement, t.certifications", "", "")
+			args = []any{ratingKeyJSON(missing)}
 		}
-		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), `SELECT key, content_rating, `+enfCol+`, certifications FROM catalog_titles WHERE key IN (`+placeholders(len(args))+`)`, args...)
+		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), query, args...)
 		if err != nil {
 			return err
 		}
-		loaded := make(map[core.RatingKey]storedRatingFacts, len(part))
+		loaded := make(map[core.RatingKey]storedRatingFacts, len(missing))
 		for rows.Next() {
 			var key core.RatingKey
 			var fact storedRatingFacts
@@ -173,7 +174,7 @@ func (c *Catalog) loadStoredRatings(ctx context.Context, out []core.Title, idx m
 		if err != nil {
 			return err
 		}
-		for _, key := range part {
+		for _, key := range missing {
 			facts.byKey[key] = loaded[key]
 		}
 	}
@@ -230,13 +231,12 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 	}
 	ts = out
 	// Remote search summaries omit countries, and may omit genres. They also
-	// omit certification (movieToTitle / tvToTitle). ts is deduplicated above,
-	// so chunking bounds the IN parameters without querying a key twice.
+	// omit certification (movieToTitle / tvToTitle). Read the distinct
+	// candidates together, keeping their original positions in idx.
 	// A stored content rating replaces a summary value so library SQL and this
 	// pass agree: a known allowed rating is not treated as missing, and a
 	// known blocked rating is not revealed by a summary that says otherwise.
 	// An empty local rating leaves the summary rating, if it has one.
-	const batch = 200
 	facts := core.VisibilityFacts
 	if candidate := core.SearchCandidatesFrom(ctx); candidate != nil {
 		facts = f.Facts() | candidate.Facts
@@ -257,41 +257,43 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 			columns[i] = textFactList(c.db, field.table, field.column, "t.key")
 		}
 	}
-	for chunk := range store.Chunks(ts, batch) {
-		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS BIGINT)),", len(chunk)), ",")
-		rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), "WITH wanted(key) AS (VALUES "+values+") SELECT t.key,"+strings.Join(columns, ",")+
-			" FROM wanted t", keyArgs(chunk)...)
-		if err != nil {
+	keys := make([]core.RatingKey, 0, len(ts))
+	for _, title := range ts {
+		keys = append(keys, title.Key)
+	}
+	source, arg := store.IntegerKeyRows(store.DialectOf(c.db), keys)
+	rows, err := store.QueryRead(ctx, c.sqliteCatalogueReader(ctx), "WITH wanted(key) AS ("+source+") SELECT t.key,"+strings.Join(columns, ",")+
+		" FROM wanted t", arg)
+	if err != nil {
+		return nil
+	}
+	for rows.Next() {
+		var key core.RatingKey
+		var raw [4]string
+		if err := rows.Scan(&key, &raw[0], &raw[1], &raw[2], &raw[3]); err != nil {
+			rows.Close()
 			return nil
 		}
-		for rows.Next() {
-			var key core.RatingKey
-			var raw [4]string
-			if err := rows.Scan(&key, &raw[0], &raw[1], &raw[2], &raw[3]); err != nil {
-				rows.Close()
-				return nil
-			}
-			for _, i := range idx[key] {
-				for n, dest := range []*[]string{&out[i].Countries, &out[i].Genres, &out[i].Studios, &out[i].Keywords} {
-					if raw[n] == "[]" {
-						continue
-					}
-					var values []string
-					if err := json.Unmarshal([]byte(raw[n]), &values); err != nil {
-						rows.Close()
-						return nil
-					}
-					for _, value := range values {
-						*dest = appendUnique(*dest, value)
-					}
+		for _, i := range idx[key] {
+			for n, dest := range []*[]string{&out[i].Countries, &out[i].Genres, &out[i].Studios, &out[i].Keywords} {
+				if raw[n] == "[]" {
+					continue
+				}
+				var values []string
+				if err := json.Unmarshal([]byte(raw[n]), &values); err != nil {
+					rows.Close()
+					return nil
+				}
+				for _, value := range values {
+					*dest = appendUnique(*dest, value)
 				}
 			}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil
-		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil
 	}
 	for i := range out {
 		out[i].Genres = uniqueStrings(out[i].Genres)
@@ -312,13 +314,11 @@ func (c *Catalog) FilterVisibility(ctx context.Context, ts []core.Title) []core.
 	strict := !f.Passive() && c.strictViewer(viewerID, core.CatalogViewerRestricted(ctx))
 	detailed := map[int]bool{}
 	if strict {
-		for chunk := range store.Chunks(ts, batch) {
-			part := chunk
-			if err := c.scanPairs(ctx, "SELECT key, '1' FROM catalog_titles WHERE key IN ("+placeholders(len(part))+") AND detail<>0", keyArgs(part), func(i int, _ string) {
-				detailed[i] = true
-			}, idx); err != nil {
-				return nil
-			}
+		where, args := c.keyMembership("key", false, keys)
+		if err := c.scanPairs(ctx, "SELECT key, '1' FROM catalog_titles WHERE "+where+" AND detail<>0", args, func(i int, _ string) {
+			detailed[i] = true
+		}, idx); err != nil {
+			return nil
 		}
 	}
 	cfg := c.config()
@@ -563,6 +563,18 @@ func (c *Catalog) searchVisibilityMask(ctx context.Context, f *libraryfilter.Fil
 	viewer := core.CatalogViewerID(ctx)
 	custom := c.hasCustomViewerRules(viewer)
 	strict := !f.Passive() && (custom || core.CatalogViewerRestricted(ctx))
+	cfg, now := c.config(), c.now()
+	if cfg.ReleaseMode == config.ModeDigital && !core.DetailCollectionPolicy(ctx) {
+		var pending []core.RatingKey
+		for i := range items {
+			title := &items[i]
+			if local[title.Key] && title.Type == core.TypeMovie && title.IsReleased(now) &&
+				!c.upcomingMovie(title) && !homeReleaseVisible(title, now, cfg.HomeReleaseOffsetDays) {
+				pending = append(pending, title.Key)
+			}
+		}
+		ctx = c.prepareObservedHomeReleases(ctx, pending)
+	}
 	var keys []core.RatingKey
 	var at map[core.RatingKey][]int
 	for i := range items {
@@ -571,12 +583,12 @@ func (c *Catalog) searchVisibilityMask(ctx context.Context, f *libraryfilter.Fil
 			continue
 		}
 		if !custom && c.isTitleOrShowOwnerIncluded(title) {
-			if c.visibleWith(nil, title) {
+			if c.visibleWithContext(ctx, nil, title) {
 				mark(i)
 			}
 			continue
 		}
-		if !c.visibleWith(f, title) {
+		if !c.visibleWithContext(ctx, f, title) {
 			continue
 		}
 		if !strict || f.Decidable(title) {
@@ -591,18 +603,12 @@ func (c *Catalog) searchVisibilityMask(ctx context.Context, f *libraryfilter.Fil
 		}
 		at[title.Key] = append(at[title.Key], i)
 	}
-	for batch := range store.Chunks(keys, 200) {
-		args := make([]any, len(batch))
-		for i, key := range batch {
-			args[i] = key
-		}
-		err := c.scanPairs(ctx, "SELECT key, '1' FROM catalog_titles WHERE detail<>0 AND key IN ("+placeholders(len(args))+")", args, func(i int, _ string) {
+	if len(keys) > 0 {
+		filter, args := c.keyMembership("key", false, keys)
+		// An unreadable decision remains denied for this request.
+		_ = c.scanPairs(ctx, "SELECT key, '1' FROM catalog_titles WHERE detail<>0 AND "+filter, args, func(i int, _ string) {
 			mark(i)
 		}, at)
-		if err != nil {
-			// An unreadable decision remains denied for this request.
-			return mask
-		}
 	}
 	return mask
 }

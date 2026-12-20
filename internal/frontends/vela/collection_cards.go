@@ -152,6 +152,9 @@ func (i *instance) openCollectionLayout(w http.ResponseWriter, r *http.Request) 
 				cloned := maps.Clone(title)
 				cloned["artwork"] = art
 				title = cloned
+			} else if row.Present.Numbered {
+				title = maps.Clone(title)
+				versionRankedCardArtwork(title)
 			}
 			items = append(items, object{"id": title["id"], "kind": "title", "title": title, "receiptToken": ""})
 		}

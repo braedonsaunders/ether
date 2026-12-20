@@ -26,6 +26,8 @@ type ArtworkRequest struct {
 	// Programme selects one airing on Channel. Its ID is carried by Image.Subject
 	// in a channel-bound programme image capability; it never grants a title.
 	Programme string
+	// CatchUp scopes a portrait to an airing still playable in the archive.
+	CatchUp bool
 	// PluginNetwork applies the plugin's network permissions to remote artwork
 	// redirects that leave the published URL's origin.
 	PluginNetwork bool
@@ -71,6 +73,12 @@ type OwnerArtworkReader interface {
 // OwnerArtworkVersioner exposes a cheap cache identity for metadata image URLs.
 type OwnerArtworkVersioner interface {
 	OwnerArtworkVersion(*Title, string) string
+}
+
+// OwnerArtworkPageVersioner lets metadata renderers share stamp lookups.
+type OwnerArtworkPageVersioner interface {
+	WithOwnerArtworkPage(context.Context, []Title) context.Context
+	OwnerArtworkVersionContext(context.Context, *Title, string) string
 }
 
 // PlaylistPosterArtwork lists and selects durable poster candidates scoped

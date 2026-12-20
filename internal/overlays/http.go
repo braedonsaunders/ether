@@ -18,11 +18,16 @@ import (
 // as Plex; the caller supplies real catalog titles, never arbitrary image URLs.
 func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*core.User, error)) http.Handler {
 	r := chi.NewRouter()
+	r.Post("/import/{format:ether|kometa}", importStudioDesign)
+	get := func(pattern string, handler http.HandlerFunc) {
+		r.Get(pattern, handler)
+		r.Head(pattern, handler)
+	}
 	reply := func(w http.ResponseWriter, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(v)
 	}
-	r.Get("/presets", func(w http.ResponseWriter, r *http.Request) {
+	get("/presets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, max-age=300")
 		reply(w, map[string]any{"presets": Presets()})
 	})
@@ -51,14 +56,14 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		}
 		reply(w, map[string]any{"customPresets": v.CustomPresets})
 	})
-	r.Get("/poster-sources", func(w http.ResponseWriter, r *http.Request) {
+	get("/poster-sources", func(w http.ResponseWriter, r *http.Request) {
 		if s.o.PosterSources == nil {
 			http.Error(w, "Poster sources unavailable", 503)
 			return
 		}
 		reply(w, s.o.PosterSources(r.Context()))
 	})
-	r.Get("/rating-sources", func(w http.ResponseWriter, r *http.Request) {
+	get("/rating-sources", func(w http.ResponseWriter, r *http.Request) {
 		sources, err := s.ratingSources(r.Context())
 		if err != nil {
 			http.Error(w, "Rating sources unavailable", 500)
@@ -66,7 +71,7 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		}
 		reply(w, sources)
 	})
-	r.Get("/settings", func(w http.ResponseWriter, r *http.Request) {
+	get("/settings", func(w http.ResponseWriter, r *http.Request) {
 		v, e := s.Settings(r.Context())
 		if e != nil {
 			http.Error(w, "Overlay settings unavailable", 500)
@@ -91,7 +96,7 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		}
 		reply(w, v)
 	})
-	r.Get("/sample", func(w http.ResponseWriter, r *http.Request) {
+	get("/sample", func(w http.ResponseWriter, r *http.Request) {
 		cfg := Settings{Enabled: true, Status: true, Quality: true, Ratings: true}
 		if raw := r.URL.Query().Get("settings"); raw != "" {
 			cfg = Settings{}
@@ -122,7 +127,7 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		w.Header().Set("Cache-Control", "private, no-store")
 		_, _ = w.Write(data)
 	})
-	r.Get("/artwork/{key}", func(w http.ResponseWriter, r *http.Request) {
+	get("/artwork/{key}", func(w http.ResponseWriter, r *http.Request) {
 		k, e := core.ParseRatingKey(chi.URLParam(r, "key"))
 		if e != nil {
 			http.Error(w, "Invalid title", 400)
@@ -152,7 +157,7 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		}
 		reply(w, v)
 	})
-	r.Get("/variants/{key}", func(w http.ResponseWriter, r *http.Request) {
+	get("/variants/{key}", func(w http.ResponseWriter, r *http.Request) {
 		if cat == nil || s.o.Variants == nil {
 			http.Error(w, "Artwork variants unavailable", 503)
 			return
@@ -184,7 +189,12 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 			http.Error(w, "Invalid title", 400)
 			return
 		}
-		t, e := cat.Get(r.Context(), k)
+		var t *core.Title
+		if stored, ok := cat.(core.StoredTitleLookup); ok {
+			t, e = stored.StoredTitle(r.Context(), k)
+		} else {
+			t, e = cat.Get(r.Context(), k)
+		}
 		if e != nil || t == nil || t.Adult {
 			http.Error(w, "Title unavailable", 404)
 			return
@@ -230,14 +240,15 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 			return
 		}
 		isCanvas := strings.HasPrefix(r.URL.Path, "/canvas/") || strings.Contains(r.URL.Path, "/overlays/canvas/")
+		landscape := r.URL.Query().Get("aspect") == "landscape"
 		var cp *canvasPreview
 		if isCanvas {
-			cp = &canvasPreview{}
+			cp = &canvasPreview{landscape: landscape}
 			ctx = context.WithValue(ctx, canvasPreviewKey{}, cp)
 		}
 		var data []byte
 		var ct string
-		if r.URL.Query().Get("aspect") == "landscape" {
+		if landscape {
 			data, ct, e = s.LandscapeCard(ctx, u, t, lang, 960)
 		} else {
 			data, ct, e = s.Poster(ctx, u, t, lang)
@@ -262,17 +273,17 @@ func (s *Service) Router(cat core.Catalog, users func(*http.Request, int64) (*co
 		w.Header().Set("Content-Type", ct)
 		_, _ = w.Write(data)
 	}
-	r.Get("/preview/{key}", preview)
-	r.Get("/explain/{key}", preview)
-	r.Get("/canvas/{key}", preview)
-	r.Get("/badge-sets", func(w http.ResponseWriter, r *http.Request) {
+	get("/preview/{key}", preview)
+	get("/explain/{key}", preview)
+	get("/canvas/{key}", preview)
+	get("/badge-sets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		sets := slices.DeleteFunc(s.PluginBadgeSets(r.Context()), func(set PluginBadgeSet) bool {
 			return set.RatingMark != ""
 		})
 		reply(w, map[string]any{"sets": sets})
 	})
-	r.Get("/cache", func(w http.ResponseWriter, r *http.Request) {
+	get("/cache", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "private, no-store")
 		reply(w, s.CacheStats())
 	})

@@ -123,7 +123,7 @@ func (p *paddedSegmentWriter) pad(s *Session) {
 		h := p.ResponseWriter.Header()
 		h.Del("Content-Length")
 		h.Set("Accept-Ranges", "none")
-		h.Set(core.EncoderPacedHeader, "1")
+		core.SetMediaPaced(p.ResponseWriter, true)
 		p.ResponseWriter.WriteHeader(http.StatusOK)
 		p.committed = true
 	}

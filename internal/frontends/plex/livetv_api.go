@@ -232,8 +232,10 @@ func (s *Server) registerLiveTVRoutes(r chi.Router) {
 	get(liveProviderPath+"/watchnow/all", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/tonight", s.handleLiveGuide)
 	get(liveProviderPath+"/watchnow/categories/{category}", s.handleLiveGuide)
+	get(liveProviderPath+"/watchnow/categories/{category}/channels", s.handleLiveChannels)
 	get(liveProviderPath+"/sections/{section}/all", s.handleLiveGuide)
 	r.Get("/library/catchup/art/{key}/{kind}", s.catchUpArt)
+	r.Head("/library/catchup/art/{key}/{kind}", s.catchUpArt)
 	get("/livetv/guide.xml", func(w http.ResponseWriter, r *http.Request) {
 		s.svc().liveTV.ServeXMLTV(w, r, FromContext(r.Context()).User)
 	})
@@ -462,8 +464,8 @@ func (s *Server) handleLiveChannels(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if day == nil {
-			w.Header().Set("Retry-After", "1")
-			writeHTTPError(w, 503)
+			w.Header().Set("Cache-Control", "private, no-store")
+			s.write(w, r, &liveContainer{Identifier: frontend.LiveTVProvider})
 			return
 		}
 		filtered := make([]frontend.LiveTVChannel, 0)
@@ -865,6 +867,10 @@ func (s *Server) handleLiveGuide(w http.ResponseWriter, r *http.Request) {
 	} else {
 		s.log.Debug("live guide response", attrs...)
 	}
+	if strings.HasPrefix(r.URL.Path, liveProviderPath+"/watchnow/") && errors.Is(err, frontend.ErrNotAvailable) {
+		w.Header().Set("Cache-Control", "private, no-store")
+		err = nil
+	}
 	if errors.Is(err, frontend.ErrNotAvailable) {
 		w.Header().Set("Retry-After", "1")
 		writeHTTPError(w, 503)
@@ -1092,7 +1098,7 @@ func (s *Server) liveCategoryHubs(r *http.Request) []model.Hub {
 		if b.id == "all" {
 			continue
 		}
-		items, channels, err := s.liveDiscoveryItems(r, b.id, 96)
+		items, channels, err := s.liveDiscoveryBucketItems(r, snapshot, b.id, 96)
 		if err != nil || len(items) == 0 {
 			continue
 		}

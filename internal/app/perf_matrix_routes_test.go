@@ -1,8 +1,12 @@
 package app
 
 import (
+	"cmp"
+	"context"
+	"fmt"
 	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -366,40 +370,27 @@ func matrixCaseRouteExceptions(inventory perfharness.MatrixRoutes, live, availab
 	return exceptions
 }
 
-func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsonic []string) perfharness.MatrixRoutes {
+func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsonic []string, implicitHEAD ...bool) perfharness.MatrixRoutes {
 	t.Helper()
-	inventory := perfharness.MatrixRoutes{}
+	inventory, err := perfMountedFrontendRoutes(a, surfaces)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if surfaces["plex"] {
 		inventory["plex"] = plex.RouteInventory().Routes
 		if len(inventory["plex"]) == 0 {
 			t.Fatal("Plex route inventory is empty")
 		}
 	}
-	for surface, prefix := range map[string]string{
-		"jellyfin": "/jellyfin", "emby": "/emby", "silo": "/silo", "stremio": "/stremio", "xtream": "/xtream", "vela": "",
-	} {
-		if !surfaces[surface] {
-			continue
-		}
-		inst, _ := a.frontends.registry.Instance(frontend.Protocol(surface))
-		source, ok := inst.(frontend.RouteSource)
-		if !ok {
-			t.Fatalf("%s frontend route inventory unavailable", surface)
-		}
-		routes := source.Routes()
-		if len(routes) == 0 {
-			t.Fatalf("%s frontend route inventory is empty", surface)
-		}
-		for i := range routes {
-			routes[i].Pattern = prefix + routes[i].Pattern
-		}
-		inventory[surface] = routes
-	}
 	if surfaces["console"] {
 		if a.adminRoutes == nil {
 			t.Fatal("owner API route inventory unavailable")
 		}
-		for _, entry := range a.adminRoutes.Routes() {
+		routes := a.adminRoutes.Routes()
+		if len(implicitHEAD) > 0 && implicitHEAD[0] {
+			routes = a.adminRoutes.RoutesWithImplicitHEAD()
+		}
+		for _, entry := range routes {
 			if len(entry.Pattern) >= 5 && entry.Pattern[:5] == "/api/" {
 				entry.Pattern = "/ether" + entry.Pattern
 				inventory["console"] = append(inventory["console"], entry)
@@ -424,4 +415,43 @@ func perfMatrixInventory(t *testing.T, a *App, surfaces map[string]bool, subsoni
 		inventory["subsonic"] = append(inventory["subsonic"], frontend.Route{Method: "*", Pattern: "/subsonic/rest/" + name + ".view"})
 	}
 	return inventory
+}
+
+func perfMountedFrontendRoutes(a *App, surfaces map[string]bool) (perfharness.MatrixRoutes, error) {
+	inventory := perfharness.MatrixRoutes{}
+	for _, surface := range []string{"jellyfin", "emby", "silo", "stremio", "xtream", "vela"} {
+		if !surfaces[surface] {
+			continue
+		}
+		id := frontend.Protocol(surface)
+		inst, ok := a.frontends.registry.Instance(id)
+		if !ok {
+			status := a.frontends.control.listeners.status(context.Background(), id)
+			if status.Error != "" {
+				return nil, fmt.Errorf("%s frontend failed to mount: %s", surface, status.Error)
+			}
+			return nil, fmt.Errorf("%s frontend route inventory unavailable: frontend is not mounted", surface)
+		}
+		source, ok := inst.(frontend.RouteSource)
+		if !ok {
+			return nil, fmt.Errorf("%s frontend does not provide a route inventory", surface)
+		}
+		routes := slices.Clone(source.Routes())
+		if len(routes) == 0 {
+			return nil, fmt.Errorf("%s frontend route inventory is empty", surface)
+		}
+		if surface != "vela" {
+			for i := range routes {
+				routes[i].Pattern = "/" + surface + routes[i].Pattern
+			}
+		}
+		slices.SortFunc(routes, func(a, b frontend.Route) int {
+			if order := cmp.Compare(a.Pattern, b.Pattern); order != 0 {
+				return order
+			}
+			return cmp.Compare(a.Method, b.Method)
+		})
+		inventory[surface] = routes
+	}
+	return inventory, nil
 }

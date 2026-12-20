@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,134 @@ func newTestService(t *testing.T, opts Options) (*Service, *clock) {
 	opts.DB = store.OpenTest(t)
 	opts.Now = c.now
 	return New(opts), c
+}
+
+func TestPluginSourceHealthIsCoalescedAndNeverStored(t *testing.T) {
+	svc, clock := newTestService(t, Options{})
+	ctx := t.Context()
+	svc.ObservePluginSource("org.ether.guide", "Guide", errors.New("invalid document"))
+	svc.ObservePluginSource("org.ether.guide", "Guide", errors.New("invalid document again"))
+	page, err := svc.List(ctx, Query{Area: "plugins"})
+	if err != nil || len(page.Items) != 1 || page.Counts.Open != 1 || page.Items[0].Occurrences != 2 {
+		t.Fatalf("source health list = %+v, err = %v", page, err)
+	}
+	p, err := svc.Get(ctx, page.Items[0].ID)
+	if err != nil || p.Subject.ID != "org.ether.guide" || p.Error != "invalid document again" {
+		t.Fatalf("source health detail = %+v, err = %v", p, err)
+	}
+	var stored int
+	if err := svc.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM problems").Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("stored %d source health rows, err = %v", stored, err)
+	}
+	clock.t = clock.t.Add(sourceHealthTTL)
+	page, err = svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 0 || page.Counts.Open != 0 {
+		t.Fatalf("expired source health list = %+v, err = %v", page, err)
+	}
+}
+
+func TestMutePluginSourceHealthSuppressesNewObservations(t *testing.T) {
+	svc, _ := newTestService(t, Options{})
+	ctx := t.Context()
+	pluginID := "org.ether.guide"
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document"))
+	if err := svc.Mute(ctx, "home-source:"+pluginID); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document again"))
+	page, err := svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 0 || page.Counts.Open != 0 {
+		t.Fatalf("muted source health list = %+v, err = %v", page, err)
+	}
+	page, err = svc.List(ctx, Query{Status: StatusMuted})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 1 {
+		t.Fatalf("muted source history = %+v, err = %v", page, err)
+	}
+	if err := svc.Reopen(ctx, page.Items[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	svc.ObservePluginSource(pluginID, "Guide", errors.New("invalid document after reopening"))
+	page, err = svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 1 || page.Items[0].Occurrences != 2 {
+		t.Fatalf("reopened source history = %+v, err = %v", page, err)
+	}
+}
+
+func TestResolvePluginSourceHealth(t *testing.T) {
+	bus := events.NewBus(events.BusOptions{})
+	defer bus.Close()
+	sub := bus.Subscribe(events.SubscriptionOptions{Patterns: []string{events.EventSystemProblemResolved}})
+	changes, notices := 0, 0
+	svc, _ := newTestService(t, Options{
+		Bus:     bus,
+		Changed: func() { changes++ },
+		Notify:  func(context.Context, string, string, string, string) { notices++ },
+	})
+	ctx := t.Context()
+	failure := errors.New("invalid document")
+	svc.ObservePluginSource("guide", "Programme Guide", failure)
+	svc.ObservePluginSource("sports", "Sports Guide", failure)
+	svc.ObservePluginSource("muted", "Muted Guide", failure)
+	if err := svc.Mute(ctx, "home-source:muted"); err != nil {
+		t.Fatal(err)
+	}
+	changes = 0
+
+	mux := http.NewServeMux()
+	mux.Handle("POST /api/problems/{id}/resolve", svc)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/api/problems/home-source:guide/resolve", nil))
+	var problem Problem
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &problem) != nil || problem.Status != StatusResolved {
+		t.Fatalf("resolve response = %d %s", rec.Code, rec.Body)
+	}
+	if badge := svc.Summary(ctx); badge.Open != 1 || changes != 1 || notices != 1 {
+		t.Fatalf("after single resolve: badge = %+v, changes = %d, notices = %d", badge, changes, notices)
+	}
+	for _, q := range []Query{{Area: "server"}, {Severity: Critical}, {Type: TypeLibrarySync}, {Q: "P-1"}, {Q: "Programme"}} {
+		if n, err := svc.ResolveAll(ctx, q); n != 0 || err != nil {
+			t.Fatalf("resolve with %+v = %d, %v", q, n, err)
+		}
+	}
+	q := Query{Area: "plugins", Severity: Warning, Type: TypePluginHealth, Q: " GUIDE "}
+	page, err := svc.List(ctx, q)
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "home-source:sports" {
+		t.Fatalf("matching open problems = %+v, %v", page, err)
+	}
+	if n, err := svc.ResolveAll(ctx, q); n != len(page.Items) || err != nil {
+		t.Fatalf("filtered resolve = %d, %v", n, err)
+	}
+	if badge := svc.Summary(ctx); badge.Open != 0 || changes != 2 || notices != 1 {
+		t.Fatalf("after bulk resolve: badge = %+v, changes = %d, notices = %d", badge, changes, notices)
+	}
+	for _, id := range []string{"home-source:guide", "home-source:sports"} {
+		select {
+		case ev := <-sub.C():
+			p, err := events.DecodePayload[events.SystemProblemPayload](ev)
+			if err != nil || p.ProblemID != id || p.Kind != TypePluginHealth || p.Headline == "" {
+				t.Fatalf("resolved event for %s = %+v, %v", id, p, err)
+			}
+		default:
+			t.Fatalf("missing resolved event for %s", id)
+		}
+	}
+	if n, err := svc.ResolveAll(ctx, Query{}); n != 0 || err != nil || changes != 2 {
+		t.Fatalf("repeat resolve = %d, %v, changes = %d", n, err, changes)
+	}
+	page, err = svc.List(ctx, Query{Status: StatusResolved})
+	if err != nil || len(page.Items) != 3 || page.Counts.Resolved != 3 {
+		t.Fatalf("history after resolve = %+v, %v", page, err)
+	}
+	svc.ObservePluginSource("guide", "Programme Guide", failure)
+	svc.ObservePluginSource("muted", "Muted Guide", failure)
+	page, err = svc.List(ctx, Query{})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ID != "home-source:guide" || page.Counts.Open != 1 {
+		t.Fatalf("open after new failures = %+v, %v", page, err)
+	}
+	var stored int
+	if err := svc.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM problems").Scan(&stored); err != nil || stored != 0 {
+		t.Fatalf("stored %d source health rows, err = %v", stored, err)
+	}
 }
 
 func envelope(t *testing.T, typ string, at time.Time, payload any) events.Envelope {

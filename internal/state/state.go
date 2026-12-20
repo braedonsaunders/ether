@@ -17,13 +17,17 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lru"
+	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/jackc/pgx/v5/pgconn"
 )
@@ -31,6 +35,15 @@ import (
 func init() {
 	store.Register("state_watch_completed_key", 1, `CREATE INDEX state_watch_completed_key ON state_watch(user_id, rating_key) WHERE view_count>0;`)
 	store.RegisterAfter("state_watch_completed_key", "state")
+	store.RegisterAfter("state_watch_completed_date", "state")
+	store.Register("state_watch_completed_date", 1, `
+CREATE INDEX IF NOT EXISTS state_watch_completed_date_asc ON state_watch(user_id, (CASE WHEN last_viewed_at>0 THEN 0 ELSE 1 END), last_viewed_at, rating_key) WHERE view_count>0;
+CREATE INDEX IF NOT EXISTS state_watch_completed_date_desc ON state_watch(user_id, last_viewed_at DESC, rating_key) WHERE view_count>0;
+`)
+	store.RegisterAfter("state_playlist_items_occurrence", "state")
+	store.Register("state_playlist_items_occurrence", 1, `
+CREATE INDEX IF NOT EXISTS state_playlist_items_occurrence ON state_playlist_items(playlist_id,rating_key,position);
+`)
 	store.Register("state", 1, `
 CREATE TABLE state_watch (
   user_id INTEGER NOT NULL,
@@ -86,6 +99,11 @@ CREATE UNIQUE INDEX state_history_imported ON state_history(user_id, rating_key,
 	// Views without a date (imports) for the On Deck window, which keeps
 	// them; state_watch_last_viewed serves the dated ones.
 	store.Register("state_watch_undated", 1, `CREATE INDEX state_watch_undated ON state_watch(user_id, rating_key) WHERE last_viewed_at<=0;`)
+	store.RegisterAfter("state_plex_deck", "state")
+	store.Register("state_plex_deck", 1, `CREATE INDEX plex_deck_watch_entity ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`));`)
+	store.Register("state_plex_deck", 2, `CREATE INDEX plex_deck_watch_entity_time
+		ON state_watch(user_id,(`+store.LegacyWatchEntitySQL("rating_key")+`),last_viewed_at)
+		WHERE view_offset_ns>0 OR view_count>0;`)
 	store.Register("state", 6, `ALTER TABLE state_playlists ADD COLUMN smart_uri TEXT NOT NULL DEFAULT '';`)
 
 }
@@ -181,6 +199,7 @@ type Ancestry struct {
 
 // Options tune a State. Now is injectable for tests.
 type Options struct {
+	Bus    clusterbus.Bus
 	Logger *slog.Logger
 	Now    func() time.Time
 	// Availability, when set (a clustered node on a shared PostgreSQL
@@ -195,7 +214,8 @@ type Options struct {
 	// RequireViewer guards writes against a viewer retired on another node.
 	RequireViewer bool
 	// ResolveTitleAlias routes queued writes that outlive a catalog alias link.
-	ResolveTitleAlias func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
+	ResolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
+	ResolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
 	// SkipResume, when set, reports whether timeline progress for key must not
 	// persist a resume offset (for example music tracks). LastViewedAt and
 	// completion are still recorded.
@@ -208,13 +228,21 @@ type Options struct {
 }
 
 // InvalidateViewerState invalidates cached watch projections after a viewer change.
-func (s *State) InvalidateViewerState() { s.gen.Add(1) }
+func (s *State) InvalidateViewerState() {
+	s.gen.Add(1)
+	s.hiddenGeneration.Add(1)
+}
 
 // State implements core.State and core.Playlists.
 type State struct {
-	db  *sql.DB
-	log *slog.Logger
-	now func() time.Time
+	hiddenMu          sync.Mutex
+	hiddenGeneration  atomic.Uint64
+	hiddenCache       *lru.Cache[int64, hiddenRecordings]
+	hiddenInvalidator *clusterbus.Invalidator
+	hiddenTTL         time.Duration
+	db                *sql.DB
+	log               *slog.Logger
+	now               func() time.Time
 
 	// wmu serialises this process's read-modify-write updates of watch rows
 	// so they do not retry against each other. Correctness across processes
@@ -235,11 +263,12 @@ type State struct {
 
 	// progress holds timeline writes through a database outage (nil when
 	// Options.Availability is nil).
-	progress          *store.Outbox[progressKey, progressWrite]
-	pending           *pendingWrites
-	requireViewer     bool
-	resolveTitleAlias func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
-	gen               atomic.Uint64
+	progress            *store.Outbox[progressKey, progressWrite]
+	pending             *pendingWrites
+	requireViewer       bool
+	resolveTitleAlias   func(context.Context, *sql.Tx, core.RatingKey) (core.RatingKey, error)
+	resolveTitleAliases func(context.Context, *sql.Tx, []core.RatingKey) (map[core.RatingKey]core.RatingKey, error)
+	gen                 atomic.Uint64
 
 	// journalGate, when set, decides whether a watch commit also records an
 	// account-sync intent. Nil records every viewer. journalFault, when set,
@@ -298,7 +327,19 @@ func New(db *sql.DB, opts Options) *State {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias}
+	s := &State{db: db, log: opts.Logger, now: opts.Now, subs: map[int]*subscription{}, draining: map[*subscription]struct{}{}, wmu: make(chan struct{}, 1), skipResume: opts.SkipResume, ancestry: opts.Ancestry, requireViewer: opts.RequireViewer, resolveTitleAlias: opts.ResolveTitleAlias, resolveTitleAliases: opts.ResolveTitleAliases}
+	s.hiddenCache = lru.New(lru.Options[int64, hiddenRecordings]{
+		MaxEntries: 256,
+		MaxCost:    262144,
+		Cost:       func(_ int64, row hiddenRecordings) int64 { return int64(len(row.keys)) },
+	})
+	if store.DialectOf(db) == store.Postgres {
+		s.hiddenTTL = 5 * time.Second
+	}
+	s.hiddenInvalidator = clusterbus.NewInvalidator(opts.Bus, hiddenRecordingInvalidation, opts.Logger, func(context.Context, []string, bool) {
+		s.hiddenGeneration.Add(1)
+		s.gen.Add(1)
+	})
 	s.SetResumeAfter(opts.ResumeAfterSeconds)
 	if opts.PendingSQLite {
 		s.pending = newPendingWrites(s)
@@ -321,6 +362,7 @@ func New(db *sql.DB, opts Options) *State {
 // Close writes progress still held from a database outage (bounded by
 // ctx) and drains queued subscriber notifications.
 func (s *State) Close(ctx context.Context) error {
+	s.hiddenInvalidator.Close()
 	var closeErr error
 	if s.pending != nil {
 		if err := s.pending.close(ctx); err != nil {
@@ -790,11 +832,22 @@ func addHistoryTx(ctx context.Context, tx *sql.Tx, userID int64, key core.Rating
 // Get returns the status for one key. A never-touched key returns a zero
 // status (with Key set) and no error.
 func (s *State) Get(ctx context.Context, userID int64, key core.RatingKey) (core.WatchStatus, error) {
-	m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
-	if err != nil {
-		return core.WatchStatus{Key: key}, err
+	load := func() (core.WatchStatus, error) {
+		m, err := s.GetMany(ctx, userID, []core.RatingKey{key})
+		if err != nil {
+			return core.WatchStatus{Key: key}, err
+		}
+		return m[key], nil
 	}
-	return m[key], nil
+	if !reqmemo.PageSnapshot(ctx) {
+		return load()
+	}
+	status, err := reqmemo.Snapshot(ctx, fmt.Sprintf("state:get:%p:%d:%d", s, userID, key), load)
+	if status.Reading != nil {
+		reading := *status.Reading
+		status.Reading = &reading
+	}
+	return status, err
 }
 
 // GetMany returns a status for every requested key (zero when untouched).
@@ -815,52 +868,59 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 	if len(keys) == 0 {
 		return out, nil
 	}
-	// A single array bind keeps watch reads constant for large episode lists
-	// without exceeding either driver's parameter limit.
-	{
-		q := `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at, counted, watch_at, rating_at,
-			reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at, listening_completions
-			FROM state_watch WHERE user_id=? AND rating_key IN (`
-		args := []any{userID}
-		if len(keys) > 256 {
-			ints := make([]int64, len(keys))
-			for i, k := range keys {
-				ints[i] = int64(k)
-			}
-			encoded, _ := json.Marshal(ints)
-			if store.DialectOf(s.db) == store.Postgres {
-				q += `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
-			} else {
-				q += `SELECT value FROM json_each(?)`
-			}
-			args = append(args, string(encoded))
-		} else {
-			for i, k := range keys {
-				if i > 0 {
-					q += ","
-				}
-				q += "?"
-				args = append(args, int64(k))
-			}
+	// Resolve direct watch rows and the inherited timestamp in one page
+	// read. An unplayed parent can inherit a stamp even without a watch row.
+	type watchKey [5]int64 // key, parent range, parent flag, pending flag
+	wanted := make([]watchKey, 0, len(out))
+	for key := range out {
+		entry := watchKey{int64(key)}
+		if key.Kind() == core.KindShow || key.Kind() == core.KindSeason {
+			lo, hi := viewingParentRange(key)
+			entry[1], entry[2], entry[3] = int64(lo), int64(hi), 1
 		}
-		q += ")"
-		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q, args...)
+		if _, ok := pending[key]; ok {
+			entry[4] = 1
+		}
+		wanted = append(wanted, entry)
+	}
+	encoded, _ := json.Marshal(wanted)
+	parents := `SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),
+		json_extract(value,'$[3]'),json_extract(value,'$[4]') FROM json_each(?)`
+	watchRows := "LEFT JOIN state_watch ON user_id=viewer.id AND rating_key=parents.key"
+	if store.DialectOf(s.db) == store.Postgres {
+		parents = `SELECT CAST(value->>0 AS BIGINT),CAST(value->>1 AS BIGINT),CAST(value->>2 AS BIGINT),
+			CAST(value->>3 AS BIGINT),CAST(value->>4 AS BIGINT) FROM json_array_elements(CAST(? AS JSON))`
+		watchRows = "LEFT JOIN LATERAL (SELECT * FROM state_watch WHERE user_id=viewer.id AND rating_key=parents.key LIMIT 1) direct_watch ON true"
+	}
+	parentStamps := make(map[core.RatingKey]int64)
+	{
+		q := `WITH parents(key,lo,hi,is_parent,is_pending) AS (` + parents + `),viewer(id) AS (SELECT CAST(? AS BIGINT))
+			SELECT parents.key,COALESCE(view_offset_ns,0),COALESCE(duration_ns,0),COALESCE(view_count,0),COALESCE(last_viewed_at,0),
+			COALESCE(user_rating,0),COALESCE(updated_at,0),COALESCE(counted,0),COALESCE(watch_at,0),COALESCE(rating_at,0),
+			COALESCE(reading_locator,''),COALESCE(reading_fraction,0),COALESCE(reading_label,''),COALESCE(reading_observed_at,0),
+			COALESCE(reading_updated_at,0),COALESCE(listening_completions,''),
+			CASE WHEN is_parent=1 AND (COALESCE(last_viewed_at,0)=0 OR is_pending=1) THEN ` + parentViewedStampSQL + ` ELSE 0 END
+			FROM parents CROSS JOIN viewer ` + watchRows
+		rows, err := store.QueryRead(ctx, store.CatalogueReader(ctx, s.db), q, string(encoded), userID)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
 			var ws core.WatchStatus
-			var key, off, dur, last, upd, watch, rated int64
+			var key, off, dur, last, upd, watch, rated, inherited int64
 			var wasCounted int
 			var readLoc, readLabel, listeningCompletions string
 			var readFrac float64
 			var readObs, readUpd int64
 			if err := rows.Scan(&key, &off, &dur, &ws.ViewCount, &last, &ws.UserRating, &upd, &wasCounted, &watch, &rated,
-				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions); err != nil {
+				&readLoc, &readFrac, &readLabel, &readObs, &readUpd, &listeningCompletions, &inherited); err != nil {
 				rows.Close()
 				return nil, err
 			}
 			ws.Key = core.RatingKey(key)
+			if inherited != 0 {
+				parentStamps[ws.Key] = inherited
+			}
 			if _, ok := pending[ws.Key]; ok {
 				saved[ws.Key] = row{counted: wasCounted != 0, watchAt: unixTime(watch), listeningCompletions: listeningCompletions}
 			}
@@ -885,8 +945,13 @@ func (s *State) getMany(ctx context.Context, userID int64, keys []core.RatingKey
 		cur.ws = out[k]
 		out[k] = overlayWatchActions(cur, w, s.ResumeAfter())
 	}
-	// A failed parent timestamp lookup leaves the primary watch rows intact.
-	return out, s.fillParentViewed(ctx, userID, out)
+	for key, stamp := range parentStamps {
+		if status := out[key]; status.LastViewedAt.IsZero() {
+			status.LastViewedAt = unixTime(stamp)
+			out[key] = status
+		}
+	}
+	return out, nil
 }
 
 // PageUserData reads watch progress and the page's favorite, not-interested
@@ -1496,6 +1561,14 @@ func resumableStatus(ws core.WatchStatus, resumeAfter time.Duration) bool {
 	return core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, true) || (ws.Duration > 0 && core.ResumeEligible(ws.ViewOffset, ws.Duration, 0, false))
 }
 
+const nonMovieResumeKey = "(rating_key<1000000000000000 OR rating_key>=2000000000000000)"
+
+func init() {
+	store.RegisterAfter("state_resume_series_window", "state")
+	store.Register("state_resume_series_window", 1, `CREATE INDEX state_resume_series_recency ON state_watch(user_id,last_viewed_at DESC,updated_at DESC,rating_key)
+		WHERE last_viewed_at>0 AND `+nonMovieResumeKey+`;`)
+}
+
 // InProgress returns items with a resume point, most recently viewed first.
 func (s *State) InProgress(ctx context.Context, userID int64, limit int) ([]core.WatchStatus, error) {
 	return s.inProgress(ctx, userID, limit, time.Time{}, time.Time{})
@@ -1535,13 +1608,29 @@ func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, 
 		bounds = " AND last_viewed_at>0 AND last_viewed_at>=? AND last_viewed_at<=?"
 		args = append(args, since.UnixNano(), at.UnixNano())
 	}
-	args = append(args, limit+len(pending))
-	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
+	window := limit + len(pending)
+	const ordering = " ORDER BY last_viewed_at DESC, updated_at DESC, rating_key ASC LIMIT ?"
+	base := `SELECT rating_key, view_offset_ns, duration_ns, view_count, last_viewed_at, user_rating, updated_at,
 		reading_locator, reading_fraction, reading_label, reading_observed_at, reading_updated_at
 		FROM state_watch
-		WHERE user_id=? AND ((view_offset_ns>0 AND (`+resumable+` OR (reading_locator<>'' AND reading_fraction>0)))
-			OR (reading_locator<>'' AND reading_fraction>0 AND reading_fraction<0.98))`+bounds+`
-		ORDER BY last_viewed_at DESC, updated_at DESC, rating_key ASC LIMIT ?`, args...)
+		WHERE user_id=? AND ` + resumeIndexPredicate + ` AND ((view_offset_ns>0 AND (` + resumable + ` OR (reading_locator<>'' AND reading_fraction>0)))
+			OR (reading_locator<>'' AND reading_fraction>0 AND reading_fraction<0.98))`
+	movieSince := core.MovieResumeCutoff(ctx)
+	query, bind := base+bounds+ordering, append(slices.Clone(args), window)
+	if at.IsZero() && !movieSince.IsZero() {
+		// Each disjoint run can stop after the requested prefix. Older
+		// series use their own partial index and do not walk old movies.
+		query = "SELECT * FROM (" +
+			"SELECT * FROM (" + base + " AND last_viewed_at>0 AND last_viewed_at>=?" + ordering + ") recent UNION ALL " +
+			"SELECT * FROM (" + base + " AND last_viewed_at<1000000000" + ordering + ") undated UNION ALL " +
+			"SELECT * FROM (" + base + " AND last_viewed_at>0 AND last_viewed_at>=1000000000 AND last_viewed_at<? AND " + nonMovieResumeKey + ordering + ") series" +
+			") candidates" + ordering
+		stamp := max(movieSince.UnixNano(), int64(time.Second))
+		bind = append(slices.Clone(args), stamp, window)
+		bind = append(append(bind, args...), window)
+		bind = append(append(bind, args...), stamp, window, window)
+	}
+	rows, err := store.WorkDB(ctx, s.db).QueryContext(ctx, query, bind...)
 	if err != nil {
 		return nil, err
 	}
@@ -1585,6 +1674,9 @@ func (s *State) inProgress(ctx context.Context, userID int64, limit int, since, 
 	for k := range pending {
 		ws := current[k]
 		inWindow := at.IsZero() || (!ws.LastViewedAt.Before(since) && !ws.LastViewedAt.After(at))
+		if at.IsZero() && !movieSince.IsZero() && k.Kind() == core.KindMovie && ws.LastViewedAt.Unix() > 0 && ws.LastViewedAt.Before(movieSince) {
+			inWindow = false
+		}
 		if inWindow && resumableStatus(ws, s.ResumeAfter()) {
 			byKey[k] = ws
 		} else {
@@ -1673,14 +1765,13 @@ func (s *State) WatchedEpisodesOf(ctx context.Context, userID int64, shows []int
 	encoded, _ := json.Marshal(ranges)
 	query := `SELECT w.rating_key FROM json_each(?) r CROSS JOIN state_watch w
 		WHERE w.user_id=? AND w.view_count>0
-		AND w.rating_key BETWEEN json_extract(r.value,'$[0]') AND json_extract(r.value,'$[1]')
-		ORDER BY w.rating_key`
+		AND w.rating_key BETWEEN json_extract(r.value,'$[0]') AND json_extract(r.value,'$[1]')`
 	if store.DialectOf(s.db) == store.Postgres {
 		query = `SELECT w.rating_key FROM json_array_elements(CAST(? AS JSON)) r(value)
 			CROSS JOIN LATERAL (SELECT rating_key FROM state_watch
 			WHERE user_id=? AND view_count>0
 			AND rating_key BETWEEN CAST(r.value->>0 AS BIGINT) AND CAST(r.value->>1 AS BIGINT)
-			OFFSET 0) w ORDER BY w.rating_key`
+			OFFSET 0) w`
 	}
 	rows, err := s.db.QueryContext(ctx, query, string(encoded), userID)
 	if err != nil {
@@ -1698,5 +1789,6 @@ func (s *State) WatchedEpisodesOf(ctx context.Context, userID int64, shows []int
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	slices.Sort(out)
 	return out, nil
 }

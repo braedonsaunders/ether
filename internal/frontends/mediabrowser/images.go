@@ -571,10 +571,32 @@ func (i *instance) ownImageTags(r *http.Request, detail frontend.ItemDetail, tok
 		return tags, backdrops, metadata
 	}
 	if signer, ok := i.host.ImageGrants.(frontend.ImagePageSigner); ok {
-		rows, err := signer.SignPage(r.Context(), frontend.ImagePageRequest{
+		request := frontend.ImagePageRequest{
 			Credential: token, Device: device(r), Titles: []frontend.Title{detail.Title},
-			Kinds: []string{frontend.ImagePoster, frontend.ImageStill, frontend.ImageBackdrop, frontend.ImageLogo, frontend.ImageThumb, frontend.ImageBanner},
-		})
+			Kinds: gridKinds(nil),
+		}
+		parent := frontend.RatingKey(0)
+		parents, _ := r.Context().Value(showArtworkCacheKey{}).(map[frontend.RatingKey]map[string]any)
+		if i.protocol == "jellyfin" && parents != nil && (detail.Title.Type == "episode" || detail.Title.Type == "season") {
+			key := parentShowKey(detail.Title)
+			if _, loaded := parents[key]; !loaded && key != 0 && key != detail.Title.Key {
+				parent = key
+				request.Titles = append(request.Titles, frontend.Title{Key: key})
+			}
+		}
+		rows, err := signer.SignPage(r.Context(), request)
+		if parent != 0 {
+			if err != nil {
+				request.Titles = request.Titles[:1]
+				rows, err = signer.SignPage(r.Context(), request)
+			} else {
+				for _, row := range rows {
+					if row.Item == parent && row.Authoritative {
+						i.collectGridImages(parents, []frontend.ImageBatchItem{row})
+					}
+				}
+			}
+		}
 		if err == nil && len(rows) > 0 && rows[0].Authoritative && rows[0].Item == detail.Title.Key {
 			images := make([]frontend.Image, len(rows[0].Images))
 			secrets := make([]string, len(rows[0].Images))
@@ -861,6 +883,20 @@ func (i *instance) serveTaglessImage(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.WithContext(context.WithValue(r.Context(), principalKey{}, principal{viewer: v, token: token}))
 	if v, token, err = i.viewer(r); err != nil || v == nil {
+		mediaBrowserError(w, r, http.StatusNotFound)
+		return
+	}
+	if frontend.IsCatchUpGUID(wireID) {
+		if lib, ok := i.host.LiveTV.(frontend.CatchUpLibrary); ok {
+			if item, err := lib.CatchUpItem(r.Context(), v, wireID); err == nil {
+				if img, ok := taglessImage(item.Artwork, imageType, index); ok {
+					if tag := i.catchUpImageTag(r, token, item, img); tag != "" {
+						i.host.ImageGrants.Serve(w, r, tag)
+						return
+					}
+				}
+			}
+		}
 		mediaBrowserError(w, r, http.StatusNotFound)
 		return
 	}

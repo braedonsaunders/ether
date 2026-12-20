@@ -286,7 +286,7 @@ func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
 	return out, nil
 }
 
-func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {
+func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, err error) {
 	ctx = withTrackerRedaction(ctx, req.Magnet)
 	if req.Private && !req.privateChecked {
 		var perr error
@@ -333,6 +333,9 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, 
 		att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
 	}
 	cleanup := func(reason claimReason) bool { return req.cleanupAdded(ctx, reason, added, id, p.Remove) }
+	defer func() {
+		err = req.finishCancelledTrial(ctx, err, id, added && state != "downloaded", cleanup)
+	}()
 	for polls := 0; state != "downloaded" && polls < p.opts.ReadyPolls; polls++ {
 		if polls > 0 || state == "" {
 			var err error

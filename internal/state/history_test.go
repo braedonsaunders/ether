@@ -77,12 +77,20 @@ func TestCompletedHistoryAllocatedAncestryAndUnlimitedWindow(t *testing.T) {
 		}
 	}
 	from, to := now.Add(-time.Hour), now.Add(time.Hour)
+	// A repeat at the same timestamp collapses into one title. A later
+	// completion on the exclusive upper bound cannot shadow it.
+	for _, at := range []time.Time{*now, to} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO state_history(user_id,rating_key,viewed_at,completed)
+			VALUES(1,?,?,1)`, episode, at.UnixNano()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	movies, shows, err := s.CompletedCounts(ctx, 1, from, to)
 	if err != nil || movies != 1 || shows != 2 {
 		t.Fatalf("movies=%d shows=%d err=%v", movies, shows, err)
 	}
 	entries, err := s.CompletedBetween(ctx, 1, from, to, []core.KeyKind{core.KindEpisode}, 1, 0)
-	if err != nil || len(entries) != 1 || entries[0].Key != episode {
+	if err != nil || len(entries) != 1 || entries[0].Key != episode || !entries[0].ViewedAt.Equal(*now) {
 		t.Fatalf("episodes after offset: %+v, err=%v", entries, err)
 	}
 }

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // DASHTrack describes a separately addressable track of a shared broadcast.
@@ -192,7 +194,9 @@ func (s *continuousSegmentIndex) ServeDASHTrack(w http.ResponseWriter, r *http.R
 		http.Error(w, "invalid DASH segment", http.StatusInternalServerError)
 		return
 	}
+	core.SetMediaPaced(w, false)
 	w.Header().Set("Content-Type", tracks[rep].Kind+"/mp4")
+	armSegmentDeadline(w)
 	http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
 }
 

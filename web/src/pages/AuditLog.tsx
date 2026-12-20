@@ -146,7 +146,7 @@ export default function AuditLog() {
           <Input
             type="search"
             className="h-8 pl-9 pr-9 max-md:h-10 [&::-webkit-search-cancel-button]:hidden"
-            placeholder={t("Search the audit log…")}
+            placeholder={t("Search…")}
             aria-label={t("Search the audit log")}
             value={searchDraft}
             onChange={(event) => setSearchDraft(event.currentTarget.value)}

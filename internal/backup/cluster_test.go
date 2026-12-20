@@ -80,14 +80,25 @@ func TestClusterBackupsListEveryNode(t *testing.T) {
 		t.Fatalf("export of a's own bundle: %d", w.Code)
 	}
 
-	// A bundle removed from b's disk drops out of the list once b looks.
+	// Listing reads the published records. The node that owns the file
+	// publishes the removal during reconciliation.
 	if err := os.Remove(filepath.Join(b.dir, sb.Name)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.Snapshots(ctx); err != nil {
+	list, err = b.Snapshots(ctx)
+	if err != nil {
 		t.Fatal(err)
 	}
-	list, _ = a.Snapshots(ctx)
+	if _, ok := byName(list, sb.Name); !ok {
+		t.Fatalf("listing reconciled a removed bundle: %+v", list)
+	}
+	if err := b.ReconcileSnapshots(ctx); err != nil {
+		t.Fatal(err)
+	}
+	list, err = a.Snapshots(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := byName(list, sb.Name); ok || len(list) != 1 {
 		t.Fatalf("removed bundle still listed: %+v", list)
 	}

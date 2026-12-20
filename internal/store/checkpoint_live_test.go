@@ -26,6 +26,10 @@ func TestLiveCheckpointNeverSelectsStrongMode(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// A checkout takes its SQLite connection at first use.
+	if err := conn.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
 	var probe *liveCheckpointProbe
 	if err := conn.Raw(func(raw any) error {
 		c := raw.(*stmtConn)

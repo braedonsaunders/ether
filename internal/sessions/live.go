@@ -257,7 +257,14 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 			Title:     p.request.DirectLive.Title,
 		}
 	} else {
-		if err = b.deps.Live.Allowed(ctx, viewer, p.request.Channel); err != nil {
+		if live, ok := b.deps.Live.(interface {
+			AllowedForOpen(context.Context, *core.Viewer, string, core.ClientCaps) error
+		}); ok {
+			err = live.AllowedForOpen(ctx, viewer, p.request.Channel, p.request.Caps)
+		} else {
+			err = b.deps.Live.Allowed(ctx, viewer, p.request.Channel)
+		}
+		if err != nil {
 			return frontend.Session{}, err
 		}
 		if mb, ok := b.deps.Live.(LiveMediaBackend); ok {
@@ -294,6 +301,7 @@ func (b *Broker) openLive(ctx context.Context, req frontend.OpenRequest, p broke
 		_ = b.deps.Live.Stop(ctx, viewer, liveID)
 		return frontend.Session{}, err
 	}
+	b.publishSessionDeviceID(ctx, session.Device.ID)
 	mvGroup := ""
 	mvTile := 0
 	if mvSession != nil {

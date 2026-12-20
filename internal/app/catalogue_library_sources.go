@@ -71,6 +71,9 @@ func (a *App) queueCatalogueSync(ctx context.Context, id string) error {
 	key := core.CatalogueSourceStorageKey(id)
 	var err error
 	if core.IsArrCatalogueSource(id) {
+		if roots := a.arrReportedRoots.Load(); roots != nil {
+			roots.request(key)
+		}
 		_, err = a.db.ExecContext(ctx, `INSERT INTO libraries_catalogue_state(source_id,refreshed) VALUES(?,?)
 			ON CONFLICT(source_id) DO UPDATE SET refreshed=excluded.refreshed,listed=0,last_error=''
 			WHERE libraries_catalogue_state.refreshed<>excluded.refreshed`, key, arrCatalogueSyncing)

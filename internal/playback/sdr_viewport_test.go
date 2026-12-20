@@ -35,7 +35,7 @@ func TestVelaResumeKeepsRememberedHDR10WithSDRViewport(t *testing.T) {
 			}
 
 			var transcoder realDecideTranscoder
-			h := newHarness(t, []*fakeRelease{hdr, sdr}, nil, func(h *harness, _ *Options) {
+			h := newHarness(t, []*fakeRelease{hdr, sdr}, nil, withPlaybackAndResolverDB, func(h *harness, _ *Options) {
 				transcoder = realDecideTranscoder{fakeTranscoder: h.tr}
 				h.testTranscode = transcoder
 				h.cfg.Resolver.PreferDirectVersions = "only"

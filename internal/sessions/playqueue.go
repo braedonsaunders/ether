@@ -285,21 +285,12 @@ func (s *PlayQueues) createShared(userID int64, clientID string, keys []core.Rat
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), playQueueDBTimeout)
 	defer cancel()
-	known := s.queueClients(ctx, userID)
 	tx, err := s.cl.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return PlayQueue{}, err
 	}
 	defer tx.Rollback()
-	// Lock a common queue row before deciding which client queue survives.
-	// This works With SQLite and PostgreSQL and closes concurrent-create races.
-	if _, err = tx.ExecContext(ctx, `UPDATE plex_counters SET value=value WHERE name='playqueue_item'`); err != nil {
-		return PlayQueue{}, err
-	}
-	if err = tx.QueryRowContext(ctx, `INSERT INTO plex_playqueues(user_id, rev, data, updated_at) VALUES (?, ?, ?, ?) RETURNING id`, userID, q.Rev, data, now.UnixMilli()).Scan(&q.ID); err != nil {
-		return PlayQueue{}, err
-	}
-	retired, err := retireQueueClient(ctx, tx, userID, clientID, q.ID, known)
+	retired, err := s.insertSharedQueue(ctx, tx, q, data)
 	if err != nil {
 		return PlayQueue{}, err
 	}
@@ -312,6 +303,53 @@ func (s *PlayQueues) createShared(userID int64, clientID string, keys []core.Rat
 	}
 	s.cache(q)
 	return q.Snapshot(), nil
+}
+
+// insertSharedQueue publishes one queue and retires the previous queue for the
+// same owner and client in one statement. Use the old counter lock in Postgres
+// so creation still serializes with queue edits and older cluster members.
+func (s *PlayQueues) insertSharedQueue(ctx context.Context, tx *sql.Tx, q *PlayQueue, data string) ([]int64, error) {
+	if store.DialectOf(s.cl.DB) == store.Postgres {
+		var counter int64
+		if err := tx.QueryRowContext(ctx, `SELECT value FROM plex_counters WHERE name='playqueue_item' FOR UPDATE`).Scan(&counter); err != nil {
+			return nil, err
+		}
+		var retiredJSON string
+		if err := tx.QueryRowContext(ctx, `WITH retired AS (
+DELETE FROM plex_playqueues WHERE user_id=? AND (`+postgresQueueClient+`)=? RETURNING id
+), created AS (
+INSERT INTO plex_playqueues(user_id,rev,data,updated_at) VALUES(?,?,?,?) RETURNING id
+)
+SELECT created.id, COALESCE((SELECT json_agg(retired.id)::TEXT FROM retired),'[]') FROM created`,
+			q.UserID, q.ClientID, q.UserID, q.Rev, data, q.UpdatedAt.UnixMilli()).Scan(&q.ID, &retiredJSON); err != nil {
+			return nil, err
+		}
+		var retired []int64
+		err := json.Unmarshal([]byte(retiredJSON), &retired)
+		return retired, err
+	}
+	// SQLite serializes the transaction from BEGIN. Read the old IDs for
+	// cache invalidation, then let the insert trigger retire them.
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM plex_playqueues WHERE user_id=? AND (`+sqliteQueueClient+`)=?`, q.UserID, q.ClientID)
+	if err != nil {
+		return nil, err
+	}
+	var retired []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		retired = append(retired, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	err = tx.QueryRowContext(ctx, `INSERT INTO plex_playqueues(user_id,rev,data,updated_at)
+VALUES(?,?,json_set(?,'$.retirePrevious',1),?) RETURNING id`, q.UserID, q.Rev, data, q.UpdatedAt.UnixMilli()).Scan(&q.ID)
+	return retired, err
 }
 
 func (s *PlayQueues) withShared(id, userID int64, now time.Time, fn func(q *PlayQueue)) (PlayQueue, bool) {
@@ -517,7 +555,6 @@ func (s *PlayQueues) Take(id, userID int64, clientID string, now time.Time) (Pla
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), playQueueDBTimeout)
 	defer cancel()
-	known := s.queueClients(ctx, userID)
 	tx, err := s.cl.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return PlayQueue{}, false
@@ -548,7 +585,7 @@ func (s *PlayQueues) Take(id, userID int64, clientID string, now time.Time) (Pla
 	if _, err = tx.ExecContext(ctx, `UPDATE plex_playqueues SET data=?,rev=?,updated_at=? WHERE id=?`, data, q.Rev, now.UnixMilli(), id); err != nil {
 		return PlayQueue{}, false
 	}
-	retired, err := retireQueueClient(ctx, tx, userID, clientID, id, known)
+	retired, err := retireQueueClient(ctx, tx, store.DialectOf(s.cl.DB), userID, clientID, id)
 	if err != nil {
 		return PlayQueue{}, false
 	}
@@ -564,107 +601,29 @@ func (s *PlayQueues) Take(id, userID int64, clientID string, now time.Time) (Pla
 	return q.Snapshot(), true
 }
 
-// queueClient is a stored queue's owner client as of revision rev.
-type queueClient struct {
-	rev    int64
-	client string
-}
+// The owner expression also indexes queues written by an older cluster node.
+const sqliteQueueClient = `CASE WHEN json_valid(data) THEN COALESCE(json_extract(data,'$.clientID'),'') END`
+const postgresQueueClient = `COALESCE(data::jsonb->>'clientID','')`
 
-// queueClients reads the user's queue owners before the transaction takes the
-// global counter lock, so the blobs are decoded outside it. It is only a hint:
-// retireQueueClient re-checks each row's rev under the lock. A failure just
-// leaves the hint empty and the rows are decoded under the lock instead.
-func (s *PlayQueues) queueClients(ctx context.Context, userID int64) map[int64]queueClient {
-	known := map[int64]queueClient{}
-	rows, err := s.cl.DB.QueryContext(ctx, `SELECT id,rev,data FROM plex_playqueues WHERE user_id=? LIMIT 2000`, userID)
+func retireQueueClient(ctx context.Context, tx *sql.Tx, dialect store.Dialect, userID int64, clientID string, keep int64) ([]int64, error) {
+	client := sqliteQueueClient
+	if dialect == store.Postgres {
+		client = postgresQueueClient
+	}
+	rows, err := tx.QueryContext(ctx, `DELETE FROM plex_playqueues WHERE user_id=? AND (`+client+`)=? AND id<>? RETURNING id`, userID, clientID, keep)
 	if err != nil {
-		return nil
+		return nil, err
 	}
 	defer rows.Close()
-	for rows.Next() {
-		var id, rev int64
-		var data string
-		if rows.Scan(&id, &rev, &data) != nil {
-			return nil
-		}
-		client, err := queueClientOf(data)
-		if err != nil {
-			return nil
-		}
-		known[id] = queueClient{rev, client}
-	}
-	if rows.Err() != nil {
-		return nil
-	}
-	return known
-}
-
-func queueClientOf(data string) (string, error) {
-	var sq struct {
-		ClientID string `json:"clientID"`
-	}
-	if err := json.Unmarshal([]byte(data), &sq); err != nil {
-		return "", err
-	}
-	return sq.ClientID, nil
-}
-
-// lockedQueueClient decodes one queue's owner client inside the counter-lock
-// transaction; a seam for tests that count how often that slow path runs.
-var lockedQueueClient = func(ctx context.Context, tx *sql.Tx, id int64) (string, error) {
-	var data string
-	if err := tx.QueryRowContext(ctx, `SELECT data FROM plex_playqueues WHERE id=?`, id).Scan(&data); err != nil {
-		return "", err
-	}
-	return queueClientOf(data)
-}
-
-// Bound work by active queues, independently of catalogue size. known holds
-// owners read before the lock; only rows it lacks or has at another rev (a
-// queue created or taken since) are decoded under the lock.
-func retireQueueClient(ctx context.Context, tx *sql.Tx, userID int64, clientID string, keep int64, known map[int64]queueClient) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,rev FROM plex_playqueues WHERE user_id=? AND id<>? LIMIT 2000`, userID, keep)
-	if err != nil {
-		return nil, err
-	}
-	type row struct{ id, rev int64 }
-	var all []row
-	for rows.Next() {
-		var r row
-		if err = rows.Scan(&r.id, &r.rev); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		all = append(all, r)
-	}
-	err = rows.Err()
-	rows.Close()
-	if err != nil {
-		return nil, err
-	}
 	var ids []int64
-	for _, r := range all {
-		owner, ok := known[r.id]
-		if !ok || owner.rev != r.rev {
-			c, err := lockedQueueClient(ctx, tx, r.id)
-			if errors.Is(err, sql.ErrNoRows) {
-				continue // expired since the listing
-			}
-			if err != nil {
-				return nil, err
-			}
-			owner.client = c
-		}
-		if owner.client == clientID {
-			ids = append(ids, r.id)
-		}
-	}
-	for _, id := range ids {
-		if _, err = tx.ExecContext(ctx, `DELETE FROM plex_playqueues WHERE id=? AND user_id=?`, id, userID); err != nil {
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
 			return nil, err
 		}
+		ids = append(ids, id)
 	}
-	return ids, nil
+	return ids, rows.Err()
 }
 
 func (s *PlayQueues) Configure(now func() time.Time, persistence *PlayQueuePersistence) {

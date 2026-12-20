@@ -16,6 +16,7 @@ import (
 type impression struct {
 	userID        int64
 	app           string
+	surface       string
 	home          bool
 	at            time.Time
 	observedAt    time.Time
@@ -38,26 +39,34 @@ type servedRow struct {
 	itemOffset         int
 	skipAnalytics      bool
 	keys               []core.RatingKey
+	features           []homeRankItem
 }
 
 // recorder holds one batch for replay and a bounded buffer of newer
 // impressions. Recording does not wait for the database.
 type recorder struct {
-	store    *sqlStore
-	log      *slog.Logger
-	ch       chan impression
-	flushReq chan chan struct{}
-	every    time.Duration
-	maxBatch int
-	mu       sync.Mutex
-	closed   bool
-	dropped  atomic.Int64
-	written  atomic.Int64
+	store            *sqlStore
+	log              *slog.Logger
+	ch               chan impression
+	flushReq         chan impressionFlush
+	every            time.Duration
+	maxBatch         int
+	now              func() time.Time
+	mu               sync.Mutex
+	closed           bool
+	home             map[homeWindowKey]*homeWindow
+	homePendingItems int
+	dropped          atomic.Int64
+	written          atomic.Int64
+
+	// Only the recorder loop updates the Home flush retry schedule.
+	homeRetryAt    time.Time
+	homeRetryDelay time.Duration
 }
 
 func newRecorder(st *sqlStore, log *slog.Logger, buffer int, every time.Duration) *recorder {
-	return &recorder{store: st, log: log, ch: make(chan impression, buffer), flushReq: make(chan chan struct{}),
-		every: every, maxBatch: 256}
+	return &recorder{store: st, log: log, ch: make(chan impression, buffer), flushReq: make(chan impressionFlush),
+		every: every, maxBatch: 256, now: time.Now, home: make(map[homeWindowKey]*homeWindow)}
 }
 
 // record keeps the newest impressions when the buffer fills. The writer
@@ -85,10 +94,19 @@ func (r *recorder) record(imp impression) {
 
 // flush writes everything queued so far and returns when done (tests,
 // shutdown, and admin reads that want fresh numbers).
+type impressionFlush struct {
+	done   chan struct{}
+	viewer int64
+}
+
 func (r *recorder) flush(ctx context.Context) {
+	r.flushViewer(ctx, 0)
+}
+
+func (r *recorder) flushViewer(ctx context.Context, viewer int64) {
 	done := make(chan struct{})
 	select {
-	case r.flushReq <- done:
+	case r.flushReq <- impressionFlush{done, viewer}:
 	case <-ctx.Done():
 		return
 	}
@@ -131,6 +149,7 @@ func (r *recorder) run(ctx context.Context) {
 		r.mu.Unlock()
 		shutdown, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		r.flushHome(shutdown, -1)
 		if !write(shutdown) || !drain(shutdown, len(r.ch)) {
 			r.log.Warn("personalize: impressions still pending at shutdown", "served", len(batch)+len(r.ch))
 		}
@@ -145,12 +164,14 @@ func (r *recorder) run(ctx context.Context) {
 				return
 			}
 		case <-t.C:
+			r.flushHome(ctx, 0)
 			if !write(ctx) {
 				return
 			}
-		case done := <-r.flushReq:
+		case request := <-r.flushReq:
+			r.flushHome(ctx, request.viewer)
 			ok := drain(ctx, len(r.ch))
-			close(done)
+			close(request.done)
 			if !ok {
 				return
 			}
@@ -303,6 +324,15 @@ func (e *Engine) registerHub(hubID, kind string) {
 // RecordImpressions implements core.ImpressionSink: it records what a user
 // was shown, asynchronously. It never blocks.
 func (e *Engine) RecordImpressions(user *core.User, hc core.HubContext, hubs []core.Hub) {
+	e.recordPlexImpressions(user, hc, hubs, false)
+}
+
+// RecordHomeImpressions captures a delivered Plex shelf in the bounded Home recorder.
+func (e *Engine) RecordHomeImpressions(user *core.User, hc core.HubContext, hubs []core.Hub) {
+	e.recordPlexImpressions(user, hc, hubs, true)
+}
+
+func (e *Engine) recordPlexImpressions(user *core.User, hc core.HubContext, hubs []core.Hub, homeDelivery bool) {
 	if user == nil || len(hubs) == 0 {
 		return
 	}
@@ -318,11 +348,22 @@ func (e *Engine) RecordImpressions(user *core.User, hc core.HubContext, hubs []c
 		}
 		imp.rows = append(imp.rows, servedRow{hubID: h.ID, kind: e.kindOfHub(h.ID), title: h.Title, position: i, keys: keys})
 	}
+	if homeDelivery {
+		e.noteImpressionViewer(user, imp)
+		e.attachHomeFeatures(&imp, user, hubs)
+		e.rec.recordHome(imp)
+		return
+	}
 	e.queueImpression(user, imp)
 	e.rankerRecordServe(user, hc, hubs, at)
 }
 
 func (e *Engine) queueImpression(user *core.User, imp impression) {
+	e.noteImpressionViewer(user, imp)
+	e.rec.record(imp)
+}
+
+func (e *Engine) noteImpressionViewer(user *core.User, imp impression) {
 	e.mu.Lock()
 	hc := imp.hc
 	hc.Now = imp.observationTime()
@@ -333,5 +374,4 @@ func (e *Engine) queueImpression(user *core.User, imp impression) {
 		e.users[user.ID] = *user
 	}
 	e.mu.Unlock()
-	e.rec.record(imp)
 }

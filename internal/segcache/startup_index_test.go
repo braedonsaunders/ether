@@ -81,7 +81,7 @@ type startupFilePool struct {
 	afterAllocation func()
 }
 
-func (p *startupFilePool) WithAllocation(fn func(int64, int64, FileCandidates) error) error {
+func (p *startupFilePool) WithAllocation(_ context.Context, fn func(int64, int64, FileCandidates) error) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	err := fn(0, 0, nil)

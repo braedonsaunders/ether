@@ -646,7 +646,7 @@ func (s *Session) SkipDamagedSegment(ctx context.Context, inputURL string, info 
 				}
 			}
 		}
-		s.wantTrack = 0
+		s.wantTrack = max(0, int(s.fixedVelaTrack.Load())-1)
 		s.endSeg = -1
 		s.resumeAt = -1
 		s.failures = 0

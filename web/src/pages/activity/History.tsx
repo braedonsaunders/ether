@@ -1,4 +1,3 @@
-import { screenLabel } from "../../lib/screen";
 import { Badge, Button, Select, cn } from "@braedonsaunders/appkit-ui";
 import {
   ArrowDown,
@@ -38,6 +37,7 @@ import { ActivityTable } from "./ActivityTable";
 import { ToneValue } from "./ExperienceDrawer";
 import {
   audioEffectsLabel,
+  mp4InterleaveRemuxLabel,
   viewerLabel,
   type HistoryTotals,
   type Play,
@@ -292,6 +292,7 @@ function softwareEncodeExplanation(p: Play): string | undefined {
 }
 
 function statusCell(p: Play) {
+  const openedPaused = p.attemptOutcome?.code === "opened_while_paused";
   return (
     <div className="space-y-1">
       <div className="flex flex-wrap gap-1">
@@ -300,7 +301,13 @@ function statusCell(p: Play) {
           <Badge variant="destructive">{t("Never started")}</Badge>
         ) : (
           <Badge variant={p.completed ? "success" : "secondary"}>
-            {p.completed ? t("Completed") : p.ended ? t("Ended") : t("Last observed")}
+            {p.completed
+              ? t("Completed")
+              : openedPaused
+                ? t("Opened while paused")
+                : p.ended
+                  ? t("Ended")
+                  : t("Last observed")}
           </Badge>
         )}
         {p.failovers ? (
@@ -364,7 +371,7 @@ export function PlayHistory({
   const [filterOpen, setFilterOpen] = useState(false);
   const [sort, setSort] = useState<PagedTableSort | null>(DEFAULT_HISTORY_SORT);
   const [playId, openPlay] = usePlayParam();
-  const drawer = <PlayDrawer id={playId} onClose={() => openPlay(null)} />;
+  const drawer = <PlayDrawer id={playId} showReleaseAvailability onClose={() => openPlay(null)} />;
 
   const usePhoneToolbar = isPhone && Boolean(filter && onFilterChange);
   const phoneFilterActive = Boolean(
@@ -601,7 +608,10 @@ export function PlayHistory({
               header: t("Device"),
               mobileRole: "meta",
               cell: (p) => {
-                const explanation = softwareEncodeExplanation(p);
+                const explanation =
+                  p.reasonKind === "mp4_interleave" && p.deliveryKind === "direct-stream"
+                    ? mp4InterleaveRemuxLabel()
+                    : softwareEncodeExplanation(p);
                 return (
                   <>
                     {p.device || p.platform || t("Unknown")}
@@ -621,9 +631,6 @@ export function PlayHistory({
                           node: (p.transcodeNodeName || p.transcodeNodeId)!,
                         })}
                       </p>
-                    ) : null}
-                    {p.screen ? (
-                      <span className="block text-xs text-fg-muted">{screenLabel(p.screen)}</span>
                     ) : null}
                   </>
                 );

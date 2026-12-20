@@ -194,6 +194,11 @@ type Entry struct {
 	HealthAt     time.Time
 	ProfileFP    string // profile fingerprint when it was chosen
 	Info         core.ReleaseInfo
+
+	// Scope is the provider scope a Dead health was seen on, read by Entry
+	// and the stale listing (not by list pages); a conditional health write
+	// compares it. It is never shown.
+	Scope string
 }
 
 // PutRequest stores a release.
@@ -217,6 +222,89 @@ type PutRequest struct {
 	Year       int
 	Season     int
 	Episode    int
+	// KeepRejected retains an NZB that cannot be played because it lists
+	// an executable payload or only too-sparse files, as a rejected record
+	// no reader serves. Put still returns the parse error, as a
+	// *RejectedError when the record was kept.
+	KeepRejected bool
+}
+
+// Reasons a release was rejected (Outcome.Reason).
+const (
+	RejectExecutable = "executable"
+	RejectSparse     = "sparse"
+)
+
+// RejectedKeyPrefix namespaces rejected records, so they never share a row or
+// an alias with a playable record of the same articles.
+const RejectedKeyPrefix = "rejected:"
+
+// RejectedError is a Put error whose NZB was kept as rejected record Key.
+// It reads and matches exactly like the parse error it wraps.
+type RejectedError struct {
+	Key    Key
+	Reason string
+	Err    error
+}
+
+func (e *RejectedError) Error() string { return e.Err.Error() }
+func (e *RejectedError) Unwrap() error { return e.Err }
+
+// OutcomeState says whether a record's payload is kept.
+type OutcomeState int
+
+const (
+	OutcomeLive            OutcomeState = iota // playable payload kept
+	OutcomeRemoved                             // purged, or an older NZB tombstone
+	OutcomeEvicted                             // payload dropped by the size cap
+	OutcomeRejected                            // payload kept, never served
+	OutcomeRejectedEvicted                     // rejected; payload dropped by the rejected cap
+)
+
+// Outcome is what the vault knows about a record in any state. Rows and
+// aliases outlive eviction, so the outcome of an evicted record remains.
+type Outcome struct {
+	Key    Key
+	State  OutcomeState
+	Health Health
+	Reason string // why it was rejected; "" otherwise
+	Scope  string // the providers a failure was observed on; "" when intrinsic
+	Added  time.Time
+}
+
+// OutcomeReader reads outcomes and rejected payloads. Nothing on the
+// playback path uses it.
+type OutcomeReader interface {
+	Outcome(ctx context.Context, key Key) (Outcome, error)
+	OutcomeByAlias(ctx context.Context, indexerID, releaseID string) (Outcome, bool, error)
+	RejectedRecord(ctx context.Context, key Key) (*Record, error)
+}
+
+// Alias is one identity a release is stored under.
+type Alias struct{ Indexer, ID string }
+
+// Known is what the vault holds under any of a release's identities.
+type Known struct {
+	Key     Key
+	State   OutcomeState
+	Reason  string  // why it was rejected
+	Matched []Alias // the asked aliases that name Key
+	// DeadHere: an article check proved Key dead on the current Usenet
+	// providers (not a missing article seen mid-play).
+	DeadHere bool
+}
+
+// AliasOutcomes finds, in one statement, the record any of a release's
+// identities names, in any state: a playable record first, then one the
+// size cap evicted (a good record outranks a rejection), then a rejected
+// one, and last a removed one.
+type AliasOutcomes interface {
+	ByAliases(ctx context.Context, aliases []Alias) (Known, bool, error)
+	RejectedRecord(ctx context.Context, key Key) (*Record, error)
+	// AddAliases names key under aliases that are still free; an alias
+	// that already names a record is never moved. The key keeps the newest
+	// 64 aliases added this way.
+	AddAliases(ctx context.Context, key Key, aliases []Alias) error
 }
 
 // NZBIdentityLookup finds an unambiguous exact release name and size.
@@ -386,6 +474,16 @@ type SearchCounter interface {
 type TrackStore interface {
 	Tracks(ctx context.Context, key Key, season, episode int) (core.MediaInfo, bool, error)
 	SetTracks(ctx context.Context, key Key, season, episode int, info core.MediaInfo) error
+}
+
+// TrackTarget identifies the same file or episode record as TrackStore.Tracks.
+type TrackTarget struct {
+	Key             Key
+	Season, Episode int
+}
+
+type BatchTrackStore interface {
+	TracksMany(context.Context, []TrackTarget) (map[TrackTarget]core.MediaInfo, error)
 }
 
 // AliasResolver maps candidate releases to their vault keys in one batched

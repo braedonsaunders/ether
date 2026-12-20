@@ -65,9 +65,10 @@ func capHubCards(row model.Hub, count int) model.Hub {
 	if total <= count {
 		return row
 	}
-	if row.TotalSize == nil && !row.More {
-		row.TotalSize = model.Ptr(total)
+	if row.TotalSize == nil {
+		row.TotalSize = row.MembershipSize
 	}
+	row.Key = shelfURL(row.Key, row.ShelfGeneration)
 	if len(row.Metadata) > count {
 		detailKey := row.HubKey
 		last := 0
@@ -77,8 +78,8 @@ func capHubCards(row model.Hub, count int) model.Hub {
 		})
 		if !strings.HasPrefix(detailKey, "/library/metadata/") {
 			row.HubKey = detailKey
-		} else if row.HubKey != "" && !strings.Contains(row.HubKey, "?") {
-			row.HubKey = pageableHubKey(row.HubKey, row.Key)
+		} else {
+			row.HubKey = pageableHubKey(shelfURL(row.HubKey, row.ShelfGeneration), row.Key)
 		}
 	}
 	directories := count - len(row.Metadata)
@@ -154,12 +155,24 @@ func finalizeHomeHubs(pr *Request, mc *model.MediaContainer, count int, keep fun
 // plexSplitContinueTV identifies the official TV apps observed assembling
 // Home from the dedicated Continue Watching deck and the promoted directories.
 func plexSplitContinueTV(pr *Request) bool {
+	if plexAndroidTVProduct(pr.Product) {
+		return true
+	}
 	switch strings.ToLower(strings.TrimSpace(pr.Product)) {
-	case "plex for android (tv)", "plex for amazon firetv", "plex for fire tv":
+	case "plex for amazon firetv", "plex for fire tv":
 		return true
 	default:
 		return false
 	}
+}
+
+// Android TV and Fire TV use the dedicated deck for Home Continue Watching.
+// Filter after layout so the Designer still assigns the other rows normally.
+func removePromotedHomeContinue(rows []model.Hub, served map[string]frontend.Hub) []model.Hub {
+	delete(served, "home.continue")
+	return slices.DeleteFunc(rows, func(row model.Hub) bool {
+		return row.HubIdentifier == "home.continue"
+	})
 }
 
 // splitContinueHomeScope recognizes a TV Home directory request. Library
@@ -190,7 +203,7 @@ func homeContinueRequest(pr *Request, q url.Values) bool {
 }
 
 func (s *Server) movedHomeContinue(ctx context.Context, pr *Request) bool {
-	if !designerHomeClient(pr) {
+	if plexSplitContinueTV(pr) || !designerHomeClient(pr) {
 		return false
 	}
 	layout, ok := s.recommender().(frontend.HomeRowPositionReader)
@@ -243,8 +256,8 @@ func (s *Server) homeProgressSpecs(ctx context.Context, pr *Request, selected ma
 	if selected != nil && !selected["home.ondeck"] {
 		return []hubSpec{cw}
 	}
-	spec := s.continueHub(ctx, pr, cwGlobal, Section{}, count)
-	episodes := spec.Items[:0]
+	spec := cw
+	episodes := make([]frontend.Title, 0, len(spec.Items))
 	for _, item := range spec.Items {
 		if item.Type == frontend.TypeEpisode {
 			episodes = append(episodes, item)
@@ -403,7 +416,8 @@ func presentHub(h model.Hub, row frontend.NeutralHomeRow) model.Hub {
 		h.Metadata = withoutRowEpisodeCounts(h.Metadata)
 		listing := h.Key
 		h.Key = shelfPresentationURL(h.Key, episodeCountShelfParam)
-		if h.HubKey == listing || strings.Contains(h.HubKey, "etherHub=") {
+		detail, err := url.Parse(h.HubKey)
+		if h.HubKey == listing || (err == nil && detail.Query().Has("etherHub")) {
 			h.HubKey = shelfPresentationURL(h.HubKey, episodeCountShelfParam)
 		}
 	}
@@ -594,11 +608,7 @@ func keepHubMetadata(h model.Hub, keep func(model.Metadata) bool) (model.Hub, bo
 	}
 	if len(kept) != len(h.Metadata) {
 		if len(keys) > 0 {
-			_, query, hasQuery := strings.Cut(h.HubKey, "?")
-			h.HubKey = "/library/metadata/" + strings.Join(keys, ",")
-			if hasQuery {
-				h.HubKey += "?" + query
-			}
+			h.HubKey = composeHubKey(h.HubKey, "/library/metadata/"+strings.Join(keys, ","), nil)
 		} else {
 			h.HubKey = ""
 		}
@@ -820,12 +830,5 @@ func shelfPresentationURL(raw, param string) string {
 }
 
 func shelfPresentationValue(raw, param, value string) string {
-	u, err := url.Parse(raw)
-	if err != nil || raw == "" {
-		return raw
-	}
-	q := u.Query()
-	q.Set(param, value)
-	u.RawQuery = q.Encode()
-	return u.String()
+	return composeHubKey(raw, "", url.Values{param: {value}}, param)
 }

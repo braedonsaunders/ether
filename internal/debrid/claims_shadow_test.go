@@ -123,12 +123,11 @@ func TestClaimShadowKeyAnswers(t *testing.T) {
 	}
 }
 
-// A Real-Debrid uncached trial on Play: today's code removes it, and the
-// gate's policy would too. Whether the claim had committed is taken at the
-// decision: with the ack row written by then it counts as committed. With
-// the writer stuck it counts as not committed (an inline gate that never
-// waits would keep it), pending until the ack lands and then counted as
-// late. With the ack lost it counts as not committed and not late.
+// A Real-Debrid uncached trial on Play. With the ack row written by the
+// decision the gate removes it at once. With the writer stuck the decision
+// never waits: the removal is deferred, leaves once the ack committed, and
+// is counted then. With the ack lost, before or after the decision, the
+// row never committed and the rule keeps the item.
 func TestClaimShadowAtRemoval(t *testing.T) {
 	// lost: the ack was dropped before the decision; lost-pending: the ack
 	// was still queued at the decision and is dropped afterwards.
@@ -166,11 +165,13 @@ func TestClaimShadowAtRemoval(t *testing.T) {
 				}
 				release = func() { close(held) }
 			}
-			// What an inline gate knew at the decision: only the first ack had
-			// committed by then; the late one counts as not committed, and late.
 			// A lost ack is a proven trial whose row did not commit.
+			removes := tc == "committed" || tc == "late"
 			key := ClaimShadowKey{Kind: config.DebridRealDebrid, Reason: string(reasonUncachedTrial), Policy: true, Why: "proven trial",
-				Committed: tc == "committed", Late: tc == "late", Today: todayRemoved}
+				Committed: removes, Today: todayRemoved}
+			if !removes {
+				key.Veto, key.Today = vetoRule, todayKept
+			}
 			before := shadowCount(key)
 			pending := removalShadow.pending.Load()
 			req := acquireReq(true)
@@ -179,16 +180,21 @@ func TestClaimShadowAtRemoval(t *testing.T) {
 			if _, err := newRealDebrid(testKey, fastOpts(srv.URL)).Acquire(context.Background(), req); !errors.Is(err, core.ErrNotCached) {
 				t.Fatalf("acquire: %v", err)
 			}
-			if len(f.deleted) != 1 {
-				t.Fatalf("today's removal changed: deleted %v", f.deleted)
+			if want := boolInt(tc == "committed"); len(f.deleted) != want {
+				t.Fatalf("deleted %v at the decision, want %d", f.deleted, want)
 			}
 			if release != nil {
-				if got := shadowCount(key) - before; got != 0 || removalShadow.pending.Load() != pending+1 {
-					t.Fatalf("counted %d before the ack ran, pending %d", got, removalShadow.pending.Load()-pending)
+				if got := shadowCount(key) - before; got != 0 {
+					t.Fatalf("counted %d before the ack ran", got)
 				}
 				release()
 			}
+			scope.settle(nil, core.ErrNotCached)
+			settleRemovals(t, scope)
 			waitShadow(t, scope.w)
+			if want := boolInt(removes); len(f.deleted) != want {
+				t.Fatalf("deleted %v, want %d", f.deleted, want)
+			}
 			if got := shadowCount(key) - before; got != 1 || removalShadow.pending.Load() != pending {
 				t.Fatalf("shadow %+v counted %d, pending %d, all %v", key, got, removalShadow.pending.Load()-pending, ClaimShadowCounts())
 			}
@@ -238,21 +244,20 @@ func TestClaimShadowVetoes(t *testing.T) {
 }
 
 // A TorBox queued answer to a cached-only add is claimed by its queued id.
-// That the id is the add's own is not measured, so the gate would keep it;
-// today's removal still runs. The removal follows the ack at once, so at
-// the decision the ack is never committed: it counts as not committed and,
-// once the ack lands, late.
+// That the id is the add's own is not measured, so the rule keeps it. The
+// decision follows the ack at once, so at the decision the ack is never
+// committed: it counts as not committed and, once the ack lands, late.
 func TestTorBoxQueuedClaim(t *testing.T) {
 	db := store.OpenTest(t)
 	scope := claimTestScope(db, config.DebridTorBox, true)
 	release := stallWriter(t, scope.w)
 	key := ClaimShadowKey{Kind: config.DebridTorBox, Reason: string(reasonQueuedTrial), Policy: false, Why: "queued entry unmeasured",
-		Committed: false, Late: true, Today: todayRemoved}
+		Committed: false, Late: true, Veto: vetoRule, Today: todayKept}
 	before := shadowCount(key)
 	tc := baseCase{handler: func(*testing.T) http.Handler { return tbQueuedHandler() },
 		provider: func(b string) Provider { return newTorBox(testKey, fastOpts(b)) }, req: func() AcquireRequest { return acquireReq(true) }}
 	lines, _, err := runBase(t, tc, context.Background(), func(r *AcquireRequest) { r.claims, r.RemoveUncached = scope, true })
-	if !errors.Is(err, core.ErrNotCached) || len(lines) != 2 || lines[1] != "POST /queued/controlqueued" {
+	if !errors.Is(err, core.ErrNotCached) || len(lines) != 1 {
 		t.Fatalf("acquire: %v, requests %v", err, lines)
 	}
 	if got := shadowCount(key) - before; got != 0 {
@@ -265,7 +270,7 @@ func TestTorBoxQueuedClaim(t *testing.T) {
 	}
 	rows := readClaims(t, db)
 	if len(rows) != 1 || rows[0].itemKind != itemQueued || rows[0].altID != "456" || rows[0].itemID != "" ||
-		rows[0].origin != originUnknown || rows[0].proof != proofPartial || rows[0].removedBy != "queued-trial" {
+		rows[0].origin != originUnknown || rows[0].proof != proofPartial || rows[0].removedBy != "" {
 		t.Fatalf("claims %+v", rows)
 	}
 }
@@ -282,8 +287,9 @@ func rdService(t *testing.T, srvURL string) *Service {
 	return svc
 }
 
-// The removal sites outside a provider's Acquire report what today's code
-// did, with its veto: a blocked link, and a ready Play trial that lost.
+// The removal sites outside a provider's Acquire report what they did,
+// with the veto: a blocked link, and a ready Play trial that lost. Neither
+// is an uncached trial, so the rule keeps both after the existing checks.
 func TestClaimShadowServiceSites(t *testing.T) {
 	f := &fakeRD{cached: true}
 	srv := httptest.NewServer(f.handler(t))
@@ -298,7 +304,7 @@ func TestClaimShadowServiceSites(t *testing.T) {
 		return func() uint64 { return shadowCount(k) - before }
 	}
 
-	removedBlocked := count(key(reasonBlockedLink, "", todayRemoved))
+	removedBlocked := count(key(reasonBlockedLink, vetoRule, todayKept))
 	svc.blockedFile(context.Background(), e, testHash, "T1", true, nil)
 	inUseBlocked := count(key(reasonBlockedLink, vetoInUse, todayKept))
 	svc.blockedFile(context.Background(), e, testHash, "T2", true, func(context.Context, string) bool { return false })
@@ -306,13 +312,13 @@ func TestClaimShadowServiceSites(t *testing.T) {
 		t.Fatalf("blocked link: removed %d, in use %d, all %v", removedBlocked(), inUseBlocked(), ClaimShadowCounts())
 	}
 
-	removedLoser := count(key(reasonReadyLoser, "", todayRemoved))
+	removedLoser := count(key(reasonReadyLoser, vetoRule, todayKept))
 	(&playTrial{svc: svc, entry: e, p: Payload{Provider: "rd", TorrentID: "T1", InfoHash: testHash}}).finish(context.Background(), Payload{Provider: "rd", TorrentID: "W"})
 	// A trial reused by another Play is no loser: nothing is counted.
 	reused := &playTrial{svc: svc, entry: e, p: Payload{Provider: "rd", TorrentID: "T3", InfoHash: testHash}, reused: true}
-	keptLoser := count(key(reasonReadyLoser, "", todayKept))
+	keptLoser := count(key(reasonReadyLoser, vetoInUse, todayKept))
 	reused.finish(context.Background(), Payload{Provider: "rd", TorrentID: "W"})
-	if removedLoser() != 1 || keptLoser() != 0 {
+	if removedLoser() != 1 || keptLoser() != 0 || len(f.deleted) != 0 {
 		t.Fatalf("ready loser: removed %d, kept %d, all %v", removedLoser(), keptLoser(), ClaimShadowCounts())
 	}
 }
@@ -341,9 +347,8 @@ func TestClaimShadowSummaryLevel(t *testing.T) {
 }
 
 // A plugin add of an item the acquisition already named is recorded after
-// the answer; today's removal of it lands on that row, and the shadow
-// reads it as one a gate would keep: a plugin's answer proves nothing
-// about who made the item.
+// the answer; a plugin's answer proves nothing about who made the item, so
+// the rule keeps it and no removal lands on the row.
 func TestPluginNamedAddRemovalRecorded(t *testing.T) {
 	db := store.OpenTest(t)
 	scope := claimTestScope(db, "plugin:demo", true)
@@ -353,16 +358,16 @@ func TestPluginNamedAddRemovalRecorded(t *testing.T) {
 		t.Fatal("the named add was not recorded")
 	}
 	match := func(k ClaimShadowKey) bool {
-		return k.Kind == "plugin" && k.Reason == string(reasonUncachedTrial) && !k.Policy && k.Why == "not created" && k.Today == todayRemoved
+		return k.Kind == "plugin" && k.Reason == string(reasonUncachedTrial) && !k.Policy && k.Why == "not created" && k.Veto == vetoRule && k.Today == todayKept
 	}
 	before := shadowCountWhere(match)
 	remove := func(context.Context, string) error { return nil }
-	if !req.RemoveAdded(context.Background(), c, "P1", remove) {
-		t.Fatal("not removed")
+	if req.RemoveAdded(context.Background(), c, "P1", remove) {
+		t.Fatal("removed")
 	}
 	flushClaims(t, scope.w)
 	rows := readClaims(t, db)
-	if len(rows) != 1 || rows[0].itemID != "P1" || rows[0].removedBy != string(reasonUncachedTrial) {
+	if len(rows) != 1 || rows[0].itemID != "P1" || rows[0].removedBy != "" {
 		t.Fatalf("claims %+v", rows)
 	}
 	if got := shadowCountWhere(match) - before; got != 1 {

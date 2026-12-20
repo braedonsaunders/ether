@@ -33,13 +33,11 @@ func (c *Catalog) itemPageTotal(ctx context.Context, kind core.MediaType, total,
 		// Infuse can stop at the first response's total. Use an upper bound
 		// from the maintained kind counts when visibility prevents an exact
 		// total. The frontend enables this only for the catalogue owner.
-		where, args := "kind IN ('movie','show')", []any(nil)
-		if kind != "" {
-			where, args = "kind=?", []any{kind}
-		}
-		query := "SELECT COALESCE(SUM(n),0) FROM (" + statsSumSQL + ") tally WHERE " + where
-		var upper int
-		if err := store.ScanRead(ctx, c.metadataReader(ctx), query, args, &upper); err == nil {
+		if kinds, err := c.tallyKinds(ctx); err == nil {
+			upper := kinds[string(kind)]
+			if kind == "" {
+				upper = kinds["movie"] + kinds["show"]
+			}
 			total = max(total, upper)
 		}
 	}

@@ -43,6 +43,7 @@ type viewerRuleCache struct {
 	sync.RWMutex
 	entries map[int64]compiledViewerRules
 	bus     *clusterbus.Invalidator
+	onWrite func(context.Context, int64)
 }
 
 func RuleIdentity(rule core.LibraryExclusion) string {
@@ -215,6 +216,14 @@ func (c *Catalog) SetViewerRulesBus(bus clusterbus.Bus) {
 	c.viewerRules.Unlock()
 	old.Close()
 }
+
+// SetOnViewerRulesWrite observes published local rule changes.
+func (c *Catalog) SetOnViewerRulesWrite(fn func(context.Context, int64)) {
+	c.viewerRules.Lock()
+	c.viewerRules.onWrite = fn
+	c.viewerRules.Unlock()
+}
+
 func (c *Catalog) ViewerRules(id int64) ViewerRules {
 	c.viewerRules.RLock()
 	p, ok := c.viewerRules.entries[id]
@@ -281,9 +290,12 @@ func (c *Catalog) PutViewerRules(ctx context.Context, id int64, p ViewerRules) e
 		return err
 	}
 	c.viewerRules.RLock()
-	iv := c.viewerRules.bus
+	iv, onWrite := c.viewerRules.bus, c.viewerRules.onWrite
 	c.viewerRules.RUnlock()
 	iv.Notify(strconv.FormatInt(id, 10))
+	if onWrite != nil {
+		onWrite(context.WithoutCancel(ctx), id)
+	}
 	return nil
 }
 func (c *Catalog) viewerFilter(id int64, search bool) *libraryfilter.Filter {
@@ -569,7 +581,7 @@ func (c *Catalog) PluginTitleCataloguePolicy(v *core.User) libraryfilter.PluginT
 	}
 	return libraryfilter.PluginTitlePolicy{
 		Rules:              c.viewerFilter(viewerID, true),
-		AllowOwnerIncludes: !c.hasCustomViewerRules(viewerID) && c.hasOwnerIncludes(),
+		AllowOwnerIncludes: !c.hasCustomViewerRules(viewerID),
 		DigitalOnly:        cfg.ReleaseMode == config.ModeDigital,
 		AllowUpcoming:      cfg.ShowUpcomingMovies,
 		Now:                now.Unix(),

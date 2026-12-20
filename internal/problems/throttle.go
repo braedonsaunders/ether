@@ -60,3 +60,7 @@ func throttleTransition(r *record, o Occurrence) signalTransition {
 	d.reopen = r != nil && !open && !d.history
 	return d
 }
+
+func throttleRetryTime(until time.Time) string {
+	return until.UTC().Format("15:04 MST")
+}

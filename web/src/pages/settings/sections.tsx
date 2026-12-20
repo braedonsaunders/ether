@@ -366,12 +366,17 @@ export function UpdatesStatus({
     const timer = setInterval(() => void status.reload(), 5000);
     return () => clearInterval(timer);
   }, [starting, reconnecting, status.reload]);
+  const updateInProgress =
+    s?.confirming ||
+    s?.checking ||
+    s?.requested ||
+    s?.state === "downloading" ||
+    s?.state === "applying";
   useEffect(() => {
-    if (!s || !(s.checking || s.requested || s.state === "downloading" || s.state === "applying"))
-      return;
+    if (!updateInProgress) return;
     const timer = setInterval(() => void status.reload(), 5000);
     return () => clearInterval(timer);
-  }, [s?.checking, s?.requested, s?.state]);
+  }, [updateInProgress, status.reload]);
   if (starting) {
     const phase = (status.error as ApiError).phase as StartupPhase;
     const text = phaseText({

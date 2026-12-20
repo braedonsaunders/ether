@@ -23,9 +23,8 @@ func (i *instance) versionScope(r *http.Request, viewer *frontend.Viewer) (front
 	return scope, err
 }
 
-// In resolveSourceStored, notStored reports that a stored
-// lookup in this request already found no row for handle: Resolve reads
-// that same row first, so it is skipped and fails as it would have.
+// In resolveSourceStored, notStored reports that this request already
+// found no selector for the handle.
 func (i *instance) resolveSourceStored(r *http.Request, scope frontend.VersionScope, handle string, notStored bool) (frontend.RatingKey, string, string, error) {
 	// Item lists hand out version handles. Check those before detail handles so
 	// a play does not pay for a detail-source miss on every start.
@@ -83,9 +82,8 @@ type storedSourceLookup struct {
 	err    error
 }
 
-// lookupStoredSource maps handle through its stored row only: one quiet read,
-// no offer listing and no write, so it may run before or alongside the item
-// authorization without changing what the request does.
+// lookupStoredSource maps the selector without preparing a source. This can
+// run alongside item authorization.
 func (i *instance) lookupStoredSource(r *http.Request, scope frontend.VersionScope, handle string) storedSourceLookup {
 	stored, ok := i.host.VersionHandles.(frontend.StoredVersionLookup)
 	if !ok {

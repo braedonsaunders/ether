@@ -68,6 +68,9 @@ func (s *State) ScrobbleTree(ctx context.Context, user int64, key core.RatingKey
 			}
 		}
 	}
+	if key.Kind() == core.KindShow || key.Kind() == core.KindSeason || (key.Kind() != core.KindEpisode && len(leaves) > 1) {
+		return s.writePlexTree(ctx, user, keys, parentOnly, watched)
+	}
 	return s.update(ctx, user, keys, func(cur *row, now time.Time) (bool, bool, []Event) {
 		k := cur.ws.Key
 		if parentOnly[k] && watched && key.Kind() != core.KindEpisode {

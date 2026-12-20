@@ -8,10 +8,8 @@ import (
 // Indexer purposes say why an indexer API request was made. The owner
 // console breaks each indexer's real API hits and grabs down by purpose, so
 // an owner comparing Ether with the indexer's own counter can see what
-// spent the quota. Speculative work (SpeculativeIndexerWork: warm-ups,
-// detail discovery, availability) searches narrowly. Unattended work and
-// viewer detail discovery have separate small daily allowances, leaving
-// the rest of each indexer's limit to playback.
+// spent the quota. Background warming reuses known releases. Other
+// background jobs and viewer detail discovery have their own allowances.
 const (
 	IndexerPurposeFeed         = "feed"         // release-feed polls
 	IndexerPurposeAvailability = "availability" // background availability checks
@@ -59,10 +57,9 @@ func InheritIndexerPurpose(dst, src context.Context) context.Context {
 // SpeculativeIndexerWork reports whether ctx's indexer requests are work no
 // viewer pressed Play on: a warm-up not yet promoted to Play, a preload,
 // prefetch, watchlist or cache-fill search (WithUnattendedSearch), a
-// detail-page version discovery, or a background availability check. Such
-// work uses its class's small slice of each indexer's daily limit, asks only
-// the primary query and never fans out into rescue searches. Play and the
-// owner's own console actions are not speculative.
+// detail-page version discovery, or a background availability check.
+// Where live searches are allowed, this work asks only the primary query.
+// Play and the owner's own console actions are not speculative.
 func SpeculativeIndexerWork(ctx context.Context) bool {
 	if IsUnattendedSearch(ctx) {
 		return true
@@ -82,6 +79,25 @@ func UnattendedIndexerSearch(ctx context.Context) bool {
 		(PrerollPreparation(ctx) && !ExplicitPlay(ctx)) || IndexerPurpose(ctx) == IndexerPurposeAvailability
 }
 
+// WarmingUsesKnownSources identifies preparation that can check known
+// releases and debrid caches without spending indexer requests.
+func WarmingUsesKnownSources(ctx context.Context) bool {
+	switch IndexerPurpose(ctx) {
+	case IndexerPurposeKeep, IndexerPurposeAvailability, IndexerPurposeFeed:
+		return false
+	}
+	if KeepWork(ctx) {
+		return false
+	}
+	if IsUnattendedSearch(ctx) {
+		return true
+	}
+	if ExplicitPlay(ctx) {
+		return false
+	}
+	return (IndexerPurpose(ctx) == IndexerPurposeWarmup && !SpeculativePromoted(ctx)) || PrerollPreparation(ctx)
+}
+
 // CacheHintSearchPurpose describes an explicit cache-hint dispatch. Warm-up
 // and availability dispatches require a quota and charge each plugin.
 // Cache-only title searches do not dispatch hints.
@@ -98,6 +114,18 @@ func CacheHintSearchPurpose(ctx context.Context) (ask, charged bool) {
 	return false, false
 }
 
+type completeDetailSearchKey struct{}
+
+// WithCompleteDetailSearch enables the normal query fallbacks for an
+// opted-in title page. Its requests still spend the detail allowance.
+func WithCompleteDetailSearch(ctx context.Context) context.Context {
+	return context.WithValue(ctx, completeDetailSearchKey{}, true)
+}
+
+func CompleteDetailSearch(ctx context.Context) bool {
+	return ctx.Value(completeDetailSearchKey{}) != nil
+}
+
 type cachedIndexerSearchKey struct{}
 
 // WithCachedIndexerSearch marks detached preparation that only needs already
@@ -107,7 +135,13 @@ func WithCachedIndexerSearch(ctx context.Context) context.Context {
 }
 
 func CachedIndexerSearch(ctx context.Context) bool {
-	return ctx.Value(cachedIndexerSearchKey{}) != nil || UnattendedIndexerSearch(ctx)
+	return ExplicitCachedIndexerSearch(ctx) || UnattendedIndexerSearch(ctx) || WarmingUsesKnownSources(ctx)
+}
+
+// ExplicitCachedIndexerSearch reports a request restricted to cached answers
+// by its caller, independently of the unattended search policy.
+func ExplicitCachedIndexerSearch(ctx context.Context) bool {
+	return ctx.Value(cachedIndexerSearchKey{}) != nil
 }
 
 // BackgroundFileProbeTimeout limits work a viewer is not waiting on.

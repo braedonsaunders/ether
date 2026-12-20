@@ -21,6 +21,13 @@ func laneOf(ctx context.Context) lane.Read {
 	if isAnalysisRead(ctx) {
 		r = lane.FromMarks(r.Marks|lane.MarkAnalysis, r.Purpose)
 	}
+	if t := keepTicketOf(ctx); t != nil {
+		m := r.Marks | lane.MarkKeepAdmitted
+		if t.purpose == KeepPurposeRestore {
+			m |= lane.MarkKeepRestore
+		}
+		r = lane.FromMarks(m, r.Purpose)
+	}
 	return r
 }
 
@@ -31,6 +38,13 @@ func explicitPlayLane(ctx context.Context) bool {
 
 // addAllowed is mayTrialAdd at an add site, reported to the lane shadow.
 func addAllowed(ctx context.Context, site lane.Site, c lane.Class) bool {
+	if core.KeepWork(ctx) && core.KeepAdd(ctx) {
+		// A Keep add: only through AcquireForKeep, its class switched on.
+		r := laneOf(ctx)
+		cell := keepAddGate(ctx, &r, c)
+		lane.Shadow(site, r, lane.Add, c, cell)
+		return cell == lane.Yes
+	}
 	allowed, live, asked := trialAdd(ctx)
 	if PlayCacheOnly(ctx) {
 		allowed = allowed && c == lane.CacheChecked && ctx.Value(atomicPlayCacheKey{}) != nil && ctx.Err() == nil

@@ -595,6 +595,7 @@ it("adds a local viewer through the guided flow and shows how to connect", async
   expect(await within(drawer).findByText("How to connect", {}, WAIT)).toBeInTheDocument();
   await waitFor(() => expect(calls(fake, "POST", "/users/local")).toHaveLength(1), WAIT);
   expect(calls(fake, "POST", "/users/local")[0]!.body).toEqual({
+    name: "Riley",
     username: "riley",
     password: "a-very-long-password",
   });
@@ -746,11 +747,7 @@ it("imports viewers from connected Plex servers via drawer", async () => {
   const importBtn = await screen.findByRole("button", { name: /Import from Plex/i }, WAIT);
   fireEvent.click(importBtn);
 
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(drawer).toBeInTheDocument();
   expect(await within(drawer).findByText("Old Plex Server", {}, WAIT)).toBeInTheDocument();
   expect(within(drawer).getByText("PlexFriend")).toBeInTheDocument();
@@ -771,9 +768,7 @@ it("imports viewers from connected Plex servers via drawer", async () => {
   expect(await within(drawer).findByText(/\/invite\/test-token/, {}, WAIT)).toBeInTheDocument();
 
   // Test search filtering by Plex username
-  const searchInput = within(drawer).getByPlaceholderText(
-    /Search by account name or Plex username/i,
-  );
+  const searchInput = within(drawer).getByLabelText(/Search by account name or Plex username/i);
   fireEvent.change(searchInput, { target: { value: "NonExistent" } });
   expect(within(drawer).queryByText("PlexFriend")).toBeNull();
   expect(within(drawer).getByText(/No accounts match "NonExistent"/i)).toBeInTheDocument();
@@ -826,11 +821,7 @@ it("keeps suggested match selectable from Match existing dropdown", async () => 
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(
     await within(drawer).findByText("Suggested match: Sam Rivera", {}, WAIT),
   ).toBeInTheDocument();
@@ -943,11 +934,7 @@ it("splits Plex import drawer by Plex.tv relationship and history", async () => 
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
 
   expect(
     await within(drawer).findByText("Plex.tv matched: 5 (65 in directory)", {}, WAIT),
@@ -1005,9 +992,7 @@ it("splits Plex import drawer by Plex.tv relationship and history", async () => 
 
   // Switch back to All and search by plexUsername.
   fireEvent.click(within(filterGroup).getByRole("button", { name: "All (6)" }));
-  const searchInput = within(drawer).getByPlaceholderText(
-    /Search by account name or Plex username/i,
-  );
+  const searchInput = within(drawer).getByLabelText(/Search by account name or Plex username/i);
   fireEvent.change(searchInput, { target: { value: "alice99" } });
   expect(within(drawer).getByText("Alice Shared")).toBeInTheDocument();
   expect(within(drawer).queryByText("Patricson Poliard")).toBeNull();
@@ -1034,11 +1019,7 @@ it("keeps filtered-out notice visible when all accounts on a connected Plex serv
   );
 
   fireEvent.click(await screen.findByRole("button", { name: /Import from Plex/i }, WAIT));
-  const drawer = await screen.findByRole(
-    "dialog",
-    { name: /Import users from connected Plex servers/i },
-    WAIT,
-  );
+  const drawer = await screen.findByRole("dialog", { name: /Import from Plex/i }, WAIT);
   expect(await within(drawer).findByText("12 Plex accounts hidden", {}, WAIT)).toBeInTheDocument();
   expect(within(drawer).queryByText(/No connected Plex Media Servers found/i)).toBeNull();
 });

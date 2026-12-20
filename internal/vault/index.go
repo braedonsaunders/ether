@@ -251,6 +251,24 @@ CREATE CONSTRAINT TRIGGER vault_releases_search_gen_update
 	)
 	store.RegisterLocalTable("vault_search_gen")
 	store.RegisterRestore("vault_search_gen", restoreVaultSearchGen, "vault_search_gen")
+	// Rejected records (records.go putRejected). Versions 19 and 20
+	// belong to the beta line.
+	store.Register("vault", 21, `
+ALTER TABLE vault_releases ADD COLUMN outcome_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE vault_releases ADD COLUMN outcome_scope TEXT NOT NULL DEFAULT '';
+`)
+	// When an alias was added: a rejected document keeps its newest aliases.
+	store.Register("vault", 22, `ALTER TABLE vault_aliases ADD COLUMN added BIGINT NOT NULL DEFAULT 0;`)
+	// Rejected retention reads rejected rows only, oldest first; its
+	// statements repeat this predicate (rejectedRowsWhere).
+	store.Register("vault", 23, `CREATE INDEX vault_rejected_order ON vault_releases(added, key, dead, len) WHERE `+rejectedRowsWhere+`;`)
+	// The deployment's one recheck walk: who holds it, until when, and when
+	// its last check began (database clock, milliseconds).
+	store.Register("vault", 24, `
+CREATE TABLE vault_recheck_lease (id INTEGER PRIMARY KEY, node_id TEXT NOT NULL DEFAULT '', expires_at BIGINT NOT NULL DEFAULT 0, last_check BIGINT NOT NULL DEFAULT 0);
+INSERT INTO vault_recheck_lease(id) VALUES (1);
+`)
+	store.RegisterLocalTable("vault_recheck_lease")
 }
 
 const (
@@ -755,7 +773,10 @@ func (v *library) SpeedSampleKeys(ctx context.Context) ([]Key, error) {
 }
 
 func (v *library) Entry(ctx context.Context, k Key) (Entry, error) {
-	return scan(v.DB.QueryRowContext(ctx, "SELECT "+columns+" FROM vault_releases WHERE key=? AND dead=0", k))
+	var scope string
+	x, e := scanEntry(v.DB.QueryRowContext(ctx, "SELECT "+columns+",outcome_scope FROM vault_releases WHERE key=? AND dead=0", k), &scope)
+	x.Scope = scope
+	return x, e
 }
 func (v *library) entries(ctx context.Context, where string, args ...any) ([]Entry, error) {
 	return v.queryEntries(ctx, "SELECT "+columns+" FROM vault_releases WHERE dead=0 AND "+where, args...)
@@ -1526,7 +1547,7 @@ func (v *library) ListPage(ctx context.Context, q ListQuery) (ListPageResult, er
 
 func (v *library) ByAlias(ctx context.Context, i, id string) (Key, bool, error) {
 	var k Key
-	e := v.DB.QueryRowContext(ctx, `SELECT a.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key WHERE a.indexer_id=? AND a.release_id=? AND (r.dead=0 OR (r.kind='usenet' AND r.dead<>?))`, i, id, quotaEvicted).Scan(&k)
+	e := v.DB.QueryRowContext(ctx, `SELECT a.key FROM vault_aliases a JOIN vault_releases r ON a.key=r.key WHERE a.indexer_id=? AND a.release_id=? AND (r.dead=0 OR (r.kind='usenet' AND r.dead NOT IN (?,?,?)))`, i, id, quotaEvicted, rejectedDead, rejectedEvicted).Scan(&k)
 	if errors.Is(e, sql.ErrNoRows) {
 		return "", false, nil
 	}
@@ -1538,8 +1559,104 @@ func (v *library) ByNZBName(ctx context.Context, name string, size int64) (Key, 
 	var key Key
 	var matches int
 	err := v.DB.QueryRowContext(ctx, `SELECT COALESCE(min(key),''),count(*) FROM
-		(SELECT key FROM vault_releases r WHERE kind='usenet' AND dead<>? AND name=? AND size=? AND NOT (`+pluginNZBKeyPredicate+`) LIMIT 2) matches`, quotaEvicted, name, size).Scan(&key, &matches)
+		(SELECT key FROM vault_releases r WHERE kind='usenet' AND dead NOT IN (?,?,?) AND name=? AND size=? AND NOT (`+pluginNZBKeyPredicate+`) LIMIT 2) matches`, quotaEvicted, rejectedDead, rejectedEvicted, name, size).Scan(&key, &matches)
 	return key, err == nil && matches == 1, err
+}
+
+func (v *library) ByAliases(ctx context.Context, aliases []Alias) (Known, bool, error) {
+	var k Known
+	if len(aliases) == 0 {
+		return k, false, nil
+	}
+	match, args := make([]string, len(aliases)), make([]any, 0, 2*len(aliases))
+	for i, a := range aliases {
+		match[i] = "(a.indexer_id=? AND a.release_id=?)"
+		args = append(args, a.Indexer, a.ID)
+	}
+	// A Dead a check proved on the current providers ranks below a good
+	// record, evicted or not, and above a rejection.
+	cur := v.providerScope()
+	sticky := `(r.health=` + strconv.Itoa(int(HealthDead)) + ` AND r.outcome_scope<>'' AND r.outcome_scope=?)`
+	rows, e := v.DB.QueryContext(ctx, `SELECT r.key,r.dead,r.outcome_reason,CASE WHEN `+sticky+` THEN 1 ELSE 0 END,a.indexer_id,a.release_id FROM vault_aliases a JOIN vault_releases r ON a.key=r.key
+		WHERE (`+strings.Join(match, " OR ")+`) AND (r.dead=0 OR r.kind IN ('usenet','`+kindRejected+`'))
+		ORDER BY CASE WHEN r.dead=0 AND `+sticky+` THEN 2 WHEN r.dead=0 THEN 0 WHEN r.dead=2 THEN 1 WHEN r.dead=3 THEN 3 WHEN r.dead=4 THEN 4 ELSE 5 END, r.key`,
+		append(append([]any{cur}, args...), cur)...)
+	if e != nil {
+		return Known{}, false, e
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key Key
+		var dead, sticky int
+		var reason string
+		var a Alias
+		if e = rows.Scan(&key, &dead, &reason, &sticky, &a.Indexer, &a.ID); e != nil {
+			return Known{}, false, e
+		}
+		if k.Key == "" {
+			k.Key, k.State, k.Reason, k.DeadHere = key, OutcomeState(dead), reason, sticky == 1
+		}
+		if key == k.Key {
+			k.Matched = append(k.Matched, a)
+		}
+	}
+	if e = rows.Err(); e != nil || k.Key == "" {
+		return Known{}, false, e
+	}
+	return k, true, nil
+}
+
+// AddAliases is background work: it queues behind the database's
+// background writers and runs under the vault writer, as every other alias
+// write does. Only a record still live gains aliases.
+func (v *library) AddAliases(ctx context.Context, k Key, aliases []Alias) error {
+	release, err := store.BackgroundWrite(ctx, v.DB)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return v.write(ctx, func(tx *sql.Tx) error {
+		var live int
+		if e := tx.QueryRowContext(ctx, `SELECT count(*) FROM vault_releases WHERE key=? AND dead=0`, k).Scan(&live); e != nil || live == 0 {
+			return e
+		}
+		now := v.Now().UnixNano()
+		for _, a := range aliases {
+			if _, e := tx.ExecContext(ctx, `INSERT INTO vault_aliases(indexer_id,release_id,key,added) VALUES(?,?,?,?)
+			ON CONFLICT(indexer_id,release_id) DO NOTHING`, a.Indexer, a.ID, k, now); e != nil {
+				return e
+			}
+		}
+		return trimAddedAliases(ctx, tx, k)
+	})
+}
+
+const outcomeColumns = `key,dead,health,outcome_reason,outcome_scope,added`
+
+func scanOutcome(row *sql.Row) (Outcome, error) {
+	var o Outcome
+	var dead int
+	var added int64
+	e := row.Scan(&o.Key, &dead, &o.Health, &o.Reason, &o.Scope, &added)
+	if errors.Is(e, sql.ErrNoRows) {
+		return o, ErrNotFound
+	}
+	// The states number like the dead column.
+	o.State, o.Added = OutcomeState(dead), time.Unix(added, 0)
+	return o, e
+}
+
+func (v *library) Outcome(ctx context.Context, k Key) (Outcome, error) {
+	return scanOutcome(v.DB.QueryRowContext(ctx, `SELECT `+outcomeColumns+` FROM vault_releases WHERE key=?`, k))
+}
+
+func (v *library) OutcomeByAlias(ctx context.Context, i, id string) (Outcome, bool, error) {
+	o, e := scanOutcome(v.DB.QueryRowContext(ctx, `SELECT `+outcomeColumns+` FROM vault_releases
+		WHERE key=(SELECT key FROM vault_aliases WHERE indexer_id=? AND release_id=?)`, i, id))
+	if errors.Is(e, ErrNotFound) {
+		return Outcome{}, false, nil
+	}
+	return o, e == nil, e
 }
 
 func (v *library) Kept(ctx context.Context, rels []core.Release) ([]bool, error) {
@@ -1671,6 +1788,37 @@ func (v *library) Tracks(ctx context.Context, key Key, season, episode int) (cor
 	return info, ok, nil
 }
 
+func (v *library) TracksMany(ctx context.Context, targets []TrackTarget) (map[TrackTarget]core.MediaInfo, error) {
+	out := make(map[TrackTarget]core.MediaInfo)
+	for batch := range store.Chunks(targets, 300) {
+		args := make([]any, 0, 3*len(batch))
+		for _, target := range batch {
+			args = append(args, target.Key, target.Season, target.Episode)
+		}
+		values := strings.TrimSuffix(strings.Repeat("(CAST(? AS TEXT),CAST(? AS INTEGER),CAST(? AS INTEGER)),", len(batch)), ",")
+		rows, err := v.DB.QueryContext(ctx, `SELECT key, season, episode, info_json FROM vault_tracks
+			WHERE (key, season, episode) IN (VALUES `+values+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var target TrackTarget
+			var raw string
+			if err = rows.Scan(&target.Key, &target.Season, &target.Episode, &raw); err != nil {
+				break
+			}
+			if info, ok := decodeVaultMedia(raw); ok {
+				out[target] = info
+			}
+		}
+		closeErr := rows.Close()
+		if err := errors.Join(err, rows.Err(), closeErr); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 func (v *library) SetTracks(ctx context.Context, key Key, season, episode int, info core.MediaInfo) error {
 	if key == "" || info.Estimated || info.Video() == nil {
 		return nil
@@ -1697,12 +1845,19 @@ func (v *library) update(ctx context.Context, k Key, set string, a ...any) error
 	}
 	return e
 }
+
+// MarkHealth stores health that is not a scoped article check (playback
+// outcomes, failover, debrid checks). It leaves a Dead seen on the current
+// providers alone, proved by a check or seen mid-play; only a genuine
+// healthy read (MarkHealthyRead) or a later check replaces one.
 func (v *library) MarkHealth(ctx context.Context, k Key, h Health) error {
-	if err := v.update(ctx, k, "health=?,health_at=?", h, v.Now().Unix()); err != nil {
-		return err
-	}
-	v.healthChanged(ctx, k, h)
-	return nil
+	_, err := v.markHealthStored(ctx, k, h)
+	return err
+}
+
+// markHealthStored is MarkHealth, reporting whether the row was written.
+func (v *library) markHealthStored(ctx context.Context, k Key, h Health) (bool, error) {
+	return v.markUnscoped(ctx, k, h, stickyDead, v.stickyArgs()...)
 }
 
 func (v *library) MarkHealthIfUnchanged(ctx context.Context, observed Entry, h Health) (bool, error) {

@@ -1,6 +1,8 @@
 package usenet
 
 import (
+	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"time"
@@ -11,9 +13,10 @@ import (
 // The mutex prevents a read from overwriting a concurrent cancellation deadline.
 type idleReadConn struct {
 	net.Conn
-	mu       sync.Mutex
-	idle     time.Duration
-	deadline time.Time
+	mu               sync.Mutex
+	idle             time.Duration
+	deadline         time.Time
+	responseDeadline time.Time
 }
 
 func (c *idleReadConn) SetDeadline(t time.Time) error {
@@ -22,10 +25,24 @@ func (c *idleReadConn) SetDeadline(t time.Time) error {
 	c.deadline = t
 	return c.Conn.SetDeadline(t)
 }
+
+var errBodyResponseTimeout = errors.New("nntp: BODY status response timed out")
+
+func (c *idleReadConn) setResponseDeadline(deadline time.Time) {
+	c.mu.Lock()
+	c.responseDeadline = deadline
+	c.mu.Unlock()
+}
+
 func (c *idleReadConn) Read(p []byte) (int, error) {
 	c.mu.Lock()
 	deadline := time.Now().Add(c.idle)
-	if !c.deadline.IsZero() && c.deadline.Before(deadline) {
+	response := !c.responseDeadline.IsZero()
+	if response {
+		deadline = c.responseDeadline
+	}
+	if !c.deadline.IsZero() && !deadline.Before(c.deadline) {
+		response = false
 		deadline = c.deadline
 	}
 	err := c.Conn.SetReadDeadline(deadline)
@@ -33,5 +50,9 @@ func (c *idleReadConn) Read(p []byte) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return c.Conn.Read(p)
+	n, err := c.Conn.Read(p)
+	if response && !time.Now().Before(deadline) && isTimeoutError(err) {
+		err = fmt.Errorf("%w: %w", errBodyResponseTimeout, err)
+	}
+	return n, err
 }

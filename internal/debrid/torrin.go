@@ -54,6 +54,12 @@ func (p *torrin) do(ctx context.Context, r apiRequest, out any) (_ int, retErr e
 		if status < 200 || status >= 300 {
 			message := torrinErrorMessage(body)
 			logProviderResponse(ctx, p.key, status, "", message)
+			if status == http.StatusConflict && message == "job not complete" && endpointClass(r) == "add" {
+				// Reads as a job for the torrent already existing: for Play
+				// still "not cached", but not proof for Keep that nothing was
+				// added.
+				keepAddMayHoldItem(ctx)
+			}
 			return status, torrinStatusError(status, message)
 		}
 		if out != nil {
@@ -258,13 +264,24 @@ func (p *torrin) submit(ctx context.Context, req AcquireRequest) (torrinJob, boo
 	if !req.CachedOnly && len(req.torrentData) > 0 {
 		r = torrentUpload(torrinUploadPath, "torrent", req.torrentData)
 	}
-	status, err := p.do(ctx, r, &job)
+	att := req.claims.beginExtra()
+	status, err := p.do(att.bind(ctx), r, &job)
 	if err == nil && torrinJobPath(job.ID) == "" {
+		att.ack(claimAnswer{}) // names no job: unclear
 		return job, false, ErrTransient
 	}
 	// Magnet submission uses 202 only for a new job. A 200 can reuse an
 	// existing job, as can a 202 from the separate private-seed upload path.
-	return job, r.path == torrinJobsPath && status == http.StatusAccepted, err
+	created := r.path == torrinJobsPath && status == http.StatusAccepted
+	switch {
+	case err != nil:
+		att.fail(err)
+	case created:
+		att.ack(claimAnswer{itemID: job.ID, itemKind: itemTorrent, origin: originCreated, proof: proofStrong})
+	default:
+		att.ack(claimAnswer{itemID: job.ID, itemKind: itemTorrent, origin: originUnknown, proof: proofNone})
+	}
+	return job, created, err
 }
 
 func (p *torrin) Acquire(ctx context.Context, req AcquireRequest) (*Acquired, error) {

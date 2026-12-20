@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/clusterbus"
@@ -94,6 +96,9 @@ func (s *Service) SetCluster(node clusterbus.Node) {
 	if node != nil && s.opts.InstallID == "" {
 		// Without an installation id the stale sweep keys on the node.
 		s.claims.markStale("", node.NodeID(), s.claimsStart)
+	}
+	if node != nil {
+		s.startClaimCleanup(node.NodeID())
 	}
 	old.Close()
 	for _, u := range unsubs {
@@ -558,9 +563,10 @@ func (s *Service) reclaimAdd(ctx context.Context, e *entry, hash, stale string) 
 		e.config().ID, hash, stale); err != nil {
 		s.log.Debug("debrid: forget stale torrent", "err", err)
 	}
-	if clusterGuard(ctx).reconciling() {
-		// This request already owns reconciliation. Recheck the hash
-		// under the same claim after discarding the stale ID.
+	if g := clusterGuard(ctx); g.reconciling() || g != nil && g.handedBack {
+		// This request already owns reconciliation, or the claim it took
+		// over to reconcile was handed back to it. Recheck the hash under
+		// the same claim after discarding the stale ID.
 		return "", func() {}, nil
 	}
 	id, release, err := s.claimAdd(ctx, e, hash)
@@ -803,6 +809,11 @@ type keepGuard struct {
 	now                   func() time.Time
 	provision             bool
 	fresh, settled        bool
+	handedBack            bool // a claim taken over to reconcile was handed back (unreconcile): this request holds it
+	log                   *slog.Logger
+	// sentAt is the claimed_at (Unix seconds) the send recorded, 0 before
+	// it left; it names this send when a deferred delete settles it.
+	sentAt atomic.Int64
 }
 
 func clusterGuard(ctx context.Context) *keepGuard {
@@ -858,11 +869,48 @@ func (s *Service) claimReuse(ctx context.Context, e *entry, hash string) (func()
 }
 
 func guardDispatch(ctx context.Context) error {
+	// An admitted Keep add takes its ticket's one add slot before any claim
+	// write: a second add, or a context that is no longer the admitted
+	// add's, is refused and the first send's evidence stays as it is.
+	t := keepTicketOf(ctx)
+	if t != nil {
+		if err := t.claimAdd(ctx); err != nil {
+			return err
+		}
+	}
 	g := clusterGuard(ctx)
-	if g.reconciling() {
+	if g.reconciling() && !g.unreconcile(ctx) {
+		if t != nil {
+			t.releaseAdd()
+		}
 		return errKeepUnconfirmed
 	}
+	if t != nil && g != nil && !strings.HasPrefix(g.token, "keep/") {
+		// In a cluster an admitted add leaves only under its own add claim
+		// (a remembered id, a plugin's included): never with none.
+		t.releaseAdd()
+		return t.deny(errKeepNoClaim)
+	}
+	if t != nil {
+		// The checks first, so Authorize is not spent on an add that cannot
+		// leave; Authorize before the sent claim, so no claim says sent
+		// while the caller decides. The sent claim's write is conditional
+		// on this node's own claim, so it is also the last database
+		// ownership check: keepLastCheck after it reads memory only, and
+		// beginDispatch is the commit.
+		if err := t.localChecks(ctx); err != nil {
+			t.releaseAdd()
+			return err
+		}
+		if err := t.authorizeAdd(ctx, t.dispatch(ctx)); err != nil {
+			return err
+		}
+	}
 	if err := guardClaim(ctx, g); err != nil {
+		return err
+	}
+	if err := keepLastCheck(ctx); err != nil {
+		g.withdrawSend(ctx)
 		return err
 	}
 	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
@@ -871,25 +919,59 @@ func guardDispatch(ctx context.Context) error {
 			return err
 		}
 	}
+	keepDispatched(ctx)
 	return nil
 }
 
+// withdrawSend undoes a sent claim whose add never left. A request that
+// took the claim over meanwhile (to reconcile it, or that already released
+// it as sent/keep/pending) holds the same claim time: it gets the claim
+// back as an ordinary one, or the pending mark is cleared, so nothing holds
+// the hash as if it had been sent.
 func (g *keepGuard) withdrawSend(ctx context.Context) {
 	if g == nil || !strings.HasPrefix(g.token, "keep/") {
 		return
 	}
-	_, _ = g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by=? WHERE provider_id=? AND info_hash=? AND claimed_by=?`, g.token, g.provider, g.hash, "sent/"+g.token)
+	// The request's context may be cancelled already (a Play on this node
+	// took the hash from Keep); the withdrawal must still happen.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET
+ claimed_by = CASE WHEN claimed_by=? THEN ? WHEN claimed_by LIKE 'reconcile/%' THEN substr(claimed_by, 11) ELSE '' END,
+ claimed_at = CASE WHEN claimed_by=? THEN claimed_at WHEN claimed_by LIKE 'reconcile/%' THEN ? ELSE 0 END
+WHERE provider_id=? AND info_hash=? AND (claimed_by=? OR (claimed_at=? AND (claimed_by LIKE 'reconcile/%' OR claimed_by='sent/keep/pending')))`,
+		"sent/"+g.token, g.token, "sent/"+g.token, g.clock().Unix(), g.provider, g.hash, "sent/"+g.token, g.sentAt.Load())
+	if err != nil && g.log != nil {
+		g.log.Debug("debrid: withdraw unsent Keep add claim", "err", err)
+	}
+}
+
+// unreconcile reports whether the send this request took over to reconcile
+// was withdrawn before it left (withdrawSend handed the claim back as an
+// ordinary one); if so the request goes on as that ordinary claim.
+func (g *keepGuard) unreconcile(ctx context.Context) bool {
+	plain := strings.TrimPrefix(g.token, "reconcile/")
+	var one int
+	if g.db.QueryRowContext(ctx, `SELECT 1 FROM debrid_torrents WHERE provider_id=? AND info_hash=? AND claimed_by=?`, g.provider, g.hash, plain).Scan(&one) != nil {
+		return false
+	}
+	g.token, g.handedBack = plain, true
+	return true
+}
+
+func (g *keepGuard) clock() time.Time {
+	if g.now != nil {
+		return g.now()
+	}
+	return time.Now()
 }
 
 func guardClaim(ctx context.Context, g *keepGuard) error {
 	if g == nil || !strings.HasPrefix(g.token, "keep/") {
 		return nil
 	}
-	now := time.Now
-	if g.now != nil {
-		now = g.now
-	}
-	res, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by=?, claimed_at=? WHERE provider_id=? AND info_hash=? AND claimed_by=? AND (torrent_id='' OR ?=1)`, "sent/"+g.token, now().Unix(), g.provider, g.hash, g.token, boolInt(g.provision))
+	at := g.clock().Unix()
+	res, err := g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by=?, claimed_at=? WHERE provider_id=? AND info_hash=? AND claimed_by=? AND (torrent_id='' OR ?=1)`, "sent/"+g.token, at, g.provider, g.hash, g.token, boolInt(g.provision))
 	if err != nil {
 		return err
 	}
@@ -900,5 +982,26 @@ func guardClaim(ctx context.Context, g *keepGuard) error {
 	if n != 1 {
 		return core.ErrBudgetExhausted
 	}
+	g.sentAt.Store(at)
 	return nil
+}
+
+// settleDeleted settles this node's Keep send once a deferred delete of
+// the item it may have made succeeded: nothing is left to reconcile. Only
+// the evidence of this send is cleared, here or in the shared row (sent,
+// or left pending at release), never another node's reconciliation.
+func settleDeleted(ctx context.Context) {
+	if o, _ := ctx.Value(hashOwnerKey{}).(*hashOwner); o != nil {
+		o.p.mu.Lock()
+		if at, ok := o.p.keepSends[o.hash]; ok && o.sent && at.Equal(o.sentAt) {
+			delete(o.p.keepSends, o.hash)
+		}
+		o.p.mu.Unlock()
+	}
+	if g := clusterGuard(ctx); g != nil && g.db != nil {
+		if at := g.sentAt.Load(); at != 0 {
+			_, _ = g.db.ExecContext(ctx, `UPDATE debrid_torrents SET claimed_by='', claimed_at=0 WHERE provider_id=? AND info_hash=? AND claimed_by IN (?,?) AND claimed_at=?`,
+				g.provider, g.hash, "sent/"+g.token, "sent/keep/pending", at)
+		}
+	}
 }

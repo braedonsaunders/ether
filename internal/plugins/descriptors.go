@@ -208,8 +208,8 @@ func (m *Manager) syncDescriptors(ctx context.Context, r Record) {
 	}
 	if m.deps.Tools != nil {
 		var ts []tools.Tool
-		if r.Enabled && r.Manifest.Ether != nil {
-			for _, tl := range r.Manifest.Ether.Contributes.Tools {
+		if r.Enabled {
+			for _, tl := range r.Manifest.EffectiveEther().Contributes.Tools {
 				ts = append(ts, m.pluginTool(r, tl))
 			}
 		}

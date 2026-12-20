@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
 func (s *Service) hasPlaybackPin(key core.RatingKey) bool {
@@ -58,13 +59,34 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 			releases = append(releases, t)
 		}
 	}
-	for _, t := range s.filterReleaseDiscovery(ctx, releases, input) {
+	publishedRead := core.PublishedAvailability(ctx) || frontend.CalendarArtwork(ctx)
+	var published map[core.RatingKey]core.PublishedDiscoveryEvidence
+	if reader, ok := s.d.Catalog.(publishedEvidenceReader); ok && s.hasGateTable && publishedRead {
+		var releaseKeys []core.RatingKey
+		for _, t := range releases {
+			if input.needsEvidence(t) && !input.upcomingMovie(t) {
+				releaseKeys = append(releaseKeys, t.Key)
+			}
+		}
+		if len(keys)+len(releaseKeys) > 0 {
+			if f, err := s.pagingFilterFor(ctx, core.Filter{Type: core.TypeShow}, input); err == nil {
+				if evidence, err := s.readPublishedEvidence(ctx, reader, keys, releaseKeys, f); err == nil {
+					published = evidence
+				}
+			}
+		}
+	}
+	for _, t := range s.filterReleaseDiscovery(ctx, releases, input, published) {
 		allowed[t.Key] = true
 	}
-	if c, ok := s.d.Catalog.(interface {
+	if published != nil {
+		for _, show := range shows {
+			allowed[show.Key] = !show.Adult && show.IsReleased(input.now) && published[show.Key].Admitted
+		}
+	} else if c, ok := s.d.Catalog.(interface {
 		PublishedDiscoveryShows(context.Context, []core.RatingKey, core.Filter) (map[core.RatingKey]bool, error)
-	}); len(shows) > 0 && ok && (noTVFeed || s.hasGateTable && core.PublishedAvailability(ctx)) {
-		filter, err := s.PagingFilter(ctx, core.Filter{Type: core.TypeShow})
+	}); len(shows) > 0 && ok && (noTVFeed || s.hasGateTable && publishedRead) {
+		filter, err := s.pagingFilterFor(ctx, core.Filter{Type: core.TypeShow}, input)
 		if err == nil {
 			visible, _ := c.PublishedDiscoveryShows(ctx, keys, filter)
 			for _, show := range shows {
@@ -160,7 +182,7 @@ func (s *Service) filterDiscovery(ctx context.Context, items []core.Title, input
 				}
 			}
 		} else {
-			for _, ep := range s.filterReleaseDiscovery(ctx, episodes, input) {
+			for _, ep := range s.filterReleaseDiscovery(ctx, episodes, input, nil) {
 				allowed[parents[ep.Key]] = true
 			}
 		}

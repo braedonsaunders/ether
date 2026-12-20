@@ -116,7 +116,8 @@ type Release struct {
 	// RememberedVersion marks a playback pick made by a saved viewer choice.
 	RememberedVersion bool `json:"-"`
 	// RuntimeRejection is set on the resolver’s title-scoped rejection record.
-	RuntimeRejection string `json:"runtimeRejection,omitempty"`
+	RuntimeRejection         string        `json:"runtimeRejection,omitempty"`
+	RuntimeRejectionDuration time.Duration `json:"runtimeRejectionDuration,omitempty"`
 	// LocalEpisode is the requested coordinate on a native local release,
 	// which can cover several episodes under one file ID.
 	LocalEpisode EpisodeNumber `json:"-"`
@@ -135,6 +136,7 @@ type Release struct {
 	Fallbacks        []Release   `json:"-"`                    // alternate indexer copies merged during multi-indexer search
 	ID               string      `json:"id"`                   // stable: sha1(indexer + guid)
 	GUID             string      `json:"guid"`                 // indexer guid
+	GUIDAttr         string      `json:"guidAttr,omitempty"`   // plain refetch id vetted by the indexer client: the newznab guid attribute, else a bare <guid> (often a details link); never a link or a configured secret; read by search history only
 	Indexer          string      `json:"indexer"`              // indexer name
 	Name             string      `json:"name"`                 // release name
 	NZBURL           string      `json:"nzbUrl"`
@@ -625,10 +627,11 @@ func (r Release) ProbeContentKeys() []string {
 // Resolution is the resolver's answer for a title and client: the winning
 // release, already health-checked, plus fallbacks for mid-stream failover.
 type Resolution struct {
-	Screen              ScreenSize          `json:"screen,omitzero"`
-	AutoSelectionReason AutoSelectionReason `json:"autoSelectionReason,omitempty"`
-	SelectionDetail     string              `json:"-"`
-	ProfileIdentity     string              `json:"-"`
+	// AllowScreenEncodeLimit applies only to a video encode already required.
+	AllowScreenEncodeLimit bool                `json:"-"`
+	AutoSelectionReason    AutoSelectionReason `json:"autoSelectionReason,omitempty"`
+	SelectionDetail        string              `json:"-"`
+	ProfileIdentity        string              `json:"-"`
 	// VersionSelector is the configured slot that this concrete release fulfilled.
 	VersionSelector string `json:"versionSelector,omitempty"`
 	// AudioFallbackVersion is the cold language slot admitted with an Auto release.
@@ -641,8 +644,8 @@ type Resolution struct {
 	Release         Release   `json:"release"`
 	NZB             []byte    `json:"-"`
 	Alternates      []Release `json:"alternates"` // next candidates, best first
-	// VideoCopyAlternates identifies the alternatives that can copy video
-	// under the current Auto policy. Nil means ordinary fallback ordering.
+	// VideoCopyAlternates records video-copy eligibility for the selected
+	// release and its alternates. Nil means ordinary fallback ordering.
 	VideoCopyAlternates map[string]bool `json:"-"`
 	// VerifiedAlternates carries the payloads of checked alternates. Treat it as read-only.
 	VerifiedAlternates map[string][]byte `json:"-"`
@@ -660,6 +663,8 @@ type Resolution struct {
 	// Usenet payload before the full health verdict when selection is settled
 	// or its ranked health check was inconclusive.
 	DeferredPlaybackHealth bool `json:"-"`
+	// UnverifiedPlaybackFallback identifies a lead used after ranked health checks timed out.
+	UnverifiedPlaybackFallback bool `json:"-"`
 	// CacheTier is the cache tier the decision gave the chosen copy: 2 =
 	// complete in the segment cache, 1 = the last-played copy, partly cached,
 	// 0 = neither.
@@ -964,6 +969,13 @@ func normalizedReleaseIdentity(name string) string {
 	return b.String()
 }
 
+// PlayingCopy is the source evidence from a local playback session.
+type PlayingCopy struct {
+	Resolution Resolution
+	Media      MediaInfo
+	LastPlayed time.Time
+}
+
 // ReleaseCacheState describes the indexed local segments for one release.
 type ReleaseCacheState struct {
 	Bytes, Size int64
@@ -977,4 +989,12 @@ type ReleaseCacheState struct {
 // cannot prove this file is all there; such a copy is treated as partial.
 func CacheComplete(bytes, size int64) bool {
 	return size > 0 && bytes >= size && bytes-size <= size/100
+}
+
+// XtreamVODIndexerID identifies the built-in IPTV video-on-demand indexer.
+const XtreamVODIndexerID = "Xtream"
+
+// IsIPTVVOD identifies an Xtream VOD release among direct HTTP links.
+func (r Release) IsIPTVVOD() bool {
+	return r.Protocol == ProtocolHTTP && r.IndexerID == XtreamVODIndexerID
 }

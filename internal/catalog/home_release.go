@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -116,43 +117,32 @@ func (c *Catalog) hydrateHomeRelease(ctx context.Context, items []core.Title) er
 		items[i].HomeReleased = time.Time{}
 		items[i].HomeReleaseFallbackAdmitted = false
 	}
-	// Bound SQLite parameters independently of the caller's page size. A title
-	// can appear in several shelves; hydrate every occurrence from one row.
-	const batchSize = 200
-	for start := 0; start < len(keys); start += batchSize {
-		args := keys[start:min(start+batchSize, len(keys))]
-		err := func() error {
-			rows, err := c.db.QueryContext(ctx, `SELECT t.key,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0),t.released_ts,t.year FROM catalog_titles t LEFT JOIN catalog_home_release h ON t.key=h.key WHERE t.key IN (`+placeholders(len(args))+`)`, args...)
-			if err != nil {
-				return err
-			}
-			defer rows.Close()
-			for rows.Next() {
-				var key, ts, released int64
-				var checked, admitted, year int
-				if err := rows.Scan(&key, &checked, &ts, &admitted, &released, &year); err != nil {
-					return err
-				}
-				for _, i := range idx[core.RatingKey(key)] {
-					items[i].Released = time.Time{}
-					if released != 0 {
-						items[i].Released = time.Unix(released, 0).UTC()
-					}
-					items[i].Year = year
-					items[i].HomeReleaseChecked = checked != 0
-					items[i].HomeReleaseFallbackAdmitted = admitted != 0
-					if ts != 0 {
-						items[i].HomeReleased = time.Unix(ts, 0).UTC()
-					}
-				}
-			}
-			return rows.Err()
-		}()
-		if err != nil {
+	ph, args := c.hydrationKeys(keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT t.key,COALESCE(h.checked,0),COALESCE(h.earliest_ts,0),COALESCE(h.fallback_admitted,0),t.released_ts,t.year FROM catalog_titles t LEFT JOIN catalog_home_release h ON t.key=h.key WHERE t.key IN (`+ph+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key, ts, released int64
+		var checked, admitted, year int
+		if err := rows.Scan(&key, &checked, &ts, &admitted, &released, &year); err != nil {
 			return err
 		}
+		for _, i := range idx[core.RatingKey(key)] {
+			items[i].Released = time.Time{}
+			if released != 0 {
+				items[i].Released = time.Unix(released, 0).UTC()
+			}
+			items[i].Year = year
+			items[i].HomeReleaseChecked = checked != 0
+			items[i].HomeReleaseFallbackAdmitted = admitted != 0
+			if ts != 0 {
+				items[i].HomeReleased = time.Unix(ts, 0).UTC()
+			}
+		}
 	}
-	return nil
+	return rows.Err()
 }
 
 func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb.ReleaseDates, now int64) error {
@@ -230,56 +220,51 @@ func saveHomeReleases(ctx context.Context, tx *sql.Tx, t core.Title, dates *tmdb
 // TheatricalOnlyMovies requires positive cinema evidence and no dated home release.
 func (c *Catalog) TheatricalOnlyMovies(ctx context.Context, keys []core.RatingKey) map[core.RatingKey]bool {
 	out := map[core.RatingKey]bool{}
-	for batch := range store.Chunks(keys, 500) {
-		args := make([]any, 0, len(batch))
-		for _, key := range batch {
-			args = append(args, key)
+	if len(keys) == 0 {
+		return out
+	}
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_home_release
+		WHERE checked=1 AND theatrical=1 AND earliest_ts=0 AND `+filter, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key core.RatingKey
+		if err := rows.Scan(&key); err == nil {
+			out[key] = true
 		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key FROM catalog_home_release
- WHERE checked=1 AND theatrical=1 AND earliest_ts=0 AND key IN (`+placeholders(len(args))+`)`, args...)
-		if err != nil {
-			return out
-		}
-		for rows.Next() {
-			var key core.RatingKey
-			if err := rows.Scan(&key); err == nil {
-				out[key] = true
-			}
-		}
-		rows.Close()
 	}
 	return out
 }
 
 func (c *Catalog) HomeReleases(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]time.Time, error) {
 	out := map[core.RatingKey]time.Time{}
-	for start := 0; start < len(keys); start += 500 {
-		batch := keys[start:min(start+500, len(keys))]
-		args := make([]any, len(batch))
-		for i, k := range batch {
-			args[i] = int64(k)
-		}
-		rows, err := c.db.QueryContext(ctx, `SELECT key,earliest_ts FROM catalog_home_release WHERE checked=1 AND key IN (`+placeholders(len(batch))+`)`, args...)
-		if err != nil {
+	if len(keys) == 0 {
+		return out, nil
+	}
+	filter, args := c.keyMembership("key", false, keys)
+	rows, err := store.QueryRead(ctx, c.metadataReader(ctx), `SELECT key,earliest_ts FROM catalog_home_release WHERE checked=1 AND `+filter, args...)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var key, ts int64
+		if err = rows.Scan(&key, &ts); err != nil {
+			rows.Close()
 			return nil, err
 		}
-		for rows.Next() {
-			var key, ts int64
-			if err = rows.Scan(&key, &ts); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if ts != 0 {
-				out[core.RatingKey(key)] = time.Unix(ts, 0).UTC()
-			} else {
-				out[core.RatingKey(key)] = time.Time{}
-			}
+		if ts != 0 {
+			out[core.RatingKey(key)] = time.Unix(ts, 0).UTC()
+		} else {
+			out[core.RatingKey(key)] = time.Time{}
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -302,9 +287,7 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 		}
 		id := t.Key.TMDB()
 		key := movieRefreshKey(id)
-		if !c.refreshMissed(key) && c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
-			return c.fetchMovieDetails(ctx, id)
-		}) == nil {
+		if !c.refreshMissed(key) && c.hydrateSearchMovieDetails(ctx, key, id) == nil {
 			if st, err := c.loadByKey(ctx, t.Key); err == nil {
 				score := t.SearchScore
 				*t = st.t
@@ -312,6 +295,50 @@ func (c *Catalog) checkExactSearchMovieHomeRelease(ctx context.Context, q search
 			}
 		}
 		return
+	}
+}
+
+// hydrateSearchMovieDetails refreshes one movie for the exact-search release
+// check. A read wait budget is an allowance for TMDB, so it bounds only the
+// provider response. Once TMDB has answered, the check waits for the title's
+// own commit like any detail refresh: the release gate reads the stored
+// dates, and a slow local commit must not hide a released movie.
+func (c *Catalog) hydrateSearchMovieDetails(ctx context.Context, key string, id int64) error {
+	budget, ok := ctx.Value(waitBudgetKey{}).(*waitBudget)
+	if !ok {
+		return c.hydrate(ctx, key, searchRemoteWait, func(ctx context.Context) error {
+			return c.fetchMovieDetails(ctx, id)
+		})
+	}
+	allowance := min(searchRemoteWait, time.Duration(budget.remaining.Load()))
+	if allowance <= 0 {
+		return errHydrating
+	}
+	start := time.Now()
+	answered := make(chan struct{})
+	var once sync.Once
+	done := make(chan error, 1)
+	go func() {
+		// A joined refresh started elsewhere never reports its TMDB answer;
+		// the allowance below then bounds the whole wait.
+		// Reads nested in the refresh keep the caller's provider allowance.
+		done <- c.hydrate(WithReadWaitBudget(ctx, searchRemoteWait), key, searchRemoteWait, func(ctx context.Context) error {
+			ctx = context.WithValue(ctx, waitBudgetKey{}, budget)
+			return c.fetchMovieDetailsThen(ctx, id, func() { once.Do(func() { close(answered) }) })
+		})
+	}()
+	timer := time.NewTimer(allowance)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		budget.remaining.Add(-int64(time.Since(start)))
+		return err
+	case <-answered:
+		budget.remaining.Add(-int64(time.Since(start)))
+		return <-done
+	case <-timer.C:
+		budget.remaining.Add(-int64(allowance))
+		return errHydrating
 	}
 }
 

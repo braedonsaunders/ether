@@ -315,3 +315,92 @@ func (s *Service) ownedChildrenMayScope(ctx context.Context, v *core.User) bool 
 	}
 	return false
 }
+
+// ownedEpisodeSources resolves library precedence for the requested shows.
+// A show present in a published catalogue library uses its catalogue order.
+// A show admitted only through an owned source uses that source's episodes.
+func (s *Service) ownedEpisodeSources(ctx context.Context, v *core.Viewer, shows []core.RatingKey) (map[string][]core.RatingKey, error) {
+	if s.d.PluginLibraries == nil || v == nil || len(shows) == 0 {
+		return nil, nil
+	}
+	var scoped []string
+	if scope, ok := core.LibraryVisibilityScope(ctx); ok {
+		scoped = scope.CatalogueSources
+	}
+	if len(scoped) == 0 && !s.ownedChildrenMayScope(ctx, v) {
+		return nil, nil
+	}
+	membership, ok := s.d.PluginLibraries.(interface {
+		MembersOf(context.Context, core.Library, []core.RatingKey) (map[core.RatingKey]bool, error)
+	})
+	if !ok {
+		return nil, core.ErrUnsupported
+	}
+	unowned := make(map[core.RatingKey]bool)
+	bySource := make(map[string][]core.RatingKey)
+	libraries, err := s.readFilterLibraries(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	for _, lib := range libraries {
+		if mt := filterMediaType(lib); mt != core.TypeShow && mt != "" {
+			continue
+		}
+		var source string
+		switch {
+		case lib.ArrBacked():
+			source = lib.Sources[0]
+		case lib.FolderOnly():
+			source = core.LocalCatalogueSource(lib.ID)
+		}
+		if len(scoped) > 0 && (source == "" || !slices.Contains(scoped, source)) {
+			continue
+		}
+		members, err := membership.MembersOf(ctx, lib, shows)
+		if err != nil {
+			return nil, err
+		}
+		for key, allowed := range members {
+			if !allowed {
+				continue
+			}
+			if source == "" {
+				unowned[key] = true
+			} else {
+				bySource[source] = append(bySource[source], key)
+			}
+		}
+	}
+	for source, keys := range bySource {
+		bySource[source] = slices.DeleteFunc(keys, func(key core.RatingKey) bool { return unowned[key] })
+	}
+	return bySource, nil
+}
+
+// OwnedEpisodesPage applies the same library precedence as OwnedChildren to
+// each of the candidate shows before loading the owned episode sets.
+func (s *Service) OwnedEpisodesPage(ctx context.Context, v *core.Viewer, shows []core.RatingKey) (map[core.RatingKey][]core.Title, error) {
+	if s.d.OwnedEpisodesPage == nil {
+		return nil, nil
+	}
+	bySource, err := s.ownedEpisodeSources(ctx, v, shows)
+	if err != nil || len(bySource) == 0 {
+		return nil, err
+	}
+	pages, err := s.d.OwnedEpisodesPage(ctx, bySource)
+	if err != nil || s.d.StepAside == nil || len(pages) == 0 {
+		return pages, err
+	}
+	var items []core.Title
+	for _, page := range pages {
+		items = append(items, page...)
+	}
+	allowed := make(map[core.RatingKey]bool, len(items))
+	for _, item := range s.d.StepAside.FilterAvailable(core.WithCatalogViewer(ctx, v), items) {
+		allowed[item.Key] = true
+	}
+	for show, page := range pages {
+		pages[show] = slices.DeleteFunc(page, func(item core.Title) bool { return !allowed[item.Key] })
+	}
+	return pages, nil
+}

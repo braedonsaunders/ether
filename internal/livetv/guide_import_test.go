@@ -125,7 +125,7 @@ func TestUnchangedGuideReimportWritesNothing(t *testing.T) {
 	epoch := func() int64 {
 		t.Helper()
 		var g int64
-		if err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_epoch WHERE id=1`).Scan(&g); err != nil {
+		if err := db.QueryRowContext(ctx, `SELECT generation FROM viewer_policy_generation WHERE id=1`).Scan(&g); err != nil {
 			t.Fatal(err)
 		}
 		return g

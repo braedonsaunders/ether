@@ -14,6 +14,10 @@ func WritePartialHome(w http.ResponseWriter, r *http.Request, body []byte) {
 	if wantsJSON(r) {
 		format = model.JSON
 	}
+	writePartialHomeFormat(w, r, body, format)
+}
+
+func writePartialHomeFormat(w http.ResponseWriter, r *http.Request, body []byte, format model.Format) {
 	if len(body) == 0 {
 		mc := &model.MediaContainer{}
 		switch r.URL.Path {

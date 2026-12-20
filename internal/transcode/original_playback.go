@@ -35,6 +35,9 @@ func OriginalPlaybackBudgetRejection(info core.MediaInfo, caps core.ClientCaps, 
 		if h := caps.VideoMaxHeights[v.Codec]; h > 0 && v.Height > h {
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds %dp %s decoder limit", v.Height, h, v.Codec))
 		}
+		if _, sourceVideoKbps := sourceRates(info, v); caps.VideoMaxBitrates[v.Codec] > 0 && sourceVideoKbps > caps.VideoMaxBitrates[v.Codec] && !caps.OwnerPlayback.Bitrate {
+			reasons = append(reasons, fmt.Sprintf("%d kbps exceeds %d kbps %s decoder limit", sourceVideoKbps, caps.VideoMaxBitrates[v.Codec], v.Codec))
+		}
 		if caps.MaxHeightSource == "App compatibility override" && caps.MaxHeight > 0 && v.Height > caps.MaxHeight {
 			reasons = append(reasons, fmt.Sprintf("%dp exceeds %dp app compatibility limit", v.Height, caps.MaxHeight))
 		} else if height := minPositive(caps.QualityRuleMaxHeight, caps.MaxHeight); height > 0 &&

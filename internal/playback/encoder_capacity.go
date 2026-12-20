@@ -203,7 +203,7 @@ func (m *Manager) preferVideoCopy(ctx context.Context, s *session, profile core.
 	fallback := func(size int64) core.MediaInfo { return core.MediaInfo{Size: size, Estimated: true} }
 	g, _, err := m.raceGenerations(ctx, s, tried, candidates, fallback, failoverRaceWidth, verify, nil, false, nil)
 	if g == nil {
-		if alternativeCheckInterrupted(err) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		if ctx.Err() != nil {
 			m.log.Debug("alternative checks did not finish before playback", "session", s.id, "candidates", len(candidates))
 			if canUseEncoder && !info.Estimated && primary.res.SelectionDetail == "" {
 				kept := *primary.res

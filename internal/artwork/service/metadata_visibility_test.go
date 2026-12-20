@@ -120,7 +120,7 @@ func TestMetadataVisibilityStatementCeiling(t *testing.T) {
 			}
 			var queries int64
 			for _, stmt := range stats.Statements() {
-				if strings.Contains(stmt.SQL, "SELECT t.key FROM catalog_titles t WHERE") {
+				if strings.Contains(stmt.SQL, "/* published discovery shows */") {
 					queries += stmt.Count
 				}
 			}

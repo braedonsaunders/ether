@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -291,14 +292,14 @@ func TestLikesUseAtomicExperienceMutation(t *testing.T) {
 
 func TestOnlyPresentedRowsReportImpressions(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 1}
-	var handles []string
+	var mu sync.Mutex
+	var impressions []frontend.RowInteraction
 	exp := frontendtest.Experience{RowsFunc: func(context.Context, frontend.RowRequest) ([]frontend.Row, error) {
 		return []frontend.Row{{Purpose: frontend.RowNextUp, Handle: "first", Items: []frontend.Title{{Key: 1, Type: "movie"}}}, {Purpose: frontend.RowNextUp, Handle: "second", Items: []frontend.Title{{Key: 2, Type: "movie"}}}}, nil
 	}, ReportRowInteractionFunc: func(_ context.Context, r frontend.RowInteraction) error {
-		if r.Viewer != viewer || r.Protocol != "jellyfin" || r.Kind != frontend.RowImpression {
-			t.Fatal(r)
-		}
-		handles = append(handles, r.Handle)
+		mu.Lock()
+		defer mu.Unlock()
+		impressions = append(impressions, r)
 		return nil
 	}}
 	ident := frontendtest.Identity{ResolveFunc: func(context.Context, string) (*frontend.Viewer, error) { return viewer, nil }}
@@ -306,12 +307,20 @@ func TestOnlyPresentedRowsReportImpressions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = inst.Close(context.Background()) })
 	w := httptest.NewRecorder()
 	r := httptest.NewRequest("GET", "/Shows/NextUp?StartIndex=1&Limit=1", nil)
 	r.Header.Set("X-Emby-Token", "grant")
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || len(handles) != 1 || handles[0] != "second" {
-		t.Fatal(w.Code, handles)
+	inst.(*instance).flushBackground()
+	mu.Lock()
+	defer mu.Unlock()
+	if w.Code != 200 || len(impressions) != 1 {
+		t.Fatalf("status=%d impressions=%+v", w.Code, impressions)
+	}
+	got := impressions[0]
+	if got.Viewer == nil || got.Viewer.ID != viewer.ID || got.Protocol != "jellyfin" || got.Kind != frontend.RowImpression || got.Handle != "second" {
+		t.Fatalf("unexpected impression: %+v", got)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -43,6 +44,7 @@ type playlistQueueShuffleReader interface {
 }
 
 func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
 	// URI expansion and visibility reads also repeat viewer and show facts.
 	r = r.WithContext(reqmemo.With(r.Context()))
 	ctx := r.Context()
@@ -142,7 +144,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if err != nil {
-			s.log.Debug("play queue uri", "uri", uri, "err", err)
+			s.log.Debug("play queue source could not be read", "notFound", errors.Is(err, frontend.ErrNotFound))
 			if errors.Is(err, frontend.ErrNotAvailable) || errors.Is(err, frontend.ErrUnreleased) {
 				s.writeErr(w, r, err)
 			} else if errors.Is(err, frontend.ErrNotFound) {
@@ -246,6 +248,7 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	var finishCreation func()
 	snap, err := s.queues.CreateWith(pr.User.ID, pr.ClientID, keys, s.now(), func(p *playQueue) {
 		p.SourceURI = uri
 		if len(keys) > 0 && !strings.HasPrefix(uri, "library://") {
@@ -283,12 +286,27 @@ func (s *Server) handlePlayQueueCreate(w http.ResponseWriter, r *http.Request) {
 			p.Selected = rand.IntN(len(p.Items))
 			frontend.ShuffleQueue(p)
 		}
+		if usesSharedSubtitleProbe(pr) && p.Selected >= 0 && p.Selected < len(p.Items) {
+			finishCreation = s.queueProbeWaits.beginCreation(queueProbeKey{pr.User.ID, pr.ClientID, p.Items[p.Selected].ID})
+		}
 	})
+	if finishCreation != nil {
+		defer finishCreation()
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return
 	}
+	if len(snap.Items) == 0 {
+		s.reportEarlyPlayFailure(r, frontend.ErrNotFound)
+	}
+	renderStarted := time.Now()
 	s.writePlayQueue(w, r, snap, true)
+	if queueType := q.Get("type"); queueType == "audio" || queueType == "music" {
+		s.log.Info("Plex music queue timing", "items", len(snap.Items),
+			"build_ms", renderStarted.Sub(started).Milliseconds(),
+			"render_ms", time.Since(renderStarted).Milliseconds())
+	}
 }
 
 // The queue can carry a stable Part/Media ID or the position from the
@@ -451,7 +469,7 @@ func (s *Server) expandQueueURIAt(ctx context.Context, pr *Request, uri string, 
 			return nil, nil
 		}
 	}
-	keys, err := s.expandURIWith(ctx, pr, uri, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
+	keys, err := s.expandURIWith(ctx, pr, uri, true, func(ctx context.Context, k frontend.RatingKey) ([]frontend.RatingKey, error) {
 		return s.expandKeyForQueue(ctx, pr, k, &start)
 	})
 	if err == nil || errors.Is(err, frontend.ErrNotFound) {
@@ -615,7 +633,7 @@ func (s *Server) handlePlayQueue(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var snap playQueue
-	if r.URL.Query().Get("own") == "1" {
+	if r.Method != http.MethodHead && r.URL.Query().Get("own") == "1" {
 		snap, ok = s.queues.Take(id, u.ID, FromContext(r.Context()).ClientID, s.now())
 	} else {
 		snap, ok = s.queues.Get(id, u.ID)
@@ -872,11 +890,11 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			}
 		}
 	}
-	// Only the selected song can open its album for artwork. Reading queue
-	// rows in bulk stays a stored-only operation.
+	// Use stored artwork for this response. A missing backdrop can refresh
+	// the selected album in the background.
 	if selected := byKey[selItem.Key]; selected != nil && selected.ItemRef.Plugin() == "ether.music" && selected.BackdropPath == "" {
 		if track, ok := selected.MusicTrack(); ok && track.Album.Key != 0 && track.Album.BackdropPath == "" && track.Artist.BackdropPath == "" {
-			albumCtx := frontend.WithColdDetail(ctx, track.Album.Key)
+			albumCtx := frontend.WithColdDetail(frontend.WithLocalResponse(ctx), track.Album.Key)
 			if album, err := s.kindItem(albumCtx, pr, track.Album.Key); err == nil && album.BackdropPath != "" {
 				updated := *selected
 				updated.MediaParents = append([]frontend.TitleParent(nil), selected.MediaParents...)
@@ -985,14 +1003,16 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			page = append(page, *row.t)
 		}
 	}
+	// Keep the resume and scoped track reads pinned through slot rendering.
+	ctx = reqmemo.WithPageSnapshot(ctx)
 	state := s.stateFor(ctx, pr, page)
 	ctx = s.withCachedPlexMeta(ctx, page)
-	if len(rows) > 1 {
-		o := renderOpts{detail: true, media: true}
-		s.preloadUltraBlur(ctx, page)
-		s.preloadShowLanguages(ctx, pr, page, o)
-		s.preloadTrackChoices(ctx, pr, page, o)
-	}
+	ctx = s.host.WithReleaseSummaryPage(ctx, page, now)
+	ctx = s.withHubVersionPage(ctx, pr, page)
+	ctx = s.withOwnerArtworkPage(ctx, page)
+	s.sectionsForTitles(ctx, page)
+	s.preloadUltraBlur(ctx, page)
+	ctx = s.preloadPageStreams(ctx, pr, page, renderOpts{detail: true, media: true})
 	// PlayQueue rows are playback lists, not detail opens: attach an empty
 	// credits snapshot so per-row metadata() calls never hit plexguid_mappings
 	// or plexguid_title_credits one row at a time.
@@ -1011,7 +1031,7 @@ func (s *Server) writePlayQueue(w http.ResponseWriter, r *http.Request, pq playQ
 			*md = *row.extra
 		} else {
 			rowCtx := catalogCtx
-			if s.isExpKindKey(row.t.Key) {
+			if s.isExpKindKey(row.t.Key) && !etherMusicTrack(row.t) {
 				rowCtx = ctx
 			}
 			s.metadataInto(rowCtx, pr, row.t, renderOpts{detail: true, media: true, playbackResponse: true, listRender: len(rows) > 1 && row.it.ID != selItem.ID, state: state, slotPage: slotPage}, md)

@@ -1,4 +1,3 @@
-import { screenLabel } from "../../lib/screen";
 import { configuredUploadBudgetLabel } from "./UploadBudget";
 import { formatBitrate } from "../../lib/format";
 import { Badge, Button, EmptyState, Select, cn, toast } from "@braedonsaunders/appkit-ui";
@@ -23,11 +22,12 @@ import { Segmented } from "../../components/fields";
 import { Kpi, KpiRow } from "../../components/Kpi";
 import { apiFetch, errorMessage } from "../../lib/api";
 import { t, tn } from "../../i18n";
-import { formatNumber } from "../../lib/format";
+import { formatClockTime, formatNumber } from "../../lib/format";
 import {
   channelLabel,
   playbackOriginLabel,
   decisionLabel,
+  isAwaySession,
   isPausedSession,
   isPlayingSession,
   reservationLabel,
@@ -283,9 +283,6 @@ function StreamCard({
           <Fact label={t("Subtitles")}>{s.subtitle || null}</Fact>
           <Fact label={t("Source")}>{playbackOriginLabel(s.origin) || null}</Fact>
           <Fact label={t("App")}>{s.protocol}</Fact>
-          <Fact label={t("Screen")}>
-            {s.screen ? `${s.screen.width}×${s.screen.height}` : null}
-          </Fact>
         </dl>
         <ClusterDetails s={s} />
         {s.release ? (
@@ -323,6 +320,45 @@ function StreamRow({
     connection || (s.decision === "directplay" ? "" : decisionReasonLabel(s.decisionReason));
   const elapsed = s.progress !== null && s.durationMs ? s.progress * s.durationMs : null;
   const displayTitle = title?.title || s.title;
+  if (isAwaySession(s)) {
+    const since = formatClockTime(s.pausedAt ?? s.startedAt);
+    return (
+      <li
+        onClick={(e) => {
+          if (isNestedControl(e.target)) return;
+          onOpen();
+        }}
+        className="flex cursor-pointer items-center gap-3 px-3 py-2.5 text-sm text-fg-muted transition hover:bg-surface-hover/50 sm:px-4"
+      >
+        <button
+          type="button"
+          data-stream-open
+          onClick={onOpen}
+          title={displayTitle}
+          className="min-w-0 truncate text-left font-medium text-fg hover:underline focus-visible:outline-none"
+        >
+          {displayTitle}
+        </button>
+        <span className="min-w-0 flex-1 truncate">
+          {s.user ? `${s.user} · ` : ""}
+          {t("Paused on {device} since {time}", { device: s.device, time: since })}
+        </span>
+        <Button
+          variant="ghost"
+          size="sm"
+          disabled={stopping}
+          onClick={(e) => {
+            e.stopPropagation();
+            onStop();
+          }}
+          aria-label={t("Stop stream for {viewer}", { viewer: s.user })}
+          className="shrink-0"
+        >
+          <Square size={13} /> {t("Stop")}
+        </Button>
+      </li>
+    );
+  }
   const subtitle = activityMediaSubtitle(title);
   return (
     <li
@@ -389,9 +425,6 @@ function StreamRow({
                 .map((v) => ` · ${v}`)}
             </span>
           </p>
-          {s.screen ? (
-            <p className="text-xs text-fg-muted lg:hidden">{screenLabel(s.screen)}</p>
-          ) : null}
           {s.qualityFallback && !connection ? (
             <p className="truncate text-xs text-fg-muted">{qualityFallback(s.qualityFallback)}</p>
           ) : null}
@@ -420,14 +453,6 @@ function StreamRow({
             <div className="flex min-w-0 gap-2">
               <dt className="w-14 shrink-0 text-fg-subtle">{t("Subtitles")}</dt>
               <dd className="min-w-0 flex-1 truncate text-fg">{s.subtitle}</dd>
-            </div>
-          ) : null}
-          {s.screen ? (
-            <div className="flex min-w-0 gap-2">
-              <dt className="w-14 shrink-0 text-fg-subtle">{t("Screen")}</dt>
-              <dd className="min-w-0 flex-1 truncate text-fg">
-                {s.screen.width}×{s.screen.height}
-              </dd>
             </div>
           ) : null}
         </dl>
@@ -585,8 +610,10 @@ export function NowPlaying({
   const [playId, openPlay] = usePlayParam();
   const streams = useLiveSessionProgress(state.data ?? []);
   const filtered = protocol ? streams.filter((stream) => stream.protocol === protocol) : streams;
-  const active = filtered.filter(isPlayingSession);
-  const pausedCount = filtered.filter(isPausedSession).length;
+  const visible = filtered.filter((stream) => !isAwaySession(stream));
+  const away = filtered.filter(isAwaySession);
+  const active = visible.filter(isPlayingSession);
+  const pausedCount = visible.filter(isPausedSession).length;
   const converting = active.filter(isTranscoding).length;
   const throughput = active.reduce((sum, s) => sum + (s.speedBps || 0), 0);
   const activeStream = playId ? (streams.find((s) => streamIdOf(s) === playId) ?? null) : null;
@@ -648,36 +675,53 @@ export function NowPlaying({
       </KpiRow>
       {!state.data ? (
         <LoadingRows rows={2} />
-      ) : filtered.length ? (
-        view === "list" ? (
-          <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
-            {filtered.map((s) => (
-              <StreamRow
-                key={streamIdOf(s)}
-                s={s}
-                stopping={stopping === s.id}
-                onOpen={() => openPlay(streamIdOf(s))}
-                onStop={() => void stop(s.id)}
-              />
-            ))}
-          </ul>
-        ) : (
-          <div className="grid gap-4 xl:grid-cols-2">
-            {filtered.map((s) => (
-              <StreamCard
-                key={streamIdOf(s)}
-                s={s}
-                stopping={stopping === s.id}
-                onOpen={() => openPlay(streamIdOf(s))}
-                onStop={() => void stop(s.id)}
-              />
-            ))}
-          </div>
-        )
-      ) : streams.length ? (
-        <p>{t("No streams match this protocol.")}</p>
       ) : (
-        <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
+        <>
+          {visible.length ? (
+            view === "list" ? (
+              <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+                {visible.map((s) => (
+                  <StreamRow
+                    key={streamIdOf(s)}
+                    s={s}
+                    stopping={stopping === s.id}
+                    onOpen={() => openPlay(streamIdOf(s))}
+                    onStop={() => void stop(s.id)}
+                  />
+                ))}
+              </ul>
+            ) : (
+              <div className="grid gap-4 xl:grid-cols-2">
+                {visible.map((s) => (
+                  <StreamCard
+                    key={streamIdOf(s)}
+                    s={s}
+                    stopping={stopping === s.id}
+                    onOpen={() => openPlay(streamIdOf(s))}
+                    onStop={() => void stop(s.id)}
+                  />
+                ))}
+              </div>
+            )
+          ) : filtered.length === 0 && streams.length ? (
+            <p>{t("No streams match this protocol.")}</p>
+          ) : (
+            <EmptyState icon={<Radio />} title={t("Nothing is playing")} />
+          )}
+          {away.length > 0 ? (
+            <ul className="divide-y divide-border overflow-hidden rounded-xl border border-border bg-surface">
+              {away.map((s) => (
+                <StreamRow
+                  key={streamIdOf(s)}
+                  s={s}
+                  stopping={stopping === s.id}
+                  onOpen={() => openPlay(streamIdOf(s))}
+                  onStop={() => void stop(s.id)}
+                />
+              ))}
+            </ul>
+          ) : null}
+        </>
       )}
       {drawer}
     </>

@@ -461,7 +461,10 @@ func (b *Broker) PrepareQuality(ctx context.Context, a frontend.SessionAccess, i
 	if hs, ok := b.transcodeSession(id); ok && hs != nil {
 		origin = s.streamPosition
 	}
-	url, err := b.StartStream(ctx, a, id, frontend.StreamRequest{Format: frontend.StreamHLS, Position: origin, LazyStart: true, Continuous: true, PrepareOnly: true})
+	url, err := b.StartStream(ctx, a, id, frontend.StreamRequest{
+		Format: frontend.StreamHLS, Position: origin, SegmentDuration: s.segmentDuration,
+		LazyStart: true, Continuous: true, PrepareOnly: true,
+	})
 	if err != nil {
 		return "", 0, err
 	}

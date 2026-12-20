@@ -20,7 +20,7 @@ import (
 // surfaces. Failures with a session already have their own viewing row.
 func (s *Service) ObservePlaybackFailure(ctx context.Context, ev events.Envelope) {
 	failure, err := events.DecodePayload[events.PlaybackSessionFailedPayload](ev)
-	if err != nil || failure.SessionID != "" || failure.PlayID != "" || failure.Viewer.ID == 0 {
+	if err != nil || failure.SessionID != "" || failure.PlayID != "" || (failure.Viewer.ID == 0 && failure.ReasonCode != "plex_sign_in_rejected") {
 		return
 	}
 	outcome := events.PlaybackHistoryOutcome(failure.AttemptOutcome(), failure.ConsoleReason)
@@ -38,7 +38,7 @@ func (s *Service) ObservePlaybackFailure(ctx context.Context, ev events.Envelope
 		UserID: failure.Viewer.ID, Username: cmp.Or(failure.Viewer.DisplayName, failure.Viewer.Username),
 		Key: key, TitleName: failure.TitleName, ClientID: failure.Client.ID,
 		Client: core.ClientCaps{
-			ClientID: failure.Client.ID, Device: failure.Client.Name, Product: failure.Client.Product,
+			ClientAttemptID: failure.Client.AttemptID, ClientID: failure.Client.ID, Device: failure.Client.Name, Product: failure.Client.Product,
 			Platform: failure.Client.Platform, Protocol: core.Protocol(failure.Client.Protocol),
 		},
 		AttemptOutcome: outcome,

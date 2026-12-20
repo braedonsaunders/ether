@@ -139,6 +139,17 @@ type LibraryPersonCredit struct {
 type IndexedSeasonFilter struct {
 	ShowSpecials bool
 	Libraries    []IndexedSeasonLibrary
+	OrderChoices []IndexedEpisodeOrderChoice
+	SearchNumber *int
+	RegularOnly  bool
+}
+
+// IndexedEpisodeOrderChoice matches the ordered library defaults used
+// when a show has no explicit episode-order override.
+type IndexedEpisodeOrderChoice struct {
+	Membership Filter
+	Order      EpisodeOrder
+	LibraryID  LibraryID
 }
 
 type IndexedSeasonLibrary struct {
@@ -153,19 +164,22 @@ type Filter struct {
 	PlayableResolutions        []int `json:"-"`
 	ExcludePlayableResolutions []int `json:"-"`
 	// Topic matches a bounded local keyword/overview candidate set.
-	Topic               string               `json:"topic,omitempty"`
-	LocalOnly           bool                 `json:"-"` // console filtering never hydrates remote credits on the request path
-	CatalogCandidates   bool                 `json:"-"`
-	ManualLibraryID     LibraryID            `json:"-"`
-	LibraryScopeID      LibraryID            `json:"-"` // requested library for console continuations
-	LocalFileAdded      bool                 `json:"-"` // order local roots by the first file added to the library
-	EpisodeShowKey      RatingKey            `json:"-"` // Indexed episode listing scoped to a series
-	EpisodeSeasonKey    RatingKey            `json:"-"` // Canonical season within EpisodeShowKey
-	IndexedSeasons      *IndexedSeasonFilter `json:"-"`
-	HideSpecialsInIndex bool                 `json:"-"` // uniform season policy for indexed child pages
-	CatalogViewerID     int64                `json:"-"`
-	CatalogRuleRevision int64                `json:"-"`
-	Group               *FilterGroup         `json:"group,omitempty"`
+	Topic                 string               `json:"topic,omitempty"`
+	LocalOnly             bool                 `json:"-"` // console filtering never hydrates remote credits on the request path
+	SearchRestricted      bool                 `json:"-"` // search viewer requires decidable stored rules
+	SearchVisibility      bool                 `json:"-"` // search admission retains rows outside the browse mirror
+	SearchRegularEpisodes bool                 `json:"-"` // excludes season-zero episode matches
+	CatalogCandidates     bool                 `json:"-"`
+	ManualLibraryID       LibraryID            `json:"-"`
+	LibraryScopeID        LibraryID            `json:"-"` // requested library for console continuations
+	LocalFileAdded        bool                 `json:"-"` // order local roots by the first file added to the library
+	EpisodeShowKey        RatingKey            `json:"-"` // Indexed episode listing scoped to a series
+	EpisodeSeasonKey      RatingKey            `json:"-"` // Canonical season within EpisodeShowKey
+	IndexedSeasons        *IndexedSeasonFilter `json:"-"`
+	HideSpecialsInIndex   bool                 `json:"-"` // uniform season policy for indexed child pages
+	CatalogViewerID       int64                `json:"-"`
+	CatalogRuleRevision   int64                `json:"-"`
+	Group                 *FilterGroup         `json:"group,omitempty"`
 	// DigitalDiscovery applies the availability service's digital-date gate
 	// before counting and paging a discovery result.
 	DigitalDiscovery      bool `json:"-"`
@@ -183,6 +197,7 @@ type Filter struct {
 	GateNow            int64  `json:"-"`
 	GateUpcomingMovies bool   `json:"-"`
 	GateRev            uint64 `json:"-"`
+	SharedGateRevision string `json:"-"` // Committed gate revision for browse cache keys.
 	GateSeedCutoff     int64  `json:"-"` // Retained evidence admitted provisionally while the policy seeds.
 	// Availability hidden-set seqs pin one evaluated hidden set (an
 	// interval snapshot) across SQL reads on legacy read-only databases.
@@ -516,6 +531,8 @@ type Hub struct {
 
 	// Backfill contains eligible alternatives for cross-row dedupe.
 	Backfill []Title `json:"-"`
+	// PublishedItems is the selected row before a smaller preview is cut.
+	PublishedItems []Title `json:"-"`
 
 	// ItemBadges are localized labels specific to the title’s membership in this row.
 	ItemBadges map[RatingKey]string `json:"-"`
@@ -760,6 +777,7 @@ type PlaylistMutation struct {
 	VisibleFront []int64 // move before the first of these still-visible entries
 	KeepOrder    bool    // validate the target and anchor for an already-satisfied move
 	MaxItems     int     // optional append capacity
+	SkipSnapshot bool    // caller only needs the change count or error
 }
 type PlaylistMutator interface {
 	MutatePlaylist(context.Context, int64, RatingKey, PlaylistMutation) (*Playlist, int, error)
@@ -768,6 +786,13 @@ type PlaylistMutator interface {
 // SmartPlaylists persists a section query for evaluation at read time.
 type SmartPlaylists interface {
 	CreateSmartPlaylist(ctx context.Context, userID int64, title, uri string) (*Playlist, error)
+}
+
+type HomePlaylistCard struct {
+	Playlist Playlist
+	Count    int
+	Duration int64
+	Audio    bool
 }
 
 type Playlists interface {
@@ -806,6 +831,9 @@ type SearchRequest struct {
 	// A nil map means adjacent-date uniqueness could not be checked.
 	BroadcastEpisodes map[string][]EpisodeNumber `json:"-"`
 
+	// ItemKey is the catalogue item that owns the result, even for an episode
+	// searched under its series identity.
+	ItemKey        RatingKey `json:"-"`
 	ArrTitleKey    RatingKey `json:"-"`
 	ArrEpisodeTVDB int64     `json:"-"`
 	AttachedKey    RatingKey `json:"-"`
@@ -817,6 +845,8 @@ type SearchRequest struct {
 	Category string
 	// CategoryKey selects an owner override for the calling plugin kind.
 	CategoryKey string
+	// SourceLibrary is the plugin owning the library being searched. It is set by the host.
+	SourceLibrary string
 	// Lookup is an optional typed lookup on a category search; only plugin
 	// sources that declared its type read it (additive).
 	Lookup        *SourceLookup
@@ -953,6 +983,9 @@ type ResolveRequest struct {
 	PresentedAudioLanguages []string
 	// Exclude releases already tried (failover).
 	Exclude []string
+	// SetAsideSlow skips prepared releases held back as a fallback because a
+	// prior playback recorded a slow-delivery verdict for them.
+	SetAsideSlow []string
 	// ExcludeReleases excludes every copy/repost matching these releases
 	// (same content/source/info/stream identity or normalized release name),
 	// used for content-level rejections such as probed audio language mismatch.
@@ -1367,9 +1400,21 @@ func (c Chapter) OnTimeline(duration time.Duration) (Chapter, bool) {
 // excludes best-effort probes whose stream list may be incomplete.
 const ProbeFactsVersion = 14
 
+// MediaByteSpan identifies the portion of the original containing startup media.
+type MediaByteSpan struct {
+	Start int64 `json:"start"`
+	End   int64 `json:"end"` // exclusive
+}
+
+func (s MediaByteSpan) Overlaps(start, end int64) bool {
+	return s.End > s.Start && start < s.End && end > s.Start
+}
+
 type MediaInfo struct {
+	StartupMedia           MediaByteSpan  `json:"startupMedia,omitzero"`
 	PreferredAudioLanguage string         `json:"-"` // playback profile preference, not a container fact
 	Has64bitOffsets        *bool          `json:"has64bitOffsets,omitempty"`
+	PoorlyInterleaved      bool           `json:"poorlyInterleaved,omitempty"` // MP4 audio and video chunks are far apart
 	OptimizedForStreaming  *bool          `json:"optimizedForStreaming,omitempty"`
 	Chapters               []Chapter      `json:"chapters,omitempty"`
 	ChaptersProbed         bool           `json:"chaptersProbed,omitempty"`
@@ -1383,6 +1428,7 @@ type MediaInfo struct {
 	SyntheticBitrate       bool           `json:"syntheticBitrate,omitempty"`    // a planning rate, superseded by known bytes and runtime
 	SyntheticVideoCodec    bool           `json:"syntheticVideoCodec,omitempty"` // a planning codec, without release or probe evidence
 	Streams                []StreamInfo   `json:"streams"`
+	ExternalProbe          bool           `json:"externalProbe,omitempty"`        // exact-file facts reported by another server
 	Estimated              bool           `json:"estimated"`                      // derived from release name, not probed
 	StreamListIncomplete   bool           `json:"streamListIncomplete,omitempty"` // best-effort probe, unsafe for rejecting missing tracks
 
@@ -1456,6 +1502,9 @@ const (
 	DecisionTranscode  DecisionKind = "transcode"
 )
 
+// MP4InterleaveRemuxReason is a decision clause shared by delivery and history.
+const MP4InterleaveRemuxReason = "Remuxed because the file's audio and video are stored far apart"
+
 type Decision struct {
 	// BitrateLimit records the original-file comparison used during negotiation.
 	// A rejection applies to the original file. A mux of selected tracks may fit.
@@ -1521,6 +1570,10 @@ type Decision struct {
 	StripDolbyVision bool `json:"stripDolbyVision,omitempty"`
 	// ConvertDolbyVision rewrites a copied profile 7 stream as profile 8.1.
 	ConvertDolbyVision bool `json:"convertDolbyVision,omitempty"`
+}
+
+func (d Decision) RemuxesForMP4Interleave() bool {
+	return d.Kind == DecisionRemux && strings.Contains(d.Reason, MP4InterleaveRemuxReason)
 }
 
 // EncodesVideo reports whether this decision re-encodes a video stream.

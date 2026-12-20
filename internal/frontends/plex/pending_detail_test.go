@@ -43,6 +43,7 @@ type pendingDetailResponse struct {
 		LibrarySectionID int  `json:"librarySectionID"`
 		Metadata         []struct {
 			RatingKey string `json:"ratingKey"`
+			Title     string `json:"title"`
 		} `json:"Metadata"`
 		Directory []json.RawMessage `json:"Directory"`
 	}
@@ -50,8 +51,16 @@ type pendingDetailResponse struct {
 
 func readPendingDetailResponse(t *testing.T, rec *httptest.ResponseRecorder) pendingDetailResponse {
 	t.Helper()
-	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("status=%d cache=%q body=%s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body)
+	return readPendingDetailStatus(t, rec, http.StatusOK)
+}
+
+func readPendingDetailStatus(t *testing.T, rec *httptest.ResponseRecorder, status int) pendingDetailResponse {
+	t.Helper()
+	if rec.Code != status || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("status=%d want=%d cache=%q body=%s", rec.Code, status, rec.Header().Get("Cache-Control"), rec.Body)
+	}
+	if status == http.StatusServiceUnavailable && rec.Header().Get("Retry-After") == "" {
+		t.Fatal("pending response missing Retry-After")
 	}
 	var response pendingDetailResponse
 	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {

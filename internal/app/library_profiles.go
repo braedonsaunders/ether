@@ -469,7 +469,10 @@ func (l *libraryProfiles) PolicyKey(ctx context.Context) string {
 }
 
 func (a *App) playbackProfile(caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
-	ctx := context.Background()
+	return a.playbackProfileContext(context.Background(), caps, user, key)
+}
+
+func (a *App) playbackProfileContext(ctx context.Context, caps core.ClientCaps, user *core.User, key core.RatingKey) core.QualityProfile {
 	// Plugin items open their own ByteSource; video release filters have no meaning.
 	if key.IsPluginKey() || a.isPersonalLocalKey(key) {
 		return core.QualityProfile{}

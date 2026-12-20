@@ -258,7 +258,7 @@ type rankContext struct {
 	profile           core.QualityProfile
 	title             *core.Title
 	now               time.Time
-	preferSource      string // the owner's source preference: PreferUsenet, PreferDebrid or "" for none
+	preferSource      string // the owner's explicit source preference
 	preferRevision    bool
 	priority          map[string]int  // indexer id → priority
 	addonOrder        map[string]bool // indexer id → keep add-on result order
@@ -364,7 +364,8 @@ func keysFor(rel core.Release, starved bool, rc rankContext) rankKeys {
 	if rc.preferRevision {
 		k.revision = revisionRank(info)
 	}
-	if rc.preferSource != "" {
+	// IPTV is applied by routeSources after comparing the full quality band.
+	if rc.preferSource != "" && rc.preferSource != PreferIPTV {
 		k.protocol = sourceName(protocolOf(rel)) == rc.preferSource
 	}
 	if rc.title != nil && (rc.title.Type == core.TypeEpisode || rc.title.Key.Kind() == core.KindEpisode) {
@@ -443,10 +444,10 @@ func log10Rounded(n int) float64 {
 
 // preferredSource is the owner's explicit source preference, which stands
 // in for a Radarr/Sonarr delay profile's preferred protocol: PreferUsenet,
-// PreferDebrid, or "" for automatic.
+// PreferDebrid, PreferIPTV, or "" for automatic.
 func preferredSource(mode string) string {
 	switch m := strings.ToLower(strings.TrimSpace(mode)); m {
-	case PreferUsenet, PreferDebrid:
+	case PreferUsenet, PreferDebrid, PreferIPTV:
 		return m
 	}
 	return ""

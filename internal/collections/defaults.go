@@ -42,7 +42,8 @@ func (s *Service) adoptLibraryDefaultTemplates(ctx context.Context) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err = store.LockKey(ctx, store.DialectOf(s.db), tx, "collections:library-defaults-templates"); err != nil {
+	dialect := store.DialectOf(s.db)
+	if err = store.LockKey(ctx, dialect, tx, "collections:library-defaults-templates"); err != nil {
 		return err
 	}
 	var done string
@@ -52,6 +53,37 @@ func (s *Service) adoptLibraryDefaultTemplates(ctx context.Context) error {
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
+	}
+	if dialect == store.Postgres {
+		var targetIDs []any
+		for _, r := range rows {
+			if _, ok := byFacet[r.spec.TemplateID]; !r.builtin && ok {
+				targetIDs = append(targetIDs, r.id)
+			}
+		}
+		rows = nil
+		if len(targetIDs) > 0 {
+			if err := lockCollectionSpecWrites(ctx, tx, dialect); err != nil {
+				return err
+			}
+			// Re-read under lock so a concurrent edit survives the adoption.
+			locked, err := tx.QueryContext(ctx, `SELECT `+specCols+` FROM collections_specs
+				WHERE id IN (`+store.Placeholders(len(targetIDs))+`) ORDER BY id FOR UPDATE`, targetIDs...)
+			if err != nil {
+				return err
+			}
+			defer locked.Close()
+			for locked.Next() {
+				r, err := scanSpecRow(locked)
+				if err != nil {
+					return err
+				}
+				rows = append(rows, r)
+			}
+			if err := locked.Err(); err != nil {
+				return err
+			}
+		}
 	}
 	for _, r := range rows {
 		id, ok := byFacet[r.spec.TemplateID]

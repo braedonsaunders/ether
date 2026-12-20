@@ -136,7 +136,7 @@ func (s *Service) resolveLocalFileFirst(ctx context.Context, req core.ResolveReq
 	if !playbackSearch(ctx) && !core.PrerollPreparation(ctx) && !core.IsPlaybackDelivery(ctx) {
 		budget = min(budget, core.BackgroundFileProbeTimeout)
 	}
-	localCtx, cancel := context.WithTimeout(ctx, budget)
+	localCtx, cancel := core.WithLocalStartupTimeout(ctx, budget, nil)
 	defer cancel()
 
 	files := slices.Clone(arr)

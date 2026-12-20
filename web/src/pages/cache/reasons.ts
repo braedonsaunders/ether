@@ -20,6 +20,8 @@ export function causeLabel(code: string): string {
       return t("Playing now");
     case "paused":
       return t("Paused");
+    case "played":
+      return t("Played");
     case "unfinished":
       return t("Unfinished");
     case "owner-pin":
@@ -58,6 +60,8 @@ export function causeDescription(code: string): string {
       return t("Playback is using these bytes right now.");
     case "paused":
       return t("Playback is paused and may resume these bytes.");
+    case "played":
+      return t("Fetched during playback.");
     case "unfinished":
       return t("A saved viewing position keeps this release available.");
     case "owner-pin":
@@ -95,7 +99,7 @@ export function pinLabel(code: string): string {
     case "owner":
       return t("Kept by you");
     case "playback:live":
-      return t("Playing now");
+      return t("Protected");
     case "playback:inprogress":
       return t("Unfinished");
     case "preloaded":
@@ -125,7 +129,7 @@ export function statusPills(
     const label = pinLabel(pin);
     if (seen.has(label)) continue;
     seen.add(label);
-    out.push({ label, active: pin === "playback:live" });
+    out.push({ label, active: false });
   }
   return out;
 }

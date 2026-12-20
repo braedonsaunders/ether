@@ -17,6 +17,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/vault"
 	"github.com/braedonsaunders/ether/internal/vault/importer"
 )
@@ -123,6 +124,42 @@ func (a *App) registerVaultAdmin(mux interface {
 			return
 		}
 		vaultJSON(w, 200, map[string]any{"releases": s.Releases, "titles": s.Titles, "bytes": s.Bytes, "capBytes": s.CapBytes, "grabsAvoided": s.GrabsAvoided, "searchesAvoided": s.SearchesAvoided})
+	})
+	// The record of NZB downloads from indexers, newest first (owner only;
+	// it needs no vault).
+	mux.HandleFunc("GET /vault/fetches", func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		query := newznab.FetchQuery{Limit: 50, Cursor: q.Get("cursor"), IndexerID: q.Get("indexer"), VaultKey: q.Get("vaultKey")}
+		if v := q.Get("limit"); v != "" {
+			n, e := strconv.Atoi(v)
+			if e != nil || n < 1 || n > 500 {
+				http.Error(w, "Invalid limit", 400)
+				return
+			}
+			query.Limit = n
+		}
+		if v := q.Get("title"); v != "" {
+			n, e := strconv.ParseInt(v, 10, 64)
+			if e != nil || n <= 0 {
+				http.Error(w, "Invalid title", 400)
+				return
+			}
+			query.Title = core.RatingKey(n)
+		}
+		page := newznab.FetchPage{Fetches: []newznab.FetchRecord{}}
+		var err error
+		if a.indexers != nil {
+			page, err = a.indexers.Fetches(r.Context(), query)
+		}
+		if errors.Is(err, newznab.ErrFetchCursor) {
+			http.Error(w, "Invalid cursor", 400)
+			return
+		}
+		if err != nil {
+			vaultError(w, err)
+			return
+		}
+		vaultJSON(w, 200, page)
 	})
 	route("GET /vault/releases", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
@@ -268,6 +305,7 @@ func (a *App) registerVaultAdmin(mux interface {
 			vaultError(w, err)
 			return
 		}
+		a.invalidateCacheSnapshots()
 		w.WriteHeader(204)
 	})
 	route("POST /vault/{key}/check", a.checkVaultRecord)
@@ -329,6 +367,7 @@ func (a *App) registerVaultAdmin(mux interface {
 		mu.Unlock()
 		go func() {
 			defer active.Done()
+			defer a.invalidateCacheSnapshots()
 			defer cleanup()
 			err := importer.Run(importCtx, a.vault, path, guard, func(success, completed bool) {
 				mu.Lock()
@@ -351,6 +390,7 @@ func (a *App) registerVaultAdmin(mux interface {
 			}
 			jobs[len(jobs)-1].State = state
 		}()
+		a.invalidateCacheSnapshots()
 		vaultJSON(w, 202, map[string]string{"id": id})
 	})
 }
@@ -417,15 +457,33 @@ func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "Verifier unavailable", 503)
 			return
 		}
+		// The result speaks for the providers it ran on. A lockout, before
+		// or after, or a provider change proves nothing about the set: the
+		// answer is unknown and nothing is recorded.
+		before, lockedBefore := a.fetcher.Scope()
+		if lockedBefore {
+			vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[vault.HealthUnknown]})
+			return
+		}
 		alive, err := vault.VerifyRecord(ctx, rec, v)
 		if err != nil {
 			vaultError(w, err)
+			return
+		}
+		if after, lockedAfter := a.fetcher.Scope(); after != before || lockedAfter {
+			vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[vault.HealthUnknown]})
 			return
 		}
 		h = vault.HealthDead
 		if alive {
 			h = vault.HealthOK
 		}
+		if err := vault.MarkChecked(ctx, a.vault, k, h, before); err != nil {
+			vaultError(w, err)
+			return
+		}
+		vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[h]})
+		return
 	}
 	if h == vault.HealthUnknown {
 		entry, err := a.vault.Entry(ctx, k)
@@ -438,12 +496,64 @@ func (a *App) checkVaultRecord(w http.ResponseWriter, r *http.Request) {
 		vaultError(w, err)
 		return
 	}
+	a.invalidateCacheSnapshots()
 	vaultJSON(w, 200, map[string]string{"health": vaultHealthNames[h]})
 }
 
 // vaultVerifier is the verified article check library-first relies on:
 // the Usenet fetcher once it distrusts lying STAT per provider (W119).
 // Without it, library-first only replays releases verified within the hour.
+// syncProviderScope tells the vault which Usenet providers its Dead
+// health now speaks for.
+func (a *App) syncProviderScope() {
+	if hs, ok := a.vault.(vault.HealthScope); ok && a.fetcher != nil {
+		a.scopeMu.Lock()
+		defer a.scopeMu.Unlock()
+		scope, _ := a.fetcher.Scope()
+		hs.SetProviderScope(scope)
+		// When the providers change, Dead records seen on other providers
+		// are checked again from their stored bytes (startRechecker starts
+		// the first walk).
+		if a.rechecker != nil && (!a.scopeSynced || scope != a.syncedScope) {
+			a.rechecker.Kick()
+		}
+		a.scopeSynced, a.syncedScope = true, scope
+	}
+}
+
+// usenetStateChanged is the Usenet fetcher's state callback (providers
+// replaced, a breaker state changed): the dashboard shows it, and a recheck
+// walk parked by a provider lockout resumes once no provider is locked out,
+// for instance after only the credentials were fixed. It runs while the
+// fetcher is built too, before any walk exists.
+func (a *App) usenetStateChanged() {
+	a.publishDashboard()
+	a.scopeMu.Lock()
+	r := a.rechecker
+	a.scopeMu.Unlock()
+	r.WakeAfterLockout()
+}
+
+// startRechecker builds the walk that checks stale Dead records again, once,
+// when the sources start, and starts its first walk. Only a node that runs
+// sources runs one, and across a deployment only the node owning the walk
+// checks anything.
+func (a *App) startRechecker(ctx context.Context, roles config.NodeRoles) {
+	if !roles.Has(config.RoleSource) || a.vault == nil || a.fetcher == nil {
+		return
+	}
+	v := a.vaultVerifier()
+	if _, ok := a.vault.(vault.HealthScope); !ok || v == nil {
+		return
+	}
+	r := vault.NewRechecker(a.vault, v, a.fetcher.Scope, a.log)
+	a.scopeMu.Lock()
+	a.rechecker = r
+	a.scopeMu.Unlock()
+	a.closers = append(a.closers, a.shutdownCloser("release rechecker", "jobs", r.Close))
+	r.Kick()
+}
+
 func (a *App) vaultVerifier() vault.Verifier {
 	if v, ok := any(a.fetcher).(vault.Verifier); ok {
 		return v

@@ -165,6 +165,9 @@ func (s *Server) writeStartErr(w http.ResponseWriter, r *http.Request, pr *Reque
 	// loaders retry while waiting for a timeline they may never send.
 	// PMS start.* documents 400/403/404 for unsuccessful starts.
 	status := http.StatusBadRequest
+	if strings.HasSuffix(r.URL.Path, "/start.m3u8") {
+		status = http.StatusNotFound
+	}
 	w.Header().Del("Retry-After")
 	switch {
 	case errors.Is(err, frontend.ErrVersionUnavailable):
@@ -252,6 +255,7 @@ func requestClientFrom(pr *Request) requestClient {
 
 // playRequest is a parsed decision/start request.
 type playRequest struct {
+	dv81Opening     *dv81Opening // local state copied with the active encoder binding
 	client          requestClient
 	manualSubtitle  bool
 	key             frontend.RatingKey
@@ -369,6 +373,14 @@ func plexSmartTVClient(pr *Request) bool {
 	return strings.EqualFold(strings.TrimSpace(pr.ProfileName), "HTML TV App")
 }
 
+// joinsDASHAudio reports whether a client needs each DASH audio segment as one
+// fragment. A request log of Plex for Samsung above 1080p shows it reading three
+// of the five one-second audio fragments in each segment before moving on to the
+// next, which would run the sound ahead of the picture.
+func joinsDASHAudio(pr *Request) bool {
+	return pr != nil && strings.EqualFold(strings.TrimSpace(pr.Product), "Plex for Samsung")
+}
+
 // plexAndroidClient identifies the official Android phone and TV players.
 // Plezy, Web and Apple players retain their existing contracts.
 func plexAndroidClient(pr *Request) bool {
@@ -439,6 +451,7 @@ func browserClient(pr *Request) bool {
 }
 
 func (p playRequest) normalizedSettings() playRequest {
+	p.dv81Opening = nil
 	p.client = requestClient{}
 	p.profileResult = nil
 	p.offset = 0
@@ -483,6 +496,15 @@ func (p playRequest) sameSettings(other playRequest) bool {
 // admitted decision already requires segmented delivery. All other controls still
 // have to match, including the right to direct-stream and the chosen tracks.
 func (p playRequest) sameHLSStartSettings(expected playRequest, entry *transcodeEntry, pr *Request, rebound bool) bool {
+	if plexAndroidTVClient(pr) && !p.sameHLSAudioSettings(expected) {
+		return false
+	}
+	if entry != nil && appleTVDV81Remux(entry.info, entry.decision, entry.caps) {
+		if !frontend.CanCopyDV81InFMP4HLS(entry.info.Video(), p.caps) ||
+			!slices.Equal(p.caps.HLSContainers, expected.caps.HLSContainers) {
+			return false
+		}
+	}
 	if entry != nil && (entry.decision.Kind == frontend.DecisionRemux || entry.decision.Kind == frontend.DecisionTranscode) &&
 		p.protocol == "hls" && !p.opts.DirectPlay && expected.opts.DirectPlay && p.opts.DirectStream &&
 		!p.caps.OwnerPlayback.Active() && reflect.DeepEqual(p.sourceSelectionCaps(), expected.sourceSelectionCaps()) {
@@ -499,6 +521,18 @@ func (p playRequest) sameHLSStartSettings(expected playRequest, entry *transcode
 		return p.sameReboundSettings(expected)
 	}
 	return p.sameSettings(expected)
+}
+
+// Omitted loader profiles have already been inherited. An explicit update
+// must replace the audio contract even when the transcode session ID matches.
+func (p playRequest) sameHLSAudioSettings(other playRequest) bool {
+	return p.client.profileName == other.client.profileName &&
+		p.client.profileExtra == other.client.profileExtra &&
+		p.client.clientCapabilities == other.client.clientCapabilities &&
+		slices.Equal(p.caps.AudioCodecs, other.caps.AudioCodecs) &&
+		slices.Equal(p.caps.TranscodeAudioCodecs, other.caps.TranscodeAudioCodecs) &&
+		slices.Equal(p.caps.AudioLimits, other.caps.AudioLimits) &&
+		p.caps.SegmentedSurroundOff == other.caps.SegmentedSurroundOff
 }
 
 // sameReboundSettings applies the stricter match needed when a start uses a
@@ -683,6 +717,11 @@ func sessionWithPreparedInfo(ps *frontend.PlaySession, info frontend.MediaInfo) 
 	return &cp
 }
 
+var (
+	errExpiredPlaybackHandle = errors.New("release handle expired")
+	errPlaybackStreamLookup  = errors.New("could not read the selected playback stream")
+)
+
 func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 	pr := FromContext(r.Context())
 	if pr.ProfileName == "Raspberry PI" && resolvedPlayerProfile(pr) == "" {
@@ -696,7 +735,8 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 	// also sends the item's rating key and a position from an older menu.
 	var key frontend.RatingKey
 	var partReleaseID string
-	var requestedPart int64
+	var requestedPart, missingPart int64
+	var partHint frontend.RatingKey
 	var choiceIDs []int64
 	var collection string
 	var pathMediaIndex int
@@ -708,6 +748,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 				choiceIDs = append(choiceIDs, partID)
 			}
 			pathQuery := target.Query()
+			partHint = cmp.Or(partHint, partItemHint(pathQuery))
 			collection = cmp.Or(collection, pathQuery.Get("collection"))
 			if n, err := strconv.Atoi(pathQuery.Get("mediaIndex")); err == nil && n >= 0 {
 				pathHasMediaIndex = true
@@ -724,6 +765,10 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 				continue
 			}
 		}
+		if id, err := strconv.ParseInt(strings.TrimPrefix(raw, "/library/metadata/"), 10, 64); err == nil && isVersionPartID(id) {
+			choiceIDs = append(choiceIDs, id)
+			continue
+		}
 		if k := keyFromPath(raw); k != 0 {
 			// Detail routes also accept an issued variant ID in the
 			// metadata path. Keep its selector when opening playback.
@@ -739,12 +784,14 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 			choiceIDs = append(choiceIDs, id)
 		}
 	}
+	partHint = cmp.Or(partHint, partItemHint(q))
 	for _, id := range choiceIDs {
 		k, rel, found := s.partTitle(id)
 		if !found && id >= releaseHandlePartBase && id < 2*releaseHandlePartBase {
-			return playRequest{}, fmt.Errorf("release handle expired")
+			return playRequest{}, errExpiredPlaybackHandle
 		}
 		if !found {
+			missingPart = cmp.Or(missingPart, id)
 			continue
 		}
 		if key != 0 && key != k {
@@ -756,6 +803,16 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		}
 		if partReleaseID != "" {
 			break
+		}
+	}
+	if requestedPart == 0 && missingPart != 0 {
+		key = cmp.Or(key, partHint)
+		if key != 0 && isPlayableKey(key) {
+			requestedPart = missingPart
+			partReleaseID = s.unboundPartSelector(r.Context(), pr, key, missingPart)
+			if partReleaseID == "" {
+				s.logMissingVersionPart(r.Context(), key, missingPart)
+			}
 		}
 	}
 	if key == 0 || !isPlayableKey(key) {
@@ -773,7 +830,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		pr.supportSession = sessionID
 	}
 	var entry *transcodeEntry
-	var hasEntry, directPlayFallback bool
+	var hasEntry, directPlayFallback, appleAudioRetry bool
 	capsPR := pr
 	isDecision := strings.HasSuffix(r.URL.Path, "/decision")
 	rejectsOriginal := q.Get("directPlay") == "0" && q.Get("directStream") == "0"
@@ -787,7 +844,8 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 			if fallback && !isDecision && prior.requested.directPlayFallback && !q.Has("directPlay") && !q.Has("directStream") {
 				rejectsOriginal = true
 			}
-			if !isDecision || (fallback && rejectsOriginal) {
+			appleAudioRetry = sameAttempt && rejectsOriginal && appleTVAudioOnlyDecision(profile, prior)
+			if !isDecision || (fallback && rejectsOriginal) || appleAudioRetry {
 				entry, hasEntry, capsPR = prior, true, profile
 				directPlayFallback = fallback && rejectsOriginal
 			}
@@ -894,6 +952,22 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 		SubtitleStream: -1,
 		Protocol:       p.protocol,
 	}
+	if appleAudioRetry && p.protocol == frontend.ProtocolHLS &&
+		p.requestedPart == entry.requested.requestedPart && p.mediaIndex == entry.requested.mediaIndex {
+		// The prior decision already required a converted stream. A loader
+		// declining Direct Stream can still use its audio-only conversion.
+		p.opts.DirectStream = true
+	}
+	if strings.EqualFold(capsPR.Product, "Plex for Apple TV") {
+		width, _, ok := parseResolutionDimensions(q.Get("videoResolution"))
+		if !ok {
+			switch p.opts.MaxHeight {
+			case 720, 1080, 2160:
+				width = p.opts.MaxHeight * 16 / 9
+			}
+		}
+		p.opts.MaxWidth = width
+	}
 	if directPlayFallback {
 		p.opts.DirectPlay, p.opts.DirectStream = false, false
 		p.fallbackEntry = entry
@@ -920,6 +994,9 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 			p.opts.MaxBitrateKbps = prior.opts.MaxBitrateKbps
 			p.caps.MaxBitrateKbps = prior.opts.MaxBitrateKbps
 			p.caps.DefaultRemoteBitrate = prior.caps.DefaultRemoteBitrate
+		}
+		if !q.Has("videoResolution") {
+			p.opts.MaxWidth = prior.opts.MaxWidth
 		}
 		if !q.Has("videoResolution") && prior.opts.MaxHeight > 0 {
 			p.opts.MaxHeight = prior.opts.MaxHeight
@@ -956,7 +1033,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 	if id, err := strconv.ParseInt(rawAudio, 10, 64); err == nil && id > 0 {
 		binding, rerr := s.resolveIssuedStream(frontend.WithStreamServe(r.Context(), pr.Remote, ""), pr.User, pr.ClientID, id)
 		if rerr != nil && !streamMiss(rerr) {
-			return playRequest{}, rerr
+			return p, fmt.Errorf("%w: %w", errPlaybackStreamLookup, rerr)
 		}
 		if rerr == nil && binding.Key == key && binding.Info.Type == "audio" {
 			if binding.Estimated {
@@ -983,7 +1060,7 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 			case id > 0:
 				binding, rerr := s.resolveIssuedStream(frontend.WithStreamServe(r.Context(), pr.Remote, ""), pr.User, pr.ClientID, id)
 				if rerr != nil && !streamMiss(rerr) {
-					return playRequest{}, rerr
+					return p, fmt.Errorf("%w: %w", errPlaybackStreamLookup, rerr)
 				}
 				if rerr == nil && binding.Key == key && binding.Info.Type == "subtitle" {
 					info := binding.Info
@@ -1044,6 +1121,23 @@ func (s *Server) parsePlayRequest(r *http.Request) (playRequest, error) {
 	p.offset = durationParam(q.Get("offset"), time.Second)
 	p.offsetSet = q.Has("offset")
 	return p, nil
+}
+
+// appleTVAudioOnlyDecision recognizes the H.264 + DTS conversion the same
+// player already negotiated. A fresh request can still disable Direct Stream.
+func appleTVAudioOnlyDecision(pr *Request, entry *transcodeEntry) bool {
+	if !strings.EqualFold(pr.Product, "Plex for Apple TV") || entry.requested.protocol != frontend.ProtocolHLS ||
+		entry.decision.Kind != frontend.DecisionRemux || !entry.decision.VideoCopy || entry.decision.AudioCopy {
+		return false
+	}
+	v, a := entry.info.Video(), selectedAudioStream(entry.info, entry.decision)
+	return v != nil && v.Codec == "h264" && a != nil && isDTS(a.Codec)
+}
+
+func appleTVHEVCStereoDTS(info frontend.MediaInfo, a *frontend.StreamInfo) bool {
+	v := info.Video()
+	return info.Container == frontend.ContainerMatroska && v != nil && v.Codec == "hevc" &&
+		a != nil && normalizeCodec(a.Codec) == "dts" && a.Channels == 2
 }
 
 // resumeStartHint chooses a speculative start position when a start request
@@ -1287,7 +1381,8 @@ func (s *Server) reportPlaybackFailure(ctx context.Context, pr *Request, p *play
 	if p.refuseConversion {
 		ctx = frontend.WithClientConversionDisabled(ctx)
 	}
-	if reporter, ok := s.playback().(frontend.PlaybackFailureReporter); ok {
+	if reporter, ok := s.playback().(frontend.PlaybackFailureReporter); ok && err != nil {
+		markPlayAttemptReported(ctx)
 		reporter.ReportPlaybackFailure(ctx, pr.User, p.key, title, p.caps, err)
 	}
 }
@@ -1333,6 +1428,29 @@ func (s *Server) noteWatchlistUnreleasedAttempt(ctx context.Context, pr *Request
 	}
 }
 
+type preparedMusicTitleKey struct{}
+
+func preparedMusicTitle(ctx context.Context, key frontend.RatingKey) *frontend.Title {
+	if title, _ := ctx.Value(preparedMusicTitleKey{}).(*frontend.Title); title != nil && title.Key == key {
+		copy := *title
+		return &copy
+	}
+	return nil
+}
+
+// A native movie looked up during the source wait can be carried into
+// admission. Re-read it if the source wait published catalogue changes.
+type decisionTitleKey struct{}
+
+type decisionTitleSnapshot struct {
+	title      frontend.Title
+	generation uint64
+}
+
+type playbackCatalogueGeneration interface {
+	WriteGeneration() uint64
+}
+
 // prepare resolves the title for this client and makes the decision.
 func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resultTitle *frontend.Title, resultSession *frontend.PlaySession, resultDecision frontend.Decision, resultErr error) {
 	var failureTitle *frontend.Title
@@ -1362,7 +1480,16 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 	if s.playback() == nil {
 		return nil, nil, frontend.Decision{}, errors.New("playback not configured")
 	}
-	t, err := s.metadataTitle(ctx, pr, p.key)
+	t := preparedMusicTitle(ctx, p.key)
+	if snapshot, ok := ctx.Value(decisionTitleKey{}).(decisionTitleSnapshot); ok && snapshot.title.Key == p.key {
+		if catalog, ok := s.catalog().(playbackCatalogueGeneration); ok && catalog.WriteGeneration() == snapshot.generation {
+			t = &snapshot.title
+		}
+	}
+	var err error
+	if t == nil {
+		t, err = s.metadataTitle(ctx, pr, p.key)
+	}
 	failureTitle = t
 	if err != nil || (t != nil && !s.host.FutureRelease(ctx, *t, s.now()).IsZero()) {
 		if title, releaseErr := s.unreleasedPlayback(ctx, pr, p.key, p.collection, t); releaseErr != nil {
@@ -1424,6 +1551,9 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 			s.trackRestarts.admitted(ik, p.variantRelease, release, s.now())
 		}
 	}()
+	if etherMusicTrack(t) && preparedMusicTitle(ctx, p.key) == nil {
+		ctx = context.WithValue(ctx, preparedMusicTitleKey{}, t)
+	}
 	var resolveOpenDur time.Duration
 	planStarted := time.Now()
 	dec, err := s.openPlexPlan(ctx, pr, p, func(ctx context.Context) (frontend.PlanAdmission, error) {
@@ -1628,6 +1758,15 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 		if p.protocol == frontend.ProtocolDASH && ps.Info.Video() != nil {
 			applyDASHAACChannelLimit(pr, &p.caps)
 		}
+		if p.mde && p.protocol == frontend.ProtocolHLS && plexAndroidTVClient(pr) && ps.Info.Video() != nil {
+			// MDE bypasses the audio limits of the legacy device profile.
+			// Apply an explicit FLAC limit without assuming one by default.
+			if channels := profileAudioChannelLimit(pr.ProfileExtra, p.protocol, "flac"); channels > 0 {
+				p.caps.AudioLimits = append(p.caps.AudioLimits, frontend.AudioLimit{
+					Codec: "flac", Name: "audio.channels", Type: "upperBound", Value: channels,
+				})
+			}
+		}
 		// A quality re-decision sends directStream=0 against the previous Media.
 		// When source selection chose a release that already fits the explicit
 		// cap, allow Decide to remux video if codec and container rules permit.
@@ -1685,6 +1824,12 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 		next.started, next.offset, next.playbackID = true, old.offset, old.playbackID
 		next.requested.restartEncoder = old.requested.restartEncoder || old.playID != next.playID ||
 			!next.requested.sameSettings(entryExpectedStart(old)) || !reflect.DeepEqual(next.opts, old.opts) || next.decision.StartupAVC != old.decision.StartupAVC
+		if appleTVDV81Remux(old.info, old.decision, old.caps) != appleTVDV81Remux(next.info, next.decision, next.caps) {
+			next.requested.restartEncoder = true
+		}
+		if !next.requested.restartEncoder {
+			next.requested.dv81Opening = old.requested.dv81Opening
+		}
 	}
 	s.transcodes.put(next)
 	s.log.Info("plex prepare timing",
@@ -1708,6 +1853,9 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet {
 		ctx = frontend.WithExplicitPlay(ctx)
 	}
+	if !reqmemo.Active(ctx) {
+		ctx = reqmemo.With(ctx)
+	}
 	ctx, cancel := context.WithTimeout(ctx, playbackAdmissionTimeout)
 	defer cancel()
 	r = r.WithContext(ctx)
@@ -1728,7 +1876,8 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pr := FromContext(ctx)
-	if arm, err := s.parsePlayRequest(r); err == nil {
+	arm, parseErr := s.parsePlayRequest(r)
+	if parseErr == nil {
 		key = arm.key
 		owner := decisionOwner(pr)
 		owner.Generation = arm.sessionID
@@ -1742,7 +1891,12 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	// share them) or outlast the client's request timeout.
 	phase = "source wait"
 	sourceWaitStarted := time.Now()
-	preparedCtx, t, err := s.awaitSource(ctx, r, pr)
+	preparedCtx := ctx
+	var t *frontend.Title
+	var err error
+	if parseErr == nil {
+		preparedCtx, t, err = s.awaitSource(ctx, r, pr, arm)
+	}
 	sourceWaitDur := time.Since(sourceWaitStarted)
 	if decisionAdmissionInterrupted(w, r, requestCtx, ctx, err) {
 		return
@@ -1903,15 +2057,14 @@ const decisionSourceWait time.Duration = 0
 
 // awaitSource joins the shared source flight outside the owner gates.
 // Explicit catalogue version picks are handled during admission.
-func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) (context.Context, *frontend.Title, error) {
+func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request, p playRequest) (context.Context, *frontend.Title, error) {
 	if pr == nil || pr.User == nil {
 		return ctx, nil, nil
 	}
 	if tt := chi.URLParam(r, "ttype"); tt != "" && tt != "video" && tt != "music" && tt != "audio" {
 		return ctx, nil, nil
 	}
-	p, err := s.parsePlayRequest(r)
-	if err != nil || !isPlayableKey(p.key) {
+	if !isPlayableKey(p.key) {
 		return ctx, nil, nil
 	}
 	if p.fallbackEntry != nil {
@@ -1923,6 +2076,11 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	if !s.isExpKindKey(p.key) && (!canWait || p.partReleaseID != "" || (p.requestedPart == 0 && p.mediaIndex > 0) || s.catalog() == nil) {
 		return ctx, nil, nil
 	}
+	catalog, tracksGeneration := s.catalog().(playbackCatalogueGeneration)
+	var generation uint64
+	if tracksGeneration {
+		generation = catalog.WriteGeneration()
+	}
 	t, err := s.metadataTitle(ctx, pr, p.key)
 	if err != nil || t == nil || s.futurePlaybackTitle(t) || !s.pluginAwarePlayable(ctx, pr.User, t) {
 		return ctx, nil, nil
@@ -1932,6 +2090,9 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	}
 	if s.isExpKindKey(p.key) {
 		preparedCtx, err := s.sessionRuntime().AwaitKindSource(frontend.WithSearchClient(ctx, pr.ClientID), pr.User, p.key)
+		if err == nil && etherMusicTrack(t) {
+			preparedCtx = context.WithValue(preparedCtx, preparedMusicTitleKey{}, t)
+		}
 		s.reportPlaybackFailure(ctx, pr, &p, t, err)
 		return preparedCtx, t, err
 	}
@@ -1993,6 +2154,9 @@ func (s *Server) awaitSource(ctx context.Context, r *http.Request, pr *Request) 
 	}
 	if source != nil {
 		s.log.Debug("Plex source ready", "key", p.key, "session", p.sessionID, "endpoint", endpoint, "source", source.ID, "duration", time.Since(start))
+	}
+	if tracksGeneration && t.Type == frontend.TypeMovie && t.Key == p.key {
+		ctx = context.WithValue(ctx, decisionTitleKey{}, decisionTitleSnapshot{title: *t, generation: generation})
 	}
 	return ctx, nil, nil
 }
@@ -2093,6 +2257,11 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 		// detail instead of verifying unrelated releases while the player waits.
 		ctx = s.exp().NoProviderWait(ctx)
 	}
+	if etherMusicTrack(t) {
+		// Render the admitted media and cached version menu. A response
+		// cannot gain playable sources by resolving the track again.
+		ctx = frontend.WithLocalResponse(ctx)
+	}
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
@@ -2119,7 +2288,7 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 	// MDE client: Plex for Mac re-asks with directPlay=1 after a quality
 	// change, and answering direct play makes it keep ranging the original
 	// part instead of calling start (#420).
-	belowSource := !dec.VideoCopy && qualityBelowSource(p.caps, ps.Info)
+	belowSource := !dec.VideoCopy && qualityBelowSource(p.caps, ps.Info, p.opts.MaxWidth)
 	// The Android TV player needs the real decision for a TrueHD track the
 	// file path could not keep, including a client without passthrough.
 	trueHDConversion := false
@@ -2127,8 +2296,19 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 		audio := selectedAudioStream(ps.Info, dec)
 		trueHDConversion = audio != nil && audio.Codec == "truehd"
 	}
+	appleDTSConversion := false
+	if strings.EqualFold(pr.Product, "Plex for Apple TV") && mustConvert && !dec.AudioCopy {
+		audio := selectedAudioStream(ps.Info, dec)
+		// The HLS fallback may convert a soundtrack the client can play
+		// from the original file. MDE still accepts that original.
+		appleDTSConversion = audio != nil && isDTS(audio.Codec) &&
+			!(p.caps.SupportsAudio(audio.Codec) && appleTVHEVCStereoDTS(ps.Info, audio))
+	}
+	explicitHLSRemux := p.opts.PreferHLSCopyContainer != "" && dec.Kind == frontend.DecisionRemux &&
+		dec.Container == p.opts.PreferHLSCopyContainer
+	dv81HLSRemux := p.protocol == frontend.ProtocolHLS && appleTVDV81Remux(ps.Info, dec, p.caps)
 	mdeDirect := p.mde && p.opts.DirectPlay && !belowSource && !dec.StripDolbyVision && !dec.ConvertDolbyVision && !dec.BurnSubtitles && (!pm4k || dec.Kind == frontend.DecisionDirectPlay) && len(p.opts.AudioFilters) == 0 && !p.opts.ForceAudioEncode && !ownerConverts &&
-		!trueHDConversion && !(onDemandSession(ps) && (mustConvert || (p.opts.DirectStream && dec.Kind != frontend.DecisionDirectPlay)))
+		!dec.RemuxesForMP4Interleave() && !explicitHLSRemux && !dv81HLSRemux && !trueHDConversion && !appleDTSConversion && !(onDemandSession(ps) && (mustConvert || (p.opts.DirectStream && dec.Kind != frontend.DecisionDirectPlay)))
 	shown := dec
 	if mdeDirect {
 		shown = frontend.Decision{Kind: frontend.DecisionDirectPlay, VideoCopy: true, AudioCopy: true, Container: ps.Info.Container}
@@ -2256,15 +2436,14 @@ func (s *Server) decisionContainer(ctx context.Context, pr *Request, t *frontend
 
 // qualityBelowSource reports whether the request's own quality limits
 // (applyDecisionQuery) are below the source: a bitrate cap under the
-// source bitrate, or an explicit resolution under the source height.
-func qualityBelowSource(caps frontend.ClientCaps, info frontend.MediaInfo) bool {
+// source bitrate, or an explicit resolution smaller than the source.
+func qualityBelowSource(caps frontend.ClientCaps, info frontend.MediaInfo, maxWidth int) bool {
 	if caps.MaxBitrateKbps > 0 && !caps.DefaultRemoteBitrate && info.BitrateKbps > caps.MaxBitrateKbps {
 		return true
 	}
-	if v := info.Video(); v != nil && caps.ExplicitMaxHeight && caps.MaxHeight > 0 && v.Height > caps.MaxHeight {
-		return true
-	}
-	return false
+	v := info.Video()
+	return v != nil && ((maxWidth > 0 && v.Width > maxWidth) ||
+		(caps.ExplicitMaxHeight && caps.MaxHeight > 0 && v.Height > caps.MaxHeight))
 }
 
 // decisionMedia renders the Media with decision attributes.
@@ -2284,12 +2463,16 @@ func (s *Server) decisionMedia(t *frontend.Title, ps *frontend.PlaySession, dec 
 		if p.mediaID != int64(t.Key) {
 			m.ID = p.mediaID
 			m.Part[0].ID = p.mediaID
-			m.Part[0].Key = mediaPartKey(p.mediaID, stamp, info)
+			m.Part[0].Key = versionPartKey(t.Key, p.mediaID, stamp, info)
 		}
 		m.Part[0].Key = s.playIDs.partKey(ik, m.ID, m.Part[0].Key, s.now())
 	}
 	if ps.OriginalRevision != "" {
-		m.Part[0].Key += "?sourceRevision=" + ps.OriginalRevision
+		sep := "?"
+		if strings.Contains(m.Part[0].Key, "?") {
+			sep = "&"
+		}
+		m.Part[0].Key += sep + "sourceRevision=" + ps.OriginalRevision
 	}
 	if ps.Resolution != nil && (s.previewSource(context.Background(), ps, false, nil) || s.trickplayAvailable(frontend.TrickplayCacheKey(ps))) {
 		m.Part[0].Indexes = "sd"
@@ -2711,15 +2894,36 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		writePlaybackStatus(w, http.StatusServiceUnavailable)
 		return
 	}
-	p, err := s.parsePlayRequest(r)
+	p, err := s.parsePlayRequest(admitted)
 	if err != nil {
-		writePlaybackStatus(w, http.StatusBadRequest)
+		reason, status := "invalid_playback_parameters", http.StatusBadRequest
+		switch {
+		case errors.Is(err, errExpiredPlaybackHandle):
+			reason, status = "release_handle_expired", http.StatusGone
+		case errors.Is(err, errPlaybackStreamLookup):
+			owner := decisionOwner(pr)
+			owner.Generation = p.sessionID
+			if s.decisionArms.Stopped(owner, p.key) {
+				s.finishLateHLSStart(w, r, pr, &p, "delivery_stopped")
+				return
+			}
+			reason, status = "playback_stream_lookup_failed", http.StatusServiceUnavailable
+		}
+		s.log.Info("Plex HLS start refused", "reason", reason)
+		writePlaybackStatus(w, status)
 		return
 	}
 	s.logPlaybackStart(r, p)
+	owner := decisionOwner(pr)
+	owner.Generation = p.sessionID
+	if s.decisionArms.Stopped(owner, p.key) {
+		if !s.rearmCompletedHLSDecision(pr, &p, owner) {
+			s.finishLateHLSStart(w, r, pr, &p, "delivery_stopped")
+			return
+		}
+	}
 	if !s.decisionArmed(pr, p.key) {
-		// admitStart decided; a stop since then ended this delivery.
-		writePlaybackStatus(w, http.StatusBadRequest)
+		s.finishLateHLSStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
 	unlockEncoder, lockErr := s.lockEncoder(ctx, p.sessionID)
@@ -2730,11 +2934,13 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	defer unlockEncoder()
 
 	if s.playbackOwners.Stale(pr.User.ID, pr.ClientID, p.key, pr.SessionID) {
+		s.log.Info("Plex HLS start refused", "key", p.key, "reason", "playback_superseded")
 		writePlaybackStatus(w, http.StatusGone)
 		return
 	}
 
 	if err := s.transcodes.claimPlayback(p.sessionID, pr.User.ID, pr.ClientID, s.now()); err != nil {
+		s.log.Info("Plex HLS start refused", "key", p.key, "reason", "delivery_owned_by_another_player")
 		s.reportPlaybackFailure(ctx, pr, &p, nil, err)
 		writePlaybackStatus(w, http.StatusForbidden)
 		return
@@ -2778,10 +2984,19 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		expected.sessionID = p.sessionID
 	}
 	settingsMatch := p.sameHLSStartSettings(expected, entry, startPR, reboundPrior)
-	if settingsMatch && !reboundPrior && entry != nil && entry.started && ps != nil && ps.ReplacementRestartHeight == 0 &&
+	if ok && !reboundPrior && entry != nil && entry.started && ps != nil && ps.ReplacementRestartHeight == 0 &&
 		!entry.requested.restartEncoder && entry.offset == p.offset {
 		if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil && !frontend.OutputStopped(existing) {
-			if waited, err := frontend.WaitHLSHeaderRecovery(ctx, existing); waited {
+			// The admitted source fields are stored by prepare, not supplied
+			// by the loader. The source binding was checked above.
+			resume := p
+			resume.sourceRevision, resume.sourceRelease = expected.sourceRevision, expected.sourceRelease
+			reuse := resume.sameHLSStartSettings(expected, entry, startPR, false) && frontend.ResumeHLSStart(existing)
+			var err error
+			if !reuse && settingsMatch {
+				reuse, err = frontend.WaitHLSHeaderRecovery(ctx, existing)
+			}
+			if reuse {
 				if err != nil {
 					w.Header().Set("Retry-After", "1")
 					writePlaybackStatus(w, http.StatusServiceUnavailable)
@@ -2808,6 +3023,9 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			} else {
 				diff = p.settingsDiff(expected)
 			}
+		}
+		if ok && entry != nil && !reboundPrior && plexAndroidTVClient(startPR) && !p.sameHLSAudioSettings(expected) {
+			diff = append(diff, "audio profile")
 		}
 		s.log.Info("start re-preparing", "key", p.key, "session", p.sessionID, "hasEntry", ok, "hasSession", ps != nil, "reboundPrior", reboundPrior, "diff", diff,
 			"directPlay", p.opts.DirectPlay, "priorDirectPlay", expected.opts.DirectPlay,
@@ -2853,7 +3071,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	decideStarted := time.Now()
 	dec := frontend.OutputDecision(entry.decision, func() frontend.Decision {
 		opts := entry.opts
-		opts.ScreenMaxHeight = ps.Screen.ReleaseCeiling()
+		opts.ScreenMaxHeight = ps.Resolution.ScreenEncodeHeight(entry.caps.Screen)
 		opts.Protocol = frontend.ProtocolHLS
 		opts.DirectPlay = false
 		opts.DirectStream = opts.DirectStream || p.opts.DirectPlay
@@ -2869,6 +3087,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	decideDur := time.Since(decideStarted)
 	if existing, ok := s.plexHLSSession(p.sessionID); ok && existing != nil {
 		if entry.started && !entry.requested.restartEncoder && entry.offset == p.offset && !frontend.OutputStopped(existing) {
+			frontend.ResumeHLSStart(existing)
 			dec = liveSessionDecision(existing, dec)
 			s.rebindSessionTranscode(entry)
 			s.notePlexEncoder(p.sessionID, frontend.StreamHLS, dec, p.offset)
@@ -2886,6 +3105,9 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 			writeMasterPlaylist(w, r, body)
 			return
 		}
+		s.log.Info("Plex HLS replacing encoder", "session", p.sessionID, "offset", p.offset,
+			"previousOffset", entry.offset, "settingsMatch", settingsMatch,
+			"restartRequested", entry.requested.restartEncoder, "outputStopped", frontend.OutputStopped(existing))
 		if err := s.retirePlexHLSForRestart(ctx, p.sessionID, existing); err != nil {
 			if !playbackAdmissionInterrupted(w, r, ctx) {
 				s.writeStartErr(w, r, pr, err)
@@ -2925,7 +3147,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		ladderCodecs = []string{"h264"}
 	}
 	startHLSStarted := time.Now()
-	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, frontend.HLSRequest{
+	hlsRequest := frontend.HLSRequest{
 		SoftSubtitleStream:  sessionSoftSubtitle(entry, startPR, dec),
 		TextSubtitleStreams: s.plexTextTracks(startPR, ps.Info, dec),
 		LadderVideoCodecs:   ladderCodecs,
@@ -2941,9 +3163,12 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		StartupSegments:     rokuVODStartupSegments(startPR),
 		IndexedCopyOpening:  indexedCopyOpening,
 		QualityPinned:       p.opts.QualityPinned,
-		SegmentDuration:     segmentDuration,
-		Continuous:          segmentDuration > 0 || rokuCopyNeedsContinuousHLS(startPR, dec),
-	})
+		TryUnmeasuredSoftware: strings.EqualFold(startPR.Product, "Plex for Apple TV") &&
+			!frontend.IsAutoVersionSelector(entry.requested.variantRelease),
+		SegmentDuration: segmentDuration,
+		Continuous:      segmentDuration > 0 || rokuCopyNeedsContinuousHLS(startPR, dec),
+	}
+	hs, err := s.startPlexHLS(ctx, pr.User, ps.ID, p.sessionID, hlsRequest)
 	if err != nil && playbackAdmissionInterrupted(w, r, ctx) {
 		s.log.Warn("HLS start interrupted", "key", p.key, "session", p.sessionID, "phase", "encoder start", "err", ctx.Err())
 		return
@@ -2954,7 +3179,15 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dec = liveSessionDecision(hs, dec)
+	if plexAndroidTVClient(startPR) && dec.AudioCodec != "" && !dec.AudioCopy {
+		s.log.Info("Plex HLS audio converted", "session", p.sessionID, "codec", dec.AudioCodec,
+			"channels", dec.AudioChannels, "declaredTargets", streamingAudioTarget(startPR.ProfileExtra, p.protocol),
+			"requestedTargets", entry.requested.caps.TranscodeAudioCodecs, "outputTargets", entry.caps.TranscodeAudioCodecs,
+			"decoderCodecs", entry.caps.AudioCodecs, "audioLimits", entry.caps.AudioLimits,
+			"surroundStallHint", entry.caps.SegmentedSurroundOff, "reason", dec.Reason)
+	}
 	s.bindTranscodeStarted(entry, dec, p.offset)
+	s.saveRestartHLS(ctx, entry, hs, hlsRequest)
 	s.notePlexEncoder(p.sessionID, frontend.StreamHLS, dec, p.offset)
 	body := s.masterPlaylist(r, entry, hs, ps.Info, dec)
 	unlockEncoder()
@@ -3155,6 +3388,34 @@ func preferMeasuredCopyOpening(rungs []frontend.HLSRung, budgetKbps int) []front
 	return rungs
 }
 
+// rearmCompletedHLSDecision handles a stop received during the source wait.
+// Only a decision that subsequently published a live, unused delivery for
+// this exact player and title can be re-armed. The caller holds the owner gate.
+func (s *Server) rearmCompletedHLSDecision(pr *Request, p *playRequest, owner frontend.DecisionOwner) bool {
+	entry, ok := s.transcodes.get(p.sessionID)
+	if !ok || entry.started || entry.playID == "" || entry.key != p.key ||
+		entry.userID != pr.User.ID || entry.clientID != pr.ClientID || entry.playbackID != pr.SessionID ||
+		s.playbackOwners.Stale(pr.User.ID, pr.ClientID, p.key, pr.SessionID) {
+		return false
+	}
+	ps, ok := s.playback().Session(entry.playID)
+	if !ok || ps == nil || ps.Liveness == frontend.SessionLivenessStopped {
+		return false
+	}
+	s.decisionArms.Arm(owner, p.key)
+	s.clearAttemptTermination(owner.ID)
+	s.log.Info("Plex HLS start re-armed", "key", p.key, "reason", "decision_completed_after_stop")
+	return true
+}
+
+func (s *Server) finishLateHLSStart(w http.ResponseWriter, r *http.Request, pr *Request, p *playRequest, reason string) {
+	s.log.Info("Plex HLS start refused", "key", p.key, "reason", reason)
+	if r.Method == http.MethodGet {
+		s.reportPlaybackFailure(r.Context(), pr, p, nil, frontend.ErrPlaybackAlreadyStopped)
+	}
+	writeMasterPlaylist(w, r, "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXT-X-ENDLIST\n")
+}
+
 func writeMasterPlaylist(w http.ResponseWriter, r *http.Request, body string) {
 	if body == "" {
 		writeHTTPError(w, http.StatusServiceUnavailable)
@@ -3186,6 +3447,11 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 	}
 	hs, entry := s.plexMediaSession(r, id)
 	if hs == nil {
+		if r.Method == http.MethodGet && s.queueRestartHLS(r.Context(), FromContext(r.Context()), 0, id, 0, chi.URLParam(r, "*")) {
+			w.Header().Set("Retry-After", "1")
+			writeHTTPError(w, http.StatusServiceUnavailable)
+			return
+		}
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
@@ -3222,6 +3488,11 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 					continue
 				}
 				if strings.HasSuffix(name, ".m3u8") {
+					if rungID == "base" {
+						var finish func()
+						w, finish = s.watchDV81Opening(w, r, entry, true)
+						defer finish()
+					}
 					playlistStarted := time.Now()
 					s.serveStreamManifest(w, r, id, func(w http.ResponseWriter, r *http.Request) {
 						ls.ServeRungPlaylist(w, r, rungID)
@@ -3240,9 +3511,15 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 					writeHTTPError(w, http.StatusNotFound)
 					return
 				}
+				if rungID == "base" && n != frontend.InitSegment {
+					var finish func()
+					w, finish = s.watchDV81Opening(w, r, entry, false)
+					defer finish()
+				}
 				w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
 				defer finish()
 				cw := s.newCountWriter(w, r)
+				r = frontend.ObserveStartupSegment(r, s.playback(), entry.playID, n != frontend.InitSegment)
 				ls.ServeRungSegment(s.prerollEncodedBytes(cw, r, entry.key), r, rungID, n)
 				cw.finish()
 				return
@@ -3250,6 +3527,8 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	if strings.HasSuffix(name, ".m3u8") {
+		w, finish := s.watchDV81Opening(w, r, entry, true)
+		defer finish()
 		playlistStarted := time.Now()
 		s.serveStreamManifest(w, r, id, hs.ServePlaylist)
 		playlistWait := time.Since(playlistStarted)
@@ -3266,10 +3545,16 @@ func (s *Server) handleTranscodeSession(w http.ResponseWriter, r *http.Request) 
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}
+	if n != frontend.InitSegment {
+		var finish func()
+		w, finish = s.watchDV81Opening(w, r, entry, false)
+		defer finish()
+	}
 	w, finish := frontend.TrackEncodedResponse(w, r, s.playback(), entry.playID)
 	defer finish()
 	cw := s.newCountWriter(w, r)
 	if n != frontend.InitSegment {
+		r = frontend.ObserveStartupSegment(r, s.playback(), entry.playID, true)
 		hs.ServeSegment(s.prerollEncodedBytes(cw, r, entry.key), r, n)
 	} else {
 		hs.ServeSegment(cw, r, n)
@@ -3462,8 +3747,9 @@ func (s *Server) handleTranscodeStop(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTranscodeSessions(w http.ResponseWriter, r *http.Request) {
 	mc := &model.MediaContainer{}
 	u := FromContext(r.Context()).User
+	now := s.now()
 	for _, e := range s.sessions.list() {
-		if !u.IsOwner && e.user.ID != u.ID {
+		if (!u.IsOwner && e.user.ID != u.ID) || s.isAwaySessionEntry(e, now) {
 			continue
 		}
 		if te, ok := s.activeTranscodeForSession(e); ok {
@@ -4169,8 +4455,15 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 	}
 	key, releaseID, found := s.partTitle(id)
 	if !found {
-		writeHTTPError(w, http.StatusNotFound)
-		return
+		key = partItemHint(r.URL.Query())
+		if key == 0 {
+			writeHTTPError(w, http.StatusNotFound)
+			return
+		}
+		releaseID = s.unboundPartSelector(ctx, pr, key, id)
+		if releaseID == "" {
+			s.logMissingVersionPart(ctx, key, id)
+		}
 	}
 	if isReleaseChoice(releaseID) && (download || !s.canChooseRelease(pr.User)) {
 		writeHTTPError(w, http.StatusForbidden)
@@ -4409,6 +4702,9 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		if isReleaseChoice(releaseID) {
 			caps = s.releaseChoiceCaps(pr, key)
 		}
+		if !download && r.Method == http.MethodGet && pr.ClientID != "" {
+			caps.RestartRangeStart = restartRangeStart(r.Header.Get("Range"))
+		}
 		if download && releaseID == "" {
 			if mh := s.cfg().Downloads.MaxHeight; mh > 0 && (caps.MaxHeight == 0 || caps.MaxHeight > mh) {
 				caps.MaxHeight = mh
@@ -4422,7 +4718,7 @@ func (s *Server) handlePart(w http.ResponseWriter, r *http.Request) {
 		s.observeClientAdmission(pr, caps)
 		// A restart after a track change keeps the release being watched.
 		partSelector := releaseID
-		if admittedRelease != "" {
+		if admittedRelease != "" && !isVaultPackChoice(releaseID) {
 			partSelector = admittedRelease
 		}
 		partCtx := context.WithValue(ctx, partDownloadCtxKey{}, download)
@@ -4601,7 +4897,10 @@ func (s *Server) handlePartSelect(w http.ResponseWriter, r *http.Request) {
 	}
 	// Resolve and authorize the part before interpreting either selector.
 	key, _, found := s.partTitle(rawID)
-	if !found || (!s.isExpKindKey(key) && s.catalog() == nil) {
+	if !found {
+		key = partItemHint(r.URL.Query())
+	}
+	if key == 0 || (!s.isExpKindKey(key) && s.catalog() == nil) {
 		writeHTTPError(w, http.StatusNotFound)
 		return
 	}

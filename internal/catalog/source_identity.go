@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -262,6 +263,28 @@ const (
 	externalTVDB core.MetadataSourceID = "@tvdb"
 )
 
+// CachedIMDbID reads the mirrored ID or a unique stored IMDb identity binding.
+func (c *Catalog) CachedIMDbID(ctx context.Context, key core.RatingKey) string {
+	key, err := c.ResolveTitleAlias(ctx, key)
+	if err != nil || (key.Kind() != core.KindMovie && key.Kind() != core.KindShow) {
+		return ""
+	}
+	if st, err := c.loadByKey(ctx, key); err == nil && st.t.IDs.IMDB != "" {
+		return st.t.IDs.IMDB
+	}
+	rows, err := c.db.QueryContext(ctx, `SELECT provider_id FROM catalog_identity
+ WHERE key=? AND kind=? AND provider=? LIMIT 2`, key, key.Kind(), externalIMDb)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var id string
+	if !rows.Next() || rows.Scan(&id) != nil || rows.Next() || rows.Err() != nil {
+		return ""
+	}
+	return id
+}
+
 func externalTitleRefs(typ core.MediaType, ids core.IDs) []core.ProviderRef {
 	var refs []core.ProviderRef
 	if strings.TrimSpace(ids.IMDB) != "" {
@@ -425,6 +448,59 @@ func (c *Catalog) ResolveTitleAliasForWrite(ctx context.Context, tx *sql.Tx, key
 	return key, nil
 }
 
+// ResolveTitleAliasesForWrite holds the same alias locks as a single-key
+// write. Publication locks affected legacy keys and flattens their redirects.
+func (c *Catalog) ResolveTitleAliasesForWrite(ctx context.Context, tx *sql.Tx, keys []core.RatingKey) (map[core.RatingKey]core.RatingKey, error) {
+	var allocated, locks []int64
+	pg := store.DialectOf(c.db) == store.Postgres
+	for _, key := range keys {
+		if key.Allocated() {
+			allocated = append(allocated, int64(key))
+			if pg {
+				locks = append(locks, store.LockHash("catalog-source-alias:"+key.String()))
+			}
+		}
+	}
+	if len(allocated) == 0 {
+		return nil, nil
+	}
+	// Acquire the locks in a separate statement so the subsequent reads
+	// see any alias publication that committed while we were waiting.
+	if pg {
+		data, err := json.Marshal(locks)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(id) FROM (
+SELECT DISTINCT CAST(value AS BIGINT) AS id FROM json_array_elements_text(CAST(? AS JSON)) ORDER BY id
+) AS alias_locks`, string(data)); err != nil {
+			return nil, err
+		}
+	}
+	data, err := json.Marshal(allocated)
+	if err != nil {
+		return nil, err
+	}
+	source := `SELECT CAST(value AS BIGINT) FROM json_each(?)`
+	if pg {
+		source = `SELECT CAST(value AS BIGINT) FROM json_array_elements_text(CAST(? AS JSON))`
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT old_key,canonical_key FROM catalog_identity_alias WHERE old_key IN (`+source+`)`, string(data))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[core.RatingKey]core.RatingKey)
+	for rows.Next() {
+		var old, canonical core.RatingKey
+		if err := rows.Scan(&old, &canonical); err != nil {
+			return nil, err
+		}
+		out[old] = canonical
+	}
+	return out, rows.Err()
+}
+
 func lockSourceAlias(ctx context.Context, db *sql.DB, tx *sql.Tx, key core.RatingKey) error {
 	return store.LockKey(ctx, store.DialectOf(db), tx, "catalog-source-alias:"+key.String())
 }
@@ -440,37 +516,38 @@ func sourceAliasKey(ctx context.Context, db identityDB, key core.RatingKey) (cor
 
 // ResolveTitleAliases resolves a page of client-held keys without per-item reads.
 func (c *Catalog) ResolveTitleAliases(ctx context.Context, keys []core.RatingKey) (map[core.RatingKey]core.RatingKey, error) {
-	var allocated []any
+	var allocated []core.RatingKey
 	for _, key := range keys {
 		if key.Allocated() {
-			allocated = append(allocated, int64(key))
+			allocated = append(allocated, key)
 		}
 	}
+	if len(allocated) == 0 {
+		return nil, nil
+	}
+	member, args := c.keyMembership("old_key", false, allocated)
+	query := "SELECT old_key,canonical_key FROM catalog_identity_alias WHERE " + member
+	if len(allocated) > inlineKeyLimit && store.DialectOf(c.db) == store.Postgres {
+		query = "SELECT a.old_key,a.canonical_key FROM " + pgKeySource + `
+			CROSS JOIN LATERAL (SELECT old_key,canonical_key FROM catalog_identity_alias WHERE old_key=keys.key OFFSET 0) a`
+	}
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
 	var redirects map[core.RatingKey]core.RatingKey
-	for batch := range store.Chunks(allocated, 400) {
-		rows, err := c.db.QueryContext(ctx, `SELECT old_key,canonical_key FROM catalog_identity_alias
-			WHERE old_key IN (`+placeholders(len(batch))+`)`, batch...)
-		if err != nil {
+	for rows.Next() {
+		var old, canonical core.RatingKey
+		if err := rows.Scan(&old, &canonical); err != nil {
 			return nil, err
 		}
-		for rows.Next() {
-			var old, canonical core.RatingKey
-			if err := rows.Scan(&old, &canonical); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			if redirects == nil {
-				redirects = make(map[core.RatingKey]core.RatingKey)
-			}
-			redirects[old] = canonical
+		if redirects == nil {
+			redirects = make(map[core.RatingKey]core.RatingKey)
 		}
-		err = rows.Err()
-		rows.Close()
-		if err != nil {
-			return nil, err
-		}
+		redirects[old] = canonical
 	}
-	return redirects, nil
+	return redirects, rows.Err()
 }
 
 // PreviousTitleKeys returns the published keys replaced by a canonical title.
@@ -713,24 +790,68 @@ func (c *Catalog) MaterializeSourceTitle(ctx context.Context, ref core.ProviderR
 }
 
 func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source core.MetadataSourceID, replace bool) error {
+	var aliasLocks sourceAliasLocks
+	return c.retryCatalogWrite(ctx, func(ctx context.Context) error {
+		candidate := *t
+		if err := c.tryStoreSourceDetails(ctx, &candidate, source, replace, &aliasLocks); err != nil {
+			return err
+		}
+		*t = candidate
+		return nil
+	})
+}
+
+func (c *Catalog) tryStoreSourceDetails(ctx context.Context, t *core.Title, source core.MetadataSourceID, replace bool, aliasLocks *sourceAliasLocks) error {
 	now := c.now().Unix()
-	tx, err := c.db.BeginTx(ctx, nil)
+	dialect := store.DialectOf(c.db)
+	var opts *sql.TxOptions
+	if dialect == store.Postgres && len(*aliasLocks) > 0 {
+		opts = &sql.TxOptions{Isolation: sql.LevelRepeatableRead}
+	}
+	tx, err := c.db.BeginTx(ctx, opts)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := store.LockKey(ctx, store.DialectOf(c.db), tx, "title-match:"+t.Key.String()); err != nil {
+	if err := store.LockKey(ctx, dialect, tx, "title-match:"+t.Key.String()); err != nil {
 		return err
 	}
-	if _, _, err := lockTitleRow(ctx, tx, t.Key, store.DialectOf(c.db) == store.Postgres); err != nil {
-		return err
-	}
-	if t.Key.Allocated() {
-		key, err := sourceAliasKey(ctx, tx, t.Key)
+	if dialect == store.Postgres && (t.Key.Allocated() || len(*aliasLocks) > 0) {
+		original := t.Key
+		key, err := sourceAliasKey(ctx, tx, original)
 		if err != nil {
 			return err
 		}
+		keys := aliasLocks.appendKeys([]int64{int64(original), int64(key)})
+		if _, err := store.LockCatalogueTitles(ctx, tx, keys, nil, nil); err != nil {
+			return err
+		}
+		if original.Allocated() {
+			// Lock the alias row after the title rows. An alias changed since
+			// a repeatable-read snapshot causes a serialization retry here.
+			var current core.RatingKey
+			err := tx.QueryRowContext(ctx, `SELECT canonical_key FROM catalog_identity_alias WHERE old_key=? FOR UPDATE`, original).Scan(&current)
+			if errors.Is(err, sql.ErrNoRows) {
+				current = original
+			} else if err != nil {
+				return err
+			}
+			if current != key {
+				return errAliasLockScopeChanged
+			}
+		}
 		t.Key = key
+	} else {
+		if _, _, err := lockTitleRow(ctx, tx, t.Key, dialect == store.Postgres); err != nil {
+			return err
+		}
+		if t.Key.Allocated() {
+			key, err := sourceAliasKey(ctx, tx, t.Key)
+			if err != nil {
+				return err
+			}
+			t.Key = key
+		}
 	}
 	ids, match, err := titleIdentityAt(ctx, tx, t.Key, t.Type, t.IDs)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -741,7 +862,7 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 	}
 	t.IDs = mergeSourceIDs(t.IDs, ids)
 	preserveCounts := replace && source != core.MetadataTMDB && t.ChildCount == 0 && t.LeafCount == 0
-	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: store.DialectOf(c.db) == store.Postgres}, now); err != nil {
+	if err := upsertOne(ctx, tx, *t, upsertOpts{browsable: t.IsReleased(c.now()), detail: true, replaceMetadata: replace, preserveCounts: preserveCounts, postgres: dialect == store.Postgres}, now); err != nil {
 		return err
 	}
 	if t.Key.Allocated() && t.IDs.TMDB > 0 {
@@ -761,7 +882,7 @@ func (c *Catalog) storeSourceDetails(ctx context.Context, t *core.Title, source 
 	if err != nil {
 		return err
 	}
-	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys([]core.Title{*t}))
+	aliases, err := c.reconcilePackedWrites(ctx, tx, packedWriteKeys([]core.Title{*t}), aliasLocks)
 	if err != nil {
 		return err
 	}

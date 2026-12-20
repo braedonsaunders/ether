@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
 const channelReadyTTL = 5 * time.Minute
@@ -32,7 +33,7 @@ func (s *Service) ReadyChannelRelease(ctx context.Context, req core.ResolveReque
 		if pin, _ := s.pinForResolve(req); pin != nil {
 			results = withRelease(results, pin.Release)
 		}
-		if vc := s.viewerTitleChoiceForResolve(req, channelExcludeSet(req.Exclude)); vc != nil {
+		if vc := s.viewerTitleChoiceForResolve(req, channelExcludeSet(req.Exclude, req.SetAsideSlow)); vc != nil {
 			results = withRelease(results, vc.Release)
 		}
 	}
@@ -49,13 +50,19 @@ func (s *Service) ReadyRememberedChannelRelease(ctx context.Context, req core.Re
 	return got, ok
 }
 
-func channelExcludeSet(ids []string) map[string]bool {
-	if len(ids) == 0 {
+func channelExcludeSet(lists ...[]string) map[string]bool {
+	total := 0
+	for _, ids := range lists {
+		total += len(ids)
+	}
+	if total == 0 {
 		return nil
 	}
-	out := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		out[id] = true
+	out := make(map[string]bool, total)
+	for _, ids := range lists {
+		for _, id := range ids {
+			out[id] = true
+		}
 	}
 	return out
 }
@@ -75,15 +82,15 @@ func (s *Service) readyChannelFromMode(ctx context.Context, req core.ResolveRequ
 		route = &usenetRouting{only: cfg.SourceAlwaysFirst, preferLocal: core.IsAutoVersionSelector(req.Prefer)}
 		results = expandReleaseFallbacks(results)
 	}
-	exclude := channelExcludeSet(req.Exclude)
+	exclude := channelExcludeSet(req.Exclude, req.SetAsideSlow)
 	explicitPrefer := req.Prefer != "" && !core.IsAutoVersionSelector(req.Prefer)
 	profile := SelectProfileForTitle(s.qualityCfg(), req.Client, req.User, req.Title, s.membershipFor(ctx, req.Title))
 
-	publishCutoff := moviePublishCutoff(req.Title)
+	publication := releasepolicy.MoviePublicationFor(req.Title, s.now())
 	eligible := func(r core.Release, requireVerified bool) bool {
 		if explicitPrefer && r.ID != req.Prefer || exclude[r.ID] || excludedByRelease(req.ExcludeReleases, r) ||
 			r.Size <= 0 || r.Info.FullSeason || s.isBadRelease(r) || s.recentlyFailedRelease(r) ||
-			!s.ChannelSourceAllowed(r, req.Client, req.Title) || moviePublishRejection(r, publishCutoff) != "" {
+			!s.ChannelSourceAllowed(r, req.Client, req.Title) || publication.Reject(r) != "" {
 			return false
 		}
 		if requireVerified {

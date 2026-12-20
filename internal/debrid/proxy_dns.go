@@ -105,13 +105,28 @@ func (s *Service) attestProviderLink(provider Provider, p *Payload) {
 	}
 }
 
-func (s *Service) withProviderLinkDNS(ctx context.Context, p Payload, target string) context.Context {
-	if s == nil || len(s.opts.ProviderLinkKey) == 0 || p.URL != target || p.ProviderLinkProof == "" {
-		return ctx
+func (s *Service) hasProviderLinkProof(p Payload) bool {
+	if s == nil || len(s.opts.ProviderLinkKey) == 0 || p.ProviderLinkProof == "" {
+		return false
 	}
 	proof, err := hex.DecodeString(p.ProviderLinkProof)
-	if err != nil || !hmac.Equal(proof, providerLinkMAC(s.opts.ProviderLinkKey, p)) {
-		return ctx
+	return err == nil && hmac.Equal(proof, providerLinkMAC(s.opts.ProviderLinkKey, p))
+}
+
+func (s *Service) withProviderLinkDNS(ctx context.Context, p Payload, target string) context.Context {
+	if p.URL == target && s.hasProviderLinkProof(p) {
+		return safefetch.WithProxyDNSOrigin(ctx, target)
 	}
-	return safefetch.WithProxyDNSOrigin(ctx, p.URL)
+	return ctx
+}
+
+// replayProviderLink is called after the provider approves the new CDN edge.
+// A legacy or unverified link cannot grant proxy DNS access to another host.
+func (s *Service) replayProviderLink(p Payload, target string) Payload {
+	verified := s.hasProviderLinkProof(p)
+	p.URL, p.ProviderLinkProof, p.OnReplayEdge = target, "", true
+	if verified {
+		p.ProviderLinkProof = hex.EncodeToString(providerLinkMAC(s.opts.ProviderLinkKey, p))
+	}
+	return p
 }

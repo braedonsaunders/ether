@@ -1,5 +1,6 @@
 import type { TitleCard } from "../../../lib/contract";
 import type {
+  AgeStylePreviews,
   ArtworkExplanation,
   BuiltinLayerId,
   CanvasElementKind,
@@ -58,7 +59,7 @@ export type PosterEditorCanvasProps = {
   onZoomChange?: (zoom: number) => void;
   safeGuides?: boolean;
   disabled?: boolean;
-  onLayersMeasured?: (layers: CanvasLayer[]) => void;
+  onLayersMeasured?: (layers: CanvasLayer[], previews?: AgeStylePreviews) => void;
 };
 
 export type LooksStripProps = {
@@ -84,6 +85,7 @@ export type PosterInspectorProps = {
   settings: Overlays;
   selectedId: string | null;
   measuredLayers?: CanvasLayer[];
+  ageStylePreviews?: AgeStylePreviews;
   liveTransform?: LiveLayerTransform | null;
   explanation?: ArtworkExplanation | null;
   explanationLoading?: boolean;

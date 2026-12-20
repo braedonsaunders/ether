@@ -270,15 +270,17 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 		return nil
 	}
 	var bytesNeeded int64
+	var removing bool
 	for _, w := range writes {
 		if !w.discarded.Load() {
 			bytesNeeded += int64(len(w.raw))
+			removing = removing || w.remove
 		}
 	}
-	if bytesNeeded == 0 {
+	if bytesNeeded == 0 && !removing {
 		return nil
 	}
-	if v.diskUsage != nil {
+	if bytesNeeded > 0 && v.diskUsage != nil {
 		total, free, err := v.diskUsage()
 		if err == nil && free-bytesNeeded < segcache.MinFreeBytes(total) {
 			return errArtworkDiskReserve
@@ -287,7 +289,14 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 	packs := make(map[string]int64)
 	index := make([]indexedArtwork, 0, len(writes))
 	for _, w := range writes {
-		if len(w.raw) == 0 || w.discarded.Load() {
+		if w.discarded.Load() {
+			continue
+		}
+		if w.remove {
+			index = append(index, indexedArtwork{write: w})
+			continue
+		}
+		if len(w.raw) == 0 {
 			continue
 		}
 		if onlyMissing {
@@ -339,8 +348,10 @@ func (v *packStore) putBatch(ctx context.Context, writes []*packWrite, onlyMissi
 		return nil
 	}
 	// All offsets become visible together, after syncing each affected pack.
-	if err := v.syncActivePack(); err != nil {
-		return err
+	if len(packs) > 0 {
+		if err := v.syncActivePack(); err != nil {
+			return err
+		}
 	}
 	return v.publishBatch(ctx, packs, index)
 }
@@ -366,6 +377,12 @@ ON CONFLICT(node,pack) DO UPDATE SET bytes=excluded.bytes`, v.node, pack, end); 
 	}
 	for _, e := range index {
 		w := e.write
+		if w.remove {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM artwork_entries WHERE node=? AND key=?`, v.node, w.key); err != nil {
+				return err
+			}
+			continue
+		}
 		w.indexedKept = w.kept.Load()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO artwork_entries(node,key,pack,off,bytes,content_type,width,height,digest,kept,used)
 VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node,key) DO UPDATE SET pack=excluded.pack,off=excluded.off,bytes=excluded.bytes,
@@ -407,7 +424,7 @@ func artworkPayload(raw []byte) []byte {
 
 func (v *packStore) read(ctx context.Context, key string) ([]byte, string, time.Time, bool) {
 	if w := v.queue.lookup(key); w != nil {
-		return w.raw, w.ct, w.used, true
+		return w.raw, w.ct, w.used, !w.remove
 	}
 	select {
 	case <-v.initialized:
@@ -431,7 +448,7 @@ func (v *packStore) read(ctx context.Context, key string) ([]byte, string, time.
 		}
 	}
 	if w := v.queue.lookup(key); w != nil {
-		return w.raw, w.ct, w.used, true
+		return w.raw, w.ct, w.used, !w.remove
 	}
 	return nil, "", time.Time{}, false
 }

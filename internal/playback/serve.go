@@ -222,6 +222,7 @@ func (m *Manager) ServeRelayedRange(w http.ResponseWriter, r *http.Request, sess
 }
 
 func (m *Manager) serveRange(w http.ResponseWriter, r *http.Request, sessionID string, allowPrefix bool) {
+	core.SetMediaPaced(w, false)
 	s := m.lookup(sessionID)
 	if s == nil {
 		http.Error(w, "unknown playback session", http.StatusNotFound)
@@ -439,8 +440,28 @@ func (m *Manager) streamClientRange(ctx context.Context, w io.Writer, s *session
 	if m.opts.TracePlayback || (openingRange > 0 && openingRange <= 8) {
 		rangeStarted = time.Now()
 	}
+	g.mu.Lock()
+	media := g.info.StartupMedia
+	if g.info.Estimated {
+		media = core.MediaByteSpan{}
+	}
+	if media.End <= media.Start && g.info.KeyframesSource != "" && len(g.info.Keyframes) > 0 {
+		// A cached index can establish media positions when the original probe
+		// did not have container bounds. Never extend it into the unknown tail.
+		first, last := g.info.Keyframes[0], g.info.Keyframes[len(g.info.Keyframes)-1]
+		media = core.MediaByteSpan{Start: first.Offset, End: last.Offset + int64(max(1, last.SampleSize))}
+	}
+	g.mu.Unlock()
+	writeOffset := start
+	checkStartupMedia := !core.IsPlaybackProbe(ctx)
 	count := func(n int) {
 		now := m.now()
+		nextOffset := writeOffset + int64(n)
+		if n > 0 && checkStartupMedia && media.Overlaps(writeOffset, nextOffset) {
+			s.noteStartupMedia(g, now)
+			checkStartupMedia = false
+		}
+		writeOffset = nextOffset
 		s.bytes.Add(int64(n))
 		if n > 0 {
 			if !rangeStarted.IsZero() {
@@ -925,7 +946,8 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 		defer close(ch)
 		pos, rem := off, length
 		first := !background
-		if grant != nil && first && grant.gen == g && grant.CompareAndSwap(true, false) {
+		if grant != nil && first && grant.gen == g &&
+			!(encoderRange && g.encoderWarmPending(pos)) && grant.CompareAndSwap(true, false) {
 			if _, concurrent := g.src.(core.ConcurrentRangeReaderAt); !concurrent {
 				if src, ok := g.src.(core.ProvisionalReaderAt); ok {
 					n, proceed := m.copyArticlePrefix(ctx, g, src, ch, pool, pos, rem, meter, encoderRange, interrupt)
@@ -960,8 +982,25 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 			var views [][]byte
 			readAt := time.Now()
 			var readFinished func()
+			sourceCtx := ctx
+			if encoderRange && !background && g.encoderWarmPending(pos) {
+				sourceCtx = core.WithEncoderWarmPending(ctx)
+			}
 			if meter && g.sess.current() == g {
 				readFinished = g.reads.beginRange(m.now(), pos, want, interrupt)
+			}
+			readCtx := sourceCtx
+			cancelRead := func() {}
+			var warmed int
+			if !background {
+				if retry, ok := g.src.(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
+					if budget, ok := ctx.Value(directReadBudgetKey{}).(time.Duration); ok && budget > 0 {
+						readCtx, cancelRead = context.WithTimeout(sourceCtx, budget)
+					}
+				}
+				var limit int
+				warmed, limit = g.openingRead(readCtx, (*bp)[:want], pos, encoderRange)
+				want = int64(limit)
 			}
 			if background {
 				if core.IsWarmExtras(ctx) {
@@ -975,31 +1014,28 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 				} else {
 					n, err = g.src.ReadAt((*bp)[:want], pos)
 				}
+			} else if err = readCtx.Err(); err != nil {
+				// Waiting for a warmed part uses the same deadline as demand.
+			} else if warmed > 0 {
+				n = warmed
 			} else if cr, ok := g.src.(core.ConcurrentRangeReaderAt); ok {
 				// Each HTTP response owns its producer, including overlapping
 				// direct-play Cues and mid-file seeks. The backend bounds stalls.
 				// Do not retire its remaining blocks with a per-chunk context.
-				n, err = cr.ReadAtConcurrentContext(ctx, (*bp)[:want], pos)
+				n, err = cr.ReadAtConcurrentContext(sourceCtx, (*bp)[:want], pos)
 			} else if cr, ok := g.src.(core.ContextReaderAt); ok {
-				readCtx := ctx
-				cancelRead := func() {}
-				if retry, ok := g.src.(core.DirectPlayRetrier); ok && retry.RetryDirectPlay() {
-					if budget, ok := ctx.Value(directReadBudgetKey{}).(time.Duration); ok && budget > 0 {
-						readCtx, cancelRead = context.WithTimeout(ctx, budget)
-					}
-				}
 				if vr, ok := g.src.(core.ViewReaderAt); ok && !copyOnlyViews {
 					n, views, err = vr.ReadViewsAtContext(readCtx, (*bp)[:want], pos)
 				} else {
 					n, err = cr.ReadAtContext(readCtx, (*bp)[:want], pos)
 				}
-				if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
-					err = errDirectReadDeadline
-				}
-				cancelRead()
 			} else {
 				n, err = g.src.ReadAt((*bp)[:want], pos)
 			}
+			if err != nil && errors.Is(readCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+				err = errDirectReadDeadline
+			}
+			cancelRead()
 			if stats, _ := ctx.Value(probeRangeReadsKey{}).(*probeRangeReads); stats != nil {
 				stats.reads.Add(1)
 				stats.bytes.Add(int64(n))
@@ -1058,10 +1094,26 @@ func (m *Manager) copyRange(ctx context.Context, w io.Writer, g *generation, off
 	}()
 	flushFirst := !background
 	// Scoped background reads share the input's lifetime. Only primary input
-	// writes tell the encoder watchdog that FFmpeg is consuming its input.
+	// responses contribute to the encoder watchdog's view of source delivery.
 	trackInput := input != nil && meter
 	direct, _ := ctx.Value(directBitrateRestartKey{}).(bool)
-	for c := range ch {
+	for {
+		var c chunk
+		var ok bool
+		if trackInput {
+			select {
+			case c, ok = <-ch:
+			default:
+				input.waitingForData.Add(1)
+				c, ok = <-ch
+				input.waitingForData.Add(-1)
+			}
+		} else {
+			c, ok = <-ch
+		}
+		if !ok {
+			break
+		}
 		if direct && g.sess.directBitrateRestart.Load() {
 			cancel()
 			if c.buf != nil {
@@ -1318,12 +1370,19 @@ func (m *Manager) serveLoopback(w http.ResponseWriter, r *http.Request) {
 			stats.ranges.Add(1)
 			bodyCtx = context.WithValue(bodyCtx, probeRangeReadsKey{}, stats)
 		}
+		s.mu.Lock()
+		startupEpoch := s.startupDeliveryEpoch
+		tracksStartup := playbackRead && !core.IsPlaybackProbe(bodyCtx) && s.tracksStartupDeliveryLocked(g)
+		s.mu.Unlock()
 		began, first := time.Now(), true
 		timed := func(n int) {
 			if first {
 				first = false
 				// ffmpeg waits on this byte at every start and seek.
 				if wait := time.Since(began); wait > 250*time.Millisecond && !background {
+					if tracksStartup && wait >= startupStallEvidence {
+						s.noteStartupDeliveryInterruption(g, startupEpoch)
+					}
 					m.log.Info("slow source start", "session", s.id, "release", g.releaseID(), "offset", start, "wait", wait)
 				}
 			}

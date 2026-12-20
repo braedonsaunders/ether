@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/braedonsaunders/ether/internal/perftrace"
 )
 
 var (
@@ -791,14 +793,17 @@ func (s *Service) Poll(ctx context.Context, owner Owner, id string, after *uint6
 		if timedOut || after == nil || value.Revision > *after {
 			return value, nil
 		}
+		finishWait := perftrace.StartIntentionalWait(ctx)
 		select {
 		case <-changed:
 		case <-ctx.Done():
+			finishWait()
 			return DiscSession{}, ctx.Err()
 		case <-ss.ctx.Done():
 		case <-timer.C:
 			timedOut = true
 		}
+		finishWait()
 	}
 }
 

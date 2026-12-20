@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"errors"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -30,6 +32,11 @@ type personalHomeKey struct {
 	protocol string
 	viewerID int64
 	prefix   string
+}
+
+type personalHomeHash struct {
+	config  string
+	content [sha256.Size]byte
 }
 
 type personalHomeWrite struct {
@@ -74,6 +81,16 @@ func (p personalHomeDisk) SavePersonalHome(ctx context.Context, protocol string,
 	key := homeDiskKey(protocol, viewerID, config)
 	write := personalHomeWrite{config: config, body: string(body), at: time.Now().UnixMilli()}
 	if q := p.app.personalHomeWrites; q != nil {
+		hash := personalHomeHash{config, sha256.Sum256(body)}
+		if pending, ok := q.Pending(key); ok {
+			if pending.config == config && sha256.Sum256([]byte(pending.body)) == hash.content {
+				return nil
+			}
+		} else if cache := p.app.personalHomeHashes; cache != nil {
+			if stored, ok := cache.Get(key); ok && stored == hash {
+				return nil
+			}
+		}
 		if !q.Enqueue(key, write) {
 			return core.ErrNotAvailable
 		}
@@ -83,6 +100,10 @@ func (p personalHomeDisk) SavePersonalHome(ctx context.Context, protocol string,
 }
 
 func (a *App) initPersonalHomeWriter() {
+	// On a shared database another node can replace a saved layout.
+	if store.DialectOf(a.db) == store.SQLite {
+		a.personalHomeHashes = lru.New(lru.Options[personalHomeKey, personalHomeHash]{MaxEntries: 2048})
+	}
 	a.personalHomeWrites = store.NewOutbox(store.OutboxOptions[personalHomeKey, personalHomeWrite]{
 		SQLiteDB: a.db,
 		Name:     "MediaBrowser personal Home", Logger: a.log, Cap: 2048, Timeout: time.Second,
@@ -99,13 +120,27 @@ func (a *App) initPersonalHomeWriter() {
 }
 
 func (a *App) storePersonalHome(ctx context.Context, key personalHomeKey, write personalHomeWrite) error {
+	hash := personalHomeHash{write.config, sha256.Sum256([]byte(write.body))}
+	var body string
+	err := store.WorkDB(ctx, a.db).QueryRowContext(ctx, `SELECT body FROM mediabrowser_personal_home
+		WHERE protocol=? AND viewer_id=? AND config=?`, key.protocol, key.viewerID, write.config).Scan(&body)
+	if err == nil && sha256.Sum256([]byte(body)) == hash.content {
+		if cache := a.personalHomeHashes; cache != nil {
+			cache.Add(key, hash)
+		}
+		return nil
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	tx, finish, err := store.BeginJoinedTx(ctx, a.db)
 	if err != nil {
 		return err
 	}
 	defer finish()
 	if _, err := tx.ExecContext(ctx, `INSERT INTO mediabrowser_personal_home (protocol, viewer_id, config, body, updated_ms)
-VALUES (?,?,?,?,?) ON CONFLICT(protocol, viewer_id, config) DO UPDATE SET body=excluded.body, updated_ms=excluded.updated_ms`,
+VALUES (?,?,?,?,?) ON CONFLICT(protocol, viewer_id, config) DO UPDATE SET body=excluded.body, updated_ms=excluded.updated_ms
+WHERE mediabrowser_personal_home.body<>excluded.body`,
 		key.protocol, key.viewerID, write.config, write.body, write.at); err != nil {
 		return err
 	}
@@ -114,7 +149,13 @@ WHERE protocol=? AND viewer_id=? AND substr(config, 1, length(?))=? AND config<>
 		key.protocol, key.viewerID, key.prefix, key.prefix, write.config); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if cache := a.personalHomeHashes; cache != nil {
+		cache.Add(key, hash)
+	}
+	return nil
 }
 
 func (p personalHomeDisk) PersonalHomeViewers(ctx context.Context) ([]core.User, error) {

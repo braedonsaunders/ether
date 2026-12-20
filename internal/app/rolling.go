@@ -235,25 +235,37 @@ func (a *App) runDeferredPostgresIndexes(ctx context.Context) {
 		gate = startupMigrationsGate(a.cluster.Self().ID, a.cfg.Get().Database.DeferMigrations, clusterLiveAfter, time.Now)
 	}
 	store.RunDeferredPostgresIndexes(ctx, a.db, gate, a.log)
+	if a.catalog != nil {
+		a.catalog.RunPostgresPersonTitleRank(ctx)
+		a.catalog.RunPostgresStoredLexicon(ctx)
+	}
+	if ctx.Err() == nil {
+		// The console drops its progress line now rather than at its next poll.
+		a.publishDashboard()
+	}
 }
 
-// startupMigrationsGate makes the first Prism identity transition a stop-all
-// upgrade even when optional deferral is disabled. The epoch cannot serialize
-// membership writers in released binaries that predate auth/5. This prevents
-// migrating past a live old node; revoking old writer credentials before the
-// transition also prevents an old binary restarting after it (see the runbook).
+// startupMigrationsGate defers migrations with incompatible data changes
+// even when optional deferral is disabled. Old identity writers bypass the
+// Prism epoch. The Prism runbook also revokes old
+// writer credentials to prevent an older binary restarting after migration.
 func startupMigrationsGate(selfID string, deferAll bool, liveAfter time.Duration, now func() time.Time) store.MigrationGate {
 	older := olderNodesGate(selfID, liveAfter, now)
 	return func(ctx context.Context, q store.Querier, pending []string) error {
 		if deferAll {
 			return older(ctx, q, pending)
 		}
+		var incompatible []string
 		for _, migration := range pending {
-			if migration == "auth/5" {
-				return older(ctx, q, []string{"auth/5"})
+			switch migration {
+			case "auth/5":
+				incompatible = append(incompatible, migration)
 			}
 		}
-		return nil
+		if len(incompatible) == 0 {
+			return nil
+		}
+		return older(ctx, q, incompatible)
 	}
 }
 

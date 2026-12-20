@@ -255,7 +255,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 	)
 	sctx := rctx
 	if len(cfg.IndexerIDs) > 0 && s.d.Feeds != nil {
-		sources := s.d.Feeds.FeedSources()
+		sources := s.feedSources()
 		if len(sources) > 0 {
 			skip := make(map[string]bool, len(sources))
 			for _, f := range sources {
@@ -320,7 +320,7 @@ func (s *Service) runRevealSeason(ctx context.Context, seasonKey core.RatingKey)
 
 	var feeds sourceSnapshot
 	if s.d.Feeds != nil {
-		feeds = snapshotSources(s.d.Feeds.FeedSources())
+		feeds = snapshotSources(s.feedSources())
 	}
 	policy := s.policy()
 	gp := s.currentGatePolicy()

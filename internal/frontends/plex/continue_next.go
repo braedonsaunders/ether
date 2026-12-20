@@ -4,7 +4,16 @@ import (
 	"context"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/reqmemo"
+	"github.com/braedonsaunders/ether/internal/frontend/kit/responseexpiry"
 )
+
+type indexedContinueKey struct{}
+
+func indexedContinue(ctx context.Context) bool {
+	_, global := ctx.Value(indexedContinueKey{}).(struct{})
+	return global || buildingHomeScreen(ctx)
+}
 
 func (s *Server) continueExperience(pr *Request) frontend.Continue {
 	return s.continueExperienceForSection(pr, Section{})
@@ -29,6 +38,9 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 			return s.getTitles(withStoredPolicy(ctx), keys)
 		},
 		Unavailable: func(ctx context.Context, t *frontend.Title) bool { return s.sameDayUnavailable(ctx, pr, t) },
+		PrepareAvailability: func(ctx context.Context, titles []frontend.Title) func(*frontend.Title) bool {
+			return s.sameDayUnavailableFunc(ctx, pr, titles)
+		},
 		Fallback: func(ctx context.Context, show frontend.RatingKey, eps []frontend.Title, prepared bool) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
 			var memo showEpisodes
 			if prepared {
@@ -36,6 +48,19 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 			}
 			return s.showOnDeck(ctx, pr, show, memo)
 		},
+	}
+	if order := s.episodeOrder(); order != nil {
+		deckOpts.PrepareOrder = func(ctx context.Context, shows []frontend.RatingKey) context.Context {
+			if !reqmemo.Active(ctx) {
+				ctx = reqmemo.With(ctx)
+			}
+			ctx = reqmemo.WithPageSnapshot(ctx)
+			// Grouped loads effective preferences (including specials) for
+			// this batch and primes stored group layouts. The individual
+			// order operation still applies each show's ordering rules.
+			_, _ = order.Grouped(ctx, pr.User, shows)
+			return ctx
+		}
 	}
 	deckOpts.Order = func(ctx context.Context, show frontend.RatingKey, eps []frontend.Title) ([]frontend.Title, error) {
 		if order := s.episodeOrder(); order != nil {
@@ -52,6 +77,9 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		Grandchildren: func(ctx context.Context, k frontend.RatingKey) ([]frontend.Title, error) {
 			return s.metadataGrandchildren(frontend.WithNoContainerExpand(ctx), pr, k)
 		},
+		Listed: func(ctx context.Context, titles []frontend.Title) []frontend.Title {
+			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
+		}, PrepareVisibility: vis.PrepareTitles,
 		Unrestricted: func(u *frontend.Viewer) bool { return !s.viewerRestricted(u) },
 		NextEpisode: func(ctx context.Context, k frontend.RatingKey) (*frontend.Title, error) {
 			if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
@@ -65,17 +93,29 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 				return nil, frontend.ErrNotFound
 			}
 			return s.catalog().NextEpisode(ctx, k)
-		}, Visible: s.visibleTitle,
+		}, Visible: func(ctx context.Context, u *frontend.User, title *frontend.Title) bool {
+			if title != nil && s.isExpKindKey(title.Key) {
+				return s.canSeePluginTitle(ctx, u, title)
+			}
+			return s.visibleTitle(ctx, u, title)
+		},
 		PreloadRatings: func(ctx context.Context, viewer *frontend.User, items []frontend.Title) context.Context {
 			// Keep inherited series policy with the selected candidates for this
 			// request, even when the shared catalog cache changes generation.
 			return s.withRatingBatch(s.withSeriesRows(ctx, viewer, items), viewer, items)
 		},
 		SameDayUnavailable: func(ctx context.Context, t *frontend.Title) bool { return s.sameDayUnavailable(ctx, pr, t) },
-		GetTitles:          s.getTitles,
-		OnError:            func(err error) { s.log.Warn("load in-progress", "err", err) }}
+		PrepareAvailability: func(ctx context.Context, titles []frontend.Title) func(*frontend.Title) bool {
+			return s.sameDayUnavailableFunc(ctx, pr, titles)
+		},
+		GetTitles: s.getTitles,
+		OnError:   func(err error) { s.log.Warn("load in-progress", "err", err) }}
 	if scope.ID != 0 {
 		vis := s.sectionVisibility(s.ctx, scope)
+		opts.Listed = func(ctx context.Context, titles []frontend.Title) []frontend.Title {
+			return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), titles)
+		}
+		opts.PrepareVisibility = vis.PrepareTitles
 		opts.Visible = func(ctx context.Context, u *frontend.User, t *frontend.Title) bool {
 			return s.visibleTitleWith(ctx, vis, u, t)
 		}
@@ -98,7 +138,25 @@ func (s *Server) continueExperienceForSection(pr *Request, scope Section) fronte
 		opts.EpisodeOrder = s.episodeOrder()
 	}
 	if local, ok := s.catalog().(frontend.ContinueEpisodesCatalog); ok {
-		opts.NextEpisodes = local.ContinueEpisodes
+		reader, indexed := s.catalog().(frontend.HomeEpisodeSuccessors)
+		if indexed {
+			opts.IndexedHome = indexedContinue
+		} else {
+			opts.IndexedHome = buildingHomeScreen
+		}
+		opts.NextEpisodes = func(ctx context.Context, keys []frontend.RatingKey) (map[frontend.RatingKey]*frontend.Title, error) {
+			var rows map[frontend.RatingKey]*frontend.Title
+			var err error
+			if indexed && pr.User != nil && indexedContinue(ctx) {
+				rows, err = reader.HomeNextEpisodes(ctx, pr.User.ID, keys)
+			} else {
+				rows, err = local.ContinueEpisodes(ctx, keys)
+			}
+			if err != nil {
+				responseexpiry.Note(ctx, s.now())
+			}
+			return rows, err
+		}
 	}
 	opts.Filter = s.exp().ContinueFilter(opts.State, opts.Filter)
 	return s.exp().NewContinue(opts)

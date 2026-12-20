@@ -17,10 +17,6 @@ type titleCheck struct {
 	state, reason string
 }
 
-func (s *Service) titleCheck(ctx context.Context, key core.RatingKey) (titleCheck, error) {
-	return s.readTitleCheck(ctx, key, s.snapshotFor(ctx).gatePolicy)
-}
-
 func (s *Service) readTitleCheck(ctx context.Context, key core.RatingKey, gatePolicy string) (titleCheck, error) {
 	var checked int64
 	var c titleCheck

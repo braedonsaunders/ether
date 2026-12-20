@@ -103,7 +103,7 @@ func New(opts Options) *Service {
 		}
 	}
 	if opts.Client == nil {
-		opts.Client = (&safefetch.Guard{}).Client(&http.Client{Transport: egress.Transport(egress.CapMetadata)})
+		opts.Client = (&safefetch.Guard{}).Client(egress.Client(egress.CapMetadata, 0))
 	}
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()

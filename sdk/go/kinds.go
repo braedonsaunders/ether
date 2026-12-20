@@ -180,8 +180,11 @@ type KindChangesRequest struct {
 
 // SourceQuery asks Ether to find sources (Host.ResolveSources).
 type SourceQuery struct {
-	Kind  string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
-	Query string `json:"query,omitempty"`
+	// MediaKind names the caller's kind to use its declared search categories.
+	// Use it in place of Category to include the library's own source.
+	MediaKind string `json:"mediaKind,omitempty"`
+	Kind      string `json:"kind"` // indexer_search|indexer_search_results|indexer_search_cancel|indexers|debrid|debrid_check|debrid_acquire|release_files|usenet_check|nzb_request
+	Query     string `json:"query,omitempty"`
 	// Category accepts comma-separated Newznab IDs or standard family names;
 	// when set with an empty Query, indexer_search requests recent releases.
 	// Source plugins that declared the category answer it too.

@@ -139,7 +139,9 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 	built := append(builtin.All(deps), a.arrTools()...)
 	built = append(built, a.directoryTools()...)
 	built = append(built, a.viewerContactTools()...)
+	built = append(built, a.clientDiagnosticsTool())
 	built = append(built, a.startFreshTool())
+	built = append(built, a.viewerManagementTools()...)
 	if err := c.Register(built...); err != nil {
 		return err
 	}
@@ -155,10 +157,18 @@ func (a *App) registerBuiltinTools(c *tools.Catalogue) error {
 // literal extend.T("...") calls so web/scripts/i18n.mjs extracts every title.
 func builtinToolLabel(name, fallback string) extend.Text {
 	switch name {
+	case "client_diagnostics":
+		return extend.T("Diagnostics from this device")
 	case "start_fresh":
 		return extend.T("Start fresh")
 	case "usenet_staged_health":
 		return extend.T("Start playback before the Usenet check finishes")
+	case "viewer_create":
+		return extend.T("Add viewer")
+	case "viewer_deactivate":
+		return extend.T("Pause access")
+	case "viewer_reactivate":
+		return extend.T("Resume access")
 	case "viewer_contact_get":
 		return extend.T("View viewer contact info")
 	case "viewer_contact_set":
@@ -261,6 +271,10 @@ func builtinToolLabel(name, fallback string) extend.Text {
 		return extend.T("Turn a frontend on or off")
 	case "plugin_enable":
 		return extend.T("Turn a plugin on or off")
+	case "plugin_roles_set":
+		return extend.T("Change what a plugin does")
+	case "plugin_source_scope_set":
+		return extend.T("Where to look for copies")
 	case "server_restart":
 		return extend.T("Restart the server")
 	case "flows_list":
@@ -576,8 +590,17 @@ func (r *appResolverService) Block(ctx context.Context, req resolver.BlockReques
 	return entry, err
 }
 
+// PinnableRelease is LookupRelease without the history fallback.
+func (r *appResolverService) PinnableRelease(id string) (core.Release, bool) {
+	return r.a.resolver.LookupRelease(id)
+}
+
 func (r *appResolverService) PinRelease(ctx context.Context, titleKey core.RatingKey, releaseID, note string) error {
-	rel, ok := r.LookupRelease(releaseID)
+	// Pin only a complete release from recent search results. LookupRelease's
+	// history fallback returns a display stub without protocol or transport
+	// fields; pinning it makes playback treat the release as Usenet and fail
+	// with no failover. Flow pins (appFlowReleases.PinRelease) already do this.
+	rel, ok := r.PinnableRelease(releaseID)
 	if !ok {
 		return resolver.ErrUnknownRelease
 	}
@@ -789,6 +812,28 @@ func (p *appPluginService) SetPluginEnabled(ctx context.Context, id string, enab
 	return err
 }
 
+func (p *appPluginService) SetPluginRoles(ctx context.Context, id string, off []string) (any, error) {
+	mgr := p.mgr()
+	if mgr == nil {
+		return nil, core.ErrNotFound
+	}
+	roles := make([]plugins.Capability, len(off))
+	for i, role := range off {
+		roles[i] = plugins.Capability(role)
+	}
+	rec, err := mgr.SetRoles(ctx, id, roles)
+	return rec.RoleSettings(), err
+}
+
+func (p *appPluginService) SetPluginSourceScope(ctx context.Context, id, scope string) (any, error) {
+	mgr := p.mgr()
+	if mgr == nil {
+		return nil, core.ErrNotFound
+	}
+	rec, err := mgr.SetSourceScope(ctx, id, scope)
+	return rec.RoleSettings(), err
+}
+
 func toPluginInfo(r plugins.Record, h plugins.Health) builtin.PluginInfo {
 	status := h.Status
 	if !r.Enabled {
@@ -809,13 +854,14 @@ func toPluginInfo(r plugins.Record, h plugins.Health) builtin.PluginInfo {
 		detail = h.Reason
 	}
 	return builtin.PluginInfo{
-		ID:      r.ID,
-		Name:    r.Name,
-		Version: r.Version,
-		Kind:    r.Kind,
-		Enabled: r.Enabled,
-		Health:  status,
-		Detail:  detail,
+		ID:           r.ID,
+		Name:         r.Name,
+		Version:      r.Version,
+		Kind:         r.Kind,
+		Enabled:      r.Enabled,
+		Health:       status,
+		Detail:       detail,
+		RoleSettings: r.RoleSettings(),
 	}
 }
 
@@ -1376,37 +1422,38 @@ func (vs *appViewerService) GetViewer(ctx context.Context, id int64) (*core.User
 	if vs.a.users == nil {
 		return nil, nil, core.ErrNotAvailable
 	}
-	users, err := vs.a.users.AllUsers(ctx)
+	info, err := vs.a.users.UserInfoByID(id)
 	if err != nil {
 		return nil, nil, err
 	}
-	for i := range users {
-		if users[i].ID != id {
-			continue
+	var st core.ViewerStats
+	if vs.a.personalize != nil {
+		if stats, err := vs.a.personalize.ViewerStats(ctx, []int64{id}); err == nil {
+			st = stats[id]
 		}
-		u := users[i].User
-		var st core.ViewerStats
-		if vs.a.personalize != nil {
-			if stats, err := vs.a.personalize.ViewerStats(ctx, []int64{id}); err == nil {
-				st = stats[id]
-			}
-		}
-		sum := builtin.ViewerSummary{
-			ID:               u.ID,
-			Username:         u.Username,
-			Title:            u.Title,
-			IsOwner:          u.IsOwner,
-			Active:           users[i].Active,
-			Origin:           users[i].Origin,
-			MaxContentRating: u.MaxContentRating,
-			AllowedLibraries: u.AllowedLibraries,
-			Plays30d:         st.Plays30d,
-			HoursWatched30d:  st.HoursWatched30d,
-			LastActive:       st.LastActive,
-		}
-		return &u, &sum, nil
 	}
-	return nil, nil, core.ErrNotFound
+	u := info.User
+	sum := builtin.ViewerSummary{
+		ID:               u.ID,
+		Username:         u.Username,
+		Title:            u.Title,
+		IsOwner:          u.IsOwner,
+		Active:           info.Active,
+		Origin:           info.Origin,
+		MaxContentRating: u.MaxContentRating,
+		AllowedLibraries: u.AllowedLibraries,
+		Plays30d:         st.Plays30d,
+		HoursWatched30d:  st.HoursWatched30d,
+		LastActive:       st.LastActive,
+	}
+	return &u, &sum, nil
+}
+
+func (vs *appViewerService) ViewerIdentities(ctx context.Context) ([]core.User, error) {
+	if vs.a.users == nil {
+		return nil, core.ErrNotAvailable
+	}
+	return vs.a.users.KnownUsers(ctx)
 }
 
 func (vs *appViewerService) Taste(ctx context.Context, user *core.User) (*core.TasteProfile, error) {

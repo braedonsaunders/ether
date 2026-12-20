@@ -86,6 +86,16 @@ type ArtworkPaletteCache interface {
 	PersistFor(persist func(context.Context, RatingKey) bool)
 }
 
+// PluginArtworkPaletteReader looks up palettes scoped to the plugin that supplied the artwork.
+type PluginArtworkPaletteReader interface {
+	LookupPluginArtwork(key RatingKey, path, pluginID string) *ArtworkPalette
+}
+
+// ProjectedPluginArtworkReader reads an artwork path scoped to its projecting plugin.
+type ProjectedPluginArtworkReader interface {
+	ReadProjectedPluginArtwork(ctx context.Context, pluginID, path string) ([]byte, string, error)
+}
+
 // ArtworkSourceConfig configures a host-backed ArtworkSource.
 type ArtworkSourceConfig struct {
 	Catalog          StoredTitleLookup

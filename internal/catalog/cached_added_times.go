@@ -116,8 +116,8 @@ func readAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys 
 
 func queryAirAddedTimes(ctx context.Context, db *sql.DB, projection string, keys []core.RatingKey, now time.Time) (map[core.RatingKey]time.Time, error) {
 	result := make(map[core.RatingKey]time.Time)
-	filter, args := ratingKeyMembership(db, "t.key", false, keys)
-	rows, err := store.QueryRead(ctx, db, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), args...)...)
+	filter := "t.key IN (" + jsonIntegerRows(db) + ")"
+	rows, err := store.QueryRead(ctx, db, `SELECT t.key,`+projection+` FROM catalog_titles t WHERE `+filter, append(airAddedArgs(now), ratingKeyJSON(keys))...)
 	if err != nil {
 		return nil, err
 	}
