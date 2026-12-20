@@ -467,10 +467,14 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			if id != "" {
 				att.ack(claimAnswer{itemID: id, itemKind: itemTorrent, origin: originReconciled, proof: proofWeak,
 					evidence: map[string]string{"answer": "duplicate"}, noDate: true})
+			} else {
+				// A failed lookup cannot turn a duplicate into a rejected add.
+				att.fail(errors.Join(errDuplicateTorrent, err))
 			}
+		} else if err != nil {
+			att.fail(err)
 		}
 		if err != nil {
-			att.fail(err)
 			return nil, err
 		}
 		if id == "" {
