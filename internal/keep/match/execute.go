@@ -196,6 +196,8 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	}
 	if r.Err == nil {
 		r.Verdict = runner.Downloading
+	} else if errors.Is(r.Err, debrid.ErrTransport) && (j.Outcome != keep.JobWaiting || j.WaitingSince.IsZero()) {
+		slog.Warn("keep: retrying selection", "dispatch", d.ID, "reason", "provider transport failure")
 	}
 	return r
 }

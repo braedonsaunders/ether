@@ -360,6 +360,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 						n.WaitUntil = at
 					}
 				case j.Park != "" || waiting && (resume || dec.Action == DispatchWait):
+					if selection && j.Status == JobParked && !out.Charged && !appended {
+						return st.notify(ctx, tx)
+					}
 					n = j
 				case selection:
 					n.Status, n.Outcome, n.Park, n.WaitUntil, n.RetryAt = JobParked, JobWaiting, ParkEvidence, Passive, time.Time{}

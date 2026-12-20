@@ -590,7 +590,7 @@ func TestSelectionHandoff(t *testing.T) {
 				if got.Park != "" || got.WaitUntil.After(clock.db) {
 					t.Fatalf("new evidence did not wake job: %+v", got)
 				}
-			} else if got.WaitUntil != j.WaitUntil || got.Park != j.Park || !got.RetryAt.Equal(j.RetryAt) || second.SelectionStopped != "" {
+			} else if got.Revision != j.Revision || got.WaitUntil != j.WaitUntil || got.Park != j.Park || !got.RetryAt.Equal(j.RetryAt) || second.SelectionStopped != "" {
 				t.Fatalf("changed park or repeated reason: %+v %+v", got, second)
 			}
 		})

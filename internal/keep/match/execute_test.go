@@ -1,8 +1,10 @@
 package match
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"time"
 
@@ -836,5 +838,28 @@ func TestResumeWait(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestResumeTransportReportedOnEntry(t *testing.T) {
+	s, j := execution(t)
+	p := s.newPass()
+	p.ResumeSelection = func(context.Context, string, debrid.KeepResume) error {
+		return errors.Join(debrid.ErrTransport, errors.New("private detail"))
+	}
+	d := keep.Dispatch{ID: "dispatch", ProviderKind: "realdebrid", InstallID: s.InstallID}
+	var log bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&log, nil)))
+	defer slog.SetDefault(old)
+	j.WaitingSince = executionTime
+	for _, outcome := range []keep.JobOutcome{keep.JobDownloading, keep.JobWaiting} {
+		j.Outcome = outcome
+		if r := p.resume(t.Context(), j, d); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
+			t.Fatal(r)
+		}
+		if bytes.Count(log.Bytes(), []byte("provider transport failure")) != 1 || bytes.Contains(log.Bytes(), []byte("private detail")) {
+			t.Fatalf("previous outcome %s: %s", outcome, log.String())
+		}
 	}
 }
