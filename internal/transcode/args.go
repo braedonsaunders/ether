@@ -930,7 +930,7 @@ func buildCodecArgs(s runSpec) []string {
 			// A copied stream can carry a coarse demuxer time base. Explicitly
 			// retain its rate in Matroska DefaultDuration instead of the muxer's
 			// guessed 30fps. This does not duplicate or drop copied packets.
-			if d.AndroidMatroskaHLS && container == ContainerMatroska && v.FrameRate > 0 && !v.VariableFrameRate {
+			if d.AndroidMatroskaHLS && d.Container == ContainerMatroska && v.FrameRate > 0 && !v.VariableFrameRate {
 				args = append(args, "-r:v", strconv.FormatFloat(v.FrameRate, 'f', 6, 64))
 			}
 			mp4Sets := s.rebuildParameterSets()

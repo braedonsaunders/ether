@@ -226,6 +226,13 @@ func TestFireTVMatroskaHLSCopiesHEVCWithNegotiatedDynamicRange(t *testing.T) {
 				t.Fatalf("video filter = %q, want %q", got, tc.filter)
 			}
 			mustContain(t, args, "-r:v 23.976000")
+			// A reported average for variable-rate content must never
+			// become the fixed Matroska frame duration.
+			spec.Info = core.CloneMediaInfo(info)
+			spec.Info.Video().VariableFrameRate = true
+			if rate := argValue(buildArgs(spec), "-r:v"); rate != "" {
+				t.Fatalf("variable-rate copy forced to %s", rate)
+			}
 		})
 	}
 }
