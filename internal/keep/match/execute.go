@@ -149,7 +149,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	if d.InstallID != p.InstallID || d.ProviderKind != config.DebridRealDebrid || d.SelectCount >= keep.MaxSelections {
 		return r
 	}
-	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, Private: d.Private, InfoHash: d.ContentKey}
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, InfoHash: d.ContentKey}
 	if d.Target != "" {
 		rel.Target = &core.ReleaseTarget{}
 		if err := json.Unmarshal([]byte(d.Target), rel.Target); err != nil {
