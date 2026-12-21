@@ -40,6 +40,11 @@ var keptErrors = []struct {
 	{[]error{keep.ErrBusy}, http.StatusConflict, "busy", "This title is still being worked on. Try again when it stops."},
 	{[]error{keep.ErrNotEligible}, http.StatusConflict, "not_eligible", "There is nothing to try again. Use Search instead."},
 	{[]error{keep.ErrPending}, http.StatusServiceUnavailable, "keep_upgrading", "Keep is finishing an upgrade. Try again shortly."},
+	{[]error{keep.ErrPinned}, http.StatusConflict, "pinned", "A strict pin chooses this title's release. Remove the pin to choose another."},
+	{[]error{keep.ErrNotReleased}, http.StatusConflict, "not_released", "This title is not out yet."},
+	{[]error{keep.ErrChanged}, http.StatusConflict, "changed", "This title changed while searching. Search again."},
+	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
+	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 }
 
 // handleKept serves /api/kept. The service checks the caller: the owner
@@ -56,10 +61,14 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 	}
 	var out any
 	var err error
+	// The path decides before the method: nothing under a title's own
+	// routes may reach the title's read or Unkeep.
 	read := r.Method == http.MethodGet || r.Method == http.MethodHead
 	switch _, path, _ := strings.Cut(r.Pattern, " "); {
 	case !read && !h.deps.Kept.On() && !(r.Method == http.MethodDelete && path == "/api/kept/{key}"):
 		err = errKeptOff // what is kept can be read and let go, and starts nothing
+	case path == "/api/kept/{key}/candidates":
+		out, err = h.keptCandidates(r, p)
 	case path == "/api/kept/confirm-loss":
 		out, err = h.keptConfirmLoss(r, p)
 	case read:
@@ -112,6 +121,25 @@ func (h *Handler) keptWrite(r *http.Request, p keep.Principal) (any, error) {
 	return map[string]any{"batch": batch}, err
 }
 
+// keptCandidates reads a title's stored candidate review (GET), or runs a
+// new review and returns it (POST). Neither takes a body or a query.
+func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error) {
+	// Owner or Sources manage, here and again in the service: the role
+	// layer lets Sources viewers GET under /api/kept.
+	if !p.Owner && !p.Role.Has("sources.manage") {
+		return nil, keep.ErrForbidden
+	}
+	key, err := keptKey(r.PathValue("key"))
+	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
+		return nil, cmp.Or(err, errKeptInput)
+	}
+	s, ctx := h.deps.Kept, r.Context()
+	if r.Method == http.MethodPost {
+		return s.SearchCandidates(ctx, p, key)
+	}
+	return s.Candidates(ctx, p, key)
+}
+
 // keptConfirmLoss ends an account's freeze: the owner accepts the missing
 // copies that set names.
 func (h *Handler) keptConfirmLoss(r *http.Request, p keep.Principal) (any, error) {
@@ -147,7 +175,7 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 	}
 	details := q.Has("details") && (p.Owner || p.Role.Has("sources.manage"))
 	s, ctx := h.deps.Kept, r.Context()
-	e := keep.Evidence{Configured: map[string]string{}}
+	e := keep.Evidence{Configured: map[string]string{}, Reviewed: details}
 	if s.Configured != nil {
 		maps.Copy(e.Configured, s.Configured())
 	}
@@ -290,6 +318,9 @@ func keptRow(row keep.TitleRow, details bool, accounts map[string][2]string) map
 			due = j.RetryAt
 		}
 		keptTime(out, "nextAt", due)
+	}
+	if details {
+		keptTime(out, "interactiveSearchAt", row.ReviewedAt)
 	}
 	if details && j != nil {
 		job := map[string]any{"status": j.Status, "outcome": j.Outcome, "tried": j.Tried, "adds": j.Adds}
