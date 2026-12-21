@@ -21,11 +21,11 @@ In a lab catalogue without synthetic title rows, explicitly match both Aurora fi
 For a 24-second decoder and delivery smoke fixture, generate with `--seconds 24` and then run:
 
 ```sh
-ETHER_CHANNEL_QUALITY_FIXTURES="$fixture_dir" go test ./internal/livetv \
-  -run '^TestChannelQualityRealDecoderDelivery$' -count=1 -v
+ETHER_CHANNEL_QUALITY_FIXTURES="$fixture_dir" go test ./internal/livetv ./internal/playback \
+  -run '^TestChannelQualityReal(DecoderDelivery|PinnedSourceRevision)$' -count=1 -v
 ```
 
-The smoke test runs the real loopback decoder and HEVC encoder through a fixed-format boundary, and inspects both finished TS and fMP4. The release-package checks below exercise automatic source selection, admission and any working-format change.
+The delivery smoke runs the real loopback decoder and HEVC encoder through a fixed-format boundary, and inspects both finished TS and fMP4. The pinned-source smoke uses the real file, playback loopback and FFmpeg decoder for the 2-second warm-up and 10-second timed sample. It replaces the file with one of identical size and mtime and checks that the old proof fails while the ordinary source stays open. The release-package checks below exercise automatic source selection and any working-format change.
 
 ## Timed scenarios
 

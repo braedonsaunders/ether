@@ -36,7 +36,8 @@ def generate(dest, seconds):
         graph = (
             f"{pattern};[0:v]drawbox=x={w//30}:y={h*8//135}:"
             f"w={w//12}:h={h*8//135}:color={color}:t=fill[tag];"
-            f"[tag][patch]overlay={w*2//15}:{h*8//135}[video]"
+            f"[tag][patch]overlay={w*2//15}:{h*8//135},"
+            "setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709[video]"
         )
         ffmpeg(
             "-y", "-filter_complex_threads", "2",
@@ -47,8 +48,7 @@ def generate(dest, seconds):
             "-t", seconds, "-c:v", "libx264", "-preset", "ultrafast", "-threads", "4",
             "-pix_fmt", "yuv420p", "-g", "30", "-sc_threshold", "0",
             "-b:v", bitrate, "-minrate", bitrate, "-maxrate", bitrate,
-            "-bufsize", bitrate, "-x264-params", "nal-hrd=cbr:filler=1",
-            "-color_range", "tv", "-colorspace", "bt709", "-color_trc", "bt709", "-color_primaries", "bt709",
+            "-bufsize", bitrate, "-x264-params", "nal-hrd=cbr:filler=1:colorprim=bt709:transfer=bt709:colormatrix=bt709",
             "-c:a", "aac", "-ac", "2", "-b:a", "128k", dest / filename,
         )
         print(f"{role}: {dest / filename}", flush=True)
