@@ -99,7 +99,10 @@ export function AskEther() {
 
   const labels = useMemo(() => agentPanelLabels(), [locale]);
 
-  const approvalRequestLabels = useMemo(() => approvalLabels(), [locale]);
+  const approvalRequestLabels = useMemo(() => {
+    const labels = approvalLabels();
+    return status?.enabled ? labels : { ...labels, approved: t("Approved.") };
+  }, [locale, status?.enabled]);
 
   const secretRequestLabels = useMemo(
     () => ({
@@ -358,6 +361,7 @@ export function AskEther() {
         const page = await fetchAgentMessages(id);
         if (request !== selectionRequest.current) return;
         navigateArmedRef.current = false;
+        clearPrefill();
         setCurrentThread(id);
         apply({ type: "select", page });
         closeHistory();
@@ -365,7 +369,7 @@ export function AskEther() {
         if (request === selectionRequest.current) setThreadsError(e);
       }
     },
-    [apply, closeHistory, setCurrentThread],
+    [apply, clearPrefill, closeHistory, setCurrentThread],
   );
 
   const menuItems = useMemo(
@@ -428,8 +432,15 @@ export function AskEther() {
           </span>
         }
         headerActions={
-          status?.enabled ? (
-            <ActionMenu items={menuItems} label={t("Conversation options")} />
+          status ? (
+            <ActionMenu
+              items={
+                status.enabled
+                  ? menuItems
+                  : menuItems.filter(({ key }) => key === "earlier" || (key === "new" && threadId))
+              }
+              label={t("Conversation options")}
+            />
           ) : undefined
         }
         bodyClassName="flex min-h-0 flex-1 flex-col overflow-hidden p-0"
@@ -442,7 +453,7 @@ export function AskEther() {
           <div className="grid flex-1 place-items-center p-10">
             <Spinner size={22} label={t("Loading Ask Ether")} />
           </div>
-        ) : !status.enabled ? (
+        ) : !status.enabled && !threadId ? (
           <div className="flex flex-1 items-start p-4 sm:p-6">
             <section
               aria-label={t("Connect a model")}
@@ -477,6 +488,7 @@ export function AskEther() {
             >
               <AskEtherPanel
                 key={panelEpoch}
+                enabled={status.enabled}
                 route={route}
                 messages={messages}
                 labels={labels}

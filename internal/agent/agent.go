@@ -406,8 +406,8 @@ func (s *Service) turnTimeout(tc TurnContext) time.Duration {
 var ErrThreadBusy = errors.New("a turn is already running in this conversation")
 
 // ContinueAfterApproval runs the follow-up turn the approval card promises:
-// the agent picks up with the owner's decision. It is skipped when another
-// turn is already running in the conversation.
+// the agent picks up with the owner's decision. It is skipped without a
+// connected model or when another turn is running in the conversation.
 func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) (bool, error) {
 	if !s.claimApprovalFollowup(appr) {
 		return false, nil
@@ -418,7 +418,7 @@ func (s *Service) ContinueAfterApproval(ctx context.Context, p tools.Principal, 
 }
 
 func (s *Service) claimApprovalFollowup(appr Approval) bool {
-	return s.model != nil && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
+	return s.model != nil && s.model.Enabled() && s.store != nil && s.catalogue != nil && appr.ThreadID != "" && s.claimThread(appr.ThreadID)
 }
 
 func (s *Service) runApprovalFollowup(ctx context.Context, p tools.Principal, appr Approval, tc TurnContext) error {

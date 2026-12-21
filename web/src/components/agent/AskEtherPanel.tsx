@@ -76,6 +76,7 @@ function submitComposer(root: HTMLElement | null, text: string): boolean {
  * owner never opens Ask Ether.
  */
 export default function AskEtherPanel({
+  enabled,
   route,
   messages,
   labels,
@@ -89,6 +90,7 @@ export default function AskEtherPanel({
   prefill,
   onPrefilled,
 }: {
+  enabled: boolean;
   route: string;
   messages: AgentMessage[];
   labels: Partial<AgentPanelLabels>;
@@ -109,7 +111,7 @@ export default function AskEtherPanel({
 }) {
   const panel = useRef<HTMLDivElement>(null);
   useEffect(() => {
-    if (!prefill) return;
+    if (!enabled || !prefill) return;
     let tries = 0;
     let timer = 0;
     const attempt = () => {
@@ -118,7 +120,7 @@ export default function AskEtherPanel({
     };
     attempt();
     return () => window.clearTimeout(timer);
-  }, [prefill, onPrefilled]);
+  }, [enabled, prefill, onPrefilled]);
   const [retryPrompt, setRetryPrompt] = useState("");
   const sendWithRetry = async (prompt: string, signal: AbortSignal) => {
     setRetryPrompt("");
@@ -204,7 +206,7 @@ export default function AskEtherPanel({
       className="ask-ether-panel flex min-h-0 flex-1 flex-col [&>div>header]:hidden [&_section[aria-label]_dl_dd]:whitespace-pre-line"
     >
       <EtherAgentPanel
-        enabled
+        enabled={enabled}
         initialMessages={messages}
         suggestions={suggestions}
         labels={labels}

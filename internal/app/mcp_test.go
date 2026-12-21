@@ -44,6 +44,7 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		c.SetupComplete = true
 		c.Frontends = map[string]config.Frontend{"plex": {Enabled: false}}
 		c.Transcode.FFmpegPath = "/not-installed/ffmpeg"
+		c.LLM = config.LLM{OwnerConfigured: true}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
@@ -653,6 +654,71 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatalf("release should not be blocked before owner approval (blocked=%v err=%v)", blocked, err)
 	}
 
+	// Discover the same approval through the owner's History with no model configured.
+	readAgent := func(path string, out any) {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodGet, srv.URL+"/ether/api/agent"+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+ownerToken)
+		req.Header.Set("X-Ether-Console-Key", proxyKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var agentStatus agent.Status
+	readAgent("/status", &agentStatus)
+	if agentStatus.Enabled {
+		t.Fatal("expected Ask Ether to have no connected model")
+	}
+	var history struct{ Threads []agent.Thread }
+	readAgent("/threads", &history)
+	var messagesPath string
+	for _, thread := range history.Threads {
+		if thread.Title == "Blocklist a release" {
+			messagesPath = "/threads/" + thread.ID + "/messages"
+			break
+		}
+	}
+	if messagesPath == "" {
+		t.Fatal("blocklist approval is missing from History")
+	}
+	assertApprovalCard := func(want string) {
+		t.Helper()
+		var page struct {
+			Messages []agent.Message
+			Running  bool
+		}
+		readAgent(messagesPath, &page)
+		if page.Running || len(page.Messages) != 1 || page.Messages[0].Role != "assistant" {
+			t.Fatalf("expected just the MCP proposal with no model turn, got %+v", page)
+		}
+		var parts []struct {
+			Type       string
+			ApprovalID string
+			Status     string
+		}
+		if err := json.Unmarshal(page.Messages[0].Parts, &parts); err != nil {
+			t.Fatal(err)
+		}
+		for _, part := range parts {
+			if part.Type == "approval-request" && part.ApprovalID == approvalID && part.Status == want {
+				return
+			}
+		}
+		t.Fatalf("expected approval card %s in %s state, got %+v", approvalID, want, parts)
+	}
+	assertApprovalCard("pending")
+
 	// 5. Approve the proposal in the console and verify approval_status + blocklist effect.
 	approveReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/ether/api/agent/approvals/"+approvalID,
 		strings.NewReader(`{"decision":"approved","note":"Block bad release"}`))
@@ -665,10 +731,11 @@ func TestMCPBuiltinToolsAndEndToEndWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer approveResp.Body.Close()
-	if approveResp.StatusCode != http.StatusOK && approveResp.StatusCode != http.StatusAccepted {
+	if approveResp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(approveResp.Body)
 		t.Fatalf("POST /ether/api/agent/approvals/%s status = %d: %s", approvalID, approveResp.StatusCode, string(b))
 	}
+	assertApprovalCard("approved")
 
 	apprStatus := mcpCall("approval_status", map[string]any{"approvalId": approvalID})
 	if apprStatus["status"] != "approved" {

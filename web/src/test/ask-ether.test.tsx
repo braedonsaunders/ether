@@ -155,7 +155,7 @@ describe("Ask Ether", () => {
     expect(transcript).toContain('"status":"stored"');
   });
 
-  it("shows one connect card and nothing else when no model is configured", async () => {
+  it("keeps model setup available and hides the composer when no model is configured", async () => {
     setMockAgentEnabled(false);
     renderApp("/");
     const dialog = await openAskEther();
@@ -167,6 +167,82 @@ describe("Ask Ether", () => {
     expect(within(dialog).queryByPlaceholderText("Ask Ether…")).toBeNull();
     expect(within(dialog).queryByRole("button", { name: "Send" })).toBeNull();
   });
+
+  it.each([
+    ["Approve", "approved", "Approved."],
+    ["Decline", "rejected", "Declined. Nothing changed."],
+  ] as const)(
+    "can %s an MCP request from History with the model off",
+    async (action, decision, outcome) => {
+      setMockAgentEnabled(false);
+      const user = userEvent.setup();
+      const approvalId = "approval-mcp";
+      const threadId = "thread-mcp";
+      const categoryLabel = "Blocklist a release";
+      let status = "pending";
+      const saveDecision = vi.fn((body: { decision: string }) => {
+        status = body.decision;
+        return Response.json({ approvalId, status });
+      });
+      const { fake } = renderApp("/", {}, (fake) => {
+        const fetch = fake.fetch;
+        fake.fetch = async (input, init) => {
+          const path = String(input).split("?")[0];
+          if (path === "/ether/api/agent/threads") {
+            return Response.json({ threads: [{ id: threadId, title: categoryLabel }] });
+          }
+          if (path === `/ether/api/agent/threads/${threadId}/messages`) {
+            return Response.json({
+              threadId,
+              messages: [
+                {
+                  id: "message-mcp",
+                  role: "assistant",
+                  parts: [
+                    {
+                      type: "approval-request",
+                      approvalId,
+                      categoryLabel,
+                      description: "Never pick this release again.",
+                      details: [{ label: "Release", value: "Example.Movie" }],
+                      status,
+                    },
+                  ],
+                },
+              ],
+              hasOlder: false,
+              running: false,
+            });
+          }
+          if (path === `/ether/api/agent/approvals/${approvalId}` && init?.method === "POST") {
+            return saveDecision(JSON.parse(String(init.body)));
+          }
+          return fetch(input, init);
+        };
+      });
+      const dialog = await openAskEther();
+      await within(dialog).findByText("Connect a model");
+      await user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
+      await user.click(await screen.findByText("Earlier conversations"));
+      const history = await screen.findByRole("dialog", { name: "Earlier conversations" });
+      await user.click(await within(history).findByRole("button", { name: categoryLabel }));
+
+      const card = await within(dialog).findByRole("region", { name: "Approval needed" });
+      expect(within(card).getByText("Example.Movie")).toBeInTheDocument();
+      expect(within(dialog).queryByPlaceholderText("Ask Ether…")).toBeNull();
+      expect(within(dialog).queryByRole("button", { name: "Send" })).toBeNull();
+      expect(saveDecision).not.toHaveBeenCalled();
+
+      await user.click(within(card).getByRole("button", { name: action }));
+      expect(await within(dialog).findByText(outcome)).toBeInTheDocument();
+      expect(saveDecision).toHaveBeenCalledExactlyOnceWith({ decision, context: { route: "/" } });
+      expect(calls(fake, "POST", "/agent/turn")).toHaveLength(0);
+
+      await user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
+      await user.click(await screen.findByText("New conversation"));
+      expect(await within(dialog).findByText("Connect a model")).toBeInTheDocument();
+    },
+  );
 
   it.each([
     ["/", "What needs my attention?"],
