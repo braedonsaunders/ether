@@ -94,28 +94,30 @@ type Observation struct {
 	partialHTTP   *atomic.Bool
 }
 
-func (o Observation) identified() bool {
+// Identified reports whether the current entry resolved its account,
+// even if the first library page failed.
+func (o Observation) Identified() bool {
 	return o.ProviderID != "" && o.Kind != "" && o.AccountFP != "" && o.CredentialFP != "" && !o.At.IsZero() && o.Current != nil && o.Current()
 }
 
 // CanShowPresence reports whether the rows may be used as positive
 // evidence: a named, current account read at a known time.
 func (o Observation) CanShowPresence() bool {
-	return o.identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
+	return o.Identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
 }
 
 // CanProveAbsence reports whether a hash missing from Rows is not held:
 // only after a complete, error-free walk of a listing that can prove it.
 // An Unknown row still blocks a decision about its own hash.
 func (o Observation) CanProveAbsence() bool {
-	return o.identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+	return o.Identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
 }
 
 // MissingLookup returns an exact torrent check only for a scheduled
 // reading with a complete queue and torrent walk. An omission from
 // those lists alone cannot prove loss.
 func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
-	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || o.partialHTTP != nil && o.partialHTTP.Load() {
+	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || o.partialHTTP != nil && o.partialHTTP.Load() {
 		return nil
 	}
 	return o.lookupMissing
@@ -221,7 +223,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
-	if hook.record != nil && o.CanShowPresence() {
+	if hook.record != nil && o.Identified() {
 		if err := hook.record(ctx, o); err != nil {
 			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
 		}
@@ -350,8 +352,8 @@ type keepReadHook struct {
 }
 type keepReadKey struct{}
 
-// WithKeepReadings lets the Keep leader retain evidence from listings
-// already needed by matching (including refresh) and reconciliation.
+// WithKeepReadings lets the Keep leader retain identity and listing evidence
+// from matching (including refresh) and reconciliation.
 // A by-id lookup never passes through this hook.
 func WithKeepReadings(ctx context.Context, clock func(context.Context) (time.Time, error), record func(context.Context, Observation) error) context.Context {
 	return context.WithValue(ctx, keepReadKey{}, keepReadHook{clock, record})

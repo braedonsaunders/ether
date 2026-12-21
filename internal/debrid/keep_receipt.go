@@ -124,7 +124,8 @@ type KeepReceipt struct {
 	Origin, Proof string
 	// Chosen is the file the adapter returned in its payload; zero when
 	// the acquisition returned none.
-	Chosen KeepReceiptFile
+	Chosen        KeepReceiptFile
+	SelectionStop string // a definite stop on the item still awaiting selection
 }
 
 var (
@@ -437,6 +438,21 @@ func keepNoteResult(ctx context.Context, got *Acquired, err error) {
 	}
 }
 
+// A denied file at the later link request is a different answer.
+func keepSelectionStopped(ctx context.Context, id string, err error) {
+	if t := keepTicketOf(ctx); t != nil {
+		if errors.Is(err, errBackgroundUndecided) && !t.sw.enabled(t.class) {
+			err = ErrKeepAddsOff
+		}
+		t.mu.Lock()
+		if errors.Is(err, ErrKeepDenied) {
+			err = t.denied
+		}
+		t.stoppedItem, t.selectionStop = id, KeepSelectionStop(err, t.selects > 0 && t.denied == nil)
+		t.mu.Unlock()
+	}
+}
+
 // keepNoteNoItem records that the provider answered the add and its answer
 // proves it made nothing (keepAddRejected's classification).
 func keepNoteNoItem(ctx context.Context) {
@@ -504,6 +520,7 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	t.mu.Lock()
 	adds, res, noItem := slices.Clone(t.adds), t.result, t.noItem
 	r.Sent, r.Purpose = t.sent, t.purpose
+	stoppedItem, stop := t.stoppedItem, t.selectionStop
 	t.mu.Unlock()
 	answers := make([]keepAddAnswer, len(adds))
 	for i, a := range adds {
@@ -573,6 +590,9 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepFailed
 	default:
 		r.Outcome = KeepUncertain
+	}
+	if err != nil && r.Sent && !unsafeID && r.ItemID != "" && r.ItemID == stoppedItem && r.Origin == originCreated && r.Proof == proofStrong {
+		r.SelectionStop = stop
 	}
 	// The ids are the ones the adapter used. One that reads as a link is
 	// not carried: an unsent or rejected outcome stays, any other is open.

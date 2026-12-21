@@ -3,17 +3,21 @@ package keep
 import (
 	"context"
 	"database/sql"
+	"maps"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
-// Evidence contains preloaded facts outside the Keep tables. Payload must
-// confirm the stored descriptor and, for Usenet, fresh member health.
+// Configured selects stored torrent evidence, including account identity
+// and strict pins. Other sources supply their own preloaded evidence
+// (for Usenet, the descriptor and fresh member health).
 type Evidence struct {
-	Accounts map[string]string
-	Pins     map[core.RatingKey]Pin
-	Payload  func(Hold, Binding) bool
+	Configured map[string]string // provider to current credential fingerprint
+	Accounts   map[string]string
+	Pins       map[core.RatingKey]Pin
+	Payload    func(Hold, Binding) bool
 }
 
 type Page struct {
@@ -131,6 +135,27 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, limit int, e
 	if err != nil {
 		return err
 	}
+	if e.Configured != nil {
+		accounts := make(map[string]string, len(e.Accounts))
+		maps.Copy(accounts, e.Accounts)
+		e.Accounts = accounts
+		err = each(`SELECT provider_id,credential_fp,account_fp FROM keep_identities
+ WHERE provider_id IN (SELECT provider_id FROM keep_routes WHERE hold_id IN `+heldIDs+`)`, func(rows *sql.Rows) error {
+			var provider, credential, fp string
+			if err := rows.Scan(&provider, &credential, &fp); err != nil {
+				return err
+			}
+			if configured, ok := e.Configured[provider]; ok && configured != credential {
+				delete(e.Accounts, provider)
+			} else if credential != "" && configured == credential {
+				e.Accounts[provider] = fp
+			}
+			return nil
+		}, first, last)
+		if err != nil {
+			return err
+		}
+	}
 	routes := map[int64][]Route{}
 	err = each(`SELECT hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at FROM keep_routes WHERE hold_id IN `+heldIDs+` ORDER BY hold_id,provider_id,item_id`, func(rows *sql.Rows) error {
 		r, err := scanRoute(rows)
@@ -150,6 +175,37 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, limit int, e
 	type key struct {
 		id    int64
 		title core.RatingKey
+	}
+	// The hold can serve several episodes with different release IDs.
+	// A strict pin and a verified frame belong to one binding.
+	strict := map[core.RatingKey]string{}
+	payload := map[key]bool{}
+	if e.Configured != nil {
+		e.Pins = make(map[core.RatingKey]Pin)
+		err = each(`SELECT b.keep_id,b.title_key,p.release_id,p.last_status,v.key
+ FROM keep_bindings b LEFT JOIN keep_holds h ON h.id=b.hold_id
+ LEFT JOIN vault_releases v ON v.key=h.vault_key AND v.kind=h.protocol AND v.crc=b.payload_crc AND v.dead=0 AND v.health<>?
+ LEFT JOIN resolver_pins p ON p.rating_key=b.title_key AND p.fallback=0
+ WHERE b.keep_id BETWEEN ? AND ?`, func(rows *sql.Rows) error {
+			var k key
+			var pin, status, frame sql.NullString
+			if err := rows.Scan(&k.id, &k.title, &pin, &status, &frame); err != nil {
+				return err
+			}
+			if pin.Valid {
+				e.Pins[k.title] = PinHeld
+				switch status.String {
+				case "unhealthy", "unavailable", "rejected":
+					e.Pins[k.title] = PinUnavailable
+				}
+				strict[k.title] = pin.String
+			}
+			payload[k] = frame.Valid
+			return nil
+		}, vault.HealthDead, first, last)
+		if err != nil {
+			return err
+		}
 	}
 	latest := map[key]*Job{}
 	for i, j := range jobs {
@@ -181,7 +237,16 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, limit int, e
 		}
 		row := TitleRow{Binding: b, Hold: holds[b.HoldID], Routes: routes[b.HoldID]}
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
-		in.Payload = row.Hold.VaultKey != "" && e.Payload != nil && e.Payload(row.Hold, b)
+		row.Hold.ReleaseID = b.ReleaseID
+		pin, pinned := strict[b.TitleKey]
+		switch {
+		case pinned && (b.ReleaseID == "" || b.ReleaseID != pin):
+			// A strict pin applies to every source.
+		case e.Configured != nil && row.Hold.Protocol == core.ProtocolTorrent:
+			in.Payload = payload[key{b.KeepID, b.TitleKey}] && row.Hold.VaultKey == string(vault.TorrentKey(row.Hold.ContentKey))
+		default:
+			in.Payload = row.Hold.VaultKey != "" && e.Payload != nil && e.Payload(row.Hold, b)
+		}
 		for _, r := range row.Routes {
 			in.Routes = append(in.Routes, FileRoute{Status: r.Status, Covers: r.Selection.Covers(b.FilePath)})
 		}

@@ -19,13 +19,13 @@ func (r Runner) AccountsChanged(ctx context.Context) {
 }
 
 func (w worker) remember(ctx context.Context, o debrid.Observation) error {
-	if !o.CanShowPresence() {
+	if !o.Identified() {
 		return nil
 	}
 	if err := w.store.RememberAccount(ctx, o.ProviderID, o.CredentialFP, o.AccountFP, o.Current); err != nil {
 		return err
 	}
-	if len(o.Rows) == 0 {
+	if !o.CanShowPresence() || len(o.Rows) == 0 {
 		return nil
 	}
 	return w.store.RecordSightings(ctx, o.ProviderID, o.AccountFP, o.At, listing(o))
@@ -33,13 +33,7 @@ func (w worker) remember(ctx context.Context, o debrid.Observation) error {
 
 // Observe at most one account per turn, outside any job or transaction.
 // Deadlines left due are visited by the next turn.
-func (w worker) observe(ctx context.Context, start bool) error {
-	if w.rec.changed.Swap(false) || start {
-		if err := w.store.PrepareAccountReads(ctx); err != nil {
-			w.rec.changed.Store(true)
-			return err
-		}
-	}
+func (w worker) observe(ctx context.Context) error {
 	at, provider, fp, hold, err := w.store.NextAccountRead(ctx)
 	if err != nil || at.IsZero() {
 		return err
@@ -61,12 +55,12 @@ func (w worker) observe(ctx context.Context, start bool) error {
 	}
 	retry := observationRetry(now, o.Err)
 	swapped := false
-	if o.ProviderID == provider && o.CanShowPresence() {
+	if o.ProviderID == provider && o.Identified() {
 		if err = w.store.RememberAccount(ctx, o.ProviderID, o.CredentialFP, o.AccountFP, o.Current); err != nil {
 			return err
 		}
 		swapped = o.AccountFP != fp
-		if !swapped {
+		if !swapped && o.CanShowPresence() {
 			l := listing(o)
 			l.CanMiss = o.CanProveAbsence()
 			if lookup := o.MissingLookup(); lookup != nil {

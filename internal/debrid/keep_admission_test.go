@@ -1047,3 +1047,19 @@ func TestKeepAddsAndProviderHealth(t *testing.T) {
 		}
 	}
 }
+
+func TestKeepAccountWait(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		wait bool
+	}{
+		{ErrStoredLimit, true}, {ErrDownloadLimit, true}, {keepWaitError("kind", time.Unix(123, 0)), true},
+		{errRDAddPaused, true}, {errAddsPaused, true}, {errKeepPaced, false}, {errKeepMarked, false},
+		{ErrAddRefused, false}, {ErrTooLarge, false}, {ErrRateLimited, false}, {core.ErrWaitingForSlot, false},
+		{ErrAuth, false}, {ErrTransport, false}, {ErrKeepAddsOff, false}, {errKeepPlayWaiting, false},
+	} {
+		if KeepAccountWait(errors.Join(ErrKeepDenied, tc.err)) != tc.wait {
+			t.Errorf("%v: want %t", tc.err, tc.wait)
+		}
+	}
+}

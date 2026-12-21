@@ -94,6 +94,8 @@ const (
 // Binding is a keep's current hold for one title: the kept title, or an
 // episode of a kept show.
 type Binding struct {
+	ReleaseID       string        // the chosen release of this file, even when the content is shared
+	proof           *torrentProof // only supplied by a fresh file check
 	KeepID          int64
 	TitleKey        core.RatingKey
 	HoldID          int64 // zero while unbound
@@ -187,6 +189,10 @@ type Job struct {
 	ResumeRelease   string
 	WaitUntil       time.Time
 	WaitingSince    time.Time
+	WaitProviderID  string
+	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
+	SelectionStop   string    // safe reason why the provider needs a file selection
 	// Park says why a passive wait (WaitUntil == Passive) waits: ParkEvidence
 	// or ParkPermanent. It is empty for every other job.
 	Park string

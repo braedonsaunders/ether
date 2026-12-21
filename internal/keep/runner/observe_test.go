@@ -194,3 +194,99 @@ func TestObserveListingEvidence(t *testing.T) {
 		})
 	}
 }
+
+func TestAccountWaitReload(t *testing.T) {
+	for _, replacement := range []string{"", "different", "cred"} {
+		t.Run("credential-"+replacement, func(t *testing.T) {
+			h := newHarness(t)
+			ctx := t.Context()
+			check(t, h.s.RememberAccount(ctx, "p", "cred", "a", func() bool { return true }))
+			credential := "cred"
+			h.rec = &Reconcile{Credentials: func() map[string]string {
+				if credential == "" {
+					return map[string]string{}
+				}
+				return map[string]string{"p": credential}
+			}, Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation {
+				panic("unexpected account read")
+			}}
+			start := h.now()
+			j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(6 * time.Hour), WaitUntil: start.Add(48 * time.Hour)})
+			h.start()
+			first := h.settle()
+			if first.wait != 6*time.Hour {
+				t.Fatal(first)
+			}
+			credential = replacement
+			r := Runner{Store: h.s, Reconcile: h.rec}
+			r.AccountsChanged(ctx)
+			next := h.settle()
+			got := must(h.view.Job(ctx, j.ID))
+			if replacement != "" {
+				if next.wait != first.wait || got.FlagAt.IsZero() {
+					t.Fatal("lost wait", got)
+				}
+			} else if next.armed || !got.FlagAt.IsZero() || got.WaitAccountFP != "" || got.Status != keep.JobDone {
+				t.Fatal("old wait", got)
+			}
+		})
+	}
+}
+
+func TestObserveIdentity(t *testing.T) {
+	for _, path := range []string{"scheduled", "hook"} {
+		for _, failed := range []bool{false, true} {
+			for _, tc := range []struct {
+				name, user string
+				current    bool
+			}{
+				{"same", "a", true},
+				{"swap", "b", true},
+				{"stale", "b", false},
+			} {
+				t.Run(fmt.Sprintf("%s/%s/failed=%v", path, tc.name, failed), func(t *testing.T) {
+					h := newHarness(t)
+					ctx := t.Context()
+					check(t, h.s.RememberAccount(ctx, "p", "old", "a", func() bool { return true }))
+					start := h.now()
+					j := h.job(1, keep.Job{Status: keep.JobParked, Outcome: keep.JobWaiting, WaitProviderID: "p", WaitAccountFP: "a", FlagAt: start.Add(24 * time.Hour), WaitUntil: start.Add(48 * time.Hour)})
+					copyJob := h.job(2, keep.Job{})
+					check(t, h.s.Publish(ctx, copyJob, keep.Hold{Protocol: "torrent", ContentKey: settleHash}, keep.Route{ProviderID: "p", AccountFP: "a", ItemID: "1", Origin: keep.OriginMatched, Status: keep.RoutePresent, SeenAt: start}, keep.Binding{BoundBy: keep.BoundByMatch}))
+					h.clock.add(6 * time.Hour)
+					o := debrid.Observation{ProviderID: "p", Kind: "realdebrid", CredentialFP: "new", AccountFP: tc.user, Current: func() bool { return tc.current }, At: h.now(), Coverage: debrid.CoverageComplete, Absence: true}
+					if failed {
+						o.Coverage, o.Err = debrid.CoverageFailed, debrid.ErrAuth
+					} else {
+						o.Rows = []debrid.ObservedItem{{ID: "1", Hash: settleHash, Kind: debrid.ObservedTorrent, State: debrid.ObservedFinished}}
+					}
+					w := worker{store: h.s, rec: &Reconcile{Observe: func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation { return o }}}
+					if path == "scheduled" {
+						check(t, w.observe(ctx))
+					} else {
+						check(t, w.remember(ctx, o))
+					}
+					key, user := "new", tc.user
+					if !tc.current {
+						key, user = "old", "a"
+					}
+					if got := must(h.s.AccountIdentity(ctx, "p", key)); got != user {
+						t.Errorf("remembered user %q, want %q", got, user)
+					}
+					got := must(h.s.Job(ctx, j.ID))
+					if user == "b" {
+						if got.WaitAccountFP != "" || !got.FlagAt.IsZero() {
+							t.Error("former account can still flag")
+						}
+					} else if got.WaitAccountFP != "a" || !got.FlagAt.Equal(j.FlagAt) || !got.WaitUntil.Equal(j.WaitUntil) {
+						t.Error("lost account wait")
+					}
+					b := must(h.s.Bindings(ctx, copyJob.KeepID))[0]
+					r := must(h.s.AllRoutes(ctx, b.HoldID))[0]
+					if r.Misses != 0 || r.SeenAt.Equal(o.At) != (!failed && tc.current && tc.user == "a") {
+						t.Fatal(r)
+					}
+				})
+			}
+		}
+	}
+}

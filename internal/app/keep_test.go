@@ -19,7 +19,7 @@ func TestKeepStartup(t *testing.T) {
 		t.Fatal("missing Keep protection")
 	}
 	r := a.keepRunner
-	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Observe == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil {
+	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Credentials == nil || r.Reconcile.Observe == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil {
 		t.Fatal("missing Keep sources or reconciliation")
 	}
 	// Before any leader runs, a removal can name a queue entry as its item.

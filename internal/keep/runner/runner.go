@@ -324,6 +324,23 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		changed, recovered = n, at
 	}
+	if observing && (w.rec.changed.Swap(false) || starting) {
+		var configured map[string]string
+		if w.rec.Credentials != nil {
+			configured = w.rec.Credentials()
+		}
+		if err := w.store.PrepareAccountReads(ctx, configured); err != nil {
+			w.rec.changed.Store(true)
+			return verdict{err: err}
+		}
+	}
+	flags, evidenceErr := w.store.FlagAccountWaits(ctx, recovered)
+	if errors.Is(evidenceErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: evidenceErr}
+	}
+	if flags == pageSize && evidenceErr == nil {
+		return verdict{again: true}
+	}
 	observeCtx := ctx
 	if observing {
 		ctx = debrid.WithKeepReadings(ctx, w.store.DatabaseTime, w.remember)
@@ -346,9 +363,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		return verdict{err: err}
 	}
 	if observing {
-		reconErr = errors.Join(reconErr, w.observe(observeCtx, starting))
+		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
-	changed += handled
+	changed += handled + flags
+	reconErr = errors.Join(reconErr, evidenceErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
 	if left {
@@ -365,8 +383,15 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	// A failed read of the open adds' deadline fails the turn like a store
 	// error and keeps the deadlines read: the runner still wakes for them.
 	dueRecon := false
+	if readErr == nil && due(&d, d.Flag) && evidenceErr == nil {
+		if flags > 0 || d.Flag.After(recovered) {
+			d.Fell = true
+		} else if err == nil {
+			left, err = true, errLeft
+		}
+	}
 	if w.rec != nil && readErr == nil {
-		dueRecon = more || due(&d, w.rs.next)
+		dueRecon = due(&d, w.rs.next) || more || dueRecon
 		if w.rec.Evidence != nil {
 			w.seams.note("dispatch-deadline")
 			if at, err2 := w.store.EarliestDispatchRead(ctx); err2 != nil {

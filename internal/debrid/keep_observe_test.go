@@ -913,7 +913,15 @@ func TestKeepObservationReadErrors(t *testing.T) {
 					}
 					return 200, st.page(listed - 1), nil
 				})
-				o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+				var remembered Observation
+				ctx := WithKeepReadings(keepReadContext(t.Context()), obsClock, func(_ context.Context, o Observation) error {
+					remembered = o
+					return nil
+				})
+				o := s.ObserveKeepAccounts(ctx, obsClock)[0]
+				if o.AccountFP == "" || remembered.AccountFP != o.AccountFP || remembered.CredentialFP != o.CredentialFP || remembered.Coverage != o.Coverage {
+					t.Error("lost the identified account on a listing error")
+				}
 				want := CoverageFailed
 				if st.kept > 0 {
 					want = CoveragePartial
