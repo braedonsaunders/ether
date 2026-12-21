@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"hash"
 	"math/rand/v2"
 	"slices"
@@ -600,7 +601,7 @@ func (b *probes) candidate(r core.Release, accounts []debrid.KeepInventory) {
 	if r.Protocol == core.ProtocolTorrent {
 		for _, a := range accounts {
 			_ = enc.Encode([]string{a.ProviderID, a.Fingerprint})
-			_ = enc.Encode(a.Err != nil)
+			_ = enc.Encode(a.Err != nil || a.Uncertain[hash])
 			_ = enc.Encode(a.Items[hash])
 		}
 	}
@@ -677,6 +678,8 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	for _, a := range p.accounts {
 		if a.Err != nil {
 			issue = errors.Join(issue, a.Err)
+		} else if a.Uncertain[hash] {
+			issue = errors.Join(issue, fmt.Errorf("keep: an account shows this release in an unknown state: %w", debrid.ErrListIncomplete))
 		}
 		if a.Fingerprint == "" || a.ProviderID == "" {
 			if issue == nil {

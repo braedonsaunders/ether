@@ -1006,6 +1006,9 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.reply != nil {
 		r.reply.size, r.reply.body = int64(len(data)), data
 	}
+	if claimed && keepSent(ctx) && resp.StatusCode == http.StatusPartialContent {
+		return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+	}
 	return resp.StatusCode, data, nil
 }
 

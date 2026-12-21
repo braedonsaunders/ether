@@ -91,6 +91,46 @@ func TestExecuteProviders(t *testing.T) {
 	}
 }
 
+// A row in a state Ether does not know leaves its own hash undecided, on every
+// provider with a listing: the title of that release waits, and any other
+// title is decided as on an account without the row.
+func TestUnknownStateIsAboutItsOwnHash(t *testing.T) {
+	const other = "ffffffffffffffffffffffffffffffffffffffff"
+	list := map[string]string{
+		config.DebridRealDebrid: `[{"id":"77","hash":"%s","status":"new_state"}]`,
+		config.DebridAllDebrid:  `{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":"new"}]}}`,
+		config.DebridTorBox:     `{"success":true,"data":[{"id":77,"hash":"%s","download_state":"new_state"}]}`,
+		config.DebridDebridLink: `{"success":true,"value":[{"id":"77","hashString":"%s","status":-1}]}`,
+		config.DebridOffcloud:   `[{"requestId":"77","originalLink":"magnet:?xt=urn:btih:%s","status":"new_state"}]`,
+		config.DebridTorrin:     `[{"id":"77","info_hash":"%s","status":"new_state"}]`,
+	}
+	listPath := map[string]string{config.DebridRealDebrid: "/torrents", config.DebridAllDebrid: "/v4.1/magnet/status", config.DebridTorBox: "/torrents/mylist",
+		config.DebridDebridLink: "/seedbox/list", config.DebridOffcloud: "/cloud/history", config.DebridTorrin: "/api/jobs"}
+	for kind, body := range list {
+		for _, tc := range []struct {
+			name, hash string
+			want       runner.Verdict
+		}{{"its own title", fixtureHash, runner.AccountUnreadable}, {"another title", other, runner.AwaitingAdd}} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				s, j := fixture(t)
+				rest := scriptedProvider(t, s, j, kind, "", new(int))
+				svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}},
+					debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: providerTransport(func(r *http.Request) (*http.Response, error) {
+						if r.URL.Path != listPath[kind] {
+							return rest(r)
+						}
+						return &http.Response{StatusCode: 200, Header: http.Header{"X-Total-Count": {"1"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(body, tc.hash))), Request: r}, nil
+					})}}})
+				t.Cleanup(svc.Close)
+				s.Inventories = svc.KeepInventories
+				if r := s.NewPass().Run(t.Context(), j); r.Verdict != tc.want || r.Publish != nil {
+					t.Fatal(r.Verdict, r.Err, r.Attempts)
+				}
+			})
+		}
+	}
+}
+
 func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, adds *int) providerTransport {
 	return func(r *http.Request) (*http.Response, error) {
 		path := r.URL.Path
@@ -170,7 +210,7 @@ func scriptedProvider(t *testing.T, s Sources, j keep.Job, kind, state string, a
 			}
 		case "/torrents/mylist":
 			if r.URL.Query().Get("id") != "" {
-				body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_present":true,"files":[]}}`, hash)
+				body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_state":"failed (no seeds)","files":null}}`, hash)
 				if state == "ready" {
 					body = fmt.Sprintf(`{"success":true,"data":{"id":77,"hash":"%s","download_present":true,"download_finished":true,"download_state":"completed","files":[{"id":1,"name":"Signal.S01E02.mkv","size":1000000000}]}}`, hash)
 				}

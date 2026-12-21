@@ -365,9 +365,10 @@ func own(d keep.Dispatch, o debrid.Observation) bool {
 // selection, then a queue entry, then a failed item; among equals the one
 // the row or its claim names, then the first listed. A row of a state
 // Ether does not know blocks its hash. No row: a miss only after a clean
-// walk of the full listing. The
-// row of the recorded item or entry answered by id (skipKind, skipID), if
-// any, does not count.
+// walk of the full listing. A failed item that neither the row nor its claim
+// names may be an older copy, with this add's own item further down: it too
+// is an answer only after such a walk. The row of the recorded item or entry
+// answered by id (skipKind, skipID), if any, does not count.
 func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID string) found {
 	o := ev.Reading
 	item, queue := []string{d.ItemID}, []string{d.QueueID}
@@ -377,6 +378,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	if !own(d, o) {
 		return found{at: o.At}
 	}
+	const failedUnnamed = 7 // the last rank
 	best, rank := found{}, 0
 	for _, r := range o.Rows {
 		if r.Hash != d.ContentKey || skipID != "" && r.Kind == skipKind && r.ID == skipID {
@@ -391,7 +393,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		case f.finished:
 			n = 0
 		case f.item == keep.ItemFailed:
-			n = 6
+			n = failedUnnamed - 1
 		case f.queue == "":
 			n = 2
 		default:
@@ -409,11 +411,12 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		}
 	}
 	best.at = o.At
-	if best.verdict == present {
+	whole := o.Coverage == debrid.CoverageComplete && o.Err == nil
+	if best.verdict == present && (whole || rank != failedUnnamed) {
 		return best
 	}
 	// A bounded prefix has no reliable time horizon for this dispatch.
-	if o.Coverage == debrid.CoverageComplete && o.Err == nil {
+	if best.verdict == unknown && whole {
 		return found{verdict: missing, at: o.At}
 	}
 	return found{at: o.At}

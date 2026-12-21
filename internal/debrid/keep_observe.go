@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -284,8 +285,8 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 const keepQueuedPrefix = "queued:"
 
 // inventory is the matcher's view. It omits failed rows (the matcher would
-// probe their details), keeps the account-level error for an Unknown row,
-// and spells a queue id "queued:<id>".
+// probe their details), names the hash of an Unknown row as uncertain, and
+// spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
 	inv := KeepInventory{Refresh: o.refresh, ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
@@ -294,9 +295,10 @@ func (o Observation) inventory() KeepInventory {
 		case ObservedFailed:
 			continue
 		case ObservedUnknown:
-			if inv.Err == nil {
-				inv.Err = ErrListIncomplete
+			if inv.Uncertain == nil {
+				inv.Uncertain = map[string]bool{}
 			}
+			inv.Uncertain[r.Hash] = true
 			continue
 		}
 		id := r.ID
@@ -316,16 +318,50 @@ const adStatusLastError = 15
 // text and never rounded through a float. The id cap bounds its length.
 var reKeepNumericID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
-// keepADMagnets decodes AllDebrid's listing for Keep only (Play's decoder
-// is unchanged). Only an array is the account's list: one magnet written as
-// a bare object is a sighting of that magnet, returned with
-// ErrListIncomplete, and a missing, null or {} field shows nothing.
-func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
-	rows, err := decodeADMagnetList(raw, true)
-	if err == nil && !adMagnetArray(raw) {
-		err = ErrListIncomplete
+// keepADRows decodes AllDebrid's magnets for Keep only (Play's decoder is
+// unchanged). one reports a single magnet written as a bare object: the
+// answer about one id, but only a sighting in a listing, where nothing but
+// an array is the account's list.
+func keepADRows(data json.RawMessage) (rows []keepListed[adListed], one bool, err error) {
+	var wrap struct {
+		Magnets json.RawMessage `json:"magnets"`
 	}
-	return rows, err
+	if json.Unmarshal(data, &wrap) != nil {
+		return nil, false, ErrListIncomplete
+	}
+	raw := wrap.Magnets
+	if one = bytes.HasPrefix(raw, []byte("{")); one {
+		raw = slices.Concat([]byte("["), raw, []byte("]"))
+	}
+	rows, err = keepListedRows(raw, func(m *adListed) bool { return m.ID != "" && m.Hash != "" })
+	return rows, one, err
+}
+
+var reKeepV2Hash = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+
+// keepADHeld decodes the listing a Keep add reads before its upload. unread
+// reports a row whose hash cannot be read: it may be the release, so its
+// absence is not known. A row that names its hash is judged by it alone:
+// whatever else of the row cannot be read is left out, and an odd old
+// magnet does not stop every add.
+func keepADHeld(data json.RawMessage) (ms []adListed, unread bool, err error) {
+	rows, err := adMagnetRows(data)
+	for _, row := range rows {
+		var m adListed
+		if json.Unmarshal(row, &m) != nil {
+			var named struct {
+				Hash string `json:"hash"`
+			}
+			_ = json.Unmarshal(row, &named)
+			m = adListed{Hash: named.Hash}
+		}
+		if !reInfoHash.MatchString(m.Hash) && !reKeepV2Hash.MatchString(m.Hash) {
+			unread = true
+			continue
+		}
+		ms = append(ms, m)
+	}
+	return ms, unread, err
 }
 
 // keepWhole grades the answers of one Keep reading. Only a reading whose

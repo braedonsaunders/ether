@@ -56,8 +56,8 @@ func TestKeepInventoryStates(t *testing.T) {
 			}
 			cases := []rowCase{
 				{"pending", testHash, tc.pending, true, false, false},
-				{"failed", testHash, tc.failed, false, true, tc.name == "DebridLink"},
-				{"unknown", testHash, tc.unknown, false, true, true},
+				{"failed", testHash, tc.failed, false, true, false}, // Debrid-Link has no failed state: unknown
+				{"unknown", testHash, tc.unknown, false, true, false},
 				{"empty", "", tc.pending, false, true, true},
 				{"corrupt", "bad", tc.pending, false, true, true},
 				{"v2", strings.Repeat("a", 64), tc.pending, false, true, false},
@@ -81,6 +81,9 @@ func TestKeepInventoryStates(t *testing.T) {
 				rows := inv.Items[testHash]
 				if (err != nil) != state.incomplete || len(inv.Items) != 1 || len(rows) == 0 || rows[0] != (KeepItem{"1", false}) || state.skip && len(rows) != 1 || state.pending && (len(rows) != 2 || rows[1] != (KeepItem{"2", true})) {
 					t.Errorf("%s: items %v, err %v", state.name, inv.Items, err)
+				}
+				if want := state.name == "unknown" || state.name == "failed" && tc.name == "DebridLink"; inv.Uncertain[testHash] != want || len(inv.Uncertain) > 1 {
+					t.Errorf("%s: uncertain %v", state.name, inv.Uncertain)
 				}
 			}
 			// A ready row can change while Keep is choosing which details to read.
@@ -401,7 +404,7 @@ func TestKeepTorBoxQueueAndList(t *testing.T) {
 		incomplete, auth bool
 	}{
 		{"unknown listed row beside a queued row", `{"success":true,"data":[{"id":1,"hash":"` + testHash + `","download_state":"other"}]}`, 200,
-			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},
+			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, false, false},
 		// The main listing itself ends incomplete (no page it can confirm).
 		{"incomplete listing beside a queued row", `{"success":true,"data":null}`, 200,
 			`{"success":true,"data":[{"id":7,"hash":"` + strings.Repeat("b", 40) + `","download_state":"queued"}]}`, true, true, false},

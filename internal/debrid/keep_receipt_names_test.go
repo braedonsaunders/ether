@@ -37,9 +37,8 @@ func TestKeepReceiptNamesNoLink(t *testing.T) {
 	}
 }
 
-// An AllDebrid upload answer that names no magnet id is followed by the
-// adapter as before, to its success; the receipt names no item and the
-// outcome is open.
+// An AllDebrid upload answer that names no magnet id: no later answer can be
+// about it, so the receipt names no item and the outcome is open.
 func TestKeepReceiptNoItemID(t *testing.T) {
 	f := newLifecycle(t, "alldebrid", "ready")
 	intercept(t, f, func(w http.ResponseWriter, r *http.Request) bool {
@@ -52,7 +51,7 @@ func TestKeepReceiptNoItemID(t *testing.T) {
 	})
 	s := keepAll(f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
-	if !r.Sent || r.Outcome != KeepUncertain || r.ItemID != "" || err != nil {
+	if !r.Sent || r.Outcome != KeepUncertain || r.ItemID != "" || !errors.Is(err, ErrTransport) {
 		t.Fatalf("an answer without an id: receipt %+v, %v", r, err)
 	}
 }

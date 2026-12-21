@@ -176,6 +176,10 @@ func TestKeepFilesAreTheWholeList(t *testing.T) {
 		{config.DebridAllDebrid, "two rows of the magnet", ad("["+magnet+`,{"id":7,"hash":"`+testHash+`","statusCode":1}]`, adFile), nil},
 		{config.DebridAllDebrid, "a node it cannot read", ad(magnet, adFile+`,{"n":"Other.mkv","s":"x","l":"redact"}`), nil},
 		{config.DebridAllDebrid, "a node nested too deep", ad(magnet, adFile+","+deep), nil},
+		{config.DebridAllDebrid, "a null hash beside the files", answers{adMagnetPath: {200, wholeList(config.DebridAllDebrid, magnet)},
+			adFilesPath: {200, wholeList(config.DebridAllDebrid, `[{"id":"7","hash":null,"files":[`+adFile+`]}]`)}}, []KeepFile{movie}},
+		{config.DebridAllDebrid, "another hash beside the files", answers{adMagnetPath: {200, wholeList(config.DebridAllDebrid, magnet)},
+			adFilesPath: {200, wholeList(config.DebridAllDebrid, `[{"id":"7","hash":"`+strings.Repeat("cd", 20)+`","files":[`+adFile+`]}]`)}}, nil},
 		{config.DebridAllDebrid, "a file without a link", ad(magnet, adFile+`,{"n":"Other.mkv","s":98}`), []KeepFile{movie, unlinked}},
 		{config.DebridOffcloud, "a file without a link", oc(`[{"path":"Movie.mkv","size":99,"url":"redact"},{"path":"Other.mkv","size":98}]`), []KeepFile{movie, unlinked}},
 		{config.DebridDebridLink, "another item beside it", dl(dlRow("8", testHash), dlRow(id, testHash)), []KeepFile{movie}},
@@ -263,6 +267,18 @@ func TestKeepEmptyQueueIsAnArray(t *testing.T) {
 func TestKeepLookupInPart(t *testing.T) {
 	present := wholeList(config.DebridAllDebrid, wholeRow(config.DebridAllDebrid))
 	const gone = `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"x"}}`
+	// TorBox's queue: an entry it does not hold is "not queued" only when the
+	// answer was the whole queue.
+	const empty = `{"success":true,"data":[]}`
+	for status, whole := range map[int]bool{200: true, 206: false} {
+		t.Run(fmt.Sprint("queue ", status), func(t *testing.T) {
+			s, _ := obsService(t, []string{config.DebridTorBox}, func(string, *http.Request) (int, string) { return status, empty })
+			got := s.LookupKeepItem(keepReadContext(t.Context()), "id-torbox", s.entries[0].accountFP(), ObservedQueue, "8")
+			if got.Answer != KeepUnknown || IsKeepNotQueued(got.Err) != whole || !whole && !errors.Is(got.Err, ErrListIncomplete) {
+				t.Errorf("%+v, want not queued %t", got, whole)
+			}
+		})
+	}
 	for _, tc := range []struct {
 		status int
 		body   string

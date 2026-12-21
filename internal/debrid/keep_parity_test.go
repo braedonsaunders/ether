@@ -437,7 +437,8 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 				fmt.Fprint(w, "[]")
 			}
 		case row.special != "" && r.URL.Path == "/torrents/selectFiles/77":
-			http.NotFound(w, r)
+			w.WriteHeader(noSuchItem["realdebrid"].status)
+			fmt.Fprint(w, noSuchItem["realdebrid"].body)
 			item = "78"
 		case row.special != "" && r.URL.Path == "/torrents/addMagnet":
 			f.adds.Add(1)
@@ -641,6 +642,10 @@ func TestKeepAddMatchesBase(t *testing.T) {
 				checkDeviation(t, got, w, refused)
 				return
 			}
+			if end, strict := parityStrict[row.kind+"/"+strings.Join(row.states, ">")]; strict && row.special == "" && !row.refused {
+				checkStrict(t, got, w, end)
+				return
+			}
 			for i := range max(len(got.Steps), len(w.Steps)) {
 				var g, e parityStep
 				if i < len(got.Steps) {
@@ -713,6 +718,51 @@ var parityDeviations = func() map[string]string {
 	}
 	return m
 }()
+
+const parityPending = "not-cached,not-available,source-unavailable,pending,item=77"
+
+// parityStrict are the item states Keep reads by its own rule where the base
+// took Play's reading, by kind and states, with the class of the error the
+// conversation ends on. A state the provider calls failed ends the add as
+// failed ("other": errKeepItemFailed); a TorBox torrent that is moving is not
+// ready, whatever one of its flags says; a cached one without its files is in
+// a state Keep does not know.
+var parityStrict = map[string]string{
+	"alldebrid/5": "other", "alldebrid/6": "other", "alldebrid/9": "other", "alldebrid/11": "other", "alldebrid/1>11": "other",
+	"torbox/downloading:1:0": parityPending, "torbox/downloading:0:1": parityPending, "torbox/uploading:0:1": parityPending,
+	"torbox/error:0:0": "other", "torbox/failed:0:0": "other", "torbox/cached:0:0": "other",
+	"torbox/downloading:1:0>cached:1:1": "nil", "torbox/downloading:1:0>downloading:0:0": parityPending, "torbox/error:0:0>cached:1:1": "nil",
+	"offcloud/failed": "not-cached,not-available",
+}
+
+// checkStrict checks a conversation parityStrict names: the same as the base
+// up to an answer about the item, no removal the base did not make, one add
+// request at most in each add, and the end it states.
+func checkStrict(t *testing.T, got, want parityTrace, end string) {
+	t.Helper()
+	k := 0
+	for k < min(len(got.Steps), len(want.Steps)) && got.Steps[k] == want.Steps[k] {
+		k++
+	}
+	last := got.Steps[len(got.Steps)-1]
+	if k == 0 || last.Request != "add returned" {
+		t.Fatalf("steps %+v", got.Steps)
+	}
+	if read := got.Steps[k-1].Request; !strings.Contains(read, "id=77") && !strings.HasPrefix(read, "POST /cloud/status") {
+		t.Fatalf("differs from the base after %q:\n got  %+v\n want %+v", read, got.Steps[k:], want.Steps[k:])
+	}
+	sent, returned := 0, 0
+	for _, st := range got.Steps {
+		if st.Request == "add returned" {
+			returned++
+		} else if p, _, _ := strings.Cut(strings.TrimPrefix(st.Request, "POST "), "?"); keepAddPath(p) {
+			sent++
+		}
+	}
+	if sent > returned || last.Removes > want.Steps[len(want.Steps)-1].Removes || last.Err != end {
+		t.Fatalf("%d requests in %d adds, ends on %+v, want %s; the base: %+v", sent, returned, last, end, want.Steps[len(want.Steps)-1])
+	}
+}
 
 // checkDeviation checks a conversation the boundary stops: the same as the
 // base up to the refused request, which does not leave; the add then

@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -34,7 +35,7 @@ type lifecycleAccount struct {
 	adds, removes atomic.Int32
 	requests      atomic.Int32           // every provider request
 	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
-	bareObject    atomic.Bool            // AllDebrid: the listing is one other magnet, not in an array
+	magnets       sync.Map               // AllDebrid: the answer (lookupAnswer) to "list", "item" or "files" instead of the usual one; any kind: the answer to a path
 	hash          atomic.Value           // the release's info hash; testHash when unset
 	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
 	unsupported   atomic.Bool            // the plugin's Find answers ErrUnsupported
@@ -116,6 +117,15 @@ func (f *lifecycleAccount) run(ctx context.Context, s *Service) error {
 	ctx = bindTicket(ctx, s, f.cur())
 	_, err := s.acquireOn(ctx, s.active()[0], Payload{InfoHash: f.cur(), Magnet: bareMagnet(f.cur()), Private: f.state.Load() == "private"}, acquireReq(false).Choose, f.state.Load() != "cleanup", false)
 	return err
+}
+
+// noSuchItem is each provider's own answer for an item it does not hold.
+// Offcloud has none.
+var noSuchItem = map[string]lookupAnswer{
+	"realdebrid": {404, `{"error":"unknown_ressource","error_code":7}`},
+	"alldebrid":  {200, `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"This magnet ID does not exists or is invalid"}}`},
+	"torbox":     {404, `{"success":false,"error":"ITEM_NOT_FOUND","detail":"Item not found.","data":null}`},
+	"offcloud":   {404, `{"error":"Transfer not found"}`},
 }
 
 func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -223,6 +233,11 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unknown", http.StatusBadGateway)
 		return
 	}
+	if a, ok := f.magnets.Load(path); ok && (path != tbListPath || q.Get("id") != "") {
+		w.WriteHeader(a.(lookupAnswer).status)
+		send("%s", a.(lookupAnswer).body)
+		return
+	}
 	switch path {
 	case "/torrents/addMagnet", "/torrents/addTorrent":
 		w.WriteHeader(201)
@@ -234,10 +249,12 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send("[]")
 		}
 	case "/torrents/info/88": // a remembered torrent that is gone from the account
-		http.NotFound(w, r)
+		w.WriteHeader(404)
+		send("%s", noSuchItem["realdebrid"].body)
 	case "/torrents/info/77":
 		if state == "invisible" {
-			http.NotFound(w, r)
+			w.WriteHeader(404)
+			send("%s", noSuchItem["realdebrid"].body)
 			return
 		}
 		status := "downloading"
@@ -263,8 +280,9 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		} else if state == "terminal" {
 			code = 11
 		}
-		if q.Get("id") == "" && f.bareObject.Load() {
-			send(`{"status":"success","data":{"magnets":{"id":1000,"hash":"%040x","statusCode":4}}}`, 1000)
+		if a, ok := f.magnets.Load(map[bool]string{true: "list", false: "item"}[q.Get("id") == ""]); ok {
+			w.WriteHeader(a.(lookupAnswer).status)
+			send("%s", a.(lookupAnswer).body)
 			return
 		}
 		if q.Get("id") == "" && f.downloading.Load() > 0 {
@@ -275,12 +293,21 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			send(`{"status":"success","data":{"magnets":[%s]}}`, strings.Join(ms, ","))
 			return
 		}
+		if state == "invisible" && q.Get("id") != "" {
+			send("%s", noSuchItem["alldebrid"].body)
+			return
+		}
 		if q.Get("id") == "" && !f.listed.Load() || state == "invisible" {
 			send(`{"status":"success","data":{"magnets":[]}}`)
 			return
 		}
 		send(`{"status":"success","data":{"magnets":[{"id":77,"hash":"%s","statusCode":%d}]}}`, h, code)
 	case "/v4/magnet/files":
+		if a, ok := f.magnets.Load("files"); ok {
+			w.WriteHeader(a.(lookupAnswer).status)
+			send("%s", a.(lookupAnswer).body)
+			return
+		}
 		send(`{"status":"success","data":{"magnets":[{"id":"77","files":[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film"}]}]}}`)
 	case "/v4/link/unlock":
 		if state == "blockfile" {
@@ -301,12 +328,15 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if state == "invisible" {
-			tbOK(w, "[]")
+			w.WriteHeader(404)
+			send("%s", noSuchItem["torbox"].body)
 			return
 		}
 		status := "downloading"
-		if state == "terminal" {
-			status = "removed"
+		if ready {
+			status = "completed"
+		} else if state == "terminal" {
+			status = "failed"
 		}
 		tbOK(w, fmt.Sprintf(`{"id":77,"hash":"%s","created_at":"%s","download_state":"%s","download_present":%t,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`, h, f.clock.now().UTC().Format(time.RFC3339), status, ready))
 	case "/torrents/checkcached":
@@ -339,7 +369,8 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			status = "error"
 		}
 		if state == "invisible" {
-			send("{}")
+			w.WriteHeader(404)
+			send("%s", noSuchItem["offcloud"].body)
 			return
 		}
 		send(`{"status":"%s"}`, status)

@@ -248,8 +248,8 @@ func (p *offcloud) status(ctx context.Context, id string) (string, error) {
 	return "", fmt.Errorf("offcloud: cloud download %s not listed: %w", id, ErrGone)
 }
 
-// explore is a cloud download's file rows as Offcloud lists them.
-func (p *offcloud) explore(ctx context.Context, id string) ([]ocFile, error) {
+// files lists a cloud download's files with their direct links.
+func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/explore/" + url.PathEscape(id), query: url.Values{"format": {"detailed"}}}, nil)
 	if err != nil {
 		return nil, err
@@ -265,17 +265,8 @@ func (p *offcloud) explore(ctx context.Context, id string) ([]ocFile, error) {
 	if err != nil {
 		return nil, errors.New("offcloud: unexpected explore response")
 	}
-	return wrap.Files, nil
-}
-
-// files lists a cloud download's files with their direct links.
-func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
-	rows, err := p.explore(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]File, 0, len(rows))
-	for _, f := range rows {
+	out := make([]File, 0, len(wrap.Files))
+	for _, f := range wrap.Files {
 		if f.URL == "" {
 			continue
 		}
@@ -337,6 +328,9 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 			return nil, errors.New("offcloud: cloud add returned no request id")
 		}
 		id, added, state = out.RequestID, true, out.Status
+		if keepSent(ctx) {
+			state = "" // read by addedStatus
+		}
 		// Whether an add of a held hash answers with the existing request
 		// is not known here, so the answer proves nothing about who made it.
 		att.ack(claimAnswer{itemID: id, itemKind: itemTorrent})
@@ -348,7 +342,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 	for polls := 0; state != "downloaded" && polls < p.opts.ReadyPolls; polls++ {
 		if polls > 0 || state == "" {
 			var err error
-			if state, err = p.status(ctx, id); err != nil {
+			if state, err = p.addedStatus(ctx, id); err != nil {
 				return nil, err
 			}
 		}
@@ -371,13 +365,15 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		}
 		return nil, pending(id, err)
 	}
-	files, err := p.files(ctx, id)
+	files, err := p.addedFiles(ctx, id)
 	if err != nil {
 		return nil, err
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup(reasonFailedTrial)
+		if !keepUndecided(ctx, err) {
+			cleanup(reasonFailedTrial)
+		}
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)

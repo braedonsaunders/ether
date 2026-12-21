@@ -2803,6 +2803,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		if err := guardProviderFiles(account.APIKey, files); err != nil {
 			return File{}, err
 		}
+		if keepSent(ctx) && (len(files) == 0 || slices.ContainsFunc(files, func(f File) bool { return f.Path == "" })) {
+			// A finished item has files, and each a name: what is missing
+			// could be the wanted one, so the add stays open.
+			return File{}, ErrListIncomplete
+		}
 		return choose(files)
 	}
 	cachedOnly := !download
@@ -2950,6 +2955,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			provider := acquireProvider
 			acquireProvider = func(ctx context.Context, r AcquireRequest) (*Acquired, error) {
 				acq, err := provider(ctx, r)
+				err = keepGoneProved(err)
 				keepNoteAnswer(ctx, err)
 				return acq, err
 			}
@@ -3110,6 +3116,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		dl = *acq.direct
 	} else {
 		dl, err = e.link(ctx, p.handle())
+		err = keepLinked(ctx, err)
 	}
 	linkDuration = time.Since(linkWallStarted)
 	keepNoteAnswer(ctx, err)
@@ -3139,6 +3146,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	s.attestProviderLink(e.p, &p)
 	if dl.Size > 0 && p.Size <= 0 {
 		p.Size = dl.Size
+	}
+	if p.Size <= 0 && keepSent(ctx) {
+		return Payload{}, fmt.Errorf("debrid: %s reported no size for the file: %w", displayName(e.config()), ErrListIncomplete)
 	}
 	if p.Size <= 0 {
 		return Payload{}, fmt.Errorf("debrid: %s reported no size for %s: %w", displayName(e.config()), p.Name(), errNoVideo)

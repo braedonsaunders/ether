@@ -102,7 +102,15 @@ func (p *allDebrid) request(ctx context.Context, r apiRequest) (json.RawMessage,
 	derr := decodeJSON("alldebrid", body, &env)
 	if status >= 200 && status < 300 && derr == nil && env.Status == "success" {
 		if endpointClass(r) == "add" {
-			if ms := adMagnets(env.Data); len(ms) > 0 && ms[0].Error != nil {
+			ms := adMagnets(env.Data)
+			if keepSent(ctx) {
+				var err error
+				ms, err = keepADUpload(env.Data)
+				if err := keepUploaded(ctx, ms, err); err != nil {
+					return nil, err
+				}
+			}
+			if len(ms) > 0 && ms[0].Error != nil {
 				e := ms[0].Error
 				logProviderResponse(ctx, p.key, status, e.Code, e.Message)
 				return nil, adRequestError(r.path, status, e.Code, cleanProviderDiagnostic(ctx, e.Message, p.key))
@@ -219,6 +227,23 @@ func adMagnetList(data json.RawMessage) ([]adListed, error) {
 
 // Keep assesses missing hashes per row so unrelated matches survive.
 func decodeADMagnetList(data json.RawMessage, allowMissingHash bool) ([]adListed, error) {
+	rows, err := adMagnetRows(data)
+	if err != nil {
+		return nil, err
+	}
+	ms := make([]adListed, 0, len(rows))
+	for _, row := range rows {
+		var m adListed
+		if bytes.Equal(bytes.TrimSpace(row), []byte("null")) || json.Unmarshal(row, &m) != nil || (!allowMissingHash && m.Hash == "") {
+			return nil, errADList
+		}
+		ms = append(ms, m)
+	}
+	return ms, nil
+}
+
+// adMagnetRows is the listing's magnets, one by one and not decoded.
+func adMagnetRows(data json.RawMessage) ([]json.RawMessage, error) {
 	if t := bytes.TrimSpace(data); len(t) == 0 || t[0] != '{' {
 		return nil, errADList
 	}
@@ -247,15 +272,7 @@ func decodeADMagnetList(data json.RawMessage, allowMissingHash bool) ([]adListed
 			return nil, errADList
 		}
 	}
-	ms := make([]adListed, 0, len(rows))
-	for _, row := range rows {
-		var m adListed
-		if bytes.Equal(bytes.TrimSpace(row), []byte("null")) || json.Unmarshal(row, &m) != nil || (!allowMissingHash && m.Hash == "") {
-			return nil, errADList
-		}
-		ms = append(ms, m)
-	}
-	return ms, nil
+	return rows, nil
 }
 
 // adMagnetArray reports a listing that carries its magnets as an array, the
@@ -313,21 +330,28 @@ type adHeld struct {
 // list cache. It returns a live match (downloading or ready, a ready one
 // first, and whether it is ready) and the ids of failed ones; none of
 // them was added by this upload, so none is Ether's to remove. A listing
-// it cannot fully read is an error, never a miss.
+// it cannot fully read is an error, never a miss; for a Keep add
+// keepADHeld says which rows it has to read.
 func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context.Context, apiRequest) (json.RawMessage, error)) (held adHeld, err error) {
 	var reply apiReply
 	data, err := read(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", maxResponseBytes: 32 << 20, reply: &reply})
 	if err != nil {
 		return held, err
 	}
-	ms, err := adMagnetList(data)
+	var ms []adListed
+	unread := false // a row that may be the hash asked for
+	if keepSent(ctx) {
+		ms, unread, err = keepADHeld(data)
+	} else {
+		ms, err = adMagnetList(data)
+	}
 	if err != nil {
 		return held, err
 	}
 	// An absent/null field or a single object can be understood by old
 	// clients but cannot attest to the whole account.
 	listed := adMagnetArray(data)
-	held.complete = reply.status == http.StatusOK && listed && len(ms) <= 1000
+	held.complete = reply.status == http.StatusOK && listed && !unread && len(ms) <= 1000
 	held.ids = make(map[string]bool, len(ms))
 	defer func() {
 		if err == nil && held.live == "" && keepADActiveFull(ctx, ms) {
@@ -362,7 +386,7 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 			held.live = id
 		}
 	}
-	if held.live == "" && (reply.status != http.StatusOK || !listed && keepSent(ctx)) {
+	if held.live == "" && (reply.status != http.StatusOK || keepSent(ctx) && (!listed || unread)) {
 		// Keep adds nothing on a miss it cannot be sure of; Play may.
 		return held, ErrListIncomplete
 	}
@@ -601,7 +625,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
 	}()
 	for polls := 0; !ready && polls < p.opts.ReadyPolls; polls++ {
-		st, err := p.status(ctx, id)
+		st, err := p.addedStatus(ctx, id, req.InfoHash)
 		if err != nil {
 			if errors.Is(err, ErrGone) {
 				p.list.forget(id)
@@ -630,6 +654,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			default: // upload, unpack, tracker, internal or processing error
 				verdict = ErrTransport
 			}
+			if keepSent(ctx) && (st.StatusCode == 11 || errors.Is(verdict, ErrTransport)) {
+				verdict = errKeepItemFailed // the magnet is there, and this is its end
+			}
 			return nil, fmt.Errorf("alldebrid: magnet failed (status %d): %w", st.StatusCode, verdict)
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
@@ -643,7 +670,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 		}
 		return nil, pending(id, err)
 	}
-	files, err := p.files(ctx, id)
+	files, err := p.addedFiles(ctx, id, req.InfoHash)
 	if err != nil {
 		if errors.Is(err, ErrGone) {
 			p.list.forget(id)
@@ -652,7 +679,9 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup(reasonFailedTrial)
+		if !keepUndecided(ctx, err) {
+			cleanup(reasonFailedTrial)
+		}
 		return nil, err
 	}
 	p.list.remember(req.InfoHash, id)

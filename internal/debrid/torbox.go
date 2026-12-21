@@ -622,7 +622,11 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				return nil, err
 			}
 			if id == "" {
-				qid, ok, qerr := p.findQueued(ctx, "", req.InfoHash)
+				find := func() (string, bool, error) { return p.findQueued(ctx, "", req.InfoHash) }
+				if keepSent(ctx) {
+					find = func() (string, bool, error) { return p.keepQueuedDuplicate(ctx, req.InfoHash) }
+				}
+				qid, ok, qerr := find()
 				if qerr != nil {
 					return nil, qerr
 				}
@@ -653,6 +657,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				return nil, fmt.Errorf("torbox: unreadable create answer: %w", ErrTransport)
 			}
 			tid, qid := tbID(out.TorrentID), tbID(out.QueuedID)
+			if keepSent(ctx) {
+				tid, qid = keepTBID(out.TorrentID), keepTBID(out.QueuedID)
+				if out.Hash != "" && !strings.EqualFold(out.Hash, req.InfoHash) {
+					tid, qid = "", "" // another torrent's
+				}
+			}
 			switch {
 			case (tid == "") == (qid == ""):
 				att.ack(claimAnswer{})
@@ -689,13 +699,20 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		err = req.finishCancelledTrial(ctx, err, id, added && !ready, cleanup)
 	}()
 	proved := !added
+	var unread error // the last answer of a Keep add that decided nothing
 	for polls := 0; polls < p.opts.ReadyPolls; polls++ {
-		if t, err = p.torrent(ctx, id); err != nil {
+		var failed bool
+		unread = nil
+		if t, failed, err = p.addedTorrent(ctx, id, req.InfoHash); err != nil {
 			if errors.Is(err, ErrGone) {
 				p.forgetKnown(id)
 			}
-			if !added || !errors.Is(err, ErrGone) {
+			odd := errors.Is(err, errKeepLookupAnswer) || errors.Is(err, ErrListIncomplete)
+			if !added || !errors.Is(err, ErrGone) && !odd {
 				return nil, err
+			}
+			if odd {
+				unread = err // a new torrent may not be listed yet
 			}
 		} else {
 			created = created || added && !vetoed && t.createdSince(createdBy)
@@ -705,6 +722,10 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 				proved = true
 				att.prove(t.createdProof(createdBy, vetoed))
 			}
+			if failed {
+				cleanup(reasonFailedTrial)
+				return nil, fmt.Errorf("torbox: torrent is %s: %w", t.DownloadState, errKeepItemFailed)
+			}
 			if t.DownloadPresent || t.DownloadFinished {
 				break
 			}
@@ -712,6 +733,9 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		if err = sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err
 		}
+	}
+	if unread != nil {
+		return nil, unread
 	}
 	if t == nil || !(t.DownloadPresent || t.DownloadFinished) {
 		err := fmt.Errorf("torbox: torrent is not ready: %w", core.ErrNotCached)
@@ -738,7 +762,9 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	}
 	chosen, err := req.Choose(files)
 	if err != nil {
-		cleanup(reasonFailedTrial)
+		if !keepUndecided(ctx, err) {
+			cleanup(reasonFailedTrial)
+		}
 		return nil, err
 	}
 	p.rememberKnown(req.InfoHash, id)

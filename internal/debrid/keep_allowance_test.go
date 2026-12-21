@@ -254,20 +254,49 @@ func TestKeepAllDebridActiveShare(t *testing.T) {
 	}
 }
 
-// AllDebrid: an upload reads the account's list first. A list that shows one
-// bare object may leave the release out, so Keep sends nothing, on every
-// try; Play is as before.
+// AllDebrid: an upload reads the account's list first. Keep sends nothing
+// when that list may leave the release out: it is not an array, or the hash
+// of a row cannot be read, so the row may be the release. A row that names
+// another hash is not the release, whatever else is odd about it, and does
+// not stop Keep: an old magnet would stop every add for good.
 func TestKeepAllDebridAddNeedsAWholeList(t *testing.T) {
-	f := newLifecycle(t, config.DebridAllDebrid, "ready")
-	s := keepAll(f.service(nil, nil))
-	f.bareObject.Store(true)
-	for range 2 {
-		_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
-		if !errors.Is(err, ErrListIncomplete) || f.adds.Load() != 0 {
-			t.Fatalf("Keep: %v, sent %d", err, f.adds.Load())
-		}
+	other := `"hash":"` + fmt.Sprintf("%040x", 1000) + `"`
+	for _, tc := range []struct {
+		name, magnets string
+		sent          bool
+	}{
+		{"one bare object", `{"id":1000,` + other + `,"statusCode":4}`, false},
+		{"null", `null`, false},
+		{"a null row", `[null]`, false},
+		{"a row without a hash", `[{"id":1000,"statusCode":4}]`, false},
+		{"an empty hash", `[{"id":1000,"hash":"","statusCode":4}]`, false},
+		{"a hash that is no hash", `[{"id":1000,"hash":"xyz","statusCode":4}]`, false},
+		{"a hash that is a number", `[{"id":1000,"hash":7,"statusCode":4}]`, false},
+		{"this release, its status unreadable", `[{"id":1000,"hash":"` + testHash + `","statusCode":"x"}]`, false},
+		{"an unreadable hash after another row", `[{"id":1000,` + other + `,"statusCode":4},{"id":1001,"statusCode":4}]`, false},
+		{"empty", `[]`, true},
+		{"another hash", `[{"id":1000,` + other + `,"statusCode":4}]`, true},
+		{"another hash, no status", `[{"id":1000,` + other + `}]`, true},
+		{"another hash, an unknown status", `[{"id":1000,` + other + `,"statusCode":99}]`, true},
+		{"another hash, a status that is no number", `[{"id":1000,` + other + `,"statusCode":"x"}]`, true},
+		{"another hash, an error", `[{"id":1000,` + other + `,"error":{"code":"MAGNET_INVALID_ID"}}]`, true},
+		{"another hash, an unreadable id", `[{"id":"x",` + other + `,"statusCode":4}]`, true},
+		{"another v2 hash", `[{"id":1000,"hash":"` + strings.Repeat("a", 64) + `","statusCode":4}]`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newLifecycle(t, config.DebridAllDebrid, "ready")
+			s := keepAll(f.service(nil, nil))
+			f.magnets.Store("list", lookupAnswer{200, `{"status":"success","data":{"magnets":` + tc.magnets + `}}`})
+			r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
+			if tc.sent && (err != nil || r.Outcome != KeepReady || f.adds.Load() != 1) || !tc.sent && (err == nil || r.Outcome != KeepUnsent || f.adds.Load() != 0) {
+				t.Fatalf("%v, outcome %v, sent %d", err, r.Outcome, f.adds.Load())
+			}
+		})
 	}
-	if err := f.run(core.WithExplicitPlay(t.Context()), s); err != nil && !errors.Is(err, ErrPending) || f.adds.Load() != 1 {
+	// Play is as before.
+	f := newLifecycle(t, config.DebridAllDebrid, "ready")
+	f.magnets.Store("list", lookupAnswer{200, `{"status":"success","data":{"magnets":{"id":1000,` + other + `,"statusCode":4}}}`})
+	if err := f.run(core.WithExplicitPlay(t.Context()), keepAll(f.service(nil, nil))); err != nil && !errors.Is(err, ErrPending) || f.adds.Load() != 1 {
 		t.Fatalf("Play: %v, sent %d", err, f.adds.Load())
 	}
 }

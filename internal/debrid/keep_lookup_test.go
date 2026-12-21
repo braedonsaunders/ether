@@ -162,6 +162,7 @@ func TestKeepLookupAnswers(t *testing.T) {
 		{config.DebridOffcloud, "finished", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":{"status":"downloaded","requestId":"7"}}`}, ocHistory: ocHeld}, KeepPresent, ObservedFinished},
 		{config.DebridOffcloud, "flat status", "7", map[string]lookupAnswer{ocStatus: {200, `{"status":"downloading"}`}, ocHistory: ocHeld}, KeepPresent, ObservedTransfer},
 		{config.DebridOffcloud, "not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"not found"}`}}, KeepUnknown, 0},
+		{config.DebridOffcloud, "transfer not found", "7", map[string]lookupAnswer{ocStatus: noSuchItem[config.DebridOffcloud]}, KeepUnknown, 0}, // enough for an add, not for a loss
 		{config.DebridOffcloud, "route not found", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"route not found"}`}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "not found, empty body", "7", map[string]lookupAnswer{ocStatus: {404, ``}}, KeepUnknown, 0},
 		{config.DebridOffcloud, "no auth on a 404", "7", map[string]lookupAnswer{ocStatus: {404, `{"error":"NOAUTH"}`}}, KeepUnknown, 0},

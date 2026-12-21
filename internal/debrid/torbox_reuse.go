@@ -61,6 +61,9 @@ func (p *torBox) findDuplicate(ctx context.Context, hash string) (string, int, e
 	if id, err := p.list.reuse(ctx, p.opts.Now(), hash); id != "" || err != nil {
 		return id, 0, err
 	}
+	if keepSent(ctx) {
+		return p.keepDuplicate(ctx, hash)
+	}
 	return p.findInMyList(ctx, hash)
 }
 

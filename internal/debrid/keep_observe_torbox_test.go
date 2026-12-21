@@ -92,7 +92,7 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 		{"queue corrupt hash", 200, `{"success":true,"data":[{"id":5,"hash":"xyz","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue v2-only hash", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("a", 64) + `","type":"torrent"}]}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
 		{"empty queue, list refused", 200, `{"success":true,"data":[]}`, 401, `{"success":false,"error":"AUTH_ERROR"}`, CoverageFailed, false, true, 0, ErrAuth, false},
-		{"queue unreadable", 200, `{"success":true,"data":"text"}`, 200, listed, CoverageFailed, false, false, 0, nil, false},
+		{"queue answers a string", 200, `{"success":true,"data":"text"}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue refused", 401, `{"success":false,"error":"AUTH_ERROR"}`, 200, listed, CoverageFailed, false, false, 0, ErrAuth, false},
 		{"queue rate limited", 429, `{"success":false,"error":"RATE_LIMITED"}`, 200, listed, CoverageFailed, false, false, 0, nil, true},
 		{"queue outage", 503, `{"success":false,"error":"failure"}`, 200, listed, CoverageFailed, false, false, 0, nil, false},
@@ -341,7 +341,9 @@ func TestKeepFilesTorBoxExactID(t *testing.T) {
 
 // The page overlap confirms only rows whose ids are written the same.
 func TestKeepTorBoxOverlapExact(t *testing.T) {
-	row := func(id string) []tbTorrent { return []tbTorrent{{ID: json.Number(id), Hash: testHash}} }
+	row := func(id string) []keepListed[keepTBTorrent] {
+		return []keepListed[keepTBTorrent]{{Row: keepTBTorrent{tbTorrent: tbTorrent{ID: json.Number(id), Hash: testHash}}}}
+	}
 	for _, c := range []struct {
 		a, b string
 		same bool
@@ -383,6 +385,7 @@ func TestKeepTorBoxStateFlags(t *testing.T) {
 		{"error", [4]ObservedState{X, X, X, X}},
 		{"failed", [4]ObservedState{X, X, X, X}},
 		{"missingFiles", [4]ObservedState{X, X, X, X}},
+		{"failed (uploading)", [4]ObservedState{X, X, X, X}}, {"failed (encrypted)", [4]ObservedState{X, X, X, X}},
 		{"reported missing", [4]ObservedState{X, X, X, X}},
 		{"cancelled", [4]ObservedState{X, X, X, X}},
 		{"canceled", [4]ObservedState{X, X, X, X}},
@@ -391,7 +394,7 @@ func TestKeepTorBoxStateFlags(t *testing.T) {
 	} {
 		for i, flags := range [4][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
 			r := tbTorrent{DownloadState: c.state, DownloadPresent: flags[0], DownloadFinished: flags[1]}
-			if got := classifyKeepRow(r); got != c.want[i] {
+			if got := classifyKeepRow(keepTBTorrent{tbTorrent: r}); got != c.want[i] {
 				t.Errorf("%q present %t finished %t: %d, want %d", c.state, flags[0], flags[1], got, c.want[i])
 			}
 		}

@@ -155,7 +155,7 @@ func TestKeepFilesDebridLinkDetail(t *testing.T) {
 		{"name a number", `"status":100,"name":5,` + fmt.Sprintf(file, "100"), 1, "", nil},
 		{"moving", `"status":4,"downloadPercent":50,` + fmt.Sprintf(file, "50"), 0, "", ErrListIncomplete},
 		{"zip", `"status":100,"isZip":true,` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
-		{"zip unreadable", `"status":100,"isZip":"x",` + fmt.Sprintf(file, "100"), 0, "debrid-link: unexpected torrent list", nil},
+		{"zip unreadable", `"status":100,"isZip":"x",` + fmt.Sprintf(file, "100"), 0, "", ErrListIncomplete},
 		{"gone", "", 0, "", ErrGone},
 		{"refused", "refused", 0, "", ErrAuth},
 	} {
@@ -799,16 +799,16 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{testHash: {{"1", true}}}},
 		{"Debrid-Link unreadable progress concerns its own row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":"unknown"`), dlRow("3", strings.Repeat("ef", 20), `"status":100,"downloadPercent":"x"`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}, strings.Repeat("ef", 20): {{"3", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", false}}, strings.Repeat("ef", 20): {{"3", false}}}},
 		{"Debrid-Link field Keep does not read keeps the row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":50,"name":5,"files":[{"id":"f","name":"m","size":9,"downloadPercent":"x"}]`))
 		}, false, map[string][]KeepItem{testHash: {{"1", false}}, other: {{"2", true}}}},
 		{"Debrid-Link row that does not decode costs only itself", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":100,"srvMaint":"x"`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Debrid-Link status written as a string costs only its row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":"4","downloadPercent":50`))
-		}, true, map[string][]KeepItem{testHash: {{"1", false}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", false}}}},
 		{"Offcloud failed rows count toward the row bound", config.DebridOffcloud, func(*http.Request) string {
 			rows := make([]string, 0, rdListMaxRows+1)
 			for i := range rdListMaxRows {
@@ -857,9 +857,9 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 	}
 }
 
-// Torrin's detail read for Keep keeps Play's job rules: an id with no job
-// path is gone without a request, a job answering for another id is
-// refused as transient, and a job reported gone stays gone.
+// Torrin's detail read for Keep: an id with no job path is refused without a
+// request, a job answering for another id does not name the item, and a job
+// reported gone is gone.
 func TestKeepFilesTorrinJob(t *testing.T) {
 	for _, c := range []struct {
 		name, id string
@@ -868,8 +868,8 @@ func TestKeepFilesTorrinJob(t *testing.T) {
 		is       error
 		requests int
 	}{
-		{"dot id", "..", 200, "", ErrGone, 0},
-		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, ErrTransient, 1},
+		{"dot id", "..", 200, "", errKeepLookupID, 0},
+		{"another id", "7", 200, `{"id":"8","info_hash":"` + testHash + `","status":"complete"}`, errKeepLookupAnswer, 1},
 		{"gone", "7", http.StatusNotFound, `{"error":"job not found"}`, ErrGone, 1},
 	} {
 		t.Run(c.name, func(t *testing.T) {
