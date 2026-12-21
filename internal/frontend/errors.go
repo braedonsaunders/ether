@@ -218,3 +218,11 @@ func (e *NoCompatiblePathError) Unwrap() error {
 
 var ErrContentRating = core.ErrContentRating
 var ErrPlaybackContentPolicy = core.ErrPlaybackContentPolicy
+
+// Live PIN errors tell a frontend why a profile could not be opened. They share
+// identity with the domain errors for errors.Is checks.
+var (
+	ErrLivePINSetup     = core.ErrLivePINSetup
+	ErrLivePINRequired  = core.ErrLivePINRequired
+	ErrLivePINIncorrect = core.ErrLivePINIncorrect
+)

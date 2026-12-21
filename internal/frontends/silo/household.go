@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
@@ -151,7 +150,7 @@ func (i *instance) anchorViewer(r *http.Request) (*frontend.Viewer, error) {
 	r2.Header.Del("X-Profile-Id")
 	v, _, err := i.viewer(r2)
 	if err != nil || v == nil {
-		return nil, core.ErrUnauthorized
+		return nil, frontend.ErrUnauthorized
 	}
 	return v, nil
 }

@@ -8,7 +8,6 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/frontend"
 )
 
@@ -408,9 +407,9 @@ func (i *instance) verifyProfilePIN(w http.ResponseWriter, r *http.Request) {
 	case err == nil:
 		token, expires := i.issueHouseholdProof(anchor.ID, target)
 		reply(w, http.StatusOK, map[string]any{"valid": true, "profile_token": token, "expires_at": expires.UTC().Format("2006-01-02T15:04:05.000Z")})
-	case errors.Is(err, core.ErrLivePINIncorrect), errors.Is(err, core.ErrLivePINRequired):
+	case errors.Is(err, frontend.ErrLivePINIncorrect), errors.Is(err, frontend.ErrLivePINRequired):
 		reply(w, http.StatusOK, map[string]any{"valid": false})
-	case errors.Is(err, core.ErrLivePINSetup):
+	case errors.Is(err, frontend.ErrLivePINSetup):
 		unsupported(w, "This profile has no PIN. Set one in the Ether console under Viewers.")
 	default:
 		http.Error(w, "Too Many Requests", http.StatusTooManyRequests)
