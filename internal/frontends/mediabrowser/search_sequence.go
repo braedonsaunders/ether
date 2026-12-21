@@ -39,6 +39,7 @@ func (i *instance) writeSearchSequence(w http.ResponseWriter, r *http.Request, v
 		return
 	}
 	searchHintsPhase(r.Context(), hints, "search_hints_assembly")
+	i.listSearchResults(r, v, page.titles)
 	if !beginItemPage(w, r) {
 		return
 	}

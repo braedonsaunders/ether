@@ -759,7 +759,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	planBase := frontend.PlanRequest{Viewer: v, Device: dev, Protocol: i.protocol, Item: key, Channel: channel, Version: version, ResolvedRelease: resolvedRelease, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: intent}
 	if channel == "" {
 		// The file read that follows is a play, not a probe (probeRead).
-		i.playIntents.note(v.ID, dev.ID, key)
+		i.listings.forget(v.ID, dev.ID, key)
 	}
 	planCtx := r.Context()
 	if playback && channel == "" {

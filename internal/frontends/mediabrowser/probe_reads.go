@@ -20,67 +20,116 @@ import (
 // started eighteen source searches and debrid lookups ("prepare failed ...
 // No copy was found"), each answered 404 in the end.
 //
-// Every recorded play by a Jellyfin or Emby app (Infuse, Swiftfin, Findroid,
-// Jellyfin for Android TV, Streamyfin, JellyCon, the Emby SDK: the profiles
-// in internal/conform/profiles) posts PlaybackInfo for the item first, and
-// the player then reads the file. So a static read an app makes with its
-// own header for a catalogue movie or episode that its device has not asked
-// PlaybackInfo for (playIntentTTL) is a probe, and it is answered 404 at
-// once, as the preparation would have ended, without preparing anything.
+// Infuse also opens a file with no PlaybackInfo for a real play (resuming
+// an item it already knows, or after Ether restarted), and that read must
+// still prepare (TestInfuseStaticStreamOpensWithoutPlaybackInfo). So only a
+// read that follows a search is a probe: a sessionless static read an app
+// makes with its own header, of a catalogue movie or episode that a search
+// answered to the same viewer and device within probeWindow, with no
+// PlaybackInfo for it since. It is answered 404 at once, as the preparation
+// would have ended. Each listing answers one GET and one HEAD; any later
+// read of the item (the play, should the viewer open it without
+// PlaybackInfo) prepares as before.
 //
 // Reads that carry only a token in the URL (an external player handed the
 // link, a pasted URL), local files, plugin items, Infuse-Download and every
 // read with a session keep the path they had.
-const playIntentTTL = 6 * time.Hour
+const probeWindow = 3 * time.Minute
 
-type playIntentKey struct {
+type listingKey struct {
 	viewer int64
 	device string
 	item   frontend.RatingKey
 }
 
-type playIntents struct {
-	mu    sync.Mutex
-	seen  *lru.Cache[playIntentKey, time.Time]
-	now   func() time.Time
-	cap   int
-	probe func(playIntentKey)
+type listing struct {
+	at   time.Time
+	get  bool // a GET was answered as a probe
+	head bool // a HEAD was answered as a probe
 }
 
-func (p *playIntents) clock() time.Time {
-	if p.now != nil {
-		return p.now()
+type searchListings struct {
+	mu    sync.Mutex
+	seen  *lru.Cache[listingKey, listing]
+	now   func() time.Time
+	cap   int
+	probe func(listingKey)
+}
+
+func (s *searchListings) clock() time.Time {
+	if s.now != nil {
+		return s.now()
 	}
 	return time.Now()
 }
 
-// note records that viewer's device asked PlaybackInfo for item.
-func (p *playIntents) note(viewer int64, device string, item frontend.RatingKey) {
-	if device == "" || item == 0 {
+// list records that a search answered items to viewer's device.
+func (s *searchListings) list(viewer int64, device string, items []frontend.RatingKey) {
+	if device == "" || len(items) == 0 {
 		return
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.seen == nil {
-		entries := p.cap
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen == nil {
+		entries := s.cap
 		if entries <= 0 {
 			entries = 4096
 		}
-		p.seen = lru.New(lru.Options[playIntentKey, time.Time]{MaxEntries: entries})
+		s.seen = lru.New(lru.Options[listingKey, listing]{MaxEntries: entries})
 	}
-	p.seen.Add(playIntentKey{viewer, device, item}, p.clock())
+	at := s.clock()
+	for _, item := range items {
+		if item.Kind() == frontend.KindMovie || item.Kind() == frontend.KindEpisode {
+			s.seen.Add(listingKey{viewer, device, item}, listing{at: at})
+		}
+	}
 }
 
-// recent reports a PlaybackInfo for item from viewer's device within
-// playIntentTTL.
-func (p *playIntents) recent(viewer int64, device string, item frontend.RatingKey) bool {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.seen == nil {
+// forget ends item's listing: viewer's device asked PlaybackInfo for it.
+func (s *searchListings) forget(viewer int64, device string, item frontend.RatingKey) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen != nil {
+		s.seen.Remove(listingKey{viewer, device, item})
+	}
+}
+
+// take reports a listing of item to viewer's device within probeWindow that
+// has not yet answered a read with method, and marks it answered.
+func (s *searchListings) take(viewer int64, device string, item frontend.RatingKey, method string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.seen == nil {
 		return false
 	}
-	at, ok := p.seen.Peek(playIntentKey{viewer, device, item})
-	return ok && p.clock().Sub(at) < playIntentTTL
+	key := listingKey{viewer, device, item}
+	l, ok := s.seen.Peek(key)
+	if !ok || s.clock().Sub(l.at) >= probeWindow {
+		return false
+	}
+	answered := &l.get
+	if method == http.MethodHead {
+		answered = &l.head
+	}
+	if *answered {
+		return false
+	}
+	*answered = true
+	s.seen.Add(key, l)
+	return true
+}
+
+// listSearchResults records the titles a search answers to the viewer's
+// device, whose file reads that follow are probes (probeWindow).
+func (i *instance) listSearchResults(r *http.Request, v *frontend.Viewer, titles []frontend.Title) {
+	if v == nil || len(titles) == 0 {
+		return
+	}
+	keys := make([]frontend.RatingKey, 0, len(titles))
+	for _, t := range titles {
+		keys = append(keys, t.Key)
+	}
+	i.listings.list(v.ID, device(r).ID, keys)
 }
 
 // appHeaderRead reports a request authenticated by an app's own
@@ -94,22 +143,23 @@ func appHeaderRead(r *http.Request) bool {
 	return false
 }
 
-// probeRead reports a sessionless static read that would prepare a
-// catalogue title no PlaybackInfo asked for (see playIntentTTL).
+// probeRead reports a sessionless static read that follows a search and
+// would prepare a catalogue title no PlaybackInfo asked for (see
+// probeWindow).
 func (i *instance) probeRead(r *http.Request, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) bool {
 	if viewer == nil || key == 0 || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) ||
 		key.IsLocalFileKey() || key.IsPluginKey() || key.IsLocalPersonalKey() ||
 		strings.EqualFold(strings.TrimSpace(dev.Client), "Infuse-Download") || !appHeaderRead(r) {
 		return false
 	}
-	return !i.playIntents.recent(viewer.ID, dev.ID, key)
+	return i.listings.take(viewer.ID, dev.ID, key, r.Method)
 }
 
 // answerProbe answers a probe read as a failed preparation was answered,
 // without the preparation.
 func (i *instance) answerProbe(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) {
-	if i.playIntents.probe != nil {
-		i.playIntents.probe(playIntentKey{viewer.ID, dev.ID, key})
+	if i.listings.probe != nil {
+		i.listings.probe(listingKey{viewer.ID, dev.ID, key})
 	}
 	slog.Info("static read with no PlaybackInfo answered without preparing", "component", "mediabrowser",
 		"frontend", string(i.protocol), "client", dev.Client, "key", int64(key), "method", safeHTTPMethod(r.Method))
