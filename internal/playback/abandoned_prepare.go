@@ -111,6 +111,6 @@ func (m *Manager) claimAbandonedPrepare(ctx context.Context, f *flight, id ident
 	s.mu.Lock()
 	s.exp.noteRequest(arrived)
 	s.mu.Unlock()
-	m.reg.pokeContext(ctx)
+	m.reg.pokeSource(ctx, deferred)
 	return true
 }

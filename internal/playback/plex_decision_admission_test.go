@@ -35,34 +35,84 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			name = "limits enforced"
 		}
 		t.Run(name, func(t *testing.T) {
-			a, _, _ := twoNodes(t, func(h *harness, _ *Options) {
+			open := make(chan struct{})
+			a, b, _ := twoNodes(t, func(h *harness, o *Options) {
 				h.cfg.Server.MaxStreams = limit
 				h.cfg.Server.DefaultStreamLimit = limit
+				o.SessionHeartbeat = time.Hour
+				o.PrepareTimeout = 20 * time.Second
+				h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open}
 			})
 			holdDecisionPayload(t, a)
 			caps := defaultCaps("plex-tv")
 			caps.Protocol = "plex"
-			prepare := func(wantWrites int64) *core.PlaySession {
+			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
+			defer cancel()
+			checkBudget := func(trace *store.QueryStats, wantWrites int64) {
 				t.Helper()
-				ctx, trace := store.WithQueryStats(core.WithExplicitPlay(t.Context()))
-				// This is the source preparation API called by universal decision GET.
-				ps, err := a.m.PrepareWithin(ctx, 0, owner, movieKey, caps, "", false)
-				if err != nil {
-					t.Fatal(err)
-				}
 				if got := trace.Writes(); got != wantWrites {
 					t.Fatalf("preparation writes = %d, want %d; statements: %+v", got, wantWrites, trace.Statements())
 				}
-				if wantWrites == 0 && trace.WriteTransactions() != 0 {
-					t.Fatalf("zero-write preparation began %d write transactions", trace.WriteTransactions())
+				if got := trace.WriteTransactions(); got != wantWrites {
+					t.Fatalf("preparation write transactions = %d, want %d", got, wantWrites)
 				}
-				return ps
 			}
-			fresh := prepare(int64(limit))
-			reused := prepare(0)
+			waitForSnapshot := func(id, kind string, updated int64) {
+				t.Helper()
+				eventually(t, "registry publishes "+kind+" "+id, func() bool {
+					var found bool
+					return a.db.QueryRowContext(ctx, `SELECT EXISTS (
+						SELECT 1 FROM playback_live_sessions WHERE id=? AND node_id=? AND kind=? AND updated_at=?
+					)`, id, a.m.reg.self, kind, updated).Scan(&found) == nil && found
+				})
+			}
+
+			request, freshTrace := store.WithQueryStats(ctx)
+			type result struct {
+				session *core.PlaySession
+				err     error
+			}
+			done := make(chan result, 1)
+			go func() {
+				// This is the source preparation API called by universal decision GET.
+				ps, err := a.m.PrepareWithin(request, 0, owner, movieKey, caps, "", false)
+				done <- result{session: ps, err: err}
+			}()
+			// Force the reservation wake to finish while preparation is still
+			// blocked on the source. A fast worker must obey the same budget.
+			id := a.m.prepareIdentity(owner.ID, movieKey, caps, "", false, true)
+			waitForSnapshot(pendingID(a.m.reg.self, id), unitPending, a.clock.Now().UnixMilli())
+			close(open)
+			first := <-done
+			if first.err != nil {
+				t.Fatal(first.err)
+			}
+			fresh := first.session
+			waitForSnapshot(fresh.ID, unitSession, a.clock.Now().UnixMilli())
+			checkBudget(freshTrace, int64(limit))
+
+			// A distinct timestamp confirms the repeat's own refresh committed
+			// before reading its write budget.
+			a.clock.Advance(time.Millisecond)
+			repeat, repeatTrace := store.WithQueryStats(ctx)
+			reused, err := a.m.PrepareWithin(repeat, 0, owner, movieKey, caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if reused.ID != fresh.ID || !reused.PreparedOnly {
 				t.Fatalf("repeat decision did not reuse the prepared source: first=%s second=%s prepared=%t", fresh.ID, reused.ID, reused.PreparedOnly)
 			}
+			waitForSnapshot(reused.ID, unitSession, a.clock.Now().UnixMilli())
+			checkBudget(repeatTrace, 0)
+
+			eventually(t, "peer sees the prepared session", func() bool {
+				for _, remote := range b.m.RemoteSessions(ctx) {
+					if remote.ID == fresh.ID {
+						return remote.PreparedOnly
+					}
+				}
+				return false
+			})
 		})
 	}
 }

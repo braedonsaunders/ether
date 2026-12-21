@@ -149,13 +149,35 @@ func (r *registry) poke() {
 	r.pokeContext(context.Background())
 }
 
+// Prepared sources still need to be published to peers. The registry worker
+// reconciles the shared snapshot independently of source preparation.
+func (r *registry) pokeSource(ctx context.Context, deferred bool) {
+	if deferred {
+		r.pokeReconcile()
+		return
+	}
+	r.pokeContext(ctx)
+}
+
+func (r *registry) pokeReconcile() {
+	r.queueWake(nil)
+}
+
 // Keep the first coalesced wake's recorder and let the worker own its deadline.
 func (r *registry) pokeContext(ctx context.Context) {
 	if r == nil {
 		return
 	}
+	r.queueWake(store.CarryQueryStats(context.Background(), ctx))
+}
+
+// A nil wake uses the same named reconciliation context as the heartbeat.
+func (r *registry) queueWake(request context.Context) {
+	if r == nil {
+		return
+	}
 	select {
-	case r.kick <- store.CarryQueryStats(context.Background(), ctx):
+	case r.kick <- request:
 	default:
 	}
 }
@@ -172,7 +194,9 @@ func (r *registry) loop() {
 			return
 		case <-t.C:
 		case request := <-r.kick:
-			base = store.CarryQueryStats(base, request)
+			if request != nil {
+				base = store.CarryQueryStats(base, request)
+			}
 		}
 		ctx, cancel := context.WithTimeout(base, 15*time.Second)
 		// Shutdown must not wait out this sync. stop cancels it; the loop
@@ -504,14 +528,14 @@ func remoteUsenetCount(rows []unitRow, id identity) int {
 // (excluding the claim itself), already checked against the limits.
 func (r *registry) admit(ctx context.Context, user *core.User, id identity, claim unitRow, localUser, localTotal, userLimit, serverLimit int) error {
 	if userLimit <= 0 && serverLimit <= 0 {
-		// Nothing to enforce; still record the claim for status pages.
-		r.pokeContext(ctx)
+		// Nothing to enforce. Publish the pending snapshot through reconciliation.
+		r.pokeReconcile()
 		return nil
 	}
 	if r.m.deps.Availability.Down() {
 		// Known outage: fail open at once rather than wait on the database.
 		r.warn("cluster-wide stream limit check skipped (database unreachable); admitting", errors.New("database unreachable"))
-		r.pokeContext(ctx)
+		r.pokeReconcile()
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, admitTimeout)
