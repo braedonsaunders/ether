@@ -402,6 +402,7 @@ export function ChannelDescribeDialog({
             )}
             <AskEtherPanel
               key={panelEpoch}
+              enabled={enabled}
               route={ROUTE}
               messages={messages}
               labels={labels}

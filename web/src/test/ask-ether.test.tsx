@@ -184,6 +184,29 @@ describe("Ask Ether", () => {
         status = body.decision;
         return Response.json({ approvalId, status });
       });
+      const readTranscript = vi.fn((storedStatus: string) =>
+        Response.json({
+          threadId,
+          messages: [
+            {
+              id: "message-mcp",
+              role: "assistant",
+              parts: [
+                {
+                  type: "approval-request",
+                  approvalId,
+                  categoryLabel,
+                  description: "Never pick this release again.",
+                  details: [{ label: "Release", value: "Example.Movie" }],
+                  status: storedStatus,
+                },
+              ],
+            },
+          ],
+          hasOlder: false,
+          running: false,
+        }),
+      );
       const { fake } = renderApp("/", {}, (fake) => {
         const fetch = fake.fetch;
         fake.fetch = async (input, init) => {
@@ -192,27 +215,7 @@ describe("Ask Ether", () => {
             return Response.json({ threads: [{ id: threadId, title: categoryLabel }] });
           }
           if (path === `/ether/api/agent/threads/${threadId}/messages`) {
-            return Response.json({
-              threadId,
-              messages: [
-                {
-                  id: "message-mcp",
-                  role: "assistant",
-                  parts: [
-                    {
-                      type: "approval-request",
-                      approvalId,
-                      categoryLabel,
-                      description: "Never pick this release again.",
-                      details: [{ label: "Release", value: "Example.Movie" }],
-                      status,
-                    },
-                  ],
-                },
-              ],
-              hasOlder: false,
-              running: false,
-            });
+            return readTranscript(status);
           }
           if (path === `/ether/api/agent/approvals/${approvalId}` && init?.method === "POST") {
             return saveDecision(JSON.parse(String(init.body)));
@@ -221,26 +224,40 @@ describe("Ask Ether", () => {
         };
       });
       const dialog = await openAskEther();
+      const openConversationOptions = () =>
+        user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
+      const openEarlierConversation = async () => {
+        await openConversationOptions();
+        await user.click(await screen.findByText("Earlier conversations"));
+        const history = await screen.findByRole("dialog", { name: "Earlier conversations" });
+        await user.click(await within(history).findByRole("button", { name: categoryLabel }));
+        return within(dialog).findByRole("region", { name: "Approval needed" });
+      };
       await within(dialog).findByText("Connect a model");
-      await user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
-      await user.click(await screen.findByText("Earlier conversations"));
-      const history = await screen.findByRole("dialog", { name: "Earlier conversations" });
-      await user.click(await within(history).findByRole("button", { name: categoryLabel }));
-
-      const card = await within(dialog).findByRole("region", { name: "Approval needed" });
+      const card = await openEarlierConversation();
       expect(within(card).getByText("Example.Movie")).toBeInTheDocument();
       expect(within(dialog).queryByPlaceholderText("Ask Ether…")).toBeNull();
       expect(within(dialog).queryByRole("button", { name: "Send" })).toBeNull();
       expect(saveDecision).not.toHaveBeenCalled();
 
-      await user.click(within(card).getByRole("button", { name: action }));
-      expect(await within(dialog).findByText(outcome)).toBeInTheDocument();
-      expect(saveDecision).toHaveBeenCalledExactlyOnceWith({ decision, context: { route: "/" } });
-      expect(calls(fake, "POST", "/agent/turn")).toHaveLength(0);
+      // Flush the decision and immediate transcript refresh before querying the card.
+      // AppKit replaces the pending card when the stored status arrives.
+      await act(async () => {
+        fireEvent.click(within(card).getByRole("button", { name: action }));
+      });
+      expect(readTranscript.mock.calls).toEqual([["pending"], [decision]]);
+      expect(within(dialog).getByText(outcome)).toBeVisible();
 
-      await user.click(within(dialog).getByRole("button", { name: "Conversation options" }));
+      await openConversationOptions();
       await user.click(await screen.findByText("New conversation"));
       expect(await within(dialog).findByText("Connect a model")).toBeInTheDocument();
+
+      const savedCard = await openEarlierConversation();
+      expect(readTranscript).toHaveBeenNthCalledWith(3, decision);
+      expect(within(savedCard).getByText(outcome)).toBeVisible();
+      expect(within(savedCard).queryByRole("button", { name: /^(Approve|Decline)$/ })).toBeNull();
+      expect(saveDecision).toHaveBeenCalledExactlyOnceWith({ decision, context: { route: "/" } });
+      expect(calls(fake, "POST", "/agent/turn")).toHaveLength(0);
     },
   );
 

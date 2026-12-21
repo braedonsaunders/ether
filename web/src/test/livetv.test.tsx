@@ -194,6 +194,29 @@ const iptv = (id: string, extra: Record<string, unknown> = {}) => ({
 });
 
 describe("Live TV studio", () => {
+  it.each([true, false])("shows Describe it with the model enabled set to %s", async (enabled) => {
+    const calls = backend([], (url) => {
+      if (url.endsWith("/agent/status")) return { enabled };
+    });
+    renderLiveTV("/livetv?channel=new");
+
+    fireEvent.click(await screen.findByRole("button", { name: /Describe it/ }, WAIT));
+    const dialog = within(await screen.findByRole("dialog", { name: "Describe it" }, WAIT));
+    const placeholder = "e.g. Feel-good 80s adventure films for a Saturday night";
+
+    if (enabled) {
+      expect(await dialog.findByPlaceholderText(placeholder, {}, WAIT)).toBeVisible();
+      expect(dialog.getByRole("button", { name: "Send" })).toBeVisible();
+    } else {
+      const setup = await dialog.findByRole("link", { name: "Open Language model settings" }, WAIT);
+      expect(setup).toHaveAttribute("href", "/services/llm");
+      expect(dialog.getByText("Describe it needs a language model")).toBeVisible();
+      expect(dialog.queryByPlaceholderText(placeholder)).toBeNull();
+      expect(dialog.queryByRole("button", { name: "Send" })).toBeNull();
+    }
+    expect(sent(calls, "POST", /\/agent\/turn$/)).toHaveLength(0);
+  });
+
   it("shows archive badges and saves rewind and stability from Live TV Settings", async () => {
     const { fake } = renderAppWith("/livetv", () => undefined);
     const archived = await screen.findByRole("button", { name: "100 News 24" }, WAIT);
