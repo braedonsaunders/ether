@@ -255,4 +255,8 @@ ALTER TABLE keep_jobs ADD COLUMN wait_provider_id TEXT NOT NULL DEFAULT '';
 	store.Register("keep", 17, `
 CREATE INDEX keep_jobs_wait_account ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp<>'' AND status='waiting';
 `)
+	// A title's newest job, for a title with no active one (latestJobsSQL).
+	store.Register("keep", 18, `
+CREATE INDEX keep_jobs_latest ON keep_jobs(keep_id,title_key,id DESC);
+`)
 }

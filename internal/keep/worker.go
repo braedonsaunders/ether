@@ -80,7 +80,11 @@ func (s *Store) Advance(ctx context.Context, expected Job, node string, epoch in
 		}
 		// Publishing a pending download can advance the choice while parking.
 		if out.Status == JobParked {
+			before := out.BindingRevision
 			err = tx.QueryRowContext(ctx, `UPDATE keep_jobs SET binding_revision=(`+choice+`) WHERE id=? RETURNING binding_revision`, j.KeepID, j.TitleKey, j.ID).Scan(&out.BindingRevision)
+			if err == nil && out.BindingRevision != before {
+				err = st.refreshNeeds(ctx, oneBinding, j.KeepID, j.TitleKey)
+			}
 			if err != nil {
 				return err
 			}
