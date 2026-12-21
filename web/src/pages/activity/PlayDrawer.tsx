@@ -1,5 +1,5 @@
 import { configuredUploadBudgetLabel } from "./UploadBudget";
-import { Badge, Switch, cn } from "@braedonsaunders/appkit-ui";
+import { Badge, Button, Switch, cn } from "@braedonsaunders/appkit-ui";
 import {
   AlertCircle,
   AlertTriangle,
@@ -41,6 +41,8 @@ import { qualityFallback } from "../../lib/quality-fallback";
 import { releaseReasonLabel } from "../../lib/releases";
 import { useTitle } from "../../lib/titles";
 import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
+import { openTitleInWebPlayer } from "../../lib/webPlayer";
+import { PosterLink, TitleLink } from "../../components/TitleLink";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
 import { decisionReasonLabel, mp4InterleaveRemuxLabel, networkReasonLabel } from "./types";
@@ -576,6 +578,7 @@ export function PlayDrawer({
     (media.type === "movie" || media.type === "show" || media.type === "episode")
       ? releaseTitleHref(media.key)
       : null;
+  const openableKey = !isLivePlay && ratingKey && ratingKey > 0 ? ratingKey : undefined;
   const releaseId = live?.releaseId || p?.releaseId;
   const canBlockRelease = useCanBlockRelease();
 
@@ -670,7 +673,9 @@ export function PlayDrawer({
       open={id != null}
       onClose={onClose}
       size="md"
-      title={displayTitle}
+      title={
+        openableKey ? <TitleLink ratingKey={openableKey}>{displayTitle}</TitleLink> : displayTitle
+      }
       documentTitle={displayTitle}
       description={
         availabilityHref ? (
@@ -685,7 +690,7 @@ export function PlayDrawer({
         )
       }
       footer={
-        hasTimelineActions || canReportRelease || canMessagePlayer ? (
+        hasTimelineActions || canReportRelease || canMessagePlayer || openableKey ? (
           <div className="flex w-full flex-wrap items-center justify-end gap-3">
             {hasTimelineActions && tl ? (
               <>
@@ -719,6 +724,11 @@ export function PlayDrawer({
                 releaseId={releaseId}
                 releaseName={live?.release || p?.releaseName}
               />
+            ) : null}
+            {openableKey ? (
+              <Button variant="outline" onClick={() => void openTitleInWebPlayer(openableKey)}>
+                {t("Open the web player")}
+              </Button>
             ) : null}
             {canMessagePlayer ? (
               <ActionMenu
@@ -771,27 +781,29 @@ export function PlayDrawer({
       ) : (
         <div className="space-y-5">
           <div className="flex items-center gap-3">
-            {live ? (
-              <SessionArtwork
-                s={live}
-                poster={media?.poster}
-                posterTitle={displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            ) : isLivePlay ? (
-              <LiveChannelArtwork
-                channelId={p?.channelId}
-                name={p?.channelName || p?.channelNumber || displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            ) : (
-              <Artwork
-                src={media?.poster}
-                alt={displayTitle}
-                title={displayTitle}
-                className="aspect-[2/3] w-14 shrink-0 rounded-md"
-              />
-            )}
+            <PosterLink ratingKey={openableKey}>
+              {live ? (
+                <SessionArtwork
+                  s={live}
+                  poster={media?.poster}
+                  posterTitle={displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              ) : isLivePlay ? (
+                <LiveChannelArtwork
+                  channelId={p?.channelId}
+                  name={p?.channelName || p?.channelNumber || displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              ) : (
+                <Artwork
+                  src={media?.poster}
+                  alt={displayTitle}
+                  title={displayTitle}
+                  className="aspect-[2/3] w-14 shrink-0 rounded-md"
+                />
+              )}
+            </PosterLink>
             <div className="min-w-0 flex-1 space-y-1.5">
               <div className="flex flex-wrap gap-1">
                 {live ? (
@@ -839,7 +851,15 @@ export function PlayDrawer({
                 }
                 previous={live?.previousLiveProvider}
               />
-              {subtitle ? <p className="truncate text-xs text-fg-muted">{subtitle}</p> : null}
+              {subtitle ? (
+                <p className="truncate text-xs text-fg-muted">
+                  {openableKey ? (
+                    <TitleLink ratingKey={openableKey}>{subtitle}</TitleLink>
+                  ) : (
+                    subtitle
+                  )}
+                </p>
+              ) : null}
               <p className="text-sm text-fg-muted">
                 {viewer} · {device}
               </p>
