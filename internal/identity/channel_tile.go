@@ -10,6 +10,7 @@ import (
 
 	xdraw "golang.org/x/image/draw"
 
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/logotile"
 )
 
@@ -29,7 +30,7 @@ func validChannelTile(shape string) bool {
 // a client that crops to that shape shows the whole logo. The plate is the
 // colour logotile picks for the logo (white or zinc-900).
 func channelTile(data []byte, shape string) ([]byte, string, error) {
-	src, _, err := image.Decode(bytes.NewReader(data))
+	src, err := kitimages.DecodeRaster(data)
 	if err != nil {
 		return nil, "", err
 	}
