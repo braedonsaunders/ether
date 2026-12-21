@@ -24,7 +24,7 @@ import (
 // call the same operation.
 //
 // Invariants, stated apart from the code:
-//   - one open dispatch per account and content (the unique key; B2a);
+//   - one open dispatch per account and content (the unique key);
 //   - a dispatch charges its job at most once;
 //   - while a dispatch is open, no reading earlier than its read_at, and no
 //     reading earlier than 60 s after the send, concludes absence;
