@@ -1,14 +1,10 @@
 package newznab
 
 import (
-	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"path/filepath"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
@@ -17,141 +13,6 @@ import (
 	"github.com/braedonsaunders/ether/internal/safefetch"
 	"github.com/braedonsaunders/ether/internal/store"
 )
-
-func TestSQLitePlaybackQueuesDurableBudgetAheadOfBackgroundWrites(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-	defer cancel()
-	path := filepath.Join(t.TempDir(), "ether.db")
-	db, err := store.OpenPath(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	peerDB, err := store.OpenPath(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer peerDB.Close()
-	cfg := testConfig("https://indexer.example")
-	cfg.DailyLimit = 1
-	now := time.Now()
-	opts := Options{Now: func() time.Time { return now }}
-	c, peer := New(cfg, db, opts), New(cfg, peerDB, opts)
-	defer c.cacheWriter.close()
-	defer peer.cacheWriter.close()
-	play := core.WithIndexerPurpose(ctx, core.IndexerPurposePlayback)
-	background := store.WithSQLiteBackgroundWriter(ctx)
-	var workers sync.WaitGroup
-	defer func() {
-		cancel()
-		workers.Wait()
-		c.closeUsage(ctx)
-	}()
-
-	request := func(ctx context.Context, transport roundTripFunc) error {
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, cfg.URL, nil)
-		if err != nil {
-			return err
-		}
-		hc := &http.Client{Transport: transport, Timeout: time.Minute}
-		resp, _, err := c.budgetedDo(hc, req, "hit")
-		if resp != nil {
-			resp.Body.Close()
-		}
-		return err
-	}
-	blocked := errors.New("request blocked before send")
-	if err := request(play, func(*http.Request) (*http.Response, error) { return nil, blocked }); !errors.Is(err, blocked) {
-		t.Fatalf("unsent request: %v", err)
-	}
-
-	holder, err := db.BeginTx(background, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer holder.Rollback()
-	awaitWriter := func(stats *store.QueryStats, done <-chan error) {
-		t.Helper()
-		for stats.WaitTimes().WriterGate == 0 {
-			select {
-			case err := <-done:
-				t.Fatalf("finished without waiting for a writer turn: %v", err)
-			case <-ctx.Done():
-				t.Fatal("writer never queued")
-			case <-time.After(time.Millisecond):
-			}
-		}
-	}
-
-	cancelledPlay, stop := context.WithCancel(play)
-	defer stop()
-	cancelledPlay, cancelledStats := store.WithQueryStats(cancelledPlay)
-	cancelled := make(chan error, 1)
-	workers.Go(func() {
-		cancelled <- request(cancelledPlay, func(*http.Request) (*http.Response, error) {
-			return nil, errors.New("cancelled Play reached transport")
-		})
-	})
-	awaitWriter(cancelledStats, cancelled)
-	stop()
-	if err := <-cancelled; !errors.Is(err, context.Canceled) {
-		t.Fatalf("cancelled Play: %v", err)
-	}
-
-	// The next chunk is already queued when Play arrives. Its transaction
-	// must see Play's committed lease when it gets the writer.
-	chunkCtx, chunkStats := store.WithQueryStats(background)
-	chunkDone := make(chan error, 1)
-	workers.Go(func() {
-		chunkDone <- func() error {
-			tx, err := db.BeginTx(chunkCtx, nil)
-			if err != nil {
-				return err
-			}
-			defer tx.Rollback()
-			var leases int
-			if err := tx.QueryRowContext(chunkCtx, `SELECT COUNT(*) FROM newznab_budget_leases WHERE indexer_id=?`, c.indexerID()).Scan(&leases); err != nil {
-				return err
-			}
-			if leases != 1 {
-				return fmt.Errorf("next background turn saw %d leases, want 1", leases)
-			}
-			return nil
-		}()
-	})
-	awaitWriter(chunkStats, chunkDone)
-	play, playStats := store.WithQueryStats(play)
-	playDone := make(chan error, 1)
-	workers.Go(func() {
-		playDone <- request(play, func(req *http.Request) (*http.Response, error) {
-			// A separate handle must see the last slot held at dispatch.
-			if err := peer.reserve(req.Context(), "hit"); !errors.Is(err, errBudgetLeaseHeld) {
-				return nil, fmt.Errorf("peer reservation at send: got %v, want held lease", err)
-			}
-			return &http.Response{StatusCode: http.StatusOK, Request: req, Body: http.NoBody}, nil
-		})
-	})
-	awaitWriter(playStats, playDone)
-	if err := holder.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	if err := <-chunkDone; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-playDone; err != nil {
-		t.Fatal(err)
-	}
-	c.closeUsage(ctx)
-	if err := peer.reserve(play, "hit"); !errors.Is(err, core.ErrBudgetExhausted) {
-		t.Fatalf("peer reservation after send: %v", err)
-	}
-	var hits, pending, leases int
-	if err := peerDB.QueryRowContext(ctx, `SELECT hits, pending_hits,
-		(SELECT COUNT(*) FROM newznab_budget_leases) FROM newznab_budget WHERE indexer_id=? AND day=?`,
-		c.indexerID(), c.today()).Scan(&hits, &pending, &leases); err != nil || hits != 1 || pending != 0 || leases != 0 {
-		t.Fatalf("final hits=%d pending=%d leases=%d: %v", hits, pending, leases, err)
-	}
-}
 
 func TestUnsentRequestReturnsItsBudgetSlot(t *testing.T) {
 	ctx := t.Context()

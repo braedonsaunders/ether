@@ -42,6 +42,7 @@ type searchCacheWrite struct {
 // when the persistence queue is full or its transaction fails.
 type searchCacheWriter struct {
 	db       *sql.DB
+	budget   sqliteBudgetWrites
 	mu       sync.Mutex
 	pending  map[string]*searchCacheWrite
 	hot      *lru.Cache[string, *searchCacheWrite]
@@ -204,7 +205,8 @@ func (w *searchCacheWriter) recentSearches(now time.Time, indexer string, limit 
 
 // close shuts the writer down in producer order: queued searches and
 // playback payloads first (a payload may hand an unplayable document to the
-// rejected keepers), then the keepers and their fetch records.
+// rejected keepers), then the keepers, then what their writes settle into:
+// the fetch record and the budget writes.
 func (w *searchCacheWriter) close() {
 	w.drain()
 	if w.keepers != nil {
@@ -213,6 +215,7 @@ func (w *searchCacheWriter) close() {
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
 	w.fetches.close(deadline.C)
+	w.budget.close()
 }
 
 // drain stops taking writes and flushes the queued ones, cancelling them
