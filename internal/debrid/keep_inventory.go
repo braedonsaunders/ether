@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -194,16 +195,11 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		}
 	case *allDebrid:
 		get.path = "/v4.1/magnet/status"
-		var reply apiReply
-		get.reply = &reply
 		raw, err := p.do(ctx, get)
 		if err != nil {
 			return err
 		}
 		rows, err := keepADMagnets(raw)
-		if err != nil {
-			return err
-		}
 		for _, r := range rows {
 			id := r.ID.String()
 			if !reKeepNumericID.MatchString(id) {
@@ -211,8 +207,8 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			}
 			add(ObservedTorrent, r.Hash, id, classifyKeepRow(r))
 		}
-		if reply.status == http.StatusPartialContent {
-			return ErrListIncomplete
+		if err != nil {
+			return err
 		}
 	case *torBox:
 		// The queue is read before the list, so an item promoted from one to
@@ -294,7 +290,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		var before time.Time
 		for page := 0; page < 16; page++ {
 			var rows []torrinJob
-			status, err := p.do(ctx, get, &rows)
+			_, err := p.do(ctx, get, &rows)
 			if err != nil {
 				return err
 			}
@@ -308,7 +304,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 					kept = false
 				}
 			}
-			if !kept || status == http.StatusPartialContent {
+			if !kept {
 				return ErrListIncomplete
 			}
 			if len(rows) < 50 {
@@ -349,7 +345,20 @@ func keepAddressable(p Provider, id string) bool {
 	return true
 }
 
+// keepFiles is the one read of an item's files for Keep: the whole list, or
+// an error. A caller picks a file by its place among the others, so a list
+// with a part missing could name the wrong one, or say a file is not there
+// that is. A file the item lists without a link is in it, not selected.
 func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
+	ctx, whole := withKeepWhole(ctx)
+	files, err := keepFileList(ctx, p, hash, id)
+	if err == nil && !whole.complete() {
+		return nil, ErrListIncomplete
+	}
+	return files, err
+}
+
+func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile, error) {
 	var files []File
 	var err error
 	selected := false
@@ -373,14 +382,15 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		}
 		files, selected = rdFiles(r), true
 	case *allDebrid:
-		r, statusErr := p.status(ctx, id)
+		r, statusErr := p.keepMagnet(ctx, id, nil)
 		if statusErr != nil {
 			return nil, statusErr
 		}
-		if r.ID.String() != id || !strings.EqualFold(r.Hash, hash) || classifyKeepRow(adListed{StatusCode: &r.StatusCode}) != ObservedFinished {
+		if !strings.EqualFold(r.Hash, hash) || classifyKeepRow(*r) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
-		files, err = p.magnetFiles(ctx, id, hash)
+		files, err = p.keepMagnetFiles(ctx, id, hash)
+		selected = true
 	case *offcloud:
 		status, statusErr := p.keepStatus(ctx, id)
 		if statusErr != nil {
@@ -389,7 +399,14 @@ func keepFiles(ctx context.Context, p Provider, hash, id string) ([]KeepFile, er
 		if classifyKeepRow(keepCloudRow{Status: status}) != ObservedFinished {
 			return nil, ErrListIncomplete
 		}
-		files, err = p.files(ctx, id)
+		rows, rowsErr := p.explore(ctx, id)
+		if rowsErr != nil {
+			return nil, rowsErr
+		}
+		for _, f := range rows {
+			files = append(files, File{Path: cmp.Or(f.Path, f.Name), Size: f.Size, selected: f.URL != ""})
+		}
+		selected = true
 	case *torBox:
 		r, err := p.torrent(ctx, id)
 		if err != nil {

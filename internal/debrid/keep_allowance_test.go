@@ -254,6 +254,24 @@ func TestKeepAllDebridActiveShare(t *testing.T) {
 	}
 }
 
+// AllDebrid: an upload reads the account's list first. A list that shows one
+// bare object may leave the release out, so Keep sends nothing, on every
+// try; Play is as before.
+func TestKeepAllDebridAddNeedsAWholeList(t *testing.T) {
+	f := newLifecycle(t, config.DebridAllDebrid, "ready")
+	s := keepAll(f.service(nil, nil))
+	f.bareObject.Store(true)
+	for range 2 {
+		_, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: core.Release{Protocol: core.ProtocolTorrent, InfoHash: testHash, Name: "Film"}, Download: true}))
+		if !errors.Is(err, ErrListIncomplete) || f.adds.Load() != 0 {
+			t.Fatalf("Keep: %v, sent %d", err, f.adds.Load())
+		}
+	}
+	if err := f.run(core.WithExplicitPlay(t.Context()), s); err != nil && !errors.Is(err, ErrPending) || f.adds.Load() != 1 {
+		t.Fatalf("Play: %v, sent %d", err, f.adds.Load())
+	}
+}
+
 // Real-Debrid: a Keep add with a cached hint is paced by Keep's own window
 // and leaves Play's add ledger as it was; one without a hint is kept 20 s
 // apart in Play's ledger, as on beta. Either way it respects the account's

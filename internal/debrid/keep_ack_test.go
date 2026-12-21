@@ -34,6 +34,7 @@ type lifecycleAccount struct {
 	adds, removes atomic.Int32
 	requests      atomic.Int32           // every provider request
 	downloading   atomic.Int32           // AllDebrid: other magnets the listing shows downloading
+	bareObject    atomic.Bool            // AllDebrid: the listing is one other magnet, not in an array
 	hash          atomic.Value           // the release's info hash; testHash when unset
 	hold          atomic.Pointer[func()] // when set, runs at the start of every provider request (and a plugin's Find and Acquire)
 	unsupported   atomic.Bool            // the plugin's Find answers ErrUnsupported
@@ -261,6 +262,10 @@ func (f *lifecycleAccount) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			code = 4
 		} else if state == "terminal" {
 			code = 11
+		}
+		if q.Get("id") == "" && f.bareObject.Load() {
+			send(`{"status":"success","data":{"magnets":{"id":1000,"hash":"%040x","statusCode":4}}}`, 1000)
+			return
 		}
 		if q.Get("id") == "" && f.downloading.Load() > 0 {
 			var ms []string

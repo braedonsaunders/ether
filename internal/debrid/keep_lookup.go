@@ -91,7 +91,11 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	var out KeepLookup
 	current := func() bool { return s.entryByID(providerID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
+		ctx, whole := withKeepWhole(ctx)
 		out = keepLookup(ctx, e.p, kind, id)
+		if (out.Answer == KeepGone || IsKeepNotQueued(out.Err)) && !whole.complete() {
+			out = KeepLookup{Err: ErrListIncomplete} // an answer in part shows an item, never its absence
+		}
 		return out.Err
 	}); err != nil {
 		return KeepLookup{Err: err}
@@ -161,15 +165,14 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			hash, state, err = t.Hash, classifyKeepRow(t), nil
 		}
 	case *allDebrid:
-		get.path, get.query = "/v4.1/magnet/status", url.Values{"id": {id}}
-		data, derr := p.do(ctx, get)
+		row, derr := p.keepMagnet(ctx, id, &reply)
 		if derr != nil {
 			gone, err = keepGone(&reply, derr, http.StatusOK, func(b []byte) bool {
 				var env adEnvelope
 				return json.Unmarshal(b, &env) == nil && env.Status == "error" && env.Error.Code == "MAGNET_INVALID_ID"
 			}), derr
-		} else if rows, _ := decodeADMagnetList(data, true); len(rows) == 1 && rows[0].ID.String() == id {
-			hash, state, err = rows[0].Hash, classifyKeepRow(rows[0]), nil
+		} else {
+			hash, state, err = row.Hash, classifyKeepRow(*row), nil
 		}
 	case *offcloud:
 		status, statusErr := p.keepStatus(ctx, id)

@@ -1,10 +1,10 @@
 package debrid
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"regexp"
 	"slices"
 	"sync/atomic"
@@ -92,7 +92,7 @@ type Observation struct {
 	// a promotion. Always false when Coverage is Failed.
 	QueueRead     bool
 	lookupMissing func(context.Context, string) KeepLookup
-	partialHTTP   *atomic.Bool
+	whole         *keepWhole
 }
 
 func (o Observation) identified() bool {
@@ -116,7 +116,7 @@ func (o Observation) CanProveAbsence() bool {
 // reading with a complete queue and torrent walk. An omission from
 // those lists alone cannot prove loss.
 func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
-	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || o.partialHTTP != nil && o.partialHTTP.Load() {
+	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || !o.whole.complete() {
 		return nil
 	}
 	return o.lookupMissing
@@ -201,6 +201,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	case clock != nil:
 		o.At, o.Err = clock(ctx)
 	}
+	ctx, o.whole = withKeepWhole(ctx)
 	if o.Err == nil {
 		o.Err = read(ctx, func(ctx context.Context) error {
 			account, err := readProviderAccount(ctx, e.p, cfg.APIKey)
@@ -222,6 +223,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 			}
 			return err
 		})
+	}
+	if o.Err == nil && !o.whole.complete() {
+		o.Err = ErrListIncomplete
+		o.QueueRead = false
 	}
 	switch {
 	case o.Err == nil:
@@ -312,26 +317,55 @@ const adStatusLastError = 15
 var reKeepNumericID = regexp.MustCompile(`^[1-9][0-9]*$`)
 
 // keepADMagnets decodes AllDebrid's listing for Keep only (Play's decoder
-// is unchanged): an empty account is proved only by an explicit [];
-// a missing, null or {} magnets field is an incomplete read.
+// is unchanged). Only an array is the account's list: one magnet written as
+// a bare object is a sighting of that magnet, returned with
+// ErrListIncomplete, and a missing, null or {} field shows nothing.
 func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
 	rows, err := decodeADMagnetList(raw, true)
-	if err != nil || len(rows) > 0 {
-		return rows, err
+	if err == nil && !adMagnetArray(raw) {
+		err = ErrListIncomplete
 	}
-	// The decoder accepted it with no rows: an array here can only be [].
-	var wrap struct {
-		Magnets json.RawMessage `json:"magnets"`
-	}
-	if json.Unmarshal(raw, &wrap) != nil || !bytes.HasPrefix(bytes.TrimSpace(wrap.Magnets), []byte("[")) {
-		return nil, ErrListIncomplete
-	}
-	return nil, nil
+	return rows, err
 }
 
-// Only a scheduled reading tracks incomplete HTTP successes across all
-// its pages and subsequent exact lookups.
-type keepPartialKey struct{}
+// keepWhole grades the answers of one Keep reading. Only a reading whose
+// every answer was a whole one may say that something is not there; any
+// other shows only what it holds. Every Keep reading of an account, an item
+// or an item's files carries one (withKeepWhole).
+type keepWhole struct {
+	// part: an answer was cut, was not JSON (no body is not), or was a
+	// success other than 200. A 204 whose headers state an empty list is not
+	// graded: each provider says itself when its 204 is a whole answer
+	// (apiRequest.statesEmpty).
+	part  atomic.Bool
+	outer *keepWhole
+}
+
+type keepWholeKey struct{}
+
+// withKeepWhole starts a grade; an enclosing reading's gets the same marks.
+func withKeepWhole(ctx context.Context) (context.Context, *keepWhole) {
+	w := &keepWhole{outer: keepWholeOf(ctx)}
+	return context.WithValue(ctx, keepWholeKey{}, w), w
+}
+
+func keepWholeOf(ctx context.Context) *keepWhole {
+	w, _ := ctx.Value(keepWholeKey{}).(*keepWhole)
+	return w
+}
+
+func (w *keepWhole) grade(status int, body []byte, cut bool) {
+	if !cut && json.Valid(body) && (status/100 != 2 || status == http.StatusOK) {
+		return
+	}
+	for ; w != nil; w = w.outer {
+		w.part.Store(true)
+	}
+}
+
+// complete reports that every answer so far was a whole one. A nil grade
+// belongs to no reading and has seen none.
+func (w *keepWhole) complete() bool { return w == nil || !w.part.Load() }
 
 // ObserveKeepAccount reads just the scheduled listing, under the same
 // policy and background limits as the full account walk.
@@ -341,13 +375,9 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}
 	deadline := time.Now().Add(keepReadTimeout)
-	var partial atomic.Bool
-	o := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, e.config(), clock)
-	if partial.Load() && o.Coverage == CoverageComplete {
-		o.Coverage = CoveragePartial
-	}
+	o := s.observeKeepAccount(ctx, e, e.config(), clock)
 	if o.QueueRead {
-		o.partialHTTP = &partial
+		whole := o.whole
 		current, credential := o.Current, o.CredentialFP
 		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {
 			if !current() {
@@ -356,7 +386,7 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 			// Release the slot between requests and share the walk's timeout.
 			ctx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
-			return s.LookupKeepItem(context.WithValue(ctx, keepPartialKey{}, &partial), providerID, credential, ObservedTorrent, id)
+			return s.LookupKeepItem(context.WithValue(ctx, keepWholeKey{}, whole), providerID, credential, ObservedTorrent, id)
 		}
 	}
 	return o

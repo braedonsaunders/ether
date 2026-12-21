@@ -73,8 +73,12 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 	}{
 		{"both clean", 200, queued, 200, listed, CoverageComplete, true, true, 2, nil, false},
 		{"empty queue []", 200, `{"success":true,"data":[]}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"empty queue null", 200, `{"success":true,"data":null}`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"empty queue 204", 204, "", 200, listed, CoverageComplete, true, true, 1, nil, false},
+		// Only an array says that nothing is queued.
+		{"queue null", 200, `{"success":true,"data":null}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 200 without a body", 200, " ", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 204", 204, "", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 206 without a body", 206, "", 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
+		{"queue 206 []", 206, `{"success":true,"data":[]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue answers an object", 200, `{"success":true,"data":{"message":"bad"}}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue row without id", 200, `{"success":true,"data":[{"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue answer without data", 200, `{"success":true}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
@@ -82,7 +86,7 @@ func TestKeepObservationTorBoxReads(t *testing.T) {
 		// A raw {} is not a successful answer (no success flag): a failure.
 		{"queue raw empty object", 200, `{}`, 200, listed, CoverageFailed, false, false, 0, ErrTransport, false},
 		{"raw empty array", 200, `[]`, 200, listed, CoverageComplete, true, true, 1, nil, false},
-		{"raw null", 200, `null`, 200, listed, CoverageComplete, true, true, 1, nil, false},
+		{"raw null", 200, `null`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue duplicate id", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"},{"id":5,"hash":"` + strings.Repeat("cd", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue duplicate id reversed", 200, `{"success":true,"data":[{"id":5,"hash":"` + strings.Repeat("cd", 20) + `","type":"torrent"},{"id":5,"hash":"` + strings.Repeat("ab", 20) + `","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},
 		{"queue corrupt hash", 200, `{"success":true,"data":[{"id":5,"hash":"xyz","type":"torrent"}]}`, 200, listed, CoveragePartial, false, true, 1, ErrListIncomplete, false},

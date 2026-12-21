@@ -114,20 +114,16 @@ func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]tbQueued, err
 	return keepTorBoxQueue(data)
 }
 
-// keepTorBoxQueue decodes a queue answer. A full page (the limit or more)
-// keeps its rows and is incomplete.
+// keepTorBoxQueue decodes a queue answer. Only an array is the queue: TorBox
+// answers an empty one with "data":[] (recorded from an account). A missing
+// or null field is incomplete, and so are, with their rows kept, a full page
+// (the limit or more) and one entry written as a bare object.
 func keepTorBoxQueue(data []byte) ([]tbQueued, error) {
-	if data == nil {
-		return nil, ErrListIncomplete // an answer without its data field
-	}
 	rows, err := decodeTorBoxQueued(data)
 	if err != nil {
 		return nil, err
 	}
-	if len(rows) == 0 && bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		return nil, ErrListIncomplete
-	}
-	if len(rows) >= keepQueueLimit {
+	if len(rows) >= keepQueueLimit || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
 		return rows, ErrListIncomplete
 	}
 	return rows, nil

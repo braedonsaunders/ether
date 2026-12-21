@@ -258,6 +258,15 @@ func decodeADMagnetList(data json.RawMessage, allowMissingHash bool) ([]adListed
 	return ms, nil
 }
 
+// adMagnetArray reports a listing that carries its magnets as an array, the
+// only form that is the whole account.
+func adMagnetArray(data json.RawMessage) bool {
+	var wrap struct {
+		Magnets json.RawMessage `json:"magnets"`
+	}
+	return json.Unmarshal(data, &wrap) == nil && bytes.HasPrefix(bytes.TrimSpace(wrap.Magnets), []byte("["))
+}
+
 func (p *allDebrid) Find(ctx context.Context, hash string) (string, error) {
 	if !shadowed(ctx, lane.SiteADFind, lane.ListRead, lane.AddOnly, !lowPriority(ctx)) {
 		return p.list.known(p.opts.Now(), hash), nil
@@ -317,11 +326,8 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 	}
 	// An absent/null field or a single object can be understood by old
 	// clients but cannot attest to the whole account.
-	var body struct {
-		MagnetList json.RawMessage `json:"magnets"`
-	}
-	held.complete = reply.status == http.StatusOK && json.Unmarshal(data, &body) == nil &&
-		bytes.HasPrefix(bytes.TrimSpace(body.MagnetList), []byte("[")) && len(ms) <= 1000
+	listed := adMagnetArray(data)
+	held.complete = reply.status == http.StatusOK && listed && len(ms) <= 1000
 	held.ids = make(map[string]bool, len(ms))
 	defer func() {
 		if err == nil && held.live == "" && keepADActiveFull(ctx, ms) {
@@ -356,7 +362,8 @@ func (p *allDebrid) readHeld(ctx context.Context, hash string, read func(context
 			held.live = id
 		}
 	}
-	if held.live == "" && reply.status != http.StatusOK {
+	if held.live == "" && (reply.status != http.StatusOK || !listed && keepSent(ctx)) {
+		// Keep adds nothing on a miss it cannot be sure of; Play may.
 		return held, ErrListIncomplete
 	}
 	return held, nil

@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 )
@@ -135,22 +136,101 @@ func (p *debridLink) keepTorrent(ctx context.Context, id string) (*keepDLRow, er
 	if err != nil {
 		return nil, err
 	}
-	var raw []json.RawMessage
-	unread := json.Unmarshal(data, &raw) != nil
-	for _, r := range raw {
-		var row keepDLRow
-		if json.Unmarshal(r, &row) != nil {
-			unread = true // perhaps the row asked for
-			continue
-		}
-		if row.ID == id {
-			return &row, nil
+	// Every row is read before one is taken: a row that cannot be read or
+	// names no id may be the one asked for, and two rows for its id do not
+	// agree on it.
+	rows, listed := keepDLRows(data)
+	unread := !listed
+	var found *keepDLRow
+	for i := range rows {
+		switch rows[i].ID {
+		case "":
+			unread = true
+		case id:
+			unread = unread || found != nil
+			found = &rows[i]
 		}
 	}
-	if unread {
+	switch {
+	case unread:
 		return nil, errors.New("debrid-link: unexpected torrent list")
+	case found == nil:
+		return nil, fmt.Errorf("debrid-link: torrent %s not listed: %w", id, ErrGone)
 	}
-	return nil, fmt.Errorf("debrid-link: torrent %s not listed: %w", id, ErrGone)
+	return found, nil
+}
+
+// keepMagnet reads magnet id for Keep: exactly one row, and that magnet's.
+// Play's status takes the first row of any answer.
+func (p *allDebrid) keepMagnet(ctx context.Context, id string, reply *apiReply) (*adListed, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/v4.1/magnet/status", query: url.Values{"id": {id}}, reply: reply})
+	if err != nil {
+		return nil, err
+	}
+	rows, err := decodeADMagnetList(data, true)
+	if err != nil || len(rows) != 1 || rows[0].ID.String() != id {
+		return nil, errKeepLookupAnswer
+	}
+	return &rows[0], nil
+}
+
+// keepMagnetFiles is magnetFiles (the same request and item check) for
+// Keep: every file node, one without a link too (its id and link empty). A
+// node it cannot read, or one nested past magnetFiles' depth, leaves the
+// list incomplete.
+func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string) ([]File, error) {
+	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/v4/magnet/files", form: url.Values{"id[]": {id}}})
+	if err != nil {
+		return nil, err
+	}
+	type node struct {
+		N string            `json:"n"`
+		S int64             `json:"s"`
+		L string            `json:"l"`
+		E []json.RawMessage `json:"e"`
+	}
+	var wrap struct {
+		Magnets []struct {
+			ID    json.Number       `json:"id"`
+			Hash  json.RawMessage   `json:"hash"`
+			Files []json.RawMessage `json:"files"`
+		} `json:"magnets"`
+	}
+	if json.Unmarshal(data, &wrap) != nil || len(wrap.Magnets) != 1 {
+		return nil, ErrListIncomplete
+	}
+	m := wrap.Magnets[0]
+	var hash string
+	if m.ID.String() != id || len(m.Hash) > 0 && (json.Unmarshal(m.Hash, &hash) != nil || !strings.EqualFold(hash, expectedHash)) {
+		return nil, ErrListIncomplete
+	}
+	var out []File
+	complete := true
+	var walk func(prefix string, raws []json.RawMessage, depth int)
+	walk = func(prefix string, raws []json.RawMessage, depth int) {
+		if depth > 16 {
+			complete = false
+			return
+		}
+		for _, raw := range raws {
+			var n node
+			if json.Unmarshal(raw, &n) != nil {
+				complete = false
+				continue
+			}
+			name := path.Join(prefix, n.N)
+			if len(n.E) > 0 {
+				walk(name, n.E, depth+1)
+				continue
+			}
+			out = append(out, File{ID: n.L, Path: name, Size: n.S, Link: n.L, selected: n.L != ""})
+		}
+	}
+	walk("", m.Files, 0)
+	if !complete {
+		return nil, ErrListIncomplete
+	}
+	return out, nil
 }
 
 // keepStatus accepts flat and nested status responses for the requested Offcloud item.

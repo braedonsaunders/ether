@@ -209,7 +209,7 @@ func TestKeepTorBoxQueue(t *testing.T) {
 		body   string
 		empty  bool
 	}{
-		{200, `{"success":true,"data":[]}`, true}, {200, `{"success":true,"data":null}`, true}, {200, "null", true}, {204, "", true},
+		{200, `{"success":true,"data":[]}`, true}, {200, `{"success":true,"data":null}`, false}, {200, "null", false}, {204, "", false}, {206, "", false},
 		{200, `{"success":true,"data":{"message":"bad"}}`, false}, {404, `{"success":false,"error":"ITEM_NOT_FOUND"}`, false}, {404, "", false},
 	} {
 		p := newTorBox(testKey, keepReadOptions(func(r *http.Request) (int, string) {

@@ -248,8 +248,8 @@ func (p *offcloud) status(ctx context.Context, id string) (string, error) {
 	return "", fmt.Errorf("offcloud: cloud download %s not listed: %w", id, ErrGone)
 }
 
-// files lists a cloud download's files with their direct links.
-func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
+// explore is a cloud download's file rows as Offcloud lists them.
+func (p *offcloud) explore(ctx context.Context, id string) ([]ocFile, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/explore/" + url.PathEscape(id), query: url.Values{"format": {"detailed"}}}, nil)
 	if err != nil {
 		return nil, err
@@ -265,8 +265,17 @@ func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
 	if err != nil {
 		return nil, errors.New("offcloud: unexpected explore response")
 	}
-	out := make([]File, 0, len(wrap.Files))
-	for _, f := range wrap.Files {
+	return wrap.Files, nil
+}
+
+// files lists a cloud download's files with their direct links.
+func (p *offcloud) files(ctx context.Context, id string) ([]File, error) {
+	rows, err := p.explore(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]File, 0, len(rows))
+	for _, f := range rows {
 		if f.URL == "" {
 			continue
 		}

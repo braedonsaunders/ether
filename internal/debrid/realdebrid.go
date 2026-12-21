@@ -391,7 +391,7 @@ func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining 
 		query.Set("offset", strconv.Itoa(offset))
 	}
 	budget := min(*remaining, rdListPageBytes)
-	err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply, maxResponseBytes: budget}, &page)
+	err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents", query: query, reply: &reply, maxResponseBytes: budget, statesEmpty: rdStatesEmpty}, &page)
 	total, counted := rdTotalCount(reply.header)
 	if err != nil {
 		if errors.Is(err, errRDListBudget) {
@@ -420,6 +420,13 @@ func (p *realDebrid) listPage(ctx context.Context, offset, limit int, remaining 
 		return nil, total, fmt.Errorf("%w: response rows do not match the request or count (HTTP %d)", errListUnsettled, reply.status)
 	}
 	return page, total, nil
+}
+
+// rdStatesEmpty reports a count of zero, which makes a 204 the whole list of
+// an empty account.
+func rdStatesEmpty(header http.Header) bool {
+	total, counted := rdTotalCount(header)
+	return counted && total == 0
 }
 
 // Repeated counts can arrive as separate fields or a comma-joined field.

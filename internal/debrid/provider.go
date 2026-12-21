@@ -455,9 +455,10 @@ var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its 
 type apiRequest struct {
 	slot             admission
 	dispatched       *bool
-	wroteRequest     func()             // optional observation of a successful request write
-	maxResponseBytes int64              // optional endpoint-specific response limit
-	classify429      func([]byte) error // optional account quota errors that share HTTP 429 with API throttling
+	wroteRequest     func()                 // optional observation of a successful request write
+	maxResponseBytes int64                  // optional endpoint-specific response limit
+	classify429      func([]byte) error     // optional account quota errors that share HTTP 429 with API throttling
+	statesEmpty      func(http.Header) bool // optional: the headers of a 204 state an empty list
 	retryDelay       *time.Duration
 	reply            *apiReply // when set, receives the response status, headers and body
 	pace             *accountPacer
@@ -955,21 +956,21 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay = delay
 	}
-	// Scheduled Keep readings need a whole JSON body on every status,
-	// including a provider's definitive answer that an item is gone.
-	partial, _ := ctx.Value(keepPartialKey{}).(*atomic.Bool)
+	// Keep readings need a whole JSON body on every status, including a
+	// provider's definitive answer that an item is gone.
+	whole := keepWholeOf(ctx)
 	readBody := func(limit int64) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
-		if partial != nil && (err != nil || int64(len(data)) == limit || !json.Valid(data) ||
-			resp.StatusCode/100 == 2 && resp.StatusCode != http.StatusOK) {
-			partial.Store(true)
+		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
+		if whole != nil && !stated {
+			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit)
 		}
 		return data, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && delay > 0 &&
 		(pace == nil || pace.kind != config.DebridDebridge) {
 		classify := resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil
-		if classify || partial != nil {
+		if classify || whole != nil {
 			if body, err := readBody(4096); err == nil && classify {
 				if quota := r.classify429(body); quota != nil {
 					return resp.StatusCode, nil, quota
