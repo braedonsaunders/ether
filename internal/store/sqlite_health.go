@@ -52,18 +52,34 @@ const (
 // MonitorSQLite probes the schema on a single read-only connection. At most
 // one probe can be stuck in the driver. A stuck probe publishes its start
 // before entering SQLite so Snapshot can diagnose it without a new query.
-func MonitorSQLite(path string) (*SQLiteMonitor, context.CancelFunc) {
+// The returned stop function waits for the reader to close.
+func MonitorSQLite(path string) (*SQLiteMonitor, func()) {
 	uri := sqliteReadDSN(path, "250")
 	m := &SQLiteMonitor{gate: gateFor(uri)}
 	ctx, cancel := context.WithCancel(context.Background())
-	go m.run(perftrace.WithOrigin(ctx, "sqlite health probe"), path)
-	return m, cancel
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		m.run(perftrace.WithOrigin(ctx, "sqlite health probe"), path)
+	}()
+	return m, func() {
+		cancel()
+		<-done
+	}
 }
 
 // OpenSQLiteReader opens a separate read-only pool for interactive reads.
 func OpenSQLiteReader(path string, connections int) (*sql.DB, error) {
-	dsn := sqliteFileURI(path) + "?mode=ro&cache=private"
-	return openSQLitePool(dsn, connections, true, "busy_timeout(250)", "query_only(1)"), nil
+	return openSQLiteReader(path, connections, false), nil
+}
+
+func openSQLiteReader(path string, connections int, closeInline bool) *sql.DB {
+	return openSQLiteConnector(&sqlitePoolConnector{
+		dsn:         sqliteFileURI(path) + "?mode=ro&cache=private",
+		pragmas:     []string{"busy_timeout(250)", "query_only(1)"},
+		readOnly:    true,
+		closeInline: closeInline,
+	}, connections)
 }
 
 // OpenSQLitePlanReader opens a read-only pool for planning the statements a
@@ -119,11 +135,8 @@ func PrimeSQLiteReaders(ctx context.Context, db *sql.DB, count int) error {
 }
 
 func (m *SQLiteMonitor) run(ctx context.Context, path string) {
-	db, err := OpenSQLiteReader(path, 1)
-	if err != nil {
-		m.probe.Store(&sqliteHealthProbe{done: true, failed: true, unavailable: true})
-		return
-	}
+	// The monitor owns this reader, including handles from canceled opens.
+	db := openSQLiteReader(path, 1, true)
 	defer db.Close()
 	tick := time.NewTicker(sqliteProbePeriod)
 	defer tick.Stop()

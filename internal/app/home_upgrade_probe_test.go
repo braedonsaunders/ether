@@ -57,6 +57,15 @@ func newHomeUpgradeFixture(t *testing.T, scale int, buildModels bool) *homeUpgra
 	t.Cleanup(store.AccountSQLiteWork(f.path))
 	a := setupTestAppIn(t, dir, true, Options{}, nil)
 	f.a = a
+	// This fixture leaves the online upgrade pending during Home reads. On
+	// filesystems without cloning, the pending snapshot owns a separate SQLite
+	// connection. Finish the snapshot after the reads, before App.Close and
+	// TempDir cleanup.
+	t.Cleanup(func() {
+		if err := store.FinishUpgradeSnapshot(ctx, a.db); err != nil {
+			t.Errorf("size %d: finish the upgrade snapshot during cleanup: %v", scale, err)
+		}
+	})
 	if err := a.users.SetOwner(ctx, plextv.Account{ID: 42, Username: "owner"}, "test-owner"); err != nil {
 		t.Fatal(err)
 	}
