@@ -211,11 +211,23 @@ func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
 			}
 		}
 		i.rememberLiveCard(id, liveChannelCardMeta{title: title, overview: channel, runtime: runtime})
+		// The card names the channel once. The programme on air, its times and
+		// the guide synopsis go in the overview, which the hero shows.
+		onAir := ""
+		if ch.Current != nil && ch.Current.Title != "" {
+			onAir = ch.Current.Title
+			if ch.Current.End.After(ch.Current.Start) {
+				onAir += " · " + ch.Current.Start.Local().Format("15:04") + "–" + ch.Current.End.Local().Format("15:04")
+			}
+			if summary := strings.TrimSpace(ch.Current.Summary); summary != "" {
+				onAir += "\n" + summary
+			}
+		}
 		items = append(items, map[string]any{
-			"content_id": id, "play_content_id": id, "title": title, "type": "episode",
-			"overview": channel, "year": 0, "runtime": runtime,
+			"content_id": id, "play_content_id": id, "title": ch.Name, "type": "movie",
+			"overview": onAir, "year": 0, "runtime": runtime,
 			"genres": []string{}, "keywords": []string{}, "studios": []string{},
-			"rating_tmdb": float64(0), "status": "matched", "series_title": channel,
+			"rating_tmdb": float64(0), "status": "matched", "series_title": "",
 			"item_source": "live",
 			"user_state":  map[string]any{"played": false, "is_favorite": false, "in_watchlist": false, "not_interested": false},
 		})
