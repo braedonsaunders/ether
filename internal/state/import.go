@@ -38,15 +38,25 @@ func (s *State) ImportTransaction(ctx context.Context, prepare func(*sql.Tx) (Im
 // state, rating, or synthesized history through Records.
 func (s *State) ImportTransactionWithCount(ctx context.Context, prepare func(*sql.Tx) (ImportBatch, error)) (int, error) {
 	var result importResult
+	var preceding []Event
+	defer func() { s.publishWatchEvents(ctx, preceding, false) }()
 	err := func() error {
 		if err := s.lockWrites(ctx); err != nil {
 			return err
 		}
 		defer s.unlockWrites()
 		if s.pending != nil {
-			// remoteWatchClock has to see every accepted write.
+			// Imported times can be newer than an accepted write's. Which
+			// titles it covers is not known yet, so apply them all.
 			if err := s.pending.readable(); err != nil {
 				return err
+			}
+			for _, k := range s.pending.queued() {
+				events, _, err := s.foldPendingWatchLocked(ctx, k.user, []core.RatingKey{k.key})
+				preceding = append(preceding, events...)
+				if err != nil {
+					return err
+				}
 			}
 		}
 		tx, err := s.db.BeginTx(ctx, nil)

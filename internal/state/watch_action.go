@@ -445,6 +445,11 @@ func (s *State) foldPendingWatchLocked(ctx context.Context, user int64, keys []c
 		if w.progress.at.After(through) {
 			through = w.progress.at
 		}
+		for _, ev := range applied {
+			if ev.At.After(through) {
+				through = ev.At
+			}
+		}
 	}
 	return events, through, nil
 }
@@ -466,6 +471,7 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 	ctx = context.WithValue(ctx, progressReceiptKey{}, false)
 	actions := watchActions(&w, time.Time{})
 	var events []Event
+	yielded := 0
 	for i := len(actions) - 1; i >= 0; i-- {
 		action := *actions[i]
 		actx := WithOrigin(ctx, action.origin)
@@ -479,6 +485,7 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		}
 		if receipts {
 			actx = context.WithValue(actx, progressReceiptKey{}, s.pending.receipt(actx, k, action.seq))
+			actx = context.WithValue(actx, watchTurnKey{}, watchTurn{key: k.key, seq: action.seq})
 		}
 		var change rowChange
 		switch action.kind {
@@ -492,6 +499,17 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		}
 		applied, err := s.writeRowsLocked(actx, k.user, []core.RatingKey{k.key}, action.at.UTC(), change)
 		if errors.Is(err, errWatchApplied) {
+			continue
+		}
+		var order *watchOrderError
+		if errors.As(err, &order) && yielded < watchOrderAttempts {
+			older, err := s.applyOlderLocked(ctx, k.user, order.keys, action.seq)
+			events = append(events, older...)
+			if err != nil {
+				return events, err
+			}
+			yielded++
+			i++ // this action again
 			continue
 		}
 		if err != nil {

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"maps"
+	"slices"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -14,6 +16,10 @@ import (
 // writePlexTree uses a fixed number of statements for a show's or season's
 // descendants. The watch rows, history and account-sync intent commit together.
 func (s *State) writePlexTree(ctx context.Context, user int64, keys []core.RatingKey, parents map[core.RatingKey]bool, watched bool) error {
+	return s.inWatchOrder(ctx, user, func() error { return s.writePlexTreeOnce(ctx, user, keys, parents, watched) })
+}
+
+func (s *State) writePlexTreeOnce(ctx context.Context, user int64, keys []core.RatingKey, parents map[core.RatingKey]bool, watched bool) error {
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}
@@ -110,6 +116,9 @@ func (s *State) writePlexTreeTx(ctx context.Context, user int64, keys []core.Rat
 			history = append(history, int64(key))
 		}
 		events = append(events, Event{Kind: kind, UserID: user, Key: key, Completed: watched, At: now, Origin: originFrom(ctx)})
+	}
+	if err := s.checkWatchOrder(ctx, tx, user, keys, slices.Collect(maps.Keys(counts))); err != nil {
+		return nil, err
 	}
 	rows := make([][2]int64, 0, len(counts))
 	for key, count := range counts {

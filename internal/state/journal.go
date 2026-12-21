@@ -522,6 +522,12 @@ func (s *State) RemoveRemoteWatch(ctx context.Context, userID int64, key core.Ra
 }
 
 func (s *State) applyRemote(ctx context.Context, userID int64, key core.RatingKey, watched *bool, watchAt time.Time, rating *float64, ratingAt, observed time.Time, resume time.Duration) error {
+	return s.inWatchOrder(ctx, userID, func() error {
+		return s.applyRemoteOnce(ctx, userID, key, watched, watchAt, rating, ratingAt, observed, resume)
+	})
+}
+
+func (s *State) applyRemoteOnce(ctx context.Context, userID int64, key core.RatingKey, watched *bool, watchAt time.Time, rating *float64, ratingAt, observed time.Time, resume time.Duration) error {
 	if userID <= 0 || !key.Valid() || (watched == nil && rating == nil) {
 		return errors.New("state: invalid remote watch update")
 	}
@@ -550,6 +556,11 @@ func (s *State) applyRemote(ctx context.Context, userID int64, key core.RatingKe
 	defer tx.Rollback()
 	if err := guardRemoteWatch(ctx, tx); err != nil {
 		return err
+	}
+	if watched != nil {
+		if err := s.checkWatchOrder(ctx, tx, userID, []core.RatingKey{key}, []core.RatingKey{key}); err != nil {
+			return err
+		}
 	}
 	cur, err := loadTx(ctx, tx, userID, key)
 	if err != nil {
@@ -638,6 +649,12 @@ func (s *State) ApplyRemotePlayback(ctx context.Context, userID int64, key core.
 }
 
 func (s *State) applyRemotePlayback(ctx context.Context, userID int64, key core.RatingKey, offset, runtime time.Duration, at, observed time.Time, restore bool) error {
+	return s.inWatchOrder(ctx, userID, func() error {
+		return s.applyRemotePlaybackOnce(ctx, userID, key, offset, runtime, at, observed, restore)
+	})
+}
+
+func (s *State) applyRemotePlaybackOnce(ctx context.Context, userID int64, key core.RatingKey, offset, runtime time.Duration, at, observed time.Time, restore bool) error {
 	if userID <= 0 || !key.Valid() || offset < 0 {
 		return errors.New("state: invalid remote resume update")
 	}
@@ -659,6 +676,9 @@ func (s *State) applyRemotePlayback(ctx context.Context, userID int64, key core.
 	}
 	defer tx.Rollback()
 	if err := guardRemoteWatch(ctx, tx); err != nil {
+		return err
+	}
+	if err := s.checkWatchOrder(ctx, tx, userID, []core.RatingKey{key}, []core.RatingKey{key}); err != nil {
 		return err
 	}
 	cur, err := loadTx(ctx, tx, userID, key)

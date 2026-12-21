@@ -1144,6 +1144,9 @@ func (s *State) update(ctx context.Context, userID int64, keys []core.RatingKey,
 	return s.updateAt(ctx, userID, keys, time.Time{}, fn)
 }
 
+// orderedWatchKey marks a direct write that must follow queued ones.
+type orderedWatchKey struct{}
+
 type rowChange func(cur *row, now time.Time) (logHistory, completed bool, evs []Event)
 
 // updateAt is update at a given time (zero: now).
@@ -1156,6 +1159,16 @@ func (s *State) updateWatchAt(ctx context.Context, userID int64, keys []core.Rat
 }
 
 func (s *State) updateRows(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time, fn rowChange, ordered bool) error {
+	if !ordered || s.pending == nil {
+		return s.updateRowsOnce(ctx, userID, keys, at, fn, false)
+	}
+	return s.inWatchOrder(ctx, userID, func() error { return s.updateRowsOnce(ctx, userID, keys, at, fn, true) })
+}
+
+func (s *State) updateRowsOnce(ctx context.Context, userID int64, keys []core.RatingKey, at time.Time, fn rowChange, ordered bool) error {
+	if ordered {
+		ctx = context.WithValue(ctx, orderedWatchKey{}, true)
+	}
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}
@@ -1263,6 +1276,9 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 			return nil, err
 		}
 	}
+	turn, queued := ctx.Value(watchTurnKey{}).(watchTurn)
+	ordered, _ := ctx.Value(orderedWatchKey{}).(bool)
+	titles := make([]core.RatingKey, 0, len(keys))
 	var events []Event
 	for _, key := range keys {
 		requested := key
@@ -1275,6 +1291,12 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 		cur, err := loadTx(ctx, tx, userID, key)
 		if err != nil {
 			return nil, err
+		}
+		titles = append(titles, key)
+		if queued && turn.seq != 0 && !now.After(cur.watchAt) {
+			// Everything stored was accepted before this action, so its
+			// clock reading is wrong, not the order.
+			now = cur.watchAt.Add(time.Nanosecond)
 		}
 		loaded := cur
 		logHistory, completed, evs := fn(&cur, now)
@@ -1308,6 +1330,11 @@ func (s *State) updateTx(ctx context.Context, userID int64, keys []core.RatingKe
 			}
 		}
 		events = append(events, evs...)
+	}
+	if queued || ordered {
+		if err := s.checkWatchOrder(ctx, tx, userID, keys, titles); err != nil {
+			return nil, err
+		}
 	}
 	if events == nil {
 		return nil, nil // every update was rejected by its ordering check
