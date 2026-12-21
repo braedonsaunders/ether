@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/events"
 	"github.com/braedonsaunders/ether/internal/safefetch"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/tmdb"
 )
 
@@ -109,7 +111,9 @@ func (h *host) KVPut(ctx context.Context, key string, value []byte) error {
 	if err != nil {
 		return err
 	}
-	err = h.m.store.kvPut(ctx, h.plugin, key, value)
+	writeCtx, reportWait := h.observeStreamKVWrite(ctx, "put")
+	err = h.m.store.kvPut(writeCtx, h.plugin, key, value)
+	reportWait(err)
 	if errors.Is(err, ErrQuotaExceeded) {
 		usage, _ := h.m.store.kvUsage(ctx, h.plugin)
 		h.m.emitBusEvent(events.EventPluginQuotaExceeded, h.plugin, events.PluginQuotaExceededPayload{
@@ -130,7 +134,31 @@ func (h *host) KVDelete(ctx context.Context, key string) error {
 	if _, _, err := h.record(ctx); err != nil {
 		return err
 	}
-	return h.m.store.kvDelete(ctx, h.plugin, key)
+	writeCtx, reportWait := h.observeStreamKVWrite(ctx, "delete")
+	err := h.m.store.kvDelete(writeCtx, h.plugin, key)
+	reportWait(err)
+	return err
+}
+
+func (h *host) observeStreamKVWrite(ctx context.Context, operation string) (context.Context, func(error)) {
+	// Query stats affect how the SQLite gate accounts for background writes.
+	// Observe only stream writes already using the foreground queue.
+	if !strings.HasPrefix(callPathFromContext(ctx), "/stream/") || store.SQLiteBackgroundWriter(ctx) ||
+		store.DialectOf(h.m.store.db) != store.SQLite || !h.m.log.Enabled(ctx, slog.LevelWarn) {
+		return ctx, func(error) {}
+	}
+	writeCtx, stats := store.WithQueryStats(ctx)
+	return writeCtx, func(err error) {
+		wait := stats.WaitTimes().WriterGate
+		if wait == 0 || (wait < time.Second && !store.IsWriteContention(err)) {
+			return
+		}
+		// The guest can hit its deadline before receiving the host error.
+		// Log the measured wait here, after the transaction releases the writer.
+		h.m.log.WarnContext(ctx, "plugins: stream lookup KV write waited for the database writer",
+			"plugin", h.plugin, "operation", operation, "writer_wait", wait,
+			"failed", err != nil, "deadline_exceeded", errors.Is(err, context.DeadlineExceeded))
+	}
 }
 
 func (h *host) KVList(ctx context.Context, prefix string) ([]string, error) {
