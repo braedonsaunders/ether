@@ -92,10 +92,13 @@ func TestContinuousQSVRateRecoveryKeepsCapAndSlot(t *testing.T) {
 			defer func() { child.retire() }()
 			original := runner.starts[0]
 			original.exit(encodeError)
-			e.index.next = 1
-			if err := e.recoverFromEncoderFailure(&child, 20); err != nil {
-				t.Fatal(err)
+			failure := child.failure()
+			child.retire()
+			resumed, err := e.tryContinuousQSVRecovery(child, failure, 1, 20, 7)
+			if err != nil || resumed == nil {
+				t.Fatalf("same-device recovery failed: %v", err)
 			}
+			child = resumed
 			retry := runner.starts[1]
 			a, b := original.cmd.Args, retry.cmd.Args
 			if argValue(a, "-b:v") != argValue(a, "-maxrate") || argValue(b, "-b:v") == argValue(b, "-maxrate") || hasArg(b, "-global_quality") {
@@ -112,6 +115,8 @@ func TestContinuousQSVRateRecoveryKeepsCapAndSlot(t *testing.T) {
 			if !held || runner.peak != 1 || child.startSeq != 1 || child.startTick != 20 {
 				t.Fatalf("slot held=%v, peak processes=%d, resume seq=%d tick=%d", held, runner.peak, child.startSeq, child.startTick)
 			}
+			t.Logf("same device %s, one process and slot, target %s -> %s, peak %s, buffer %s", device,
+				argValue(a, "-b:v"), argValue(b, "-b:v"), argValue(b, "-maxrate"), argValue(b, "-bufsize"))
 			// A new child uses the qualified rate directly. The sibling codec
 			// and the other render node retain their original selection.
 			child.retire()
@@ -136,9 +141,16 @@ func TestContinuousQSVRateRecoveryKeepsCapAndSlot(t *testing.T) {
 				}
 			}
 			runner.starts[2].exit(encodeError)
-			if err := e.recoverFromEncoderFailure(&child, 21); err != nil {
+			failure = child.failure()
+			child.retire()
+			if repeated, err := e.tryContinuousQSVRecovery(child, failure, 1, 21, 7); repeated != nil || err != nil {
+				t.Fatalf("unexpected second same-device retry: %v", err)
+			}
+			fallback, err := e.startOrdinaryChild(1, 21, 7)
+			if err != nil {
 				t.Fatal(err)
 			}
+			child = fallback
 			if len(runner.starts) != 4 || argValue(runner.starts[3].cmd.Args, "-qsv_device") != otherDevice {
 				t.Fatal("VBR failure did not fall back exactly once to the next device")
 			}

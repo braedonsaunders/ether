@@ -60,3 +60,23 @@ func (m *Manager) noteContinuousQSVFailure(accel core.HWAccel, plan continuousQS
 	m.continuousQSVModes[plan] = continuousQSVCappedVBR
 	return true
 }
+
+// The scheduler calls this after retiring the previous process and choosing
+// the next unused sequence in the current output. Only retry its exact plan.
+func (e *continuousEncoder) tryContinuousQSVRecovery(old *continuousChild, failure error, seq, tick, offset int64) (*continuousChild, error) {
+	if old.rtx || !old.hardware || e.forceCPU || old.accel.Name != AccelQSV || e.ctx.Err() != nil {
+		return nil, nil
+	}
+	enc, hardware := videoEncoder(e.req.Decision.VideoCodec, old.accel, e.hardware().feat)
+	_, height := outputSize(e.req.Source.Width, e.req.Source.Height, e.req.Decision.MaxHeight)
+	plan := continuousQSVRoute{routeFor(old.accel), enc, height, continuousVideoRate(e.req)}
+	if !hardware || plan != old.qsvPlan || !e.m.noteContinuousQSVFailure(old.accel, plan, old.qsvCappedVBR, failure.Error()) {
+		return nil, nil
+	}
+	child, err := e.startOrdinaryChildOn(seq, tick, offset, &plan.route)
+	if err == nil {
+		e.m.log.Info("continuous Quick Sync retry on the same device", "session", e.req.SessionID,
+			"device", old.accel.Device, "encoder", enc, "height", height, "maxrate_kbps", plan.rate.MaxrateKbps, "seq", seq)
+	}
+	return child, err
+}
