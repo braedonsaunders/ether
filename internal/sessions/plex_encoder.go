@@ -57,7 +57,9 @@ func (b *Broker) StartSegmentedHLS(ctx context.Context, viewer *core.User, playI
 	}
 	remote := b.deps.DistributedHLS
 	if remote != nil {
-		if len(q.TextSubtitleStreams) == 0 && remote.Supports(q) {
+		if len(q.TextSubtitleStreams) > 0 || !remote.Supports(q) {
+			b.logLocalConversion(publicID, remote, q, false)
+		} else {
 			revision := sourceRevision(ps)
 			if revision == "" {
 				if b.canFallbackLocally() && ctx.Err() == nil {

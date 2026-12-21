@@ -845,6 +845,9 @@ func (b *Broker) StartStream(ctx context.Context, a frontend.SessionAccess, id s
 	request.TextSubtitleStreams = textSubtitleStreams(protocol, s.caps, ps.Info)
 	remote := b.deps.DistributedHLS
 	distributed := remote != nil && !request.QualityRungs && len(request.TextSubtitleStreams) == 0 && remote.Supports(request)
+	if !distributed {
+		b.logLocalConversion(id, remote, request, true)
+	}
 	var revision string
 	if distributed {
 		revision = sourceRevision(ps)

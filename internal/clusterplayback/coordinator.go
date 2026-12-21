@@ -55,15 +55,24 @@ func (x *execution) hasOutput() bool { return x.output != nil || x.obsoleteOutpu
 // the existing local backend before any distributed ownership is allocated.
 func Supports(q core.HLSRequest) bool { return supportedRequest(q, remotetranscode.Supported()) }
 func supportedRequest(q core.HLSRequest, caps remotetranscode.Capabilities) bool {
-	if !remotetranscode.SupportsRequest(q, caps) || len(q.SessionID) == 0 || len(q.SessionID) > 128 {
-		return false
+	return unsupportedRequestReason(q, caps) == ""
+}
+
+// unsupportedRequestReason names the rule that keeps q off remote encoders,
+// or returns "" when q can be placed remotely.
+func unsupportedRequestReason(q core.HLSRequest, caps remotetranscode.Capabilities) string {
+	if reason := remotetranscode.UnsupportedReason(q, caps); reason != "" {
+		return reason
+	}
+	if len(q.SessionID) == 0 || len(q.SessionID) > 128 {
+		return "session identity"
 	}
 	for _, c := range q.SessionID {
 		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.') {
-			return false
+			return "session identity"
 		}
 	}
-	return true
+	return ""
 }
 
 // StartDistributedHLS starts from the exact source already prepared by the
@@ -1024,11 +1033,15 @@ func (r *Runtime) verifyRetired(ctx context.Context, f placement.Fence) error {
 // Supports answers for the request StartPreparedHLS will actually admit. A
 // frontend submits the bounded-copy request before the copy grid is authored,
 // so judging the raw request rejects every valid bounded copy.
-func (r *Runtime) Supports(q core.HLSRequest) bool {
+func (r *Runtime) Supports(q core.HLSRequest) bool { return r.UnsupportedReason(q) == "" }
+
+// UnsupportedReason explains a false Supports for logs: it names the first
+// rule that keeps q on the local encoder, or returns "" when q is supported.
+func (r *Runtime) UnsupportedReason(q core.HLSRequest) string {
 	if !r.fullServerSupportsRequest(q) {
-		return false
+		return "no video conversion"
 	}
-	return supportedRequest(transcode.AuthorCopyTimeline(q), r.o.RemoteCapabilities)
+	return unsupportedRequestReason(transcode.AuthorCopyTimeline(q), r.o.RemoteCapabilities)
 }
 func (r *Runtime) Allocated(id string) bool {
 	r.mu.Lock()
