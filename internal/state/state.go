@@ -360,6 +360,8 @@ func New(db *sql.DB, opts Options) *State {
 	s.SetResumeAfter(opts.ResumeAfterSeconds)
 	if opts.PendingSQLite {
 		s.pending = newPendingWrites(s, opts.HoldWatchReplay)
+		// Recovered writes can apply at once, through s.pending.
+		go s.pending.run()
 	}
 	if opts.Availability != nil {
 		s.progress = store.NewOutbox(store.OutboxOptions[progressKey, progressWrite]{
@@ -1526,11 +1528,11 @@ func (s *State) queueWatchMark(ctx context.Context, userID int64, key core.Ratin
 	if played {
 		kind = watchScrobble
 	}
-	write := progressWrite{at: s.now().UTC(), origin: originFrom(ctx), publishLocalMark: true,
+	write := progressWrite{origin: originFrom(ctx), publishLocalMark: true,
 		attribution: store.CaptureQueryAttribution(ctx)}
-	accepted, err := s.pending.put(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
+	accepted, at, err := s.pending.submit(progressKey{userID, key}, pendingWrite{kind: kind, progress: write})
 	if err == nil && accepted {
-		ev := watchMarkEvent(userID, key, write.at, played)
+		ev := watchMarkEvent(userID, key, at, played)
 		ev.Origin = write.origin
 		ev.queryStats = write.attribution.WithContext(context.Background())
 		s.dispatchWatchEvents(ctx, []Event{ev}, true)

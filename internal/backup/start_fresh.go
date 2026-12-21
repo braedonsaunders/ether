@@ -153,9 +153,9 @@ func PrepareStartFresh(ctx context.Context, dir string, p Pending, nodeID string
 	}
 	defer src.Close()
 	postgres := dialect == store.Postgres
-	// The copy must include watch changes the last run accepted but could
-	// not write before it stopped.
-	if err := state.ReplayWatchJournal(ctx, src); err != nil {
+	// Accepted watch changes that are not in the database would be missing
+	// from the copy. The server starts as it was and writes them.
+	if err := state.CheckWatchJournal(ctx, src); err != nil {
 		return err
 	}
 	if postgres != p.ExternalDatabase || postgres != targetCfg.IsPostgres() {

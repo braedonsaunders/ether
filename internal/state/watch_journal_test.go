@@ -136,6 +136,12 @@ func TestAcceptedWatchWritesSurviveProcessExit(t *testing.T) {
 				t.Fatalf("child: %v\n%s", err, out)
 			}
 
+			if mode == "clean close" {
+				// Before anything reopens and could tidy it.
+				if n := savedWatchRows(t, dir); n != 0 {
+					t.Fatalf("a clean close left %d journal rows", n)
+				}
+			}
 			db := openWatchFile(t, dir)
 			committed := scanInt(t, db, `SELECT COUNT(*) FROM state_watch`)
 			want := map[string]int{"after commit": 1, "clean close": 3}[mode]
@@ -466,29 +472,319 @@ func TestAcceptedWatchWriteOutlivesDatabaseErrors(t *testing.T) {
 	requirePlays(t, db, other, 1)
 }
 
-func TestReplayWatchJournalDrainsAStoppedServer(t *testing.T) {
-	ctx, dir := t.Context(), t.TempDir()
-	db := openWatchFile(t, dir)
-	must(t, ReplayWatchJournal(ctx, db))
-	path := filepath.Join(dir, "ether.db"+store.WatchJournalSuffix)
-	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("a database without a journal got one: %v", err)
-	}
-	_, err := db.ExecContext(ctx, `INSERT INTO auth_users(id, created_at, updated_at) VALUES(1, 0, 0)`)
-	must(t, err)
-	s := openWatchState(t, db, Options{})
-	tx := holdWatchWriter(t, db)
-	key := core.MovieKey(31)
-	must(t, s.Scrobble(ctx, 1, key))
-	short, cancel := context.WithTimeout(ctx, 20*time.Millisecond)
+func closeWithHeldWriter(t *testing.T, s *State, tx *sql.Tx) {
+	t.Helper()
+	short, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 	if err := s.Close(short); err == nil {
 		t.Fatal("close drained past a held writer")
 	}
 	<-s.pending.done
 	must(t, tx.Rollback())
-	must(t, ReplayWatchJournal(ctx, db))
+}
+
+func savedWatchRows(t *testing.T, dir string) int {
+	t.Helper()
+	db, err := store.OpenSQLiteSidecar(filepath.Join(dir, "ether.db"+store.WatchJournalSuffix), watchJournalMaxBytes)
+	must(t, err)
+	defer db.Close()
+	return scanInt(t, db, `SELECT COUNT(*) FROM accepted`)
+}
+
+// A stopped server's database is only copied when it has every accepted
+// write. Applying one takes a running server, so the check changes nothing.
+func TestCheckWatchJournalFindsUnwrittenChanges(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	db := openWatchFile(t, dir)
+	must(t, CheckWatchJournal(ctx, db))
+	if _, err := os.Stat(filepath.Join(dir, "ether.db"+store.WatchJournalSuffix)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a database without a journal got one: %v", err)
+	}
+	s := openWatchState(t, db, Options{})
+	key := core.MovieKey(31)
+	tx := holdWatchWriter(t, db)
+	must(t, s.Scrobble(ctx, 1, key))
+	closeWithHeldWriter(t, s, tx)
+	if err := CheckWatchJournal(ctx, db); !errors.Is(err, ErrWatchWritesPending) {
+		t.Fatalf("check = %v, want pending writes", err)
+	}
+	requirePlays(t, db, key, 0)
+	s = openWatchState(t, db, Options{})
+	waitWatchIdle(t, s)
 	requirePlays(t, db, key, 1)
+	must(t, s.Close(ctx))
+	must(t, CheckWatchJournal(ctx, db))
+}
+
+// failWatchCommits makes journal commits report an error. reached says
+// whether the data gets to disk anyway.
+func failWatchCommits(t *testing.T, fail func(call int) (failed, reached bool)) {
+	t.Helper()
+	commit, calls := commitWatchJournal, 0
+	commitWatchJournal = func(tx *sql.Tx) error {
+		calls++
+		failed, reached := fail(calls)
+		if !failed {
+			return commit(tx)
+		}
+		if reached {
+			must(t, commit(tx))
+		}
+		return errors.New("sync failed")
+	}
+	t.Cleanup(func() { commitWatchJournal = commit })
+}
+
+// A save can fail after its commit reached the disk. The refusal must hold
+// after a restart, without waiting for another request to clean up.
+func TestRefusedWatchWriteIsNotReplayed(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	kept, refused := core.MovieKey(51), core.MovieKey(52)
+	db := openWatchFile(t, dir)
+	s := openWatchState(t, db, Options{})
+	tx := holdWatchWriter(t, db)
+	must(t, s.Progress(ctx, 1, kept, 10*time.Minute, time.Hour, "playing"))
+
+	failWatchCommits(t, func(call int) (bool, bool) { return call == 1 || call == 2, true })
+	if err := s.Scrobble(ctx, 1, refused); !errors.Is(err, errWatchNotDurable) || !errors.Is(err, errWatchUnconfirmed) {
+		t.Fatalf("scrobble whose save cannot be undone: %v", err)
+	}
+	// This one replaces the first report, and its failed save removed it.
+	failWatchCommits(t, func(call int) (bool, bool) { return call == 2, true })
+	if err := s.Progress(ctx, 1, kept, 20*time.Minute, time.Hour, "playing"); !errors.Is(err, errWatchNotDurable) || errors.Is(err, errWatchUnconfirmed) {
+		t.Fatalf("progress whose save was undone: %v", err)
+	}
+	if n := journalRows(t, s); n != 1 {
+		t.Fatalf("journal rows right after the refusal = %d, want the one accepted write", n)
+	}
+	closeWithHeldWriter(t, s, tx)
+	s = openWatchState(t, db, Options{})
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, kept, 0, 10*time.Minute)
+	requireWatch(t, s, 1, refused, 0, 0)
+	requirePlays(t, db, refused, 0)
+}
+
+// A failed write must not take down, or make redundant, the reports that
+// were saved with it.
+func TestFailedWatchSaveLeavesOtherReportsAlone(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	p, key, other := s.pending, core.MovieKey(61), core.MovieKey(62)
+	tx := holdWatchWriter(t, db)
+
+	// The first save covers all three. The mark then fails alone. Beside it,
+	// the progress report is dropped as a late beat; without it, it counts.
+	failWatchCommits(t, func(call int) (bool, bool) { return call == 1 || call == 3, false })
+	p.admit.Lock()
+	type result struct {
+		accepted bool
+		err      error
+	}
+	results := make([]chan result, 3)
+	writes := []struct {
+		key core.RatingKey
+		w   pendingWrite
+	}{
+		{key, pendingWrite{kind: watchScrobble}},
+		{key, pendingWrite{kind: watchProgress, progress: progressWrite{offset: 25 * time.Minute, duration: time.Hour, state: "playing"}}},
+		{other, pendingWrite{kind: watchScrobble}},
+	}
+	for i, write := range writes {
+		results[i] = make(chan result, 1)
+		go func() {
+			ok, err := p.put(progressKey{1, write.key}, write.w)
+			results[i] <- result{ok, err}
+		}()
+		for {
+			p.mu.Lock()
+			n := len(p.arriving)
+			p.mu.Unlock()
+			if n == i+1 {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	p.admit.Unlock()
+	if r := <-results[0]; r.accepted || !errors.Is(r.err, errWatchNotDurable) {
+		t.Fatalf("failed mark = %+v", r)
+	}
+	for _, i := range []int{1, 2} {
+		if r := <-results[i]; !r.accepted || r.err != nil {
+			t.Fatalf("report %d = %+v, want accepted", i, r)
+		}
+	}
+	must(t, tx.Rollback())
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 0, 25*time.Minute)
+	requireWatch(t, s, 1, other, 1, 0)
+}
+
+// Marks that arrive together on one title all count: the expected number
+// comes from the requests, not from what the queue made of them. The clock
+// stands still, as it can within one tick.
+func TestConcurrentMarksOnOneTitleAllCount(t *testing.T) {
+	const marks = 40
+	for _, held := range []bool{true, false} {
+		t.Run(fmt.Sprint("held writer ", held), func(t *testing.T) {
+			dir := t.TempDir()
+			key := core.MovieKey(71)
+			now := time.Now().UTC()
+			opts := Options{Now: func() time.Time { return now }}
+			db := openWatchFile(t, dir)
+			s := openWatchState(t, db, opts)
+			var tx *sql.Tx
+			if held {
+				tx = holdWatchWriter(t, db)
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			for range marks {
+				wg.Go(func() {
+					<-start
+					if err := s.Scrobble(t.Context(), 1, key); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			close(start)
+			wg.Wait()
+			if held {
+				requireWatch(t, s, 1, key, marks, 0)
+				closeWithHeldWriter(t, s, tx)
+				if n := savedWatchRows(t, dir); n != marks {
+					t.Fatalf("saved %d marks, want %d", n, marks)
+				}
+				s = openWatchState(t, db, opts)
+			}
+			waitWatchIdle(t, s)
+			requireWatch(t, s, 1, key, marks, 0)
+			requirePlays(t, db, key, marks)
+		})
+	}
+}
+
+// A mark can arrive in the clock tick of others that are saved and applied
+// before its own save. It came last, so it must not look stale.
+func TestLateSavedMarkIsNotStale(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	now := time.Now().UTC()
+	s := openWatchState(t, db, Options{Now: func() time.Time { return now }})
+	p, key := s.pending, core.MovieKey(72)
+	until := func(what string, ok func() bool) {
+		for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+			p.mu.Lock()
+			done := ok()
+			p.mu.Unlock()
+			if done {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Errorf("timed out waiting for %s", what)
+				return
+			}
+		}
+	}
+	var wg sync.WaitGroup
+	mark := func() {
+		wg.Go(func() {
+			if err := s.Scrobble(t.Context(), 1, key); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	failWatchCommits(t, func(call int) (bool, bool) {
+		if call == 1 { // saving the first two
+			mark()
+			until("the third mark", func() bool { return len(p.arriving) == 3 })
+		}
+		return false, false
+	})
+	p.admit.Lock()
+	mark()
+	mark()
+	until("two marks", func() bool { return len(p.arriving) == 2 })
+	p.admitArrivals()
+	until("the first two to apply", func() bool { return len(p.entries) == 0 })
+	p.admit.Unlock()
+	wg.Wait()
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 3, 0)
+	requirePlays(t, db, key, 3)
+}
+
+func TestUnreadableWatchJournalHoldsViewerChanges(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	key := core.MovieKey(81)
+	db := openWatchFile(t, dir)
+	s := openWatchState(t, db, Options{})
+	tx := holdWatchWriter(t, db)
+	must(t, s.Scrobble(ctx, 1, key))
+	closeWithHeldWriter(t, s, tx)
+
+	// Another connection owns the journal, so its content is unknown.
+	path := filepath.Join(dir, "ether.db"+store.WatchJournalSuffix)
+	owner, err := store.OpenSQLiteSidecar(path, watchJournalMaxBytes)
+	must(t, err)
+	defer owner.Close()
+	if n := scanInt(t, owner, `SELECT COUNT(*) FROM accepted`); n != 1 {
+		t.Fatalf("saved %d writes, want 1", n)
+	}
+	s = New(db, Options{PendingSQLite: true})
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	if _, err := s.FenceViewerWrites(ctx, 1, 0); !errors.Is(err, core.ErrNotAvailable) {
+		t.Fatalf("fence without the journal: %v", err)
+	}
+	// A direct write would make the unread one look stale.
+	if err := s.UnscrobbleMany(ctx, 1, []core.RatingKey{key}); !errors.Is(err, errWatchNotDurable) {
+		t.Fatalf("direct write without the journal: %v", err)
+	}
+	must(t, owner.Close())
+	release, err := s.FenceViewerWrites(ctx, 1, 0)
+	must(t, err)
+	requirePlays(t, db, key, 1)
+	if n := journalRows(t, s); n != 0 {
+		t.Fatalf("fenced viewer still has %d journal rows", n)
+	}
+	release(false)
+}
+
+func TestWatchDatabaseIDIsSyncedAfterAFailedAttempt(t *testing.T) {
+	dir := t.TempDir()
+	db := openWatchFile(t, dir)
+	sync, calls := syncWatchCommits, 0
+	t.Cleanup(func() { syncWatchCommits = sync })
+	syncWatchCommits = func(file string) error {
+		calls++
+		if calls == 1 {
+			return errors.New("sync failed")
+		}
+		return sync(file)
+	}
+	file := filepath.Join(dir, "ether.db")
+	if _, err := watchDatabaseID(t.Context(), db, file); err == nil {
+		t.Fatal("an ID that was not synced was returned")
+	}
+	if _, err := watchDatabaseID(t.Context(), db, file); err != nil || calls != 2 {
+		t.Fatalf("second attempt: err=%v syncs=%d, want 2", err, calls)
+	}
+}
+
+// Without HoldWatchReplay the worker starts on recovered writes at once.
+func TestRecoveredWritesApplyWhileStateOpens(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	key := core.MovieKey(91)
+	for round := range 15 {
+		s := openWatchState(t, db, Options{})
+		tx := holdWatchWriter(t, db)
+		must(t, s.Scrobble(t.Context(), 1, key))
+		closeWithHeldWriter(t, s, tx)
+		s = openWatchState(t, db, Options{})
+		waitWatchIdle(t, s)
+		requirePlays(t, db, key, round+1)
+		must(t, s.Close(t.Context()))
+	}
 }
 
 // A commit can succeed and still report an error, so the worker may run an

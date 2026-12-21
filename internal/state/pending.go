@@ -117,7 +117,6 @@ func newPendingWrites(s *State, hold bool) *pendingWrites {
 		p.openJournal(ctx)
 	}
 	p.waiting = hold && len(p.entries) != 0
-	go p.run()
 	return p
 }
 
@@ -165,6 +164,7 @@ func (p *pendingWrites) openJournal(ctx context.Context) {
 	if n := len(p.entries); n != 0 {
 		p.s.log.Info("state: recovered accepted watch changes", "titles", n)
 		p.s.gen.Add(1)
+		p.notify()
 	}
 }
 
@@ -208,17 +208,30 @@ func (p *pendingWrites) notify() {
 // that arrive during a save share the next one. It takes no context: a
 // player that hung up after its last report still expects it to count.
 func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
+	accepted, _, err := p.submit(k, w)
+	return accepted, err
+}
+
+// submit is put, and also reports the time the write was given. Arrival
+// order decides: a title's writes get increasing times even if they arrive
+// within one clock tick or the clock steps back, so none looks stale.
+func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, error) {
 	a := &admission{key: k, write: w, done: make(chan struct{})}
 	p.mu.Lock()
-	if a.write.progress.at.IsZero() {
-		a.write.progress.at = p.s.now().UTC()
+	at := w.progress.at
+	if at.IsZero() {
+		at = p.s.now().UTC()
 	}
+	if last := p.latestLocked(k); !last.IsZero() && !at.After(last) {
+		at = last.Add(time.Nanosecond)
+	}
+	a.write.progress.at = at
 	p.arriving = append(p.arriving, a)
 	p.mu.Unlock()
 	p.admit.Lock()
 	p.admitArrivals() // nothing to do when the previous save included it
 	p.admit.Unlock()
-	return a.accepted, a.err
+	return a.accepted, at, a.err
 }
 
 func (p *pendingWrites) refusalLocked(user int64) error {
@@ -237,11 +250,11 @@ func (p *pendingWrites) refusalLocked(user int64) error {
 	return nil
 }
 
-// admitArrivals merges the waiting writes in order, saves what they changed
-// in one commit, and only then makes them visible and accepted.
-func (p *pendingWrites) admitArrivals() {
+// prepareJournal reopens a missing journal and settles a failed save. It
+// runs under admit. now skips the delay between attempts to reopen.
+func (p *pendingWrites) prepareJournal(now bool) error {
 	p.mu.Lock()
-	reopen := p.file != "" && p.journal == nil && !p.closed && !time.Now().Before(p.journalNext)
+	reopen := p.file != "" && p.journal == nil && !p.closed && (now || !time.Now().Before(p.journalNext))
 	unsure := p.unsure
 	p.mu.Unlock()
 	if reopen {
@@ -249,23 +262,56 @@ func (p *pendingWrites) admitArrivals() {
 		p.openJournal(ctx)
 		cancel()
 	}
-	var err error
 	if unsure {
-		err = p.rewriteJournal()
+		return p.rewriteJournal()
 	}
+	return nil
+}
 
+// admitArrivals admits the waiting writes with one save. If that fails, each
+// is tried on its own: one that cannot be saved must not take others with
+// it, nor suppress a report that only it had made redundant.
+func (p *pendingWrites) admitArrivals() {
 	p.mu.Lock()
 	batch := slices.Clone(p.arriving)
+	p.mu.Unlock()
 	if len(batch) == 0 {
-		p.mu.Unlock()
 		return
 	}
+	err := p.prepareJournal(false)
+	if !p.admitBatch(batch, err) && len(batch) > 1 && err == nil && !p.isUnsure() {
+		for _, a := range batch {
+			p.admitBatch([]*admission{a}, p.prepareJournal(false))
+		}
+	}
+	p.mu.Lock()
+	p.arriving = slices.Delete(p.arriving, 0, len(batch))
+	p.mu.Unlock()
+	for _, a := range batch {
+		close(a.done)
+	}
+	p.notify()
+}
+
+func (p *pendingWrites) isUnsure() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.unsure
+}
+
+// admitBatch merges writes in order, saves what they changed in one commit,
+// and only then makes them visible and accepted. It reports false when the
+// save failed. unusable is why the journal cannot be written at all.
+func (p *pendingWrites) admitBatch(batch []*admission, unusable error) bool {
+	err := unusable
+	p.mu.Lock()
 	before := p.seq
 	staged := make(map[progressKey]pendingWrite)
 	var add []journaledWatch
 	var drop []uint64
 	created := 0
 	for _, a := range batch {
+		a.accepted = false
 		if a.err = p.refusalLocked(a.key.user); a.err != nil {
 			continue
 		}
@@ -282,9 +328,6 @@ func (p *pendingWrites) admitArrivals() {
 		w.progress.kind = w.kind
 		w.received = w.progress.at
 		if ok {
-			if w.received.Before(old.received) {
-				continue
-			}
 			var keep bool
 			if w.progress, keep = mergePendingWatch(old.progress, w.progress, p.s.ResumeAfter()); !keep {
 				continue
@@ -311,15 +354,25 @@ func (p *pendingWrites) admitArrivals() {
 	p.mu.Unlock()
 
 	if err == nil && len(add) != 0 {
-		err = journal.write(add, drop)
+		if err = journal.write(add, drop); err != nil {
+			// The commit may still have reached the disk. Remove these
+			// writes before answering, so that a refusal is one: a write
+			// left behind would be applied after a restart.
+			p.mu.Lock()
+			p.unsure = true
+			p.mu.Unlock()
+			if unsettled := p.rewriteJournal(); unsettled != nil {
+				err = fmt.Errorf("%w: %w", errWatchUnconfirmed, errors.Join(err, unsettled))
+			}
+		}
 	}
 
 	p.mu.Lock()
 	if err != nil {
-		p.unsure = p.journal != nil
 		p.s.log.Error("state: could not save watch changes", "err", err)
 		for _, a := range batch {
-			if a.accepted {
+			// A write merged into a staged one shares its fate.
+			if _, ok := staged[a.key]; ok && a.err == nil {
 				a.accepted, a.err = false, fmt.Errorf("%w: %w", errWatchNotDurable, err)
 			}
 		}
@@ -346,12 +399,8 @@ func (p *pendingWrites) admitArrivals() {
 	if len(staged) != 0 {
 		p.s.gen.Add(1)
 	}
-	p.arriving = slices.Delete(p.arriving, 0, len(batch))
 	p.mu.Unlock()
-	for _, a := range batch {
-		close(a.done)
-	}
-	p.notify()
+	return err == nil
 }
 
 // rewriteJournal makes the journal hold exactly the queued actions. It runs
@@ -408,8 +457,17 @@ func retainActions(w *progressWrite, keep func(*progressWrite) bool) *progressWr
 
 // settle waits for writes to these items that have arrived but are still
 // being saved. They are older than the caller's own write, so it must find
-// them in the queue.
+// them in the queue. A journal that cannot be read may hold more of them, so
+// the caller's write is refused too: it would make them look stale.
 func (p *pendingWrites) settle(ctx context.Context, user int64, keys []core.RatingKey) error {
+	if p.unavailable() != nil {
+		p.admit.Lock()
+		err := p.prepareJournal(false)
+		p.admit.Unlock()
+		if err = errors.Join(err, p.unavailable()); err != nil {
+			return fmt.Errorf("%w: %w", errWatchNotDurable, err)
+		}
+	}
 	var wait []*admission
 	p.mu.Lock()
 	for _, a := range p.arriving {
@@ -432,6 +490,10 @@ func (p *pendingWrites) settle(ctx context.Context, user int64, keys []core.Rati
 func (p *pendingWrites) latest(k progressKey) time.Time {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	return p.latestLocked(k)
+}
+
+func (p *pendingWrites) latestLocked(k progressKey) time.Time {
 	at := p.entries[k].progress.at
 	for _, a := range p.arriving {
 		if a.key == k && a.write.progress.at.After(at) {
@@ -453,6 +515,11 @@ func (s *State) FenceViewerWrites(ctx context.Context, from, into int64) (func(b
 	// Writes being saved now are about to be accepted. Let them land so
 	// that the fence counts them.
 	p.admit.Lock()
+	// An unreadable journal may hold writes of these viewers.
+	if err := errors.Join(p.prepareJournal(true), p.unavailable()); err != nil {
+		p.admit.Unlock()
+		return nil, fmt.Errorf("%w: %w", core.ErrNotAvailable, err)
+	}
 	p.mu.Lock()
 	if p.fences[from] != nil || into != 0 && p.fences[into] != nil {
 		p.mu.Unlock()

@@ -55,6 +55,16 @@ const (
 // saved. It has not been accepted.
 var errWatchNotDurable = errors.New("state: watch change could not be saved")
 
+// errWatchUnconfirmed means the save failed and could not be undone either,
+// so the refused write may still be applied after a restart.
+var errWatchUnconfirmed = errors.New("state: the outcome of the save is unknown")
+
+// Replaced in tests to fail a sync or a journal commit.
+var (
+	syncWatchCommits   = store.SyncSQLiteCommits
+	commitWatchJournal = (*sql.Tx).Commit
+)
+
 // errWatchApplied stops a replay of an action whose receipt is committed.
 var errWatchApplied = errors.New("state: watch action already applied")
 
@@ -148,17 +158,18 @@ func watchDatabaseID(ctx context.Context, db *sql.DB, primary string) (string, e
 		return db.QueryRowContext(ctx, `SELECT database_id FROM state_watch_journal WHERE id=1`).Scan(&id)
 	}
 	err := read()
-	if !errors.Is(err, sql.ErrNoRows) {
-		return id, err
+	if errors.Is(err, sql.ErrNoRows) {
+		if _, err := db.ExecContext(ctx, `INSERT INTO state_watch_journal(id, database_id) VALUES(1, ?) ON CONFLICT(id) DO NOTHING`, rand.Text()); err != nil {
+			return "", err
+		}
+		err = read()
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO state_watch_journal(id, database_id) VALUES(1, ?) ON CONFLICT(id) DO NOTHING`, rand.Text()); err != nil {
+	if err != nil {
 		return "", err
 	}
-	if err := read(); err != nil {
-		return "", err
-	}
-	// Losing this row to a power cut would orphan the journal.
-	return id, store.SyncSQLiteCommits(primary)
+	// Losing this row to a power cut would orphan the journal. Sync it even
+	// when it was already there: an earlier attempt may have failed here.
+	return id, syncWatchCommits(primary)
 }
 
 var errForeignWatchJournal = errors.New("state: the watch journal belongs to another database or version")
@@ -257,7 +268,7 @@ func (j *watchJournal) write(add []journaledWatch, drop []uint64) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	return commitWatchJournal(tx)
 }
 
 func insertWatchActions(ctx context.Context, tx *sql.Tx, actions []journaledWatch) error {
@@ -277,7 +288,7 @@ func insertWatchActions(ctx context.Context, tx *sql.Tx, actions []journaledWatc
 // rewrite replaces the journal's actions. Those left out must be committed
 // to the main database already, or never have been accepted.
 func (j *watchJournal) rewrite(actions []journaledWatch) error {
-	if err := store.SyncSQLiteCommits(j.primary); err != nil {
+	if err := syncWatchCommits(j.primary); err != nil {
 		return err
 	}
 	ctx := context.Background()
@@ -292,14 +303,14 @@ func (j *watchJournal) rewrite(actions []journaledWatch) error {
 	if err := insertWatchActions(ctx, tx, actions); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return commitWatchJournal(tx)
 }
 
 // retire removes actions whose outcome is committed to the main database.
 // That commit is synced first: a power cut could otherwise undo it after
 // the journal had already forgotten the action.
 func (j *watchJournal) retire(seqs []uint64) error {
-	if err := store.SyncSQLiteCommits(j.primary); err != nil {
+	if err := syncWatchCommits(j.primary); err != nil {
 		return err
 	}
 	return j.write(nil, seqs)
@@ -356,22 +367,45 @@ func (p *pendingWrites) receipt(ctx context.Context, k progressKey, seq uint64) 
 	}
 }
 
-// ReplayWatchJournal applies the accepted watch writes a stopped server left
-// beside db, before the database is copied or replaced. Nothing else may
-// have the database's State open.
-func ReplayWatchJournal(ctx context.Context, db *sql.DB) error {
+// ErrWatchWritesPending means a stopped server left accepted watch writes
+// that only a running one can apply: that takes the owner's settings, the
+// catalogue's title links, account sync and the event subscribers.
+var ErrWatchWritesPending = errors.New("state: accepted watch changes are not written to the database yet; start Ether once to write them")
+
+// CheckWatchJournal reports ErrWatchWritesPending before a stopped server's
+// database is copied or replaced, when the copy would miss accepted writes.
+// Nothing else may have the journal open.
+func CheckWatchJournal(ctx context.Context, db *sql.DB) error {
 	file, err := store.SQLiteFile(ctx, db)
 	if err != nil || file == "" {
 		return err
 	}
-	if _, err := os.Stat(file + store.WatchJournalSuffix); err != nil {
+	path := file + store.WatchJournalSuffix
+	if _, err := os.Stat(path); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil
 		}
 		return err
 	}
-	s := New(db, Options{PendingSQLite: true, RequireViewer: true, HoldWatchReplay: true})
-	s.SetJournalGate(func(context.Context, *sql.Tx, int64) (int64, bool, error) { return 0, false, nil })
-	s.StartWatchReplay()
-	return errors.Join(s.pending.unavailable(), s.Close(ctx))
+	id, err := watchDatabaseID(ctx, db, file)
+	if err != nil {
+		return err
+	}
+	j, held, err := loadWatchJournal(ctx, path, file, id)
+	if errors.Is(err, errForeignWatchJournal) {
+		return nil // never this database's to apply
+	}
+	if err != nil {
+		return err
+	}
+	receipts, _, err := watchReceipts(ctx, db)
+	if err := errors.Join(err, j.db.Close()); err != nil {
+		return err
+	}
+	for _, w := range held {
+		if w.seq > receipts[w.key] {
+			return ErrWatchWritesPending
+		}
+	}
+	return nil
 }

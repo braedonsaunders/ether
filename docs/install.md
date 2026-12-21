@@ -987,6 +987,11 @@ require the owner account after setup is complete. In **Backups & import › Bac
 a password of at least 12 characters before downloading. Downloads use the
 encrypted `.etherbackup` format. Ether does not store the password.
 
+A SQLite backup holds what is written to `ether.db` when it is taken. Watched
+marks and positions still waiting in `ether.db-watch` (usually for less than a
+second, longer while an update or other long write runs) are not in it.
+Restoring that backup restores without them.
+
 Restore from **Backups & import**: choose **Restore** on a snapshot, or
 upload a downloaded file with the same password. Ether first checks the
 backup (password, checksums, database) into `<data directory>/restored-<timestamp>`

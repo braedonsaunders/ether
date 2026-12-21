@@ -470,12 +470,12 @@ func (m *databaseMove) switchOnline(ctx context.Context, sw *onlineSwitch) error
 		// The next start on SQLite empties the target (databaseMoveTarget).
 		return m.fail(clusterconfig.SetupError(err))
 	}
-	// PostgreSQL has no watch journal: what the last run accepted but could
-	// not write has to be in SQLite before the last changes are copied.
-	if err := state.ReplayWatchJournal(ctx, lite); err != nil {
+	// PostgreSQL has no watch journal, so accepted watch changes that are
+	// not in SQLite would be left behind. The next start writes them.
+	if err := state.CheckWatchJournal(ctx, lite); err != nil {
 		lite.Close()
 		sw.move.Close()
-		m.log.Error("database move: could not write the last watch changes; Ether keeps using SQLite", "err", err)
+		m.log.Error("database move: accepted watch changes are not in SQLite yet; Ether keeps using SQLite", "err", err)
 		return m.fail(clusterconfig.SetupError(err))
 	}
 	sw.move.UseSource(lite)
