@@ -96,7 +96,7 @@ func (c *Client) reserveDBBudget(ctx context.Context, ep quotaEndpoint, day, kin
 			defer cancel()
 			return c.settleBudgetLease(wctx, lease, ep.id, day, kind, feed, sent)
 		}
-		if !playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
+		if !c.playbackAccounting(ctx) || store.DialectOf(c.db) != store.SQLite {
 			return settle(context.WithoutCancel(ctx), 2*time.Second)
 		}
 		// Use a fresh context. The immediate admission policy must not be

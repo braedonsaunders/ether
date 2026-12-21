@@ -121,7 +121,7 @@ func (c *Client) keepPlaybackNZB(ctx context.Context, r core.Release, body []byt
 	fetchRecordFrom(ctx).downloaded()
 	// Plugin references and PostgreSQL's cross-node grab lock require the
 	// descriptor to be durable before the flight releases it.
-	if c.cacheWriter == nil || !playbackAccounting(ctx) || isPluginSearchNZB(r) || store.DialectOf(c.db) == store.Postgres {
+	if c.cacheWriter == nil || !c.playbackAccounting(ctx) || isPluginSearchNZB(r) || store.DialectOf(c.db) == store.Postgres {
 		return c.keepNZB(ctx, r, body)
 	}
 	if c.vault == nil {

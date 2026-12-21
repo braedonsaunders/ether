@@ -93,6 +93,8 @@ type searchFlight struct {
 	// admitted records that the leader's request was admitted by the
 	// indexer (noteSearchAdmitted).
 	admitted atomic.Bool
+	// Totals across the HTTP attempts made by this flight, including retries.
+	budgetTime, headerTime, settlementTime atomic.Int64
 }
 
 type searchSlot struct {
@@ -838,7 +840,14 @@ func (g *searchFlights) run(ctx context.Context, key string, arrived func([]core
 				}
 				if play && f.admitted.Load() {
 					core.NoteSourceOwn(ctx)
-					g.note("own request", "duration_ms", time.Since(started).Milliseconds(), "success", err == nil)
+					elapsed := time.Since(started)
+					attrs := []any{"duration_ms", elapsed.Milliseconds(), "success", err == nil}
+					if budget := time.Duration(f.budgetTime.Load()); elapsed >= time.Second && budget > 0 {
+						attrs = append(attrs, "budget_ms", budget.Milliseconds(),
+							"http_headers_ms", time.Duration(f.headerTime.Load()).Milliseconds(),
+							"settlement_ms", time.Duration(f.settlementTime.Load()).Milliseconds())
+					}
+					g.note("own request", attrs...)
 				}
 				g.mu.Lock()
 				delete(g.active, key)
