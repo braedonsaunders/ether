@@ -19,7 +19,16 @@ func (s *State) writePlexTree(ctx context.Context, user int64, keys []core.Ratin
 	}
 	now := s.now().UTC()
 	var events []Event
-	var err error
+	// Queued writes to these items come first, as in updateRows.
+	preceding, through, err := s.foldPendingWatchLocked(ctx, user, keys)
+	if err != nil {
+		s.unlockWrites()
+		s.publishWatchEvents(ctx, preceding, false)
+		return err
+	}
+	if through.After(now) {
+		now = through
+	}
 	for attempt := 0; attempt < maxUpdateAttempts; attempt++ {
 		events, err = s.writePlexTreeTx(ctx, user, keys, parents, watched, now)
 		if !retryWatchUpdate(err) {
@@ -31,13 +40,14 @@ func (s *State) writePlexTree(ctx context.Context, user int64, keys []core.Ratin
 	}
 	s.unlockWrites()
 	if err != nil {
+		s.publishWatchEvents(ctx, preceding, false)
 		return err
 	}
 	queryStats := store.CarryQueryStats(context.Background(), ctx)
 	for i := range events {
 		events[i].queryStats = queryStats
 	}
-	s.publishWatchEvents(ctx, events, true)
+	s.publishWatchEvents(ctx, append(preceding, events...), true)
 	return nil
 }
 

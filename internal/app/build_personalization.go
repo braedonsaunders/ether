@@ -29,13 +29,13 @@ import (
 )
 
 func (a *App) startPersonalizationWorkers(ctx context.Context) error {
+	// Subscribers and the account-sync gate are in place: apply the watch
+	// changes a previous run accepted but did not write.
+	a.state.StartWatchReplay()
 	if a.built == nil {
 		return nil
 	}
 	close(a.built)
-	// Subscribers and the account-sync gate are in place: apply the watch
-	// changes a previous run accepted but did not write.
-	a.state.StartWatchReplay()
 	// Fixture warmup waits for the generic build, so it must follow readiness.
 	return parityWarmPersonalization(ctx, a)
 }

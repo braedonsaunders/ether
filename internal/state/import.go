@@ -43,6 +43,12 @@ func (s *State) ImportTransactionWithCount(ctx context.Context, prepare func(*sq
 			return err
 		}
 		defer s.unlockWrites()
+		if s.pending != nil {
+			// remoteWatchClock has to see every accepted write.
+			if err := s.pending.readable(); err != nil {
+				return err
+			}
+		}
 		tx, err := s.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err

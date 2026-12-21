@@ -472,10 +472,12 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		if pending {
 			actx = action.attribution.WithContext(actx)
 		}
-		if pending || action.explicit() {
+		receipts := pending && s.pending.durable()
+		if !receipts && (pending || action.explicit()) {
+			// Without a receipt, an equal time is the only sign of a retry.
 			actx = context.WithValue(actx, watchReplayKey{}, true)
 		}
-		if pending && s.pending.durable() {
+		if receipts {
 			actx = context.WithValue(actx, progressReceiptKey{}, s.pending.receipt(actx, k, action.seq))
 		}
 		var change rowChange

@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -785,6 +786,238 @@ func TestRecoveredWritesApplyWhileStateOpens(t *testing.T) {
 		requirePlays(t, db, key, round+1)
 		must(t, s.Close(t.Context()))
 	}
+}
+
+// The queue forgets an item once its write is applied, but the item's time
+// does not: the clock may stand still, or start an hour earlier.
+func TestWatchWritesCountAfterEarlierOnesDrain(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	now := time.Now().UTC()
+	opts := Options{Now: func() time.Time { return now }}
+	db := openWatchFile(t, dir)
+	s := openWatchState(t, db, opts)
+	key := core.MovieKey(73)
+	mark := func(want int) {
+		t.Helper()
+		must(t, s.Scrobble(ctx, 1, key))
+		requireWatch(t, s, 1, key, want, 0) // before it is applied, too
+		waitWatchIdle(t, s)
+		requireWatch(t, s, 1, key, want, 0)
+		requirePlays(t, db, key, want)
+	}
+	resume := func(views int, offset time.Duration) {
+		t.Helper()
+		watching := WithOrigin(ctx, Origin{Surface: "emby", SessionID: offset.String()})
+		must(t, s.Progress(watching, 1, key, offset, time.Hour, "playing"))
+		waitWatchIdle(t, s)
+		requireWatch(t, s, 1, key, views, offset)
+	}
+	reopen := func() {
+		t.Helper()
+		must(t, s.Close(ctx))
+		s = openWatchState(t, db, opts)
+	}
+	for n := range 3 {
+		mark(n + 1)
+	}
+	resume(3, 20*time.Minute)
+	resume(3, 25*time.Minute)
+	reopen()
+	resume(3, 30*time.Minute)
+	now = now.Add(-time.Hour)
+	reopen()
+	mark(4)
+	resume(4, 35*time.Minute)
+	must(t, s.Unscrobble(ctx, 1, key))
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, key, 0, 0)
+	requirePlays(t, db, key, 4)
+}
+
+// An item's stored time can be under the title it was linked to.
+func TestWatchWriteFollowsTheLinkedTitlesTime(t *testing.T) {
+	ctx := t.Context()
+	old, ok := core.AllocatedKey(core.KindMovie, 1)
+	if !ok {
+		t.Fatal("no allocated key")
+	}
+	linked := core.MovieKey(79)
+	now := time.Now().UTC()
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{Now: func() time.Time { return now },
+		ResolveTitleAlias: func(_ context.Context, _ *sql.Tx, key core.RatingKey) (core.RatingKey, error) {
+			if key == old {
+				return linked, nil
+			}
+			return key, nil
+		}})
+	must(t, s.Scrobble(ctx, 1, linked))
+	waitWatchIdle(t, s)
+	now = now.Add(-time.Minute)
+	must(t, s.Scrobble(ctx, 1, old))
+	waitWatchIdle(t, s)
+	requirePlays(t, db, linked, 2)
+	requireWatch(t, s, 1, linked, 2, 0)
+}
+
+// Marking a movie or a season goes straight to the database. It must wait
+// its turn behind accepted writes, and not run while those are unknown.
+func TestTreeMarksFollowAcceptedWrites(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	movie, episode := core.MovieKey(74), core.EpisodeKey(75, 1, 1)
+	season := episode.Parent()
+	db := openWatchFile(t, dir)
+	s := openWatchState(t, db, Options{})
+	tx := holdWatchWriter(t, db)
+	must(t, s.Scrobble(ctx, 1, movie))
+	must(t, s.Scrobble(ctx, 1, episode))
+	closeWithHeldWriter(t, s, tx)
+
+	owner, err := store.OpenSQLiteSidecar(filepath.Join(dir, "ether.db"+store.WatchJournalSuffix), watchJournalMaxBytes)
+	must(t, err)
+	defer owner.Close()
+	if n := scanInt(t, owner, `SELECT COUNT(*) FROM accepted`); n != 2 {
+		t.Fatalf("saved %d writes, want 2", n)
+	}
+	s = New(db, Options{PendingSQLite: true, HoldWatchReplay: true})
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	direct := map[string]func() error{
+		"movie":  func() error { return s.ScrobbleTree(ctx, 1, movie, []core.RatingKey{movie}, false) },
+		"season": func() error { return s.ScrobbleTree(ctx, 1, season, []core.RatingKey{episode}, false) },
+		"clear":  func() error { return s.ClearWatchHistory(ctx, 1, nil) },
+		"import": func() error {
+			return s.ImportTransaction(ctx, func(*sql.Tx) (ImportBatch, error) { return ImportBatch{}, nil })
+		},
+	}
+	for name, write := range direct {
+		if err := write(); !errors.Is(err, errWatchNotDurable) {
+			t.Fatalf("%s without the journal: %v", name, err)
+		}
+	}
+	if n := scanInt(t, db, `SELECT COUNT(*) FROM state_watch`); n != 0 {
+		t.Fatalf("refused writes left %d rows", n)
+	}
+
+	// Once the journal can be read, both marks count before the unmark.
+	must(t, owner.Close())
+	s.pending.mu.Lock()
+	s.pending.journalNext = time.Time{}
+	s.pending.mu.Unlock()
+	for _, name := range []string{"movie", "season"} {
+		must(t, direct[name]())
+	}
+	for _, key := range []core.RatingKey{movie, episode} {
+		requirePlays(t, db, key, 1)
+		requireWatch(t, s, 1, key, 0, 0)
+	}
+	if n := s.PendingWatchWrites(); n != 0 {
+		t.Fatalf("%d writes still queued behind the direct ones", n)
+	}
+
+	// Nor can a write accepted before a clear come back after it.
+	tx = holdWatchWriter(t, db)
+	must(t, s.Scrobble(ctx, 1, movie))
+	must(t, tx.Rollback())
+	must(t, direct["clear"]())
+	s.StartWatchReplay()
+	waitWatchIdle(t, s)
+	requireWatch(t, s, 1, movie, 0, 0)
+	requirePlays(t, db, movie, 0)
+}
+
+// One damaged row says nothing about the others, or about whose they are.
+func TestDamagedJournalRowKeepsItsSiblings(t *testing.T) {
+	ctx, dir := t.Context(), t.TempDir()
+	good, bad := core.MovieKey(76), core.MovieKey(77)
+	db := openWatchFile(t, dir)
+	s := openWatchState(t, db, Options{})
+	tx := holdWatchWriter(t, db)
+	must(t, s.Scrobble(ctx, 1, bad))
+	must(t, s.Scrobble(ctx, 1, good))
+	closeWithHeldWriter(t, s, tx)
+	path := filepath.Join(dir, "ether.db"+store.WatchJournalSuffix)
+	raw, err := store.OpenSQLiteSidecar(path, watchJournalMaxBytes)
+	must(t, err)
+	_, err = raw.ExecContext(ctx, `UPDATE accepted SET action='not an action' WHERE rating_key=?`, int64(bad))
+	must(t, err)
+	must(t, raw.Close())
+
+	for range 2 { // the check changes nothing
+		if err := CheckWatchJournal(ctx, db); !errors.Is(err, ErrWatchWritesPending) {
+			t.Fatalf("check with a damaged row: %v", err)
+		}
+	}
+	s = openWatchState(t, db, Options{})
+	waitWatchIdle(t, s)
+	requirePlays(t, db, good, 1)
+	requirePlays(t, db, bad, 0)
+	if n := scanInt(t, s.pending.journal.db, `SELECT COUNT(*) FROM unreadable`); n != 1 {
+		t.Fatalf("kept %d damaged rows, want 1", n)
+	}
+	must(t, s.Close(ctx))
+	must(t, CheckWatchJournal(ctx, db))
+	if _, err := os.Stat(path + ".unusable"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the journal was set aside: %v", err)
+	}
+
+	// A damaged row counts as unwritten when it is the only one, too.
+	raw, err = store.OpenSQLiteSidecar(path, watchJournalMaxBytes)
+	must(t, err)
+	_, err = raw.ExecContext(ctx, `INSERT INTO accepted(seq, user_id, rating_key, action) VALUES(1, 1, ?, x'00')`, int64(bad))
+	must(t, err)
+	must(t, raw.Close())
+	if err := CheckWatchJournal(ctx, db); !errors.Is(err, ErrWatchWritesPending) {
+		t.Fatalf("check with only a damaged row: %v", err)
+	}
+
+	// A journal this build cannot read may still be this database's.
+	raw, err = store.OpenSQLiteSidecar(path, watchJournalMaxBytes)
+	must(t, err)
+	_, err = raw.ExecContext(ctx, `PRAGMA user_version=99`)
+	must(t, err)
+	must(t, raw.Close())
+	if err := CheckWatchJournal(ctx, db); !errors.Is(err, errUnusableWatchJournal) {
+		t.Fatalf("check of an unknown version: %v", err)
+	}
+}
+
+// A start whose journal cannot be opened recovers by itself: nobody may ask
+// for the title again. Recovered writes still wait for StartWatchReplay.
+func TestWatchJournalRecoversWithoutARequest(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	key := core.MovieKey(78)
+	s := openWatchState(t, db, Options{})
+	tx := holdWatchWriter(t, db)
+	must(t, s.Scrobble(t.Context(), 1, key))
+	closeWithHeldWriter(t, s, tx)
+
+	syncCommits := syncWatchCommits
+	t.Cleanup(func() { syncWatchCommits = syncCommits })
+	var calls atomic.Int32
+	syncWatchCommits = func(file string) error {
+		if calls.Add(1) == 1 {
+			return errors.New("sync failed")
+		}
+		return syncCommits(file)
+	}
+	s = New(db, Options{PendingSQLite: true, HoldWatchReplay: true})
+	t.Cleanup(func() { _ = s.Close(context.Background()) })
+	if err := s.pending.unavailable(); err == nil {
+		t.Fatal("the journal opened without its database ID being synced")
+	}
+	for deadline := time.Now().Add(time.Minute); s.PendingWatchWrites() == 0; time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the worker did not recover the journal")
+		}
+	}
+	must(t, s.pending.unavailable())
+	if _, _, ok := s.pending.next(); ok {
+		t.Fatal("a recovered write was due before the replay was started")
+	}
+	requirePlays(t, db, key, 0)
+	s.StartWatchReplay()
+	waitWatchIdle(t, s)
+	requirePlays(t, db, key, 1)
 }
 
 // A commit can succeed and still report an error, so the worker may run an

@@ -71,7 +71,7 @@ func (s *State) ScrobbleTree(ctx context.Context, user int64, key core.RatingKey
 	if key.Kind() == core.KindShow || key.Kind() == core.KindSeason || (key.Kind() != core.KindEpisode && len(leaves) > 1) {
 		return s.writePlexTree(ctx, user, keys, parentOnly, watched)
 	}
-	return s.update(ctx, user, keys, func(cur *row, now time.Time) (bool, bool, []Event) {
+	return s.updateWatchAt(ctx, user, keys, time.Time{}, func(cur *row, now time.Time) (bool, bool, []Event) {
 		k := cur.ws.Key
 		if parentOnly[k] && watched && key.Kind() != core.KindEpisode {
 			cur.ws.LastViewedAt = now
@@ -119,7 +119,7 @@ func (s *State) TouchParents(ctx context.Context, user int64, key core.RatingKey
 	if len(parents) == 0 {
 		return nil
 	}
-	return s.updateAt(ctx, user, parents, at, func(cur *row, now time.Time) (bool, bool, []Event) {
+	return s.updateWatchAt(ctx, user, parents, at, func(cur *row, now time.Time) (bool, bool, []Event) {
 		cur.ws.LastViewedAt = now
 		cur.ws.UpdatedAt = now
 		cur.watchAt = now

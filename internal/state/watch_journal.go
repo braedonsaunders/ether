@@ -123,30 +123,30 @@ func decodeWatchAction(raw []byte, seq uint64) (progressWrite, error) {
 // openWatchJournal opens the journal beside db's file and returns the
 // actions it holds, oldest first. A file that cannot be this database's
 // journal is set aside so new writes can still be saved.
-func openWatchJournal(ctx context.Context, db *sql.DB, primary string) (j *watchJournal, held []journaledWatch, setAside error, err error) {
+func openWatchJournal(ctx context.Context, db *sql.DB, primary string) (j *watchJournal, rows watchJournalRows, setAside error, err error) {
 	id, err := watchDatabaseID(ctx, db, primary)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, rows, nil, err
 	}
 	path := primary + store.WatchJournalSuffix
-	j, held, err = loadWatchJournal(ctx, path, primary, id)
-	if err == nil || !store.IsSQLiteDamaged(err) && !errors.Is(err, errForeignWatchJournal) {
-		return j, held, nil, err
+	j, rows, err = loadWatchJournal(ctx, path, primary, id, true)
+	if err == nil || !store.IsSQLiteDamaged(err) && !errors.Is(err, errForeignWatchJournal) && !errors.Is(err, errUnusableWatchJournal) {
+		return j, rows, nil, err
 	}
 	setAside = err
 	for _, suffix := range []string{"", "-wal", "-shm", "-journal"} {
 		if err := os.Rename(path+suffix, path+".unusable"+suffix); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, setAside, err
+				return nil, rows, setAside, err
 			}
 			// A sidecar from an earlier file must not join this one.
 			if err := os.Remove(path + ".unusable" + suffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return nil, nil, setAside, err
+				return nil, rows, setAside, err
 			}
 		}
 	}
-	j, held, err = loadWatchJournal(ctx, path, primary, id)
-	return j, held, setAside, err
+	j, rows, err = loadWatchJournal(ctx, path, primary, id, true)
+	return j, rows, setAside, err
 }
 
 // watchDatabaseID identifies the database whose writes a journal holds. It
@@ -172,12 +172,25 @@ func watchDatabaseID(ctx context.Context, db *sql.DB, primary string) (string, e
 	return id, syncWatchCommits(primary)
 }
 
-var errForeignWatchJournal = errors.New("state: the watch journal belongs to another database or version")
+var (
+	errForeignWatchJournal = errors.New("state: the watch journal belongs to another database")
+	// The journal may be this database's, but this build cannot read it.
+	errUnusableWatchJournal = errors.New("state: the watch journal has no owner or an unknown version")
+)
 
-func loadWatchJournal(ctx context.Context, path, primary, id string) (_ *watchJournal, held []journaledWatch, err error) {
+// watchJournalRows is what a journal holds, oldest first. unreadable counts
+// rows that are not a watch action; the others do not depend on them.
+type watchJournalRows struct {
+	held       []journaledWatch
+	unreadable int
+}
+
+// loadWatchJournal opens a journal that belongs to the database id. With
+// repair, rows it cannot read move to a table of their own.
+func loadWatchJournal(ctx context.Context, path, primary, id string, repair bool) (_ *watchJournal, out watchJournalRows, err error) {
 	db, err := store.OpenSQLiteSidecar(path, watchJournalMaxBytes)
 	if err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
 	defer func() {
 		if err != nil {
@@ -186,22 +199,25 @@ func loadWatchJournal(ctx context.Context, path, primary, id string) (_ *watchJo
 	}()
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
 	defer tx.Rollback()
 	var version int
 	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
 	switch version {
 	case watchJournalVersion:
 		var owner string
 		err := tx.QueryRowContext(ctx, `SELECT database_id FROM journal`).Scan(&owner)
-		if errors.Is(err, sql.ErrNoRows) || err == nil && owner != id {
-			return nil, nil, errForeignWatchJournal
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, out, errUnusableWatchJournal
+		}
+		if err == nil && owner != id {
+			return nil, out, errForeignWatchJournal
 		}
 		if err != nil {
-			return nil, nil, err
+			return nil, out, err
 		}
 	case 0:
 		if _, err := tx.ExecContext(ctx, `
@@ -213,41 +229,60 @@ CREATE TABLE accepted (
   action BLOB NOT NULL
 );
 PRAGMA user_version=1;`); err != nil {
-			return nil, nil, err
+			return nil, out, err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO journal(database_id) VALUES(?)`, id); err != nil {
-			return nil, nil, err
+			return nil, out, err
 		}
 	default:
-		return nil, nil, errForeignWatchJournal
+		return nil, out, errUnusableWatchJournal
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT seq, user_id, rating_key, action FROM accepted ORDER BY seq`)
 	if err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
 	defer rows.Close()
+	var unreadable []int64
 	for rows.Next() {
-		var seq, user, key int64
-		var raw []byte
+		var seq int64
+		var user, key, raw any
 		if err := rows.Scan(&seq, &user, &key, &raw); err != nil {
-			return nil, nil, err
+			return nil, out, err
 		}
-		action, err := decodeWatchAction(raw, uint64(seq))
-		if err != nil {
-			return nil, nil, fmt.Errorf("%w: %w", errForeignWatchJournal, err)
+		userID, okUser := user.(int64)
+		ratingKey, okKey := key.(int64)
+		data, okData := raw.([]byte)
+		action, err := decodeWatchAction(data, uint64(seq))
+		if err != nil || !okUser || !okKey || !okData {
+			unreadable = append(unreadable, seq)
+			continue
 		}
-		held = append(held, journaledWatch{key: progressKey{user, core.RatingKey(key)}, seq: uint64(seq), action: action})
+		out.held = append(out.held, journaledWatch{key: progressKey{userID, core.RatingKey(ratingKey)}, seq: uint64(seq), action: action})
 	}
+	out.unreadable = len(unreadable)
 	if err := rows.Err(); err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
 	if err := rows.Close(); err != nil {
-		return nil, nil, err
+		return nil, out, err
+	}
+	if repair && len(unreadable) != 0 {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS unreadable (seq INTEGER PRIMARY KEY, user_id, rating_key, action)`); err != nil {
+			return nil, out, err
+		}
+		for _, seq := range unreadable {
+			if _, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO unreadable SELECT seq, user_id, rating_key, action FROM accepted WHERE seq=?`, seq); err != nil {
+				return nil, out, err
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM accepted WHERE seq=?`, seq); err != nil {
+				return nil, out, err
+			}
+		}
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, nil, err
+		return nil, out, err
 	}
-	return &watchJournal{db: db, primary: primary}, held, nil
+	return &watchJournal{db: db, primary: primary}, out, nil
 }
 
 // write commits newly accepted actions and drops those they replace. The
@@ -314,6 +349,50 @@ func (j *watchJournal) retire(seqs []uint64) error {
 		return err
 	}
 	return j.write(nil, seqs)
+}
+
+// watchFloors is the time each item's next write must be later than: its
+// newest queued write or, once that is applied, the time stored with the
+// item. The clock alone cannot order them. It can stand still between two
+// writes or step back, also across a restart, and a write that looks older
+// than the stored one is not applied.
+func (p *pendingWrites) watchFloors(batch []*admission) (map[progressKey]time.Time, error) {
+	floors := make(map[progressKey]time.Time)
+	p.mu.Lock()
+	for _, a := range batch {
+		floors[a.key] = p.entries[a.key].progress.at
+	}
+	attribution := batch[0].write.progress.attribution
+	p.mu.Unlock()
+	if !p.durable() {
+		return floors, nil // the only connection may be the busy writer's
+	}
+	// Read after the queue: what has left it since is in the database.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ctx = attribution.WithContext(ctx)
+	tx, err := p.s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	for k, floor := range floors {
+		key := k.key
+		if p.s.resolveTitleAlias != nil && key.Allocated() {
+			if key, err = p.s.resolveTitleAlias(ctx, tx, key); err != nil {
+				return nil, err
+			}
+		}
+		var at int64
+		err := tx.QueryRowContext(ctx, `SELECT watch_at FROM state_watch WHERE user_id=? AND rating_key=?`, k.user, int64(key)).Scan(&at)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if stored := unixTime(at); stored.After(floor) {
+			floors[k] = stored
+		}
+	}
+	return floors, nil
 }
 
 // watchReceipts reads the last applied action of each viewer and title, and
@@ -391,7 +470,7 @@ func CheckWatchJournal(ctx context.Context, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	j, held, err := loadWatchJournal(ctx, path, file, id)
+	j, rows, err := loadWatchJournal(ctx, path, file, id, false)
 	if errors.Is(err, errForeignWatchJournal) {
 		return nil // never this database's to apply
 	}
@@ -402,7 +481,10 @@ func CheckWatchJournal(ctx context.Context, db *sql.DB) error {
 	if err := errors.Join(err, j.db.Close()); err != nil {
 		return err
 	}
-	for _, w := range held {
+	if rows.unreadable != 0 {
+		return fmt.Errorf("%w (%d unreadable)", ErrWatchWritesPending, rows.unreadable)
+	}
+	for _, w := range rows.held {
 		if w.seq > receipts[w.key] {
 			return ErrWatchWritesPending
 		}

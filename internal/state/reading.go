@@ -128,7 +128,7 @@ func (s *State) SetReadingProgress(ctx context.Context, userID int64, key core.R
 	if err := s.applyPendingReadingActions(ctx, userID, key); err != nil {
 		return err
 	}
-	return s.update(ctx, userID, []core.RatingKey{key}, func(cur *row, now time.Time) (bool, bool, []Event) {
+	return s.updateWatchAt(ctx, userID, []core.RatingKey{key}, time.Time{}, func(cur *row, now time.Time) (bool, bool, []Event) {
 		effectiveObserved := now
 		var clientNS int64
 		if !progress.ObservedAt.IsZero() {

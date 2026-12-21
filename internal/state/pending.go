@@ -27,8 +27,11 @@ const (
 	// action, and applied ones that are not retired yet.
 	pendingJournalRows = 4 * pendingCapacity
 
-	journalReopenDelay = 5 * time.Second
-	retireBatch        = 256
+	// The worker reopens a journal that failed to open, backing off
+	// between these.
+	journalReopenMin = time.Second
+	journalReopenMax = time.Minute
+	retireBatch      = 256
 	// Receipts make retiring late safe, so let a burst share its syncs.
 	retireLinger     = time.Second
 	retireRetryDelay = 5 * time.Second
@@ -82,11 +85,13 @@ type pendingWrites struct {
 	arriving []*admission
 
 	// file is the main database, "" when it is in memory. Its journal is
-	// opened under admit; journalErr is why there is none.
-	file        string
-	journal     *watchJournal
-	journalErr  error
-	journalNext time.Time
+	// opened under admit; journalErr is why there is none, and journalNext
+	// when to try again.
+	file         string
+	journal      *watchJournal
+	journalErr   error
+	journalNext  time.Time
+	journalFails int
 	// unsure follows a failed save, which may or may not have reached the
 	// disk. The journal is rewritten from the queue before it is used again.
 	unsure bool
@@ -97,7 +102,8 @@ type pendingWrites struct {
 	applied       []uint64
 	floor, pruned uint64
 	retiring      sync.Mutex
-	// waiting keeps recovered writes unapplied until StartWatchReplay.
+	// waiting keeps writes unapplied until StartWatchReplay, whether they
+	// are recovered at the start or by a later attempt.
 	waiting bool
 }
 
@@ -107,25 +113,43 @@ func newPendingWrites(s *State, hold bool) *pendingWrites {
 	// Recovered writes keep their revision: they are the same writes.
 	p := &pendingWrites{s: s, seq: uint64(time.Now().UnixNano()), entries: make(map[progressKey]pendingWrite),
 		retry: make(map[progressKey]applyRetry), held: make(map[uint64]bool),
-		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{})}
+		wake: make(chan struct{}, 1), stop: make(chan struct{}), done: make(chan struct{}), waiting: hold}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	p.file, p.journalErr = store.SQLiteFile(ctx, s.db)
-	if p.journalErr != nil {
-		s.log.Error("state: watch changes are refused until they can be saved", "err", p.journalErr)
-	} else if p.file != "" {
-		p.openJournal(ctx)
-	}
-	p.waiting = hold && len(p.entries) != 0
+	p.openJournal(ctx)
 	return p
+}
+
+func (p *pendingWrites) journalFailed(err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delay := min(journalReopenMin<<min(p.journalFails, 10), journalReopenMax)
+	p.journalFails++
+	p.journalErr, p.journalNext = err, time.Now().Add(delay)
+	p.s.log.Error("state: watch changes are refused until they can be saved", "retry", delay, "err", err)
 }
 
 // openJournal runs before the queue is shared, or under admit.
 func (p *pendingWrites) openJournal(ctx context.Context) {
-	journal, held, setAside, err := openWatchJournal(ctx, p.s.db, p.file)
+	file, err := store.SQLiteFile(ctx, p.s.db)
+	if err != nil {
+		p.journalFailed(err)
+		return
+	}
+	p.mu.Lock()
+	p.file, p.journalErr = file, nil
+	p.mu.Unlock()
+	if file == "" {
+		return
+	}
+	journal, rows, setAside, err := openWatchJournal(ctx, p.s.db, file)
 	if setAside != nil {
 		p.s.log.Error("state: set aside a watch journal that cannot be used; changes only it held are not applied",
-			"path", p.file+store.WatchJournalSuffix+".unusable", "err", setAside)
+			"path", file+store.WatchJournalSuffix+".unusable", "err", setAside)
+	}
+	if err == nil && rows.unreadable != 0 {
+		p.s.log.Error("state: some accepted watch changes cannot be read and are not applied",
+			"path", file+store.WatchJournalSuffix, "rows", rows.unreadable)
 	}
 	var receipts map[progressKey]uint64
 	var newest uint64
@@ -134,18 +158,17 @@ func (p *pendingWrites) openJournal(ctx context.Context) {
 			_ = journal.db.Close()
 		}
 	}
-	p.mu.Lock()
-	defer p.mu.Unlock()
 	if err != nil {
-		p.journalErr, p.journalNext = err, time.Now().Add(journalReopenDelay)
-		p.s.log.Error("state: watch changes are refused until they can be saved", "err", err)
+		p.journalFailed(err)
 		return
 	}
-	p.journal, p.journalErr = journal, nil
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.journal, p.journalErr, p.journalFails = journal, nil, 0
 	// An older receipt must never cover a new action, even after the
 	// system clock went back.
 	p.seq = max(p.seq, newest)
-	for _, w := range held {
+	for _, w := range rows.held {
 		p.seq = max(p.seq, w.seq)
 		p.held[w.seq] = w.seq <= receipts[w.key]
 		if p.held[w.seq] {
@@ -170,7 +193,11 @@ func (p *pendingWrites) openJournal(ctx context.Context) {
 
 // durable reports whether accepted writes are saved in a journal. It stays
 // true after the journal closes: what it still holds needs its receipts.
-func (p *pendingWrites) durable() bool { return p.file != "" }
+func (p *pendingWrites) durable() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.file != ""
+}
 
 // unavailable is why new writes are refused, nil when they are not.
 func (p *pendingWrites) unavailable() error {
@@ -213,8 +240,7 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 }
 
 // submit is put, and also reports the time the write was given. Arrival
-// order decides: a title's writes get increasing times even if they arrive
-// within one clock tick or the clock steps back, so none looks stale.
+// order decides: a title's writes get increasing times (see watchFloors).
 func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, error) {
 	a := &admission{key: k, write: w, done: make(chan struct{})}
 	p.mu.Lock()
@@ -231,7 +257,7 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 	p.admit.Lock()
 	p.admitArrivals() // nothing to do when the previous save included it
 	p.admit.Unlock()
-	return a.accepted, at, a.err
+	return a.accepted, a.write.progress.at, a.err
 }
 
 func (p *pendingWrites) refusalLocked(user int64) error {
@@ -254,7 +280,7 @@ func (p *pendingWrites) refusalLocked(user int64) error {
 // runs under admit. now skips the delay between attempts to reopen.
 func (p *pendingWrites) prepareJournal(now bool) error {
 	p.mu.Lock()
-	reopen := p.file != "" && p.journal == nil && !p.closed && (now || !time.Now().Before(p.journalNext))
+	reopen := p.journalErr != nil && !p.closed && (now || !time.Now().Before(p.journalNext))
 	unsure := p.unsure
 	p.mu.Unlock()
 	if reopen {
@@ -279,9 +305,15 @@ func (p *pendingWrites) admitArrivals() {
 		return
 	}
 	err := p.prepareJournal(false)
-	if !p.admitBatch(batch, err) && len(batch) > 1 && err == nil && !p.isUnsure() {
+	var floors map[progressKey]time.Time
+	if err == nil && p.unavailable() == nil {
+		if floors, err = p.watchFloors(batch); err != nil {
+			err = fmt.Errorf("reading the stored watch times: %w", err)
+		}
+	}
+	if !p.admitBatch(batch, floors, err) && len(batch) > 1 && err == nil && !p.isUnsure() {
 		for _, a := range batch {
-			p.admitBatch([]*admission{a}, p.prepareJournal(false))
+			p.admitBatch([]*admission{a}, floors, p.prepareJournal(false))
 		}
 	}
 	p.mu.Lock()
@@ -302,7 +334,7 @@ func (p *pendingWrites) isUnsure() bool {
 // admitBatch merges writes in order, saves what they changed in one commit,
 // and only then makes them visible and accepted. It reports false when the
 // save failed. unusable is why the journal cannot be written at all.
-func (p *pendingWrites) admitBatch(batch []*admission, unusable error) bool {
+func (p *pendingWrites) admitBatch(batch []*admission, floors map[progressKey]time.Time, unusable error) bool {
 	err := unusable
 	p.mu.Lock()
 	before := p.seq
@@ -323,6 +355,13 @@ func (p *pendingWrites) admitBatch(batch []*admission, unusable error) bool {
 			p.s.log.Warn("state: pending watch writes full", "capacity", pendingCapacity)
 			a.err = errors.New("state: pending watch writes full")
 			continue
+		}
+		floor := floors[a.key]
+		if ok && old.progress.at.After(floor) {
+			floor = old.progress.at
+		}
+		if !floor.IsZero() && !a.write.progress.at.After(floor) {
+			a.write.progress.at = floor.Add(time.Nanosecond)
 		}
 		w := a.write
 		w.progress.kind = w.kind
@@ -455,18 +494,27 @@ func retainActions(w *progressWrite, keep func(*progressWrite) bool) *progressWr
 	return before
 }
 
+// readable reports an error while the journal cannot be read.
+func (p *pendingWrites) readable() error {
+	if p.unavailable() == nil {
+		return nil
+	}
+	p.admit.Lock()
+	err := p.prepareJournal(false)
+	p.admit.Unlock()
+	if err = errors.Join(err, p.unavailable()); err != nil {
+		return fmt.Errorf("%w: %w", errWatchNotDurable, err)
+	}
+	return nil
+}
+
 // settle waits for writes to these items that have arrived but are still
 // being saved. They are older than the caller's own write, so it must find
 // them in the queue. A journal that cannot be read may hold more of them, so
 // the caller's write is refused too: it would make them look stale.
 func (p *pendingWrites) settle(ctx context.Context, user int64, keys []core.RatingKey) error {
-	if p.unavailable() != nil {
-		p.admit.Lock()
-		err := p.prepareJournal(false)
-		p.admit.Unlock()
-		if err = errors.Join(err, p.unavailable()); err != nil {
-			return fmt.Errorf("%w: %w", errWatchNotDurable, err)
-		}
+	if err := p.readable(); err != nil {
+		return err
 	}
 	var wait []*admission
 	p.mu.Lock()
@@ -608,6 +656,24 @@ func (p *pendingWrites) userKeys(user int64) []core.RatingKey {
 	return keys
 }
 
+// userQueue lists a viewer's items with queued or arriving writes.
+func (p *pendingWrites) userQueue(user int64) []core.RatingKey {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	keys := make(map[core.RatingKey]struct{})
+	for k := range p.entries {
+		if k.user == user {
+			keys[k.key] = struct{}{}
+		}
+	}
+	for _, a := range p.arriving {
+		if a.key.user == user {
+			keys[a.key.key] = struct{}{}
+		}
+	}
+	return slices.Collect(maps.Keys(keys))
+}
+
 // next is the oldest entry that is due.
 func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 	p.mu.Lock()
@@ -625,6 +691,17 @@ func (p *pendingWrites) next() (progressKey, pendingWrite, bool) {
 		}
 	}
 	return key, w, found
+}
+
+// reopenWait is how long until the journal should be opened again, 0 when
+// it is open.
+func (p *pendingWrites) reopenWait() time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.journalErr == nil {
+		return 0
+	}
+	return max(time.Until(p.journalNext), time.Millisecond)
 }
 
 // retryWait is how long until a failed entry is due again, 0 for none.
@@ -759,6 +836,10 @@ func (p *pendingWrites) run() {
 					lingering = false
 				}
 			}
+			reopen := p.reopenWait()
+			if reopen != 0 && (wait == 0 || reopen < wait) {
+				wait, lingering = reopen, false
+			}
 			var due <-chan time.Time
 			var timer *time.Timer
 			if wait > 0 {
@@ -781,6 +862,13 @@ func (p *pendingWrites) run() {
 			}
 			if lingering {
 				retire()
+			}
+			if reopen != 0 {
+				// Accepted writes may be waiting in it, with no request to
+				// ask for them.
+				p.admit.Lock()
+				_ = p.prepareJournal(false)
+				p.admit.Unlock()
 			}
 			continue
 		}

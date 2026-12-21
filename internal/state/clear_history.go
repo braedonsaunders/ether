@@ -11,7 +11,21 @@ func (s *State) ClearWatchHistory(ctx context.Context, id int64, clearRelated fu
 	if err := s.lockWrites(ctx); err != nil {
 		return err
 	}
-	defer s.unlockWrites()
+	var preceding []Event
+	defer func() {
+		s.unlockWrites()
+		s.publishWatchEvents(ctx, preceding, false)
+	}()
+	if s.pending != nil {
+		// Writes accepted before the clear must not reappear after it.
+		if err := s.pending.readable(); err != nil {
+			return err
+		}
+		var err error
+		if preceding, _, err = s.foldPendingWatchLocked(ctx, id, s.pending.userQueue(id)); err != nil {
+			return err
+		}
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
