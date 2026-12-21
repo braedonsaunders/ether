@@ -132,7 +132,9 @@ func (s *Service) WithVersionEpisodeIdentityPage(ctx context.Context, viewer *co
 		names = appendIdentityNames(names, episodeIdentityNames(t, req, item.streaming))
 		if plex {
 			members := s.releaseSetMembersForPage(ctx, t.Key)
-			if len(members) == 0 {
+			// The local Auto can rank native files before the first search
+			// completes or publishes a positional release set.
+			if len(members) == 0 && len(item.local) == 0 {
 				entry, found := s.searchEntry(searchCacheKey(req))
 				if !found || !entry.completeForVersionSlots() {
 					continue

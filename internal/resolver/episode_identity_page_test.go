@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/catalog"
@@ -76,6 +77,88 @@ func TestVersionEpisodeIdentityPageUsesBoundedReleaseSetAndIdentityReads(t *test
 	if got := stats.Queries(); got != 7 {
 		t.Fatalf("24 cards used %d statements, want one release-set read plus six identity reads", got)
 	}
+}
+
+func TestPlexVersionEpisodeIdentityPageBatchesLocalAutoBeforeSearch(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	c, err := catalog.New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const showID = 4050
+	const showName = "Native Mystery"
+	showKey := core.ShowKey(showID)
+	if err := c.UpsertTitle(ctx, core.Title{Key: showKey, Type: core.TypeShow, Title: showName}, true); err != nil {
+		t.Fatal(err)
+	}
+	idx := &identityPageLocalIndexer{files: make(map[int]core.Release)}
+	var titles []core.Title
+	for episode := 1; episode <= 24; episode++ {
+		title := core.Title{Key: core.EpisodeKey(showID, 1, episode), ShowKey: showKey, Type: core.TypeEpisode,
+			Season: 1, Episode: episode, ShowTitle: showName, Title: fmt.Sprintf("Episode %d", episode)}
+		if err := c.UpsertTitle(ctx, title, true); err != nil {
+			t.Fatal(err)
+		}
+		titles = append(titles, title)
+		id := fmt.Sprintf("local-file:%d", episode)
+		file := withParsed(rel(id, fmt.Sprintf("Native.Mystery.S01E%02d.1080p.WEB-DL.AAC2.0.H264-GRP.mkv", episode), 800))
+		file.Protocol = "direct"
+		idx.files[episode] = file
+	}
+	cfg := testCfg()
+	cfg.Resolver.OneVersionPerResolution = false
+	s := New(idx, nil, db, cfg, Options{EpisodeIdentity: c.EpisodeIdentity})
+	defer s.Close()
+
+	readCtx, stats := store.WithQueryStats(ctx)
+	page := s.WithVersionEpisodeIdentityPage(readCtx, nil, titles, true, nil, c)
+	caps := webCaps()
+	caps.Protocol = "plex"
+	for i := range titles {
+		title := &titles[i]
+		req := core.ResolveRequest{Title: title, Client: caps}
+		got, err := s.VersionSlots(page, req, core.MaxVariants, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) == 0 || !got[0].Auto || got[0].Release.ID != idx.files[title.Episode].ID {
+			t.Fatalf("%s local Auto missing from list: %+v", title.Key, got)
+		}
+		want, err := s.VersionSlots(ctx, req, core.MaxVariants, false)
+		if err != nil || !reflect.DeepEqual(got, want) {
+			t.Fatalf("%s page versions = %+v, scalar versions = %+v, err = %v", title.Key, got, want, err)
+		}
+	}
+	var namesakes, storedTitles int64
+	for _, stmt := range stats.Statements() {
+		sql := strings.ToUpper(stmt.SQL)
+		if strings.Contains(sql, "WITH MATCHES AS") {
+			namesakes += stmt.Count
+		}
+		if strings.Contains(sql, "WITH EPISODES AS") {
+			storedTitles += stmt.Count
+		}
+	}
+	if namesakes != 1 || storedTitles != 1 {
+		t.Fatalf("24 native episodes used %d namesake statements and %d stored subtitle statements, want one each", namesakes, storedTitles)
+	}
+}
+
+type identityPageLocalIndexer struct {
+	nativeLocalTestIndexer
+	files map[int]core.Release
+}
+
+func (i *identityPageLocalIndexer) NativeLocalFileReleases(_ context.Context, req core.SearchRequest) []core.Release {
+	if file, ok := i.files[req.Episode]; ok {
+		return []core.Release{file}
+	}
+	return nil
 }
 
 func TestReleaseSetPagePreservesCapAndRejectsInvalidatedSnapshots(t *testing.T) {
