@@ -12,7 +12,7 @@ import (
 // that a hash missing from held is on no account. That needs every active
 // account to prove absence by its own provider's authority
 // (Observation.CanProveAbsence: a complete, current, error-free walk of a
-// listing that can prove it, with no incomplete HTTP success), so one
+// listing that can prove it, with only whole answers), so one
 // account without a listing, with a presence-only or rolling listing, or
 // read only in part leaves every miss unproven; so does an enabled account
 // that did not start and is not read at all. Presence is always shown.

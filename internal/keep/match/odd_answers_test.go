@@ -127,7 +127,7 @@ func TestRefusedLinkIsAskedForOnce(t *testing.T) {
 			if adds != 1 || asked != 1 || len(rows) != 1 || r.Settle.Receipt.ItemID != "77" || r.Settle.Receipt.Outcome != keep.ReceiptUncertain {
 				t.Fatalf("%d adds, %d link requests, %d rows, receipt %+v, %v", adds, asked, len(rows), r.Settle.Receipt, r.Err)
 			}
-			src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccounts, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
+			src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
 			for range 3 {
 				now = now.Add(time.Hour)
 				rows = must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
