@@ -543,6 +543,12 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		// cannot draw: every live card was blank. Rasterize it for Silo.
 		format = "png"
 	}
+	// Silo crops every live card to a poster or a backdrop. Its cards ask
+	// for the logo centred on a plate of that shape (channelTile).
+	tile := ""
+	if s.surface == "silo" && channel != "" && validChannelTile(r.URL.Query().Get("tile")) {
+		tile = r.URL.Query().Get("tile")
+	}
 	blur := r.URL.Query().Get("blur") == "1"
 	if s.artwork != nil {
 		if height < 0 || height > 4000 {
@@ -567,7 +573,7 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix)
 	var etag string
 	if immutable {
-		etag = imageETag(img, width, height, format+strconv.Itoa(quality), blur)
+		etag = imageETag(img, width, height, format+strconv.Itoa(quality)+tile, blur)
 		if etag != "" {
 			w.Header().Set("Cache-Control", kitimages.Immutable)
 			if kitimages.NotModified(w, r, etag) {
@@ -621,6 +627,12 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 		}
 		http.Error(w, "image unavailable", 502)
 		return
+	}
+	if tile != "" {
+		// A logo that does not decode is served as it is.
+		if tiled, tiledType, tileErr := channelTile(data, tile); tileErr == nil {
+			data, contentType = tiled, tiledType
+		}
 	}
 	// A portrait or viewer-avatar fetch may cross I/O after its first
 	// authorization. Check current membership and fresh policy again before
