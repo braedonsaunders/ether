@@ -1,28 +1,30 @@
 import type { ReactNode } from "react";
 import { t } from "../i18n";
-import { openTitleInWebPlayer } from "../lib/webPlayer";
 
 /** A title name that opens the title in the console's chosen web player (Vela or Jellyfin web).
- *  Without a rating key it is plain text. It never opens the row it sits in. */
+ *  It never opens the row it sits in. */
 export function TitleLink({
-  ratingKey,
+  onOpen,
+  disabled,
   className,
   children,
 }: {
-  ratingKey?: number | null;
+  onOpen?: () => void;
+  disabled: boolean;
   className?: string;
   children: ReactNode;
 }) {
-  if (!ratingKey || ratingKey <= 0) return <span className={className}>{children}</span>;
+  if (!onOpen) return <span className={className}>{children}</span>;
   return (
     <button
       type="button"
       data-title-link
       title={t("Open the web player")}
+      disabled={disabled}
       className={`${className ?? ""} cursor-pointer text-left hover:underline focus-visible:underline focus-visible:outline-none`}
       onClick={(e) => {
         e.stopPropagation();
-        void openTitleInWebPlayer(ratingKey);
+        onOpen();
       }}
     >
       {children}
@@ -30,25 +32,28 @@ export function TitleLink({
   );
 }
 
-/** A poster that opens its title in the console's chosen web player; plain without a key. */
+/** A poster that opens its title in the console's chosen web player. */
 export function PosterLink({
-  ratingKey,
+  onOpen,
+  disabled,
   children,
 }: {
-  ratingKey?: number | null;
+  onOpen?: () => void;
+  disabled: boolean;
   children: ReactNode;
 }) {
-  if (!ratingKey || ratingKey <= 0) return <>{children}</>;
+  if (!onOpen) return <>{children}</>;
   return (
     <button
       type="button"
       data-title-link
       title={t("Open the web player")}
       aria-label={t("Open the web player")}
+      disabled={disabled}
       className="shrink-0 cursor-pointer rounded-md transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/50"
       onClick={(e) => {
         e.stopPropagation();
-        void openTitleInWebPlayer(ratingKey);
+        onOpen();
       }}
     >
       {children}

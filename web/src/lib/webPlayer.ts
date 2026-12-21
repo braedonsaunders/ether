@@ -1,7 +1,8 @@
-import { apiFetch } from "./api";
+import { apiFetch, WEB_PLAYER_CHANGED } from "./api";
 
 export type WebPlayerID = "vela" | "jellyfin";
-type Players = { available: boolean; players: { id: WebPlayerID; url: string }[] };
+export type WebPlayer = { id: WebPlayerID; url: string };
+export type WebPlayers = { available: boolean; players: WebPlayer[] };
 
 export const webPlayerPreferenceKey = "ether.web-player";
 
@@ -15,41 +16,40 @@ export function preferredWebPlayer(): WebPlayerID {
 }
 
 /** The 32-hex item id Vela and Jellyfin use for a rating key (kind Item = 1, then the key). */
-export function itemGUID(ratingKey: number | string): string | undefined {
-  try {
-    const key = BigInt(ratingKey);
-    if (key <= 0n || key >= 1n << 63n) return undefined;
-    return "0000000000000001" + key.toString(16).padStart(16, "0");
-  } catch {
-    return undefined;
-  }
+export function itemGUID(ratingKey: string): string | undefined {
+  if (!/^[1-9]\d{0,18}$/.test(ratingKey)) return undefined;
+  const key = BigInt(ratingKey);
+  if (key >= 1n << 63n) return undefined;
+  return "0000000000000001" + key.toString(16).padStart(16, "0");
 }
 
-/** Opens a title in the preferred web player, signed in with a one-time web code. A player
- *  that is not set up falls back to the other one. Returns false when nothing could open. */
-export async function openTitleInWebPlayer(ratingKey: number | string): Promise<boolean> {
-  const item = itemGUID(ratingKey);
-  if (!item) return false;
-  const tab = window.open("about:blank", "_blank");
-  if (!tab) return false;
-  tab.opener = null;
+/** Opens a player with a one-time web code and an optional title. */
+export async function openWebPlayer(id: WebPlayerID, item?: string): Promise<boolean> {
+  let tab: Window | null = null;
   try {
-    const list = await apiFetch<Players>("/web-player");
-    const offered = list.available ? list.players : [];
-    const id = offered.find((p) => p.id === preferredWebPlayer())?.id ?? offered[0]?.id;
-    if (!id) throw new Error("No web player");
-    const result = await apiFetch<Players>(`/web-player?app=${id}`, { method: "POST", body: "{}" });
+    tab = window.open("about:blank", "_blank");
+    if (!tab) return false;
+    tab.opener = null;
+    const result = await apiFetch<WebPlayers>(`/web-player?app=${id}`, {
+      method: "POST",
+      body: "{}",
+    });
     const player = result.players.find((candidate) => candidate.id === id);
-    if (!player) throw new Error("Player unavailable");
+    if (!result.available || typeof player?.url !== "string" || !player.url.trim()) {
+      if (result.available === false) window.dispatchEvent(new Event(WEB_PLAYER_CHANGED));
+      throw new Error("Player unavailable");
+    }
     const target = new URL(player.url, window.location.href);
+    if (!["http:", "https:"].includes(target.protocol) || target.username || target.password)
+      throw new Error("Invalid player address");
     const args = new URLSearchParams(target.hash.slice(1));
     args.set("console", window.location.origin + "/ether/");
-    args.set("item", item);
+    if (item) args.set("item", item);
     target.hash = args.toString();
     tab.location.replace(target.href);
     return true;
   } catch {
-    tab.close();
+    tab?.close();
     return false;
   }
 }

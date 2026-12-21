@@ -1007,8 +1007,8 @@ export const api = {
         { signal },
       )
     ).results ?? [],
-  title: (key: string) =>
-    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST" }),
+  title: (key: string, signal?: AbortSignal) =>
+    apiFetch<TitleDetail>(`/catalog/title/${encodeURIComponent(key)}`, { method: "POST", signal }),
   titleLibrary: (key: string, signal?: AbortSignal) =>
     apiFetch<TitleLibraryStatus>(`/catalog/title/${encodeURIComponent(key)}/library`, { signal }),
   includeTitle: (key: string) =>

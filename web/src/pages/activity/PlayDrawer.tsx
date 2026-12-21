@@ -9,7 +9,7 @@ import {
   Info,
   XCircle,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { ActionMenu } from "../../components/ActionMenu";
 import { Artwork } from "../../components/Artwork";
@@ -21,7 +21,7 @@ import { Kpi } from "../../components/Kpi";
 import { SubtabNav } from "../../components/layout";
 import { LiveChannelArtwork, SessionArtwork } from "../../components/SessionArtwork";
 import { getLocale, t, tn } from "../../i18n";
-import { apiFetch } from "../../lib/api";
+import { api, apiFetch } from "../../lib/api";
 import {
   fixed,
   formatBitrate,
@@ -39,10 +39,10 @@ import {
 import { useAsync, useInterval } from "../../lib/hooks";
 import { qualityFallback } from "../../lib/quality-fallback";
 import { releaseReasonLabel } from "../../lib/releases";
-import { useTitle } from "../../lib/titles";
 import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
-import { openTitleInWebPlayer } from "../../lib/webPlayer";
+import { itemGUID, openWebPlayer, preferredWebPlayer } from "../../lib/webPlayer";
 import { PosterLink, TitleLink } from "../../components/TitleLink";
+import { useAvailableWebPlayers } from "../../components/WatchButton";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
 import { decisionReasonLabel, mp4InterleaveRemuxLabel, networkReasonLabel } from "./types";
@@ -523,6 +523,10 @@ export function PlayDrawer({
   const [messageOpen, setMessageOpen] = useState(false);
   const [tab, setTab] = useState<PlayDrawerTab>("overview");
   const [showAll, setShowAll] = useState(false);
+  const [openingPlayer, setOpeningPlayer] = useState(false);
+  const [playerFailure, setPlayerFailure] = useState<{ playId: string; item: string } | null>(null);
+  const launchInFlight = useRef(false);
+  const players = useAvailableWebPlayers();
   useEffect(() => {
     setTab("overview");
     setShowAll(false);
@@ -561,24 +565,53 @@ export function PlayDrawer({
       : failureRaw;
   const failureCause = hasFailure ? failedReason(reason, p?.attemptOutcome) : "";
   const live = id && session ? session : null;
-  const isLivePlay = Boolean(live?.isLive || p?.channelId || p?.channelName);
+  const isLivePlay = Boolean(
+    live?.isLive ||
+    live?.channelId ||
+    live?.channelName ||
+    live?.channelNumber ||
+    p?.channelId ||
+    p?.channelName ||
+    p?.channelNumber,
+  );
   const ratingKey = live?.ratingKey || p?.ratingKey;
   const titleKey =
-    !isLivePlay && ratingKey && ratingKey > 0
+    !isLivePlay && ratingKey && Number.isSafeInteger(ratingKey) && ratingKey > 0
       ? String(ratingKey)
       : !isLivePlay && live?.key && live.key !== "0"
         ? live.key
         : undefined;
-  const media = useTitle(id ? titleKey : undefined);
+  // Resolve again for each play. Shared artwork can outlive a deleted title.
+  const title = useAsync(
+    (signal) => (id && titleKey ? api.title(titleKey, signal) : Promise.resolve(null)),
+    [],
+    id && titleKey ? JSON.stringify([id, titleKey]) : undefined,
+  );
+  const media =
+    !title.loading && !title.error && title.data && title.data.key === titleKey ? title.data : null;
   const availabilityHref =
     showReleaseAvailability &&
     media &&
-    media.key === titleKey &&
     !media.contentKind &&
     (media.type === "movie" || media.type === "show" || media.type === "episode")
       ? releaseTitleHref(media.key)
       : null;
-  const openableKey = !isLivePlay && ratingKey && ratingKey > 0 ? ratingKey : undefined;
+  const item = !isLivePlay && media ? itemGUID(media.key) : undefined;
+  async function launchPlayer() {
+    if (!id || !item || !players?.length || launchInFlight.current) return;
+    const player = players.find((option) => option.id === preferredWebPlayer()) ?? players[0]!;
+    launchInFlight.current = true;
+    setOpeningPlayer(true);
+    setPlayerFailure(null);
+    try {
+      if (!(await openWebPlayer(player.id, item))) setPlayerFailure({ playId: id, item });
+    } finally {
+      launchInFlight.current = false;
+      setOpeningPlayer(false);
+    }
+  }
+  const onOpenPlayer = item && players?.length ? () => void launchPlayer() : undefined;
+  const playerFailed = playerFailure?.playId === id && playerFailure.item === item;
   const releaseId = live?.releaseId || p?.releaseId;
   const canBlockRelease = useCanBlockRelease();
 
@@ -674,7 +707,13 @@ export function PlayDrawer({
       onClose={onClose}
       size="md"
       title={
-        openableKey ? <TitleLink ratingKey={openableKey}>{displayTitle}</TitleLink> : displayTitle
+        onOpenPlayer ? (
+          <TitleLink onOpen={onOpenPlayer} disabled={openingPlayer}>
+            {displayTitle}
+          </TitleLink>
+        ) : (
+          displayTitle
+        )
       }
       documentTitle={displayTitle}
       description={
@@ -690,8 +729,17 @@ export function PlayDrawer({
         )
       }
       footer={
-        hasTimelineActions || canReportRelease || canMessagePlayer || openableKey ? (
+        hasTimelineActions ||
+        canReportRelease ||
+        canMessagePlayer ||
+        onOpenPlayer ||
+        playerFailed ? (
           <div className="flex w-full flex-wrap items-center justify-end gap-3">
+            {playerFailed ? (
+              <p role="alert" className="w-full text-right text-sm text-danger">
+                {t("Could not open the web player. Try again.")}
+              </p>
+            ) : null}
             {hasTimelineActions && tl ? (
               <>
                 {tl.entries.some(
@@ -725,8 +773,8 @@ export function PlayDrawer({
                 releaseName={live?.release || p?.releaseName}
               />
             ) : null}
-            {openableKey ? (
-              <Button variant="outline" onClick={() => void openTitleInWebPlayer(openableKey)}>
+            {onOpenPlayer ? (
+              <Button variant="outline" onClick={onOpenPlayer} disabled={openingPlayer}>
                 {t("Open the web player")}
               </Button>
             ) : null}
@@ -781,7 +829,7 @@ export function PlayDrawer({
       ) : (
         <div className="space-y-5">
           <div className="flex items-center gap-3">
-            <PosterLink ratingKey={openableKey}>
+            <PosterLink onOpen={onOpenPlayer} disabled={openingPlayer}>
               {live ? (
                 <SessionArtwork
                   s={live}
@@ -853,8 +901,10 @@ export function PlayDrawer({
               />
               {subtitle ? (
                 <p className="truncate text-xs text-fg-muted">
-                  {openableKey ? (
-                    <TitleLink ratingKey={openableKey}>{subtitle}</TitleLink>
+                  {onOpenPlayer ? (
+                    <TitleLink onOpen={onOpenPlayer} disabled={openingPlayer}>
+                      {subtitle}
+                    </TitleLink>
                   ) : (
                     subtitle
                   )}
