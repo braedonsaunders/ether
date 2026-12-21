@@ -16,6 +16,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A detail view may label already configured choices, but must not run release
@@ -472,11 +473,12 @@ func (s *Service) detailVariantRead(requestCtx context.Context, req core.Resolve
 	}
 	// Only the caller that started this refresh owns its completion.
 	// The menu still builds under the resolver's lifetime after a disconnect.
+	attribution := store.CaptureQueryAttribution(requestCtx)
 	finish := perftrace.BeginBackgroundWork(requestCtx)
 	go func() {
 		defer s.bgWG.Done()
 		defer finish()
-		ctx, cancel := context.WithTimeout(s.bgCtx, 5*time.Second)
+		ctx, cancel := context.WithTimeout(attribution.WithContext(s.bgCtx), 5*time.Second)
 		defer cancel()
 		versions, err := s.versionSlots(ctx, owned, limit, true)
 		s.bgMu.Lock()

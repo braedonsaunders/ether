@@ -442,14 +442,14 @@ func (i *detailReadIndexer) NativeLocalFileReleases(ctx context.Context, _ core.
 func TestDetailVariantRefreshSignalsCompletion(t *testing.T) {
 	for _, protocol := range []core.Protocol{"vela", "plex"} {
 		t.Run(string(protocol), func(t *testing.T) {
-			started := make(chan struct{}, 1)
+			started := make(chan context.Context, 1)
 			release := make(chan struct{})
 			block := func(ctx context.Context) {
 				if core.LocalResponse(ctx) {
 					return
 				}
 				select {
-				case started <- struct{}{}:
+				case started <- ctx:
 				default:
 				}
 				select {
@@ -469,7 +469,8 @@ func TestDetailVariantRefreshSignalsCompletion(t *testing.T) {
 			svc := New(indexer, fakeHealth{}, nil, testCfg(), opts)
 			defer svc.Close()
 			var work lifecycle.Activity
-			ctx, cancel := context.WithTimeout(perftrace.WithBackgroundWork(core.WithLocalResponse(t.Context()), &work), 5*time.Second)
+			initiator, stats := store.WithQueryStats(perftrace.WithOrigin(t.Context(), "menu initiator"))
+			ctx, cancel := context.WithCancel(perftrace.WithBackgroundWork(core.WithLocalResponse(initiator), &work))
 			defer cancel()
 			req := core.ResolveRequest{Title: matrixTitle(), Client: appleTVCaps()}
 			req.Client.Protocol = protocol
@@ -478,13 +479,24 @@ func TestDetailVariantRefreshSignalsCompletion(t *testing.T) {
 			}
 			cancel()
 			select {
-			case <-started:
+			case worker := <-started:
+				if got := perftrace.Origin(worker); got != "menu initiator" || store.QueryStatsFrom(worker) != stats || worker.Err() != nil {
+					t.Fatalf("worker origin=%q, initiating recorder=%t, err=%v", got, store.QueryStatsFrom(worker) == stats, worker.Err())
+				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("version refresh did not reach the background read")
 			}
 			idle := work.Idle()
 			if idle == nil {
 				t.Fatal("blocked version refresh reported idle")
+			}
+			var shared lifecycle.Activity
+			other := perftrace.WithBackgroundWork(core.WithLocalResponse(t.Context()), &shared)
+			if _, err := svc.VersionSlots(other, req, core.MaxVariants, true); err != nil {
+				t.Fatal(err)
+			}
+			if got := shared.Busy(); got != 0 {
+				t.Fatalf("shared version menu registered %d jobs for its reader", got)
 			}
 			close(release)
 			select {
