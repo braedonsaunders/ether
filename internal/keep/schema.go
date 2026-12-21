@@ -240,4 +240,22 @@ CREATE TABLE keep_account_freezes(
  frozen_at INTEGER NOT NULL
 );
 `)
+	store.Register("keep", 13, `
+ALTER TABLE keep_jobs ADD COLUMN wait_account_fp TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_jobs ADD COLUMN flag_at BIGINT;
+ALTER TABLE keep_jobs ADD COLUMN selection_stop TEXT NOT NULL DEFAULT '';
+`)
+	store.Register("keep", 14, `
+CREATE INDEX keep_jobs_flag ON keep_jobs(flag_at,id) WHERE flag_at IS NOT NULL AND status='waiting' AND outcome='waiting';
+`)
+	store.Register("keep", 15, `
+ALTER TABLE keep_bindings ADD COLUMN release_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE keep_bindings ADD COLUMN payload_crc BIGINT;
+`)
+	store.Register("keep", 16, `
+ALTER TABLE keep_jobs ADD COLUMN wait_provider_id TEXT NOT NULL DEFAULT '';
+`)
+	store.Register("keep", 17, `
+CREATE INDEX keep_jobs_wait_account ON keep_jobs(wait_provider_id,wait_account_fp) WHERE wait_account_fp<>'' AND status='waiting';
+`)
 }

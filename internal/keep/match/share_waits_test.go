@@ -145,7 +145,7 @@ func TestShareWaitsCount(t *testing.T) {
 				s.Vault = missingPayload{s.Vault}
 			}
 			if tc.reread {
-				s.Vault = readbackMissing{s.Vault}
+				s.Vault = readbackMissing{s.Vault.(vault.ReplicaStore)}
 			}
 			if tc.details {
 				items := map[string][]debrid.KeepItem{}
@@ -205,11 +205,8 @@ func TestCappedDecisionNotShared(t *testing.T) {
 
 // readbackMissing serves the vault inside the match and loses the copy
 // when the decision is read back for publication.
-type readbackMissing struct{ vault.Store }
+type readbackMissing struct{ vault.ReplicaStore }
 
-func (v readbackMissing) Get(ctx context.Context, k vault.Key) (*vault.Record, error) {
-	if core.SearchCoverageFrom(ctx) == nil {
-		return nil, vault.ErrPayloadMissing
-	}
-	return v.Store.Get(ctx, k)
+func (readbackMissing) ReadFrame(context.Context, vault.Key) ([]byte, error) {
+	return nil, vault.ErrPayloadMissing
 }

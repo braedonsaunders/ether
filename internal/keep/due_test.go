@@ -632,6 +632,10 @@ func testDuePlans(t *testing.T, backlog bool) {
 	plans := []planRow{
 		{"due page, first", "keep_jobs_due_at", dueFirstSQL + limit(64), []any{1 << 40}},
 		{"due jobs", "keep_jobs_due_at", dueJobsSQL + limit(64), nil},
+		{"wait providers", "keep_jobs_wait_account", nextWaitingProvider, []any{""}},
+		{"reset account", "keep_jobs_wait_account", resetWaitsSQL, []any{nowMS, "p", "user"}},
+		{"earliest flag", "keep_jobs_flag", earliestFlagSQL, nil},
+		{"due flags", "keep_jobs_flag", dueFlagsSQL, []any{nowMS}},
 		{"earliest due", "keep_jobs_due_at", earliestDueSQL, nil},
 		{"earliest due after", "keep_jobs_due_at", nextDueSQL("CAST(? AS BIGINT)"), []any{nowMS}},
 		{"earliest lease", "keep_jobs_lease", earliestLeaseSQL, nil},

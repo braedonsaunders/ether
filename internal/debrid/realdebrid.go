@@ -910,7 +910,11 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	switch info.Status {
 	case "waiting_files_selection":
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
-			if !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
+			if keepUndecided(ctx, err) {
+				return nil, err
+			}
+			keepSelectionStopped(ctx, id, errKeepNoSelection)
+			if !acquireCancelled(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}
 			return nil, err
@@ -931,6 +935,7 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
+			keepSelectionStopped(ctx, id, err)
 			if !errors.Is(err, ErrBlockedFile) && !acquireCancelled(ctx, err) && !keepUndecided(ctx, err) {
 				cleanup(reasonFailedTrial)
 			}

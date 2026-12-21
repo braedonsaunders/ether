@@ -675,7 +675,7 @@ func TestObservationAccountShare(t *testing.T) {
 				case "unpark", "seed":
 					if tc.name == "unpark" {
 						must(db.ExecContext(ctx, "UPDATE keep_routes SET next_due=-1"))
-						check(t, s.PrepareAccountReads(ctx))
+						check(t, s.PrepareAccountReads(ctx, nil))
 					} else {
 						must(db.ExecContext(ctx, "UPDATE keep_routes SET next_due=0"))
 					}
@@ -765,7 +765,7 @@ func TestObservationAccountRecovery(t *testing.T) {
 			if swapBack {
 				swapAway := func() {
 					check(t, s.RememberAccount(ctx, "p", "other", "b", func() bool { return true }))
-					check(t, s.PrepareAccountReads(ctx))
+					check(t, s.PrepareAccountReads(ctx, nil))
 					for _, h := range holds {
 						check(t, s.SeedAccountRead(ctx, h.ID))
 					}

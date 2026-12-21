@@ -55,6 +55,41 @@ const (
 	ParkPermanent = "permanent"
 )
 
+// SetAccountWait starts a single deadline per uninterrupted account wait.
+// Retrying after the release ages out of the recent window never moves it.
+func (j *Job) SetAccountWait(provider, fp string, now, released time.Time) {
+	if fp == "" || j.Status != JobParked || j.Outcome != JobWaiting {
+		j.WaitProviderID, j.WaitAccountFP, j.FlagAt = "", "", time.Time{}
+		return
+	}
+	j.WaitProviderID = provider
+	if j.WaitAccountFP != fp || j.FlagAt.IsZero() {
+		delay := 24 * time.Hour
+		if age := now.Sub(released); !released.IsZero() && age >= 0 && age <= 14*24*time.Hour {
+			delay = 6 * time.Hour
+		}
+		j.WaitAccountFP, j.FlagAt = fp, now.Add(delay)
+	}
+	if !now.Before(j.FlagAt) {
+		j.Outcome = JobWaitedTooLong
+	}
+}
+
+// SetSelectionStop records a safe selection verdict from the original
+// job or reconciliation, without displacing an exact pick's reason.
+func (j *Job) SetSelectionStop(reason string) {
+	j.SelectionStop = reason
+	if reason != "" {
+		j.Status, j.Outcome = JobParked, JobSelectionStopped
+		if j.Park == "" {
+			j.Park = ParkEvidence
+		}
+		j.RetryAt, j.WaitingSince, j.WaitUntil = time.Time{}, time.Time{}, Passive
+	} else if j.Outcome == JobSelectionStopped {
+		j.Outcome = JobWaiting
+	}
+}
+
 // dueAt is when the runner may next claim j, in database milliseconds, or
 // nil when only a change can make it runnable. It is the column due_at and
 // matches the claim rule: both the retry and the wait deadline must pass.
@@ -80,19 +115,20 @@ func (j Job) active() bool {
 	return j.Status == JobQueued || j.Status == JobRunning || j.Status == JobParked
 }
 
-const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at`
+const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var j Job
-	var until, since, created, updated, retry, lease int64
+	var until, since, created, updated, retry, lease, flag int64
 	var attempts string
-	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated)
+	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated, &j.WaitProviderID, &j.WaitAccountFP, &flag, &j.SelectionStop)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
 	if err != nil {
 		return Job{}, err
 	}
+	j.FlagAt = fromMS(flag)
 	j.RetryAt, j.LeaseUntil = fromMS(retry), fromMS(lease)
 	j.WaitUntil, j.WaitingSince, j.CreatedAt, j.UpdatedAt = fromMS(until), fromMS(since), fromMS(created), fromMS(updated)
 	if err = json.Unmarshal([]byte(attempts), &j.Attempts); err != nil {
@@ -143,9 +179,9 @@ func (s *Store) AddJob(ctx context.Context, j Job) (Job, error) {
 		if err != nil {
 			return err
 		}
-		out, err = scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?) RETURNING `+jobColumns,
-			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, now))
+		out, err = scanJob(tx.QueryRowContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,due_at,revision,created_at,updated_at,wait_provider_id,wait_account_fp,flag_at,selection_stop)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGINT),0),?) RETURNING `+jobColumns,
+			j.KeepID, j.TitleKey, k.Revision, revision, j.Batch, j.Kind, j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, now, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop))
 		if err != nil {
 			return err
 		}
@@ -171,7 +207,7 @@ func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, e
 		if err != nil {
 			return err
 		}
-		if err := changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET status='cancelled',park='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
+		if err := changed(tx.ExecContext(ctx, `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
@@ -205,7 +241,7 @@ func validateJob(j Job, now time.Time, recordedAdds int) error {
 		return fmt.Errorf("%w coverage", ErrInvalidJob)
 	}
 	// Deadlines are stored in milliseconds from 1970 up to Passive.
-	for _, t := range []time.Time{j.RetryAt, j.LeaseUntil, j.WaitUntil, j.WaitingSince} {
+	for _, t := range []time.Time{j.RetryAt, j.LeaseUntil, j.WaitUntil, j.WaitingSince, j.FlagAt} {
 		if !t.IsZero() && (ms(t) < 0 || ms(t) > ms(Passive)) {
 			return fmt.Errorf("%w time", ErrInvalidJob)
 		}
@@ -282,9 +318,9 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		j.LeaseUntil = time.Time{}
 	}
 	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
- status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,due_at=?,revision=revision+1,updated_at=?
+ status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,due_at=?,revision=revision+1,updated_at=?
 WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
-		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
+		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale
 	}
@@ -442,7 +478,8 @@ func (s *Store) WalkDueJobs(ctx context.Context, pageSize int, visit func(Job) e
 // a running lease has run out at the database time Now, and the earliest
 // job deadline or lease after Now (zero for none), which it sleeps until.
 type Deadlines struct {
-	Now time.Time
+	Flag time.Time // earliest account wait still to flag
+	Now  time.Time
 	// Next is the earliest job deadline or lease after Now.
 	Next time.Time
 	// Due: a job deadline is at or before Now. Expired: a running lease is.
@@ -459,6 +496,9 @@ type Deadlines struct {
 // an SQL expression; the row value keeps a generic PostgreSQL plan on the
 // index in order.
 const (
+	pendingFlag      = `flag_at IS NOT NULL AND status='waiting' AND outcome='waiting'`
+	earliestFlagSQL  = `SELECT flag_at FROM keep_jobs WHERE ` + pendingFlag + ` ORDER BY flag_at,id LIMIT 1`
+	dueFlagsSQL      = `SELECT id,keep_id,revision FROM keep_jobs WHERE ` + pendingFlag + ` AND flag_at<=? ORDER BY flag_at,id LIMIT 64`
 	earliestDueSQL   = `SELECT due_at FROM keep_jobs WHERE due_at IS NOT NULL ORDER BY due_at,id LIMIT 1`
 	earliestLeaseSQL = `SELECT lease_until FROM keep_jobs WHERE status='running' ORDER BY lease_until,id LIMIT 1`
 	maxID            = `9223372036854775807`
@@ -478,7 +518,7 @@ func nextLeaseSQL(after string) string {
 // clock is the database time's SQL expression.
 func deadlinesSQL(clock string) string {
 	return `WITH c(now,w,r) AS (SELECT ` + clock + `,CAST(? AS BIGINT),CAST(? AS BIGINT))
-SELECT c.now,(` + earliestDueSQL + `),(` + earliestLeaseSQL + `),(` + nextDueSQL("COALESCE(c.w,c.now)") + `),(` + nextLeaseSQL("COALESCE(c.r,c.now)") + `),(` + nextDueSQL("c.now") + `),(` + nextLeaseSQL("c.now") + `) FROM c`
+SELECT c.now,(` + earliestDueSQL + `),(` + earliestLeaseSQL + `),(` + nextDueSQL("COALESCE(c.w,c.now)") + `),(` + nextLeaseSQL("COALESCE(c.r,c.now)") + `),(` + nextDueSQL("c.now") + `),(` + nextLeaseSQL("c.now") + `),(` + earliestFlagSQL + `) FROM c`
 }
 
 // NextDeadlines reads the database time once and, in the same statement,
@@ -498,8 +538,8 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 	}
 	args = append(args, anchor(walked), anchor(recovered))
 	var now int64
-	var due, lease, fellDue, fellLease, nextDue, nextLease sql.NullInt64
-	err = s.db.QueryRowContext(ctx, deadlinesSQL(clock), args...).Scan(&now, &due, &lease, &fellDue, &fellLease, &nextDue, &nextLease)
+	var due, lease, fellDue, fellLease, nextDue, nextLease, flag sql.NullInt64
+	err = s.db.QueryRowContext(ctx, deadlinesSQL(clock), args...).Scan(&now, &due, &lease, &fellDue, &fellLease, &nextDue, &nextLease, &flag)
 	if err != nil {
 		return Deadlines{}, err
 	}
@@ -507,7 +547,7 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 	if !recovered.IsZero() {
 		r = ms(recovered)
 	}
-	d := Deadlines{Now: time.UnixMilli(now),
+	d := Deadlines{Now: time.UnixMilli(now), Flag: fromMS(flag.Int64),
 		Due: due.Valid && due.Int64 <= now, Expired: lease.Valid && lease.Int64 <= now,
 		Survived: lease.Valid && lease.Int64 <= r,
 		Fell:     fellDue.Valid && fellDue.Int64 <= now || fellLease.Valid && fellLease.Int64 <= now}
@@ -517,6 +557,55 @@ func (s *Store) NextDeadlines(ctx context.Context, walked, recovered time.Time) 
 		}
 	}
 	return d, nil
+}
+
+// FlagAccountWaits lets the leader advance one page without claiming
+// anything. Return the page size on progress, zero when nothing moved.
+func (s *Store) FlagAccountWaits(ctx context.Context, at time.Time) (int, error) {
+	rows, err := s.db.QueryContext(ctx, dueFlagsSQL, ms(at))
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	var page []Job
+	for rows.Next() {
+		var j Job
+		if err := rows.Scan(&j.ID, &j.KeepID, &j.Revision); err != nil {
+			return 0, err
+		}
+		page = append(page, j)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	progress := 0
+	for _, expected := range page {
+		_, err := s.Advance(ctx, expected, s.leader, s.epoch, func(_ *Store, j Job, now time.Time, current bool) (Job, error) {
+			if !current {
+				j.Status = JobCancelled
+			}
+			j.SetAccountWait(j.WaitProviderID, j.WaitAccountFP, now, time.Time{})
+			return j, nil
+		})
+		if errors.Is(err, ErrInvalidJob) {
+			var closed bool
+			closed, err = s.CloseInvalid(ctx, expected.ID, expected.Revision)
+			if err == nil && !closed {
+				continue
+			}
+		}
+		if errors.Is(err, ErrStale) || errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return 0, err
+		}
+		progress++
+	}
+	if progress > 0 {
+		return len(page), nil
+	}
+	return 0, nil
 }
 
 // AsLeader returns a view of s whose recoveries (Requeue, RequeueExpired,
@@ -645,7 +734,7 @@ const (
 	releaseKeep    = `keep_id=?`
 	releaseHold    = `(keep_id,title_key) IN (SELECT keep_id,title_key FROM keep_bindings WHERE hold_id=?)`
 	titleParkSQL   = parkedSQL + ` AND keep_id=? AND title_key=?`
-	cancelSQL      = `UPDATE keep_jobs SET status='cancelled',park='',due_at=NULL,revision=revision+1,updated_at=? WHERE status='waiting' AND id`
+	cancelSQL      = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,updated_at=? WHERE status='waiting' AND id`
 )
 
 // RequeueParked releases every permanent park when the runner starts
@@ -755,7 +844,7 @@ func (s *Store) closeInvalid(ctx context.Context, id, revision int64) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='failed',outcome=?,reason=?,park='',due_at=NULL,owner_node='',lease_until=0,revision=revision+1,updated_at=?
+	res, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='failed',outcome=?,reason=?,park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,owner_node='',lease_until=0,revision=revision+1,updated_at=?
  WHERE id=? AND revision=? AND status IN ('queued','waiting')`, JobExhausted, ReasonInvalidJob, ms(at), id, revision)
 	if err != nil {
 		return 0, err

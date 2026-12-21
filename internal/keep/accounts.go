@@ -37,10 +37,44 @@ func (s *Store) NextAccountRead(ctx context.Context) (time.Time, string, string,
 	return time.UnixMilli(at), provider, fp, hold, err
 }
 
+// Invalidate the old account's deadline and warning together. Rematch
+// without carrying the old cooldown onto the replacement account.
+const waitingAccounts = `wait_account_fp<>'' AND status='waiting'`
+const nextWaitingProvider = `SELECT wait_provider_id FROM keep_jobs WHERE ` + waitingAccounts + ` AND wait_provider_id>? ORDER BY wait_provider_id LIMIT 1`
+const resetWaitsSQL = `UPDATE keep_jobs SET wait_provider_id='',wait_account_fp='',flag_at=NULL,
+ outcome='looking',park='',retry_at=0,wait_until=0,waiting_since=0,due_at=0,updated_at=?,revision=revision+1
+ WHERE ` + waitingAccounts + ` AND wait_provider_id=? AND wait_account_fp<>?`
+
+func (s *Store) resetWaits(ctx context.Context, provider, current string) error {
+	now, err := s.DatabaseTime(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, resetWaitsSQL, ms(now), provider, current)
+	return err
+}
+
 // PrepareAccountReads revisits replaced accounts on leadership or settings
 // change. No application request needs to walk the library.
-func (s *Store) PrepareAccountReads(ctx context.Context) error {
+func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]string) error {
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		// Seek once per waiting provider, including removed entries.
+		for provider := ""; configured != nil; {
+			// Rotation alone says nothing about the user. RememberAccount
+			// handles a confirmed change, including after a key rotation.
+			if _, present := configured[provider]; !present {
+				if err := st.resetWaits(ctx, provider, ""); err != nil {
+					return 0, err
+				}
+			}
+			err := st.db.QueryRowContext(ctx, nextWaitingProvider, provider).Scan(&provider)
+			if errors.Is(err, sql.ErrNoRows) {
+				break
+			}
+			if err != nil {
+				return 0, err
+			}
+		}
 		_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`)
 		return 0, err
 	})
@@ -74,7 +108,7 @@ func (s *Store) AccountIdentity(ctx context.Context, provider, credential string
 	return fp, err
 }
 
-// RememberAccount records a resolved user even on a partial listing.
+// RememberAccount records a resolved user even if the listing fails.
 // Only a different user moves routes off the schedule. Current rejects
 // readings from an entry replaced while the request was in flight.
 func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp string, current func() bool) error {
@@ -89,6 +123,11 @@ func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp st
 		}
 		if old == credential && user == fp {
 			return 0, nil
+		}
+		if user != fp {
+			if err = st.resetWaits(ctx, provider, fp); err != nil {
+				return 0, err
+			}
 		}
 		if user != "" && user != fp {
 			now, err := st.DatabaseTime(ctx)

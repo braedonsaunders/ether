@@ -49,6 +49,19 @@ func IsKeepNotQueued(err error) bool {
 	return errors.Is(err, errKeepNotQueued)
 }
 
+// KeepCredentials snapshots enabled entries without reading any accounts.
+func (s *Service) KeepCredentials() map[string]string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]string, len(s.entries))
+	for _, e := range s.entries {
+		if cfg := e.config(); cfg.Enabled {
+			out[cfg.ID] = e.accountFP()
+		}
+	}
+	return out
+}
+
 // KeepAccountConfigured checks the dispatch against configuration alone.
 // Unlike entryByID it includes enabled providers that failed to start.
 func (s *Service) KeepAccountConfigured(providerID, kind, credentialFP string) bool {

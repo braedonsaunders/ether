@@ -82,7 +82,7 @@ func (m *Mirror) Len() int {
 func (m *Mirror) Rebuild(ctx context.Context, s *Store) error {
 	m.rebuild.Lock()
 	defer m.rebuild.Unlock()
-	rows, err := s.db.QueryContext(ctx, `SELECT k.id,k.revision,b.revision,b.title_key,k.scope,k.slot,k.profile,h.id,h.release_id,h.protocol,h.content_key,h.vault_key,
+	rows, err := s.db.QueryContext(ctx, `SELECT k.id,k.revision,b.revision,b.title_key,k.scope,k.slot,k.profile,h.id,b.release_id,h.protocol,h.content_key,h.vault_key,
  b.file_path,b.file_size,b.bound_by,COALESCE(r.provider_id,''),COALESCE(r.account_fp,''),COALESCE(r.selection,'{}'),COALESCE(r.item_id,''),COALESCE(r.origin,''),COALESCE(r.status,'')
 FROM keep_bindings b
 JOIN keep_titles k ON k.id=b.keep_id

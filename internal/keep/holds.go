@@ -199,8 +199,8 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			}
 		}
 		// Hold the live descriptor until retention can see the new binding.
-		if h.VaultKey != "" && (r.Origin == OriginServed || r.Origin == OriginMatched && h.Protocol == core.ProtocolTorrent) {
-			if live, _, err := st.lockLive(ctx, h.VaultKey); err != nil {
+		if b.proof != nil || h.VaultKey != "" && (r.Origin == OriginServed || r.Origin == OriginMatched && h.Protocol == core.ProtocolTorrent) {
+			if live, _, err := st.lockLive(ctx, h, b); err != nil {
 				return err
 			} else if !live {
 				return ErrStale
@@ -216,6 +216,7 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			return err
 		}
 		if refused == nil {
+			b.ReleaseID = h.ReleaseID
 			b.KeepID, b.TitleKey, b.HoldID = k.ID, job.TitleKey, h.ID
 			b.KeepRevision, b.Revision = job.KeepRevision, job.BindingRevision
 			err = st.bindLocked(ctx, k, b, former, nil)
@@ -254,13 +255,18 @@ func (s *Store) publishLocked(ctx context.Context, former int64, h Hold, r Route
 
 // lockLive locks the live descriptor with key, if there is one, and
 // reports whether it exists and is private.
-func (s *Store) lockLive(ctx context.Context, key string) (live, private bool, err error) {
+func (s *Store) lockLive(ctx context.Context, h Hold, b Binding) (live, private bool, err error) {
+	var crc int64
+	var kind string
 	var privacy int
-	q := "SELECT private FROM vault_releases WHERE key=? AND dead=0 AND health<>?" + store.ForUpdate(store.DialectOf(s.pool))
-	if err := s.db.QueryRowContext(ctx, q, key, vault.HealthDead).Scan(&privacy); errors.Is(err, sql.ErrNoRows) {
+	q := "SELECT kind,crc,private FROM vault_releases WHERE key=? AND dead=0 AND health<>?" + store.ForUpdate(store.DialectOf(s.pool))
+	if err := s.db.QueryRowContext(ctx, q, h.VaultKey, vault.HealthDead).Scan(&kind, &crc, &privacy); errors.Is(err, sql.ErrNoRows) {
 		return false, false, nil
 	} else if err != nil {
 		return false, false, err
+	}
+	if p := b.proof; p != nil && (kind != core.ProtocolTorrent || h.Protocol != kind || h.VaultKey != string(vault.TorrentKey(h.ContentKey)) || p.key != h.VaultKey || p.path != b.FilePath || p.size != b.FileSize || p.crc != crc) {
+		return false, false, ErrStale
 	}
 	return true, privacy == 1, nil
 }
@@ -285,6 +291,17 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 		former, err := st.lockChoice(ctx, b.KeepID, b.TitleKey)
 		if err != nil {
 			return err
+		}
+		if b.proof != nil {
+			h, err := st.Hold(ctx, b.HoldID)
+			if err != nil {
+				return err
+			}
+			if live, _, err := st.lockLive(ctx, h, b); err != nil {
+				return err
+			} else if !live {
+				return ErrStale
+			}
 		}
 		if err = st.lockHolds(ctx, former, b.HoldID); err != nil {
 			return err
@@ -319,7 +336,11 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64,
 }
 
 func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, parked []int64) error {
-	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),file_path=?,file_size=?,bound_by=?,bound_at=?,revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, b.HoldID, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt), b.KeepID, b.TitleKey, b.Revision)); err != nil {
+	var crc any
+	if b.proof != nil {
+		crc = b.proof.crc
+	}
+	if err := changed(s.db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=NULLIF(?,0),release_id=?,payload_crc=?,file_path=?,file_size=?,bound_by=?,bound_at=?,revision=revision+1 WHERE keep_id=? AND title_key=? AND revision=?`, b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt), b.KeepID, b.TitleKey, b.Revision)); err != nil {
 		return err
 	}
 	if err := s.cancelParked(ctx, parked); err != nil {
@@ -410,7 +431,7 @@ func (s *Store) Bindings(ctx context.Context, id int64) ([]Binding, error) {
 	return s.bindings(ctx, bindingQuery+` WHERE b.keep_id=? ORDER BY b.title_key`, id)
 }
 
-const bindingQuery = `SELECT b.keep_id,b.title_key,COALESCE(b.hold_id,0),b.file_path,b.file_size,b.bound_by,b.bound_at,b.revision,b.history_revision,b.recent_losses,b.put_backs,k.revision FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id`
+const bindingQuery = `SELECT b.keep_id,b.title_key,COALESCE(b.hold_id,0),b.file_path,b.file_size,b.bound_by,b.bound_at,b.revision,b.history_revision,b.recent_losses,b.put_backs,k.revision,b.release_id FROM keep_bindings b JOIN keep_titles k ON k.id=b.keep_id`
 
 func (s *Store) bindings(ctx context.Context, query string, args ...any) ([]Binding, error) {
 	rows, err := s.db.QueryContext(ctx, query, args...)
@@ -423,7 +444,7 @@ func (s *Store) bindings(ctx context.Context, query string, args ...any) ([]Bind
 		var b Binding
 		var at int64
 		var raw string
-		if err := rows.Scan(&b.KeepID, &b.TitleKey, &b.HoldID, &b.FilePath, &b.FileSize, &b.BoundBy, &at, &b.Revision, &b.HistoryRevision, &raw, &b.PutBacks, &b.KeepRevision); err != nil {
+		if err := rows.Scan(&b.KeepID, &b.TitleKey, &b.HoldID, &b.FilePath, &b.FileSize, &b.BoundBy, &at, &b.Revision, &b.HistoryRevision, &raw, &b.PutBacks, &b.KeepRevision, &b.ReleaseID); err != nil {
 			return nil, err
 		}
 		var times []int64

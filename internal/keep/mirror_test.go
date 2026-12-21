@@ -52,22 +52,22 @@ func TestMirrorRebuildAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: film.ID, KeepRevision: film.Revision, TitleKey: film.TitleKey, HoldID: h.ID, FilePath: "/f.mkv", FileSize: 7, BoundBy: BoundByAdd}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: film.ID, KeepRevision: film.Revision, TitleKey: film.TitleKey, HoldID: h.ID, ReleaseID: h.ReleaseID, FilePath: "/f.mkv", FileSize: 7, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: core.EpisodeKey(9, 1, 1), HoldID: pack.ID, FilePath: "/e1.mkv", BoundBy: BoundByMatch}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: core.EpisodeKey(9, 1, 1), HoldID: pack.ID, ReleaseID: pack.ReleaseID, FilePath: "/e1.mkv", BoundBy: BoundByMatch}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: ep, HoldID: pack.ID, FilePath: "/e2.mkv", BoundBy: BoundByMatch}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: ep, HoldID: pack.ID, ReleaseID: pack.ReleaseID, FilePath: "/e2.mkv", BoundBy: BoundByMatch}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: epKeep.ID, KeepRevision: epKeep.Revision, TitleKey: ep, HoldID: single.ID, BoundBy: BoundByAdd}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: epKeep.ID, KeepRevision: epKeep.Revision, TitleKey: ep, HoldID: single.ID, ReleaseID: single.ReleaseID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: early, HoldID: pack.ID, FilePath: "/e3.mkv", BoundBy: BoundByMatch}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: early, HoldID: pack.ID, ReleaseID: pack.ReleaseID, FilePath: "/e3.mkv", BoundBy: BoundByMatch}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: earlyKeep.ID, KeepRevision: earlyKeep.Revision, TitleKey: early, HoldID: single.ID, BoundBy: BoundByAdd}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: earlyKeep.ID, KeepRevision: earlyKeep.Revision, TitleKey: early, HoldID: single.ID, ReleaseID: single.ReleaseID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.PutRoute(ctx, Route{HoldID: h.ID, AccountFP: "account", ProviderID: "rd", ItemID: "T1", Origin: OriginAdded, Status: RoutePresent}); err != nil {
@@ -142,7 +142,7 @@ func TestMirrorLookupNeedsNoDatabase(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, HoldID: h.ID, BoundBy: BoundByAdd}); err != nil {
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, HoldID: h.ID, ReleaseID: h.ReleaseID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
 	var m Mirror

@@ -239,7 +239,7 @@ func TestKeepEpisodeChooser(t *testing.T) {
 	a := newRDSelect(t, false, false, files[0].Path)
 	s := keepAll(a.f.service(nil, nil))
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: true}))
-	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.ItemID != "77" || a.f.removes.Load() != 0 {
+	if len(a.selects()) != 0 || !errors.Is(err, core.ErrWrongContent) || !r.Sent || r.Outcome != KeepFailed || r.SelectionStop != "no selectable file" || r.ItemID != "77" || a.f.removes.Load() != 0 {
 		t.Fatalf("Keep episode add: selects %v, %d removes, receipt %+v, %v", a.selects(), a.f.removes.Load(), r, err)
 	}
 }
@@ -947,7 +947,7 @@ func TestKeepReceiptOffBeforeSelection(t *testing.T) {
 	s := keepAll(a.f.service(nil, nil))
 	a.onAdd = func() { s.keepAdds.set(false, keepClass("realdebrid")) }
 	r, err := s.AcquireForKeep(t.Context(), s.active()[0].config().ID, keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
-	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted {
+	if a.f.adds.Load() != 1 || len(a.selects()) != 0 || !errors.Is(err, errBackgroundUndecided) || !r.Sent || r.ItemID != "77" || r.Outcome != KeepInterrupted || r.SelectionStop != "adds disabled" {
 		t.Fatalf("off before the selection: %d adds, selects %v, receipt %+v, %v", a.f.adds.Load(), a.selects(), r, err)
 	}
 }
