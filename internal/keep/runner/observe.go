@@ -59,10 +59,7 @@ func (w worker) observe(ctx context.Context, start bool) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
-	retry := core.SourceRetryAt(o.Err)
-	if (errors.Is(o.Err, debrid.ErrUnsupported) || errors.Is(o.Err, debrid.ErrAuth)) && retry.Before(now.Add(24*time.Hour)) {
-		retry = now.Add(24 * time.Hour)
-	}
+	retry := observationRetry(now, o.Err)
 	swapped := false
 	if o.ProviderID == provider && o.CanShowPresence() {
 		if err = w.store.RememberAccount(ctx, o.ProviderID, o.CredentialFP, o.AccountFP, o.Current); err != nil {
@@ -72,12 +69,46 @@ func (w worker) observe(ctx context.Context, start bool) error {
 		if !swapped {
 			l := listing(o)
 			l.CanMiss = o.CanProveAbsence()
+			if lookup := o.MissingLookup(); lookup != nil {
+				l.StillComplete = func() bool { return o.MissingLookup() != nil }
+				l.CheckMissing = func(id, hash string) keep.RouteStatus {
+					answer := lookup(ctx, id)
+					if at := observationRetry(now, answer.Err); at.After(retry) {
+						retry = at
+					}
+					return exactStatus(answer, hash)
+				}
+			}
 			if err = w.store.CompleteRead(ctx, a, l); err != nil {
 				return err
 			}
 		}
 	}
 	return w.store.FinishAccountRead(ctx, a, retry, swapped)
+}
+
+func observationRetry(now time.Time, err error) time.Time {
+	retry := core.SourceRetryAt(err)
+	if (errors.Is(err, debrid.ErrUnsupported) || errors.Is(err, debrid.ErrAuth)) && retry.Before(now.Add(24*time.Hour)) {
+		return now.Add(24 * time.Hour)
+	}
+	return retry
+}
+
+func exactStatus(answer debrid.KeepLookup, hash string) keep.RouteStatus {
+	switch {
+	case answer.Err != nil:
+		return ""
+	case answer.Answer == debrid.KeepGone:
+		return keep.RouteGone
+	case answer.Answer == debrid.KeepPresent && answer.Hash == hash:
+		if answer.State == debrid.ObservedFinished {
+			return keep.RoutePresent
+		}
+		return keep.RoutePending
+	default:
+		return ""
+	}
 }
 
 // A queue, transfer, failure or unknown row makes its hash uncertain.

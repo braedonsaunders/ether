@@ -955,15 +955,27 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.retryDelay != nil {
 		*r.retryDelay = delay
 	}
-	if resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil {
-		if body, err := io.ReadAll(io.LimitReader(resp.Body, 4096)); err == nil {
-			if quota := r.classify429(body); quota != nil {
-				return resp.StatusCode, nil, quota
-			}
+	// Scheduled Keep readings need a whole JSON body on every status,
+	// including a provider's definitive answer that an item is gone.
+	partial, _ := ctx.Value(keepPartialKey{}).(*atomic.Bool)
+	readBody := func(limit int64) ([]byte, error) {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+		if partial != nil && (err != nil || int64(len(data)) == limit || !json.Valid(data) ||
+			resp.StatusCode/100 == 2 && resp.StatusCode != http.StatusOK) {
+			partial.Store(true)
 		}
+		return data, err
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusServiceUnavailable && delay > 0 &&
 		(pace == nil || pace.kind != config.DebridDebridge) {
+		classify := resp.StatusCode == http.StatusTooManyRequests && r.classify429 != nil
+		if classify || partial != nil {
+			if body, err := readBody(4096); err == nil && classify {
+				if quota := r.classify429(body); quota != nil {
+					return resp.StatusCode, nil, quota
+				}
+			}
+		}
 		limited := &rateLimitError{retryAfter: delay}
 		if pace != nil {
 			pace.noteLimit(true)
@@ -983,7 +995,7 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
+	data, err := readBody(limit)
 	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("%w: %w", ErrTransport, sanitize(err))
 	}
