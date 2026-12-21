@@ -53,13 +53,17 @@ func channelTile(data []byte, shape string) ([]byte, string, error) {
 	plateH := plateW * ratioH / ratioW
 	logoW, logoH := max(1, int(float64(w)*scale)), max(1, int(float64(h)*scale))
 
+	// Every plate is zinc-900, so a row of channels reads as one
+	// set; a logo that needs a light ground gets a white card hugging it
+	// instead of a whole white plate.
 	plate := color.RGBA{24, 24, 27, 255}
-	if logotile.Decide(src).Background == logotile.Light {
-		plate = color.RGBA{255, 255, 255, 255}
-	}
 	dst := image.NewRGBA(image.Rect(0, 0, plateW, plateH))
 	draw.Draw(dst, dst.Bounds(), &image.Uniform{C: plate}, image.Point{}, draw.Src)
 	x, y := (plateW-logoW)/2, (plateH-logoH)/2
+	if logotile.Decide(src).Background == logotile.Light {
+		pad := max(4, min(logoW, logoH)/6)
+		fillRoundRect(dst, image.Rect(x-pad, y-pad, x+logoW+pad, y+logoH+pad), pad, color.RGBA{255, 255, 255, 255})
+	}
 	xdraw.CatmullRom.Scale(dst, image.Rect(x, y, x+logoW, y+logoH), src, b, xdraw.Over, nil)
 
 	var out bytes.Buffer
@@ -67,4 +71,27 @@ func channelTile(data []byte, shape string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	return out.Bytes(), "image/png", nil
+}
+
+// fillRoundRect paints r with corners of radius rad, clipped to dst.
+func fillRoundRect(dst *image.RGBA, r image.Rectangle, rad int, c color.RGBA) {
+	r = r.Intersect(dst.Bounds())
+	for py := r.Min.Y; py < r.Max.Y; py++ {
+		for px := r.Min.X; px < r.Max.X; px++ {
+			cx, cy := px, py
+			if cx < r.Min.X+rad {
+				cx = r.Min.X + rad
+			} else if cx >= r.Max.X-rad {
+				cx = r.Max.X - rad - 1
+			}
+			if cy < r.Min.Y+rad {
+				cy = r.Min.Y + rad
+			} else if cy >= r.Max.Y-rad {
+				cy = r.Max.Y - rad - 1
+			}
+			if dx, dy := px-cx, py-cy; dx*dx+dy*dy <= rad*rad {
+				dst.SetRGBA(px, py, c)
+			}
+		}
+	}
 }
