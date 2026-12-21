@@ -20,6 +20,11 @@ import (
 type countingLazy struct {
 	lazyStub
 	reads []frontend.PlanRequest
+	held  map[core.RatingKey]bool // titles whose source Ether already has
+}
+
+func (s *countingLazy) HoldsSource(_ context.Context, req frontend.PlanRequest) bool {
+	return s.held[req.Item]
 }
 
 func (s *countingLazy) ServeAuthenticated(w http.ResponseWriter, _ *http.Request, _ string, req frontend.PlanRequest) {
@@ -121,70 +126,117 @@ func TestProbeReadsOfUnpreparedTitlesPrepareNothing(t *testing.T) {
 		p.search(t, infuseSearch, infuseHeader, keys[:9]...)
 		p.search(t, "/Search/Hints?searchTerm=matrix", infuseHeader, keys[9:]...)
 		for _, key := range keys {
-			for _, method := range []string{"GET", "HEAD"} {
-				if w := staticRead(p.inst, method, key, infuseHeader, ""); w.Code != http.StatusNotFound {
-					t.Fatalf("%T probe %s %d = %d %q", front, method, key, w.Code, w.Body.String())
-				}
+			if w := staticRead(p.inst, "GET", key, infuseHeader, ""); w.Code != http.StatusNotFound {
+				t.Fatalf("%T probe %d = %d %q", front, key, w.Code, w.Body.String())
 			}
 		}
-		if len(p.lazy.reads) != 0 || answered != 36 {
+		if len(p.lazy.reads) != 0 || answered != 18 {
 			t.Fatalf("%T: probes reached the lazy broker %d times, %d answered as probes", front, len(p.lazy.reads), answered)
 		}
 	}
 }
 
-// Infuse also opens a file with no PlaybackInfo (upstream's
-// TestInfuseStaticStreamOpensWithoutPlaybackInfo), for example on resume
-// after Ether restarted. A read of an item no search just answered to the
-// device prepares it, as before, and so does a play after the probe: a
-// listing answers one read per method, and PlaybackInfo ends it.
-func TestStaticReadsOutsideAProbeStillPlay(t *testing.T) {
-	p := mountProbeTest(t, Jellyfin{MachineID: "test"})
-	reads := func(want int) {
-		t.Helper()
-		if len(p.lazy.reads) != want {
-			t.Fatalf("broker reads %d, want %d", len(p.lazy.reads), want)
-		}
-	}
-	// No search: the bare HEAD and GET prepare.
-	for _, method := range []string{"HEAD", "GET"} {
-		if w := staticRead(p.inst, method, core.MovieKey(601), infuseHeader, ""); w.Code != http.StatusPartialContent {
-			t.Fatalf("unlisted %s = %d %q", method, w.Code, w.Body.String())
-		}
-	}
-	reads(2)
-	// Listed, probed once per method, then played without PlaybackInfo.
-	p.search(t, infuseSearch, infuseHeader, core.MovieKey(602), core.MovieKey(603))
-	for _, method := range []string{"HEAD", "GET"} {
-		if w := staticRead(p.inst, method, core.MovieKey(602), infuseHeader, ""); w.Code != http.StatusNotFound {
-			t.Fatalf("probe %s = %d", method, w.Code)
-		}
-	}
-	reads(2)
-	for _, method := range []string{"HEAD", "GET", "GET"} {
-		if w := staticRead(p.inst, method, core.MovieKey(602), infuseHeader, ""); w.Code != http.StatusPartialContent {
-			t.Fatalf("play %s after probe = %d", method, w.Code)
-		}
-	}
-	reads(5)
-	// Listed, then PlaybackInfo: the read that follows is the play.
-	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(core.MovieKey(603))+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":false}`))
-	r.Header.Set("Authorization", infuseHeader)
+func (p *probeTest) playbackInfo(t *testing.T, key core.RatingKey, header string) {
+	t.Helper()
+	r := httptest.NewRequest("POST", "/Items/"+ids.RatingKeyGUID(key)+"/PlaybackInfo", strings.NewReader(`{"IsPlayback":false}`))
+	r.Header.Set("Authorization", header)
 	w := httptest.NewRecorder()
 	p.inst.Handler().ServeHTTP(w, r)
 	if w.Code != http.StatusOK {
-		t.Fatal(w.Code, w.Body.String())
+		t.Fatalf("PlaybackInfo = %d %q", w.Code, w.Body.String())
 	}
-	if w := staticRead(p.inst, "GET", core.MovieKey(603), infuseHeader, ""); w.Code != http.StatusPartialContent {
-		t.Fatalf("play after PlaybackInfo = %d", w.Code)
+}
+
+// play fails unless every read reaches the broker and returns its bytes.
+func (p *probeTest) play(t *testing.T, key core.RatingKey, header string, methods ...string) {
+	t.Helper()
+	for _, method := range methods {
+		before := len(p.lazy.reads)
+		if w := staticRead(p.inst, method, key, header, ""); w.Code != http.StatusPartialContent || len(p.lazy.reads) != before+1 {
+			t.Fatalf("play %s %d = %d %q, %d broker reads", method, key, w.Code, w.Body.String(), len(p.lazy.reads)-before)
+		}
 	}
-	reads(6)
-	// Another device's search is not this device's probe.
-	p.search(t, infuseSearch, strings.Replace(infuseHeader, `DeviceId="infuse-device"`, `DeviceId="other-device"`, 1), core.MovieKey(604))
-	if w := staticRead(p.inst, "GET", core.MovieKey(604), infuseHeader, ""); w.Code != http.StatusPartialContent {
-		t.Fatalf("read listed to another device = %d", w.Code)
+}
+
+func (p *probeTest) probe(t *testing.T, key core.RatingKey, header string) {
+	t.Helper()
+	before := len(p.lazy.reads)
+	if w := staticRead(p.inst, "GET", key, header, ""); w.Code != http.StatusNotFound || len(p.lazy.reads) != before {
+		t.Fatalf("probe %d = %d, %d broker reads", key, w.Code, len(p.lazy.reads)-before)
 	}
-	reads(7)
+}
+
+// Search, then Play at once: the first read of the play is served.
+func TestPlayRightAfterSearchStartsFirstTime(t *testing.T) {
+	const played, probed = 602, 603
+	other := strings.Replace(infuseHeader, `DeviceId="infuse-device"`, `DeviceId="other-device"`, 1)
+	for name, play := range map[string]func(*testing.T, *probeTest){
+		// The order of every captured Infuse play.
+		"PlaybackInfo then GET": func(t *testing.T, p *probeTest) {
+			p.playbackInfo(t, core.MovieKey(played), infuseHeader)
+			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+		},
+		"HEAD then GET": func(t *testing.T, p *probeTest) {
+			p.play(t, core.MovieKey(played), infuseHeader, "HEAD", "GET", "GET")
+		},
+		"GET of a source Ether has": func(t *testing.T, p *probeTest) {
+			p.lazy.held = map[core.RatingKey]bool{core.MovieKey(played): true}
+			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+		},
+		"after its own probe": func(t *testing.T, p *probeTest) {
+			p.probe(t, core.MovieKey(played), infuseHeader)
+			p.play(t, core.MovieKey(played), infuseHeader, "GET", "GET")
+		},
+		"another device that did not search": func(t *testing.T, p *probeTest) {
+			p.play(t, core.MovieKey(played), other, "GET")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+			p.search(t, infuseSearch, infuseHeader, core.MovieKey(played), core.MovieKey(probed))
+			play(t, p)
+			// Playing one result does not open the others.
+			p.probe(t, core.MovieKey(probed), infuseHeader)
+		})
+	}
+}
+
+// A raw read's session ends after ten idle seconds, so a paused player has
+// none. A new search on the device must still not refuse its next seek.
+func TestSeekAfterSearchDuringPlayIsServed(t *testing.T) {
+	p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	p.inst.(*instance).listings.now = func() time.Time { return now }
+	p.play(t, core.MovieKey(611), infuseHeader, "GET")
+	now = now.Add(2 * time.Hour)
+	p.search(t, infuseSearch, infuseHeader, core.MovieKey(611), core.MovieKey(612))
+	p.play(t, core.MovieKey(611), infuseHeader, "GET", "GET")
+	p.probe(t, core.MovieKey(612), infuseHeader)
+}
+
+// A search that found the title but could not send its page lists nothing.
+func TestFailedSearchLeavesPlaybackAlone(t *testing.T) {
+	for _, path := range []string{infuseSearch, "/Search/Hints?searchTerm=matrix"} {
+		for failAt := 1; failAt <= 2; failAt++ {
+			p := mountProbeTest(t, Jellyfin{MachineID: "test"})
+			p.results = []core.RatingKey{core.MovieKey(621)}
+			calls := 0
+			r := httptest.NewRequest("GET", path, nil)
+			r = r.WithContext(frontend.WithCataloguePageAssembly(r.Context(), func() error {
+				if calls++; calls >= failAt {
+					return context.DeadlineExceeded
+				}
+				return nil
+			}))
+			r.Header.Set("Authorization", infuseHeader)
+			w := httptest.NewRecorder()
+			p.inst.Handler().ServeHTTP(w, r)
+			if w.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s failing at %d = %d, want 503", path, failAt, w.Code)
+			}
+			p.play(t, core.MovieKey(621), infuseHeader, "GET")
+		}
+	}
 }
 
 // Reads the gate leaves alone even right after a search listed the item: a
@@ -212,24 +264,25 @@ func TestSearchListingsExpire(t *testing.T) {
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	s := searchListings{now: func() time.Time { return now }, cap: 2}
 	s.list(1, "device", []core.RatingKey{core.MovieKey(1)})
-	if s.take(2, "device", core.MovieKey(1), "GET") || s.take(1, "other", core.MovieKey(1), "GET") || s.take(1, "device", core.MovieKey(2), "GET") {
+	if s.take(2, "device", core.MovieKey(1)) || s.take(1, "other", core.MovieKey(1)) || s.take(1, "device", core.MovieKey(2)) {
 		t.Fatal("take matched the wrong listing")
 	}
-	if !s.take(1, "device", core.MovieKey(1), "GET") || s.take(1, "device", core.MovieKey(1), "GET") || !s.take(1, "device", core.MovieKey(1), "HEAD") {
-		t.Fatal("a listing answers one read per method")
+	if !s.take(1, "device", core.MovieKey(1)) || s.take(1, "device", core.MovieKey(1)) {
+		t.Fatal("a listing answers one read")
 	}
+	s.open(1, "device", core.MovieKey(1))
 	s.list(1, "device", []core.RatingKey{core.MovieKey(1)})
-	s.forget(1, "device", core.MovieKey(1))
-	if s.take(1, "device", core.MovieKey(1), "GET") {
-		t.Fatal("PlaybackInfo did not end the listing")
+	if s.take(1, "device", core.MovieKey(1)) {
+		t.Fatal("a search listed an opened title")
 	}
+	now = now.Add(openWindow)
 	s.list(1, "device", []core.RatingKey{core.MovieKey(1)})
 	now = now.Add(probeWindow)
-	if s.take(1, "device", core.MovieKey(1), "GET") {
+	if s.take(1, "device", core.MovieKey(1)) {
 		t.Fatal("listing outlived probeWindow")
 	}
 	s.list(1, "device", []core.RatingKey{core.MovieKey(2), core.MovieKey(3), core.MovieKey(4)})
-	if s.take(1, "device", core.MovieKey(2), "GET") || !s.take(1, "device", core.MovieKey(4), "GET") {
+	if s.take(1, "device", core.MovieKey(2)) || !s.take(1, "device", core.MovieKey(4)) {
 		t.Fatal("searchListings holds more than its cap")
 	}
 }

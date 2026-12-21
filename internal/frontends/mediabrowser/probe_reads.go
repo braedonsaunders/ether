@@ -23,18 +23,26 @@ import (
 // Infuse also opens a file with no PlaybackInfo for a real play (resuming
 // an item it already knows, or after Ether restarted), and that read must
 // still prepare (TestInfuseStaticStreamOpensWithoutPlaybackInfo). So only a
-// read that follows a search is a probe: a sessionless static read an app
+// read that follows a search is a probe: a sessionless static GET an app
 // makes with its own header, of a catalogue movie or episode that a search
-// answered to the same viewer and device within probeWindow, with no
-// PlaybackInfo for it since. It is answered 404 at once, as the preparation
-// would have ended. Each listing answers one GET and one HEAD; any later
-// read of the item (the play, should the viewer open it without
-// PlaybackInfo) prepares as before.
+// answered to the same viewer and device within probeWindow, and that the
+// device has not opened. It is answered 404 at once, as the preparation
+// would have ended. Each listing answers one GET; the next read prepares.
+//
+// A play right after the search is served from its first read when it asks
+// PlaybackInfo first (every captured Infuse play does), sends a HEAD first
+// (no probe was seen to), or reads a source Ether already has. Only a bare
+// first GET of a source Ether would have to find looks the same as a probe.
 //
 // Reads that carry only a token in the URL (an external player handed the
 // link, a pasted URL), local files, plugin items, Infuse-Download and every
 // read with a session keep the path they had.
-const probeWindow = 3 * time.Minute
+const (
+	probeWindow = 3 * time.Minute
+	// openWindow is how long after its last read a title stays opened. A
+	// paused player has no session to show it is playing (rangeIdleTimeout).
+	openWindow = 6 * time.Hour
+)
 
 type listingKey struct {
 	viewer int64
@@ -43,9 +51,8 @@ type listingKey struct {
 }
 
 type listing struct {
-	at   time.Time
-	get  bool // a GET was answered as a probe
-	head bool // a HEAD was answered as a probe
+	at     time.Time
+	opened bool // the device plays the title; a search does not list it again
 }
 
 type searchListings struct {
@@ -70,6 +77,20 @@ func (s *searchListings) list(viewer int64, device string, items []frontend.Rati
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.initLocked()
+	at := s.clock()
+	for _, item := range items {
+		if item.Kind() == frontend.KindMovie || item.Kind() == frontend.KindEpisode {
+			key := listingKey{viewer, device, item}
+			if l, ok := s.seen.Peek(key); ok && l.opened && at.Sub(l.at) < openWindow {
+				continue
+			}
+			s.seen.Add(key, listing{at: at})
+		}
+	}
+}
+
+func (s *searchListings) initLocked() {
 	if s.seen == nil {
 		entries := s.cap
 		if entries <= 0 {
@@ -77,26 +98,20 @@ func (s *searchListings) list(viewer int64, device string, items []frontend.Rati
 		}
 		s.seen = lru.New(lru.Options[listingKey, listing]{MaxEntries: entries})
 	}
-	at := s.clock()
-	for _, item := range items {
-		if item.Kind() == frontend.KindMovie || item.Kind() == frontend.KindEpisode {
-			s.seen.Add(listingKey{viewer, device, item}, listing{at: at})
-		}
-	}
 }
 
-// forget ends item's listing: viewer's device asked PlaybackInfo for it.
-func (s *searchListings) forget(viewer int64, device string, item frontend.RatingKey) {
+// open records that viewer's device asked PlaybackInfo for item or was let
+// through to its file: its reads are a play until openWindow passes.
+func (s *searchListings) open(viewer int64, device string, item frontend.RatingKey) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.seen != nil {
-		s.seen.Remove(listingKey{viewer, device, item})
-	}
+	s.initLocked()
+	s.seen.Add(listingKey{viewer, device, item}, listing{at: s.clock(), opened: true})
 }
 
-// take reports a listing of item to viewer's device within probeWindow that
-// has not yet answered a read with method, and marks it answered.
-func (s *searchListings) take(viewer int64, device string, item frontend.RatingKey, method string) bool {
+// take ends and reports a listing of item to viewer's device within
+// probeWindow.
+func (s *searchListings) take(viewer int64, device string, item frontend.RatingKey) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.seen == nil {
@@ -104,18 +119,10 @@ func (s *searchListings) take(viewer int64, device string, item frontend.RatingK
 	}
 	key := listingKey{viewer, device, item}
 	l, ok := s.seen.Peek(key)
-	if !ok || s.clock().Sub(l.at) >= probeWindow {
+	if !ok || l.opened || s.clock().Sub(l.at) >= probeWindow {
 		return false
 	}
-	answered := &l.get
-	if method == http.MethodHead {
-		answered = &l.head
-	}
-	if *answered {
-		return false
-	}
-	*answered = true
-	s.seen.Add(key, l)
+	s.seen.Remove(key)
 	return true
 }
 
@@ -144,25 +151,28 @@ func appHeaderRead(r *http.Request) bool {
 }
 
 // probeRead reports a sessionless static read that follows a search and
-// would prepare a catalogue title no PlaybackInfo asked for (see
+// would search for the source of a title its device has not opened (see
 // probeWindow).
-func (i *instance) probeRead(r *http.Request, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) bool {
-	if viewer == nil || key == 0 || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) ||
+func (i *instance) probeRead(r *http.Request, req frontend.PlanRequest) bool {
+	key := req.Item
+	if r.Method != http.MethodGet || key == 0 || (key.Kind() != frontend.KindMovie && key.Kind() != frontend.KindEpisode) ||
 		key.IsLocalFileKey() || key.IsPluginKey() || key.IsLocalPersonalKey() ||
-		strings.EqualFold(strings.TrimSpace(dev.Client), "Infuse-Download") || !appHeaderRead(r) {
+		strings.EqualFold(strings.TrimSpace(req.Device.Client), "Infuse-Download") || !appHeaderRead(r) ||
+		!i.listings.take(req.Viewer.ID, req.Device.ID, key) {
 		return false
 	}
-	return i.listings.take(viewer.ID, dev.ID, key, r.Method)
+	held, ok := i.host.LazyStreams.(frontend.AuthenticatedHeldSource)
+	return !ok || !held.HoldsSource(r.Context(), req)
 }
 
 // answerProbe answers a probe read as a failed preparation was answered,
 // without the preparation.
-func (i *instance) answerProbe(w http.ResponseWriter, r *http.Request, viewer *frontend.Viewer, dev frontend.Device, key frontend.RatingKey) {
+func (i *instance) answerProbe(w http.ResponseWriter, r *http.Request, req frontend.PlanRequest) {
 	if i.listings.probe != nil {
-		i.listings.probe(listingKey{viewer.ID, dev.ID, key})
+		i.listings.probe(listingKey{req.Viewer.ID, req.Device.ID, req.Item})
 	}
 	slog.Info("static read with no PlaybackInfo answered without preparing", "component", "mediabrowser",
-		"frontend", string(i.protocol), "client", dev.Client, "key", int64(key), "method", safeHTTPMethod(r.Method))
+		"frontend", string(i.protocol), "client", req.Device.Client, "key", int64(req.Item), "method", safeHTTPMethod(r.Method))
 	w.Header().Set("Cache-Control", "no-store")
 	http.Error(w, "Error processing request.", http.StatusNotFound)
 }

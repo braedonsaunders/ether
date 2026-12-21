@@ -759,7 +759,7 @@ func (i *instance) playbackInfo(w http.ResponseWriter, r *http.Request) {
 	planBase := frontend.PlanRequest{Viewer: v, Device: dev, Protocol: i.protocol, Item: key, Channel: channel, Version: version, ResolvedRelease: resolvedRelease, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: intent}
 	if channel == "" {
 		// The file read that follows is a play, not a probe (probeRead).
-		i.listings.forget(v.ID, dev.ID, key)
+		i.listings.open(v.ID, dev.ID, key)
 	}
 	planCtx := r.Context()
 	if playback && channel == "" {
@@ -2397,10 +2397,6 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if sessionID == "" && staticFile && !explicitSession {
-		if channel == "" && i.probeRead(r, viewer, access.Device, key) {
-			i.answerProbe(w, r, viewer, access.Device, key)
-			return
-		}
 		lazy, ok := i.host.LazyStreams.(frontend.AuthenticatedLazyStreams)
 		if !ok || i.host.Capabilities == nil {
 			http.Error(w, "Unavailable", http.StatusServiceUnavailable)
@@ -2414,6 +2410,11 @@ func (i *instance) streamAlias(w http.ResponseWriter, r *http.Request) {
 		}
 		capability.Client.Screen = playbackScreen(r, dev.Client, dev.Platform, "", "")
 		request := frontend.PlanRequest{Viewer: viewer, Device: dev, Protocol: i.protocol, Item: key, Version: version, DetailSource: detailSource, ExpectedSourceETag: expectedETag, Caps: capability.Client, Intent: frontend.PlayIntent{ExactVersion: version != "", AllowVersionFallback: true, KeepVersion: true, Options: frontend.DecideOptions{DirectPlay: true, DirectStream: true, UserSelectedQuality: infuseVideoClient(i.protocol, dev.Client)}}}
+		if i.probeRead(r, request) {
+			i.answerProbe(w, r, request)
+			return
+		}
+		i.listings.open(viewer.ID, dev.ID, key)
 		lazy.ServeAuthenticated(w, r, credential, request)
 		return
 	}
