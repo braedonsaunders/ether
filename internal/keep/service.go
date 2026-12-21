@@ -36,6 +36,11 @@ type ProfileFor func(context.Context, int64, core.RatingKey) (string, error)
 type Service struct {
 	Store      *Store
 	ProfileFor ProfileFor
+	// Configured is the current credential fingerprint of each enabled
+	// debrid provider, read for each page (Evidence.Configured).
+	Configured func() map[string]string
+	// Titles names catalogued titles from the local mirror; optional.
+	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
 }
 
 // Keep records the wish and, for a film or episode, its first job atomically.

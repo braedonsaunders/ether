@@ -51,7 +51,7 @@ func TestLatestJobPage(t *testing.T) {
 	if repl := must(s.SupersedeJob(ctx, next, JobRetry)); repl.Batch == "" || repl.Batch == next.Batch {
 		t.Fatalf("replacement batch %q", repl.Batch)
 	}
-	// Milestone 1 lists films and episodes only, also around a show.
+	// The page lists films and episodes only, also around a show.
 	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner))
 	must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(2, 1, 1), Kind: JobAdd}))
 	film := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(3)}, owner))

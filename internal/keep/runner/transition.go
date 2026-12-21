@@ -73,6 +73,9 @@ type Result struct {
 	Coverage string
 	// Release drops temporary local resources after commit, rollback or cancellation.
 	Release func()
+	// Found names the eligible release execution selected whose add did
+	// not put it on an account. Settlement records it unless spent.
+	Found string
 	// Settle settles the step's open dispatch, in place of Publish: the
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
@@ -130,7 +133,7 @@ func transition(j keep.Job, e event) (keep.Job, bool) {
 			if running || e.node == "" || j.RetryAt.After(e.now) || j.Status == keep.JobParked && j.WaitUntil.After(e.now) {
 				return j, false
 			}
-			j.Status, j.OwnerNode = keep.JobRunning, e.node
+			j.Status, j.OwnerNode, j.Found = keep.JobRunning, e.node, false
 			j.LeaseUntil = e.now.Add(lease)
 			return j, true
 		case renew:
@@ -230,6 +233,7 @@ func resolve(j keep.Job, e event) keep.Job {
 			j.Attempts = append(j.Attempts, a)
 		}
 	}
+	j.Found = r.Found != "" && !keep.Spent(j.Attempts, r.Found)
 	picked := j.Reason == keep.ReasonPicked
 	if picked && r.ResumeRelease != "" && samePick(j.ResumeRelease, r.ResumeRelease) {
 		j.ResumeRelease = r.ResumeRelease

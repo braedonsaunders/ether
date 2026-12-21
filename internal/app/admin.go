@@ -73,6 +73,7 @@ func (a *App) buildAdmin() http.Handler {
 		AuditLog:         a.auditLog(),
 		Problems:         a.problemsHandler(),
 		Admins:           a.adminRoles,
+		Kept:             a.keptService(),
 		HasSeasons:       a.hasSeasons,
 		Season:           a.seasonFor,
 		SeasonPrefs:      a.seasonPrefs,

@@ -45,6 +45,8 @@ type TitleRow struct {
 	Routes []Route
 	Active *Job
 	State  State
+	Pin    Pin  // the title's pin, read with Evidence.Configured
+	PinMet bool // a strict pin names this binding's release
 }
 
 // ErrPending is a read whose index or backfill an upgrade is still building.
@@ -180,24 +182,7 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evi
 		return err
 	}
 	first, last := p.Keeps[0].ID, p.Keeps[len(p.Keeps)-1].ID
-	entries := map[int64]*Entry{}
-	for i := range p.Keeps {
-		entries[p.Keeps[i].ID] = &p.Keeps[i]
-	}
-	err = s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id`+pageRange+` ORDER BY keep_id,reason,source`, func(rows *sql.Rows) error {
-		var id int64
-		var r Reason
-		if err := rows.Scan(&id, &r.Reason, &r.Source); err != nil {
-			return err
-		}
-		entry := entries[id]
-		if entry == nil {
-			return ErrStale
-		}
-		entry.Reasons = append(entry.Reasons, r)
-		return nil
-	}, first, last, first, last)
-	if err != nil {
+	if err = s.readReasons(ctx, p, pageRange, first, last, first, last); err != nil {
 		return err
 	}
 	rows, batches, err := s.readRows(ctx, e, ` WHERE b.keep_id`+strings.Replace(pageRange, "keep_id", "b.keep_id", 1), first, last, first, last)
@@ -206,14 +191,50 @@ func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evi
 	}
 	p.Counts, p.Batches = map[State]int{}, batches
 	for _, row := range rows {
-		entry := entries[row.KeepID]
-		if entry == nil {
+		p.Counts[row.State]++
+	}
+	return p.attach(rows)
+}
+
+// index is each keep's position on the page.
+func (p *Page) index() map[int64]int {
+	at := map[int64]int{}
+	for i, k := range p.Keeps {
+		at[k.ID] = i
+	}
+	return at
+}
+
+// attach appends rows, in order, to their keeps on the page.
+func (p *Page) attach(rows []TitleRow) error {
+	at := p.index()
+	for _, row := range rows {
+		i, ok := at[row.KeepID]
+		if !ok {
 			return ErrStale
 		}
-		p.Counts[row.State]++
-		entry.Rows = append(entry.Rows, row)
+		p.Keeps[i].Rows = append(p.Keeps[i].Rows, row)
 	}
 	return nil
+}
+
+// readReasons appends, in order, the reasons of the page's keeps where
+// (on keep_reasons keep_id, with args) selects.
+func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...any) error {
+	at := p.index()
+	return s.each(ctx, `SELECT keep_id,reason,source FROM keep_reasons WHERE keep_id`+where+` ORDER BY keep_id,reason,source`, func(rows *sql.Rows) error {
+		var id int64
+		var r Reason
+		if err := rows.Scan(&id, &r.Reason, &r.Source); err != nil {
+			return err
+		}
+		i, ok := at[id]
+		if !ok {
+			return ErrStale
+		}
+		p.Keeps[i].Reasons = append(p.Keeps[i].Reasons, r)
+		return nil
+	}, args...)
 }
 
 // readRows reads the title rows of the bindings where (on keep_bindings b,
@@ -330,6 +351,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		in := Input{Bound: b.HoldID != 0, Pin: e.Pins[b.TitleKey], Losses: LossesWithin(b.RecentLosses, now)}
 		row.Hold.ReleaseID = b.ReleaseID
 		pin, pinned := strict[b.TitleKey]
+		row.Pin, row.PinMet = in.Pin, pinned && b.ReleaseID != "" && b.ReleaseID == pin
 		switch {
 		case pinned && (b.ReleaseID == "" || b.ReleaseID != pin):
 			// A strict pin applies to every source.
@@ -476,12 +498,15 @@ func attentionSQL(d store.Dialect) string {
 	if d == store.SQLite {
 		from += ` INDEXED BY keep_bindings_attention`
 	}
-	return `SELECT (SELECT keep_id FROM ` + from + ` WHERE job_need<>'' ORDER BY keep_id,title_key LIMIT 1) IS NOT NULL,EXISTS(SELECT 1 FROM keep_account_freezes)`
+	return `SELECT (SELECT keep_id FROM ` + from + ` WHERE job_need<>''` + titleScope + ` ORDER BY keep_id,title_key LIMIT 1) IS NOT NULL,EXISTS(SELECT 1 FROM keep_account_freezes)`
 }
+
+// titleScope keeps the film and episode keeps Page lists.
+const titleScope = ` AND EXISTS(SELECT 1 FROM keep_titles t WHERE t.id=keep_bindings.keep_id AND t.scope='title')`
 
 // attentionKeys seeks keep_bindings_attention in order after one binding.
 func attentionKeys(n int) string {
-	return `SELECT keep_id,title_key FROM keep_bindings WHERE job_need<>'' AND (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key` + limit(n)
+	return `SELECT keep_id,title_key FROM keep_bindings WHERE job_need<>''` + titleScope + ` AND (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key` + limit(n)
 }
 
 // attentionRange is one page of keep_bindings_attention, between the key
@@ -508,8 +533,8 @@ func (s *Store) attention(ctx context.Context, read func(*Store) error) error {
 	})
 }
 
-// Attention reports whether any title's job warns the owner and whether any
-// account is frozen. Pins, lost routes and repeated losses show on cards.
+// Attention reports whether the job of any film or episode keep warns the
+// owner and whether any account is frozen. Pins, lost routes and repeated losses show on cards.
 func (s *Store) Attention(ctx context.Context) (jobs, frozen bool, err error) {
 	err = s.attention(ctx, func(s *Store) error {
 		return s.db.QueryRowContext(ctx, attentionSQL(store.DialectOf(s.pool))).Scan(&jobs, &frozen)
@@ -519,7 +544,13 @@ func (s *Store) Attention(ctx context.Context) (jobs, frozen bool, err error) {
 
 // AttentionPage returns, read as Page reads them (Ready or a strict pin can
 // show instead), up to n titles whose job warns, after (after, title).
-func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (rows []TitleRow, err error) {
+func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) ([]TitleRow, error) {
+	rows, _, err := s.attentionPage(ctx, after, title, n, e)
+	return rows, err
+}
+
+// attentionPage is AttentionPage with the progress of the batches its rows show.
+func (s *Store) attentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (rows []TitleRow, batches map[string]Progress, err error) {
 	if n > 0 {
 		err = s.attention(ctx, func(s *Store) error {
 			// The page's last key bounds one range of the partial index. A
@@ -533,11 +564,14 @@ func (s *Store) AttentionPage(ctx context.Context, after int64, title core.Ratin
 				return err
 			}, after, title)
 			if err == nil && last[0] != 0 {
-				rows, _, err = s.readRows(ctx, e, attentionRange(store.DialectOf(s.pool)), after, title, last[0], last[1], after, last[0])
+				rows, batches, err = s.readRows(ctx, e, attentionRange(store.DialectOf(s.pool)), after, title, last[0], last[1], after, last[0])
 			}
 			rows = slices.DeleteFunc(rows, func(r TitleRow) bool { return !keys[[2]int64{r.KeepID, int64(r.TitleKey)}] })
+			maps.DeleteFunc(batches, func(id string, _ Progress) bool {
+				return !slices.ContainsFunc(rows, func(r TitleRow) bool { return r.Active != nil && r.Active.Batch == id })
+			})
 			return err
 		})
 	}
-	return rows, err
+	return rows, batches, err
 }
