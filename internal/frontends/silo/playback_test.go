@@ -683,7 +683,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	if detailDoc["content_id"] != channelID || detailDoc["type"] != "movie" || detailDoc["title"] != "Evening News" || detailDoc["overview"] != "Live local headlines and weather." || detailDoc["series_title"] != "2 News" {
 		t.Fatalf("unexpected live detail payload: %+v", detailDoc)
 	}
-	if detailDoc["poster_url"] != "/api/v2/images/channel-news-grant" || detailDoc["backdrop_url"] != "/api/v2/images/channel-news-grant" {
+	if detailDoc["poster_url"] != "/api/v2/images/channel-news-grant?tile=poster" || detailDoc["backdrop_url"] != "/api/v2/images/channel-news-grant?tile=backdrop" {
 		t.Fatalf("missing channel artwork grant on detail: %+v", detailDoc)
 	}
 	detailVersions, ok := detailDoc["versions"].([]any)

@@ -878,12 +878,15 @@ func (i *instance) liveChannelDetail(w http.ResponseWriter, r *http.Request, v *
 				continue
 			}
 			path := prefix + "/api/v2/images/" + grant
+			// The same plates as the On Now card: the TV marquee upgrades
+			// the hero to this backdrop, and a bare logo stretched across
+			// it is cropped to a giant fragment.
 			if _, ok := out["poster_url"]; !ok {
-				out["poster_url"] = path
+				out["poster_url"] = path + "?tile=poster"
 			}
 			if _, ok := out["backdrop_url"]; !ok {
-				out["backdrop_url"] = path
-				out["backdrop_urls"] = []string{path}
+				out["backdrop_url"] = path + "?tile=backdrop"
+				out["backdrop_urls"] = []string{path + "?tile=backdrop"}
 			}
 		}
 	}
