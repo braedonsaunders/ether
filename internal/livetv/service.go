@@ -149,6 +149,7 @@ type Service struct {
 	watched          map[string]time.Time
 	activeWatched    map[string]time.Time
 	viewerWatched    map[int64]map[string]time.Time
+	recentsLoaded    bool
 	viewerWatchedGen map[int64]uint64
 	warmMu           sync.Mutex
 	warmed           map[warmTarget]time.Time
