@@ -262,37 +262,54 @@ func TestProgressShelvesBatchInheritedShareLabels(t *testing.T) {
 		keys   []string
 	}{{filter, allowed}, {"label!=Hidden,Revoked", allowed[1:]}} {
 		filter = phase.filter
-		for _, path := range []string{"/hubs/continueWatching", "/hubs/continueWatching/items", "/library/onDeck", "/hubs/home/onDeck"} {
-			t.Run(filter+"/"+path, func(t *testing.T) {
+		for _, route := range []struct{ method, path string }{
+			{http.MethodGet, "/hubs/continueWatching"},
+			{http.MethodGet, "/hubs/continueWatching/items"},
+			{http.MethodGet, "/library/onDeck"},
+			{http.MethodGet, "/hubs/home/onDeck"},
+			{http.MethodGet, "/library/sections/2/onDeck"},
+			{http.MethodHead, "/library/sections/2/onDeck"},
+		} {
+			t.Run(filter+"/"+route.method+route.path, func(t *testing.T) {
 				versions.pages = nil
 				ctx, stats := store.WithQueryStats(t.Context())
 				stats.TrackAllStatements()
-				req := httptest.NewRequest(http.MethodGet, path, nil).WithContext(ctx)
+				req := httptest.NewRequest(route.method, route.path, nil).WithContext(ctx)
 				req.Header.Set("X-Plex-Token", friendToken)
 				req.Header.Set("Accept", "application/json")
+				if route.path == "/library/sections/2/onDeck" {
+					req.Header.Set("X-Plex-Container-Start", "0")
+					req.Header.Set("X-Plex-Container-Size", "24")
+				}
 				out := httptest.NewRecorder()
 				f.srv.ServeHTTP(out, req)
 				if out.Code != http.StatusOK {
 					t.Fatalf("status %d, body %s", out.Code, out.Body)
 				}
-				page := decodeJSON(t, out)
-				if path == "/hubs/continueWatching" {
-					page = page["Hub"].([]any)[0].(map[string]any)
-				}
-				rows, _ := page["Metadata"].([]any)
-				var keys []string
-				for _, row := range rows {
-					item := row.(map[string]any)
-					keys = append(keys, item["ratingKey"].(string))
-					if item["viewOffset"] != float64(60_000) {
-						t.Fatalf("resume position changed: %v", item)
+				if route.method == http.MethodHead {
+					if out.Body.Len() != 0 {
+						t.Fatalf("HEAD returned a body: %s", out.Body)
+					}
+				} else {
+					page := decodeJSON(t, out)
+					if route.path == "/hubs/continueWatching" {
+						page = page["Hub"].([]any)[0].(map[string]any)
+					}
+					rows, _ := page["Metadata"].([]any)
+					var keys []string
+					for _, row := range rows {
+						item := row.(map[string]any)
+						keys = append(keys, item["ratingKey"].(string))
+						if item["viewOffset"] != float64(60_000) {
+							t.Fatalf("resume position changed: %v", item)
+						}
+					}
+					if !slices.Equal(keys, phase.keys) {
+						t.Fatalf("got %v, want %v", keys, phase.keys)
 					}
 				}
-				if !slices.Equal(keys, phase.keys) {
-					t.Fatalf("got %v, want %v", keys, phase.keys)
-				}
-				switch path {
-				case "/library/onDeck", "/hubs/home/onDeck":
+				switch route.path {
+				case "/library/onDeck", "/hubs/home/onDeck", "/library/sections/2/onDeck":
 					if len(versions.pages) != 1 || !slices.Equal(versions.pages[0], phase.keys) {
 						t.Fatalf("saved version preload saw %v, want one admitted page %v", versions.pages, phase.keys)
 					}

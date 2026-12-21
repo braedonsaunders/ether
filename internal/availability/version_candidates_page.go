@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -17,7 +18,7 @@ const (
 	versionCandidateVerified = `a.state='verified' AND a.policy=? AND a.verified_at>0`
 	versionCandidateEvidence = `ev.rating_key=a.rating_key AND ev.release_id=a.id AND ev.source_id=a.source_id
 				AND ev.policy=? AND ev.cached=1 AND ev.cache_until>? AND ev.info_hash<>''`
-	versionCandidatePageLimit = 40
+	versionCandidateBatchSize = 40
 )
 
 type candidateSource struct{ id, generation string }
@@ -43,7 +44,17 @@ func candidateSourceFilter(prefix string, sources []candidateSource, args []any)
 type versionCandidatePageKey struct{}
 
 type versionCandidatePage struct {
-	service  *Service
+	service *Service
+	batches map[core.RatingKey]*versionCandidateBatch
+}
+
+type versionCandidateBatch struct {
+	keys     []core.RatingKey
+	once     sync.Once
+	snapshot *versionCandidateSnapshot
+}
+
+type versionCandidateSnapshot struct {
 	policy   string
 	sources  []candidateSource
 	revision uint64
@@ -56,36 +67,49 @@ type versionCandidateRows struct {
 	expires  sql.NullInt64
 }
 
-// WithVersionCandidatePage loads the saved descriptors of an admitted On Deck
-// page. It keeps the single-title limit before decoding and leaves resolver
-// checks and ranking to the individual slot reads.
+// WithVersionCandidatePage groups admitted On Deck keys into bounded reads.
+// A group is read when a card first needs saved descriptors, so cached menus
+// can skip the read. Resolver checks and ranking still run for each card.
 func (s *Service) WithVersionCandidatePage(ctx context.Context, keys []core.RatingKey) context.Context {
-	if len(keys) == 0 || len(keys) > versionCandidatePageLimit || ctx.Err() != nil {
+	if len(keys) < 2 || ctx.Err() != nil {
 		return ctx
 	}
 	page := versionCandidatePage{
-		service:  s,
-		policy:   s.policy(),
-		sources:  s.candidateSources(),
-		revision: s.VisibilityGeneration(),
-		readAt:   s.now().Unix(),
-		titles:   make(map[core.RatingKey]versionCandidateRows, len(keys)),
+		service: s,
+		batches: make(map[core.RatingKey]*versionCandidateBatch, len(keys)),
 	}
 	unique := make([]core.RatingKey, 0, len(keys))
 	for _, key := range keys {
-		if _, ok := page.titles[key]; !ok {
+		if _, ok := page.batches[key]; !ok {
 			unique = append(unique, key)
-			page.titles[key] = versionCandidateRows{}
+			page.batches[key] = nil
 		}
 	}
 	if len(unique) < 2 {
 		return ctx
 	}
-	raw, err := json.Marshal(unique)
-	if err != nil {
-		return ctx
+	for group := range slices.Chunk(unique, versionCandidateBatchSize) {
+		batch := &versionCandidateBatch{keys: group}
+		for _, key := range group {
+			page.batches[key] = batch
+		}
 	}
-	allowed, args := candidateSourceFilter("a.", page.sources, []any{string(raw), page.policy, page.policy, page.readAt, page.policy})
+	return context.WithValue(ctx, versionCandidatePageKey{}, page)
+}
+
+func (s *Service) readVersionCandidateBatch(ctx context.Context, keys []core.RatingKey) *versionCandidateSnapshot {
+	snapshot := &versionCandidateSnapshot{
+		revision: s.VisibilityGeneration(),
+		policy:   s.policy(),
+		sources:  s.candidateSources(),
+		readAt:   s.now().Unix(),
+		titles:   make(map[core.RatingKey]versionCandidateRows, len(keys)),
+	}
+	raw, err := json.Marshal(keys)
+	if err != nil {
+		return nil
+	}
+	allowed, args := candidateSourceFilter("a.", snapshot.sources, []any{string(raw), snapshot.policy, snapshot.policy, snapshot.readAt, snapshot.policy})
 	args = append(args, versionCandidateLimit)
 	dialect := store.DialectOf(s.db)
 	// A cache verdict is unique by title, release and source. The join also
@@ -113,7 +137,7 @@ func (s *Service) WithVersionCandidatePage(ctx context.Context, keys []core.Rati
 	}
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
-		return ctx
+		return nil
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -121,19 +145,19 @@ func (s *Service) WithVersionCandidatePage(ctx context.Context, keys []core.Rati
 		var payload string
 		var expires sql.NullInt64
 		if err := rows.Scan(&key, &payload, &expires); err != nil {
-			return ctx
+			return nil
 		}
-		entry := page.titles[key]
+		entry := snapshot.titles[key]
 		entry.payloads = append(entry.payloads, payload)
 		if expires.Valid && (!entry.expires.Valid || expires.Int64 < entry.expires.Int64) {
 			entry.expires = expires
 		}
-		page.titles[key] = entry
+		snapshot.titles[key] = entry
 	}
 	if rows.Err() != nil {
-		return ctx
+		return nil
 	}
-	return context.WithValue(ctx, versionCandidatePageKey{}, page)
+	return snapshot
 }
 
 func (s *Service) versionCandidatesFromPage(ctx context.Context, key core.RatingKey) ([]core.Release, bool) {
@@ -141,10 +165,22 @@ func (s *Service) versionCandidatesFromPage(ctx context.Context, key core.Rating
 	if !ok || page.service != s || ctx.Err() != nil {
 		return nil, false
 	}
-	entry, read := page.titles[key]
+	batch := page.batches[key]
+	if batch == nil {
+		return nil, false
+	}
+	batch.once.Do(func() {
+		batch.snapshot = s.readVersionCandidateBatch(ctx, batch.keys)
+	})
+	snapshot := batch.snapshot
+	if snapshot == nil || ctx.Err() != nil {
+		return nil, false
+	}
+	// Keys covered by the batch can have no eligible descriptors.
+	entry := snapshot.titles[key]
 	now := s.now().Unix()
-	if !read || now < page.readAt || (entry.expires.Valid && now >= entry.expires.Int64) ||
-		page.revision != s.VisibilityGeneration() || page.policy != s.policy() || !slices.Equal(page.sources, s.candidateSources()) {
+	if now < snapshot.readAt || (entry.expires.Valid && now >= entry.expires.Int64) ||
+		snapshot.revision != s.VisibilityGeneration() || snapshot.policy != s.policy() || !slices.Equal(snapshot.sources, s.candidateSources()) {
 		return nil, false
 	}
 	// Each consumer owns its descriptors, including nested release data.

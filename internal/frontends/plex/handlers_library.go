@@ -2425,7 +2425,7 @@ func (s *Server) sectionOnDeck(w http.ResponseWriter, r *http.Request, sec Secti
 	mc := s.sectionContainer(sec)
 	mc.Title2 = "On Deck"
 	mc.Mixed = model.Ptr(true)
-	mc.Metadata = s.onDeckItems(ctx, pr, items, state, false, false)
+	mc.Metadata = s.onDeckItems(ctx, pr, items, state, false, true)
 	mc.Size = len(mc.Metadata)
 	s.write(w, r, mc)
 }

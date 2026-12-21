@@ -77,6 +77,9 @@ func TestVersionCandidatePageMatchesSingleTitleReads(t *testing.T) {
 
 	countedCtx, stats := store.WithQueryStats(ctx)
 	page := x.s.WithVersionCandidatePage(countedCtx, []core.RatingKey{movie.Key, episode.Key, missing.Key, movie.Key})
+	if stats.Queries() != 0 {
+		t.Fatal("preparing the page read descriptors before any card needed them")
+	}
 	for _, item := range []struct {
 		title core.Title
 		want  []core.Release
@@ -110,6 +113,9 @@ func TestVersionCandidatePageMatchesSingleTitleReads(t *testing.T) {
 	}
 
 	page = x.s.WithVersionCandidatePage(countedCtx, []core.RatingKey{movie.Key, episode.Key})
+	if got := x.s.VersionCandidates(page, &movie); !reflect.DeepEqual(got, wantAfterExpiry) || stats.Queries() != 5 {
+		t.Fatalf("new page should read the current candidates once: %v, %d statements", got, stats.Queries())
+	}
 	x.f.sources[0].Generation = "replacement"
 	if got := x.s.VersionCandidates(page, &movie); len(got) != 0 || stats.Queries() != 6 {
 		t.Fatalf("changed source generation should trigger a fresh title read: %v, %d statements", got, stats.Queries())
@@ -117,13 +123,14 @@ func TestVersionCandidatePageMatchesSingleTitleReads(t *testing.T) {
 
 	var pageKeys []core.RatingKey
 	pagePolicy := x.s.policy()
-	for i := range versionCandidatePageLimit {
+	const restrictedSectionSize = 74
+	for i := range restrictedSectionSize {
 		key := core.MovieKey(int64(100 + i))
 		id := fmt.Sprintf("page-copy-%02d", i)
 		insert(key, id, "probe", "probe", "verified", pagePolicy, core.ProtocolUsenet, 1, now)
 		pageKeys = append(pageKeys, key)
 	}
-	for _, size := range []int{2, versionCandidatePageLimit} {
+	for _, size := range []int{2, versionCandidateBatchSize, versionCandidateBatchSize + 1, restrictedSectionSize} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			countedCtx, stats := store.WithQueryStats(t.Context())
 			page := x.s.WithVersionCandidatePage(countedCtx, pageKeys[:size])
@@ -132,9 +139,12 @@ func TestVersionCandidatePageMatchesSingleTitleReads(t *testing.T) {
 				if len(got) != 1 || got[0].ID != fmt.Sprintf("page-copy-%02d", i) {
 					t.Fatalf("candidate at position %d = %v", i, got)
 				}
+				if want := int64(i/versionCandidateBatchSize + 1); stats.Queries() != want {
+					t.Fatalf("candidate at position %d used %d statements, want %d", i, stats.Queries(), want)
+				}
 			}
-			if stats.Queries() != 1 || stats.Rows() != int64(size) {
-				t.Fatalf("%d titles used %d statements and returned %d rows", size, stats.Queries(), stats.Rows())
+			if stats.Rows() != int64(size) {
+				t.Fatalf("%d titles returned %d rows", size, stats.Rows())
 			}
 		})
 	}
