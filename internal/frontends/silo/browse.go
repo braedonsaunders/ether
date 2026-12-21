@@ -540,6 +540,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		}
 		sections = append(sections, section)
 	}
+	dropNextUpInProgress(sections)
 	switch {
 	case layout:
 		body := map[string]any{"sections": entries}
@@ -1472,4 +1473,51 @@ func (i *instance) browseRoutes() error {
 		}
 	}
 	return nil
+}
+
+// dropNextUpInProgress keeps a show in one of the two Home rows: an episode
+// already in Continue Watching leaves Next Up, with its series.
+func dropNextUpInProgress(sections []any) {
+	resume := map[string]bool{}
+	for _, raw := range sections {
+		section, _ := raw.(map[string]any)
+		if section == nil || section["section_type"] != "continue_watching" {
+			continue
+		}
+		items, _ := section["items"].([]any)
+		for _, it := range items {
+			if card, ok := it.(map[string]any); ok {
+				for _, k := range []string{"series_id", "content_id"} {
+					if id, _ := card[k].(string); id != "" {
+						resume[id] = true
+					}
+				}
+			}
+		}
+	}
+	if len(resume) == 0 {
+		return
+	}
+	for _, raw := range sections {
+		section, _ := raw.(map[string]any)
+		if section == nil || section["section_type"] != "next_up" {
+			continue
+		}
+		items, _ := section["items"].([]any)
+		kept := items[:0]
+		for _, it := range items {
+			card, _ := it.(map[string]any)
+			series, _ := card["series_id"].(string)
+			id, _ := card["content_id"].(string)
+			if card != nil && (resume[id] || series != "" && resume[series]) {
+				continue
+			}
+			kept = append(kept, it)
+		}
+		section["items"] = kept
+		section["item_limit"] = len(kept)
+		if total, ok := section["total_count"].(int); ok && total > len(kept) {
+			section["total_count"] = total - (len(items) - len(kept))
+		}
+	}
 }
