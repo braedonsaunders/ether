@@ -1162,6 +1162,11 @@ type LiveTV struct {
 	// iptv-org-style JSON list). Ether ships no list; empty disables
 	// logo matching.
 	LogoIndexURL string `json:"logoIndexUrl,omitempty"`
+	// LogoHosts are owner-approved hosts on the local network (host or
+	// host:port, as in "192.168.1.70:3000") that channel logos may load
+	// from. Logo fetches otherwise refuse private addresses unless the
+	// logo comes from the channel's own source.
+	LogoHosts []string `json:"logoHosts,omitempty"`
 	// HealthSweepMinutes is the channel health sweep interval: 0 uses
 	// the default (15), negative disables the sweep.
 	HealthSweepMinutes int `json:"healthSweepMinutes,omitempty"`

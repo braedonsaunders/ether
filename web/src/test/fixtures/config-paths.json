@@ -136,6 +136,7 @@
   "liveTV.dvr.prePadSeconds",
   "liveTV.healthSweepMinutes",
   "liveTV.latencyProfile",
+  "liveTV.logoHosts",
   "liveTV.logoIndexUrl",
   "liveTV.offerToApps",
   "liveTV.stability",

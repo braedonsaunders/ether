@@ -15,6 +15,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/identity"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 	"github.com/braedonsaunders/ether/internal/remote"
+	"github.com/braedonsaunders/ether/internal/safefetch"
 )
 
 // FieldError is one validation problem, addressed by dotted field path.
@@ -305,6 +306,14 @@ func (v *validator) checkLiveTV(cfg config.Config) {
 		v.add("liveTV.healthSweepMinutes", "must be between -1 and 1440")
 	}
 	v.httpURL("liveTV.logoIndexUrl", cfg.LiveTV.LogoIndexURL, false)
+	if len(cfg.LiveTV.LogoHosts) > 16 {
+		v.add("liveTV.logoHosts", "at most 16 hosts")
+	}
+	for _, host := range cfg.LiveTV.LogoHosts {
+		if _, ok := safefetch.NormalizeTrustedHost(host); !ok {
+			v.add("liveTV.logoHosts", "%q must be a host or host:port, without a scheme or path", host)
+		}
+	}
 	if !config.ValidLiveLatencyProfile(cfg.LiveTV.LatencyProfile) {
 		v.add("liveTV.latencyProfile", "must be auto, low or stable")
 	}

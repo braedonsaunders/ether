@@ -504,7 +504,8 @@ type Options struct {
 	HTTPClient           *http.Client
 	LogoHTTP             *http.Client // optional test transport for the logo index; nil uses the guarded client
 	LogoIndexURL         func() string
-	HealthSweepMinutes   func() int // 0 defaults to 15; negative disables
+	LogoHosts            func() []string // owner-approved LAN hosts for channel logos; nil trusts none
+	HealthSweepMinutes   func() int      // 0 defaults to 15; negative disables
 	TimeshiftMinutes     func() int
 	TimeshiftBudgetBytes func() int64
 	TimeshiftDir         string
