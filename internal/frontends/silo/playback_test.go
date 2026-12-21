@@ -665,7 +665,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 		t.Fatalf("unexpected home sections: %+v", homeDoc)
 	}
 	card := homeDoc.Sections[0].Items[0]
-	if card["content_id"] != channelID || card["play_content_id"] != channelID || card["type"] != "movie" || card["item_source"] != "live" || card["title"] != "News" || card["series_title"] != "" || !strings.HasPrefix(card["overview"].(string), "Evening News · ") {
+	if card["content_id"] != channelID || card["play_content_id"] != channelID || card["type"] != "movie" || card["item_source"] != "live" || card["title"] != "News" || card["series_title"] != "" || card["overview"] != "Evening News" {
 		t.Fatalf("unexpected On Now card: %+v", card)
 	}
 

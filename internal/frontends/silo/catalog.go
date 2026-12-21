@@ -785,7 +785,7 @@ func (i *instance) sectionBrowse(w http.ResponseWriter, r *http.Request, v *fron
 		row.Entries = liveChannelEntries(row)
 		total = len(row.Entries)
 		row.Entries = paging.Slice(row.Entries, offset, limit)
-		items = i.buildLiveChannelCards(row)
+		items = i.buildLiveChannelCards(row, viewerZone(r))
 		i.paintLiveCardArtwork(r, token, row, items)
 	default:
 		total = len(membership)

@@ -49,11 +49,11 @@ func TestHomeOnNowUsesGuideChannels(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := httptest.NewRequest("GET", "/api/v2/home/sections", nil)
+	r := httptest.NewRequest("GET", "/api/v2/home/sections?timezone=Europe/Paris", nil)
 	r.Header.Set("Authorization", "Bearer grant")
 	w := httptest.NewRecorder()
 	inst.Handler().ServeHTTP(w, r)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"News"`) || !strings.Contains(w.Body.String(), `"overview":"Evening News · `) || strings.Contains(w.Body.String(), `"title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"section_type":"live"`) || !strings.Contains(w.Body.String(), `"title":"On Now"`) || !strings.Contains(w.Body.String(), `"title":"News"`) || !strings.Contains(w.Body.String(), `"overview":"Evening News · 13:00–14:00"`) || strings.Contains(w.Body.String(), `"title":"2 News"`) || !strings.Contains(w.Body.String(), `"item_source":"live"`) {
 		t.Fatalf("on now %d %s", w.Code, w.Body.String())
 	}
 	id, err := ids.StringGUID(ids.Channel, "news")

@@ -185,7 +185,18 @@ func (i *instance) paintLiveCardArtwork(r *http.Request, credential string, row 
 	}
 }
 
-func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
+// viewerZone is the time zone a request names with ?timezone=, or nil. The
+// server's own zone says nothing about where the viewer watches.
+func viewerZone(r *http.Request) *time.Location {
+	if zone := r.URL.Query().Get("timezone"); zone != "" {
+		if loc, err := time.LoadLocation(zone); err == nil {
+			return loc
+		}
+	}
+	return nil
+}
+
+func (i *instance) buildLiveChannelCards(row frontend.Row, zone *time.Location) []any {
 	items := make([]any, 0, len(row.Entries))
 	for _, entry := range row.Entries {
 		if entry.Kind != frontend.RowEntryLiveChannel || entry.LiveChannel == nil {
@@ -216,8 +227,10 @@ func (i *instance) buildLiveChannelCards(row frontend.Row) []any {
 		onAir := ""
 		if ch.Current != nil && ch.Current.Title != "" {
 			onAir = ch.Current.Title
-			if ch.Current.End.After(ch.Current.Start) {
-				onAir += " · " + ch.Current.Start.Local().Format("15:04") + "–" + ch.Current.End.Local().Format("15:04")
+			// Airtimes only in a zone the viewer named: the server's zone
+			// would show a viewer elsewhere the wrong hour.
+			if zone != nil && ch.Current.End.After(ch.Current.Start) {
+				onAir += " · " + ch.Current.Start.In(zone).Format("15:04") + "–" + ch.Current.End.In(zone).Format("15:04")
 			}
 			if summary := strings.TrimSpace(ch.Current.Summary); summary != "" {
 				onAir += "\n" + summary
@@ -515,7 +528,7 @@ func (i *instance) sections(w http.ResponseWriter, r *http.Request) {
 		var items []any
 		var e error
 		if row.Purpose == frontend.RowLive {
-			items = i.buildLiveChannelCards(row)
+			items = i.buildLiveChannelCards(row, viewerZone(r))
 			i.paintLiveCardArtwork(r, credential, row, items)
 			if len(items) == 0 {
 				continue
