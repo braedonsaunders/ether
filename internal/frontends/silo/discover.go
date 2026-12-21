@@ -122,7 +122,7 @@ func siloSectionType(row frontend.Row, library bool) string {
 	}
 	kind := map[frontend.RowPurpose]string{
 		frontend.RowContinue:         "continue_watching",
-		frontend.RowNextUp:           "returning_shows",
+		frontend.RowNextUp:           "next_up",
 		frontend.RowRecentlyReleased: "recently_added",
 		frontend.RowRecentlyAdded:    "recently_added",
 		frontend.RowRecommendation:   "recommended_for_you",
