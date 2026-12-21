@@ -154,6 +154,7 @@ func (s *Service) noteViewerWatchedLocked(viewerID int64, channelID string) {
 		return
 	}
 	now := s.o.Now()
+	s.loadRecentsLocked()
 	if s.viewerWatched == nil {
 		s.viewerWatched = make(map[int64]map[string]time.Time)
 	}
@@ -186,6 +187,7 @@ func (s *Service) noteViewerWatchedLocked(viewerID int64, channelID string) {
 		delete(m, oldestID)
 	}
 	s.viewerWatchedGen[viewerID]++
+	s.saveRecentsLocked()
 }
 
 func (s *Service) viewerRecentWatched(u *core.User) (map[string]time.Time, uint64) {
@@ -195,6 +197,7 @@ func (s *Service) viewerRecentWatched(u *core.User) (map[string]time.Time, uint6
 	now := s.o.Now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.loadRecentsLocked()
 	var out map[string]time.Time
 	if m := s.viewerWatched[u.ID]; len(m) > 0 {
 		for id, at := range m {

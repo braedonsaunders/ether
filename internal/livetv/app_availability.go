@@ -69,13 +69,20 @@ const homeChannelLimit = 51 // Home snapshot cap of 50 plus continuation probe.
 // prepared by the availability worker. The request never builds a lineup.
 func (s *Service) HomeOnNow(ctx context.Context, u *core.User, now, until time.Time, limit int) ([]Channel, []Programme, error) {
 	ids := s.appAvailabilityFor(ctx, u).homeIDs
-	return s.OnNowForIDs(ctx, u, now, until, ids[:min(max(limit, 0), len(ids))])
+	if len(ids) == 0 {
+		return s.OnNowForIDs(ctx, u, now, until, nil)
+	}
+	return s.OnNowForIDs(ctx, u, now, until, s.recentFirst(u, ids, limit))
 }
 
 // HomeOnNowRevision invalidates persisted Home rows when the worker publishes
 // a new selection. A cold or invalidated selection has an empty revision.
 func (s *Service) HomeOnNowRevision(ctx context.Context, u *core.User) string {
-	return s.appAvailabilityFor(ctx, u).homeRevision
+	rev := s.appAvailabilityFor(ctx, u).homeRevision
+	if rev == "" {
+		return ""
+	}
+	return rev + s.homeRecentRevision(u)
 }
 
 func (s *Service) appAvailabilityFor(ctx context.Context, u *core.User) appAvailability {
