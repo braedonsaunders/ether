@@ -179,7 +179,7 @@ func (i *instance) paintLiveCardArtwork(r *http.Request, credential string, row 
 				continue
 			}
 			path := prefix + "/api/v2/images/" + grant
-			card["backdrop_url"], card["poster_url"] = path, path
+			card["backdrop_url"], card["poster_url"] = path+"?tile=backdrop", path+"?tile=poster"
 			break
 		}
 	}
