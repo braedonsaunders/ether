@@ -482,7 +482,10 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 	// order from the (type, browsable, released_ts) index instead of a
 	// computed expression sorted over the whole library.
 	query := `SELECT ` + prefixedCols("t") + ` FROM catalog_titles t` + keysetHint + ` WHERE ` + pageWhere + ` ORDER BY ` + order + browseKeyOrder("t", q) + ` LIMIT ? OFFSET ?`
-	if indexedClientPage && !computedAdded && !ratingKeyOrder {
+	deepMoviePage := c.postgresDeepMoviePage(ctx, q, offset)
+	if deepMoviePage {
+		query = postgresDeepMoviePageSQL(q, pageWhere)
+	} else if indexedClientPage && !computedAdded && !ratingKeyOrder {
 		// A random numeric jump has no saved boundary. Read the ordered
 		// identities first and fetch title payloads only for the window.
 		fullOrder := order + browseKeyOrder("t", q)
@@ -602,7 +605,7 @@ func (c *Catalog) browse(ctx context.Context, q core.BrowseQuery, labelEpoch int
 		if items, err = c.titlesInKeyOrder(ctx, keys); err != nil {
 			return core.Page{}, err
 		}
-	case titleWalkPage(q):
+	case !deepMoviePage && titleWalkPage(q):
 		keys, err := c.titlePageKeys(ctx, pageWhere, pageArgs, q, offset, limit, cfg, nowTS)
 		if err != nil {
 			return core.Page{}, err
