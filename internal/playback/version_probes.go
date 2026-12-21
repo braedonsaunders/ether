@@ -18,6 +18,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/langtag"
 	"github.com/braedonsaunders/ether/internal/lru"
 	"github.com/braedonsaunders/ether/internal/nzb"
+	"github.com/braedonsaunders/ether/internal/perftrace"
 	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/reqmemo"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -1448,22 +1449,28 @@ func (m *Manager) closeVersionProbes() {
 	}
 }
 
+// episodeVersionMenuContext carries only accounting from a Plex episode read
+// into a worker that can enumerate the menu after the response has returned.
+func episodeVersionMenuContext(ctx, request context.Context, key core.RatingKey, caps core.ClientCaps) context.Context {
+	if caps.Protocol == "plex" && key.Kind() == core.KindEpisode {
+		ctx = store.CaptureQueryAttribution(request).WithContext(ctx)
+		ctx = perftrace.CarryBackgroundWork(ctx, request)
+	}
+	return ctx
+}
+
+func (m *Manager) supportsVersionProbes() bool {
+	_, variants := m.deps.Resolver.(core.VariantResolver)
+	return variants && m.deps.Catalog != nil && (m.deps.OpenVaulted != nil || m.deps.OpenCachedDebrid != nil)
+}
+
 // scheduleVersionProbes launches a single low-priority, bounded container
 // header probe pass for a title's Play Version menu entries when a viewer opens
 // the title's details page. It never searches indexers, never grabs NZBs, runs
 // at most one probe at a time per title (and globally), and yields immediately
 // to active playback.
-func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
-	if m == nil || user == nil || key == 0 {
-		return
-	}
-	if m.deps.OpenVaulted == nil && m.deps.OpenCachedDebrid == nil {
-		return
-	}
-	if m.deps.Catalog == nil || m.deps.Resolver == nil {
-		return
-	}
-	if _, ok := m.deps.Resolver.(core.VariantResolver); !ok {
+func (m *Manager) scheduleVersionProbes(request context.Context, user *core.User, key core.RatingKey, caps core.ClientCaps) {
+	if m == nil || user == nil || key == 0 || !m.supportsVersionProbes() {
 		return
 	}
 	cfg := m.config().Cache
@@ -1490,6 +1497,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 	m.versionProbeMu.Unlock()
 
 	u := *user
+	menu := episodeVersionMenuContext(m.ctx, request, key, caps)
+	finishMenu := sync.OnceFunc(perftrace.BeginBackgroundWork(menu))
 	go func() {
 		defer m.versionProbeWG.Done()
 		defer func() {
@@ -1497,7 +1506,8 @@ func (m *Manager) scheduleVersionProbes(user *core.User, key core.RatingKey, cap
 			delete(m.versionProbes, key)
 			m.versionProbeMu.Unlock()
 		}()
-		m.runVersionProbes(&u, key, caps)
+		defer finishMenu()
+		m.runVersionProbes(menu, finishMenu, &u, key, caps)
 	}()
 }
 
@@ -1681,7 +1691,7 @@ func (m *Manager) isShuttingDown() bool {
 	return m.closed || m.draining
 }
 
-func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps core.ClientCaps) {
+func (m *Manager) runVersionProbes(menu context.Context, finishMenu func(), user *core.User, key core.RatingKey, caps core.ClientCaps) {
 	// Acquire the single global background header-probe slot, yielding if
 	// playback starts or the manager closes while waiting.
 	select {
@@ -1716,11 +1726,15 @@ func (m *Manager) runVersionProbes(user *core.User, key core.RatingKey, caps cor
 	}
 
 	localCtx := reqmemo.With(core.WithLocalResponse(runCtx))
-	title, err := m.deps.Catalog.Get(localCtx, key)
+	menuCtx := episodeVersionMenuContext(localCtx, menu, key, caps)
+	title, err := m.deps.Catalog.Get(menuCtx, key)
 	if err != nil || title == nil {
 		return
 	}
-	variants, err := m.offeredVariantsForProbing(localCtx, user, title, caps)
+	variants, err := m.offeredVariantsForProbing(menuCtx, user, title, caps)
+	// Menu enumeration can start a resolver refresh with its own completion
+	// signal. Subsequent header reads use the probe worker's context.
+	finishMenu()
 	if err != nil {
 		m.log.Debug("version enumeration failed", "key", key, "err", err)
 	}

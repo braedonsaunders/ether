@@ -17,6 +17,15 @@ func WithBackgroundWork(ctx context.Context, work *lifecycle.Activity) context.C
 	return context.WithValue(ctx, backgroundWorkKey{}, work)
 }
 
+// CarryBackgroundWork lets a detached worker register follow-up work with
+// the initiating measurement while keeping the worker's own lifetime.
+func CarryBackgroundWork(ctx, request context.Context) context.Context {
+	if work, ok := request.Value(backgroundWorkKey{}).(*lifecycle.Activity); ok {
+		return WithBackgroundWork(ctx, work)
+	}
+	return ctx
+}
+
 // BeginBackgroundWork lets a measurement join work that can outlive the
 // response while still using the request's database accounting.
 func BeginBackgroundWork(ctx context.Context) func() {

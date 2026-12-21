@@ -591,12 +591,12 @@ func (m *Manager) ProbeMetadata(ctx context.Context, user *core.User, key core.R
 	}
 	if _, _, ok := m.ResumedTracks(ctx, user, key, caps); ok {
 		m.RevealDetail(user, caps.ClientID, key)
-		m.scheduleVersionProbes(user, key, caps)
+		m.scheduleVersionProbes(ctx, user, key, caps)
 		return nil
 	}
 	if _, ok := m.WarmProbeInfo(user, caps, key); ok {
 		m.RevealDetail(user, caps.ClientID, key)
-		m.scheduleVersionProbes(user, key, caps)
+		m.scheduleVersionProbes(ctx, user, key, caps)
 		return nil
 	}
 	if user != nil && m.DetailBurst(user.ID, caps.ClientID, key) {
@@ -1140,7 +1140,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		}
 		m.mu.Unlock()
 		if !tap && reason == core.PrewarmDetail && !opts.DuringPlayback {
-			m.scheduleVersionProbes(user, key, caps)
+			m.scheduleVersionProbes(requestCtx, user, key, caps)
 			if !playProbe && !cachedMetadata {
 				m.scheduleVersionPrechecks(user, key, caps, "", core.Release{}, detailVersionPrechecks)
 			}
@@ -1313,10 +1313,21 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 	if reason == core.PrewarmBrowse {
 		browseDone = perftrace.BeginBackgroundWork(requestCtx)
 	}
+	menuRequest := m.ctx
+	var finishMenuHandoff func()
+	if reason == core.PrewarmDetail && !opts.DuringPlayback && m.supportsVersionProbes() {
+		// Keep the request's measurement active until this warm-up either
+		// admits the menu read or exits without one.
+		menuRequest = episodeVersionMenuContext(m.ctx, requestCtx, key, caps)
+		finishMenuHandoff = perftrace.BeginBackgroundWork(menuRequest)
+	}
 	go func() {
 		defer m.wg.Done()
 		if browseDone != nil {
 			defer browseDone()
+		}
+		if finishMenuHandoff != nil {
+			defer finishMenuHandoff()
 		}
 		defer close(e.finished)
 		var result core.PrefetchResult
@@ -1424,7 +1435,7 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 		if reason == core.PrewarmDetail && !opts.DuringPlayback {
 			defer func() {
 				if ctx.Err() == nil && (tap || e.extrasOwner.Err() == nil && time.Now().Before(e.extrasUntil)) {
-					m.scheduleVersionProbes(&u, key, caps)
+					m.scheduleVersionProbes(menuRequest, &u, key, caps)
 				}
 			}()
 			if !playProbe && !cachedMetadata && e.extrasOwner.Err() == nil {
