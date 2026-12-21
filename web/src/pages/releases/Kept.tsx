@@ -18,6 +18,7 @@ import {
   keptName,
   keptTitleParam,
   pollPlan,
+  timedSignal,
   type KeptKeep,
   type KeptPage,
   type KeptTitle,
@@ -26,8 +27,6 @@ import { KeptCard } from "./KeptCard";
 
 const KEPT_PAGE = 25;
 const BACKOFF_MS = 60_000;
-/** A page read that has not answered by then is aborted and counts as failed. */
-const READ_TIMEOUT_MS = 20_000;
 const MAX_TIMER = 2 ** 31 - 1;
 
 /** A plain line for an answer that is not a fault of the page. */
@@ -61,35 +60,6 @@ type ReadResult = "ok" | "gone" | "failed" | "skipped";
 
 /** One card read in flight: abort it, or wait for how it ended. */
 type Read = { ctl: AbortController; done: Promise<ReadResult> };
-
-/** A read's own signal: aborted with its view, or after READ_TIMEOUT_MS. */
-function timedSignal(view: AbortSignal) {
-  const ctl = new AbortController();
-  let timedOut = false;
-  const stop = () => ctl.abort();
-  view.addEventListener("abort", stop);
-  const timer = window.setTimeout(() => {
-    timedOut = true;
-    ctl.abort();
-  }, READ_TIMEOUT_MS);
-  return {
-    ctl,
-    timedOut: () => timedOut,
-    /** The request, ended by this signal even if the request ignores it. */
-    run<T>(request: Promise<T>): Promise<T> {
-      return new Promise<T>((resolve, reject) => {
-        const quit = () => reject(new DOMException("Aborted", "AbortError"));
-        if (ctl.signal.aborted) quit();
-        ctl.signal.addEventListener("abort", quit, { once: true });
-        request.then(resolve, reject);
-      });
-    },
-    done: () => {
-      window.clearTimeout(timer);
-      view.removeEventListener("abort", stop);
-    },
-  };
-}
 
 /**
  * Kept films and episodes, read a page at a time by the API's cursor. Only

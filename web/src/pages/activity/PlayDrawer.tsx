@@ -41,6 +41,7 @@ import { qualityFallback } from "../../lib/quality-fallback";
 import { releaseReasonLabel } from "../../lib/releases";
 import { useTitle } from "../../lib/titles";
 import { releaseTitleHref } from "../libraries/browser/releaseTitleHref";
+import { KeepControl } from "../releases/KeepControl";
 import { trackLanguageName } from "../viewers/shared";
 import { ToneValue } from "./ExperienceDrawer";
 import { decisionReasonLabel, mp4InterleaveRemuxLabel, networkReasonLabel } from "./types";
@@ -511,11 +512,14 @@ export function PlayDrawer({
   id,
   session,
   showReleaseAvailability = false,
+  showKeep = false,
   onClose,
 }: {
   id: string | null;
   session?: Stream | null;
   showReleaseAvailability?: boolean;
+  /** Offer Keep on a recorded film or episode (Activity › History). */
+  showKeep?: boolean;
   onClose: () => void;
 }) {
   const [messageOpen, setMessageOpen] = useState(false);
@@ -576,6 +580,10 @@ export function PlayDrawer({
     (media.type === "movie" || media.type === "show" || media.type === "episode")
       ? releaseTitleHref(media.key)
       : null;
+  // A recorded film or episode can be kept from its history entry. The key
+  // alone decides (plugin items have keys Keep refuses), so the block holds
+  // its place before the title's details arrive.
+  const keepTitleKey = showKeep && !live && !isLivePlay ? titleKey : undefined;
   const releaseId = live?.releaseId || p?.releaseId;
   const canBlockRelease = useCanBlockRelease();
 
@@ -845,6 +853,7 @@ export function PlayDrawer({
               </p>
             </div>
           </div>
+          {keepTitleKey ? <KeepControl titleKey={keepTitleKey} name={displayTitle} /> : null}
 
           {live ? (
             live.isLive ? (

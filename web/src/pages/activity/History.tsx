@@ -371,7 +371,9 @@ export function PlayHistory({
   const [filterOpen, setFilterOpen] = useState(false);
   const [sort, setSort] = useState<PagedTableSort | null>(DEFAULT_HISTORY_SORT);
   const [playId, openPlay] = usePlayParam();
-  const drawer = <PlayDrawer id={playId} showReleaseAvailability onClose={() => openPlay(null)} />;
+  const drawer = (
+    <PlayDrawer id={playId} showReleaseAvailability showKeep onClose={() => openPlay(null)} />
+  );
 
   const usePhoneToolbar = isPhone && Boolean(filter && onFilterChange);
   const phoneFilterActive = Boolean(

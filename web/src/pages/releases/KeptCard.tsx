@@ -1,4 +1,4 @@
-import { Badge, Button, confirmDialog } from "@braedonsaunders/appkit-ui";
+import { Badge, Button } from "@braedonsaunders/appkit-ui";
 import { ChevronDown, ChevronUp, RotateCcw, Search, X } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
@@ -12,6 +12,7 @@ import {
   canRetry,
   canSearch,
   canUnkeep,
+  confirmUnkeep,
   keptAccountName,
   keptApi,
   keptHint,
@@ -95,12 +96,7 @@ export function KeptCard({
       if (!(await onChanged(keep.key))) setNote(t("Could not refresh this title. Try again."));
     });
   const unkeep = async () => {
-    const ok = await confirmDialog({
-      title: t("Stop keeping {title}?", { title: name }),
-      message: t("Nothing is deleted from your accounts."),
-      confirmLabel: t("Stop keeping"),
-    });
-    if (!ok) return;
+    if (!(await confirmUnkeep(name))) return;
     await run(async () => {
       const out = await keptApi.unkeep(keep.key);
       // The note says what changed; the card already shows it, whatever the

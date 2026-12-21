@@ -28,6 +28,7 @@ import { localToday } from "../../calendar/model";
 import { AddNzbDrawer, type AddNzbTarget } from "./AddNzbDrawer";
 import { CatalogTags, EditCatalogTags, useCatalogTags } from "./CatalogTags";
 import { loadTitleSpending, TitleSpending } from "./TitleSpending";
+import { KeepControl } from "../../releases/KeepControl";
 import { TitleAvailability } from "./TitleAvailability";
 import { TitleEpisodeOrder } from "./TitleEpisodeOrder";
 import { EditTitleDetails } from "./EditTitleDetails";
@@ -744,6 +745,7 @@ function Overview({
       </div>
       <div className="catalog-detail-body">
         <LibraryStatusSection titleKey={title.key} status={library} onChanged={onLibraryReload} />
+        <KeepControl titleKey={title.key} name={title.title} />
         <ArrTitleFacts arr={arr} />
         {isShow ? (
           <NextEpisodeCard

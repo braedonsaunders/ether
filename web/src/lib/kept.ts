@@ -1,3 +1,4 @@
+import { confirmDialog } from "@braedonsaunders/appkit-ui";
 import { localized, t } from "../i18n";
 import { ApiError, apiFetch } from "./api";
 import { formatDateTime } from "./format";
@@ -75,9 +76,15 @@ export const keptApi = {
     apiFetch<KeptPage>(`/kept/${encodeURIComponent(key)}${details ? "?details=1" : ""}`, {
       signal,
     }),
-  unkeep: (key: string) =>
+  keep: (key: string, signal?: AbortSignal) =>
+    apiFetch<{ keepId: number; key: string }>(`/kept/${encodeURIComponent(key)}`, {
+      method: "PUT",
+      signal,
+    }),
+  unkeep: (key: string, signal?: AbortSignal) =>
     apiFetch<{ removed: boolean; stillKept: boolean }>(`/kept/${encodeURIComponent(key)}`, {
       method: "DELETE",
+      signal,
     }),
   act: (key: string, action: "retry" | "search") =>
     apiFetch<{ batch: string }>(`/kept/${encodeURIComponent(key)}/${action}`, { method: "POST" }),
@@ -87,13 +94,122 @@ export const keptApi = {
 export function keptAccess(admins: AdminsSession | null | undefined) {
   const role = admins?.role;
   const has = (p: string) => !role || !!role.fullAccess || role.permissions.includes(p);
-  return { manage: has("sources.manage") };
+  const manage = has("sources.manage");
+  return { view: manage || has("sources.view"), manage };
 }
 
 /** ?title= names one catalogue key; the server says whether it can be kept. */
 export function keptTitleParam(raw: string | null): string | null | undefined {
   if (raw === null) return undefined;
   return /^[1-9][0-9]{0,18}$/.test(raw) ? raw : null;
+}
+
+/** A catalogue key's kind: the digits above the last fifteen. */
+const KEY_KIND_BASE = 10n ** 15n;
+const KEY_KIND_MOVIE = 1n;
+const KEY_KIND_EPISODE = 4n;
+/** Allocated episode keys sit inside the local range, exclusive at both ends. */
+const ALLOCATED_EPISODE_BASE = 9_007_199_000_000_000n;
+const ALLOCATED_EPISODE_END = ALLOCATED_EPISODE_BASE + 250_000_000n;
+const INT64_MAX = 2n ** 63n - 1n;
+
+/**
+ * The key the Keep API takes for this one, written plainly, or null when the
+ * server refuses it. It mirrors internal/admin/kept.go keptKey:
+ * core.ParseRatingKey reads the key with strconv.ParseInt (a "+" or "-" sign
+ * and leading zeros pass), keptKey refuses zero and below, RatingKey.Valid
+ * wants a payload above zero, and RatingKey.Kind must be a film or an
+ * episode, allocated episodes included. Shows, seasons, plugin, local and
+ * pre-roll keys are not kept, so nothing offers it there.
+ */
+export function keptKeepKey(raw: string): string | null {
+  const m = /^([+-]?)([0-9]+)$/.exec(raw);
+  if (!m || m[1] === "-") return null;
+  const k = BigInt(m[2]!);
+  if (k <= 0n || k > INT64_MAX) return null;
+  if (k > ALLOCATED_EPISODE_BASE && k < ALLOCATED_EPISODE_END) return k.toString();
+  const kind = k / KEY_KIND_BASE;
+  if (kind !== KEY_KIND_MOVIE && kind !== KEY_KIND_EPISODE) return null;
+  return k % KEY_KIND_BASE > 0n ? k.toString() : null;
+}
+
+// Keep and Stop keeping in flight, by title key, from any view of the title.
+const keptWrites = new Map<string, Promise<void>>();
+
+/**
+ * The write in flight for this title, if any. It never fails and settles
+ * within READ_TIMEOUT_MS, so a view waiting on it waits no longer than that.
+ */
+export function keptWriteFor(key: string): Promise<void> | undefined {
+  return keptWrites.get(key);
+}
+
+/**
+ * Sends a Keep or Stop keeping for a title with the same bounded life as a
+ * read: it fails with an AbortError after READ_TIMEOUT_MS if the server has
+ * not answered. Until it settles it is remembered by title key, so another
+ * view of the same title waits for it instead of offering the action again.
+ */
+export function keptWrite<T>(key: string, send: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const timed = timedSignal(new AbortController().signal);
+  const write = timed.run(send(timed.ctl.signal)).finally(timed.done);
+  const settled = write.then(
+    () => undefined,
+    () => undefined,
+  );
+  keptWrites.set(key, settled);
+  void settled.then(() => {
+    if (keptWrites.get(key) === settled) keptWrites.delete(key);
+  });
+  return write;
+}
+
+/** One title's card on the Kept page. */
+export function keptHref(key: string): string {
+  return `/releases/kept?${new URLSearchParams({ title: key })}`;
+}
+
+/** Asks before the caller's keep goes; nothing on any account is deleted. */
+export function confirmUnkeep(name: string): Promise<boolean> {
+  return confirmDialog({
+    title: t("Stop keeping {title}?", { title: name }),
+    message: t("Nothing is deleted from your accounts."),
+    confirmLabel: t("Stop keeping"),
+  });
+}
+
+/** A Keep read that has not answered by then is aborted and counts as failed. */
+export const READ_TIMEOUT_MS = 20_000;
+
+/**
+ * A read's own signal: aborted with the view that started it, or after
+ * READ_TIMEOUT_MS. run() ends the request even if the request ignores it.
+ */
+export function timedSignal(view: AbortSignal) {
+  const ctl = new AbortController();
+  let timedOut = false;
+  const stop = () => ctl.abort();
+  view.addEventListener("abort", stop);
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    ctl.abort();
+  }, READ_TIMEOUT_MS);
+  return {
+    ctl,
+    timedOut: () => timedOut,
+    run<T>(request: Promise<T>): Promise<T> {
+      return new Promise<T>((resolve, reject) => {
+        const quit = () => reject(new DOMException("Aborted", "AbortError"));
+        if (ctl.signal.aborted) quit();
+        ctl.signal.addEventListener("abort", quit, { once: true });
+        request.then(resolve, reject);
+      });
+    },
+    done: () => {
+      window.clearTimeout(timer);
+      view.removeEventListener("abort", stop);
+    },
+  };
 }
 
 export function keptKind(state: string): KeptKind {
