@@ -130,10 +130,20 @@ VALUES(?,'usenet',?,?,?,?,?,?) ON CONFLICT(protocol,content_key) DO UPDATE SET
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=?,revision=revision+1 WHERE hold_id=?`, out.ID, id); err != nil {
+		var moved []any // bindings lockRekey locked, whose jobs lose their revision
+		err = st.each(ctx, `UPDATE keep_bindings SET hold_id=?,revision=revision+1 WHERE hold_id=? RETURNING keep_id,title_key`, func(rows *sql.Rows) error {
+			var keep, title int64
+			err := rows.Scan(&keep, &title)
+			moved = append(moved, keep, title)
 			return err
+		}, out.ID, id)
+		if err == nil {
+			err = st.releaseParked(ctx, parked)
 		}
-		if err := st.releaseParked(ctx, parked); err != nil {
+		for i := 0; i < len(moved) && err == nil; i += 2 {
+			err = st.refreshNeeds(ctx, oneBinding, moved[i:i+2]...)
+		}
+		if err != nil {
 			return err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at)
@@ -344,6 +354,9 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		return err
 	}
 	if err := s.cancelParked(ctx, parked); err != nil {
+		return err
+	}
+	if err := s.refreshNeeds(ctx, oneBinding, b.KeepID, b.TitleKey); err != nil {
 		return err
 	}
 	if b.HoldID != 0 {

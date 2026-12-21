@@ -45,13 +45,19 @@ const resetWaitsSQL = `UPDATE keep_jobs SET wait_provider_id='',wait_account_fp=
  outcome='looking',park='',retry_at=0,wait_until=0,waiting_since=0,due_at=0,updated_at=?,revision=revision+1
  WHERE ` + waitingAccounts + ` AND wait_provider_id=? AND wait_account_fp<>?`
 
-func (s *Store) resetWaits(ctx context.Context, provider, current string) error {
+// resetWaits adds the jobs it reset to ids; the caller refreshes their
+// bindings once all its job writes are done.
+func (s *Store) resetWaits(ctx context.Context, provider, current string, ids *[]int64) error {
 	now, err := s.DatabaseTime(ctx)
 	if err != nil {
 		return err
 	}
-	_, err = s.db.ExecContext(ctx, resetWaitsSQL, ms(now), provider, current)
-	return err
+	return s.each(ctx, resetWaitsSQL+` RETURNING id`, func(rows *sql.Rows) error {
+		var id int64
+		err := rows.Scan(&id)
+		*ids = append(*ids, id)
+		return err
+	}, ms(now), provider, current)
 }
 
 // PrepareAccountReads revisits replaced accounts on leadership or settings
@@ -59,11 +65,12 @@ func (s *Store) resetWaits(ctx context.Context, provider, current string) error 
 func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]string) error {
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
 		// Seek once per waiting provider, including removed entries.
+		var ids []int64
 		for provider := ""; configured != nil; {
 			// Rotation alone says nothing about the user. RememberAccount
 			// handles a confirmed change, including after a key rotation.
 			if _, present := configured[provider]; !present {
-				if err := st.resetWaits(ctx, provider, ""); err != nil {
+				if err := st.resetWaits(ctx, provider, "", &ids); err != nil {
 					return 0, err
 				}
 			}
@@ -74,6 +81,9 @@ func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]s
 			if err != nil {
 				return 0, err
 			}
+		}
+		if err := st.refreshJobs(ctx, ids); err != nil {
+			return 0, err
 		}
 		_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`)
 		return 0, err
@@ -125,7 +135,11 @@ func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp st
 			return 0, nil
 		}
 		if user != fp {
-			if err = st.resetWaits(ctx, provider, fp); err != nil {
+			var ids []int64
+			if err = st.resetWaits(ctx, provider, fp, &ids); err == nil {
+				err = st.refreshJobs(ctx, ids)
+			}
+			if err != nil {
 				return 0, err
 			}
 		}

@@ -2,6 +2,7 @@ package keep
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -186,6 +187,9 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 			return err
 		}
 		created = true
+		if err := s.WithTx(tx).refreshNeeds(ctx, oneBinding, k.ID, j.TitleKey); err != nil {
+			return err
+		}
 		return s.notify(ctx, tx)
 	})
 	if created && err == nil {
@@ -195,7 +199,8 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 }
 
 // SupersedeJob cancels exactly the version the caller observed and
-// captures current settings and binding revisions for the replacement.
+// captures current settings and binding revisions for the replacement,
+// which starts a batch of its own.
 func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, error) {
 	var out Job
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -211,7 +216,7 @@ func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, e
  WHERE id=? AND keep_id=? AND title_key=? AND revision=? AND status IN ('queued','running','waiting')`, ms(at), old.ID, old.KeepID, old.TitleKey, old.Revision)); err != nil {
 			return err
 		}
-		out, err = st.AddJob(ctx, Job{KeepID: old.KeepID, TitleKey: old.TitleKey, Kind: kind, Batch: old.Batch})
+		out, err = st.AddJob(ctx, Job{KeepID: old.KeepID, TitleKey: old.TitleKey, Kind: kind, Batch: rand.Text()})
 		return err
 	})
 	if err == nil {
@@ -323,6 +328,10 @@ WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','runn
 		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale
+	}
+	// A lease renewal or a progress note changes neither.
+	if err == nil && (out.Status != current.Status || out.Outcome != current.Outcome) {
+		err = s.refreshNeeds(ctx, oneBinding, out.KeepID, out.TitleKey)
 	}
 	return out, err
 }
@@ -784,10 +793,12 @@ func (s *Store) lockIDs(ctx context.Context, query string, args ...any) ([]int64
 }
 
 // releaseParked releases the parks a rekey's lockParked returned, with the
-// binding revisions the rekey wrote.
+// binding revisions the rekey wrote, which can make a stale job current.
 func (s *Store) releaseParked(ctx context.Context, ids []int64) error {
-	_, err := s.byIDs(ctx, releaseRekey, ids)
-	return err
+	if _, err := s.byIDs(ctx, releaseRekey, ids); err != nil {
+		return err
+	}
+	return s.refreshJobs(ctx, ids)
 }
 
 // cancelParked cancels the parked jobs lockTitlePark returned.
@@ -844,12 +855,12 @@ func (s *Store) closeInvalid(ctx context.Context, id, revision int64) (int64, er
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='failed',outcome=?,reason=?,park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,owner_node='',lease_until=0,revision=revision+1,updated_at=?
- WHERE id=? AND revision=? AND status IN ('queued','waiting')`, JobExhausted, ReasonInvalidJob, ms(at), id, revision)
-	if err != nil {
-		return 0, err
+	n, err := changedRows(s.db.ExecContext(ctx, `UPDATE keep_jobs SET status='failed',outcome=?,reason=?,park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,owner_node='',lease_until=0,revision=revision+1,updated_at=?
+ WHERE id=? AND revision=? AND status IN ('queued','waiting')`, JobExhausted, ReasonInvalidJob, ms(at), id, revision))
+	if err == nil && n > 0 {
+		err = s.refreshJobs(ctx, []int64{id})
 	}
-	return res.RowsAffected()
+	return n, err
 }
 
 // Unblocked is what Unblock found for a due job its claim refused.
@@ -925,7 +936,7 @@ func changedRows(res sql.Result, err error) (int64, error) {
 // with every expired lease, or the expired leases alone, read from the
 // partial indexes of running jobs (keep_jobs_owner, keep_jobs_lease). The
 // update then changes the locked IDs only. A queued job is due at its retry
-// deadline, as dueAt says.
+// deadline, as dueAt says. Its outcome, and so job_need, stays as it was.
 const (
 	runningSQL     = `SELECT id FROM keep_jobs WHERE status='running' AND `
 	requeueStart   = `(owner_node=? OR lease_until<=?)`
