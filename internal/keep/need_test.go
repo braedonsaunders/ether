@@ -336,6 +336,75 @@ func TestNeedPending(t *testing.T) {
 	checkNeeds(t, s)
 }
 
+// A server of an earlier version writes jobs without their warnings. During a
+// rolling upgrade it can do so behind the seed's cursor, ahead of it, and
+// after the seed ended; a job it changed may have gained a warning or lost
+// one. The seed writes the right value over any it meets, and the check a
+// new leader makes corrects the rest.
+func TestNeedAfterAnEarlierServer(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	var keeps []int64
+	for i := range 600 {
+		k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(int64(i + 1))}, owner))
+		must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobFailed, Outcome: []JobOutcome{JobExhausted, JobNoRelease}[i%2]}))
+		keeps = append(keeps, k.ID)
+	}
+	checkNeeds(t, s)
+	// swap changes the jobs of titles i and i+1 as the earlier server does:
+	// one loses its warning, the other gains one.
+	swap := func(i int) {
+		must(db.ExecContext(ctx, `UPDATE keep_jobs SET outcome=CASE outcome WHEN 'exhausted' THEN 'no-release' ELSE 'exhausted' END WHERE keep_id IN (?,?)`, keeps[i], keeps[i+1]))
+	}
+	seed := seedNeeds(store.DialectOf(db))
+	chunk := func(cursor string) (string, bool) {
+		tx := must(db.BeginTx(ctx, nil))
+		defer tx.Rollback()
+		next, done := must3(seed(ctx, tx, cursor))
+		check(t, tx.Commit())
+		return next, done
+	}
+	next, _ := chunk("")
+	next, _ = chunk(next)
+	swap(10)  // behind the cursor
+	swap(500) // ahead of it
+	for done := false; !done; {
+		next, done = chunk(next)
+	}
+	swap(200)
+	wrong := func() (n int) {
+		for i, id := range keeps {
+			var need, outcome JobOutcome
+			check(t, db.QueryRowContext(ctx, `SELECT b.job_need,j.outcome FROM keep_bindings b JOIN keep_jobs j ON j.keep_id=b.keep_id WHERE b.keep_id=?`, id).Scan(&need, &outcome))
+			if (need == JobExhausted) != (outcome == JobExhausted) {
+				n++
+				if i >= 256 {
+					t.Errorf("the seed left title %d wrong", i)
+				}
+			}
+		}
+		return n
+	}
+	if n := wrong(); n != 4 {
+		t.Fatalf("%d wrong warnings before the check, want the 4 behind the seed", n)
+	}
+	// A server that lost the lead corrects nothing.
+	if _, _, err := s.AsLeader("gone", 7).CheckNeeds(ctx, ""); !errors.Is(err, ErrNotLeader) {
+		t.Fatalf("not the leader: %v", err)
+	}
+	if n := wrong(); n != 4 {
+		t.Fatalf("%d wrong warnings after a refused check", n)
+	}
+	chunks := 0
+	for cursor, done := "", false; !done; chunks++ {
+		cursor, done = must3(s.CheckNeeds(ctx, cursor))
+	}
+	if chunks != 4 { // the first reads nothing
+		t.Errorf("%d chunks for 600 titles", chunks)
+	}
+	checkNeeds(t, s)
+}
+
 func TestNeedIndex(t *testing.T) { checkIndexAfterListening(t, 20, "keep_bindings_attention") }
 
 func TestNeedPlans(t *testing.T) {
@@ -376,20 +445,20 @@ func TestNeedPlans(t *testing.T) {
 	// Pages stay within their keys with a tenth of the titles flagged.
 	seedAll(`keep_id BETWEEN 2000 AND 2999`, 1003)
 	page := []any{2100, 0, 2199, 2198, 2100, 2199} // the 100 warnings after keep 2100
-	for _, q := range []string{latestJobsSQL(d, attentionRange(d)), bindingQuery + attentionRange(d)} {
+	for _, q := range []string{latestJobsSQL(d, jobColumns, attentionRange(d)), bindingQuery + attentionRange(d)} {
 		checkBounded(t, db, q, page, 100)
 	}
 	if got := must(s.AttentionPage(ctx, 2100, 0, 100, Evidence{})); len(got) != 100 || got[99].KeepID != 2199 {
 		t.Fatalf("page of %d", len(got))
 	}
-	const lockSQL = `SELECT keep_id,title_key,revision FROM keep_bindings b`
+	const lockSQL = `SELECT keep_id,title_key,revision,job_need FROM keep_bindings b`
 	const seedRange = ` WHERE (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?)`
 	checkPlans(t, s, []planRow{
 		{"warning page in order", "keep_bindings_attention", attentionKeys(100), []any{12, 11}},
-		{"warning jobs", "keep_bindings_attention&keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, attentionRange(d)), page},
+		{"warning jobs", "keep_bindings_attention&keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, attentionRange(d)), page},
 		{"warning bindings", "keep_bindings_attention", bindingQuery + attentionRange(d), page},
 		{"seed chunk end in order", "keep_bindings", `SELECT keep_id,title_key FROM keep_bindings WHERE (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key LIMIT 1 OFFSET 255`, []any{k.ID, 0}},
-		{"seed chunk jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, seedRange), []any{5000, 0, 5256, 0}},
+		{"seed chunk jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, needColumns, seedRange), []any{5000, 0, 5256, 0}},
 		{"job bindings", "keep_jobs_pkey|INTEGER PRIMARY KEY", `SELECT keep_id,title_key FROM keep_jobs WHERE id IN (?,?)`, []any{5, 6}},
 		{"lock one binding", "keep_bindings_pkey|keep_bindings_title|sqlite_autoindex_keep_bindings_1", lockSQL + oneBinding + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{12, 11}},
 		{"lock seed chunk", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", lockSQL + seedRange + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{5000, 0, 5256, 0}},
@@ -456,7 +525,7 @@ type lockOrder struct {
 }
 
 func (q lockOrder) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
-	if strings.HasPrefix(query, `SELECT keep_id,title_key,revision FROM keep_bindings b`) {
+	if strings.HasPrefix(query, `SELECT keep_id,title_key,revision,job_need FROM keep_bindings b`) {
 		*q.keys = append(*q.keys, args)
 	}
 	return q.querier.QueryContext(ctx, query, args...)

@@ -116,6 +116,10 @@ func (j Job) active() bool {
 	return j.Status == JobQueued || j.Status == JobRunning || j.Status == JobParked
 }
 
+// jobColumnsStep is the newest keep version jobColumns reads a column of; a
+// read that can run before it waits for it.
+const jobColumnsStep = 21
+
 const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop,found`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
@@ -198,14 +202,14 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 	return out, err
 }
 
-// SupersedeJob cancels exactly the version the caller observed and
-// captures current settings and binding revisions for the replacement,
-// which starts a batch of its own.
 // activeJob is the title's queued, running or waiting job, or ErrNotFound.
 func activeJob(ctx context.Context, tx *sql.Tx, keepID int64, key core.RatingKey) (Job, error) {
 	return scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting')`, keepID, key))
 }
 
+// SupersedeJob cancels exactly the version the caller observed and
+// captures current settings and binding revisions for the replacement,
+// which starts a batch of its own.
 func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, error) {
 	var out Job
 	err := s.tx(ctx, func(tx *sql.Tx) error {

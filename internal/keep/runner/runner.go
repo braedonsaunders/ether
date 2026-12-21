@@ -50,6 +50,9 @@ const (
 	// in all; then only a wake or the last deadline read runs it again.
 	retryFirst = 30 * time.Second
 	retryLast  = 30 * time.Minute
+	// needsRetry is how soon an idle leader asks again whether an upgrade
+	// has built the columns of the stored warnings.
+	needsRetry = time.Minute
 	retryTries = 7
 )
 
@@ -169,7 +172,7 @@ type verdict struct {
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func() uint64) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}}
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
 		if w.epoch == 0 {
@@ -299,7 +302,6 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	changed := 0
 	var recovered time.Time
 	observing := w.rec != nil && w.rec.Observe != nil
-	starting := !*started
 	if !*started {
 		// RunAsLeader has joined the last term, including its step.
 		// Release this node's old leases and expired ones, and give work
@@ -315,6 +317,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			return verdict{err: err}
 		}
 		*started, changed, recovered = true, n+m, at
+		if observing {
+			w.rec.changed.Store(true) // owed until it succeeds, whatever fails first
+		}
 	} else {
 		// A lease ran out: its worker stopped renewing it.
 		w.seams.note("requeue-expired")
@@ -324,7 +329,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		}
 		changed, recovered = n, at
 	}
-	if observing && (w.rec.changed.Swap(false) || starting) {
+	if err := w.checkNeeds(ctx); err != nil {
+		return verdict{err: err}
+	}
+	if observing && w.rec.changed.Swap(false) {
 		var configured map[string]string
 		if w.rec.Credentials != nil {
 			configured = w.rec.Credentials()
@@ -409,6 +417,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		at, _, _, _, readErr = w.store.NextAccountRead(ctx)
 		dueRecon = due(&d, at) || dueRecon
 	}
+	if readErr == nil && w.needs != nil && w.needs.pending {
+		due(&d, d.Now.Add(needsRetry))
+	}
 	switch {
 	case readErr != nil:
 		return verdict{err: errors.Join(err, readErr)}
@@ -437,6 +448,25 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	return verdict{d: d, read: true}
 }
 
+// checkNeeds corrects the stored warnings once a term, after a server of an
+// earlier version may have led or written. A later turn goes on where a
+// failure or an unfinished upgrade stopped it; the upgrade wakes nobody, so
+// the turn then sets a deadline of its own (needsRetry).
+func (w worker) checkNeeds(ctx context.Context) error {
+	for w.needs != nil && !w.needs.done {
+		next, done, err := w.store.CheckNeeds(ctx, w.needs.cursor)
+		if errors.Is(err, keep.ErrPending) {
+			w.needs.pending = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		*w.needs = needsCheck{cursor: next, done: done}
+	}
+	return nil
+}
+
 func report(ctx context.Context, err error) {
 	if err != nil && ctx.Err() == nil && (!errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotLeader)) {
 		slog.Warn("keep runner", "error", err)
@@ -451,6 +481,15 @@ type worker struct {
 	seams *seams
 	rec   *Reconcile  // nil: no reconciliation
 	rs    *reconState // the term's, with rec
+	needs *needsCheck // the term's; nil: no check
+}
+
+// needsCheck is how far a term's one check of the stored warnings
+// (keep.CheckNeeds) has come.
+type needsCheck struct {
+	cursor  string
+	done    bool
+	pending bool // an upgrade has not built the columns yet
 }
 
 // pass visits the jobs due at the database time it returns, from the start

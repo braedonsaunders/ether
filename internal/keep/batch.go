@@ -133,18 +133,18 @@ func jobOutcome(j *Job, revision int64) (active *Job, out JobOutcome) {
 	return nil, JobNone
 }
 
-// latestJobsSQL reads the active job, else the newest, of each binding where
-// (on keep_bindings b) selects. PostgreSQL keeps the key lookup lateral: a
+// latestJobsSQL reads columns of the active job, else the newest, of each
+// binding where (on keep_bindings b) selects. PostgreSQL keeps the key lookup lateral: a
 // generic plan can hash the whole history for IN.
-func latestJobsSQL(d store.Dialect, where string) string {
+func latestJobsSQL(d store.Dialect, columns, where string) string {
 	const current = `COALESCE(
  (SELECT id FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key AND status IN ('queued','running','waiting')),
  (SELECT id FROM keep_jobs WHERE keep_id=b.keep_id AND title_key=b.title_key ORDER BY id DESC LIMIT 1))`
 	if d == store.Postgres {
 		return `SELECT j.* FROM keep_bindings b CROSS JOIN LATERAL
- (SELECT ` + jobColumns + ` FROM keep_jobs WHERE id=` + current + ` LIMIT 1) j` + where
+ (SELECT ` + columns + ` FROM keep_jobs WHERE id=` + current + ` LIMIT 1) j` + where
 	}
-	return `SELECT ` + jobColumns + ` FROM keep_jobs WHERE id IN (SELECT ` + current + ` FROM keep_bindings b` + where + `)`
+	return `SELECT ` + columns + ` FROM keep_jobs WHERE id IN (SELECT ` + current + ` FROM keep_bindings b` + where + `)`
 }
 
 const oneBinding = ` WHERE b.keep_id=? AND b.title_key=?`
@@ -168,7 +168,7 @@ func (s *Store) each(ctx context.Context, query string, scan func(*sql.Rows) err
 }
 
 func (s *Store) readPage(ctx context.Context, p *Page, after int64, n int, e Evidence) error {
-	if ready, err := s.applied(ctx, "keep", 18); err != nil || !ready {
+	if ready, err := s.applied(ctx, "keep", 18, jobColumnsStep); err != nil || !ready {
 		return cmp.Or(err, ErrPending)
 	}
 	err := s.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id>? AND scope='title' ORDER BY id LIMIT ?`, func(rows *sql.Rows) error {
@@ -289,7 +289,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	if err != nil {
 		return nil, nil, err
 	}
-	jobs, err := s.jobs(ctx, latestJobsSQL(store.DialectOf(s.pool), where), args...)
+	jobs, err := s.jobs(ctx, latestJobsSQL(store.DialectOf(s.pool), jobColumns, where), args...)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -371,7 +371,9 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 }
 
 // needSeed fills job_need for existing bindings after both indexes exist;
-// writes keep it from keep/18 and keep/19 on (refreshNeeds).
+// writes keep it from keep/18 and keep/19 on (refreshNeeds). Both run while
+// later steps of Keep's schema may still be missing, so they read
+// needColumns only.
 const needSeed = "keep_job_need"
 
 func init() {
@@ -385,7 +387,7 @@ func init() {
 	// A dump's warnings can be older than the rule: compute each again.
 	store.RegisterRestore(needSeed, func(context.Context, *sql.Tx) (func(context.Context, *sql.Tx) error, error) {
 		return func(ctx context.Context, tx *sql.Tx) error {
-			_, err := tx.ExecContext(ctx, `UPDATE keep_bindings SET job_need='' WHERE job_need<>''`)
+			var err error
 			for cursor, done := "", false; err == nil && !done; {
 				cursor, done, err = seedNeeds(store.RestoreDialect(ctx))(ctx, tx, cursor)
 			}
@@ -415,6 +417,25 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		}
 		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, where, args...)
 	}
+}
+
+// CheckNeeds corrects the stored warnings of the next 256 bindings after
+// cursor (empty at first), in a leader's transaction, and reports whether
+// they were the last. A server from before keep/19 changes jobs without
+// their warnings, on either side of the seed, so each new leader checks them
+// all once. ErrPending until the columns are there.
+func (s *Store) CheckNeeds(ctx context.Context, cursor string) (next string, done bool, err error) {
+	if ok, err := s.applied(ctx, "keep", 18, 19); err != nil || !ok {
+		return cursor, false, cmp.Or(err, ErrPending)
+	}
+	err = s.WithLeaderTx(ctx, func(tx *sql.Tx) error {
+		next, done, err = seedNeeds(store.DialectOf(s.pool))(ctx, tx, cursor)
+		return err
+	})
+	if err != nil {
+		return cursor, false, err
+	}
+	return next, done, nil
 }
 
 // refreshNeeds writes job_need for the bindings where selects, in the
@@ -452,9 +473,14 @@ func (s *Store) refreshJobs(ctx context.Context, ids []int64) error {
 	return nil
 }
 
+// needColumns is what jobOutcome reads of a job, all from keep/1. A column
+// a later step adds must not come in here: it would stop the seed, and with
+// it the upgrade, of a database that has not reached that step.
+const needColumns = `keep_id,title_key,binding_revision,status,outcome`
+
 // fillNeeds locks the bindings in key order and, once ready says the job
-// index and the column exist, stores each one's job outcome if it warns.
-// The seed (no ready) meets an empty column: it writes warnings only.
+// index and the column exist, stores each one's job outcome if it warns,
+// and nothing if it does not, wherever that differs from what is stored.
 func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready func() (bool, error), where string, args ...any) error {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
@@ -462,29 +488,35 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready func() (bo
 		}
 	}
 	st := &Store{db: q}
-	revisions := map[[2]int64]int64{}
-	err := st.each(ctx, `SELECT keep_id,title_key,revision FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	type binding struct {
+		revision int64
+		need     JobOutcome
+	}
+	bindings := map[[2]int64]binding{}
+	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
-		var revision int64
-		err := rows.Scan(&k[0], &k[1], &revision)
-		revisions[k] = revision
+		var b binding
+		err := rows.Scan(&k[0], &k[1], &b.revision, &b.need)
+		bindings[k] = b
 		return err
 	}, args...)
-	if err != nil || len(revisions) == 0 {
+	if err != nil || len(bindings) == 0 {
 		return err
 	}
-	jobs, err := st.jobs(ctx, latestJobsSQL(d, where), args...)
 	latest := map[[2]int64]*Job{}
-	for i, j := range jobs {
-		latest[[2]int64{j.KeepID, int64(j.TitleKey)}] = &jobs[i]
-	}
-	for k, revision := range revisions {
-		_, need := jobOutcome(latest[k], revision)
+	err = st.each(ctx, latestJobsSQL(d, needColumns, where), func(rows *sql.Rows) error {
+		var j Job
+		err := rows.Scan(&j.KeepID, &j.TitleKey, &j.BindingRevision, &j.Status, &j.Outcome)
+		latest[[2]int64{j.KeepID, int64(j.TitleKey)}] = &j
+		return err
+	}, args...)
+	for k, b := range bindings {
+		_, need := jobOutcome(latest[k], b.revision)
 		if need != JobWaitedTooLong && need != JobSelectionStopped && need != JobExhausted {
 			need = JobNone
 		}
-		if err == nil && (need != JobNone || ready != nil) {
-			_, err = q.ExecContext(ctx, `UPDATE keep_bindings SET job_need=? WHERE keep_id=? AND title_key=? AND job_need<>?`, need, k[0], k[1], need)
+		if err == nil && need != b.need {
+			_, err = q.ExecContext(ctx, `UPDATE keep_bindings SET job_need=? WHERE keep_id=? AND title_key=?`, need, k[0], k[1])
 		}
 	}
 	return err
@@ -519,10 +551,11 @@ func attentionRange(d store.Dialect) string {
 	return ` WHERE b.job_need<>'' AND (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?) AND b.keep_id BETWEEN ? AND ?`
 }
 
-// attention runs read in one snapshot once the index and the seed exist.
+// attention runs read in one snapshot once the index, the seed and the
+// columns its rows show exist.
 func (s *Store) attention(ctx context.Context, read func(*Store) error) error {
 	return s.snapshot(ctx, func(s *Store) error {
-		ok, err := s.applied(ctx, "keep", 20)
+		ok, err := s.applied(ctx, "keep", 20, jobColumnsStep)
 		if ok {
 			ok, err = s.applied(ctx, needSeed, 1)
 		}
