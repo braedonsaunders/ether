@@ -62,8 +62,8 @@ func TestChannelEditorDraftApproval(t *testing.T) {
 type editorChannelService struct{ reads, writes int }
 
 func (*editorChannelService) Channels(context.Context) ([]livetv.Channel, error) { return nil, nil }
-func (*editorChannelService) StreamSourceStatuses(context.Context, string) ([]livetv.StreamSourceStatus, error) {
-	return nil, nil
+func (*editorChannelService) StreamSourceStatusesForChannels(_ context.Context, channels []livetv.Channel) [][]livetv.StreamSourceStatus {
+	return make([][]livetv.StreamSourceStatus, len(channels))
 }
 func (*editorChannelService) ImportSource(context.Context, livetv.Source) (livetv.Source, error) {
 	return livetv.Source{}, nil

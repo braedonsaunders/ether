@@ -160,7 +160,7 @@ type CollectionService interface {
 
 type LiveTVService interface {
 	Channels(ctx context.Context) ([]livetv.Channel, error)
-	StreamSourceStatuses(ctx context.Context, channelID string) ([]livetv.StreamSourceStatus, error)
+	StreamSourceStatusesForChannels(ctx context.Context, channels []livetv.Channel) [][]livetv.StreamSourceStatus
 	ImportSource(ctx context.Context, src livetv.Source) (livetv.Source, error)
 }
 

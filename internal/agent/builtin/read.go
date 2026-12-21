@@ -597,61 +597,35 @@ func readTools(d Deps) []tools.Tool {
 				if err != nil {
 					return tools.Result{}, err
 				}
-				type row struct {
-					id, number, name, kind, group string
-					enabled                       bool
-					inputs                        int
-					states                        map[string]int
-					failing                       bool
-				}
-				// Only the selected page is probed for recorded health.
-				healthOf := func(id string) (map[string]int, bool) {
+				selected, total := paged(channels, page, pageSize)
+				statuses := d.LiveTV.StreamSourceStatusesForChannels(ctx, selected)
+				out := make([]any, 0, len(selected))
+				for i, ch := range selected {
 					states := map[string]int{}
-					sts, err := d.LiveTV.StreamSourceStatuses(ctx, id)
-					if err != nil {
-						return states, false
-					}
 					healthy := false
-					for _, s := range sts {
+					for _, s := range statuses[i] {
 						states[s.State]++
 						if s.State == "available" || s.State == "unchecked" || s.State == "retry_ready" {
 							healthy = true
 						}
 					}
-					return states, len(sts) > 0 && !healthy
-				}
-				selected, total := paged(channels, page, pageSize)
-				var rows []row
-				for _, ch := range selected {
-					r := row{id: ch.ID, number: ch.Number, name: truncate(ch.Name, 120),
-						kind: ch.Kind, group: truncate(ch.Group, 80), enabled: ch.Enabled,
-						inputs: len(ch.StreamSources)}
-					if onlyFailing {
-						r.states, r.failing = healthOf(ch.ID)
-						if !r.failing {
-							continue
-						}
-					}
-					rows = append(rows, r)
-				}
-				out := make([]any, 0, len(rows))
-				for _, r := range rows {
-					if !onlyFailing {
-						r.states, r.failing = healthOf(r.id)
+					failing := len(states) > 0 && !healthy
+					if onlyFailing && !failing {
+						continue
 					}
 					m := map[string]any{
-						"id": r.id, "number": r.number, "name": r.name, "kind": r.kind,
-						"enabled": r.enabled, "inputs": r.inputs, "failing": r.failing,
+						"id": ch.ID, "number": ch.Number, "name": truncate(ch.Name, 120), "kind": ch.Kind,
+						"enabled": ch.Enabled, "inputs": len(ch.StreamSources), "failing": failing,
 					}
-					if r.group != "" {
-						m["group"] = r.group
+					if group := truncate(ch.Group, 80); group != "" {
+						m["group"] = group
 					}
-					if len(r.states) > 0 {
-						states := map[string]any{}
-						for k, v := range r.states {
-							states[k] = v
+					if len(states) > 0 {
+						counts := make(map[string]any, len(states))
+						for state, count := range states {
+							counts[state] = count
 						}
-						m["inputStates"] = states
+						m["inputStates"] = counts
 					}
 					out = append(out, m)
 				}

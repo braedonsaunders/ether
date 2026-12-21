@@ -536,6 +536,25 @@ func (s *Service) StreamSourceStatuses(ctx context.Context, channelID string) ([
 	if err != nil {
 		return nil, err
 	}
+	return s.streamSourceStatuses(c)
+}
+
+// StreamSourceStatusesForChannels reads recorded health for a page from
+// Channels. Results align with the supplied channels so the listing and health
+// use the same lineup, without another channel or archive read for each row.
+func (s *Service) StreamSourceStatusesForChannels(ctx context.Context, channels []Channel) [][]StreamSourceStatus {
+	out := make([][]StreamSourceStatus, len(channels))
+	for i, c := range channels {
+		if ctx.Err() != nil {
+			break
+		}
+		// Keep an invalid input configuration local to its row.
+		out[i], _ = s.streamSourceStatuses(c)
+	}
+	return out
+}
+
+func (s *Service) streamSourceStatuses(c Channel) ([]StreamSourceStatus, error) {
 	if c.Kind != "iptv" {
 		return []StreamSourceStatus{}, nil
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/resolver"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 type fakeEnv struct {
@@ -326,10 +328,12 @@ func (f *fakeEnv) Channels(ctx context.Context) ([]livetv.Channel, error) {
 	}, nil
 }
 
-func (f *fakeEnv) StreamSourceStatuses(ctx context.Context, channelID string) ([]livetv.StreamSourceStatus, error) {
-	return []livetv.StreamSourceStatus{
-		{ID: "ss-1", State: "cooldown"},
-	}, nil
+func (f *fakeEnv) StreamSourceStatusesForChannels(_ context.Context, channels []livetv.Channel) [][]livetv.StreamSourceStatus {
+	out := make([][]livetv.StreamSourceStatus, len(channels))
+	for i := range out {
+		out[i] = []livetv.StreamSourceStatus{{ID: "ss-1", State: "cooldown"}}
+	}
+	return out
 }
 
 func (f *fakeEnv) ImportSource(ctx context.Context, src livetv.Source) (livetv.Source, error) {
@@ -687,6 +691,90 @@ func TestReadToolsNeverMutate(t *testing.T) {
 	if _, ok := navList.Data["routes"]; !ok {
 		t.Fatalf("expected routes list from navigate({}), got %+v", navList.Data)
 	}
+}
+
+func TestMCPChannelToolReusesLineupForInputHealth(t *testing.T) {
+	ctx := t.Context()
+	db, err := store.OpenMemory(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	live, err := livetv.New(livetv.Options{DB: db})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { live.Close() })
+
+	writeChannel := func(channel livetv.Channel) {
+		t.Helper()
+		data, err := json.Marshal(channel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO livetv_channels(id,data) VALUES (?,?)
+			ON CONFLICT(id) DO UPDATE SET data=excluded.data`, channel.ID, string(data)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disabled := livetv.Channel{ID: "disabled", Number: "3", Name: "News", Kind: "iptv", Group: "Local",
+		StreamSources: []livetv.StreamSource{
+			{ID: "one", URL: "https://example.com/one"},
+			{ID: "two", URL: "https://example.com/two"},
+		}}
+	offPage := disabled
+	offPage.ID, offPage.Number = "off-page", "1"
+	writeChannel(offPage)
+	writeChannel(livetv.Channel{ID: "scheduled", Number: "2", Name: "Movies", Kind: "virtual"})
+	writeChannel(disabled)
+	writeChannel(livetv.Channel{ID: "legacy", Number: "4", Name: "Weather", Kind: "iptv", Enabled: true,
+		StreamURL: "https://example.com/weather"})
+	writeChannel(livetv.Channel{ID: "later", Number: "5", Name: "Later", Kind: "virtual"})
+
+	_, deps := buildDeps()
+	deps.LiveTV = live
+	cat := tools.NewCatalogue()
+	if err := cat.Register(builtin.All(deps)...); err != nil {
+		t.Fatal(err)
+	}
+	owner := tools.Principal{ViewerID: 1, IsOwner: true, Surface: "mcp", Scopes: []string{"read"}}
+	disabledRow := map[string]any{
+		"id": "disabled", "number": "3", "name": "News", "kind": "iptv", "group": "Local",
+		"enabled": false, "inputs": 2, "failing": true, "inputStates": map[string]any{"disabled": 2},
+	}
+	legacyRow := map[string]any{
+		"id": "legacy", "number": "4", "name": "Weather", "kind": "iptv",
+		"enabled": true, "inputs": 0, "failing": false, "inputStates": map[string]any{"unchecked": 1},
+	}
+	check := func(onlyFailing bool, maxChannelReads int64, rows []any) {
+		t.Helper()
+		measured, stats := store.WithQueryStats(ctx)
+		stats.TrackAllStatements()
+		result, err := callTool(t, cat, measured, owner, "livetv_channels", map[string]any{
+			"page": 2, "pageSize": 2, "onlyFailing": onlyFailing,
+		})
+		want := map[string]any{"page": 2, "pageSize": 2, "total": 5, "hasMore": true, "channels": rows}
+		if err != nil || !reflect.DeepEqual(result.Data, want) {
+			t.Fatalf("onlyFailing=%t: got %#v, err=%v, want %#v", onlyFailing, result.Data, err, want)
+		}
+		var reads int64
+		for _, statement := range stats.Statements() {
+			if strings.Contains(strings.ToLower(statement.SQL), "from livetv_channels") {
+				reads += statement.Count
+			}
+		}
+		if reads > maxChannelReads {
+			t.Fatalf("onlyFailing=%t: got %d channel reads, want at most %d", onlyFailing, reads, maxChannelReads)
+		}
+	}
+	check(false, 1, []any{disabledRow, legacyRow})
+	check(false, 0, []any{disabledRow, legacyRow})
+	check(true, 0, []any{disabledRow})
+
+	disabled.Enabled = true
+	disabled.StreamSources[0].Enabled = true
+	writeChannel(disabled)
+	check(true, 1, []any{})
 }
 
 func TestWriteToolsProposeBeforeMutating(t *testing.T) {

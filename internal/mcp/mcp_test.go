@@ -110,8 +110,8 @@ func (s *stubServices) CreateSpec(ctx context.Context, sp core.CollectionSpec) (
 	return &sp, nil
 }
 func (s *stubServices) Channels(ctx context.Context) ([]livetv.Channel, error) { return nil, nil }
-func (s *stubServices) StreamSourceStatuses(ctx context.Context, channelID string) ([]livetv.StreamSourceStatus, error) {
-	return nil, nil
+func (s *stubServices) StreamSourceStatusesForChannels(_ context.Context, channels []livetv.Channel) [][]livetv.StreamSourceStatus {
+	return make([][]livetv.StreamSourceStatus, len(channels))
 }
 func (s *stubServices) ImportSource(ctx context.Context, src livetv.Source) (livetv.Source, error) {
 	return src, nil
