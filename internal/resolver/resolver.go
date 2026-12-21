@@ -138,6 +138,10 @@ type Options struct {
 	// later read sees the change; a change whose cluster notification is
 	// lost is seen only at such a read. It must not block.
 	PinsChanged func()
+	// PinChanged is called with a title whose strict or preferred pin may
+	// have changed (zero: every title): after this node's pin writes and
+	// before a reload of pins another node changed. It must not block.
+	PinChanged func(core.RatingKey)
 	// SeriesNamesake reports a same-name show with a different premiere year.
 	SeriesNamesake func(ctx context.Context, show core.RatingKey, title string, year int) (bool, error)
 	// SeriesYearConflict reports whether the catalogue holds a different
@@ -459,6 +463,7 @@ type Service struct {
 	invalidated          func(context.Context, string)
 	pinVisibilityChanged func()
 	pinsChanged          func()
+	pinChanged           func(core.RatingKey)
 
 	savedVersionCandidates func(context.Context, *core.Title) []core.Release
 
@@ -644,6 +649,7 @@ func New(indexer core.Indexer, health core.HealthChecker, db *sql.DB, cfg config
 		events:               opts.Events,
 		pinVisibilityChanged: opts.PinVisibilityChanged,
 		pinsChanged:          opts.PinsChanged,
+		pinChanged:           opts.PinChanged,
 	}
 	s.SetProbedMedia(opts.ProbedMedia)
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())

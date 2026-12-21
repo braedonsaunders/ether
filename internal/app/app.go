@@ -49,6 +49,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/hoststat"
 	"github.com/braedonsaunders/ether/internal/httpclient"
 	"github.com/braedonsaunders/ether/internal/identity"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/runner"
 	"github.com/braedonsaunders/ether/internal/lane"
 	"github.com/braedonsaunders/ether/internal/langfeat"
@@ -418,6 +419,7 @@ type App struct {
 	// wrappers dispatch on the payload and delegate Usenet to engine and
 	// indexers, so every consumer uses media and sources.
 	keepRunner    runner.Runner
+	keepMirror    *keep.Mirror // Ready kept titles; built before the vault and resolver report to it
 	debrid        *debrid.Service
 	media         *debrid.Engine  // core.Engine + core.HealthChecker over engine
 	sources       *debrid.Indexer // core.Indexer over indexers
@@ -1174,6 +1176,7 @@ func (a *App) applyConfig(c config.Config) {
 	a.debrid.UpdateConfig(c.Debrid)
 	if accountsChanged {
 		a.keepRunner.AccountsChanged(context.Background())
+		a.keepMirror.MarkAll()
 	}
 	a.resolver.UpdateConfig(sources)
 	previousShelfPolicy := a.catalog.PluginTitleCataloguePolicy(nil)
@@ -1428,6 +1431,9 @@ func (a *App) Run(ctx context.Context) error {
 		background.run(ctx, "debrid claim shadow", func(ctx context.Context) { debrid.RunClaimShadow(ctx, a.log.With("component", "debrid")) })
 	}
 	background.run(ctx, "keep", a.keepRunner.Run)
+	if run := a.keptRecord(); run != nil {
+		background.run(ctx, "kept ready record", func(ctx context.Context) { run(ctx) })
+	}
 	background.run(ctx, "recommendations ahead", a.loadHomesAhead)
 	background.run(ctx, "warm playback policy", func(ctx context.Context) { a.warmPlaybackPolicy(ctx) })
 	background.run(ctx, "catalog sort title repair", a.whenSettled(a.catalog.RunSortTitleRepair))
