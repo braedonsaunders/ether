@@ -3,10 +3,18 @@ package transcode
 import "github.com/braedonsaunders/ether/internal/core"
 
 type continuousQSVRoute struct {
-	route   hardwareRoute
-	encoder string
-	height  int
-	rate    rateControl
+	route       hardwareRoute
+	encoder     string
+	height      int
+	bitrateKbps int
+	rate        rateControl
+}
+
+func continuousQSVPlan(accel core.HWAccel, encoder string, height int, req EncoderRequest) continuousQSVRoute {
+	return continuousQSVRoute{
+		route: routeFor(accel), encoder: encoder, height: height,
+		bitrateKbps: req.Decision.BitrateKbps, rate: continuousVideoRate(req),
+	}
 }
 
 type continuousQSVMode uint8
@@ -69,7 +77,7 @@ func (e *continuousEncoder) tryContinuousQSVRecovery(old *continuousChild, failu
 	}
 	enc, hardware := videoEncoder(e.req.Decision.VideoCodec, old.accel, e.hardware().feat)
 	_, height := outputSize(e.req.Source.Width, e.req.Source.Height, e.req.Decision.MaxHeight)
-	plan := continuousQSVRoute{routeFor(old.accel), enc, height, continuousVideoRate(e.req)}
+	plan := continuousQSVPlan(old.accel, enc, height, e.req)
 	if !hardware || plan != old.qsvPlan || !e.m.noteContinuousQSVFailure(old.accel, plan, old.qsvCappedVBR, failure.Error()) {
 		return nil, nil
 	}

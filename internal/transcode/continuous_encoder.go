@@ -113,12 +113,6 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	if !old.rtx && (!old.hardware || e.forceCPU) {
 		return err
 	}
-	if old.rtx {
-		e.recordRTXFailure(old.attemptKey)
-	} else {
-		e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
-	}
-	e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", err)
 	old.retire()
 	// Nothing the old run still has in flight may arrive after this. Include
 	// every fully published pair before choosing the replacement sequence.
@@ -129,7 +123,16 @@ func (e *continuousEncoder) recoverFromEncoderFailure(child **continuousChild, t
 	baseStart, _ := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, e.req.StartSeq)
 	resumeStart, _ := continuousSegmentFrames(e.req.Source, e.req.SegmentDuration, e.req.LiveSource, resumeSeq)
 	tsOffsetTick := resumeStart - baseStart
-	replacement, startErr := e.startOrdinaryChild(resumeSeq, tick, tsOffsetTick)
+	replacement, startErr := e.tryContinuousQSVRecovery(old, err, resumeSeq, tick, tsOffsetTick)
+	if replacement == nil {
+		if old.rtx {
+			e.recordRTXFailure(old.attemptKey)
+		} else {
+			e.gpuFailover.rejectEncoderFailure(e.m, runSpec{Accel: old.accel}, nil, err.Error(), "live hardware encoder failed")
+		}
+		e.m.log.Warn("continuous encoder exited; retrying", "session", e.req.SessionID, "tick", tick, "err", errors.Join(err, startErr))
+		replacement, startErr = e.startOrdinaryChild(resumeSeq, tick, tsOffsetTick)
+	}
 	if startErr != nil {
 		return startErr
 	}

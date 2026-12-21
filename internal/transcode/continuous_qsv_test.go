@@ -4,6 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -90,15 +93,41 @@ func TestContinuousQSVRateRecoveryKeepsCapAndSlot(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer func() { child.retire() }()
+			e.setChild(child)
+			e.index.setStart(time.Unix(1000, 0))
+			init := testInit("vide", 90000, 0, avc1Entry(1280, 720, 0x64, 0, 0x28))
+			publish := func(n int64) {
+				e.store.put(InitSegmentName, init)
+				e.store.put(e.index.ts(n), []byte("ts"))
+				e.store.put(e.index.mp4(n), []byte("m4s"))
+			}
+			publish(0)
+			oldRun := e.store.run
+			queued := e.Retune(RetuneStep{BitrateKbps: 2000}, RetuneStep{BitrateKbps: 3000})
 			original := runner.starts[0]
 			original.exit(encodeError)
-			failure := child.failure()
-			child.retire()
-			resumed, err := e.tryContinuousQSVRecovery(child, failure, 1, 20, 7)
-			if err != nil || resumed == nil {
+			offset0, _ := continuousSegmentFrames(req.Source, req.SegmentDuration, req.LiveSource, 0)
+			offset1, _ := continuousSegmentFrames(req.Source, req.SegmentDuration, req.LiveSource, 1)
+			tick := offset1 - offset0 + 17
+			if err := e.recoverFromEncoderFailure(&child, tick); err != nil {
 				t.Fatalf("same-device recovery failed: %v", err)
 			}
-			child = resumed
+			if e.currentChild() != child || e.skipped != 17 || e.retunes.pending == nil || e.retunes.pending.done != queued {
+				t.Fatal("recovery lost the encoder clock or a queued bitrate change")
+			}
+			latePut := httptest.NewRequest(http.MethodPut, "/"+oldRun+"/"+e.index.ts(1), strings.NewReader("old media"))
+			refused := httptest.NewRecorder()
+			e.store.serveHTTP(refused, latePut)
+			if refused.Code != http.StatusGone {
+				t.Fatalf("retired encoder can still write: HTTP %d", refused.Code)
+			}
+			publish(1)
+			e.index.refresh()
+			published := e.index.Since(-1, 8)
+			if len(published) != 2 || published[0].Generation == published[1].Generation ||
+				!published[0].Start.Add(published[0].Duration).Equal(published[1].Start) {
+				t.Fatalf("replacement cut the published clock or reused the old generation: %+v", published)
+			}
 			retry := runner.starts[1]
 			a, b := original.cmd.Args, retry.cmd.Args
 			if argValue(a, "-b:v") != argValue(a, "-maxrate") || argValue(b, "-b:v") == argValue(b, "-maxrate") || hasArg(b, "-global_quality") {
@@ -112,46 +141,47 @@ func TestContinuousQSVRateRecoveryKeepsCapAndSlot(t *testing.T) {
 			m.mu.Lock()
 			held := len(m.slotHolders) == 1 && m.slotHolders[0] == slot && !slot.released
 			m.mu.Unlock()
-			if !held || runner.peak != 1 || child.startSeq != 1 || child.startTick != 20 {
+			if !held || runner.peak != 1 || child.startSeq != 1 || child.startTick != tick {
 				t.Fatalf("slot held=%v, peak processes=%d, resume seq=%d tick=%d", held, runner.peak, child.startSeq, child.startTick)
 			}
 			t.Logf("same device %s, one process and slot, target %s -> %s, peak %s, buffer %s", device,
 				argValue(a, "-b:v"), argValue(b, "-b:v"), argValue(b, "-maxrate"), argValue(b, "-bufsize"))
-			// A new child uses the qualified rate directly. The sibling codec
-			// and the other render node retain their original selection.
+			// A planned bitrate change starts in its ordinary mode. Returning
+			// to the original rate uses its cached VBR plan directly.
 			child.retire()
-			child, err = e.startOrdinaryChild(1, 20, 7)
-			if err != nil || argValue(runner.starts[2].cmd.Args, "-b:v") != argValue(b, "-b:v") {
+			offset2, _ := continuousSegmentFrames(req.Source, req.SegmentDuration, req.LiveSource, 2)
+			e.req.Decision.BitrateKbps = 2000
+			child, err = e.startOrdinaryChild(2, offset2-offset0+17, offset2-offset0)
+			if err != nil || child.qsvCappedVBR || argValue(runner.starts[2].cmd.Args, "-qsv_device") != device {
+				t.Fatalf("a planned bitrate change inherited VBR or switched device: %v", err)
+			}
+			child.retire()
+			e.req.Decision.BitrateKbps = req.Decision.BitrateKbps
+			child, err = e.startOrdinaryChild(2, offset2-offset0+17, offset2-offset0)
+			if err != nil || argValue(runner.starts[3].cmd.Args, "-b:v") != argValue(b, "-b:v") {
 				t.Fatalf("the next start did not retain capped VBR: %v", err)
 			}
+			e.setChild(child)
 			plan := child.qsvPlan
 			other := e.hw.alternatives[0].hw
 			variants := []struct {
 				accel core.HWAccel
 				plan  continuousQSVRoute
 			}{
-				{e.hw.hw, continuousQSVRoute{plan.route, "hevc_qsv", plan.height, plan.rate}},
-				{other, continuousQSVRoute{routeFor(other), plan.encoder, plan.height, plan.rate}},
-				{e.hw.hw, continuousQSVRoute{plan.route, plan.encoder, 480, plan.rate}},
-				{e.hw.hw, continuousQSVRoute{plan.route, plan.encoder, plan.height, rateControl{MaxrateKbps: 2500}}},
+				{e.hw.hw, continuousQSVPlan(e.hw.hw, "hevc_qsv", plan.height, req)},
+				{other, continuousQSVPlan(other, plan.encoder, plan.height, req)},
+				{e.hw.hw, continuousQSVPlan(e.hw.hw, plan.encoder, 480, req)},
 			}
 			for _, shape := range variants {
 				if m.continuousQSVMode(shape.accel, shape.plan) != continuousQSVDefault {
 					t.Fatalf("a different device, codec or cap inherited the failed mode: %+v", shape.plan)
 				}
 			}
-			runner.starts[2].exit(encodeError)
-			failure = child.failure()
-			child.retire()
-			if repeated, err := e.tryContinuousQSVRecovery(child, failure, 1, 21, 7); repeated != nil || err != nil {
-				t.Fatalf("unexpected second same-device retry: %v", err)
-			}
-			fallback, err := e.startOrdinaryChild(1, 21, 7)
-			if err != nil {
+			runner.starts[3].exit(encodeError)
+			if err := e.recoverFromEncoderFailure(&child, offset2-offset0+20); err != nil {
 				t.Fatal(err)
 			}
-			child = fallback
-			if len(runner.starts) != 4 || argValue(runner.starts[3].cmd.Args, "-qsv_device") != otherDevice {
+			if len(runner.starts) != 5 || runner.peak != 1 || argValue(runner.starts[4].cmd.Args, "-qsv_device") != otherDevice {
 				t.Fatal("VBR failure did not fall back exactly once to the next device")
 			}
 		})

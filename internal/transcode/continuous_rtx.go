@@ -586,7 +586,7 @@ func (e *continuousEncoder) startOrdinaryChildOn(startSeq, startTick, tsOffsetTi
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
 			continue
 		}
-		qsvPlan = continuousQSVRoute{routeFor(accel), enc, h, continuousVideoRate(e.req)}
+		qsvPlan = continuousQSVPlan(accel, enc, h, e.req)
 		qsvMode := e.m.continuousQSVMode(accel, qsvPlan)
 		if qsvMode == continuousQSVExhausted {
 			continue
