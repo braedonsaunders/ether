@@ -81,13 +81,17 @@ func (s *Store) StartRead(ctx context.Context, provider, fp string) (ReadStart, 
 }
 
 // Listing contains identified torrent rows. Only the scheduled reader
-// may set CanMiss, from the adapter's CanProveAbsence. Other sightings
-// can break a pair of negatives but never complete one.
+// may supply listing or exact absence evidence. Other sightings can
+// break a pair of negatives but never complete one.
 type Listing struct {
 	Items     map[string]ListedCopy
 	Uncertain map[string]bool // hashes with a queued or undecidable copy
-	CanMiss   bool
-	Current   func() bool
+	CanMiss   bool            // the walk itself proves absence
+	// CheckMissing verifies a missing item on a presence-only account.
+	// Only RouteGone proves absence. An empty answer is inconclusive.
+	CheckMissing  func(id, hash string) RouteStatus
+	StillComplete func() bool // exact requests can reveal a partial HTTP reading
+	Current       func() bool
 }
 
 type ListedCopy struct {
@@ -119,13 +123,14 @@ type readRoute struct {
 
 type readChanges struct {
 	seen, reset, first, second []readRoute
-	outage                     bool
+	unchecked                  []readRoute
+	outage, unresolved         bool
 }
 
 // Count each hold once across all aliases. Missing holds include first
 // negatives now and losses in the preceding day. Older losses fall out
 // of both sets until the copy is seen again.
-func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time) readChanges {
+func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string) readChanges {
 	var c readChanges
 	held, missing := map[int64]bool{}, map[int64]bool{}
 	covered, listed := map[int64]bool{}, map[string]bool{}
@@ -151,15 +156,20 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time) readCha
 		if r.updated >= ms(a.at) {
 			continue
 		}
+		// Only a finished sighting or a proven absence resolves a copy.
+		// An unresolved hold can contribute to an outage but never a loss.
 		switch {
 		case found && item.Hash == r.hash && item.Status == RoutePresent:
 			c.seen = append(c.seen, r)
+			continue
 		case r.status == RouteGone:
 			continue
 		case found || l.Uncertain[r.hash] || listed[r.hash] && !known:
 			if r.first.Valid {
 				c.reset = append(c.reset, r)
 			}
+		case exact != nil && (r.hash == "" || exact[r.id] != r.hash):
+			c.unchecked = append(c.unchecked, r)
 		case l.CanMiss:
 			missing[r.hold] = true
 			if !r.first.Valid {
@@ -167,6 +177,11 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time) readCha
 			} else if r.first.Int64 <= ms(a.at.Add(-accountInterval)) {
 				c.second = append(c.second, r)
 			}
+			continue
+		}
+		if l.CanMiss && !covered[r.hold] {
+			missing[r.hold] = true
+			c.unresolved = true
 		}
 	}
 	// A known copy of the same pack can select a different episode.
@@ -180,10 +195,89 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time) readCha
 	return c
 }
 
+func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]readRoute, error) {
+	rows, err := s.db.QueryContext(ctx, trackedRoutesSQL(store.DialectOf(s.pool)), store.BoolInt(l.CanMiss), a.fp)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var routes []readRoute
+	for rows.Next() {
+		var r readRoute
+		if err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.first, &r.gone, &r.covers); err != nil {
+			return nil, err
+		}
+		// Above the inventory bound retain only further exact
+		// sightings. These are bounded by the listing itself, one
+		// route per (provider, account, hash, item).
+		if len(routes) >= 16000 {
+			l.CanMiss, l.CheckMissing = false, nil
+			item := l.Items[r.id]
+			if r.provider != a.provider || item.Hash != r.hash || item.Status != RoutePresent {
+				continue
+			}
+		}
+		routes = append(routes, r)
+	}
+	return routes, rows.Err()
+}
+
+// Match the reconciliation pass's per-account lookup budget. Each ID
+// gets at most one check across aliases. Conflicts and excess IDs stay
+// unresolved. No cursor or transaction is held during these requests.
+const maxMissingChecks = 16
+
+func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []readRoute, gone map[string]string) error {
+	hashes := map[string]string{}
+	var ids []string
+	for _, r := range routes {
+		if hash, ok := hashes[r.id]; ok {
+			if hash != r.hash {
+				hashes[r.id] = ""
+			}
+		} else {
+			hashes[r.id] = r.hash
+			ids = append(ids, r.id)
+		}
+	}
+	// Advance one budget through the distinct IDs per completed reading.
+	// The account generation survives a restart or leadership change.
+	start := 0
+	if len(ids) > maxMissingChecks {
+		start = int(generation%int64(len(ids))) * maxMissingChecks
+	}
+	for i := range min(len(ids), maxMissingChecks) {
+		id := ids[(start+i)%len(ids)]
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !l.Current() {
+			return ErrStale
+		}
+		hash := hashes[id]
+		if hash == "" {
+			continue
+		}
+		switch status := l.CheckMissing(id, hash); status {
+		case RouteGone:
+			gone[id] = hash
+		case RoutePresent, RoutePending:
+			if l.Items == nil {
+				l.Items = map[string]ListedCopy{}
+			}
+			if status == RoutePending {
+				status = ""
+			}
+			l.Items[id] = ListedCopy{Hash: hash, Status: status}
+		}
+	}
+	return nil
+}
+
 // RecordSightings applies positive listings from other work. They can
 // never supply a negative, regardless of walk coverage.
 func (s *Store) RecordSightings(ctx context.Context, provider, fp string, at time.Time, l Listing) error {
-	l.CanMiss = false
+	l.CanMiss, l.CheckMissing = false, nil
 	return s.CompleteRead(ctx, ReadStart{provider: provider, fp: fp, at: at}, l)
 }
 
@@ -198,11 +292,28 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 			return fmt.Errorf("keep: invalid sighting")
 		}
 	}
+	var exact map[string]string
+	if !l.CanMiss && l.CheckMissing != nil {
+		exact = map[string]string{}
+		l.CanMiss = true
+	}
 	var notice bool
-	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+	var plan []readRoute
+	apply := func(st *Store) (int64, error) {
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
 			return 0, err
+		}
+		routes, err := st.readRoutes(ctx, a, &l)
+		if err != nil {
+			return 0, err
+		}
+		c := a.changes(routes, l, now, exact)
+		// A healthy reading finishes in this transaction. Only a walk
+		// that needs provider I/O must recheck the routes in a new one.
+		if l.CheckMissing != nil && len(c.unchecked) > 0 {
+			plan = c.unchecked
+			return 0, nil
 		}
 		if l.CanMiss {
 			if _, err = st.db.ExecContext(ctx, `INSERT INTO keep_account_reads(provider_id,account_fp,updated_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, a.provider, a.fp, ms(now)); err != nil {
@@ -212,39 +323,23 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 				return 0, err
 			}
 		}
-		rows, err := st.db.QueryContext(ctx, trackedRoutesSQL(store.DialectOf(st.pool)), store.BoolInt(l.CanMiss), a.fp)
-		if err != nil {
-			return 0, err
-		}
-		defer rows.Close()
-		var routes []readRoute
-		for rows.Next() {
-			var r readRoute
-			if err = rows.Scan(&r.provider, &r.hold, &r.id, &r.hash, &r.status, &r.updated, &r.first, &r.gone, &r.covers); err != nil {
-				return 0, err
-			}
-			// Above the inventory bound retain only further exact
-			// sightings. These are bounded by the listing itself, one
-			// route per (provider, account, hash, item).
-			if len(routes) >= 16000 {
-				l.CanMiss = false
-				item := l.Items[r.id]
-				if r.provider != a.provider || item.Hash != r.hash || item.Status != RoutePresent {
-					continue
-				}
-			}
-			routes = append(routes, r)
-		}
-		if err = rows.Err(); err != nil {
-			return 0, err
-		}
-		c := a.changes(routes, l, now)
 		notice, err = st.applyRead(ctx, a, c, now, l.CanMiss)
 		if err == nil && !l.Current() {
 			return 0, ErrStale
 		}
 		return 0, err
-	})
+	}
+	_, err := s.fenced(ctx, apply)
+	if err == nil && len(plan) != 0 {
+		if err = l.checkMissing(ctx, a.generation, plan, exact); err != nil {
+			return err
+		}
+		l.CheckMissing = nil
+		if l.StillComplete != nil && !l.StillComplete() {
+			l.CanMiss = false
+		}
+		_, err = s.fenced(ctx, apply)
+	}
 	if err == nil && notice {
 		slog.Warn("keep: account losses frozen", "provider", a.provider)
 	}
@@ -268,6 +363,17 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		}
 		notice = err == nil
 		c.second = nil
+	} else if c.unresolved {
+		// A low share cannot release a freeze until every hold resolves.
+		if len(c.second) > 0 {
+			var frozen bool
+			if err := s.db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp=?)", a.fp).Scan(&frozen); err != nil {
+				return false, err
+			}
+			if frozen {
+				c.second = nil
+			}
+		}
 	} else if complete && !c.outage {
 		err := changed(s.db.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=?`, a.fp))
 		if err != nil && err != ErrStale {

@@ -101,6 +101,8 @@ func TestObservationLoss(t *testing.T) {
 	}{
 		{"early", 3, 1, 6*time.Hour - time.Millisecond, false},
 		{"boundary", 3, 1, 6 * time.Hour, true},
+		{"exact early", 3, 1, 6*time.Hour - time.Millisecond, false},
+		{"exact boundary", 3, 1, 6 * time.Hour, true},
 		{"one of one", 1, 1, 6 * time.Hour, true},
 		{"one of two", 2, 1, 6 * time.Hour, true},
 		{"two of three", 3, 2, 6 * time.Hour, true},
@@ -120,6 +122,13 @@ func TestObservationLoss(t *testing.T) {
 			ctx := t.Context()
 			s, db, clock := newTestStore(t)
 			items := observed(nil)
+			if strings.HasPrefix(tc.name, "exact ") {
+				items.CanMiss = false
+				items.CheckMissing = func(id, hash string) RouteStatus {
+					clock.db = clock.db.Add(time.Second)
+					return RouteGone
+				}
+			}
 			var holds []Hold
 			for i := 1; i <= tc.total; i++ {
 				id := fmt.Sprint(i)
@@ -240,6 +249,7 @@ func TestObservationWindow(t *testing.T) {
 	}{
 		{"staggered", 12 * time.Hour, false, true},
 		{"same pack different episode", 12 * time.Hour, false, true},
+		{"exact same pack different episode", 12 * time.Hour, false, true},
 		{"returned within window", 12 * time.Hour, true, false},
 		{"expired", 25 * time.Hour, false, false},
 	} {
@@ -251,7 +261,7 @@ func TestObservationWindow(t *testing.T) {
 				_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
 				holds = append(holds, h)
 			}
-			otherEpisode := tc.name == "same pack different episode"
+			otherEpisode := strings.HasSuffix(tc.name, "same pack different episode")
 			if otherEpisode {
 				must(db.ExecContext(ctx, "UPDATE keep_bindings SET file_path='S01E01.mkv' WHERE hold_id=?", holds[0].ID))
 				check(t, s.PutRoute(ctx, Route{HoldID: holds[0].ID, ProviderID: "p", AccountFP: "a", ItemID: "1b", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{Paths: []string{"S01E02.mkv"}}}))
@@ -264,6 +274,10 @@ func TestObservationWindow(t *testing.T) {
 			for i, delay := range []time.Duration{accountInterval, accountInterval, tc.delay - accountInterval, accountInterval} {
 				clock.db = clock.db.Add(delay)
 				l := observed(nil)
+				if strings.HasPrefix(tc.name, "exact ") {
+					l.CanMiss = false
+					l.CheckMissing = func(id, hash string) RouteStatus { return RouteGone }
+				}
 				if otherEpisode {
 					l.Items["1b"] = ListedCopy{Hash: holds[0].ContentKey, Status: RoutePresent}
 				}
@@ -419,7 +433,7 @@ func TestObservationPlans(t *testing.T) {
 }
 
 func TestObservationChangeDuringRead(t *testing.T) {
-	for _, event := range []string{"rotation", "unkeep", "refresh", "leadership", "reload", "partial"} {
+	for _, event := range []string{"rotation", "unkeep", "refresh", "leadership", "reload", "reload during lookup", "partial"} {
 		t.Run(event, func(t *testing.T) {
 			ctx := t.Context()
 			s, _, clock := newTestStore(t)
@@ -447,6 +461,15 @@ func TestObservationChangeDuringRead(t *testing.T) {
 			case "leadership":
 				s = s.AsLeader("stale", 123)
 				want = 1
+			case "reload during lookup":
+				want = 1
+				current := true
+				l.Current = func() bool { return current }
+				l.CanMiss = false
+				l.CheckMissing = func(id, hash string) RouteStatus {
+					current = false
+					return RouteGone
+				}
 			case "reload":
 				l.Current = func() bool { return false }
 				want = 1
@@ -456,7 +479,7 @@ func TestObservationChangeDuringRead(t *testing.T) {
 				delete(l.Items, "1")
 			}
 			err := s.CompleteRead(ctx, a, l)
-			if event == "leadership" || event == "reload" || event == "rotation" {
+			if event == "leadership" || event == "reload" || event == "reload during lookup" || event == "rotation" {
 				if !errors.Is(err, ErrStale) {
 					t.Fatal(err)
 				}
@@ -679,6 +702,243 @@ func TestObservationAccountRecovery(t *testing.T) {
 			read("p", 1, 1, true)
 			if route(1).Status != RouteGone {
 				t.Fatal("first miss lost on rotation")
+			}
+		})
+	}
+}
+
+// A definite answer counts independently. Unresolved holds can increase
+// the outage count but cannot be marked gone or clear a freeze.
+func TestObservationExact(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		total, omitted, lookups int
+		freeze, gone            bool
+	}{
+		{"single", 1, 1, 1, false, true},
+		{"aliases", 6, 3, 3, true, false},
+		{"small below half", 6, 2, 2, false, true},
+		{"quarter", 12, 3, 3, true, false},
+		{"all seen", 6, 0, 0, false, false},
+		{"unscheduled", 6, 1, 0, false, false},
+		{"at budget", 65, 16, 16, false, true},
+		{"past budget", 100, 17, 16, false, true},
+		{"rotate", 17, 17, 16, false, true},
+		{"past budget at threshold", 65, 17, 16, true, false},
+		{"sighting during lookup", 1, 1, 1, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			l := observed(nil)
+			l.CanMiss = false
+			var holds []Hold
+			for i := 1; i <= tc.total; i++ {
+				provider := "p"
+				if tc.name == "aliases" && i == 3 {
+					provider = "q"
+				}
+				id := fmt.Sprint(i)
+				_, h := trackedCopy(t, s, i, provider, "a", id)
+				holds = append(holds, h)
+				if i > tc.omitted {
+					l.Items[id] = ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+				}
+				if tc.name == "aliases" && i == 1 {
+					check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "q", AccountFP: "a", ItemID: id, Status: RoutePresent, Origin: OriginMatched, Selection: Selection{All: true}}))
+				}
+			}
+			rounds := 2
+			if tc.name == "rotate" {
+				rounds = 3
+			}
+			negatives := map[string]int{}
+			for round := range rounds {
+				if tc.name == "rotate" {
+					s = clock.store(db)
+					clear(l.Items)
+				}
+				clock.db = clock.db.Add(accountInterval)
+				start := must(s.StartRead(ctx, "p", "a"))
+				asked := map[string]bool{}
+				l.CheckMissing = func(id, hash string) RouteStatus {
+					if asked[id] {
+						t.Fatal("duplicate lookup", id)
+					}
+					asked[id] = true
+					if tc.name == "rotate" && id != "17" {
+						return RoutePresent
+					}
+					negatives[id]++
+					if tc.name == "sighting during lookup" {
+						r := must(s.AllRoutes(ctx, holds[0].ID))[0]
+						r.SeenAt = clock.db
+						check(t, s.PutRoute(ctx, r))
+					}
+					return RouteGone
+				}
+				if tc.name == "unscheduled" {
+					check(t, s.RecordSightings(ctx, "p", "a", clock.db, l))
+				} else {
+					check(t, s.CompleteRead(ctx, start, l))
+				}
+				if tc.name == "rotate" && round == 1 {
+					r := must(s.AllRoutes(ctx, holds[16].ID))[0]
+					if negatives["17"] != 1 || r.Status != RoutePresent || r.Misses != 1 {
+						t.Fatalf("after two rounds: item 17 checks=%d status=%s misses=%d", negatives["17"], r.Status, r.Misses)
+					}
+				}
+				if len(asked) != tc.lookups {
+					t.Fatalf("lookups %d, want %d", len(asked), tc.lookups)
+				}
+			}
+			if tc.name == "rotate" && negatives["17"] != 2 {
+				t.Fatal("missing second check for item 17")
+			}
+			var frozen bool
+			check(t, db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp='a')").Scan(&frozen))
+			if frozen != tc.freeze {
+				t.Fatalf("freeze=%v, want %v", frozen, tc.freeze)
+			}
+			for i, h := range holds {
+				for _, r := range must(s.AllRoutes(ctx, h.ID)) {
+					if (r.Status == RouteGone) != (tc.gone && negatives[r.ItemID] >= 2) || !tc.freeze && !tc.gone && r.Misses != 0 {
+						t.Fatalf("item %d, status %s, misses %d", i+1, r.Status, r.Misses)
+					}
+				}
+			}
+		})
+	}
+}
+
+// A partial proof set cannot clear a freeze. After recovery, a missing
+// item needs two fresh checks even when it was missing before the freeze.
+func TestObservationExactRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		recover bool
+	}{
+		{"uncertain", false},
+		{"complete", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			var holds []Hold
+			for i := 1; i <= 4; i++ {
+				_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
+				holds = append(holds, h)
+			}
+			read := func(missing int, answer RouteStatus) {
+				t.Helper()
+				clock.db = clock.db.Add(accountInterval)
+				l := observed(nil)
+				l.CanMiss = false
+				l.CheckMissing = func(id, hash string) RouteStatus { return answer }
+				for i, h := range holds {
+					if i >= missing {
+						l.Items[fmt.Sprint(i+1)] = ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+					}
+				}
+				check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
+			}
+			read(3, RouteGone)
+			read(3, RouteGone)
+			answer := RouteGone
+			if !tc.recover {
+				answer = ""
+			}
+			read(1, answer)
+			var frozen bool
+			check(t, db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp='a')").Scan(&frozen))
+			if frozen == tc.recover {
+				t.Fatalf("frozen=%v", frozen)
+			}
+			if !tc.recover {
+				return
+			}
+			read(1, RouteGone)
+			if r := must(s.AllRoutes(ctx, holds[0].ID))[0]; r.Misses != 1 || r.Status != RoutePresent {
+				t.Fatal("lost on first new negative", r)
+			}
+			read(1, RouteGone)
+			if r := must(s.AllRoutes(ctx, holds[0].ID))[0]; r.Status != RouteGone {
+				t.Fatal("expected loss", r)
+			}
+		})
+	}
+}
+
+// A surviving or unverified omission cannot hide another item's definite
+// answer. An unresolved hold can still keep the account frozen.
+func TestObservationMixedAnswers(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		special            int
+		answer             RouteStatus
+		missing            int
+		frozen, wantFreeze bool
+	}{
+		{"present first", 1, RoutePresent, 2, false, false},
+		{"present last", 2, RoutePresent, 2, false, false},
+		{"partial response", 2, RoutePresent, 2, false, false},
+		{"unknown first", 1, "", 2, false, false},
+		{"unknown last", 2, "", 2, false, false},
+		{"expired first", 1, RoutePending, 3, true, true},
+		{"expired last", 3, RoutePending, 3, true, true},
+		{"unknown below threshold", 1, "", 2, true, true},
+		{"unknown at threshold", 3, "", 3, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, db, clock := newTestStore(t)
+			ctx := t.Context()
+			var holds []Hold
+			for i := 1; i <= 6; i++ {
+				_, h := trackedCopy(t, s, i, "p", "a", fmt.Sprint(i))
+				holds = append(holds, h)
+			}
+			partial := tc.name == "partial response"
+			read := func(missing int, seed bool) {
+				t.Helper()
+				clock.db = clock.db.Add(accountInterval)
+				l := observed(nil)
+				l.CanMiss = false
+				for i, h := range holds {
+					if i >= missing {
+						l.Items[fmt.Sprint(i+1)] = ListedCopy{Hash: h.ContentKey, Status: RoutePresent}
+					}
+				}
+				if !seed && tc.answer == RoutePending {
+					hash := holds[tc.special-1].ContentKey
+					l.Items["7"] = ListedCopy{Hash: hash}
+					l.Uncertain = map[string]bool{hash: true}
+				}
+				l.StillComplete = func() bool { return !partial }
+				l.CheckMissing = func(id, hash string) RouteStatus {
+					if !seed && id == fmt.Sprint(tc.special) {
+						return tc.answer
+					}
+					return RouteGone
+				}
+				check(t, s.CompleteRead(ctx, must(s.StartRead(ctx, "p", "a")), l))
+			}
+			if tc.frozen {
+				read(3, true)
+				read(3, true)
+			}
+			read(tc.missing, false)
+			read(tc.missing, false)
+			var frozen bool
+			check(t, db.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM keep_account_freezes WHERE account_fp='a')").Scan(&frozen))
+			if frozen != tc.wantFreeze {
+				t.Errorf("frozen=%v, want %v", frozen, tc.wantFreeze)
+			}
+			for i, h := range holds[:tc.missing] {
+				r := must(s.AllRoutes(ctx, h.ID))[0]
+				wantGone := i+1 != tc.special && !tc.wantFreeze && !partial
+				if (r.Status == RouteGone) != wantGone || i+1 == tc.special && tc.answer == RoutePresent && !r.SeenAt.Equal(clock.db) {
+					t.Errorf("item %d: %s, seen %v, want gone=%v", i+1, r.Status, r.SeenAt, wantGone)
+				}
 			}
 		})
 	}

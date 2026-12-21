@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -88,7 +89,9 @@ type Observation struct {
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
-	QueueRead bool
+	QueueRead     bool
+	lookupMissing func(context.Context, string) KeepLookup
+	partialHTTP   *atomic.Bool
 }
 
 func (o Observation) identified() bool {
@@ -106,6 +109,16 @@ func (o Observation) CanShowPresence() bool {
 // An Unknown row still blocks a decision about its own hash.
 func (o Observation) CanProveAbsence() bool {
 	return o.identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+}
+
+// MissingLookup returns an exact torrent check only for a scheduled
+// reading with a complete queue and torrent walk. An omission from
+// those lists alone cannot prove loss.
+func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
+	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.identified() || o.partialHTTP != nil && o.partialHTTP.Load() {
+		return nil
+	}
+	return o.lookupMissing
 }
 
 // keepPolicy is what Keep may read from a provider kind. Every kind in
@@ -224,6 +237,8 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	return o
 }
 
+const keepReadTimeout = 20 * time.Second
+
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
 // current, explicit Play, the breaker's pause, a busy account), on the kept
 // background lane, within 20 s.
@@ -231,7 +246,7 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 	if !current() || core.ExplicitPlay(ctx) {
 		return ErrListIncomplete
 	}
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
 		return err
@@ -296,6 +311,10 @@ func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
 	return nil, nil
 }
 
+// Only a scheduled reading tracks incomplete HTTP successes across all
+// its pages and subsequent exact lookups.
+type keepPartialKey struct{}
+
 // ObserveKeepAccount reads just the scheduled listing, under the same
 // policy and background limits as the full account walk.
 func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
@@ -303,7 +322,26 @@ func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clo
 	if e == nil || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) {
 		return Observation{ProviderID: providerID, Err: ErrUnsupported}
 	}
-	return s.observeKeepAccount(ctx, e, e.config(), clock)
+	deadline := time.Now().Add(keepReadTimeout)
+	var partial atomic.Bool
+	o := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, e.config(), clock)
+	if partial.Load() && o.Coverage == CoverageComplete {
+		o.Coverage = CoveragePartial
+	}
+	if o.QueueRead {
+		o.partialHTTP = &partial
+		current, credential := o.Current, o.CredentialFP
+		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {
+			if !current() {
+				return KeepLookup{Err: errKeepLookupAccount}
+			}
+			// Release the slot between requests and share the walk's timeout.
+			ctx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			return s.LookupKeepItem(context.WithValue(ctx, keepPartialKey{}, &partial), providerID, credential, ObservedTorrent, id)
+		}
+	}
+	return o
 }
 
 type keepReadHook struct {
