@@ -3,6 +3,7 @@ package keep
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,18 +12,29 @@ import (
 )
 
 func TestAccountHistory(t *testing.T) {
-	s, db, _ := newTestStore(t)
+	s, _, clock := newTestStore(t)
 	ctx := t.Context()
-	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: "pack"}))
+	_, h := trackedCopy(t, s, 1, "p", "a", "1")
+	trackedCopy(t, s, 2, "p", "b", "2")
+	trackedCopy(t, s, 3, "p", "b", "3")
 	r := Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "1", Status: RoutePresent, Origin: OriginMatched}
 	check(t, s.PutRoute(ctx, r))
 	read := func(fp string, gen int64, items map[string]RouteStatus) {
-		ageRoutes(t, db)
+		clock.db = clock.db.Add(accountInterval)
 		start := must(s.StartRead(ctx, "p", fp))
 		if start.generation != gen {
 			t.Fatal(start)
 		}
-		check(t, s.CompleteRead(ctx, start, items))
+		l := observed(nil)
+		for id, status := range items {
+			l.Items[id] = ListedCopy{Hash: h.ContentKey, Status: status}
+		}
+		if fp == "b" {
+			for _, id := range []string{"2", "3"} {
+				l.Items[id] = ListedCopy{Hash: strings.Repeat("0", 39) + id, Status: RoutePresent}
+			}
+		}
+		check(t, s.CompleteRead(ctx, start, l))
 	}
 	read("a", 0, map[string]RouteStatus{"1": RoutePresent})
 	r.AccountFP = "b"
@@ -46,7 +58,7 @@ func TestConcurrentSighting(t *testing.T) {
 	clock.t = clock.t.Add(time.Minute)
 	check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "1", Origin: OriginAdded, Status: RoutePending}))
 	clock.t = clock.t.Add(time.Minute)
-	check(t, s.CompleteRead(ctx, start, nil))
+	check(t, s.CompleteRead(ctx, start, observed(nil)))
 	if got := must(s.AllRoutes(ctx, h.ID))[0]; got.Misses != 0 || got.Status != RoutePending {
 		t.Fatal(got)
 	}

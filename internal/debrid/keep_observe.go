@@ -117,8 +117,8 @@ type keepPolicy struct{ lists, absence bool }
 var keepPolicies = map[string]keepPolicy{
 	config.DebridRealDebrid: {lists: true, absence: true},
 	config.DebridAllDebrid:  {lists: true, absence: true},
-	config.DebridTorrin:     {lists: true, absence: true},
 	// Presence only until their walks are shown stable.
+	config.DebridTorrin:     {lists: true},
 	config.DebridTorBox:     {lists: true},
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
@@ -143,8 +143,8 @@ func keepLists(p Provider) bool {
 // priority order, on the kept background lane, refusing during explicit
 // Play; the listing writes nothing Play reads. clock is read after those
 // refusals and before the slot and the first provider request of each
-// reading; its error ends that reading before any request. A nil clock
-// leaves At zero (no authority). Errors are the provider path's own,
+// reading; its error ends that reading before any request. Without a clock or
+// a reading hook At stays zero (no authority). Errors are the provider path's own,
 // pauses included: the breaker's own check refuses a paused account. Files
 // reads details on the same lane with the same refusals; it writes nothing
 // Play reads either.
@@ -176,6 +176,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	o.Current = current
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
+	}
+	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
+	if clock == nil {
+		clock = hook.clock
 	}
 	started := false
 	switch {
@@ -214,6 +218,11 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	default:
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
+	}
+	if hook.record != nil && o.CanShowPresence() {
+		if err := hook.record(ctx, o); err != nil {
+			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
+		}
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
 		err = read(ctx, func(ctx context.Context) error {
@@ -303,4 +312,27 @@ func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
 		return nil, ErrListIncomplete
 	}
 	return nil, nil
+}
+
+// ObserveKeepAccount reads just the scheduled listing, under the same
+// policy and background limits as the full account walk.
+func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
+	e := s.entryByID(providerID)
+	if e == nil || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) {
+		return Observation{ProviderID: providerID, Err: ErrUnsupported}
+	}
+	return s.observeKeepAccount(ctx, e, e.config(), clock)
+}
+
+type keepReadHook struct {
+	clock  func(context.Context) (time.Time, error)
+	record func(context.Context, Observation) error
+}
+type keepReadKey struct{}
+
+// WithKeepReadings lets the Keep leader retain evidence from listings
+// already needed by matching (including refresh) and reconciliation.
+// A by-id lookup never passes through this hook.
+func WithKeepReadings(ctx context.Context, clock func(context.Context) (time.Time, error), record func(context.Context, Observation) error) context.Context {
+	return context.WithValue(ctx, keepReadKey{}, keepReadHook{clock, record})
 }

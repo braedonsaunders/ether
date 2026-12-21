@@ -233,7 +233,7 @@ func TestSettleCrashAtEveryWrite(t *testing.T) {
 			j := must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.db.Add(90 * time.Second)}))
 			d := must(s.BeginDispatch(ctx, dispatchFor(j, fmt.Sprintf("acct-%d", n), hashA)))
 			return inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptReady, ItemID: "T1", ClaimID: d.ClaimID, Origin: ClaimOriginCreated, Proof: ClaimProofStrong}, Publication: pubFor(d, "T1")}
-		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_holds INSERT", "keep_holds UPDATE", "keep_routes INSERT", "keep_bindings UPDATE", "keep_holds DELETE", "keep_dispatches DELETE", "keep_jobs UPDATE"}},
+		}, []string{"keep_titles UPDATE", "keep_dispatches UPDATE", "keep_holds INSERT", "keep_holds UPDATE", "keep_routes INSERT", "keep_bindings UPDATE", "keep_routes UPDATE", "keep_holds DELETE", "keep_dispatches DELETE", "keep_jobs UPDATE"}},
 		{"follow with charge", func() (Settler, Settlement) {
 			j, d := openAdd(t, s, clock, n)
 			return inline(j), Settlement{DispatchID: d.ID, Receipt: Receipt{Outcome: ReceiptPending, ItemID: "T1"}}
