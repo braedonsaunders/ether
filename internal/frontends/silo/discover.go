@@ -3,6 +3,7 @@ package silo
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/frontend"
 	"github.com/braedonsaunders/ether/internal/frontend/kit/rowtext"
@@ -228,6 +229,16 @@ func (i *instance) sectionCards(r *http.Request, v *frontend.Viewer, credential 
 			if duration > st.ViewOffset {
 				item["duration_seconds"] = duration.Seconds()
 			}
+			// The app offers "Remove from Continue Watching" only on a card
+			// that carries the time of its resume point.
+			at := st.UpdatedAt
+			if at.IsZero() {
+				at = st.LastViewedAt
+			}
+			if at.IsZero() {
+				at = time.Now()
+			}
+			item["progress_updated_at"] = at.UTC().Format("2006-01-02T15:04:05.000Z")
 		}
 		i.paintCardArtwork(r, artwork[t.Key], item)
 		if row.PreviewOnFocus {
