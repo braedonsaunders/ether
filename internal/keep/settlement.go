@@ -551,6 +551,17 @@ func oneItem(d Dispatch, in Settlement) bool {
 	return one(d.ItemID, in.Receipt.ItemID, item) && one(d.QueueID, in.Receipt.QueueID, queue)
 }
 
+// Spent reports whether the attempts spend release id for this job: its
+// last recorded send was refused, failed, never arrived or found no
+// account. Matching skips a spent release and found never names one.
+func Spent(attempts []Attempt, id string) bool {
+	switch lastOutcome(attempts, id) {
+	case "refused", "failed", "not-arrived", "no-account":
+		return true
+	}
+	return false
+}
+
 // lastOutcome is the outcome last recorded for release id, if any.
 func lastOutcome(attempts []Attempt, id string) string {
 	for i := len(attempts) - 1; i >= 0; i-- {

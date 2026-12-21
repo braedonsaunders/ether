@@ -554,6 +554,8 @@ func TestReconcileHandoff(t *testing.T) {
 				in := Reduce(row, src.NewAccounts().Evidence(ctx, row))
 				return must(b.SettleDispatch(ctx, keep.Settler{Node: "b"}, in, runner.Continuation(runner.Result{})))
 			}
+			// A found mark from an earlier miss: the spent send clears it.
+			must(db.ExecContext(ctx, `UPDATE keep_jobs SET found=1 WHERE id=?`, j.ID))
 			out := settle()
 			if !out.Charged {
 				t.Fatalf("unsettled add: %+v", out)
@@ -573,7 +575,7 @@ func TestReconcileHandoff(t *testing.T) {
 				reason = "no-account"
 			}
 			j = must(b.Job(ctx, j.ID))
-			if out.Decision.Action != keep.DispatchClose || out.Bound || out.Adopt || j.Adds != 1 || len(j.Attempts) == 0 || j.Attempts[len(j.Attempts)-1].Outcome != reason ||
+			if out.Decision.Action != keep.DispatchClose || out.Bound || out.Adopt || j.Adds != 1 || len(j.Attempts) == 0 || j.Attempts[len(j.Attempts)-1].Outcome != reason || j.Found ||
 				len(must(b.TitleDispatches(ctx, k.ID, j.TitleKey))) != 0 || len(must(b.DueJobs(ctx, 1))) != 1 {
 				t.Fatalf("close: %+v job %+v", out, j)
 			}

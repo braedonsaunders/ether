@@ -116,13 +116,13 @@ func (j Job) active() bool {
 	return j.Status == JobQueued || j.Status == JobRunning || j.Status == JobParked
 }
 
-const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop`
+const jobColumns = `id,keep_id,title_key,keep_revision,binding_revision,batch,kind,status,outcome,reason,adds,tried,attempts,retry_at,owner_node,lease_until,resume_release,wait_until,waiting_since,park,coverage,revision,created_at,updated_at,wait_provider_id,wait_account_fp,COALESCE(flag_at,0),selection_stop,found`
 
 func scanJob(row interface{ Scan(...any) error }) (Job, error) {
 	var j Job
 	var until, since, created, updated, retry, lease, flag int64
 	var attempts string
-	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated, &j.WaitProviderID, &j.WaitAccountFP, &flag, &j.SelectionStop)
+	err := row.Scan(&j.ID, &j.KeepID, &j.TitleKey, &j.KeepRevision, &j.BindingRevision, &j.Batch, &j.Kind, &j.Status, &j.Outcome, &j.Reason, &j.Adds, &j.Tried, &attempts, &retry, &j.OwnerNode, &lease, &j.ResumeRelease, &until, &since, &j.Park, &j.Coverage, &j.Revision, &created, &updated, &j.WaitProviderID, &j.WaitAccountFP, &flag, &j.SelectionStop, &j.Found)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Job{}, ErrNotFound
 	}
@@ -167,7 +167,7 @@ func (s *Store) AddJob(ctx context.Context, j Job) (Job, error) {
 		if !k.covers(j.TitleKey) {
 			return fmt.Errorf("keep: invalid job title")
 		}
-		out, err = scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting')`, k.ID, j.TitleKey))
+		out, err = activeJob(ctx, tx, k.ID, j.TitleKey)
 		if !errors.Is(err, ErrNotFound) {
 			return err
 		}
@@ -201,6 +201,11 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,NULLIF(CAST(? AS BIGI
 // SupersedeJob cancels exactly the version the caller observed and
 // captures current settings and binding revisions for the replacement,
 // which starts a batch of its own.
+// activeJob is the title's queued, running or waiting job, or ErrNotFound.
+func activeJob(ctx context.Context, tx *sql.Tx, keepID int64, key core.RatingKey) (Job, error) {
+	return scanJob(tx.QueryRowContext(ctx, `SELECT `+jobColumns+` FROM keep_jobs WHERE keep_id=? AND title_key=? AND status IN ('queued','running','waiting')`, keepID, key))
+}
+
 func (s *Store) SupersedeJob(ctx context.Context, old Job, kind JobKind) (Job, error) {
 	var out Job
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -323,9 +328,9 @@ func (s *Store) updateJob(ctx context.Context, j Job) (Job, error) {
 		j.LeaseUntil = time.Time{}
 	}
 	out, err := scanJob(s.db.QueryRowContext(ctx, `UPDATE keep_jobs SET adopting_hash=CASE WHEN status='running' THEN adopting_hash ELSE '' END,
- status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,due_at=?,revision=revision+1,updated_at=?
+ status=?,outcome=?,reason=?,adds=?,tried=?,attempts=?,retry_at=?,owner_node=?,lease_until=?,resume_release=?,wait_until=?,waiting_since=?,park=?,coverage=?,wait_provider_id=?,wait_account_fp=?,flag_at=NULLIF(CAST(? AS BIGINT),0),selection_stop=?,found=?,due_at=?,revision=revision+1,updated_at=?
 WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','running','waiting') AND (status<>'running' OR (owner_node=? AND lease_until>?)) RETURNING `+jobColumns,
-		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
+		j.Status, j.Outcome, j.Reason, j.Adds, j.Tried, string(data), ms(j.RetryAt), j.OwnerNode, ms(j.LeaseUntil), j.ResumeRelease, ms(j.WaitUntil), ms(j.WaitingSince), j.Park, j.Coverage, j.WaitProviderID, j.WaitAccountFP, ms(j.FlagAt), j.SelectionStop, store.BoolInt(j.Found), dueAt(j), now, j.ID, j.Revision, j.Adds, j.Tried, owner, now))
 	if errors.Is(err, ErrNotFound) {
 		return Job{}, ErrStale
 	}

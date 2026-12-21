@@ -93,6 +93,88 @@ includes `id`, `name`, `scope`, `createdAt`, `expiresAt`, and `lastUsed`.
 Use the record ID for revocation. `lastUsed` is zero until the token first
 authenticates.
 
+## Kept titles
+
+The owner and full-scope owner API tokens can use these routes. Console
+administrators need `sources.view` for GET and HEAD and `sources.manage` for
+the other methods. `{key}` is the catalogue rating key of a film or an
+episode. A show or season key gets HTTP 400 with code `kind_not_supported`.
+Send the write headers described above. The writes take no body and no
+query parameters; either gets HTTP 400 with code `invalid_request`.
+
+| Request | Result |
+| --- | --- |
+| `GET /ether/api/kept` | Lists kept titles, oldest keep first |
+| `GET /ether/api/kept/{key}` | Returns the keep of one film or episode |
+| `PUT /ether/api/kept/{key}` | Adds the caller's reason; the first keep fixes the profile and queues the first job |
+| `DELETE /ether/api/kept/{key}` | Removes the caller's own reason |
+| `POST /ether/api/kept/{key}/retry` | Runs a timed wait again now |
+| `POST /ether/api/kept/{key}/search` | Searches again |
+
+The list accepts `limit` from 1 to 100 (default 50) and returns `next` when
+another page may follow; pass it back as `after`. With `attention=1` the
+list holds only the kept films and episodes whose job needs the owner
+(nothing could be added, a wait outlasted its bound, or the provider wants a
+file selection), and `after` must be the whole `next` it returned. The list
+also has `attention`, true when such a title's job needs the owner or an
+account is frozen. While an upgrade is
+still building that view, `attention` is left out and `attentionPending` is
+true; the rest of the list is unchanged and `attention=1` answers HTTP 503
+with code `keep_upgrading`. Until the upgrade has built the index the list
+reads, both GET forms answer that 503.
+
+Both GET forms return `keeps` and `batches`. A keep has `keepId`, `key`,
+`kind` (`movie` or `episode`), `profile`, `mine` (the caller keeps it),
+`keptByOthers` (someone else keeps it too), and its `titles`. When the
+catalogue knows the title it has `title` and `year`, and an episode
+`showTitle`, `season` and `episode`. Each title has `key`, `kind` and
+`state`: `ready`, `not-held/<detail>` or `needs-you/<need>`. `pinned` is
+true when the title has a strict pin; a fallback pin does not count.
+`working` is true while its job is queued or running. `found` is true while
+the job waits after its add of a found release did not reach an account,
+for example because the account was full or adds were paced; that is not
+the same as `not-held/no-release` (a search found nothing).
+`not-held/adds-off` means this server does not add for the title.
+`unverified` is true for a bound copy that is not proven yet; nothing is
+searching for it. A title with a bound release has `release` (`name`,
+`size`), `places` and `confirmedAt`. A release name that could carry a
+link, a credential, a hash or control characters reads `Release name
+hidden`. `places` is a list of objects such as `{"service":"Real-Debrid"}`,
+one for each service with a present copy covering the file, and
+`confirmedAt` is the latest time an account read saw such a copy. A title
+whose job is active has `batch`; `batches` gives the `total`, `finished`
+and `adds` of each batch on the page, on both lists. `nextAt` is when a
+timed wait runs again; a wait that only new evidence or a Search ends has
+none, and neither has "no release found" or "adds off".
+
+With `details=1` (given once, only as `1`) the owner and administrators with
+Sources manage also get `createdAt` on each keep, and on a bound title
+`boundAt`, `boundBy`, `releaseId`, `matchesPin` (a strict pin names that
+release), `infoHash` for a torrent, and `copies`: each account whose copy
+covers the file, once, never a copy marked gone, with `account` (the
+configured provider ID), `name` when the owner named the account, `service`,
+`origin` (`matched`, `added` or `served`), `status` and `seenAt`. A title
+whose job is active also gets `job` with `status`, `outcome`, `reason`,
+`tried`, `adds`, `coverage`, `selectionStop`, `waitingSince` and
+`updatedAt`, where known. Anyone else asking gets the plain response. These
+come from what Keep stored; a read asks no provider and writes nothing. A
+time that is not known is left out.
+
+`PUT` returns `keepId`, `key` and `profile`. Keeping a title that is
+already kept adds the caller's reason and keeps the first keeper's profile.
+A title the catalogue does not know gets HTTP 404. `DELETE` returns
+`removed` and `stillKept`, true when another reason still keeps the title.
+It deletes nothing on any account; the keep goes when its last reason goes.
+A caller with no reason on the title gets HTTP 404.
+
+Retry and Search each replace the title's current job with a new job in a
+batch of their own and return `batch`. They answer HTTP 409 with code `busy`
+while the title's job is queued or running, or an add for the title is
+still being confirmed. Retry needs a timed wait, which includes "no release
+found" and "adds off", and otherwise answers 409 with code `not_eligible`.
+Search also replaces a wait that only new evidence ends and starts again
+after a job has finished. Each new job has its own limit on adds.
+
 ## Manage viewers
 
 These writes use a full owner API token. Paired MCP clients with full access

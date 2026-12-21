@@ -191,6 +191,7 @@ type Job struct {
 	WaitingSince    time.Time
 	WaitProviderID  string
 	WaitAccountFP   string    // the account blocking this add, independent of the pick
+	Found           bool      // settlement recorded an eligible release its add did not put on an account
 	FlagAt          time.Time // deadline for showing the wait, never a dispatch time
 	SelectionStop   string    // safe reason why the provider needs a file selection
 	// Park says why a passive wait (WaitUntil == Passive) waits: ParkEvidence
@@ -533,11 +534,16 @@ func validReason(reason string) bool {
 // RemoveReason drops the keep with its last reason. Only its former
 // holds are candidates for cleanup. Provider items are never touched.
 func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, error) {
+	removed, _, err := s.removeReason(ctx, id, r)
+	return removed, err
+}
+
+// removeReason also reports whether r was one of the keep's reasons.
+func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, deleted bool, err error) {
 	if !validReason(r.Reason) {
-		return false, fmt.Errorf("keep: unknown reason")
+		return false, false, fmt.Errorf("keep: unknown reason")
 	}
-	removed := false
-	err := s.tx(ctx, func(tx *sql.Tx) error {
+	err = s.tx(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=?`, id); err != nil {
 			return err
 		}
@@ -548,6 +554,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
+		deleted = true
 		var left int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM keep_reasons WHERE keep_id=?`, id).Scan(&left); err != nil {
 			return err
@@ -599,7 +606,7 @@ func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, err
 	if removed && err == nil {
 		s.wake(ctx)
 	}
-	return removed && err == nil, err
+	return removed && err == nil, deleted && err == nil, err
 }
 
 // Get returns keep id.

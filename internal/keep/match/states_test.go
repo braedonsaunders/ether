@@ -2,6 +2,9 @@ package match
 
 import (
 	"context"
+	"fmt"
+	"github.com/braedonsaunders/ether/internal/vault"
+	"strings"
 	"testing"
 	"time"
 
@@ -180,6 +183,120 @@ func TestAccountWaitIdentity(t *testing.T) {
 				}
 			} else if got.Outcome == keep.JobWaitedTooLong || !got.WaitUntil.IsZero() || !got.RetryAt.IsZero() || got.WaitAccountFP != "" || !got.FlagAt.IsZero() {
 				t.Fatal(got)
+			}
+		})
+	}
+}
+
+// found is the fact execution records: a ranked eligible release whose add
+// did not put it on an account. Each row runs the production pass and
+// settles its result as the runner does.
+func TestFoundAfterSettlement(t *testing.T) {
+	unsent := func(err error) func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+		return func(context.Context, string, debrid.KeepAdd) (debrid.KeepReceipt, error) {
+			return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, err
+		}
+	}
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, s *Sources, j *keep.Job)
+		found bool
+		job   string // status, outcome, reason and park as settled
+	}{
+		{"cached add ok", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Outcome: debrid.KeepReady, ItemID: "item", Sent: true, ClaimID: "claim", Origin: "created", Proof: "strong"}, nil
+			}
+		}, false, "done "},
+		{"account full", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, core.ErrDownloadLimit
+			}
+		}, true, "waiting waiting"},
+		{"paused", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(core.ErrDownloadPaused) }, true, "waiting waiting"},
+		{"paced", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = unsent(&core.SourceCooldownError{Until: executionTime.Add(time.Hour), Cause: fmt.Errorf("paced: %w", core.ErrWaitingForSlot)})
+		}, true, "waiting waiting waiting for a free slot"},
+		{"waiting for slot", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(core.ErrWaitingForSlot) }, true, "waiting waiting waiting for a free slot"},
+		{"rate limited", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(debrid.ErrRateLimited) }, true, "waiting waiting"},
+		{"transport error", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(debrid.ErrTransport) }, true, "waiting waiting"},
+		{"rejected, refused", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepRejected}, debrid.ErrAddRefused
+			}
+		}, false, "waiting waiting"},
+		{"refused unsent", func(t *testing.T, s *Sources, j *keep.Job) { s.Add = unsent(debrid.ErrAddRefused) }, false, "waiting waiting"},
+		{"failed with error", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepFailed, ItemID: "item", ClaimID: "claim"}, debrid.ErrTransport
+			}
+		}, false, "waiting waiting"},
+		{"not arrived", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Add = func(ctx context.Context, id string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				check(t, authorize(ctx, id, q))
+				return debrid.KeepReceipt{Sent: true, Outcome: debrid.KeepReady, ClaimID: "claim", Origin: "created", Proof: "strong"}, debrid.ErrTransport
+			}
+		}, false, "waiting waiting"},
+		{"empty search", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return nil, nil }
+		}, false, "waiting no-release"},
+		{"search error", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return nil, core.ErrSourceUnavailable
+			}
+		}, false, "waiting waiting"},
+		{"account unreadable", func(t *testing.T, s *Sources, j *keep.Job) {
+			a := s.Inventories(t.Context())[0]
+			a.Err = debrid.ErrListIncomplete
+			s.Inventories = func(context.Context) []debrid.KeepInventory { return []debrid.KeepInventory{a} }
+		}, false, "waiting waiting account-unreadable"},
+		{"unverified", func(t *testing.T, s *Sources, j *keep.Job) {
+			k := must(s.Vault.Put(t.Context(), vault.PutRequest{Release: core.Release{ID: "parent", IndexerID: "idx"}, NZB: []byte(packNZB)}))
+			check(t, s.Vault.SetLayout(t.Context(), k, vault.Layout{Members: []vault.Member{{Name: member, Size: 1 << 30}}}))
+			check(t, s.Vault.MarkHealth(t.Context(), k, vault.HealthOK))
+			s.UsenetFingerprint = "server"
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return []core.Release{{ID: "parent", IndexerID: "idx"}}, nil
+			}
+		}, false, "waiting waiting health-unverified evidence"},
+		{"permanent park", func(t *testing.T, s *Sources, j *keep.Job) {
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) {
+				return nil, runner.Permanent(core.ErrSourceUnavailable)
+			}
+		}, false, "waiting waiting permanent"},
+		{"put back", func(t *testing.T, s *Sources, j *keep.Job) { j.Kind = keep.JobPutBack }, false, "waiting waiting awaiting-add"},
+		{"unusable pick", func(t *testing.T, s *Sources, j *keep.Job) { j.Reason, j.ResumeRelease = keep.ReasonPicked, "" }, false, "waiting waiting picked permanent"},
+		{"pick finds nothing", func(t *testing.T, s *Sources, j *keep.Job) {
+			j.Reason, j.ResumeRelease = keep.ReasonPicked, Resume{Version: 1, Source: "gone", Release: "gone"}.encode()
+		}, false, "waiting no-release picked"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			s, j := execution(t)
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Add = unsent(debrid.ErrKeepAddsOff)
+			tc.setup(t, &s, &j)
+			if r := s.NewPass().Run(ctx, j); r.Settle != nil {
+				j = settle(t, s, j, r)
+			} else {
+				// No add opened: the runner finishes the job with r.
+				got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
+				got.OwnerNode = j.OwnerNode
+				j = must(s.Store.UpdateJob(ctx, got))
+			}
+			row := must(s.Store.Page(ctx, 0, 1, keep.Evidence{})).Keeps[0].Rows[0]
+			settled := strings.Join(strings.Fields(fmt.Sprint(j.Status, " ", j.Outcome, " ", j.Reason, " ", j.Park)), " ")
+			// The spend rows must record a spent send; nothing else spends.
+			spends := tc.name == "rejected, refused" || tc.name == "refused unsent" || tc.name == "failed with error"
+			if keep.Spent(j.Attempts, "r000") != spends {
+				t.Fatalf("spent %v, attempts %+v", !spends, j.Attempts)
+			}
+			if got := row.Active != nil && keep.Found(*row.Active); got != tc.found || j.Found != tc.found || settled != strings.TrimSpace(tc.job) {
+				t.Fatalf("found %v, want %v; job %+v", got, tc.found, j)
 			}
 		})
 	}

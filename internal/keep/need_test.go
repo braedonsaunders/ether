@@ -51,16 +51,18 @@ func checkNeeds(t *testing.T, s *Store) {
 		title core.RatingKey
 	}
 	want := map[key]JobOutcome{}
-	rows := must(s.db.QueryContext(ctx, `SELECT keep_id,title_key,revision,job_need FROM keep_bindings ORDER BY keep_id,title_key`))
+	// Every binding stores its warning; only film and episode keeps list.
+	rows := must(s.db.QueryContext(ctx, `SELECT keep_id,b.title_key,b.revision,job_need,t.scope FROM keep_bindings b JOIN keep_titles t ON t.id=b.keep_id ORDER BY keep_id,b.title_key`))
 	type binding struct {
 		key
 		revision int64
 		need     JobOutcome
+		scope    Scope
 	}
 	var all []binding
 	for rows.Next() {
 		var b binding
-		check(t, rows.Scan(&b.keep, &b.title, &b.revision, &b.need))
+		check(t, rows.Scan(&b.keep, &b.title, &b.revision, &b.need, &b.scope))
 		all = append(all, b)
 	}
 	check(t, rows.Err())
@@ -70,7 +72,7 @@ func checkNeeds(t *testing.T, s *Store) {
 		if b.need != w {
 			t.Fatalf("binding %d/%d stores %q, recomputed %q", b.keep, b.title, b.need, w)
 		}
-		if w != JobNone {
+		if w != JobNone && b.scope == ScopeTitle {
 			want[b.key] = w
 		}
 	}
@@ -259,14 +261,19 @@ func TestNeedUpgrade(t *testing.T) {
 	db := must(store.OpenMemory(store.WithMigrationCeiling(ctx, map[string]int{"keep": 17})))
 	defer db.Close()
 	s := fixedStore(db)
+	// Jobs as keep/17 stored them: the job reads need later columns.
+	job := func(k Keep, title core.RatingKey, status, outcome, park string, until int64) {
+		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT(keep_id,title_key) DO NOTHING`, k.ID, title))
+		must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,park,wait_until,created_at,updated_at)
+ VALUES(?,?,1,1,'add',?,?,?,?,0,0)`, k.ID, title, status, outcome, park, until))
+	}
 	a := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
-	must(s.AddJob(ctx, Job{KeepID: a.ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
+	job(a, a.TitleKey, "failed", "exhausted", "", 0)
 	b := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(2)}, owner))
-	must(s.AddJob(ctx, Job{KeepID: b.ID, Kind: JobAdd}))
-	must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,outcome,created_at,updated_at)
- VALUES(?,?,1,1,'add','failed','exhausted',0,0)`, b.ID, b.TitleKey))
+	job(b, b.TitleKey, "queued", "", "", 0)
+	job(b, b.TitleKey, "failed", "exhausted", "", 0)
 	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner))
-	must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(2, 1, 1), Kind: JobAdd, Status: JobParked, Outcome: JobWaitedTooLong, WaitUntil: Passive, Park: ParkEvidence}))
+	job(show, core.EpisodeKey(2, 1, 1), "waiting", "waited-too-long", "evidence", Passive.UnixMilli())
 	var legacy bytes.Buffer
 	check(t, store.ExportLogical(ctx, db, &legacy))
 	if store.DialectOf(db) == store.Postgres {
@@ -276,7 +283,8 @@ func TestNeedUpgrade(t *testing.T) {
 	}
 	check(t, store.Migrate(ctx, db))
 	checkNeeds(t, s)
-	if len(must(s.AttentionPage(ctx, 0, 0, 10, Evidence{}))) != 2 {
+	// checkNeeds saw the show's episode stored; only the film lists.
+	if len(must(s.AttentionPage(ctx, 0, 0, 10, Evidence{}))) != 1 {
 		t.Fatal("seed missed a warning")
 	}
 	dst := store.OpenTest(t)

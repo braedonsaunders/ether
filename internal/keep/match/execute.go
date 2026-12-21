@@ -19,12 +19,7 @@ import (
 func terminal(j keep.Job) map[string]bool {
 	spent := make(map[string]bool)
 	for _, a := range j.Attempts {
-		switch a.Outcome {
-		case "refused", "failed", "not-arrived", "no-account":
-			spent[a.ReleaseID] = true
-		default:
-			delete(spent, a.ReleaseID)
-		}
+		spent[a.ReleaseID] = keep.Spent(j.Attempts, a.ReleaseID)
 	}
 	return spent
 }
@@ -76,7 +71,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	// Only a disabled or missing provider lets the next alias try.
 	for _, a := range p.accounts {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
-			r.Verdict, r.Err = runner.Retry, context.DeadlineExceeded
+			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r
 		}
 		receipt, row, err := p.send(ctx, j, a, rel)
@@ -84,7 +79,12 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
 			p.changed(a.Fingerprint)
 		}
-		r.Verdict, r.Err = runner.Retry, err
+		// The release stays found when the add failed and the receipt says
+		// it is on no account; settlement drops it if spent (keep.Spent).
+		r.Verdict, r.Err, r.Found = runner.Retry, err, ""
+		if err != nil && (!receipt.Sent || receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) {
+			r.Found = rel.ID
+		}
 		full := receipt.Sent && receipt.Outcome == debrid.KeepRejected && errors.Is(err, core.ErrDownloadLimit)
 		if full || !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err) {
 			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
@@ -103,11 +103,11 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused"})
 			r.Verdict, r.Err = runner.Refused, nil
 		case errors.Is(err, debrid.ErrKeepSendCap), errors.Is(err, keep.ErrSendsSpent):
-			r.Verdict, r.Err = runner.Exhausted, nil
+			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 		case receipt.Outcome == debrid.KeepPending:
-			r.Verdict = runner.Downloading
+			r.Verdict, r.Found = runner.Downloading, ""
 		case errors.Is(err, debrid.ErrKeepAddsOff), errors.Is(err, debrid.ErrNoProvider):
-			r.Verdict, r.Err = runner.AddsOff, nil
+			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
 		return r
