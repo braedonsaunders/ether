@@ -19,12 +19,7 @@ import (
 func terminal(j keep.Job) map[string]bool {
 	spent := make(map[string]bool)
 	for _, a := range j.Attempts {
-		switch a.Outcome {
-		case "refused", "failed", "not-arrived", "no-account":
-			spent[a.ReleaseID] = true
-		default:
-			delete(spent, a.ReleaseID)
-		}
+		spent[a.ReleaseID] = keep.Spent(j.Attempts, a.ReleaseID)
 	}
 	return spent
 }
@@ -61,6 +56,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		return !spent[rel.ID]
 	})
 	if i < 0 || j.Adds >= keep.MaxAdds {
+		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
 		if eligible || j.Adds >= keep.MaxAdds {
 			r.Verdict = runner.Exhausted
 		}
@@ -68,10 +64,14 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	}
 	rel := d.candidates[i]
 	rel.InfoHash = rel.TorrentInfoHash()
+	if i != 0 {
+		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
+	}
+	r.Verdict = runner.AddsOff
 	// Only a disabled or missing provider lets the next alias try.
 	for _, a := range p.accounts {
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
-			r.Verdict, r.Err = runner.Retry, context.DeadlineExceeded
+			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r
 		}
 		receipt, row, err := p.send(ctx, j, a, rel)
@@ -79,10 +79,22 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
 			p.changed(a.Fingerprint)
 		}
-		r.Verdict, r.Err = runner.Retry, err
+		// The release stays found when the add failed and the receipt says
+		// it is on no account; settlement drops it if spent (keep.Spent).
+		r.Verdict, r.Err, r.Found = runner.Retry, err, ""
+		if err != nil && (!receipt.Sent || receipt.Outcome == debrid.KeepRejected || receipt.Outcome == debrid.KeepFailed) {
+			r.Found = rel.ID
+		}
+		full := receipt.Sent && receipt.Outcome == debrid.KeepRejected && errors.Is(err, core.ErrDownloadLimit)
+		if full || !receipt.Sent && receipt.Outcome != debrid.KeepPending && debrid.KeepAccountWait(err) {
+			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
+		}
 		if row.ID != "" {
 			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
 			p.answer(ctx, j, t, a, rel, row.ID, receipt, now, &r)
+			if full {
+				r.Settle.AccountFull = true
+			}
 			return r
 		}
 		switch {
@@ -91,11 +103,11 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.Attempts = append(r.Attempts, keep.Attempt{ReleaseID: rel.ID, Outcome: "refused"})
 			r.Verdict, r.Err = runner.Refused, nil
 		case errors.Is(err, debrid.ErrKeepSendCap), errors.Is(err, keep.ErrSendsSpent):
-			r.Verdict, r.Err = runner.Exhausted, nil
+			r.Verdict, r.Err, r.Found = runner.Exhausted, nil, ""
 		case receipt.Outcome == debrid.KeepPending:
-			r.Verdict = runner.Downloading
+			r.Verdict, r.Found = runner.Downloading, ""
 		case errors.Is(err, debrid.ErrKeepAddsOff), errors.Is(err, debrid.ErrNoProvider):
-			r.Verdict, r.Err = runner.AwaitingAdd, nil
+			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
 		return r
@@ -162,6 +174,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
 	r := runner.Result{Coverage: j.Coverage}
 	stop := func(reason string) runner.Result {
+		r.SelectionStop = reason
 		slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", reason)
 		if !runner.IsPermanent(r.Err) {
 			r.Verdict = runner.Unverified
@@ -194,7 +207,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	if sent && p.loaded {
 		p.changed(d.AccountFP)
 	}
-	if reason := debrid.KeepSelectionStop(r.Err); reason != "" {
+	if reason := debrid.KeepSelectionStop(r.Err, sent); reason != "" {
 		return stop(reason)
 	}
 	if r.Err == nil {
@@ -224,6 +237,11 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		in.Receipt = keep.Receipt{Outcome: keep.ReceiptUnsent}
 		return
 	}
+	// The file request failed but the provider still has our item.
+	if rc.SelectionStop != "" {
+		in.Receipt.Outcome, in.SelectionStop = keep.ReceiptPending, rc.SelectionStop
+		return
+	}
 	switch rc.Outcome {
 	case debrid.KeepUncertain:
 		at, err := p.Store.DatabaseTime(ctx)
@@ -251,7 +269,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			d.binding.BoundBy = keep.BoundByPick
 		}
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
-		if !p.verified(ctx, d) {
+		if !p.verified(ctx, &d) {
 			r.Err = keep.ErrStale
 			return
 		}

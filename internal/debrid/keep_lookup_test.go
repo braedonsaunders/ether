@@ -494,13 +494,13 @@ func TestKeepLookupAccountConfigured(t *testing.T) {
 			fp := e.accountFP()
 			// Even a provider that failed to start is still configured.
 			e.err = errors.New("unavailable")
-			if !s.KeepAccountConfigured("p", kind, fp) || s.KeepAccountConfigured("missing", kind, fp) ||
+			if s.KeepCredentials()["p"] != fp || !s.KeepAccountConfigured("p", kind, fp) || s.KeepAccountConfigured("missing", kind, fp) ||
 				s.KeepAccountConfigured("p", "changed", fp) || s.KeepAccountConfigured("p", kind, "rotated") {
 				t.Fatal("wrong account identity")
 			}
 			cfg.Enabled = false
 			s.entries = []*entry{newEntry(cfg, 1)}
-			if s.KeepAccountConfigured("p", kind, fp) {
+			if len(s.KeepCredentials()) != 0 || s.KeepAccountConfigured("p", kind, fp) {
 				t.Fatal("disabled account")
 			}
 		})

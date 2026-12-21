@@ -3,8 +3,10 @@ package keep
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"errors"
 	"strconv"
+	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -34,6 +36,11 @@ type ProfileFor func(context.Context, int64, core.RatingKey) (string, error)
 type Service struct {
 	Store      *Store
 	ProfileFor ProfileFor
+	// Configured is the current credential fingerprint of each enabled
+	// debrid provider, read for each page (Evidence.Configured).
+	Configured func() map[string]string
+	// Titles names catalogued titles from the local mirror; optional.
+	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
 }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
@@ -77,4 +84,26 @@ func (s Service) Unkeep(ctx context.Context, p Principal, id int64) (bool, error
 		return false, ErrForbidden
 	}
 	return s.Store.RemoveReason(ctx, id, p.reason())
+}
+
+// ConfirmAccountLoss accepts the current missing set for this freeze.
+// A positive sighting clears the outstanding negative before confirmation.
+func (s Service) ConfirmAccountLoss(ctx context.Context, p Principal, fp string, at time.Time) error {
+	if !p.Owner {
+		return ErrForbidden
+	}
+	if fp == "" || at.IsZero() {
+		return ErrStale
+	}
+	return s.Store.tx(ctx, func(tx *sql.Tx) error {
+		if err := changed(tx.ExecContext(ctx, `DELETE FROM keep_account_freezes WHERE account_fp=? AND frozen_at=?`, fp, ms(at))); err != nil {
+			return err
+		}
+		now, err := s.Store.WithTx(tx).DatabaseTime(ctx)
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp)
+		return err
+	})
 }

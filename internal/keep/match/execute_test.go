@@ -671,7 +671,7 @@ func TestExecuteFreshChoice(t *testing.T) {
 	}
 	step := s.NewPass()
 	for range 2 {
-		if r := step.Run(ctx, j); r.Verdict != runner.AwaitingAdd {
+		if r := step.Run(ctx, j); r.Verdict != runner.AddsOff {
 			t.Fatal(r)
 		}
 	}
@@ -741,7 +741,7 @@ func TestExecuteAdmission(t *testing.T) {
 					t.Fatalf("calls %d, adds %d, spent %v, wait %v", calls, got.Adds, terminal(got), got.WaitUntil)
 				}
 			case "no hash":
-				if r.Verdict != runner.AwaitingAdd || calls != 0 {
+				if r.Verdict != runner.NoRelease || calls != 0 {
 					t.Fatal(r, calls)
 				}
 			case "expiry unsent", "expiry rejected", "expiry failed":
@@ -874,7 +874,7 @@ func TestExecuteResume(t *testing.T) {
 }
 
 func TestResumeWait(t *testing.T) {
-	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send"} {
+	for _, name := range []string{"unsupported", "off", "malformed", "cooldown", "transport", "sent", "refused after send", "permission", "auth on read"} {
 		t.Run(name, func(t *testing.T) {
 			s, j := execution(t)
 			p := s.newPass()
@@ -893,7 +893,7 @@ func TestResumeWait(t *testing.T) {
 			}
 			until := executionTime.Add(time.Hour)
 			p.ResumeSelection = func(_ context.Context, _ string, q debrid.KeepResume) error {
-				*q.Sent = name == "sent" || name == "refused after send"
+				*q.Sent = name == "sent" || name == "refused after send" || name == "permission"
 				switch name {
 				case "off":
 					return debrid.ErrKeepAddsOff
@@ -905,12 +905,14 @@ func TestResumeWait(t *testing.T) {
 					return nil
 				case "refused after send":
 					return debrid.ErrBlockedFile
+				case "permission", "auth on read":
+					return debrid.ErrAuth
 				}
 				t.Fatal("unexpected selection")
 				return nil
 			}
 			r := p.resume(t.Context(), j, d)
-			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send") {
+			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send" || name == "permission") {
 				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
 			}
 			switch name {
@@ -922,7 +924,11 @@ func TestResumeWait(t *testing.T) {
 				if !runner.IsPermanent(r.Err) {
 					t.Fatal(r)
 				}
-			case "transport", "cooldown":
+			case "permission":
+				if r.SelectionStop != "permission denied" || r.Verdict != runner.Unverified {
+					t.Fatal(r)
+				}
+			case "transport", "cooldown", "auth on read":
 				if r.Verdict != runner.Retry || r.Err == nil || name == "cooldown" && !core.SourceRetryAt(r.Err).Equal(until) {
 					t.Fatal(r)
 				}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"regexp"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -88,24 +89,38 @@ type Observation struct {
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
 	// identified and admitted. Only then may a queue entry's absence suggest
 	// a promotion. Always false when Coverage is Failed.
-	QueueRead bool
+	QueueRead     bool
+	lookupMissing func(context.Context, string) KeepLookup
+	partialHTTP   *atomic.Bool
 }
 
-func (o Observation) identified() bool {
+// Identified reports whether the current entry resolved its account,
+// even if the first library page failed.
+func (o Observation) Identified() bool {
 	return o.ProviderID != "" && o.Kind != "" && o.AccountFP != "" && o.CredentialFP != "" && !o.At.IsZero() && o.Current != nil && o.Current()
 }
 
 // CanShowPresence reports whether the rows may be used as positive
 // evidence: a named, current account read at a known time.
 func (o Observation) CanShowPresence() bool {
-	return o.identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
+	return o.Identified() && (o.Coverage == CoveragePartial || o.Coverage == CoverageComplete)
 }
 
 // CanProveAbsence reports whether a hash missing from Rows is not held:
 // only after a complete, error-free walk of a listing that can prove it.
 // An Unknown row still blocks a decision about its own hash.
 func (o Observation) CanProveAbsence() bool {
-	return o.identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+	return o.Identified() && o.Coverage == CoverageComplete && o.Absence && o.Err == nil
+}
+
+// MissingLookup returns an exact torrent check only for a scheduled
+// reading with a complete queue and torrent walk. An omission from
+// those lists alone cannot prove loss.
+func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
+	if !o.QueueRead || o.Coverage != CoverageComplete || o.Err != nil || !o.Identified() || o.partialHTTP != nil && o.partialHTTP.Load() {
+		return nil
+	}
+	return o.lookupMissing
 }
 
 // keepPolicy is what Keep may read from a provider kind. Every kind in
@@ -116,8 +131,8 @@ type keepPolicy struct{ lists, absence bool }
 var keepPolicies = map[string]keepPolicy{
 	config.DebridRealDebrid: {lists: true, absence: true},
 	config.DebridAllDebrid:  {lists: true, absence: true},
-	config.DebridTorrin:     {lists: true, absence: true},
 	// Presence only until their walks are shown stable.
+	config.DebridTorrin:     {lists: true},
 	config.DebridTorBox:     {lists: true},
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
@@ -140,8 +155,8 @@ func keepLists(p Provider) bool {
 // priority order, on the kept background lane, refusing during explicit
 // Play; the listing writes nothing Play reads. clock is read after those
 // refusals and before the slot and the first provider request of each
-// reading; its error ends that reading before any request. A nil clock
-// leaves At zero (no authority). Errors are the provider path's own,
+// reading; its error ends that reading before any request. Without a clock or
+// a reading hook At stays zero (no authority). Errors are the provider path's own,
 // pauses included: the breaker's own check refuses a paused account. Files
 // reads details on the same lane with the same refusals; it writes nothing
 // Play reads either.
@@ -174,6 +189,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
+	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
+	if clock == nil {
+		clock = hook.clock
+	}
 	started := false
 	switch {
 	case !current() || core.ExplicitPlay(ctx):
@@ -204,6 +223,11 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
+	if hook.record != nil && o.Identified() {
+		if err := hook.record(ctx, o); err != nil {
+			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
+		}
+	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
@@ -215,6 +239,8 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	return o
 }
 
+const keepReadTimeout = 20 * time.Second
+
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
 // current, explicit Play, the breaker's pause, a busy account), on the kept
 // background lane, within 20 s.
@@ -222,7 +248,7 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 	if !current() || core.ExplicitPlay(ctx) {
 		return ErrListIncomplete
 	}
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), 20*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
 		return err
@@ -285,4 +311,50 @@ func keepADMagnets(raw json.RawMessage) ([]adListed, error) {
 		return nil, ErrListIncomplete
 	}
 	return nil, nil
+}
+
+// Only a scheduled reading tracks incomplete HTTP successes across all
+// its pages and subsequent exact lookups.
+type keepPartialKey struct{}
+
+// ObserveKeepAccount reads just the scheduled listing, under the same
+// policy and background limits as the full account walk.
+func (s *Service) ObserveKeepAccount(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
+	e := s.entryByID(providerID)
+	if e == nil || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) {
+		return Observation{ProviderID: providerID, Err: ErrUnsupported}
+	}
+	deadline := time.Now().Add(keepReadTimeout)
+	var partial atomic.Bool
+	o := s.observeKeepAccount(context.WithValue(ctx, keepPartialKey{}, &partial), e, e.config(), clock)
+	if partial.Load() && o.Coverage == CoverageComplete {
+		o.Coverage = CoveragePartial
+	}
+	if o.QueueRead {
+		o.partialHTTP = &partial
+		current, credential := o.Current, o.CredentialFP
+		o.lookupMissing = func(ctx context.Context, id string) KeepLookup {
+			if !current() {
+				return KeepLookup{Err: errKeepLookupAccount}
+			}
+			// Release the slot between requests and share the walk's timeout.
+			ctx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			return s.LookupKeepItem(context.WithValue(ctx, keepPartialKey{}, &partial), providerID, credential, ObservedTorrent, id)
+		}
+	}
+	return o
+}
+
+type keepReadHook struct {
+	clock  func(context.Context) (time.Time, error)
+	record func(context.Context, Observation) error
+}
+type keepReadKey struct{}
+
+// WithKeepReadings lets the Keep leader retain identity and listing evidence
+// from matching (including refresh) and reconciliation.
+// A by-id lookup never passes through this hook.
+func WithKeepReadings(ctx context.Context, clock func(context.Context) (time.Time, error), record func(context.Context, Observation) error) context.Context {
+	return context.WithValue(ctx, keepReadKey{}, keepReadHook{clock, record})
 }

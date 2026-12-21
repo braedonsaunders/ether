@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"math/rand/v2"
+	"sync/atomic"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -17,6 +18,10 @@ import (
 // nothing it calls adds, deletes or selects on a provider, and it never
 // publishes (a verified item is left to the job as an adoption).
 type Reconcile struct {
+	// Observe reads one due account. Nil disables the observation phase and deadline.
+	Credentials func() map[string]string // enabled providers, no account requests
+	Observe     func(context.Context, string, func(context.Context) (time.Time, error)) debrid.Observation
+	changed     atomic.Bool
 	// Removals works one page of removing records after a cursor with the
 	// database clock: debrid.Service.RecoverKeepRemovals. Nil: none.
 	Removals func(ctx context.Context, clock func(context.Context) (time.Time, error), after string, limit int, fence debrid.KeepRemovalFence) (debrid.KeepRemovalPage, error)

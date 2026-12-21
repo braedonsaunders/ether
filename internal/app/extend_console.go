@@ -138,7 +138,7 @@ func consolePages() []consolePage {
 				section("devices", T("Device rules"), T("device client profile")),
 				section("searching", T("Searching"), T("how ether searches versions cache health samples candidates")),
 				section("blocklist", T("Blocklist"), T("blocked bad release unblock terms groups")),
-				section("pinned", T("Pinned"), T("pin release override search interactive manual pick find")),
+				section("kept", T("Kept titles"), T("keep kept ready pin release override search interactive manual pick find")),
 				section("history", T("History"), T("traces resolver why release debug decisions")),
 			},
 		}},

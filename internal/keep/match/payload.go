@@ -74,10 +74,6 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 	return chosen, selection, true
 }
 
-func covers(rec *vault.Record, key vault.Key, b keep.Binding) bool {
-	return rec != nil && rec.Kind == vault.KindTorrent && rec.Torrent != nil && vault.TorrentKey(rec.Torrent.InfoHash) == key && slices.ContainsFunc(rec.Torrent.Files, func(f vault.TorrentFile) bool { return f.Path == b.FilePath && f.Size == b.FileSize })
-}
-
 // A missing payload is recoverable from the item itself. Preserve richer
 // metadata whenever the existing record already describes the chosen file.
 // The vault entry is read first: a dead copy is never bound or revived. The
@@ -97,7 +93,7 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 	}
 	private := r.Private || err == nil && entry.Private || core.PrivateHashSeen(r.InfoHash)
 	old, err := p.Vault.Get(ctx, key)
-	if err == nil && covers(old, key, b) && (!private || entry.Private) {
+	if err == nil && b.CoveredBy(old, key) && (!private || entry.Private) {
 		return key, private, nil
 	}
 	if err != nil && !errors.Is(err, vault.ErrNotFound) && !errors.Is(err, vault.ErrPayloadMissing) {
@@ -136,7 +132,7 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 		return "", false, err
 	}
 	rec, err := p.Vault.Get(ctx, key)
-	if err != nil || stored != key || !covers(rec, key, b) {
+	if err != nil || stored != key || !b.CoveredBy(rec, key) {
 		return "", false, vault.ErrPayloadMissing
 	}
 	return key, private, nil

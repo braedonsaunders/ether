@@ -23,7 +23,7 @@ import (
 // have a library listing Keep reads, and which listings can prove absence.
 var (
 	obsListingKinds = []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridTorrin, config.DebridAllDebrid, config.DebridDebridLink, config.DebridOffcloud}
-	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridTorrin, config.DebridAllDebrid}
+	obsAbsenceKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid}
 )
 
 // list fills the matcher's view from one reading of p, as KeepInventories
@@ -604,7 +604,8 @@ func TestKeepObservationAllDebridEmpty(t *testing.T) {
 // kept to the cursor. After the first page any row, skipped ones included,
 // without a time, newer than the cursor or repeating the cursor's own id
 // ends the walk on that page as Partial; so do a null page and the page
-// budget. The rows read are kept.
+// budget. Even a complete walk can only confirm sightings because ties
+// at the cursor can hide rows.
 func TestKeepObservationTorrinWalk(t *testing.T) {
 	// rows answers ids from..to, each one second older than the last.
 	rows := func(from, to int, newest time.Time) string {
@@ -637,6 +638,24 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 			return rows(51, 52, obsTime)
 		}, true, 52},
 		{"empty", func(int) string { return "[]" }, true, 0},
+		{"tied first page with out-of-order cursor", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(tied(2, 51, obsTime), `"j51"`, `"j1"`, 1)
+		}, true, 50},
+		{"disordered first page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), obsTime.Add(-45*time.Second).Format(time.RFC3339Nano), 1)
+		}, true, 50},
+		{"missing time in first full page", func(n int) string {
+			if n > 0 {
+				return "[]"
+			}
+			return strings.Replace(rows(1, 50, obsTime), obsTime.Add(-20*time.Second).Format(time.RFC3339Nano), time.Time{}.Format(time.RFC3339Nano), 1)
+		}, true, 50},
 		{"null first page", func(int) string { return "null" }, false, 0},
 		{"null second page", func(n int) string {
 			if n == 0 {
@@ -724,8 +743,8 @@ func TestKeepObservationTorrinWalk(t *testing.T) {
 				return 200, body
 			})
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if (o.Coverage == CoverageComplete) != c.complete || o.CanProveAbsence() != c.complete || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
-				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
+			if (o.Coverage == CoverageComplete) != c.complete || !o.CanShowPresence() || o.CanProveAbsence() || !c.complete && o.Coverage != CoveragePartial || len(o.Rows) != c.kept {
+				t.Errorf("coverage %d, %d rows, absence %t, err %v", o.Coverage, len(o.Rows), o.CanProveAbsence(), o.Err)
 			}
 			// A second page that breaks the cursor ends the walk there.
 			if pages > 16 || twoPages[c.name] && pages != 2 {
@@ -894,7 +913,15 @@ func TestKeepObservationReadErrors(t *testing.T) {
 					}
 					return 200, st.page(listed - 1), nil
 				})
-				o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
+				var remembered Observation
+				ctx := WithKeepReadings(keepReadContext(t.Context()), obsClock, func(_ context.Context, o Observation) error {
+					remembered = o
+					return nil
+				})
+				o := s.ObserveKeepAccounts(ctx, obsClock)[0]
+				if o.AccountFP == "" || remembered.AccountFP != o.AccountFP || remembered.CredentialFP != o.CredentialFP || remembered.Coverage != o.Coverage {
+					t.Error("lost the identified account on a listing error")
+				}
 				want := CoverageFailed
 				if st.kept > 0 {
 					want = CoveragePartial

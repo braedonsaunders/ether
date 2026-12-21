@@ -5,6 +5,7 @@ import (
 	"errors"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/keep/match"
@@ -27,6 +28,40 @@ func (a *App) initKeep(installID string) {
 			}.LeaderPass(leader)
 		},
 	}
+}
+
+// keptService serves the Kept API on the runner's own store, so its writes
+// reach the runner's change hooks. Nil where no store was built.
+func (a *App) keptService() *keep.Service {
+	if a.keepRunner.Store == nil || a.catalog == nil || a.resolver == nil {
+		return nil
+	}
+	s := &keep.Service{Store: a.keepRunner.Store, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile}
+	if a.debrid != nil {
+		s.Configured = a.debrid.KeepCredentials
+	}
+	return s
+}
+
+// keepProfile is the library profile user id (zero: the home profile) would
+// play the catalogued title with.
+func (a *App) keepProfile(ctx context.Context, id int64, key core.RatingKey) (string, error) {
+	t, err := a.catalog.CachedTitle(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	if t == nil || t.Key != key {
+		return "", core.ErrNotFound
+	}
+	var user *core.User
+	if id != 0 && a.users != nil {
+		if user, err = a.users.User(ctx, id); errors.Is(err, core.ErrNotFound) {
+			return "", nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return a.resolver.ProfileForTitle(ctx, core.ClientCaps{}, user, t).Name, nil
 }
 
 func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool, error) {
@@ -57,7 +92,7 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
-	return &runner.Reconcile{Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
+	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
 		CanResume: func(claim debrid.KeepClaim, item string) bool {
 			return !a.cfg.Read().Debrid.CachedOnly && s.CanResumeKeepSelection(claim, item)
 		},

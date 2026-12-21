@@ -270,7 +270,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		// Bridge the gap between verification and the durable binding. A cached
 		// decision can outlive its first binding, for example after Unkeep.
 		r.Release = vault.Hold(p.Vault, d.hold.VaultKey)
-		if !p.verified(ctx, d) {
+		if !p.verified(ctx, &d) {
 			r.Release()
 			delete(p.results, key)
 			resume := d.result.ResumeRelease
@@ -300,10 +300,13 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 	return r
 }
 
-func (p *pass) verified(ctx context.Context, d decision) bool {
+func (p *pass) verified(ctx context.Context, d *decision) bool {
 	key := vault.Key(d.hold.VaultKey)
+	if d.hold.Protocol == core.ProtocolTorrent {
+		return d.binding.VerifyTorrent(ctx, p.Vault, key) && p.privacyHolds(ctx, *d)
+	}
 	rec, err := p.Vault.Get(ctx, key)
-	return err == nil && rec != nil && rec.Key == key && (d.hold.Protocol != core.ProtocolTorrent || covers(rec, key, d.binding) && p.privacyHolds(ctx, d))
+	return err == nil && rec != nil && rec.Key == key
 }
 
 func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error {

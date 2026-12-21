@@ -12,6 +12,7 @@ import {
   Tv,
   Upload,
 } from "lucide-react";
+import { KeepControl } from "../../releases/KeepControl";
 import { SeasonPinDrawer } from "../../releases/SeasonPinDrawer";
 import { useEffect, useRef, useState } from "react";
 import { Artwork } from "../../../components/Artwork";
@@ -402,6 +403,10 @@ export function TitleEpisodes({
                           </span>
                         ) : null}
                       </div>
+                      <KeepControl
+                        titleKey={e.key}
+                        name={`${title.title} ${shortCode(e)} · ${e.title}`}
+                      />
                       <div className="flex flex-wrap items-center gap-2">
                         <ArrMonitorButtons arr={arr} season={e.season} episode={e.episode} />
                         <Button

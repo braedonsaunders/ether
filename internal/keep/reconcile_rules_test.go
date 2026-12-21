@@ -553,7 +553,7 @@ func TestSelectionHandoff(t *testing.T) {
 			first := must(s.SettleDispatch(ctx, leader, in, park))
 			j = must(s.Job(ctx, j.ID))
 			if name == "blocked" || name == "spent" || name == "enabled" {
-				if j.Park != ParkEvidence || first.SelectionStopped == "" {
+				if j.Park != ParkEvidence || first.SelectionStopped == "" || j.SelectionStop != first.SelectionStopped || StateOf(Input{Job: j.Outcome}).String() != "needs-you/select-files" {
 					t.Fatalf("missing passive wait or reason: %+v %+v", j, first)
 				}
 			} else {
@@ -587,7 +587,7 @@ func TestSelectionHandoff(t *testing.T) {
 			}))
 			got := must(s.Job(ctx, j.ID))
 			if name == "ready" || name == "closed" || name == "enabled" {
-				if got.Park != "" || got.WaitUntil.After(clock.db) {
+				if got.SelectionStop != "" || got.Park != "" || got.WaitUntil.After(clock.db) {
 					t.Fatalf("new evidence did not wake job: %+v", got)
 				}
 			} else if got.Revision != j.Revision || got.WaitUntil != j.WaitUntil || got.Park != j.Park || !got.RetryAt.Equal(j.RetryAt) || second.SelectionStopped != "" {
@@ -595,4 +595,12 @@ func TestSelectionHandoff(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAccountFlagMigration(t *testing.T) {
+	checkIndexAfterListening(t, 14, "keep_jobs_flag")
+}
+
+func TestAccountWaitIndex(t *testing.T) {
+	checkIndexAfterListening(t, 17, "keep_jobs_wait_account")
 }
