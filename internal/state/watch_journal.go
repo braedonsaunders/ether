@@ -183,6 +183,8 @@ var (
 type watchJournalRows struct {
 	held       []journaledWatch
 	unreadable int
+	// answered is the newest action known to have been answered.
+	answered uint64
 }
 
 // loadWatchJournal opens a journal that belongs to the database id. With
@@ -209,19 +211,21 @@ func loadWatchJournal(ctx context.Context, path, primary, id string, repair bool
 	switch version {
 	case watchJournalVersion:
 		var owner string
-		err := tx.QueryRowContext(ctx, `SELECT database_id FROM journal`).Scan(&owner)
+		var answered int64
+		err := tx.QueryRowContext(ctx, `SELECT database_id, answered FROM journal`).Scan(&owner, &answered)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, out, errUnusableWatchJournal
 		}
 		if err == nil && owner != id {
 			return nil, out, errForeignWatchJournal
 		}
+		out.answered = uint64(answered)
 		if err != nil {
 			return nil, out, err
 		}
 	case 0:
 		if _, err := tx.ExecContext(ctx, `
-CREATE TABLE journal (database_id TEXT NOT NULL);
+CREATE TABLE journal (database_id TEXT NOT NULL, answered INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE accepted (
   seq INTEGER PRIMARY KEY,
   user_id INTEGER NOT NULL,
@@ -288,7 +292,7 @@ PRAGMA user_version=1;`); err != nil {
 // write commits newly accepted actions and drops those they replace. The
 // changes are on disk when it returns nil. An accepted request must not be
 // abandoned halfway, so it takes no request context.
-func (j *watchJournal) write(add []journaledWatch, drop []uint64) error {
+func (j *watchJournal) write(add []journaledWatch, drop []uint64, answered uint64) error {
 	ctx := context.Background()
 	tx, err := j.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -298,12 +302,20 @@ func (j *watchJournal) write(add []journaledWatch, drop []uint64) error {
 	if err := insertWatchActions(ctx, tx, add); err != nil {
 		return err
 	}
-	for _, seq := range drop {
+	if err := finishWatchActions(ctx, tx, drop, answered); err != nil {
+		return err
+	}
+	return commitWatchJournal(tx)
+}
+
+func finishWatchActions(ctx context.Context, tx *sql.Tx, seqs []uint64, answered uint64) error {
+	for _, seq := range seqs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM accepted WHERE seq=?`, int64(seq)); err != nil {
 			return err
 		}
 	}
-	return commitWatchJournal(tx)
+	_, err := tx.ExecContext(ctx, `UPDATE journal SET answered=? WHERE answered<?`, int64(answered), int64(answered))
+	return err
 }
 
 func insertWatchActions(ctx context.Context, tx *sql.Tx, actions []journaledWatch) error {
@@ -322,7 +334,7 @@ func insertWatchActions(ctx context.Context, tx *sql.Tx, actions []journaledWatc
 
 // rewrite replaces the journal's actions. Those left out must be committed
 // to the main database already, or never have been accepted.
-func (j *watchJournal) rewrite(actions []journaledWatch) error {
+func (j *watchJournal) rewrite(actions []journaledWatch, answered uint64) error {
 	if err := syncWatchCommits(j.primary); err != nil {
 		return err
 	}
@@ -338,17 +350,26 @@ func (j *watchJournal) rewrite(actions []journaledWatch) error {
 	if err := insertWatchActions(ctx, tx, actions); err != nil {
 		return err
 	}
+	if err := finishWatchActions(ctx, tx, nil, answered); err != nil {
+		return err
+	}
 	return commitWatchJournal(tx)
 }
 
 // retire removes actions whose outcome is committed to the main database.
-// That commit is synced first: a power cut could otherwise undo it after
-// the journal had already forgotten the action.
-func (j *watchJournal) retire(seqs []uint64) error {
-	if err := syncWatchCommits(j.primary); err != nil {
+// The caller has synced that commit: a power cut could otherwise undo it
+// after the journal had already forgotten the action.
+func (j *watchJournal) retire(seqs []uint64, answered uint64) error {
+	ctx := context.Background()
+	tx, err := j.db.BeginTx(ctx, nil)
+	if err != nil {
 		return err
 	}
-	return j.write(nil, seqs)
+	defer tx.Rollback()
+	if err := finishWatchActions(ctx, tx, seqs, answered); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // watchFloors is the time each item's next write must be later than: its
@@ -370,6 +391,7 @@ func (p *pendingWrites) watchFloors(batch []*admission) (map[progressKey]time.Ti
 	// Read after the queue: what has left it since is in the database.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	defer p.trackIO(true)()
 	ctx = attribution.WithContext(ctx)
 	tx, err := p.s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {

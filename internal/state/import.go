@@ -48,7 +48,7 @@ func (s *State) ImportTransactionWithCount(ctx context.Context, prepare func(*sq
 		if s.pending != nil {
 			// Imported times can be newer than an accepted write's. Which
 			// titles it covers is not known yet, so apply them all.
-			if err := s.pending.readable(); err != nil {
+			if err := s.pending.readable(ctx); err != nil {
 				return err
 			}
 			for _, k := range s.pending.queued() {

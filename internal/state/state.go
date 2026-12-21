@@ -393,7 +393,7 @@ func (s *State) Close(ctx context.Context) error {
 	s.hiddenInvalidator.Close()
 	closeErr := s.ClosePendingWatchWrites(ctx)
 	if s.pending != nil {
-		s.pending.closeJournal()
+		s.pending.closeJournal(ctx)
 	}
 	if s.progress != nil {
 		if err := s.progress.Close(ctx); err != nil && closeErr == nil {

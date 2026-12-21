@@ -10,6 +10,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/startup"
+	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -45,6 +46,9 @@ type databaseHealth struct {
 	// leaves its result in Integrity.
 	Check  *databaseCheck      `json:"check,omitempty"`
 	SQLite *store.SQLiteHealth `json:"sqlite,omitempty"`
+	// WatchJournal is the file beside a SQLite database that keeps watch
+	// changes until the database has them.
+	WatchJournal *state.WatchJournalHealth `json:"watchJournal,omitempty"`
 	// Upgrade is set while an upgrade is finishing after the server started
 	// listening. The server answers every request meanwhile.
 	Upgrade *databaseUpgrade `json:"upgrade,omitempty"`
@@ -243,6 +247,12 @@ func (a *App) databaseHealth() databaseHealth {
 		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), Check: a.databaseCheckState(), SQLite: a.sqliteHealth(), Upgrade: a.databaseUpgrade(), IndexRepair: a.databaseIndexRepair()}
 		if h.SQLite != nil {
 			h.State, h.Reachable = h.SQLite.State, h.SQLite.State == "ok"
+		}
+		if h.WatchJournal = a.state.WatchJournalHealth(); h.WatchJournal != nil && h.WatchJournal.State != "ok" {
+			h.State = "degraded"
+			if h.WatchJournal.Refusing {
+				h.Message = "Watched marks and playback positions are not being saved: the disk is not responding in time. Playback continues."
+			}
 		}
 		if h.Integrity != nil && !h.Integrity.OK {
 			h.State = "degraded"

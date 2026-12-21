@@ -18,7 +18,7 @@ func (s *State) ClearWatchHistory(ctx context.Context, id int64, clearRelated fu
 	}()
 	if s.pending != nil {
 		// Writes accepted before the clear must not reappear after it.
-		if err := s.pending.readable(); err != nil {
+		if err := s.pending.readable(ctx); err != nil {
 			return err
 		}
 		var err error
