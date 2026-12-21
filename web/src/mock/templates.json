@@ -1533,7 +1533,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "rating",
@@ -1579,7 +1584,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "rating",
@@ -1658,7 +1668,10 @@
           {
             "field": "votes",
             "op": "between",
-            "value": [150, 1500]
+            "value": [
+              150,
+              1500
+            ]
           },
           {
             "field": "released",
@@ -1670,7 +1683,11 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Documentary", "Music", "TV Movie"]
+            "value": [
+              "Documentary",
+              "Music",
+              "TV Movie"
+            ]
           }
         ],
         "sort": "rating",
@@ -1708,7 +1725,10 @@
           {
             "field": "year",
             "op": "between",
-            "value": [2000, 2015]
+            "value": [
+              2000,
+              2015
+            ]
           },
           {
             "field": "rating",
@@ -1739,7 +1759,10 @@
       "name": "Academy Award Best Picture winners",
       "description": "Films that won Best Picture at the Oscars, updated from MDBList.",
       "category": "Critically acclaimed",
-      "tags": ["Oscars", "Awards"],
+      "tags": [
+        "Oscars",
+        "Awards"
+      ],
       "spec": {
         "name": "Academy Award Best Picture winners",
         "description": "Films that won Best Picture at the Oscars, updated from MDBList.",
@@ -2362,7 +2385,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Comedy", "Romance", "Family", "Animation"]
+            "value": [
+              "Comedy",
+              "Romance",
+              "Family",
+              "Animation"
+            ]
           },
           {
             "field": "runtime",
@@ -2384,7 +2412,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Horror", "War", "Crime", "Thriller"]
+            "value": [
+              "Horror",
+              "War",
+              "Crime",
+              "Thriller"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2481,7 +2514,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Comedy", "Family", "Music", "Animation"]
+            "value": [
+              "Comedy",
+              "Family",
+              "Music",
+              "Animation"
+            ]
           },
           {
             "field": "rating",
@@ -2498,7 +2536,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Horror", "War", "Crime", "Thriller"]
+            "value": [
+              "Horror",
+              "War",
+              "Crime",
+              "Thriller"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2554,7 +2597,10 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Animation", "Family"]
+            "value": [
+              "Animation",
+              "Family"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2834,7 +2880,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2878,7 +2929,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2922,7 +2978,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -2966,7 +3027,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -3010,7 +3076,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -3054,7 +3125,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -3103,7 +3179,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -3424,7 +3505,11 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Family", "Animation", "Comedy"]
+            "value": [
+              "Family",
+              "Animation",
+              "Comedy"
+            ]
           },
           {
             "field": "votes",
@@ -4857,12 +4942,22 @@
           {
             "field": "language",
             "op": "in",
-            "value": ["sv", "da", "no", "is", "fi"]
+            "value": [
+              "sv",
+              "da",
+              "no",
+              "is",
+              "fi"
+            ]
           },
           {
             "field": "genre",
             "op": "in",
-            "value": ["Crime", "Thriller", "Mystery"]
+            "value": [
+              "Crime",
+              "Thriller",
+              "Mystery"
+            ]
           },
           {
             "field": "votes",
@@ -5002,7 +5097,10 @@
           {
             "field": "genre",
             "op": "is",
-            "value": ["Animation", "Family"]
+            "value": [
+              "Animation",
+              "Family"
+            ]
           },
           {
             "field": "rating",
@@ -5058,7 +5156,14 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Animation", "Documentary", "Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Animation",
+              "Documentary",
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "rating",
@@ -5109,7 +5214,15 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Animation", "Crime", "Documentary", "Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Animation",
+              "Crime",
+              "Documentary",
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "popularity",
@@ -5160,7 +5273,14 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Animation", "Documentary", "Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Animation",
+              "Documentary",
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "rating",
@@ -5406,7 +5526,12 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Talk", "News", "Reality", "Soap"]
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
           }
         ],
         "sort": "personal",
@@ -5440,7 +5565,11 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Action", "Comedy", "Adventure"]
+            "value": [
+              "Action",
+              "Comedy",
+              "Adventure"
+            ]
           },
           {
             "field": "votes",
@@ -5489,7 +5618,11 @@
           {
             "field": "genre",
             "op": "in",
-            "value": ["Science Fiction", "Fantasy", "Sci-Fi \u0026 Fantasy"]
+            "value": [
+              "Science Fiction",
+              "Fantasy",
+              "Sci-Fi \u0026 Fantasy"
+            ]
           },
           {
             "field": "rating",
@@ -5512,6 +5645,843 @@
         },
         "browseInApps": true,
         "templateId": "any-sci-fi-or-fantasy",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-trending-films",
+      "name": "Trending Films",
+      "description": "This week's trending films on TMDB, without little-known titles.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Trending Films",
+        "description": "This week's trending films on TMDB, without little-known titles.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbList",
+            "list": "trending_week",
+            "mediaType": "movie"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 200
+          }
+        ],
+        "exclude": [],
+        "sort": "source",
+        "sortDesc": false,
+        "limit": 60,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-trending-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-trending-series",
+      "name": "Trending Series",
+      "description": "This week's trending series on TMDB, without little-known titles.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Trending Series",
+        "description": "This week's trending series on TMDB, without little-known titles.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "tmdbList",
+            "list": "trending_week",
+            "mediaType": "show"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 100
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "source",
+        "sortDesc": false,
+        "limit": 60,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-trending-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-popular-films",
+      "name": "Popular Films",
+      "description": "The most popular well-rated films on TMDB right now.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Popular Films",
+        "description": "The most popular well-rated films on TMDB right now.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 500
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-popular-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-popular-series",
+      "name": "Popular Series",
+      "description": "The most popular well-rated series on TMDB right now.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Popular Series",
+        "description": "The most popular well-rated series on TMDB right now.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc",
+              "without_genres": "10767,10763,10764,10766"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 300
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-popular-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-new-films",
+      "name": "New Films",
+      "description": "Well-rated films released in the last three months, most popular first.",
+      "category": "New releases",
+      "spec": {
+        "name": "New Films",
+        "description": "Well-rated films released in the last three months, most popular first.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.3
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 150
+          },
+          {
+            "field": "released",
+            "op": "within",
+            "value": "90d"
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 100,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-new-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-new-series",
+      "name": "Series Premieres",
+      "description": "Well-rated series that premiered in the last six months, most popular first.",
+      "category": "New releases",
+      "spec": {
+        "name": "Series Premieres",
+        "description": "Well-rated series that premiered in the last six months, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc",
+              "without_genres": "10767,10763,10764,10766"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.8
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 80
+          },
+          {
+            "field": "released",
+            "op": "within",
+            "value": "180d"
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 100,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-new-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-best-films-12m",
+      "name": "Best Films of the Last 12 Months",
+      "description": "The best-rated films released in the past year; the window moves with the calendar.",
+      "category": "Critically acclaimed",
+      "spec": {
+        "name": "Best Films of the Last 12 Months",
+        "description": "The best-rated films released in the past year; the window moves with the calendar.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "vote_average.desc"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 7.2
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 400
+          },
+          {
+            "field": "released",
+            "op": "within",
+            "value": "365d"
+          }
+        ],
+        "exclude": [],
+        "sort": "rating",
+        "sortDesc": true,
+        "limit": 100,
+        "refresh": "weekly",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-best-films-12m",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-best-series-12m",
+      "name": "Best Series of the Last 12 Months",
+      "description": "The best-rated series that premiered in the past year; the window moves with the calendar.",
+      "category": "Critically acclaimed",
+      "spec": {
+        "name": "Best Series of the Last 12 Months",
+        "description": "The best-rated series that premiered in the past year; the window moves with the calendar.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "vote_average.desc",
+              "without_genres": "10767,10763,10764,10766"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 7.6
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 200
+          },
+          {
+            "field": "released",
+            "op": "within",
+            "value": "365d"
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "rating",
+        "sortDesc": true,
+        "limit": 100,
+        "refresh": "weekly",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-best-series-12m",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-acclaimed-films",
+      "name": "Acclaimed Films",
+      "description": "Films rated highly by thousands of viewers, most popular first.",
+      "category": "Critically acclaimed",
+      "spec": {
+        "name": "Acclaimed Films",
+        "description": "Films rated highly by thousands of viewers, most popular first.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 7.8
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 3000
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 300,
+        "refresh": "weekly",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-acclaimed-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-acclaimed-series",
+      "name": "Highly Rated Series",
+      "description": "Series rated highly by a large audience, most popular first.",
+      "category": "Critically acclaimed",
+      "spec": {
+        "name": "Highly Rated Series",
+        "description": "Series rated highly by a large audience, most popular first.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc",
+              "without_genres": "10767,10763,10764,10766"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 7.8
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 1000
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 300,
+        "refresh": "weekly",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-acclaimed-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-netflix-films",
+      "name": "Netflix Films",
+      "description": "Popular, well-rated films streaming on Netflix in your region.",
+      "category": "Streaming services",
+      "spec": {
+        "name": "Netflix Films",
+        "description": "Popular, well-rated films streaming on Netflix in your region.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "watchProvider",
+            "id": 8,
+            "label": "Netflix"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 300
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto",
+          "accent": "#e50914"
+        },
+        "browseInApps": true,
+        "templateId": "home-netflix-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-netflix-series",
+      "name": "Netflix Series",
+      "description": "Popular, well-rated series streaming on Netflix in your region.",
+      "category": "Streaming services",
+      "spec": {
+        "name": "Netflix Series",
+        "description": "Popular, well-rated series streaming on Netflix in your region.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "watchProvider",
+            "id": 8,
+            "label": "Netflix"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 300
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto",
+          "accent": "#e50914"
+        },
+        "browseInApps": true,
+        "templateId": "home-netflix-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-hbo-max-films",
+      "name": "HBO Max Films",
+      "description": "Popular, well-rated films streaming on HBO Max in your region.",
+      "category": "Streaming services",
+      "spec": {
+        "name": "HBO Max Films",
+        "description": "Popular, well-rated films streaming on HBO Max in your region.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "watchProvider",
+            "id": 1899,
+            "label": "HBO Max"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 300
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto",
+          "accent": "#002be7"
+        },
+        "browseInApps": true,
+        "templateId": "home-hbo-max-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-hbo-max-series",
+      "name": "HBO Max Series",
+      "description": "Popular, well-rated series streaming on HBO Max in your region.",
+      "category": "Streaming services",
+      "spec": {
+        "name": "HBO Max Series",
+        "description": "Popular, well-rated series streaming on HBO Max in your region.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "watchProvider",
+            "id": 1899,
+            "label": "HBO Max"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 300
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 200,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto",
+          "accent": "#002be7"
+        },
+        "browseInApps": true,
+        "templateId": "home-hbo-max-series",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-most-popular-films",
+      "name": "Most Popular Films",
+      "description": "A deep pool of popular, well-rated films from any year.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Most Popular Films",
+        "description": "A deep pool of popular, well-rated films from any year.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "tmdbDiscover",
+            "params": {
+              "sort_by": "popularity.desc"
+            }
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 1000
+          }
+        ],
+        "exclude": [],
+        "sort": "popularity",
+        "sortDesc": true,
+        "limit": 300,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-most-popular-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-trakt-trending-films",
+      "name": "Trakt Trending Films",
+      "description": "Trakt's trending films, from a public MDBList mirror, without little-known titles.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Trakt Trending Films",
+        "description": "Trakt's trending films, from a public MDBList mirror, without little-known titles.",
+        "mediaType": "movie",
+        "sources": [
+          {
+            "kind": "mdblist",
+            "url": "https://mdblist.com/lists/snoak/trending-movies/json"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 200
+          }
+        ],
+        "exclude": [],
+        "sort": "source",
+        "sortDesc": false,
+        "limit": 150,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-trakt-trending-films",
+        "itemCount": 0
+      }
+    },
+    {
+      "id": "home-trakt-trending-series",
+      "name": "Trakt Trending Series",
+      "description": "Trakt's trending series, from a public MDBList mirror, without little-known titles.",
+      "category": "Top lists",
+      "spec": {
+        "name": "Trakt Trending Series",
+        "description": "Trakt's trending series, from a public MDBList mirror, without little-known titles.",
+        "mediaType": "show",
+        "sources": [
+          {
+            "kind": "mdblist",
+            "url": "https://mdblist.com/lists/snoak/trakt-s-trending-shows/json"
+          }
+        ],
+        "match": "all",
+        "rules": [
+          {
+            "field": "rating",
+            "op": "gte",
+            "value": 6.5
+          },
+          {
+            "field": "votes",
+            "op": "gte",
+            "value": 100
+          }
+        ],
+        "exclude": [
+          {
+            "field": "genre",
+            "op": "in",
+            "value": [
+              "Talk",
+              "News",
+              "Reality",
+              "Soap"
+            ]
+          }
+        ],
+        "sort": "source",
+        "sortDesc": false,
+        "limit": 150,
+        "refresh": "daily",
+        "artwork": {
+          "mode": "auto"
+        },
+        "browseInApps": true,
+        "templateId": "home-trakt-trending-series",
         "itemCount": 0
       }
     },
@@ -6938,7 +7908,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["Apple TV+", "Apple TV"]
+            "value": [
+              "Apple TV+",
+              "Apple TV"
+            ]
           }
         ],
         "exclude": [],
@@ -7010,7 +7983,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["HBO Max", "Max"]
+            "value": [
+              "HBO Max",
+              "Max"
+            ]
           }
         ],
         "exclude": [],
@@ -7586,7 +8562,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["ITV1", "ITV"]
+            "value": [
+              "ITV1",
+              "ITV"
+            ]
           }
         ],
         "exclude": [],
@@ -8198,7 +9177,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["20th Century Fox", "20th Century Studios"]
+            "value": [
+              "20th Century Fox",
+              "20th Century Studios"
+            ]
           }
         ],
         "exclude": [],
@@ -8270,7 +9252,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["Lucasfilm Ltd.", "Lucasfilm"]
+            "value": [
+              "Lucasfilm Ltd.",
+              "Lucasfilm"
+            ]
           }
         ],
         "exclude": [],
@@ -8342,7 +9327,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["Illumination", "Illumination Entertainment"]
+            "value": [
+              "Illumination",
+              "Illumination Entertainment"
+            ]
           }
         ],
         "exclude": [],
@@ -8486,7 +9474,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["Lionsgate", "Lions Gate Films"]
+            "value": [
+              "Lionsgate",
+              "Lions Gate Films"
+            ]
           }
         ],
         "exclude": [],
@@ -8594,7 +9585,10 @@
           {
             "field": "studio",
             "op": "in",
-            "value": ["Searchlight Pictures", "Fox Searchlight Pictures"]
+            "value": [
+              "Searchlight Pictures",
+              "Fox Searchlight Pictures"
+            ]
           }
         ],
         "exclude": [],
@@ -8789,6 +9783,31 @@
         "pixar",
         "studio-ghibli",
         "a24"
+      ]
+    },
+    {
+      "id": "home-quality",
+      "name": "Home: quality lists",
+      "description": "Films and series as separate Home rows, each with a rating and vote floor and a deep pool: trending, popular, new, best of the last 12 months, acclaimed, Netflix, HBO Max and Trakt trending.",
+      "category": "Starter",
+      "templateIds": [
+        "home-trending-films",
+        "home-trending-series",
+        "home-popular-films",
+        "home-popular-series",
+        "home-new-films",
+        "home-new-series",
+        "home-best-films-12m",
+        "home-best-series-12m",
+        "home-acclaimed-films",
+        "home-acclaimed-series",
+        "home-netflix-films",
+        "home-netflix-series",
+        "home-hbo-max-films",
+        "home-hbo-max-series",
+        "home-most-popular-films",
+        "home-trakt-trending-films",
+        "home-trakt-trending-series"
       ]
     },
     {

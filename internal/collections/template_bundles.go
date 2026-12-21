@@ -85,6 +85,13 @@ var templateBundleDefs = []TemplateBundle{
 		},
 	},
 	{
+		ID:          "home-quality",
+		Name:        extend.T("Home: quality lists").Source,
+		Description: extend.T("Films and series as separate Home rows, each with a rating and vote floor and a deep pool: trending, popular, new, best of the last 12 months, acclaimed, Netflix, HBO Max and Trakt trending.").Source,
+		Category:    extend.T("Starter").Source,
+		TemplateIDs: homeQualityTemplateIDs(),
+	},
+	{
 		ID:          "streaming-originals",
 		Name:        extend.T("Streaming Originals").Source,
 		Description: extend.T("Curated original films and series from Apple TV+, Disney+, HBO Max, Hulu, Netflix, Peacock, Prime Video, and Shudder.").Source,
