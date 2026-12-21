@@ -845,6 +845,24 @@ export const SUBSOURCE: FieldGroup[] = localized(() => [
   },
 ]);
 
+export const NAPISY24: FieldGroup[] = localized(() => [
+  {
+    title: "Napisy24",
+    description: t(
+      "Find Polish subtitles on Napisy24 for the playing file or for another release of the title.",
+    ),
+    fields: [],
+  },
+]);
+
+export const NAPIPROJEKT: FieldGroup[] = localized(() => [
+  {
+    title: "NapiProjekt",
+    description: t("Find Polish subtitles on NapiProjekt that match the playing file exactly."),
+    fields: [],
+  },
+]);
+
 export const REMUXDB: FieldGroup[] = localized(() => [
   {
     title: "RemuxDB",

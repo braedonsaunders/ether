@@ -94,11 +94,19 @@ export type ServiceTab =
   | "opensubtitles"
   | "subdl"
   | "subsource"
+  | "napisy24"
+  | "napiprojekt"
   | "ratings"
   | "introdb"
   | "remuxdb";
 
-const BUILTIN_SUBTITLES = ["opensubtitles", "subdl", "subsource"] as const;
+const BUILTIN_SUBTITLES = [
+  "opensubtitles",
+  "subdl",
+  "subsource",
+  "napisy24",
+  "napiprojekt",
+] as const;
 
 const TAB_ORDER: ServiceTab[] = [
   "overview",
@@ -120,6 +128,8 @@ const TAB_ORDER: ServiceTab[] = [
   "opensubtitles",
   "subdl",
   "subsource",
+  "napisy24",
+  "napiprojekt",
   "ratings",
   "introdb",
   "remuxdb",
@@ -150,6 +160,8 @@ export function integrationTabs(
     opensubtitles: "OpenSubtitles",
     subdl: "SubDL",
     subsource: "SubSource",
+    napisy24: "Napisy24",
+    napiprojekt: "NapiProjekt",
     ratings: t("OMDb and MDBList"),
     introdb: "TheIntroDB",
     remuxdb: "RemuxDB",
@@ -177,6 +189,8 @@ interface Service {
     | "openSubtitles"
     | "subdl"
     | "subsource"
+    | "napisy24"
+    | "napiprojekt"
     | "markers"
     | "remuxdb";
   endpoint: string;
@@ -296,6 +310,26 @@ const SERVICES: Service[] = localized(() => [
     groups: S.SUBSOURCE,
     testLabel: t("Test SubSource"),
     test: (v) => api.testSubSource(v as EtherConfig["subsource"]),
+  },
+  {
+    tab: "napisy24",
+    configKey: "napisy24",
+    endpoint: "napisy24",
+    flag: "enabled",
+    label: "Napisy24",
+    groups: S.NAPISY24,
+    testLabel: t("Test Napisy24"),
+    test: () => api.testNapisy24(),
+  },
+  {
+    tab: "napiprojekt",
+    configKey: "napiprojekt",
+    endpoint: "napiprojekt",
+    flag: "enabled",
+    label: "NapiProjekt",
+    groups: S.NAPIPROJEKT,
+    testLabel: t("Test NapiProjekt"),
+    test: () => api.testNapiProjekt(),
   },
   {
     tab: "introdb",
@@ -491,6 +525,20 @@ function mergeSection(
         subsource: {
           enabled: boolField(section, "enabled", base.subsource?.enabled ?? false),
           apiKey: textField(section, "apiKey", base.subsource?.apiKey ?? ""),
+        },
+      };
+    case "napisy24":
+      return {
+        ...base,
+        napisy24: {
+          enabled: boolField(section, "enabled", base.napisy24?.enabled ?? false),
+        },
+      };
+    case "napiprojekt":
+      return {
+        ...base,
+        napiprojekt: {
+          enabled: boolField(section, "enabled", base.napiprojekt?.enabled ?? false),
         },
       };
     case "markers": {
@@ -1365,7 +1413,7 @@ export function ConnectedServices({
                   ? "/releases/profiles"
                   : s.tab === "introdb"
                     ? "/playback/extras"
-                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                    : BUILTIN_SUBTITLES.some((id) => id === s.tab)
                       ? "/playback/subtitles"
                       : s.tab === "llm"
                         ? "/recommendations"
@@ -1380,7 +1428,7 @@ export function ConnectedServices({
                   ? t("Choose offered versions in Releases › Profiles.")
                   : s.tab === "introdb"
                     ? t("Choose intro lookups in Playback › Extras.")
-                    : s.tab === "opensubtitles" || s.tab === "subdl" || s.tab === "subsource"
+                    : BUILTIN_SUBTITLES.some((id) => id === s.tab)
                       ? t("Supplies subtitles during playback.")
                       : s.tab === "llm"
                         ? t("Powers search, collections and Home recommendations.")
@@ -1636,6 +1684,8 @@ function serviceConfigured(service: Service, saved: Obj) {
     case "subsource":
     case "introdb":
       return secretConfigured(saved.apiKey);
+    case "napisy24":
+    case "napiprojekt":
     case "remuxdb":
       return true;
     default:
@@ -1949,6 +1999,26 @@ function ServiceOverview({
               t("Needs an API key"),
             )}
             {...controls("subsource")}
+          />
+        ) : null}
+        {builtinSubtitles.includes("napisy24") ? (
+          <IntegrationAppCard
+            identity={{ id: "napisy24", name: "Napisy24" }}
+            description={t(
+              "Find Polish subtitles on Napisy24 for the playing file or for another release of the title.",
+            )}
+            status={switchStatus(on("napisy24"), true, "")}
+            {...controls("napisy24")}
+          />
+        ) : null}
+        {builtinSubtitles.includes("napiprojekt") ? (
+          <IntegrationAppCard
+            identity={{ id: "napiprojekt", name: "NapiProjekt" }}
+            description={t(
+              "Find Polish subtitles on NapiProjekt that match the playing file exactly.",
+            )}
+            status={switchStatus(on("napiprojekt"), true, "")}
+            {...controls("napiprojekt")}
           />
         ) : null}
         {subtitlePlugins.map((provider) => (

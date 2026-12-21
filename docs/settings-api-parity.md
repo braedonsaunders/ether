@@ -25,7 +25,7 @@ together unless its handler explicitly supports a deeper merge.
 | `catalog`, `resolver`, `quality` | Use their `/config/{section}` endpoints. Use the libraries, quality, and releases endpoints for library-scoped rules, previews and imports. |
 | `transcode`, `downloads`, `extras`, `markers`, `spike`, `remuxdb` | Use their `/config/{section}` endpoints. Hardware tests are separate from saving a preference. |
 | `discMenus` | Use `GET/POST /playback/disc-menus` and the `/playback/disc-menus/java` lifecycle routes. |
-| `openSubtitles`, `subdl`, `subsource`, `subtitles` | Use their `/config/{section}` endpoints. Subtitle search, download and sync are separate operations. |
+| `openSubtitles`, `subdl`, `subsource`, `napisy24`, `napiprojekt`, `subtitles` | Use their `/config/{section}` endpoints. Subtitle search, download and sync are separate operations. |
 | `trakt`, `simkl`, `mdblist`, `plexServers`, `llm` | Use their `/config/{section}` endpoints. Account linking and connection tests use the dedicated integration endpoints. |
 | `arrIntegrations` | `GET/POST /arr-integrations/`, `PUT/DELETE /arr-integrations/{connection}`. The dedicated read returns masked connection details and the dedicated writes keep account and library behavior intact. |
 | `liveTV`, `personalize`, `clients`, `outbound`, `updates`, `telemetry`, `vela` | Use their `/config/{section}` endpoints. The console uses dedicated endpoints for Live TV sources and rules, viewer-level recommendations, outbound routing rules, and app appearance. Telemetry changes take effect at restart. |

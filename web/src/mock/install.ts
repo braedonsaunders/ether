@@ -318,6 +318,8 @@ export function installMockBackend(): void {
     };
     c.subdl = { enabled: true, apiKey: "[configured]" };
     c.subsource = { enabled: true, apiKey: "[configured]" };
+    c.napisy24 = { enabled: true };
+    c.napiprojekt = { enabled: true };
     c.markers = { ...c.markers, theIntroDb: true, apiKey: "[configured]" };
     c.remuxdb = { enabled: true, baseUrl: "" };
     c.posters = {

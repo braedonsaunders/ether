@@ -416,7 +416,9 @@ const PAGES = localized<PageDef[]>(() => [
         href: settingHref("/services/overview", "subtitle-providers"),
         title: t("Subtitle providers"),
         keywords: searchTerms(
-          msg("subtitles providers opensubtitles subdl subsource stremio add-on plugin"),
+          msg(
+            "subtitles providers opensubtitles subdl subsource napisy24 napiprojekt stremio add-on plugin",
+          ),
         ),
       },
       {
@@ -436,6 +438,18 @@ const PAGES = localized<PageDef[]>(() => [
         href: "/services/overview#subsource",
         title: "SubSource",
         keywords: searchTerms(msg("subtitles subsource")),
+      },
+      {
+        key: "napisy24",
+        href: "/services/overview#napisy24",
+        title: "Napisy24",
+        keywords: searchTerms(msg("subtitles polish napisy napisy24")),
+      },
+      {
+        key: "napiprojekt",
+        href: "/services/overview#napiprojekt",
+        title: "NapiProjekt",
+        keywords: searchTerms(msg("subtitles polish napisy napiprojekt")),
       },
       {
         key: "ratings",

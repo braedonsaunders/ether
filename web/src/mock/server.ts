@@ -553,6 +553,8 @@ function defaultConfig(remoteBudgetDemo = false): EtherConfig {
     },
     subdl: { enabled: false, apiKey: "" },
     subsource: { enabled: false, apiKey: "" },
+    napisy24: { enabled: false },
+    napiprojekt: { enabled: false },
     llm: { enabled: true, provider: "ollama", baseUrl: "", apiKey: "", model: "llama3" },
     database: {
       deferMigrations: false,
@@ -8181,6 +8183,8 @@ export function createFakeServer(opts: FakeOptions = {}) {
       case "POST /test/opensubtitles":
       case "POST /test/subdl":
       case "POST /test/subsource":
+      case "POST /test/napisy24":
+      case "POST /test/napiprojekt":
         return json({ ok: true, durationMs: 40 + (hash(route) % 200) });
       case "GET /playback/policy": {
         const activeOverrides =

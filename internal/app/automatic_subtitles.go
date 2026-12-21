@@ -246,7 +246,7 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 		}
 		a.log.Info("automatic subtitle attached", "viewer", start.Access.Viewer.ID, "key", start.Item, "protocol", start.Access.Protocol, "stream", track.Index, "selection", selection)
 		return nil
-	}}
+	}, Source: automaticSubtitleSource(lease)}
 	var missing []string
 	if lookup && a.subtitles.Enabled() {
 		if translate {
@@ -290,6 +290,27 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 	if err == nil && a.cfg.Read().Subtitles.TranslateMissing {
 		_ = target.Attach(ctx, p, st)
 	}
+}
+
+// automaticSubtitleSource lets the Polish hash providers read the leased file's
+// hash ranges through the playback reader (background priority, shared block
+// cache, no read-ahead). Nothing is read unless such a provider asks.
+func automaticSubtitleSource(lease *playback.SubtitleSource) *subtitles.AutomaticSource {
+	if lease == nil || lease.Session == nil {
+		return nil
+	}
+	_, size := lease.SearchFile()
+	if size <= 0 {
+		return nil
+	}
+	fps := 0.0
+	for _, stream := range lease.Session.Info.Streams {
+		if stream.Type == "video" && stream.FrameRate > 0 {
+			fps = stream.FrameRate
+			break
+		}
+	}
+	return &subtitles.AutomaticSource{Revision: core.SourceRevision(lease.Session), Size: size, FPS: fps, ReadAt: lease.ReadSearchAt}
 }
 
 func (a *App) subtitleLeaseAccess(lease *playback.SubtitleSource, release string) subtitles.ReleaseAccess {

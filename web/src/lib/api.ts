@@ -684,6 +684,8 @@ export const api = {
     post<TestResult>("/test/opensubtitles", cfg),
   testSubDL: (cfg: EtherConfig["subdl"]) => post<TestResult>("/test/subdl", cfg),
   testSubSource: (cfg: EtherConfig["subsource"]) => post<TestResult>("/test/subsource", cfg),
+  testNapisy24: () => post<TestResult>("/test/napisy24", {}),
+  testNapiProjekt: () => post<TestResult>("/test/napiprojekt", {}),
   testLLM: (cfg: EtherConfig["llm"]) => post<TestResult>("/test/llm", cfg),
   llmProviders: async () =>
     (await apiFetch<{ providers: LLMProvider[] }>("/llm/providers")).providers,

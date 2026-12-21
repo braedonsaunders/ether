@@ -294,6 +294,8 @@ type Deps struct {
 	TestOpenSubtitles func(ctx context.Context, cfg config.OpenSubtitles) error
 	TestSubDL         func(ctx context.Context, cfg config.SubDL) error
 	TestSubSource     func(ctx context.Context, cfg config.SubSource) error
+	TestNapisy24      func(ctx context.Context) error
+	TestNapiProjekt   func(ctx context.Context) error
 	LLMHealth         *llm.HealthTracker
 	TestLLM           func(ctx context.Context, cfg config.LLM) error
 	// LLMModels lists the models the provider in cfg offers.
@@ -796,6 +798,8 @@ func (h *Handler) routes() *route.Mux {
 		{"opensubtitles", h.handleTestOpenSubtitles},
 		{"subdl", h.handleTestSubDL},
 		{"subsource", h.handleTestSubSource},
+		{"napisy24", h.handleTestNapisy24},
+		{"napiprojekt", h.handleTestNapiProjekt},
 		{"llm", h.handleTestLLM},
 		{"trakt", h.handleTestTrakt},
 		{"introdb", h.handleTestIntroDB},

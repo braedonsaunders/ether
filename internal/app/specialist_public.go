@@ -226,6 +226,8 @@ func (a *App) applyServerConfig(c config.Config) {
 	a.subtitles.UpdateConfig(c.OpenSubtitles)
 	a.subtitles.UpdateSubDL(c.SubDL)
 	a.subtitles.UpdateSubSource(c.SubSource)
+	a.subtitles.UpdateNapisy24(c.Napisy24)
+	a.subtitles.UpdateNapiProjekt(c.NapiProjekt)
 	a.subtitles.UpdateProviders(c.Subtitles.Providers)
 	a.publishLibrarySections()
 	if remote, ok := a.brokerPlayback.(interface{ SetPauseRetention(time.Duration) }); ok {

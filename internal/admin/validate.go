@@ -270,6 +270,8 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 	openSubtitles := false
 	subdl := false
 	subsource := false
+	napisy24 := false
+	napiprojekt := false
 	for i, provider := range cfg.Subtitles.Providers {
 		field := fmt.Sprintf("subtitles.providers[%d]", i)
 		if strings.TrimSpace(provider.ID) == "" || ids[provider.ID] {
@@ -292,6 +294,16 @@ func (v *validator) checkSubtitles(cfg config.Config) {
 				v.add(field+".kind", "SubSource can only appear once")
 			}
 			subsource = true
+		case config.SubtitleProviderNapisy24:
+			if napisy24 {
+				v.add(field+".kind", "Napisy24 can only appear once")
+			}
+			napisy24 = true
+		case config.SubtitleProviderNapiProjekt:
+			if napiprojekt {
+				v.add(field+".kind", "NapiProjekt can only appear once")
+			}
+			napiprojekt = true
 		default:
 			if !strings.HasPrefix(provider.Kind, "plugin:") || !strings.HasSuffix(provider.Kind, "/subtitles") || provider.ID != provider.Kind {
 				v.add(field+".kind", "unknown subtitle provider")

@@ -46,6 +46,8 @@ var sectionScopes = map[string]Scope{
 	"openSubtitles":   Shared,
 	"subdl":           Shared,
 	"subsource":       Shared,
+	"napisy24":        Shared,
+	"napiprojekt":     Shared,
 	"llm":             Shared,
 	"updates":         Shared, // incl. maxDrain: every node drains the same way
 	"markers":         Shared,

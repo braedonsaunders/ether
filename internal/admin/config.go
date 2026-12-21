@@ -33,7 +33,7 @@ var configSections = map[string]string{
 	"markers":      "markers", "server": "server", "plex": "plex", "usenet": "usenet", "indexers": "indexers",
 	"cache": "cache", "catalog": "catalog", "resolver": "resolver", "quality": "quality",
 	"transcode": "transcode", "trakt": "trakt", "simkl": "simkl", "opensubtitles": "openSubtitles",
-	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "llm": "llm", "updates": "updates", "spike": "spike",
+	"subtitles": "subtitles", "openSubtitles": "openSubtitles", "subdl": "subdl", "subsource": "subsource", "napisy24": "napisy24", "napiprojekt": "napiprojekt", "llm": "llm", "updates": "updates", "spike": "spike",
 	"debrid": "debrid", "indexerSites": "indexerSites", "outbound": "outbound", "clients": "clients",
 	"clientIdentity": "clientIdentity", "livetv": "liveTV", "mdblist": "mdblist", "remuxdb": "remuxdb",
 	"telemetry": "telemetry",

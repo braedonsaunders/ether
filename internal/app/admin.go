@@ -240,6 +240,8 @@ func (a *App) buildAdmin() http.Handler {
 		TestOpenSubtitles: subtitles.Test,
 		TestSubDL:         subtitles.TestSubDL,
 		TestSubSource:     subtitles.TestSubSource,
+		TestNapisy24:      subtitles.TestNapisy24,
+		TestNapiProjekt:   subtitles.TestNapiProjekt,
 		TestTrakt:         trakt.Test,
 		TestIntroDB: func(ctx context.Context, apiKey string) error {
 			return markers.Probe(ctx, "", apiKey)

@@ -328,6 +328,8 @@ function resolveBuiltinSubparts(
         opensubtitles: () => "OpenSubtitles",
         subdl: () => "SubDL",
         subsource: () => "SubSource",
+        napisy24: () => "Napisy24",
+        napiprojekt: () => "NapiProjekt",
         ratings: () => t("Ratings"),
         introdb: () => "TheIntroDB",
         remuxdb: () => "RemuxDB",

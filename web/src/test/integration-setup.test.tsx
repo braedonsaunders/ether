@@ -26,6 +26,7 @@ it.each([
     f.state.config.openSubtitles.enabled = false;
     f.state.config.subdl.enabled = false;
     f.state.config.subsource.enabled = false;
+    f.state.config.napisy24 = { enabled: false };
     f.state.config.markers = { theIntroDb: false, apiKey: "" };
   });
   const toggle = await screen.findByRole("switch", { name: name + " enabled" });
@@ -77,6 +78,7 @@ it.each([
     f.state.config.openSubtitles.enabled = true;
     f.state.config.subdl = { enabled: true, apiKey: "" };
     f.state.config.subsource = { enabled: true, apiKey: "" };
+    f.state.config.napisy24 = { enabled: true };
     f.state.config.markers = { theIntroDb: true, apiKey: "" };
     f.state.config.posters = {
       version: 1,
@@ -587,4 +589,15 @@ it("folds uncovered media kinds into a single-catalog-integration plugin card wh
   expect(within(section).getByText("Libraries")).toBeVisible();
   expect(within(section).getByRole("link", { name: "Fizz Movies" })).toBeVisible();
   expect(within(section).getByRole("link", { name: "Fizz Shorts" })).toBeVisible();
+});
+
+it.each(["Napisy24", "NapiProjekt"])("tests %s with no account fields", async (name) => {
+  renderApp(`/services/${name.toLowerCase()}`, {}, (f) => {
+    f.state.config.napisy24 = { enabled: true };
+    f.state.config.napiprojekt = { enabled: true };
+  });
+  const test = await screen.findByRole("button", { name: `Test ${name}` });
+  expect(screen.queryByText(/Username|Password|API key/)).not.toBeInTheDocument();
+  fireEvent.click(test);
+  expect((await screen.findAllByText(/Connected/)).length).toBeGreaterThan(0);
 });

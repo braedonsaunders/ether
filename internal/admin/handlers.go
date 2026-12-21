@@ -801,6 +801,14 @@ func (h *Handler) handleTestSubSource(w http.ResponseWriter, r *http.Request) {
 	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestSubSource(ctx, cfg) })
 }
 
+func (h *Handler) handleTestNapisy24(w http.ResponseWriter, r *http.Request) {
+	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestNapisy24(ctx) })
+}
+
+func (h *Handler) handleTestNapiProjekt(w http.ResponseWriter, r *http.Request) {
+	h.runTest(w, r, func(ctx context.Context) error { return h.deps.TestNapiProjekt(ctx) })
+}
+
 // llmSettings decodes posted (unsaved) language-model settings onto the
 // stored ones and restores a bound API key.
 func (h *Handler) llmSettings(w http.ResponseWriter, r *http.Request) (config.LLM, bool) {

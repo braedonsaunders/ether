@@ -454,6 +454,12 @@
       "enabled": false,
       "apiKey": ""
     },
+    "napisy24": {
+      "enabled": false
+    },
+    "napiprojekt": {
+      "enabled": false
+    },
     "subtitles": {
       "translateMissing": false
     },

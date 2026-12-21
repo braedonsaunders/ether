@@ -760,6 +760,12 @@ export interface EtherConfig {
     enabled: boolean;
     apiKey: string;
   };
+  napisy24: {
+    enabled: boolean;
+  };
+  napiprojekt: {
+    enabled: boolean;
+  };
   llm: {
     enabled: boolean;
     provider: string;

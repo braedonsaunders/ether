@@ -127,6 +127,9 @@ type AutomaticTarget struct {
 	Attach  func(context.Context, AutomaticPlayback, core.StreamInfo) error
 	// NoMatch reports an affirmative lookup miss, including one still in backoff.
 	NoMatch func(string)
+	// Source lets the Polish hash providers read the playing file's hash
+	// ranges. Without it only cached hashes are used.
+	Source *AutomaticSource
 }
 
 var errAutomaticProviderPaused = errors.New("automatic subtitle provider paused")
@@ -191,6 +194,12 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		// Older automatic selections were indexed by release name alone.
 		sel, found = s.loadSelection(p.Title, lang, p.Release, p.Preferences)
 	}
+	if !found && hash == "" {
+		if hash, size = s.automaticMovieHash(ctx, p.Title, p.Release, lang, target.Source); hash != "" {
+			cacheRelease = subtitleCacheRelease(p.Release, hash)
+			sel, found = s.loadSelection(p.Title, lang, cacheRelease, p.Preferences)
+		}
+	}
 	if found && selectionSatisfies(sel, p.Preferences) {
 		return attach(sidecarStream(0, sel.languageOr(lang), sel))
 	}
@@ -213,6 +222,7 @@ func (s *Service) runAutomaticLanguage(ctx context.Context, budget *AutomaticBud
 		s.log.Info("automatic subtitle", "viewer", p.Viewer, "key", p.Title.Key, "language", lang, "status", status)
 	}
 	ctx = context.WithValue(ctx, automaticHTTPKey{}, budget)
+	ctx = withAutomaticSource(ctx, target.Source)
 	candidates, err := s.searchProviders(ctx, p.Title, lang, p.Release, hash, size)
 	if errors.Is(err, errAutomaticProviderPaused) {
 		finish("paused")

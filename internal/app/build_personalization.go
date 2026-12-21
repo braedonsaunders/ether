@@ -390,13 +390,15 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 	a.optionalStartup(ctx, "built-in-rows", "Built-in home screen rows", a.personalize.InitializeEtherCollections(ctx))
 	a.closers = append(a.closers, a.personalize.Close)
 	a.subtitles = subtitles.New(subtitles.Options{
-		Config:    cfg.OpenSubtitles,
-		SubDL:     cfg.SubDL,
-		SubSource: cfg.SubSource,
-		Providers: cfg.Subtitles.Providers,
-		CacheDir:  filepath.Join(dataDir, "subtitles"),
-		Logger:    log.With("component", "subtitles"),
-		UserAgent: "Ether v" + a.opts.Version,
+		Config:      cfg.OpenSubtitles,
+		SubDL:       cfg.SubDL,
+		SubSource:   cfg.SubSource,
+		Napisy24:    cfg.Napisy24,
+		NapiProjekt: cfg.NapiProjekt,
+		Providers:   cfg.Subtitles.Providers,
+		CacheDir:    filepath.Join(dataDir, "subtitles"),
+		Logger:      log.With("component", "subtitles"),
+		UserAgent:   "Ether v" + a.opts.Version,
 
 		AddonSubtitleSealer: a.cfg,
 	})

@@ -64,8 +64,8 @@ func (s *Service) lookupVideoHash(title *core.Title, releaseName string) (string
 }
 
 // providerList is the effective provider order: the owner's configured
-// order, with OpenSubtitles, SubDL and SubSource included when enabled and
-// not explicitly listed in s.providers.
+// order, with OpenSubtitles, SubDL, SubSource, Napisy24 and NapiProjekt
+// included when enabled and not explicitly listed in s.providers.
 func (s *Service) providerList() []config.SubtitleProvider {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -73,6 +73,8 @@ func (s *Service) providerList() []config.SubtitleProvider {
 	hasOpenSubtitles := false
 	hasSubDL := false
 	hasSubSource := false
+	hasNapisy24 := false
+	hasNapiProjekt := false
 	for _, p := range s.providers {
 		switch p.Kind {
 		case config.SubtitleProviderOpenSubtitles:
@@ -81,6 +83,10 @@ func (s *Service) providerList() []config.SubtitleProvider {
 			hasSubDL = true
 		case config.SubtitleProviderSubSource:
 			hasSubSource = true
+		case config.SubtitleProviderNapisy24:
+			hasNapisy24 = true
+		case config.SubtitleProviderNapiProjekt:
+			hasNapiProjekt = true
 		}
 		if p.Enabled {
 			out = append(out, p)
@@ -91,6 +97,12 @@ func (s *Service) providerList() []config.SubtitleProvider {
 	}
 	if !hasSubSource && s.subsource.Enabled && strings.TrimSpace(s.subsource.APIKey) != "" {
 		out = append(out, config.SubtitleProvider{ID: "subsource", Kind: config.SubtitleProviderSubSource, Enabled: true})
+	}
+	if !hasNapisy24 && s.napisy24.Enabled {
+		out = append(out, config.SubtitleProvider{ID: "napisy24", Kind: config.SubtitleProviderNapisy24, Enabled: true})
+	}
+	if !hasNapiProjekt && s.napiprojekt.Enabled {
+		out = append(out, config.SubtitleProvider{ID: "napiprojekt", Kind: config.SubtitleProviderNapiProjekt, Enabled: true})
 	}
 	if !hasOpenSubtitles && s.cfg.Enabled && s.cfg.APIKey != "" {
 		out = append([]config.SubtitleProvider{{ID: "opensubtitles", Kind: config.SubtitleProviderOpenSubtitles, Enabled: true}}, out...)
@@ -121,6 +133,14 @@ func (s *Service) searchEnabled() bool {
 			}
 		case config.SubtitleProviderSubSource:
 			if s.subsourceEnabled() {
+				return true
+			}
+		case config.SubtitleProviderNapisy24:
+			if s.napisy24Enabled() {
+				return true
+			}
+		case config.SubtitleProviderNapiProjekt:
+			if s.napiprojektEnabled() {
 				return true
 			}
 		}
@@ -179,6 +199,16 @@ func (s *Service) searchProviders(ctx context.Context, title *core.Title, lang, 
 				continue
 			}
 			cands, err = s.searchSubSource(ctx, title, lang, releaseName)
+		case config.SubtitleProviderNapisy24:
+			if !s.napisy24Enabled() {
+				continue
+			}
+			cands, err = s.searchNapisy24(ctx, title, lang, releaseName, movieHash, videoSize)
+		case config.SubtitleProviderNapiProjekt:
+			if !s.napiprojektEnabled() {
+				continue
+			}
+			cands, err = s.searchNapiProjekt(ctx, title, lang, releaseName)
 		default:
 			pluginID := strings.TrimSuffix(strings.TrimPrefix(p.Kind, "plugin:"), "/subtitles")
 			s.mu.Lock()
@@ -347,6 +377,9 @@ func (s *Service) CachedVideoHash(title *core.Title, release string) (string, in
 func (s *Service) SearchNeedsHash() bool {
 	for _, p := range s.providerList() {
 		if p.Kind == config.SubtitleProviderOpenSubtitles && s.openSubtitlesEnabled() {
+			return true
+		}
+		if p.Kind == config.SubtitleProviderNapisy24 && s.napisy24Enabled() {
 			return true
 		}
 		if strings.HasPrefix(p.Kind, "plugin:") {

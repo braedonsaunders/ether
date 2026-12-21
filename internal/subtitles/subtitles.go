@@ -56,12 +56,16 @@ type Options struct {
 	Config           config.OpenSubtitles
 	SubDL            config.SubDL
 	SubSource        config.SubSource
+	Napisy24         config.Napisy24
+	NapiProjekt      config.NapiProjekt
 	Providers        []config.SubtitleProvider
 	CacheDir         string // data dir subfolder for downloaded subtitles
 	BaseURL          string // override for tests
 	SubDLURL         string // override for tests
 	SubDLDownloadURL string // override for tests
 	SubSourceURL     string // override for tests
+	Napisy24URL      string // override for tests
+	NapiProjektURL   string // override for tests
 	HTTPClient       *http.Client
 	Logger           *slog.Logger
 	UserAgent        string // OpenSubtitles requires an app User-Agent
@@ -87,6 +91,8 @@ type Service struct {
 	cfg             config.OpenSubtitles
 	subdl           config.SubDL
 	subsource       config.SubSource
+	napisy24        config.Napisy24
+	napiprojekt     config.NapiProjekt
 	providers       []config.SubtitleProvider
 	pluginProviders map[string]PluginProvider
 	dir             string
@@ -94,6 +100,8 @@ type Service struct {
 	subdlBase       string
 	subdlDownload   string
 	subsourceBase   string
+	napisy24Base    string
+	napiprojektBase string
 	http            *http.Client
 	log             *slog.Logger
 	agent           string
@@ -110,6 +118,8 @@ type Service struct {
 	subsourceBlockedUntil time.Time
 	quotaTill             time.Time // downloads refused until then
 	videoHashes           map[videoHashKey]videoHashEntry
+	napiHashes            map[videoHashKey]string
+	providerKept          map[string]keptSubtitle
 
 	// pickMu serialises writes of a title's picked subtitle: concurrent
 	// picks of one file rename onto the same path, which Windows refuses
@@ -156,6 +166,12 @@ func New(opts Options) *Service {
 	if opts.SubSourceURL == "" {
 		opts.SubSourceURL = subsourceBaseURL
 	}
+	if opts.Napisy24URL == "" {
+		opts.Napisy24URL = napisy24BaseURL
+	}
+	if opts.NapiProjektURL == "" {
+		opts.NapiProjektURL = napiprojektBaseURL
+	}
 	if opts.HTTPClient == nil {
 		opts.HTTPClient = egress.Client(egress.CapMetadata, 30*time.Second)
 	}
@@ -189,16 +205,20 @@ func New(opts Options) *Service {
 		}
 	}
 	return &Service{
-		cfg:           opts.Config,
-		subdl:         opts.SubDL,
-		subsource:     opts.SubSource,
-		providers:     append([]config.SubtitleProvider(nil), opts.Providers...),
-		dir:           opts.CacheDir,
-		base:          strings.TrimSuffix(opts.BaseURL, "/"),
-		subdlBase:     strings.TrimSuffix(opts.SubDLURL, "/"),
-		subdlDownload: strings.TrimSuffix(opts.SubDLDownloadURL, "/"),
-		subsourceBase: strings.TrimSuffix(opts.SubSourceURL, "/"),
-		http:          opts.HTTPClient, log: opts.Logger, agent: opts.UserAgent,
+		cfg:             opts.Config,
+		subdl:           opts.SubDL,
+		subsource:       opts.SubSource,
+		napisy24:        opts.Napisy24,
+		napiprojekt:     opts.NapiProjekt,
+		providers:       append([]config.SubtitleProvider(nil), opts.Providers...),
+		dir:             opts.CacheDir,
+		base:            strings.TrimSuffix(opts.BaseURL, "/"),
+		subdlBase:       strings.TrimSuffix(opts.SubDLURL, "/"),
+		subdlDownload:   strings.TrimSuffix(opts.SubDLDownloadURL, "/"),
+		subsourceBase:   strings.TrimSuffix(opts.SubSourceURL, "/"),
+		napisy24Base:    strings.TrimSuffix(opts.Napisy24URL, "/"),
+		napiprojektBase: strings.TrimSuffix(opts.NapiProjektURL, "/"),
+		http:            opts.HTTPClient, log: opts.Logger, agent: opts.UserAgent,
 		negative:        map[string]time.Time{},
 		subsourceMovies: map[string]subsourceMovieCacheEntry{},
 		negTTL:          opts.NegativeTTL,
@@ -328,6 +348,8 @@ type Candidate struct {
 	PluginFormat     string
 	addonOrigin      string
 	providerOrder    int
+	// providerKey is the Napisy24 or NapiProjekt lookup a pick downloads by.
+	providerKey string
 }
 
 // Machine reports a file the provider marks as AI or machine translated.
@@ -818,6 +840,20 @@ func (s *Service) download(ctx context.Context, c Candidate) ([]byte, error) {
 			defer release()
 		}
 		return s.downloadSubSource(ctx, c)
+	}
+	if c.ProviderID == config.SubtitleProviderNapisy24 || c.ProviderID == config.SubtitleProviderNapiProjekt {
+		base, download := s.napisy24Base, s.downloadNapisy24
+		if c.ProviderID == config.SubtitleProviderNapiProjekt {
+			base, download = s.napiprojektBase, s.downloadNapiProjekt
+		}
+		if parsed, err := url.Parse(base); err == nil && parsed.Host != "" {
+			release, err := acquireDownloadHost(ctx, strings.ToLower(parsed.Host))
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+		}
+		return download(ctx, c)
 	}
 	link, err := s.requestLink(ctx, c)
 	if err != nil {

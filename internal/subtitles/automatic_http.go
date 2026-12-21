@@ -3,6 +3,7 @@ package subtitles
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/retryafter"
@@ -19,7 +20,7 @@ func automaticBudget(ctx context.Context) *AutomaticBudget {
 
 func (s *Service) automaticPause(ctx context.Context, response *http.Response) error {
 	b := automaticBudget(ctx)
-	if b == nil || response.StatusCode != http.StatusTooManyRequests {
+	if b == nil || response.StatusCode != http.StatusTooManyRequests || s.polishProviderResponse(response) {
 		return nil
 	}
 	wait, ok := retryafter.Parse(response.Header.Get("Retry-After"), s.now(), 0)
@@ -29,4 +30,24 @@ func (s *Service) automaticPause(ctx context.Context, response *http.Response) e
 	pauseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), automaticStatusTimeout)
 	defer cancel()
 	return b.Pause(pauseCtx, s.now().Add(wait))
+}
+
+// polishProviderResponse reports an answer from Napisy24 or NapiProjekt. The
+// pause above is OpenSubtitles' quota pause; NapiProjekt's Cloudflare rule
+// answers 429 to a burst of a few lookups (seen live), which must not stop
+// OpenSubtitles. Their 429 fails only their own search.
+func (s *Service) polishProviderResponse(response *http.Response) bool {
+	if response.Request == nil || response.Request.URL == nil {
+		return false
+	}
+	host := response.Request.URL.Host
+	s.mu.Lock()
+	bases := []string{s.napisy24Base, s.napiprojektBase}
+	s.mu.Unlock()
+	for _, base := range bases {
+		if u, err := url.Parse(base); err == nil && u.Host != "" && u.Host == host {
+			return true
+		}
+	}
+	return false
 }

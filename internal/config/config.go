@@ -70,6 +70,8 @@ type Config struct {
 	OpenSubtitles OpenSubtitles `json:"openSubtitles"`
 	SubDL         SubDL         `json:"subdl"`
 	SubSource     SubSource     `json:"subsource"`
+	Napisy24      Napisy24      `json:"napisy24"`
+	NapiProjekt   NapiProjekt   `json:"napiprojekt"`
 
 	ArrIntegrations []ArrIntegration `json:"arrIntegrations,omitempty"`
 
@@ -1135,6 +1137,19 @@ type SubSource struct {
 	APIKey  string `json:"apiKey"`
 }
 
+// Napisy24 is the Napisy24 (napisy24.pl) provider of Polish subtitles. It takes
+// no account: the title search needs none, and the file look-up accepts only
+// app accounts, so Ether asks as the public client account.
+type Napisy24 struct {
+	Enabled bool `json:"enabled"`
+}
+
+// NapiProjekt is the NapiProjekt (napiprojekt.pl) provider of Polish subtitles,
+// looked up by the MD5 of a file's first 10 MiB. It needs no account.
+type NapiProjekt struct {
+	Enabled bool `json:"enabled"`
+}
+
 // Subtitle provider kinds (SubtitleProvider.Kind). An installed add-on's
 // subtitles are kind "plugin:<id>/subtitles".
 const (
@@ -1143,6 +1158,10 @@ const (
 	SubtitleProviderSubDL = "subdl"
 	// SubtitleProviderSubSource is the SubSource (subsource.net) subtitle provider.
 	SubtitleProviderSubSource = "subsource"
+	// SubtitleProviderNapisy24 is the Napisy24 (napisy24.pl) subtitle provider.
+	SubtitleProviderNapisy24 = "napisy24"
+	// SubtitleProviderNapiProjekt is the NapiProjekt (napiprojekt.pl) subtitle provider.
+	SubtitleProviderNapiProjekt = "napiprojekt"
 	// SubtitleProviderStremio is the retired kind of a subtitle add-on
 	// entered with its link (URL, sealed at rest and redacted). Such
 	// entries are migrated once into installed add-ons and never written.
