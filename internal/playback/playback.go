@@ -1476,7 +1476,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 					s.exp.noteRequest(arrived)
 					s.mu.Unlock()
 				}
-				m.reg.pokeSource(ctx, deferSupersession)
+				m.reg.pokeContext(ctx)
 				return m.snapshotForAdmission(ctx, s, caps, prepareStarted, wait)
 			}
 			old := s.id
@@ -2157,7 +2157,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		log.Debug("client switched titles; replacing session", "old", old)
 		m.stop(ctx, old)
 	}
-	m.reg.pokeSource(ctx, deferSupersession)
+	m.reg.pokeContext(ctx)
 	ginfo := g.infoSnapshot()
 	if s.caps.ForcedOverrideApplied {
 		log.Debug("forced device override replaced a runtime declaration", "device", s.caps.Device, "product", s.caps.Product)

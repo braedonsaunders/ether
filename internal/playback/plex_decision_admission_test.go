@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -28,35 +29,76 @@ func holdDecisionPayload(t *testing.T, h *harness) {
 	})
 }
 
-func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) {
-	for _, limit := range []int{0, 1} {
-		name := "limits disabled"
-		if limit > 0 {
-			name = "limits enforced"
+// These fixtures disable automatic Usenet admission before taking the
+// snapshot lock. The synchronous viewing-slot transaction does not use it.
+func holdDecisionReconciliation(t *testing.T, r *registry) func() {
+	t.Helper()
+	r.usenetMu.Lock()
+	release := sync.OnceFunc(r.usenetMu.Unlock)
+	t.Cleanup(release)
+	return release
+}
+
+func checkDecisionSQL(t *testing.T, trace *store.QueryStats, writes, txns int64) {
+	t.Helper()
+	if trace.Writes() != writes || trace.WriteTransactions() != txns {
+		t.Fatalf("decision SQL = %d writes in %d write transactions, want %d in %d; statements: %+v",
+			trace.Writes(), trace.WriteTransactions(), writes, txns, trace.Statements())
+	}
+}
+
+func decisionStatementCount(trace *store.QueryStats, prefix string) int64 {
+	var count int64
+	for _, stmt := range trace.Statements() {
+		if strings.HasPrefix(strings.TrimSpace(stmt.SQL), prefix) {
+			count += stmt.Count
 		}
-		t.Run(name, func(t *testing.T) {
+	}
+	return count
+}
+
+func waitForPreparedDecisionOnPeer(t *testing.T, ctx context.Context, peer *Manager, id string) {
+	t.Helper()
+	eventually(t, "peer sees the prepared session", func() bool {
+		for _, remote := range peer.RemoteSessions(ctx) {
+			if remote.ID == id {
+				return remote.PreparedOnly
+			}
+		}
+		return false
+	})
+}
+
+func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		limit      int
+		fastWorker bool
+	}{
+		{name: "limits disabled"},
+		{name: "limits enforced", limit: 1},
+		{name: "limits disabled fast worker", fastWorker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			open := make(chan struct{})
+			entered := make(chan struct{}, 1)
 			a, b, _ := twoNodes(t, func(h *harness, o *Options) {
-				h.cfg.Server.MaxStreams = limit
-				h.cfg.Server.DefaultStreamLimit = limit
+				h.cfg.Server.MaxStreams = tc.limit
+				h.cfg.Server.DefaultStreamLimit = tc.limit
+				h.cfg.Usenet.Providers = nil
 				o.SessionHeartbeat = time.Hour
 				o.PrepareTimeout = 20 * time.Second
-				h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open}
+				h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open, entered: entered}
 			})
 			holdDecisionPayload(t, a)
+			var release func()
+			if !tc.fastWorker {
+				release = holdDecisionReconciliation(t, a.m.reg)
+			}
 			caps := defaultCaps("plex-tv")
 			caps.Protocol = "plex"
 			ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
 			defer cancel()
-			checkBudget := func(trace *store.QueryStats, wantWrites int64) {
-				t.Helper()
-				if got := trace.Writes(); got != wantWrites {
-					t.Fatalf("preparation writes = %d, want %d; statements: %+v", got, wantWrites, trace.Statements())
-				}
-				if got := trace.WriteTransactions(); got != wantWrites {
-					t.Fatalf("preparation write transactions = %d, want %d", got, wantWrites)
-				}
-			}
 			waitForSnapshot := func(id, kind string, updated int64) {
 				t.Helper()
 				eventually(t, "registry publishes "+kind+" "+id, func() bool {
@@ -78,21 +120,48 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 				ps, err := a.m.PrepareWithin(request, 0, owner, movieKey, caps, "", false)
 				done <- result{session: ps, err: err}
 			}()
-			// Force the reservation wake to finish while preparation is still
-			// blocked on the source. A fast worker must obey the same budget.
-			id := a.m.prepareIdentity(owner.ID, movieKey, caps, "", false, true)
-			waitForSnapshot(pendingID(a.m.reg.self, id), unitPending, a.clock.Now().UnixMilli())
+			select {
+			case <-entered:
+			case <-ctx.Done():
+				t.Fatal("decision did not reach source open:", ctx.Err())
+			}
+			if tc.fastWorker {
+				// Let the worker publish the pending snapshot before the source
+				// opens, while this same request is still in flight.
+				id := a.m.prepareIdentity(owner.ID, movieKey, caps, "", false, true)
+				waitForSnapshot(pendingID(a.m.reg.self, id), unitPending, a.clock.Now().UnixMilli())
+				checkDecisionSQL(t, freshTrace, 3, 1)
+			} else if tc.limit == 0 {
+				// Reserve has queued its wake before Open. Make sure the
+				// worker takes it so the later registration queues its own.
+				eventually(t, "worker takes the pending wake", func() bool { return len(a.m.reg.kick) == 0 })
+			}
 			close(open)
 			first := <-done
 			if first.err != nil {
 				t.Fatal(first.err)
 			}
 			fresh := first.session
-			waitForSnapshot(fresh.ID, unitSession, a.clock.Now().UnixMilli())
-			checkBudget(freshTrace, int64(limit))
+			if !tc.fastWorker {
+				checkDecisionSQL(t, freshTrace, int64(tc.limit), int64(tc.limit))
+				release()
+			}
+			waitForPreparedDecisionOnPeer(t, ctx, b.m, fresh.ID)
+			// Each nonempty reconciliation performs an upsert and two
+			// deletes. Disabled admission wakes twice, while enforced
+			// admission inserts its pending claim in its own transaction.
+			wantRefreshes, wantWrites := int64(2), int64(6)
+			if tc.limit > 0 {
+				wantRefreshes, wantWrites = 1, 4
+			}
+			eventually(t, "request trace records each registry sweep", func() bool {
+				return decisionStatementCount(freshTrace, "DELETE FROM playback_live_sessions WHERE updated_at<") >= wantRefreshes
+			})
+			releaseRepeat := holdDecisionReconciliation(t, a.m.reg)
+			checkDecisionSQL(t, freshTrace, wantWrites, 2)
 
 			// A distinct timestamp confirms the repeat's own refresh committed
-			// before reading its write budget.
+			// after releasing the worker.
 			a.clock.Advance(time.Millisecond)
 			repeat, repeatTrace := store.WithQueryStats(ctx)
 			reused, err := a.m.PrepareWithin(repeat, 0, owner, movieKey, caps, "", false)
@@ -102,27 +171,25 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 			if reused.ID != fresh.ID || !reused.PreparedOnly {
 				t.Fatalf("repeat decision did not reuse the prepared source: first=%s second=%s prepared=%t", fresh.ID, reused.ID, reused.PreparedOnly)
 			}
+			checkDecisionSQL(t, repeatTrace, 0, 0)
+			releaseRepeat()
 			waitForSnapshot(reused.ID, unitSession, a.clock.Now().UnixMilli())
-			checkBudget(repeatTrace, 0)
-
-			eventually(t, "peer sees the prepared session", func() bool {
-				for _, remote := range b.m.RemoteSessions(ctx) {
-					if remote.ID == fresh.ID {
-						return remote.PreparedOnly
-					}
-				}
-				return false
-			})
+			checkDecisionSQL(t, repeatTrace, 3, 1)
 		})
 	}
 }
 
 type heldDecisionSourceEngine struct {
 	core.Engine
-	open <-chan struct{}
+	open    <-chan struct{}
+	entered chan<- struct{}
 }
 
 func (e *heldDecisionSourceEngine) Open(ctx context.Context, id string, nzb []byte) (core.MediaSource, error) {
+	select {
+	case e.entered <- struct{}{}:
+	default:
+	}
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
@@ -135,14 +202,14 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	open := make(chan struct{})
 	a, b, _ := twoNodes(t, func(h *harness, o *Options) {
 		h.cfg.Server.MaxStreams = 1
-		o.PrepareTimeout = 10 * time.Second
-		// Exercise the two request transactions without a concurrent
-		// periodic status refresh. Session-change kicks still run.
+		o.PrepareTimeout = 20 * time.Second
 		o.SessionHeartbeat = time.Hour
 		h.testEngine = &heldDecisionSourceEngine{Engine: h.engine, open: open}
 	})
 	holdDecisionPayload(t, a)
 	holdDecisionPayload(t, b)
+	releaseA := holdDecisionReconciliation(t, a.m.reg)
+	releaseB := holdDecisionReconciliation(t, b.m.reg)
 	type result struct {
 		manager *Manager
 		session *core.PlaySession
@@ -151,7 +218,7 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	}
 	begin := make(chan struct{})
 	results := make(chan result, 2)
-	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 8*time.Second)
+	ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 15*time.Second)
 	defer cancel()
 	for i, m := range []*Manager{a.m, b.m} {
 		caps := defaultCaps([]string{"plex-tv", "plex-phone"}[i])
@@ -166,10 +233,11 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 	close(begin)
 
 	denied := <-results
-	if !errors.Is(denied.err, core.ErrStreamLimit) || denied.session != nil || denied.trace.Writes() != 0 {
-		t.Fatalf("competing decision = %v, %v, writes=%d, want stream-limit denial without mutation",
-			denied.session, denied.err, denied.trace.Writes())
+	if !errors.Is(denied.err, core.ErrStreamLimit) || denied.session != nil {
+		t.Fatalf("competing decision = %v, %v, want stream-limit denial", denied.session, denied.err)
 	}
+	// The denial rolls back its admission transaction without a mutation.
+	checkDecisionSQL(t, denied.trace, 0, 1)
 	var pending int
 	if err := a.db.QueryRowContext(t.Context(), "SELECT COUNT(*) FROM playback_live_sessions WHERE kind=?", unitPending).Scan(&pending); err != nil || pending != 1 {
 		t.Fatalf("pending stream claims = %d, %v, want 1", pending, err)
@@ -177,25 +245,27 @@ func TestPlexDecisionPreparationReservesOneClusterSlotAtomically(t *testing.T) {
 
 	close(open)
 	winner := <-results
-	if winner.err != nil || winner.session == nil || winner.trace.Writes() != 1 || winner.trace.WriteTransactions() != 1 {
-		t.Fatalf("winning decision = %v, %v, writes=%d, transactions=%d",
-			winner.session, winner.err, winner.trace.Writes(), winner.trace.WriteTransactions())
+	if winner.err != nil || winner.session == nil {
+		t.Fatalf("winning decision = %v, %v, want a prepared session", winner.session, winner.err)
 	}
-	var claimWrites int64
-	for _, stmt := range winner.trace.Statements() {
-		if strings.HasPrefix(strings.ToUpper(strings.TrimSpace(stmt.SQL)), "INSERT INTO PLAYBACK_LIVE_SESSIONS(") {
-			claimWrites += stmt.Count
-		}
-	}
-	if claimWrites != 1 {
+	checkDecisionSQL(t, winner.trace, 1, 1)
+	if decisionStatementCount(winner.trace, "INSERT INTO playback_live_sessions(") != 1 {
 		t.Fatalf("request did not make exactly one stream claim: %+v", winner.trace.Statements())
 	}
+	releaseA()
+	releaseB()
 	eventually(t, "pending claim becomes the prepared session", func() bool {
 		var count int
 		var kind string
 		return a.db.QueryRowContext(t.Context(), "SELECT COUNT(*), COALESCE(MIN(kind), '') FROM playback_live_sessions").
 			Scan(&count, &kind) == nil && count == 1 && kind == unitSession
 	})
+	waitForPreparedDecisionOnPeer(t, ctx, denied.manager, winner.session.ID)
+	checkDecisionSQL(t, winner.trace, 4, 2)
+	eventually(t, "denied request records its empty registry check", func() bool {
+		return decisionStatementCount(denied.trace, "SELECT EXISTS(SELECT 1 FROM playback_live_sessions WHERE node_id=?)") == 1
+	})
+	checkDecisionSQL(t, denied.trace, 0, 1)
 	winner.manager.Stop(winner.session.ID)
 	eventually(t, "prepared session releases its cluster claim", func() bool {
 		var remaining int
