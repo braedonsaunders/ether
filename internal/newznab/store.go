@@ -171,9 +171,6 @@ func (b budgetSnapshot) withPending() budgetSnapshot {
 
 func (c *Client) budgetSnapshot(ctx context.Context, ep quotaEndpoint, now time.Time) (budgetSnapshot, error) {
 	if c.db != nil {
-		if store.DialectOf(c.db) == store.SQLite {
-			return c.cacheWriter.budget.snapshot(ctx, c.db, ep, now.UTC().Format("2006-01-02"), now)
-		}
 		return readBudgetSnapshot(ctx, c.db, ep, now)
 	}
 	apiMax, grabMax := c.reportedLimit("hit"), c.reportedLimit("grab")
@@ -556,16 +553,10 @@ func reserveBudget(c *Client, ctx context.Context, kind string, timeout time.Dur
 		if c.db == nil {
 			finish, err = c.reserveMemoryBudget(ep, day, kind, feed, timeout > 0, keepFlight(ctx) && kind == "hit", check)
 		} else {
-			sqlitePlayback := playbackAccounting(ctx) && store.DialectOf(c.db) == store.SQLite
-			dbCtx, cancel := claimCtx, func() {}
-			if sqlitePlayback {
-				dbCtx, cancel = context.WithTimeout(store.WithoutSQLiteWriterWait(claimCtx), 250*time.Millisecond)
-			}
-			finish, err = c.reserveDBBudget(dbCtx, ep, day, kind, feed, timeout, check)
-			cancel()
-			if sqlitePlayback && claimCtx.Err() == nil && store.IsWriteContention(err) {
-				finish, err = c.cacheWriter.budget.reserve(claimCtx, c.db, ep, day, kind, feed, at, check)
-			}
+			// Queue Play for its normal foreground writer turn between
+			// background transactions. Commit the reservation before any
+			// dispatch so every process sees the same remaining quota.
+			finish, err = c.reserveDBBudget(claimCtx, ep, day, kind, feed, timeout, check)
 		}
 		if timeout <= 0 || !errors.Is(err, errBudgetLeaseHeld) {
 			break

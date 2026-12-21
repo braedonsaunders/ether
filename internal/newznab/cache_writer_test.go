@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
@@ -133,50 +132,5 @@ func TestOversizeSearchSurvivesPersistenceAndMigration(t *testing.T) {
 		if !ok || len(got) != len(results) || got[len(got)-1].NZBURL != results[len(results)-1].NZBURL {
 			t.Fatalf("%s after reopen has %d releases, hit=%v", key, len(got), ok)
 		}
-	}
-}
-
-func TestSQLitePlaybackBudgetKeepsChargesWhileWriterIsHeld(t *testing.T) {
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(t.Context(), core.IndexerPurposePlayback), 2*time.Second)
-	defer cancel()
-	db, err := store.OpenPath(ctx, filepath.Join(t.TempDir(), "ether.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer db.Close()
-	cfg := testConfig("https://indexer.example")
-	cfg.DailyGrabs = 1
-	c := New(cfg, db, Options{})
-	defer c.cacheWriter.close()
-
-	tx, err := db.BeginTx(t.Context(), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer tx.Rollback()
-	unsent, err := c.reserveRequest(ctx, "grab", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := unsent(false); err != nil {
-		t.Fatal(err)
-	}
-	sent, err := c.reserveRequest(ctx, "grab", time.Minute)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := sent(true); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := c.reserveRequest(ctx, "grab", time.Minute); !errors.Is(err, core.ErrBudgetExhausted) {
-		t.Fatalf("a second grab exceeded the budget: %v", err)
-	}
-	if err := tx.Rollback(); err != nil {
-		t.Fatal(err)
-	}
-	c.cacheWriter.close()
-	var grabs int
-	if err := db.QueryRowContext(ctx, `SELECT grabs FROM newznab_budget WHERE indexer_id=? AND day=?`, c.indexerID(), c.today()).Scan(&grabs); err != nil || grabs != 1 {
-		t.Fatalf("settled grabs=%d: %v", grabs, err)
 	}
 }
