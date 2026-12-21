@@ -1,15 +1,14 @@
 package identity
 
 import (
-	"bytes"
 	"image"
 	"image/color"
 	"image/draw"
-	_ "image/jpeg"
-	"image/png"
+	"math"
 
 	xdraw "golang.org/x/image/draw"
 
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 	"github.com/braedonsaunders/ether/internal/logotile"
 )
 
@@ -28,29 +27,41 @@ func validChannelTile(shape string) bool {
 // channelTile centres a channel logo on a plate of the requested shape, so
 // a client that crops to that shape shows the whole logo. The plate is the
 // colour logotile picks for the logo (white or zinc-900).
-func channelTile(data []byte, shape string) ([]byte, string, error) {
-	src, _, err := image.Decode(bytes.NewReader(data))
+func channelTile(data []byte, shape string, transform kitimages.RasterTransform) ([]byte, string, error) {
+	src, err := kitimages.DecodeRaster(data)
 	if err != nil {
 		return nil, "", err
 	}
 	// Plate width:height, and the largest plate width served.
-	ratioW, ratioH, maxWidth := 2, 3, 600
+	ratioW, ratioH, maxWidth := 2.0, 3.0, 600
 	if shape == channelTileBackdrop {
 		ratioW, ratioH, maxWidth = 16, 9, 1280
 	}
 	b := src.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 {
-		return nil, "", image.ErrFormat
+	// Bound the source edges before contrast scoring and resampling.
+	if _, _, err := kitimages.CanvasSize(w, h, w, h, false); err != nil {
+		return nil, "", err
 	}
+	maxHeight := int(float64(maxWidth) * ratioH / ratioW)
+	if transform.Width > 0 {
+		maxWidth = min(maxWidth, transform.Width)
+	}
+	if transform.Height > 0 {
+		maxHeight = min(maxHeight, transform.Height)
+	}
+
 	// The logo spans at most 80% of the plate width and 45% of its height.
-	plateW := max(w*5/4, h*20*ratioW/(9*ratioH))
-	scale := 1.0
-	if plateW > maxWidth {
-		scale = float64(maxWidth) / float64(plateW)
-		plateW = maxWidth
+	natural := math.Ceil(max(float64(w)/(0.8*ratioW), float64(h)/(0.45*ratioH)))
+	limit := min(float64(maxWidth)/ratioW, float64(maxHeight)/ratioH)
+	units := min(natural, math.Floor(limit))
+	if units < 1 {
+		// A tiny request may not have room for even one exact ratio unit.
+		units = limit
 	}
-	plateH := plateW * ratioH / ratioW
+	plateW := max(1, int(math.Round(units*ratioW)))
+	plateH := max(1, int(math.Round(units*ratioH)))
+	scale := min(1.0, 0.8*float64(plateW)/float64(w), 0.45*float64(plateH)/float64(h))
 	logoW, logoH := max(1, int(float64(w)*scale)), max(1, int(float64(h)*scale))
 
 	plate := color.RGBA{24, 24, 27, 255}
@@ -62,9 +73,5 @@ func channelTile(data []byte, shape string) ([]byte, string, error) {
 	x, y := (plateW-logoW)/2, (plateH-logoH)/2
 	xdraw.CatmullRom.Scale(dst, image.Rect(x, y, x+logoW, y+logoH), src, b, xdraw.Over, nil)
 
-	var out bytes.Buffer
-	if err := png.Encode(&out, dst); err != nil {
-		return nil, "", err
-	}
-	return out.Bytes(), "image/png", nil
+	return kitimages.EncodeRaster(dst, transform.Format, transform.Quality)
 }

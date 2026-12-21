@@ -2,10 +2,15 @@ package identity
 
 import (
 	"bytes"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
 	"testing"
+
+	kitimages "github.com/braedonsaunders/ether/internal/frontend/kit/images"
 )
 
 func encodedLogo(t *testing.T, w, h int, c color.RGBA) []byte {
@@ -28,7 +33,7 @@ func encodedLogo(t *testing.T, w, h int, c color.RGBA) []byte {
 func TestChannelTileKeepsWideLogoWhole(t *testing.T) {
 	logo := encodedLogo(t, 400, 100, color.RGBA{200, 0, 0, 255})
 	for shape, ratio := range map[string]float64{channelTilePoster: 2.0 / 3, channelTileBackdrop: 16.0 / 9} {
-		data, ct, err := channelTile(logo, shape)
+		data, ct, err := channelTile(logo, shape, kitimages.RasterTransform{Format: "png"})
 		if err != nil || ct != "image/png" {
 			t.Fatalf("%s: channelTile = %q, %v", shape, ct, err)
 		}
@@ -62,10 +67,21 @@ func TestChannelTileKeepsWideLogoWhole(t *testing.T) {
 }
 
 func TestChannelTileRejectsUndecodableBytes(t *testing.T) {
-	if _, _, err := channelTile([]byte("<svg/>"), channelTilePoster); err == nil {
+	if _, _, err := channelTile([]byte("<svg/>"), channelTilePoster, kitimages.RasterTransform{Format: "png"}); err == nil {
 		t.Fatal("want an error for bytes that are not a raster image")
 	}
 	if validChannelTile("square") || !validChannelTile(channelTilePoster) || !validChannelTile(channelTileBackdrop) {
 		t.Fatal("validChannelTile")
+	}
+}
+
+func TestChannelTileChecksRasterBudgetBeforeDecode(t *testing.T) {
+	data := encodedLogo(t, 1, 1, color.RGBA{A: 255})
+	// Change the IHDR dimensions while retaining the small image data.
+	binary.BigEndian.PutUint32(data[16:20], 10_000)
+	binary.BigEndian.PutUint32(data[20:24], 10_000)
+	binary.BigEndian.PutUint32(data[29:33], crc32.ChecksumIEEE(data[12:29]))
+	if _, _, err := channelTile(data, channelTilePoster, kitimages.RasterTransform{Format: "png"}); !errors.Is(err, kitimages.ErrDimensions) {
+		t.Fatalf("oversized PNG: got %v, want the shared raster dimension error", err)
 	}
 }

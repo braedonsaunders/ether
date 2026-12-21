@@ -543,6 +543,7 @@ func (s *ImageGrantService) writeGrantedImage(w http.ResponseWriter, r *http.Req
 }
 
 func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.Request, viewer *core.Viewer, device core.Device, item core.RatingKey, channel string, img frontend.Image, recheck func() bool) {
+	q := r.URL.Query()
 	width := grantedImageWidth(r, s.surface)
 	mediaBrowser := s.surface == "jellyfin" || s.surface == "emby"
 	quality := 0
@@ -591,9 +592,15 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	}
 	// Silo crops every live card to a poster or a backdrop. Its cards ask
 	// for the logo centred on a plate of that shape (channelTile).
-	tile := ""
-	if s.surface == "silo" && channel != "" && validChannelTile(r.URL.Query().Get("tile")) {
-		tile = r.URL.Query().Get("tile")
+	var tile, tileVariant string
+	explicitSize := q.Get("w") != "" || q.Get("h") != "" ||
+		(s.surface == "silo" && (q.Get("maxWidth") != "" || q.Get("fillWidth") != ""))
+	if shape := q.Get("tile"); s.surface == "silo" && channel != "" && img.Kind == frontend.ImageChannel && validChannelTile(shape) {
+		tile = shape
+		tileVariant = "\x00channel-tile-v1/" + tile
+		if !explicitSize {
+			width = 0
+		}
 	}
 	blur := r.URL.Query().Get("blur") == "1"
 	if s.artwork != nil {
@@ -620,7 +627,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 		strings.HasPrefix(img.Path, frontend.ImmutableArtworkPrefix))
 	var etag string
 	if immutable {
-		etag = imageETag(img, width, height, format+strconv.Itoa(quality)+tile, blur)
+		etag = imageETag(img, width, height, format+strconv.Itoa(quality)+tileVariant, blur)
 		if etag != "" {
 			w.Header().Set("Cache-Control", kitimages.Immutable)
 			if kitimages.NotModified(w, r, etag) {
@@ -634,9 +641,6 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	var data []byte
 	var contentType string
 	var err error
-	q := r.URL.Query()
-	explicitSize := q.Get("w") != "" || q.Get("h") != "" ||
-		(s.surface == "silo" && (q.Get("maxWidth") != "" || q.Get("fillWidth") != ""))
 	transform := frontend.ArtworkTransform{
 		Width: width, Height: height, Format: format, Blur: blur, Quality: quality,
 		Fit: mediaBrowser || s.surface == "vela" || explicitSize,
@@ -646,7 +650,15 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 		contentType = "image/jpeg"
 	} else if s.artwork != nil {
 		req := grantedArtworkRequest(viewer, device, item, channel, img)
-		data, contentType, err = s.artwork.Read(core.WithLiveApp(ctx, string(s.surface)), req, img, transform)
+		sourceTransform := transform
+		if tile != "" {
+			// The size limits apply to the whole tile. Let the existing SVG
+			// renderer use the logo's aspect ratio. Normalize raster sources
+			// so the PNG pass-through cannot skip dimension validation.
+			sourceTransform.Width, sourceTransform.Height, sourceTransform.Fit = 0, 0, true
+			sourceTransform.Normalize = true
+		}
+		data, contentType, err = s.artwork.Read(core.WithLiveApp(ctx, string(s.surface)), req, img, sourceTransform)
 		if served, ok := s.artwork.(frontend.ArtworkServed); ok && err == nil {
 			served.ObserveArtwork(ctx, req, img)
 		}
@@ -686,7 +698,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 	}
 	if tile != "" {
 		// A logo that does not decode is served as it is.
-		if tiled, tiledType, tileErr := channelTile(data, tile); tileErr == nil {
+		if tiled, tiledType, tileErr := channelTile(data, tile, transform); tileErr == nil {
 			data, contentType = tiled, tiledType
 		}
 	}
@@ -728,7 +740,7 @@ func (s *ImageGrantService) writeAuthorizedImage(w http.ResponseWriter, r *http.
 		if etag != "" {
 			cacheControl = kitimages.Immutable
 		} else {
-			etagType := contentType
+			etagType := contentType + tileVariant
 			if ranked {
 				// Use the current renderer version even for a legacy grant.
 				etagType += "\x00" + rankedstyle.Version

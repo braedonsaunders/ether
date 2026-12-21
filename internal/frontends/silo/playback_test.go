@@ -517,6 +517,7 @@ func TestOnNowChannelStartsLivePlayback(t *testing.T) {
 
 func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	viewer := &frontend.Viewer{ID: 7}
+	channelLogo := frontend.Image{Kind: frontend.ImageChannel, Path: "/channel/news.png"}
 	channelID, err := ids.StringGUID(ids.Channel, "news")
 	if err != nil {
 		t.Fatal(err)
@@ -541,6 +542,7 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 				Entries: []frontend.RowEntry{{Kind: frontend.RowEntryLiveChannel, LiveChannel: &frontend.RowLiveChannel{
 					ID: "news", Number: "2", Name: "News",
 					Current: &frontend.RowProgramme{ID: "prog-1", Title: "Evening News", Start: start, End: end},
+					Images:  []frontend.Image{channelLogo},
 				}}},
 			}}, nil
 		},
@@ -607,10 +609,16 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	}}
 	grants := frontendtest.ImageGrants{
 		IssueFunc: func(_ context.Context, req frontend.ImageGrantRequest) (string, error) {
-			if req.Channel != "news" {
+			if req.Channel != "news" || !frontend.SameImage(req.Image, channelLogo) {
 				t.Fatalf("expected channel image grant for news, got %+v", req)
 			}
 			return "channel-news-grant", nil
+		},
+		ServeFunc: func(w http.ResponseWriter, r *http.Request, ticket string) {
+			if ticket != "channel-news-grant" {
+				t.Fatalf("unexpected channel image ticket %q", ticket)
+			}
+			_, _ = w.Write([]byte(r.URL.Query().Get("tile")))
 		},
 	}
 	host := frontend.Host{
@@ -673,6 +681,15 @@ func TestOnNowLiveCardFullAppleTVSequence(t *testing.T) {
 	card := homeDoc.Sections[0].Items[0]
 	if card["content_id"] != channelID || card["play_content_id"] != channelID || card["type"] != "episode" || card["item_source"] != "live" || card["title"] != "Evening News" || card["series_title"] != "2 News" {
 		t.Fatalf("unexpected On Now card: %+v", card)
+	}
+	for _, tile := range []string{"poster", "backdrop"} {
+		path := "/api/v2/images/channel-news-grant?tile=" + tile
+		if card[tile+"_url"] != path {
+			t.Fatalf("%s URL = %v, want %q", tile, card[tile+"_url"], path)
+		}
+		if res := call("GET", path, ""); res.Code != http.StatusOK || res.Body.String() != tile {
+			t.Fatalf("granted %s request: %d %q", tile, res.Code, res.Body.String())
+		}
 	}
 
 	// 2. Focusing/tapping the On Now card fetches GET /api/v2/catalog/items/{id}.
