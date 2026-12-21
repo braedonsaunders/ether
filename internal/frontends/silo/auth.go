@@ -76,8 +76,8 @@ func (i *instance) deviceViewer(r *http.Request) (*frontend.Viewer, string, erro
 	if err != nil {
 		return nil, "", err
 	}
-	if profile := r.Header.Get("X-Profile-Id"); profile != "" && profile != i.viewerWireID(r.Context(), v.ID) {
-		return nil, "", errors.New("profile mismatch")
+	if v, err = i.profileViewer(r, v); err != nil {
+		return nil, "", err
 	}
 	support.Seen(r, i.host.Support, "silo", v, device(r))
 	return v, token, nil
@@ -92,8 +92,8 @@ func (i *instance) viewer(r *http.Request) (*frontend.Viewer, string, error) {
 		if i.viewerWireID(r.Context(), v.ID) == "" {
 			return nil, "", errors.New("profile ID unavailable")
 		}
-		if profile := r.Header.Get("X-Profile-Id"); profile != "" && profile != i.viewerWireID(r.Context(), v.ID) {
-			return nil, "", errors.New("profile mismatch")
+		if v, err = i.profileViewer(r, v); err != nil {
+			return nil, "", err
 		}
 	}
 	if err == nil && v != nil && i.host.ClientSeen != nil {
