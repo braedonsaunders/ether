@@ -219,8 +219,14 @@ type Options struct {
 	// players are never blocked or failed by the outage. Nil (standalone)
 	// writes progress synchronously as before.
 	Availability *store.Availability
-	// PendingSQLite keeps watch changes in memory while the SQLite writer is busy.
+	// PendingSQLite queues watch changes while the SQLite writer is busy.
+	// For a database file each change is saved in a journal beside it
+	// before it is accepted, and applied after a restart if need be.
 	PendingSQLite bool
+	// HoldWatchReplay keeps the queue from applying changes recovered from
+	// that journal until StartWatchReplay, so that subscribers and the sync
+	// journal gate are in place. Reads include them from the start.
+	HoldWatchReplay bool
 	// RequireViewer guards writes against a viewer retired on another node.
 	RequireViewer bool
 	// ResolveTitleAlias routes queued writes that outlive a catalog alias link.
@@ -353,7 +359,7 @@ func New(db *sql.DB, opts Options) *State {
 	})
 	s.SetResumeAfter(opts.ResumeAfterSeconds)
 	if opts.PendingSQLite {
-		s.pending = newPendingWrites(s)
+		s.pending = newPendingWrites(s, opts.HoldWatchReplay)
 	}
 	if opts.Availability != nil {
 		s.progress = store.NewOutbox(store.OutboxOptions[progressKey, progressWrite]{
@@ -384,6 +390,9 @@ func (s *State) ClosePendingWatchWrites(ctx context.Context) error {
 func (s *State) Close(ctx context.Context) error {
 	s.hiddenInvalidator.Close()
 	closeErr := s.ClosePendingWatchWrites(ctx)
+	if s.pending != nil {
+		s.pending.closeJournal()
+	}
 	if s.progress != nil {
 		if err := s.progress.Close(ctx); err != nil && closeErr == nil {
 			closeErr = err

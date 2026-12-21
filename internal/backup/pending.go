@@ -60,6 +60,9 @@ const (
 var liveFiles = []string{
 	"config.json", config.CredentialKeyFile,
 	"ether.db", "ether.db-wal", "ether.db-shm", "ether.db-journal",
+	// Watch changes accepted for that database and not written to it yet.
+	"ether.db" + store.WatchJournalSuffix, "ether.db" + store.WatchJournalSuffix + "-wal",
+	"ether.db" + store.WatchJournalSuffix + "-shm", "ether.db" + store.WatchJournalSuffix + "-journal",
 	LogicalDumpFile,
 }
 

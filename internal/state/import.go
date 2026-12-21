@@ -326,8 +326,8 @@ func (s *State) ExportEntries(ctx context.Context, userID int64, ratings bool) (
 // under the write lock without folding pending actions first.
 func (s *State) remoteWatchClock(userID int64, key core.RatingKey, stored time.Time) time.Time {
 	if s.pending != nil {
-		if w, ok := s.pending.snapshot(userID, []core.RatingKey{key})[key]; ok && w.progress.at.After(stored) {
-			return w.progress.at
+		if at := s.pending.latest(progressKey{userID, key}); at.After(stored) {
+			return at
 		}
 	}
 	return stored

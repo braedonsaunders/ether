@@ -36,7 +36,7 @@ func TestPendingPlexPlaysKeepCompletionsAndLaterResume(t *testing.T) {
 	if err := p.apply(ctx, k, w); err != nil {
 		t.Fatal(err)
 	}
-	p.remove(k, w.seq)
+	p.acknowledge(k, w)
 	final, err := s.Get(ctx, 1, key)
 	if err != nil || final.ViewCount != 2 || final.ViewOffset != 80*time.Second {
 		t.Fatalf("stored view: %+v %v", final, err)

@@ -195,6 +195,9 @@ func (s *State) applyPendingReadingActions(ctx context.Context, uid int64, key c
 	if s.pending == nil {
 		return nil
 	}
+	if err := s.pending.settle(ctx, uid, []core.RatingKey{key}); err != nil {
+		return err
+	}
 	k := progressKey{uid, key}
 	w, ok := s.pending.snapshot(uid, []core.RatingKey{key})[key]
 	if !ok {

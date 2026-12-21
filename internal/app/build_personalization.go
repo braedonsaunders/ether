@@ -33,6 +33,9 @@ func (a *App) startPersonalizationWorkers(ctx context.Context) error {
 		return nil
 	}
 	close(a.built)
+	// Subscribers and the account-sync gate are in place: apply the watch
+	// changes a previous run accepted but did not write.
+	a.state.StartWatchReplay()
 	// Fixture warmup waits for the generic build, so it must follow readiness.
 	return parityWarmPersonalization(ctx, a)
 }
@@ -51,6 +54,7 @@ func (a *App) buildPersonalization(ctx context.Context, cfg config.Config) error
 		Logger:              log.With("component", "state"),
 		Availability:        a.dbAvail,
 		PendingSQLite:       store.DialectOf(a.db) == store.SQLite,
+		HoldWatchReplay:     true,
 		RequireViewer:       true,
 		ResolveTitleAlias:   a.catalog.ResolveTitleAliasForWrite,
 		ResolveTitleAliases: a.catalog.ResolveTitleAliasesForWrite,

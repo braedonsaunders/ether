@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"time"
 
@@ -24,6 +25,7 @@ const (
 // that must survive when the queue coalesces positions for this item.
 type progressWrite struct {
 	kind             watchActionKind
+	seq              uint64 // admission order in the pending queue; 0 outside it
 	offset, duration time.Duration
 	state            string
 	timelineState    string
@@ -421,6 +423,9 @@ func (s *State) foldPendingWatchLocked(ctx context.Context, user int64, keys []c
 	if s.pending == nil {
 		return nil, time.Time{}, nil
 	}
+	if err := s.pending.settle(ctx, user, keys); err != nil {
+		return nil, time.Time{}, err
+	}
 	snapshot := s.pending.snapshot(user, keys)
 	var events []Event
 	var through time.Time
@@ -470,6 +475,9 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 		if pending || action.explicit() {
 			actx = context.WithValue(actx, watchReplayKey{}, true)
 		}
+		if pending && s.pending.durable() {
+			actx = context.WithValue(actx, progressReceiptKey{}, s.pending.receipt(actx, k, action.seq))
+		}
 		var change rowChange
 		switch action.kind {
 		case watchScrobble, watchUnscrobble:
@@ -481,6 +489,9 @@ func (s *State) applyWatchChainLocked(ctx context.Context, k progressKey, w prog
 			change = s.progressChange(actx, k.user, k.key, action)
 		}
 		applied, err := s.writeRowsLocked(actx, k.user, []core.RatingKey{k.key}, action.at.UTC(), change)
+		if errors.Is(err, errWatchApplied) {
+			continue
+		}
 		if err != nil {
 			return events, err
 		}

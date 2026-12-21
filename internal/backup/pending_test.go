@@ -409,9 +409,15 @@ func TestApplyPendingRejectsMissingOrUnsafeStaging(t *testing.T) {
 
 func TestUndoPutsTheReplacedDataBack(t *testing.T) {
 	dataDir, _ := restoreFixture(t)
-	// A hot journal next to the replaced database is part of it.
-	writeFiles(t, dataDir, map[string]string{"ether.db-journal": "live-journal"})
+	// A hot journal next to the replaced database is part of it, and so are
+	// the watch changes accepted for it: the restored one must not get them.
+	writeFiles(t, dataDir, map[string]string{"ether.db-journal": "live-journal", "ether.db-watch": "live-watch", "ether.db-watch-wal": "live-watch-wal"})
 	applyAndConfirm(t, dataDir, fixedNow)
+	for _, f := range []string{"ether.db-watch", "ether.db-watch-wal"} {
+		if _, err := os.Stat(filepath.Join(dataDir, f)); err == nil {
+			t.Fatalf("%s was left beside the restored database", f)
+		}
+	}
 	if err := RequestUndo(dataDir); err != nil {
 		t.Fatal(err)
 	}
@@ -421,7 +427,7 @@ func TestUndoPutsTheReplacedDataBack(t *testing.T) {
 		t.Fatalf("undo = %+v", rep)
 	}
 	assertLive(t, dataDir, "live")
-	for f, want := range map[string]string{"ether.db-wal": "live-wal", "ether.db-journal": "live-journal"} {
+	for f, want := range map[string]string{"ether.db-wal": "live-wal", "ether.db-journal": "live-journal", "ether.db-watch": "live-watch", "ether.db-watch-wal": "live-watch-wal"} {
 		if got := readFile(t, filepath.Join(dataDir, f)); got != want {
 			t.Fatalf("%s = %q", f, got)
 		}

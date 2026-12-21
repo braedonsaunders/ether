@@ -993,7 +993,7 @@ backup (password, checksums, database) into `<data directory>/restored-<timestam
 and shows what will change and who is watching. On a standalone server,
 **Restore and restart** then does the rest: on the next start, before the
 settings or database are opened, the current `config.json`, `.credentials-key`
-and `ether.db` (with its `-wal`/`-shm` files) move into
+and `ether.db` (with its `-wal`/`-shm`/`-watch` files) move into
 `<data directory>/rollbacks/restore-<timestamp>/` and the backup takes their
 place. A failure at any point, including a crash part way through, puts the
 original files back. The Backups page then shows a report (what was restored,
@@ -1167,6 +1167,10 @@ sets are kept: older ones become `.pre-migrate.bak.1` and `.2`. Everything is
 readable only by the server account. To roll back by hand, stop Ether, install
 the previous version, and replace `ether.db`, `config.json` and
 `.credentials-key` with a set's copies.
+
+`ether.db-watch` holds watched marks and playback positions Ether has accepted
+but not written to `ether.db` yet, so they survive a crash. Keep it with its
+database. Ether writes them at the next start and then empties the file.
 
 Do not start binaries from before the multi-app upgrade against a migrated database. Older
 binaries may merely log newer migration versions and continue running; that

@@ -42,3 +42,4 @@
 - PostgreSQL debrid tests run in three groups so each has time to finish within the existing limit.
 - Browse MediUX sets in Posters Studio and choose posters, season artwork, and episode title cards. Ether keeps the previous artwork so you can restore it later. Thanks to Kakasanti (@drondeseries) for proposing and shaping the integration.
 - Import a PostersPlus share link as an editable design in Posters Studio. Textless posters can use editable title lettering when a clearlogo is unavailable. Shading is left out when the poster already has its title printed on it, with an option to turn it back on for that layer.
+- On SQLite, watched marks and playback positions that Ether has accepted now survive a crash or a stop that runs out of time, and are written once at the next start.
