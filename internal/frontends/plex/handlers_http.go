@@ -49,7 +49,7 @@ func (s *Server) handleStartHTTP(w http.ResponseWriter, r *http.Request) {
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return
 	}
-	if !s.decisionArmed(pr, p.key) {
+	if !s.startDecisionArmed(r, pr, p) {
 		// admitStart decided; a stop since then ended this delivery.
 		writePlaybackStatus(w, http.StatusBadRequest)
 		return

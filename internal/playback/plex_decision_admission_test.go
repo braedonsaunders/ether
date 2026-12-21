@@ -191,7 +191,7 @@ func TestPlexNegotiationDefersPlaybackRecording(t *testing.T) {
 		{name: "HEAD enforced", head: true, limit: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			a, _, _ := twoNodes(t, func(h *harness, o *Options) {
+			a, b, _ := twoNodes(t, func(h *harness, o *Options) {
 				h.cfg.Server.MaxStreams = tc.limit
 				h.cfg.Server.DefaultStreamLimit = tc.limit
 				h.cfg.Usenet.Providers = nil
@@ -230,9 +230,8 @@ func TestPlexNegotiationDefersPlaybackRecording(t *testing.T) {
 			if events := openingMilestones(); len(events) != 0 {
 				t.Fatalf("decision emitted a persisted timeline: %+v", events)
 			}
-			release()
 			rows := a.m.reg.desired()
-			if tc.wantWrites == 0 && len(rows) != 0 || tc.wantWrites > 0 && (len(rows) != 1 || rows[0].kind != unitPending) {
+			if tc.head && len(rows) != 0 || !tc.head && (len(rows) != 1 || rows[0].kind != unitSession || rows[0].id != prepared.ID) {
 				t.Fatalf("negotiation heartbeat contains %v", rows)
 			}
 
@@ -245,6 +244,17 @@ func TestPlexNegotiationDefersPlaybackRecording(t *testing.T) {
 					t.Fatalf("GET after HEAD source = %+v, %v", prepared, err)
 				}
 				checkDecisionSQL(t, getTrace, 1, 1)
+			}
+			release()
+			waitForPreparedDecisionOnPeer(t, t.Context(), b.m, prepared.ID)
+			if tc.limit > 0 {
+				// The in-flight claim excluded a racing source. Once prepared,
+				// the same client can move to another node without double-counting.
+				holdDecisionPayload(t, b)
+				get := core.WithPlexDecision(core.WithExplicitPlay(t.Context()), false)
+				if _, err := b.m.PrepareWithin(get, 0, owner, movieKey, caps, "", false); err != nil {
+					t.Fatalf("peer could not prepare for the same client: %v", err)
+				}
 			}
 			if !a.m.MarkSurfaceOpened(prepared.ID) {
 				t.Fatal("open prepared source")

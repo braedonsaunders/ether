@@ -424,6 +424,9 @@ func WithPlexDecision(ctx context.Context, head bool) context.Context {
 	return core.WithPlexDecision(ctx, head)
 }
 
+// PlexDecision reports whether the request is negotiating a playback decision.
+func PlexDecision(ctx context.Context) bool { return core.PlexDecision(ctx) }
+
 // PlexDecisionHEAD reports whether the request checks a playback decision with HEAD.
 func PlexDecisionHEAD(ctx context.Context) bool {
 	return core.PlexDecisionHEAD(ctx)

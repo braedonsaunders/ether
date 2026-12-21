@@ -2163,9 +2163,6 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		}
 	}
 	if reserved {
-		if s.decisionPending.Load() && !m.reservations[id].localOnly {
-			s.decisionClaim = m.reservations[id].ID
-		}
 		m.unreserveLocked(id)
 	}
 	registered = true
@@ -2180,7 +2177,7 @@ func (m *Manager) prepare(ctx context.Context, id identity, user *core.User, cap
 		log.Debug("client switched titles; replacing session", "old", old)
 		m.stop(ctx, old)
 	}
-	if !core.PlexDecision(ctx) {
+	if !id.decisionHead {
 		m.reg.pokeContext(ctx)
 	}
 	ginfo := g.infoSnapshot()
@@ -3052,7 +3049,7 @@ func (m *Manager) finishSessionStop(ctx context.Context, s *session, g *generati
 	s.reserve.stop()
 	// Announce detach before source/transcoder cleanup so open consoles and
 	// cluster peers drop the ended stream immediately even if Close blocks.
-	if !s.decisionPending.Load() {
+	if !s.ident.decisionHead {
 		m.reg.pokeContext(ctx)
 	}
 	if stopEv, ok := timelineStopEvent(s, m.now()); ok {

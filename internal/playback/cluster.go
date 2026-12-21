@@ -1,7 +1,6 @@
 package playback
 
 import (
-	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -301,19 +300,8 @@ func (r *registry) desired() []unitRow {
 		ps.Liveness = l.State
 		usenet := s.current().usesUsenet()
 		ps.UsenetSlot = &usenet
-		id, kind := ps.ID, unitSession
-		if s.decisionPending.Load() {
-			if s.decisionClaim == "" && !usenet {
-				continue
-			}
-			id, kind = cmp.Or(s.decisionClaim, "usenet/"+s.id), unitPending
-			ps.PreparedOnly = true
-			if s.decisionClaim == "" {
-				kind = unitUsenetClaim
-			}
-		}
-		rows = append(rows, unitRow{id: id, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
-			kind: kind, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
+		rows = append(rows, unitRow{id: ps.ID, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
+			kind: unitSession, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
 	}
 	for _, e := range exts {
 		var ps *core.PlaySession

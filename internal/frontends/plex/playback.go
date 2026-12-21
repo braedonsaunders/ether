@@ -336,6 +336,8 @@ type playRequest struct {
 	// A fresh HLS decision can stage changed settings while the old output
 	// continues to serve URLs already issued to the player.
 	restartEncoder bool
+	// A shared HLS decision observed its stop before publishing the binding.
+	completedAfterStop bool
 }
 
 // androidFamilyClient reports whether the decision lists every probed track.
@@ -452,6 +454,7 @@ func browserClient(pr *Request) bool {
 
 func (p playRequest) normalizedSettings() playRequest {
 	p.dv81Opening = nil
+	p.completedAfterStop = false
 	p.client = requestClient{}
 	p.profileResult = nil
 	p.offset = 0
@@ -1817,6 +1820,11 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 	if ps.Resolution != nil {
 		requested.sourceRelease = ps.Resolution.Release.ID
 	}
+	if s.cl != nil && frontend.PlexDecision(ctx) && p.protocol == frontend.ProtocolHLS {
+		owner := decisionOwner(pr)
+		owner.Generation = p.sessionID
+		requested.completedAfterStop = s.decisionArms.Stopped(ctx, owner, p.key)
+	}
 	next := &transcodeEntry{
 		localOnly: frontend.LocalPlayback(ctx),
 		id:        p.sessionID, playID: ps.ID, playbackID: pr.SessionID, userID: pr.User.ID, clientID: pr.ClientID, key: p.key,
@@ -1890,8 +1898,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		owner := decisionOwner(pr)
 		owner.Generation = arm.sessionID
 		owner.Probe = r.Method == http.MethodHead
-		owner.Negotiating = true
-		s.decisionArms.Arm(owner, arm.key)
+		s.decisionArms.Arm(ctx, owner, arm.key)
 		s.clearAttemptTermination(owner.ID)
 		if isPlayableKey(arm.key) {
 			s.recentClients.recordTitle(r, pr, arm.key, s.now())
@@ -2937,7 +2944,7 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, errPlaybackStreamLookup):
 			owner := decisionOwner(pr)
 			owner.Generation = p.sessionID
-			if s.decisionArms.Stopped(owner, p.key) {
+			if s.decisionArms.Stopped(ctx, owner, p.key) {
 				s.finishLateHLSStart(w, r, pr, &p, "delivery_stopped")
 				return
 			}
@@ -2950,13 +2957,13 @@ func (s *Server) handleStartHLS(w http.ResponseWriter, r *http.Request) {
 	s.logPlaybackStart(r, p)
 	owner := decisionOwner(pr)
 	owner.Generation = p.sessionID
-	if s.decisionArms.Stopped(owner, p.key) {
-		if !s.rearmCompletedHLSDecision(pr, &p, owner) {
+	if s.decisionArms.Stopped(ctx, owner, p.key) {
+		if !s.rearmCompletedHLSDecision(ctx, pr, &p, owner) {
 			s.finishLateHLSStart(w, r, pr, &p, "delivery_stopped")
 			return
 		}
 	}
-	if !s.decisionArmed(pr, p.key) {
+	if !s.startDecisionArmed(r, pr, p) {
 		s.finishLateHLSStart(w, r, pr, &p, "decision_no_longer_armed")
 		return
 	}
@@ -3431,18 +3438,21 @@ func preferMeasuredCopyOpening(rungs []frontend.HLSRung, budgetKbps int) []front
 // rearmCompletedHLSDecision handles a stop received during the source wait.
 // Only a decision that subsequently published a live, unused delivery for
 // this exact player and title can be re-armed. The caller holds the owner gate.
-func (s *Server) rearmCompletedHLSDecision(pr *Request, p *playRequest, owner frontend.DecisionOwner) bool {
+func (s *Server) rearmCompletedHLSDecision(ctx context.Context, pr *Request, p *playRequest, owner frontend.DecisionOwner) bool {
 	entry, ok := s.transcodes.get(p.sessionID)
 	if !ok || entry.started || entry.playID == "" || entry.key != p.key ||
 		entry.userID != pr.User.ID || entry.clientID != pr.ClientID || entry.playbackID != pr.SessionID ||
-		s.playbackOwners.Stale(pr.User.ID, pr.ClientID, p.key, pr.SessionID) {
+		s.playbackOwners.Stale(pr.User.ID, pr.ClientID, p.key, pr.SessionID) ||
+		(s.cl != nil && !entry.requested.completedAfterStop) {
 		return false
 	}
 	ps, ok := s.playback().Session(entry.playID)
 	if !ok || ps == nil || ps.Liveness == frontend.SessionLivenessStopped {
 		return false
 	}
-	s.decisionArms.Arm(owner, p.key)
+	if !s.decisionArms.Rearm(ctx, owner, p.key) {
+		return false
+	}
 	s.clearAttemptTermination(owner.ID)
 	s.log.Info("Plex HLS start re-armed", "key", p.key, "reason", "decision_completed_after_stop")
 	return true

@@ -3,6 +3,8 @@ package plex
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -153,6 +155,86 @@ func TestTimelineStopDisarmsAcrossNodesAndRetainsSessionLatch(t *testing.T) {
 	b.srv.armDecision(pr, fightClub.Key)
 	if !a.srv.decisionArmed(pr, fightClub.Key) {
 		t.Fatal("fresh decision did not rearm shared item")
+	}
+}
+
+func TestDecisionPeerStopBeforeStart(t *testing.T) {
+	for _, tc := range []struct {
+		protocol, start, body string
+		stoppedStatus         int
+	}{
+		{protocol: "hls", start: "start.m3u8", body: "#EXTM3U", stoppedStatus: http.StatusOK},
+		{protocol: "dash", start: "start.mpd", body: "<MPD", stoppedStatus: http.StatusBadRequest},
+		{protocol: "http", start: "start", body: "mkv-", stoppedStatus: http.StatusBadRequest},
+	} {
+		t.Run(tc.protocol, func(t *testing.T) {
+			a, b, _ := twoServers(t)
+			for _, f := range []*fixture{a, b} {
+				f.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mkv"}
+				if tc.protocol == "dash" {
+					f.srv.setTranscoder(&dashTranscoder{fakeTranscoder: f.trans, dash: map[string]*fakeDASH{}})
+				}
+			}
+			const root = "/video/:/transcode/universal/"
+			query := "?path=/library/metadata/" + fightClub.Key.String() + "&hasMDE=1&directPlay=0&directStream=1&protocol=" + tc.protocol + "&session="
+			headers := []string{"X-Plex-Session-Identifier", "public-player", "X-Plex-Client-Identifier", "peer-test"}
+			start := func(f *fixture, generation string) *httptest.ResponseRecorder {
+				// Send only the start, including when the chaos fixture hook
+				// would otherwise issue a new decision first.
+				r := httptest.NewRequest(http.MethodGet, root+tc.start+query+generation, nil)
+				r.RemoteAddr = "192.168.1.50:51000"
+				r.Header.Set("X-Plex-Token", ownerToken)
+				for i := 0; i < len(headers); i += 2 {
+					r.Header.Set(headers[i], headers[i+1])
+				}
+				w := httptest.NewRecorder()
+				f.srv.ServeHTTP(w, r)
+				return w
+			}
+			player := decisionOwner(&Request{User: &ownerUser, ClientID: "peer-test", SessionID: "public-player"})
+			player.Generation = "old-encoder"
+			stop := func(f *fixture, generation string) {
+				t.Helper()
+				r := f.get(t, "/:/timeline?ratingKey="+fightClub.Key.String()+"&state=stopped&session="+generation, headers...)
+				if r.Code != http.StatusOK {
+					t.Fatalf("timeline stop: %d %s", r.Code, r.Body.String())
+				}
+			}
+			assertFenced := func(f *fixture) {
+				t.Helper()
+				r := start(f, player.Generation)
+				if r.Code != tc.stoppedStatus || tc.protocol == "hls" && !strings.Contains(r.Body.String(), "#EXT-X-ENDLIST") {
+					t.Fatalf("stale start: %d %s", r.Code, r.Body.String())
+				}
+				if _, ok := f.srv.plexHLSSession(player.Generation); ok {
+					t.Fatal("stale start opened an encoder")
+				}
+			}
+
+			if r := a.get(t, root+"decision"+query+player.Generation, headers...); r.Code != http.StatusOK {
+				t.Fatalf("decision: %d %s", r.Code, r.Body.String())
+			}
+			if !b.srv.decisionArms.Armed(player, fightClub.Key) {
+				t.Fatal("peer could not authorize the decision before start")
+			}
+			stop(b, player.Generation)
+			if !a.srv.decisionArms.Stopped(t.Context(), player, fightClub.Key) {
+				t.Fatal("decision node missed the peer's stop before start")
+			}
+			assertFenced(a)
+			assertFenced(b)
+
+			const fresh = "new-encoder"
+			if r := a.get(t, root+"decision"+query+fresh, headers...); r.Code != http.StatusOK {
+				t.Fatalf("replacement decision: %d %s", r.Code, r.Body.String())
+			}
+			stop(b, player.Generation)
+			assertFenced(b)
+			r := start(b, fresh)
+			if r.Code != http.StatusOK || !strings.Contains(r.Body.String(), tc.body) || strings.Contains(r.Body.String(), "#EXT-X-ENDLIST") {
+				t.Fatalf("replacement start on peer: %d %s", r.Code, r.Body.String())
+			}
+		})
 	}
 }
 

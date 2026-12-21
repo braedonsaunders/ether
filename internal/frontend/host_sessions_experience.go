@@ -1041,8 +1041,6 @@ type DecisionOwner struct {
 	// Probe marks an arm made by a HEAD: it is kept in memory and never
 	// written by the request (a cluster's Refresh shares it with peers).
 	Probe bool
-	// Negotiating keeps the decision local until a delivery request uses it.
-	Negotiating bool
 }
 
 // VersionFlowKey scopes issued versions to one viewer, client and title.
@@ -1346,13 +1344,13 @@ type Lifecycle interface {
 // DecisionArms records armed playback decisions per owner and title.
 type DecisionArms interface {
 	Expire(now time.Time)
-	Arm(pr DecisionOwner, key core.RatingKey)
-	Promote(pr DecisionOwner, key core.RatingKey)
+	Arm(ctx context.Context, pr DecisionOwner, key core.RatingKey)
+	Rearm(ctx context.Context, pr DecisionOwner, key core.RatingKey) bool
 	Armed(pr DecisionOwner, key core.RatingKey) bool
-	Disarm(pr DecisionOwner, key core.RatingKey)
+	Disarm(ctx context.Context, pr DecisionOwner, key core.RatingKey)
 	Current(pr DecisionOwner, key core.RatingKey) bool
 	// Stopped reports that pr.Generation of key was ended by a player stop.
-	Stopped(pr DecisionOwner, key core.RatingKey) bool
+	Stopped(ctx context.Context, pr DecisionOwner, key core.RatingKey) bool
 	Refresh(now time.Time)
 	ClearOwn()
 }

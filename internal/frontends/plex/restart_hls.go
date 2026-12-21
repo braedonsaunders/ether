@@ -271,7 +271,7 @@ func (s *Server) restartPlexHLS(ctx context.Context, pr *Request, b restartHLSBi
 	pr = mergeSessionProfile(pr, b.entry())
 	owner := decisionOwner(pr)
 	owner.Generation = b.ID
-	if s.decisionArms.Stopped(owner, b.Item) {
+	if s.decisionArms.Stopped(ctx, owner, b.Item) {
 		return
 	}
 	title, err := s.metadataTitle(ctx, pr, b.Item)

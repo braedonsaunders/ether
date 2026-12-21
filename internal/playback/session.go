@@ -341,7 +341,6 @@ type session struct {
 	decisionMu            sync.Mutex
 	decisionTimeline      []TimelineEvent
 	decisionHistory       []func()
-	decisionClaim         string
 	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool

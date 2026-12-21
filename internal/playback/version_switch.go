@@ -19,9 +19,10 @@ func (m *Manager) checkVersionSwitchLocked(active string, next identity) error {
 
 func (m *Manager) releaseReservation(ctx context.Context, id identity) {
 	m.mu.Lock()
+	localOnly := m.reservations[id].localOnly
 	m.unreserveLocked(id)
 	m.mu.Unlock()
-	if !core.PlexDecision(ctx) {
+	if !localOnly {
 		m.reg.pokeContext(ctx)
 	}
 }
