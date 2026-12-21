@@ -1,0 +1,55 @@
+name: Windows preview binaries
+on:
+  push:
+    branches: [preview/0.4.2-beta.9.1]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      VERSION: 0.4.2-beta.9.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          version: 10
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - run: bash scripts/build-web.sh
+      - name: Build and stage
+        env:
+          ETHER_UPDATE_PUBLIC_KEY: ${{ secrets.ETHER_UPDATE_PUBLIC_KEY }}
+          ETHER_TMDB_BUNDLED_KEY: ${{ secrets.ETHER_TMDB_BUNDLED_KEY }}
+          ETHER_TVDB_BUNDLED_KEY: ${{ secrets.ETHER_TVDB_BUNDLED_KEY }}
+          CGO_ENABLED: "0"
+          GOEXPERIMENT: simd
+          GOOS: windows
+          GOARCH: amd64
+        run: |
+          set -eu
+          mkdir -p staging
+          m=github.com/braedonsaunders/ether/internal
+          test -n "$ETHER_UPDATE_PUBLIC_KEY" && test -n "$ETHER_TMDB_BUNDLED_KEY" && test -n "$ETHER_TVDB_BUNDLED_KEY"
+          f="-s -w -buildid= -X $m/updater.Version=$VERSION -X $m/updater.Commit=$GITHUB_SHA -X $m/updater.Date=$(git log -1 --format=%cI) -X $m/updater.PublicKeyB64=$ETHER_UPDATE_PUBLIC_KEY -X $m/tmdb.BundledKey=$ETHER_TMDB_BUNDLED_KEY -X $m/tvdb.BundledKey=$ETHER_TVDB_BUNDLED_KEY"
+          go build -trimpath -ldflags "$f" -o staging/ether.exe ./cmd/ether
+          go build -trimpath -ldflags "$f -H=windowsgui" -o staging/ether-tray.exe ./cmd/ether-tray
+          bash scripts/fetch-ffmpeg.sh windows-amd64
+          cp dist/ffmpeg/windows-amd64/ffmpeg.exe dist/ffmpeg/windows-amd64/ffprobe.exe dist/ffmpeg/windows-amd64/dovi_tool.exe LICENSE THIRD_PARTY_NOTICES.md staging/
+          (cd staging && sha256sum -- * > ../staging.sha256 && cat ../staging.sha256)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: preview-staging
+          path: |
+            staging/
+            staging.sha256
+          retention-days: 3

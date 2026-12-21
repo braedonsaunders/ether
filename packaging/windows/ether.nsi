@@ -114,7 +114,11 @@ Function StopEther
       ${If} $0 == 0
         ${Break}
       ${EndIf}
-      ${If} $2 >= 60
+      ; A large database can take minutes to close during an upgrade.
+      ${If} $2 == 30
+        DetailPrint "Ether is finishing its work. This can take several minutes; please leave this window open."
+      ${EndIf}
+      ${If} $2 >= 900
         DetailPrint "Ether is still closing. Run this installer again after it stops."
         MessageBox MB_OK|MB_ICONEXCLAMATION "Ether is still closing. Run this installer again after it stops." /SD IDOK
         SetErrorLevel 1
