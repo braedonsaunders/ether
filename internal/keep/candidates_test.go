@@ -712,7 +712,7 @@ func TestCandidateShutdown(t *testing.T) {
 func TestCandidateSearchPanicJoinsReading(t *testing.T) {
 	f := newReviewFixture(t)
 	manager := actor(2, "sources.manage")
-	reading, release := make(chan struct{}), make(chan struct{})
+	var reading, release chan struct{}
 	var read atomic.Bool
 	f.svc.Holdings = func(context.Context) (map[string]bool, bool) {
 		close(reading)
@@ -724,19 +724,25 @@ func TestCandidateSearchPanicJoinsReading(t *testing.T) {
 		<-reading
 		panic("search")
 	}
-	press := make(chan error, 1)
-	go func() {
-		_, err := f.svc.SearchCandidates(context.Background(), manager, f.film.TitleKey)
-		press <- err
-	}()
-	<-reading
-	select {
-	case err := <-press:
-		t.Fatalf("the press returned while the reading ran: %v", err)
-	case <-time.After(200 * time.Millisecond):
-	}
-	close(release)
-	if err := <-press; !errors.Is(err, ErrSearchFailed) || !read.Load() {
-		t.Fatalf("press %v, reading finished %v", err, read.Load())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		reading, release = make(chan struct{}), make(chan struct{})
+		press := make(chan error, 1)
+		go func() {
+			_, err := f.svc.SearchCandidates(context.Background(), manager, f.film.TitleKey)
+			press <- err
+		}()
+		// The search has panicked, and everything left waits on the reading.
+		synctest.Wait()
+		select {
+		case err := <-press:
+			t.Errorf("the press returned while the reading ran: %v", err)
+			close(release)
+			return
+		default:
+		}
+		close(release)
+		if err := <-press; !errors.Is(err, ErrSearchFailed) || !read.Load() {
+			t.Errorf("press %v, reading finished %v", err, read.Load())
+		}
+	})
 }

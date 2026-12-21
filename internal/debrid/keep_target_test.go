@@ -185,8 +185,8 @@ func TestKeepOrdinaryResponseParity(t *testing.T) {
 }
 
 // Answers that do not show the whole list leave the scheduled reading
-// partial, as before: an empty 204 (Real-Debrid's empty account with a zero
-// count, TorBox's empty queue), an incomplete answer (a 206), also when
+// partial, as before: an empty 204 without a count of zero (with one it is
+// Real-Debrid's empty account, which is complete), an incomplete answer (a 206), also when
 // Real-Debrid's prefix stop then ends the walk, and a 200 past the byte
 // cap, whether the prefix stop ends the walk with the budget error or the
 // smaller page then completes it. None proves absence or lets an exact

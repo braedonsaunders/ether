@@ -379,16 +379,19 @@ func TestUncertainAddResentThroughAdmission(t *testing.T) {
 
 // Only a complete, clean walk settles an uncertain add as a miss; every
 // listing shape that leaves the reading partial waits. Through the real
-// services, after a restart, read once past the resend gate:
+// services, after a restart, read twice past the resend gate:
 //
 //	shape                                   now
 //	RD 200 [] (count 0)                     closed, unconfirmed-miss
 //	RD 204, no body (count 0)               closed, unconfirmed-miss
+//	RD 204, no body and no count            waits
 //	RD 200 [] with a count of 5             waits
 //	RD prefix stop (byte budget, 100 rows)  waits
 //	RD page past the cap, then 100 of 100   waits
 //	RD 206 []                               waits
 //	RD 206 100-row page, then prefix stop   waits
+//	AllDebrid []                            closed, unconfirmed-miss
+//	AllDebrid one other magnet, no array    waits
 //	TorBox list [] and queue 204            waits
 func TestReconcileListingShapes(t *testing.T) {
 	big := "[" + strings.Repeat(" ", 4<<20+16)
@@ -415,11 +418,18 @@ func TestReconcileListingShapes(t *testing.T) {
 	}{
 		{"RD 200 []", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 200, "[]", count("0") }, "unconfirmed-miss"},
 		{"RD 204, no body", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 204, "", count("0") }, "unconfirmed-miss"},
+		{"RD 204, no count", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 204, "", nil }, ""},
 		{"RD 200 [] with a count of 5", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 200, "[]", count("5") }, ""},
 		{"RD prefix stop", config.DebridRealDebrid, "/torrents", rdPrefix(200, "5000"), ""},
 		{"RD page past the cap, then all 100 rows", config.DebridRealDebrid, "/torrents", rdPrefix(200, "100"), ""},
 		{"RD 206 []", config.DebridRealDebrid, "/torrents", func(*http.Request) (int, string, http.Header) { return 206, "[]", count("0") }, ""},
 		{"RD 206 100-row page, then the prefix stop", config.DebridRealDebrid, "/torrents", rdPrefix(206, "5000"), ""},
+		{"AllDebrid []", config.DebridAllDebrid, "/v4.1/magnet/status", func(*http.Request) (int, string, http.Header) {
+			return 200, `{"status":"success","data":{"magnets":[]}}`, nil
+		}, "unconfirmed-miss"},
+		{"AllDebrid one other magnet, no array", config.DebridAllDebrid, "/v4.1/magnet/status", func(*http.Request) (int, string, http.Header) {
+			return 200, `{"status":"success","data":{"magnets":{"id":1000,"hash":"` + fmt.Sprintf("%040x", 1000) + `","statusCode":4}}}`, nil
+		}, ""},
 		{"TorBox list [] and queue 204", config.DebridTorBox, "/queued/getqueued", func(*http.Request) (int, string, http.Header) { return 204, "", nil }, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -429,7 +439,7 @@ func TestReconcileListingShapes(t *testing.T) {
 			adds, lost, shaped := 0, false, false
 			scripted := scriptedProvider(t, s, j, tc.kind, "ready", &adds)
 			transport := providerTransport(func(r *http.Request) (*http.Response, error) {
-				if (r.URL.Path == "/torrents/addMagnet" || r.URL.Path == "/torrents/createtorrent") && !lost {
+				if (r.URL.Path == "/torrents/addMagnet" || r.URL.Path == "/torrents/createtorrent" || r.URL.Path == "/v4/magnet/upload") && !lost {
 					lost = true
 					adds++
 					return nil, errors.New("connection reset by peer")
@@ -463,13 +473,23 @@ func TestReconcileListingShapes(t *testing.T) {
 			}
 			svc := start() // the restart
 			shaped = true
-			now := rows[0].AuthorizedAt.Add(keep.DispatchSendBound + keep.DispatchSendWindow + keep.DispatchReadAfter + time.Second)
-			clock.Store(now.UnixNano())
-			s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
 			src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime}
-			in, _ := src.Pass()(ctx, rows[0])
-			must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
-			open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+			now := rows[0].AuthorizedAt.Add(keep.DispatchSendBound + keep.DispatchSendWindow + keep.DispatchReadAfter + time.Second)
+			var in keep.Settlement
+			open := rows
+			for range 2 {
+				if len(open) == 0 {
+					break
+				}
+				clock.Store(now.UnixNano())
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+				in, _ = src.Pass()(ctx, open[0])
+				must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+				open = must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+				if len(open) == 1 {
+					now = open[0].ReadAt.Add(time.Second)
+				}
+			}
 			var last string
 			if a := must(s.Store.Job(ctx, j.ID)).Attempts; len(a) > 0 {
 				last = a[len(a)-1].Outcome

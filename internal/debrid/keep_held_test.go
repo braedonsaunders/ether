@@ -45,6 +45,10 @@ func TestKeepHeldAuthority(t *testing.T) {
 		{name: "no clock, no authority", kinds: []string{config.DebridRealDebrid}, held: map[string]bool{}},
 		{name: "a partial HTTP success", kinds: []string{config.DebridAllDebrid}, clock: true, held: map[string]bool{},
 			listing: func(_ string, r *http.Request) (int, string) { return http.StatusPartialContent, obsEmpty[r.URL.Path] }},
+		{name: "one bare object", kinds: []string{config.DebridAllDebrid}, clock: true, held: map[string]bool{heldHashB: true},
+			listing: func(string, *http.Request) (int, string) {
+				return 200, `{"status":"success","data":{"magnets":{"id":2,"hash":"` + heldHashB + `","statusCode":4}}}`
+			}},
 		{name: "a failed reading", kinds: []string{config.DebridRealDebrid}, clock: true, held: map[string]bool{},
 			listing: func(string, *http.Request) (int, string) { return 0, "" }},
 		{name: "presence on a presence-only account", kinds: []string{config.DebridTorBox}, clock: true, held: map[string]bool{testHash: true},
@@ -70,9 +74,11 @@ func TestKeepHeldAuthority(t *testing.T) {
 			if tc.clock {
 				clock = obsClock
 			}
-			held, proven := s.KeepHeld(keepReadContext(t.Context()), clock)
-			if proven != tc.proven || !maps.Equal(held, tc.held) {
-				t.Fatalf("proven %v, want %v; held %v, want %v", proven, tc.proven, held, tc.held)
+			for range 2 { // a second reading back to back proves no more
+				held, proven := s.KeepHeld(keepReadContext(t.Context()), clock)
+				if proven != tc.proven || !maps.Equal(held, tc.held) {
+					t.Fatalf("proven %v, want %v; held %v, want %v", proven, tc.proven, held, tc.held)
+				}
 			}
 		})
 	}
