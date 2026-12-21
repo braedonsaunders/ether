@@ -70,9 +70,18 @@ type discoveryKey struct {
 	user, hour       int64
 }
 
+const (
+	// discoveryCacheSize holds the localized titles of a full Home. With less,
+	// a page of several hundred titles evicts its own entries, and each build
+	// flips between original and localized artwork, so clients download the
+	// same posters again.
+	discoveryCacheSize = 4096
+	discoveryQueueSize = 1024
+)
+
 func (d *Features) init() {
 	d.once.Do(func() {
-		d.queue = make(chan discoveryJob, 128)
+		d.queue = make(chan discoveryJob, discoveryQueueSize)
 		d.cache = map[discoveryKey]discoveryEntry{}
 		d.pending = map[discoveryKey]bool{}
 	})
@@ -128,7 +137,7 @@ func (d *Features) Run(ctx context.Context) {
 				v.recap = ""
 				v.at = time.Now().Add(-6*time.Hour + 5*time.Minute)
 			}
-			if len(d.cache) >= 256 {
+			if len(d.cache) >= discoveryCacheSize {
 				for k := range d.cache {
 					delete(d.cache, k)
 					break
