@@ -40,26 +40,28 @@ type continuousPicture struct {
 }
 
 type continuousChild struct {
-	rtx         bool
-	hardware    bool
-	accel       core.HWAccel
-	plan        continuousRTXPlan
-	attemptKey  continuousRTXAttemptKey
-	startSeq    int64
-	startTick   int64
-	video       chan continuousPicture
-	audio       chan []byte
-	draining    chan struct{}
-	drainOnce   sync.Once
-	proc        *continuousProcess
-	rtxCtx      context.Context
-	rtxCancel   context.CancelFunc
-	rtxProc     Process
-	rtxStderr   *tailBuffer
-	rtxDone     chan struct{}
-	rtxCloseOne sync.Once
-	rtxErr      error
-	ioWG        sync.WaitGroup
+	rtx          bool
+	hardware     bool
+	accel        core.HWAccel
+	qsvPlan      continuousQSVRoute
+	qsvCappedVBR bool
+	plan         continuousRTXPlan
+	attemptKey   continuousRTXAttemptKey
+	startSeq     int64
+	startTick    int64
+	video        chan continuousPicture
+	audio        chan []byte
+	draining     chan struct{}
+	drainOnce    sync.Once
+	proc         *continuousProcess
+	rtxCtx       context.Context
+	rtxCancel    context.CancelFunc
+	rtxProc      Process
+	rtxStderr    *tailBuffer
+	rtxDone      chan struct{}
+	rtxCloseOne  sync.Once
+	rtxErr       error
+	ioWG         sync.WaitGroup
 
 	releaseLookahead func()
 }
@@ -549,6 +551,12 @@ func (e *continuousEncoder) startGeneration(startSeq, startTick, tsOffsetTick in
 }
 
 func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick int64) (*continuousChild, error) {
+	return e.startOrdinaryChildOn(startSeq, startTick, tsOffsetTick, nil)
+}
+
+// A same-device retry must either use the requested route or return to the
+// caller's ordinary failover path. It never takes another channel slot.
+func (e *continuousEncoder) startOrdinaryChildOn(startSeq, startTick, tsOffsetTick int64, only *hardwareRoute) (*continuousChild, error) {
 	sockets := make([]*rawSocket, 0, 2)
 	for range 2 {
 		s, err := newRawSocket()
@@ -563,25 +571,43 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	hw := e.hardware()
 	w, h := outputSize(e.req.Source.Width, e.req.Source.Height, e.req.Decision.MaxHeight)
 	var p *continuousProcess
-	var err error
+	err := errHardwareCapacity
 	var enc string
 	var hardware bool
+	var cappedVBR bool
+	var qsvPlan continuousQSVRoute
 	var accel core.HWAccel
 	for _, candidate := range append(hw.devices(), emptyHardwareState) {
 		accel = candidate.hw
 		enc, hardware = videoEncoder(e.req.Decision.VideoCodec, accel, hw.feat)
+		if only != nil && *only != routeFor(accel) {
+			continue
+		}
 		if candidate != emptyHardwareState && (!hardware || e.forceCPU || e.gpuFailover.failed[routeFor(accel)]) {
 			continue
 		}
+		qsvPlan = continuousQSVRoute{routeFor(accel), enc, h, continuousVideoRate(e.req)}
+		qsvMode := e.m.continuousQSVMode(accel, qsvPlan)
+		if qsvMode == continuousQSVExhausted {
+			continue
+		}
+		cappedVBR = qsvMode == continuousQSVCappedVBR
 		runHW := candidate
 		if candidate == emptyHardwareState {
 			runHW = hw
 		}
-		args := e.m.continuousEncodeArgsAtFor(runHW, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel)
+		args := e.m.continuousEncodeArgsAtFor(runHW, e.req, sockets, e.store.url(), startSeq, tsOffsetTick, accel, cappedVBR)
 		cmd := Command{Path: hw.ffmpeg, Args: args, Dir: e.dir, Stdout: e.stream,
 			hardwareLoad: hardwareLoad{width: w, height: h}, hardwareDevice: accel.Device, hardwareTry: true}
-		p, err = e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, e.speedObserver)
-		if err == nil || !hardware || e.ctx.Err() != nil {
+		observers := []func(string){e.speedObserver}
+		if accel.Name == AccelQSV {
+			device := accel
+			stderr := newTailBuffer(24)
+			observers = append(observers, stderr.add)
+			cmd.hardwareRejectedParameters = func() bool { return continuousQSVRateFailure(device, stderr.String()) }
+		}
+		p, err = e.m.startContinuousCommand(e.ctx, cmd, false, sockets, nil, observers...)
+		if err == nil || only != nil || !hardware || e.ctx.Err() != nil {
 			break
 		}
 		if !errors.Is(err, errHardwareCapacity) {
@@ -606,6 +632,7 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 			"hwaccel", accel.Name,
 			"encoder", enc,
 			"hardware", hardware,
+			"qsvCappedVBR", cappedVBR,
 			"seq", startSeq)
 	}
 	rtxDone := make(chan struct{})
@@ -614,16 +641,18 @@ func (e *continuousEncoder) startOrdinaryChild(startSeq, startTick, tsOffsetTick
 	child := &continuousChild{
 		releaseLookahead: releaseLookahead,
 
-		rtx:       false,
-		hardware:  hardware,
-		accel:     accel,
-		startSeq:  startSeq,
-		startTick: startTick,
-		video:     make(chan continuousPicture, depth),
-		audio:     make(chan []byte, 8),
-		draining:  make(chan struct{}),
-		proc:      p,
-		rtxDone:   rtxDone,
+		rtx:          false,
+		hardware:     hardware,
+		accel:        accel,
+		qsvPlan:      qsvPlan,
+		qsvCappedVBR: cappedVBR,
+		startSeq:     startSeq,
+		startTick:    startTick,
+		video:        make(chan continuousPicture, depth),
+		audio:        make(chan []byte, 8),
+		draining:     make(chan struct{}),
+		proc:         p,
+		rtxDone:      rtxDone,
 	}
 	child.startInputWriters(e.req.Source, sockets[0], sockets[1], p.cancel)
 	return child, nil
