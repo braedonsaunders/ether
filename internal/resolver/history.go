@@ -329,7 +329,13 @@ func (s *Service) RecordKindDecision(ctx context.Context, tr Trace, redact func(
 		return
 	}
 	tr.At = s.now()
-	s.queueHistory(tr, redact)
+	s.queueResolveHistory(ctx, tr, redact)
+}
+
+func (s *Service) queueResolveHistory(ctx context.Context, tr Trace, redact func(context.Context, string) string) {
+	if !core.RetainPlexDecisionHistory(ctx, func() { s.queueHistory(tr, redact) }) {
+		s.queueHistory(tr, redact)
+	}
 }
 
 // RecordDeliveredRelease persists the actual source independently of the

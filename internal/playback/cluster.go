@@ -1,6 +1,7 @@
 package playback
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -279,8 +280,11 @@ func (r *registry) desired() []unitRow {
 		rows = append(rows, usenetClaim(s))
 	}
 	for id, pending := range m.reservations {
+		if pending.localOnly {
+			continue
+		}
 		rows = append(rows, unitRow{id: pending.ID, user: id.userID, client: clusterClientID(id),
-			grp: pending.PlaybackGroup, kind: unitPending, data: sharedSnapshot(&pending), started: pending.StartedAt.UnixMilli()})
+			grp: pending.PlaybackGroup, kind: unitPending, data: sharedSnapshot(&pending.PlaySession), started: pending.StartedAt.UnixMilli()})
 	}
 	exts := make([]ext, 0, len(m.externalGroups))
 	for g, slot := range m.externalGroups {
@@ -290,15 +294,26 @@ func (r *registry) desired() []unitRow {
 	now := m.now()
 	for _, s := range sessions {
 		l := m.sessionLiveness(s, now)
-		if s.rawTicket || !l.CountsForLimit() {
+		if s.rawTicket || s.ident.decisionHead || !l.CountsForLimit() {
 			continue
 		}
 		ps := s.snapshot(now)
 		ps.Liveness = l.State
 		usenet := s.current().usesUsenet()
 		ps.UsenetSlot = &usenet
-		rows = append(rows, unitRow{id: ps.ID, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
-			kind: unitSession, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
+		id, kind := ps.ID, unitSession
+		if s.decisionPending.Load() {
+			if s.decisionClaim == "" && !usenet {
+				continue
+			}
+			id, kind = cmp.Or(s.decisionClaim, "usenet/"+s.id), unitPending
+			ps.PreparedOnly = true
+			if s.decisionClaim == "" {
+				kind = unitUsenetClaim
+			}
+		}
+		rows = append(rows, unitRow{id: id, user: ps.UserID, client: clusterClientID(s.ident), grp: ps.PlaybackGroup,
+			kind: kind, data: sharedSnapshot(ps), started: ps.StartedAt.UnixMilli()})
 	}
 	for _, e := range exts {
 		var ps *core.PlaySession
@@ -510,19 +525,49 @@ func remoteUsenetCount(rows []unitRow, id identity) int {
 func (r *registry) admit(ctx context.Context, user *core.User, id identity, claim unitRow, localUser, localTotal, userLimit, serverLimit int) error {
 	if userLimit <= 0 && serverLimit <= 0 {
 		// Nothing to enforce; still record the claim for status pages.
-		r.pokeContext(ctx)
+		if !id.decisionHead {
+			r.pokeContext(ctx)
+		}
 		return nil
 	}
 	if r.m.deps.Availability.Down() {
 		// Known outage: fail open at once rather than wait on the database.
 		r.warn("cluster-wide stream limit check skipped (database unreachable); admitting", errors.New("database unreachable"))
-		r.pokeContext(ctx)
+		if !core.PlexDecision(ctx) {
+			r.pokeContext(ctx)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, admitTimeout)
 	defer cancel()
 	live := r.liveNodes(ctx)
+	checkLimits := func(rows []unitRow) error {
+		var ru, rt int
+		if claim.kind == unitUsenetClaim {
+			rt = remoteUsenetCount(rows, id)
+		} else {
+			ru, rt = remoteCounts(rows, id)
+		}
+		if userLimit > 0 && localUser+ru >= userLimit {
+			return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: localUser + ru, Limit: userLimit, Cluster: true}
+		}
+		if serverLimit > 0 && localTotal+rt >= serverLimit {
+			err := &core.ServerStreamLimitError{Limit: serverLimit}
+			if claim.kind == unitUsenetClaim {
+				err.UsenetConnectionsPerStream = r.m.opts.ConnectionsPerStream
+			}
+			return err
+		}
+		return nil
+	}
 	err := func() error {
+		if id.decisionHead {
+			rows, err := r.remoteRows(ctx, r.db, live, claim.kind == unitUsenetClaim)
+			if err != nil {
+				return err
+			}
+			return checkLimits(rows)
+		}
 		tx, err := r.db.BeginTx(ctx, nil)
 		if err != nil {
 			return err
@@ -536,20 +581,7 @@ func (r *registry) admit(ctx context.Context, user *core.User, id identity, clai
 		if err != nil {
 			return err
 		}
-		var ru, rt int
-		if usenetOnly {
-			rt = remoteUsenetCount(rows, id)
-		} else {
-			ru, rt = remoteCounts(rows, id)
-		}
-		if userLimit > 0 && localUser+ru >= userLimit {
-			return &core.ViewerStreamLimitError{Viewer: userLabel(user), InUse: localUser + ru, Limit: userLimit, Cluster: true}
-		}
-		if serverLimit > 0 && localTotal+rt >= serverLimit {
-			err := &core.ServerStreamLimitError{Limit: serverLimit}
-			if usenetOnly {
-				err.UsenetConnectionsPerStream = r.m.opts.ConnectionsPerStream
-			}
+		if err := checkLimits(rows); err != nil {
 			return err
 		}
 		if err := upsertUnit(ctx, tx, r.self, claim, r.m.now().UnixMilli()); err != nil {

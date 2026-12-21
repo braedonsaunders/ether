@@ -316,6 +316,9 @@ func (s *Server) handleTimeline(w http.ResponseWriter, r *http.Request) {
 	}
 	// Foreign media is not playback of this title: no progress, prefetch or
 	// session-intent signal reaches the broker for it.
+	if r.Method == http.MethodGet && reportState == "playing" && ps != nil && !suppressTimelineWatch(ctx) {
+		s.decisionArms.Promote(owner, key)
+	}
 	if !foreign && stalled == "" && !s.reportBrokerTimeline(ctx, pr, key, offset, duration, reportState, sanitizeSessionID(q.Get("session"))) {
 		s.log.Warn("timeline report", "key", key, "state", reportState)
 	}

@@ -21,7 +21,9 @@ func (m *Manager) releaseReservation(ctx context.Context, id identity) {
 	m.mu.Lock()
 	m.unreserveLocked(id)
 	m.mu.Unlock()
-	m.reg.pokeContext(ctx)
+	if !core.PlexDecision(ctx) {
+		m.reg.pokeContext(ctx)
+	}
 }
 
 // ReserveVersionSwitch checks viewing capacity when a prepared source is

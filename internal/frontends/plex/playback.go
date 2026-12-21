@@ -1373,6 +1373,9 @@ func (s *Server) partRefusalCaps(r *http.Request, pr *Request, key frontend.Rati
 }
 
 func (s *Server) reportPlaybackFailure(ctx context.Context, pr *Request, p *playRequest, title *frontend.Title, err error) {
+	if frontend.PlexDecisionHEAD(ctx) {
+		return
+	}
 	// A broker wrapper around the bare availability error adds no owner
 	// detail. Preserve richer typed and wrapped failures for History.
 	if errors.Unwrap(err) == frontend.ErrNotAvailable && err.Error() == "Plex broker plan: "+frontend.ErrNotAvailable.Error() {
@@ -1420,7 +1423,7 @@ func (s *Server) unreleasedPlayback(ctx context.Context, pr *Request, key fronte
 }
 
 func (s *Server) noteWatchlistUnreleasedAttempt(ctx context.Context, pr *Request, title *frontend.Title, caps frontend.ClientCaps, started time.Time, err error) {
-	if err == nil || frontend.IsPlaybackProbe(ctx) || !s.watchlistAllowedTitle(ctx, pr, title) {
+	if err == nil || frontend.IsPlaybackProbe(ctx) || frontend.PlexDecisionHEAD(ctx) || !s.watchlistAllowedTitle(ctx, pr, title) {
 		return
 	}
 	if observer, ok := s.playback().(frontend.PlaybackAttemptRecorder); ok {
@@ -1790,6 +1793,9 @@ func (s *Server) prepare(ctx context.Context, pr *Request, p *playRequest) (resu
 	if err != nil {
 		return t, nil, frontend.Decision{}, err
 	}
+	if frontend.PlexDecisionHEAD(ctx) {
+		return t, ps, dec, nil
+	}
 	admitted = true
 	s.logClientIdentity(pr, p.caps)
 	if v := ps.Info.Video(); v != nil {
@@ -1869,12 +1875,14 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 	if s.refuseCapability(w, r) {
 		return
 	}
-	if s.handleLiveTVPlayback(w, r) {
+	if s.handleLiveTVPlayback(w, r) || s.handleExtraPlayback(w, r) {
+		if pr := FromContext(ctx); pr != nil && pr.User != nil {
+			s.observeAuthenticatedDevice(pr)
+		}
 		return
 	}
-	if s.handleExtraPlayback(w, r) {
-		return
-	}
+	ctx = frontend.WithPlexDecision(ctx, r.Method == http.MethodHead)
+	r = r.WithContext(ctx)
 	pr := FromContext(ctx)
 	arm, parseErr := s.parsePlayRequest(r)
 	if parseErr == nil {
@@ -1882,6 +1890,7 @@ func (s *Server) handleDecision(w http.ResponseWriter, r *http.Request) {
 		owner := decisionOwner(pr)
 		owner.Generation = arm.sessionID
 		owner.Probe = r.Method == http.MethodHead
+		owner.Negotiating = true
 		s.decisionArms.Arm(owner, arm.key)
 		s.clearAttemptTermination(owner.ID)
 		if isPlayableKey(arm.key) {

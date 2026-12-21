@@ -66,6 +66,7 @@ func (m *Manager) prepareKind(ctx context.Context, user *core.User, in core.Kind
 	exact := in.Exact && prefer != ""
 	deferSupersession := in.DeferSupersession
 	id := identity{userID: user.ID, clientID: caps.ClientID, key: in.Title.Key, surface: m.playbackSurface(string(caps.Protocol)), staticRead: caps.StaticRead, discNavigation: core.DiscNavigation(ctx), automaticVersion: exact && core.AutomaticVersion(ctx)}
+	id.decisionHead = core.PlexDecisionHEAD(ctx)
 	if deferSupersession {
 		id.variant, id.exact = prefer, exact
 	}

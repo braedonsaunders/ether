@@ -229,7 +229,73 @@ func (m *Manager) recordTimelineContext(ctx context.Context, s *session, ev Time
 	if m == nil || m.deps.Timeline == nil || s == nil || !s.timelineEnabled || s.id == "" {
 		return
 	}
+	if s.decisionPending.Load() {
+		s.decisionMu.Lock()
+		if s.decisionPending.Load() {
+			if ev.At.IsZero() {
+				ev.At = m.now()
+			}
+			ev.Context = nil
+			const maxDecisionTimeline = 128
+			if len(s.decisionTimeline) < maxDecisionTimeline {
+				s.decisionTimeline = append(s.decisionTimeline, ev)
+			} else {
+				// Preserve the opening milestones as well as the most recent ones.
+				copy(s.decisionTimeline[maxDecisionTimeline/2:], s.decisionTimeline[maxDecisionTimeline/2+1:])
+				s.decisionTimeline[maxDecisionTimeline-1] = ev
+			}
+			s.decisionMu.Unlock()
+			return
+		}
+		s.decisionMu.Unlock()
+	}
 	m.recordTimelineByID(ctx, s.id, ev)
+}
+
+func (s *session) retainDecisionHistory(publish func()) {
+	s.decisionMu.Lock()
+	if s.decisionPending.Load() {
+		const maxDecisionHistory = 32
+		if len(s.decisionHistory) < maxDecisionHistory {
+			s.decisionHistory = append(s.decisionHistory, publish)
+		}
+		s.decisionMu.Unlock()
+		return
+	}
+	s.decisionMu.Unlock()
+	publish()
+}
+
+// publishDecisionPreparation moves opening milestones into actual play history
+// once the source is used. Use the delivery or failure context for SQL accounting.
+func (m *Manager) publishDecisionPreparation(ctx context.Context, s *session) bool {
+	if !s.decisionPending.Load() {
+		return false
+	}
+	s.decisionMu.Lock()
+	defer s.decisionMu.Unlock()
+	if !s.decisionPending.Load() {
+		return false
+	}
+	for _, ev := range s.decisionTimeline {
+		m.recordTimelineByID(ctx, s.id, ev)
+	}
+	for _, publish := range s.decisionHistory {
+		publish()
+	}
+	s.decisionTimeline, s.decisionHistory = nil, nil
+	s.decisionPending.Store(false)
+	return true
+}
+
+func (m *Manager) activateDecisionSource(ctx context.Context, s *session) {
+	if !s.ident.decisionHead && m.publishDecisionPreparation(ctx, s) {
+		if g := s.current(); g != nil {
+			m.recordPreparedSource(ctx, s, g)
+		}
+		m.reg.pokeContext(ctx)
+		m.emitEventContext(ctx, "start", s, nil)
+	}
 }
 
 func (m *Manager) recordTimelineByID(ctx context.Context, sessionID string, ev TimelineEvent) {

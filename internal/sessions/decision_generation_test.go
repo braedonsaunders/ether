@@ -93,3 +93,32 @@ func TestDecisionArmPublicationLeavesExpiryCleanupToJanitor(t *testing.T) {
 		t.Fatalf("janitor left %d expired rows or failed to refresh peer authorization", n)
 	}
 }
+
+func TestPlexNegotiationOnlyPublishesOnStartOrStop(t *testing.T) {
+	db := store.OpenTest(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	var wg sync.WaitGroup
+	defer func() { cancel(); wg.Wait() }()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	a := NewDecisionArms(ctx, db, time.Now, "a", logger, &wg)
+	b := NewDecisionArms(ctx, db, time.Now, "b", logger, &wg)
+	player := DecisionOwner{ID: "public-player", UserID: 1, ClientID: "tv", SessionID: "player", Generation: "encoder", Negotiating: true}
+	key := core.MovieKey(1)
+	a.Arm(player, key)
+	a.Refresh(time.Now())
+	if !a.Armed(player, key) || b.Armed(player, key) {
+		t.Fatal("undelivered decision should be known only to the serving node")
+	}
+	a.Promote(player, key)
+	if !b.Armed(player, key) {
+		t.Fatal("start did not publish authorization to the peer")
+	}
+
+	key = core.MovieKey(2)
+	a.Arm(player, key)
+	a.Disarm(player, key)
+	a.Promote(player, key)
+	if !b.Stopped(player, key) || b.Armed(player, key) {
+		t.Fatal("stop before start did not publish a tombstone to the peer")
+	}
+}

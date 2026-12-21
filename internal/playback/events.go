@@ -52,6 +52,12 @@ func (m *Manager) emitEvent(kind string, s *session, err error) {
 }
 
 func (m *Manager) emitEventContext(ctx context.Context, kind string, s *session, err error) {
+	if s != nil && s.decisionPending.Load() {
+		if kind != "error" || s.ident.decisionHead {
+			return
+		}
+		m.publishDecisionPreparation(ctx, s)
+	}
 	ev := Event{Kind: kind, At: m.now(), queryStats: store.CarryQueryStats(perftrace.WithOrigin(context.Background(), perftrace.Origin(ctx)), ctx)}
 	if s != nil {
 		ev.Session = s.snapshot(ev.At)
@@ -92,7 +98,7 @@ func (m *Manager) emitEventContext(ctx context.Context, kind string, s *session,
 }
 
 func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, started time.Time, err error) {
-	if started.IsZero() || caps.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) {
+	if started.IsZero() || caps.NoPlaybackTelemetry || core.IsBackgroundAnalysis(ctx) || core.IsPlaybackProbe(ctx) || core.PlexDecisionHEAD(ctx) {
 		return
 	}
 	if title == nil {
@@ -106,6 +112,9 @@ func (m *Manager) noteStreamRefusal(ctx context.Context, user *core.User, key co
 
 // ReportPlaybackFailure publishes a terminal failure that has no source session.
 func (m *Manager) ReportPlaybackFailure(ctx context.Context, user *core.User, key core.RatingKey, title *core.Title, caps core.ClientCaps, err error) {
+	if core.PlexDecisionHEAD(ctx) {
+		return
+	}
 	if m.deps.Events == nil && events.DetailedPlaybackFailure(err) && events.ReportablePlaybackFailure(ctx, caps, err) {
 		now := m.now()
 		m.notePlaybackAttempt(ctx, user, key, title, caps, now, now, err)
@@ -185,7 +194,7 @@ func (m *Manager) publishPlaybackAttempt(ctx context.Context, user *core.User, k
 
 func (f *flight) noteAttempt(ctx context.Context, caps core.ClientCaps, play bool, at time.Time) {
 	f.canceledAt = time.Time{}
-	if play && !caps.NoPlaybackTelemetry && !core.IsBackgroundAnalysis(ctx) && !core.IsPlaybackProbe(ctx) && f.attemptAt.IsZero() {
+	if play && !caps.NoPlaybackTelemetry && !core.IsBackgroundAnalysis(ctx) && !core.IsPlaybackProbe(ctx) && !core.PlexDecisionHEAD(ctx) && f.attemptAt.IsZero() {
 		f.attemptAt = at
 		f.attemptTrace = core.PlaybackRequestTrace(ctx)
 	}

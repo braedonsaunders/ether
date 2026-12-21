@@ -145,7 +145,9 @@ func (m *Manager) reservationCountsForMultiviewLocked(id identity, mvGroup strin
 		add(s.ident, "session/"+sid)
 	}
 	for other := range m.reservations {
-		add(other, pendingID("", other))
+		if !other.decisionHead {
+			add(other, pendingID("", other))
+		}
 	}
 	for k, uid := range units {
 		total++

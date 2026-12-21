@@ -74,6 +74,11 @@ func (s *Server) admitStart(w http.ResponseWriter, r *http.Request) *http.Reques
 		}
 	}
 	if s.decisionArmed(pr, p.key) {
+		if r.Method == http.MethodGet {
+			owner := decisionOwner(pr)
+			owner.Generation = p.sessionID
+			s.decisionArms.Promote(owner, p.key)
+		}
 		if !s.isExpKindKey(p.key) {
 			return r
 		}

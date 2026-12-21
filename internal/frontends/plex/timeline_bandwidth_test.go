@@ -2,9 +2,44 @@ package plex
 
 import (
 	"fmt"
-	"github.com/braedonsaunders/ether/internal/core"
+	"net/http"
 	"testing"
+
+	"github.com/braedonsaunders/ether/internal/core"
 )
+
+func TestDecisionHEADPreservesDeliveryBinding(t *testing.T) {
+	f := newFixture()
+	defer f.srv.Close()
+	f.trans.decision = core.Decision{Kind: core.DecisionRemux, VideoCopy: true, AudioCopy: true, Container: "mkv"}
+	const root = "/video/:/transcode/universal/"
+	query := "?path=/library/metadata/" + fightClub.Key.String() + "&session=encoder-head&hasMDE=1&directPlay=0&protocol=hls"
+	headers := map[string]string{"X-Plex-Session-Identifier": "viewer-head"}
+	head := f.request(t, http.MethodHead, root+"decision"+query, headers)
+	if head.Code != http.StatusOK || head.Body.Len() != 0 {
+		t.Fatalf("HEAD status=%d body=%q", head.Code, head.Body.String())
+	}
+	if _, ok := f.srv.transcodes.get("encoder-head"); ok {
+		t.Fatal("HEAD published a transcode binding")
+	}
+	decision := f.request(t, http.MethodGet, root+"decision"+query, headers)
+	if decision.Code != http.StatusOK {
+		t.Fatalf("GET decision status=%d body=%q", decision.Code, decision.Body.String())
+	}
+	before, ok := f.srv.transcodes.get("encoder-head")
+	if !ok {
+		t.Fatal("GET decision did not bind the chosen source")
+	}
+	head = f.request(t, http.MethodHead, root+"decision"+query, headers)
+	after, ok := f.srv.transcodes.get("encoder-head")
+	if head.Code != http.StatusOK || !ok || after.playID != before.playID {
+		t.Fatal("HEAD replaced the GET decision's source binding")
+	}
+	start := f.request(t, http.MethodGet, root+"start.m3u8"+query, headers)
+	if start.Code != http.StatusOK || start.Body.Len() == 0 {
+		t.Fatalf("start status=%d body=%q", start.Code, start.Body.String())
+	}
+}
 
 func TestTimelineBandwidthDecisionLifecycle(t *testing.T) {
 	f := newFixture()

@@ -393,14 +393,20 @@ func (s *Server) noteAuthenticatedClient(r *http.Request, pr *Request) {
 	if pr.Remote && s.svc().remoteClientSeen != nil {
 		s.svc().remoteClientSeen(pr.RemoteIP.String())
 	}
+	if !strings.HasSuffix(r.URL.Path, "/:/transcode/universal/decision") {
+		s.observeAuthenticatedDevice(pr)
+	}
+	s.recentClients.recordRequest(r, pr, s.now())
+	s.observePlaybackRequestStart(r, pr)
+}
+
+func (s *Server) observeAuthenticatedDevice(pr *Request) {
 	dashboard := s.dashboard()
 	if observer, ok := dashboard.(frontend.DeviceObserver); ok {
 		observer.ObserveDevice(pr.ClientID, pr.DeviceName, pr.Platform)
 	} else {
 		dashboard.SeeDevice(pr.ClientID, pr.DeviceName, pr.Platform)
 	}
-	s.recentClients.recordRequest(r, pr, s.now())
-	s.observePlaybackRequestStart(r, pr)
 }
 
 // withAuthenticatedViewer attaches the authenticated user as the catalogue

@@ -32,6 +32,7 @@ type identity struct {
 	automaticVersion bool
 	replacement      bool // staged Auto source while the current delivery is still open
 	versionHandover  bool // capacity reservation for a switch ready to commit
+	decisionHead     bool // a capability probe cannot supply a viewing reservation
 }
 
 type probeRangeReads struct {
@@ -336,6 +337,11 @@ type session struct {
 	clientLinkQuality     string
 	stallObserved         int // guarded by mu; timeline stalls evaluated against delivery
 	timelineEnabled       bool
+	decisionPending       atomic.Bool
+	decisionMu            sync.Mutex
+	decisionTimeline      []TimelineEvent
+	decisionHistory       []func()
+	decisionClaim         string
 	firstMediaRequestSeen bool
 	timelineStalls        int
 	timelineDecided       bool

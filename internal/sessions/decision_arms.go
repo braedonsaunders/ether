@@ -59,6 +59,7 @@ type decisionArm struct {
 	client, session string
 	items           map[core.RatingKey]bool
 	generations     map[core.RatingKey]string
+	negotiating     map[core.RatingKey]bool
 	at              time.Time
 }
 
@@ -77,21 +78,51 @@ func (s *DecisionArms) Arm(pr DecisionOwner, key core.RatingKey) {
 	if a.items == nil {
 		a.items = make(map[core.RatingKey]bool)
 	}
+	if pr.Probe && pr.Negotiating && a.items[key] {
+		s.mu.Unlock()
+		return
+	}
 	a.user, a.client, a.session = pr.UserID, pr.ClientID, pr.SessionID
+	wasActive := a.items[key]
 	a.items[key] = true
 	if a.generations == nil {
 		a.generations = make(map[core.RatingKey]string)
+	}
+	if a.negotiating == nil {
+		a.negotiating = make(map[core.RatingKey]bool)
+	}
+	if pr.Negotiating && (a.generations[key] != pr.Generation || !wasActive || a.negotiating[key]) {
+		a.negotiating[key] = true
+	} else {
+		delete(a.negotiating, key)
 	}
 	a.generations[key] = pr.Generation
 	a.at = s.now()
 	s.decisionArms[id] = a
 	s.mu.Unlock()
-	if pr.Probe {
+	if pr.Probe || pr.Negotiating {
 		// A HEAD skips immediate arm publication. Refresh shares it with peers.
 		return
 	}
-	s.persistDecisionChange(pr, key, false)
+	s.persistDecisionChange(pr, key, false, false)
 }
+
+// Promote publishes a local decision when an authenticated start uses it.
+func (s *DecisionArms) Promote(pr DecisionOwner, key core.RatingKey) {
+	s.mu.Lock()
+	a := s.decisionArms[pr.ID]
+	pending := a.items[key] && a.negotiating[key] && s.now().Sub(a.at) <= 3*time.Minute &&
+		(pr.Generation == "" || pr.Generation == a.generations[key])
+	if pending {
+		delete(a.negotiating, key)
+		pr.Generation = a.generations[key]
+	}
+	s.mu.Unlock()
+	if pending {
+		s.persistDecisionChange(pr, key, false, false)
+	}
+}
+
 func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	if pr.ID == "" {
 		return false
@@ -99,9 +130,11 @@ func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	id := pr.ID
 	s.mu.Lock()
 	a, ok := s.decisionArms[id]
+	var pending bool
 	if ok && s.now().Sub(a.at) <= 3*time.Minute {
 		active, known := a.items[key]
 		armed := key == 0 || active
+		pending = armed && (key == 0 || a.negotiating[key])
 		if armed {
 			a.at = s.now()
 			s.decisionArms[id] = a
@@ -117,15 +150,18 @@ func (s *DecisionArms) Armed(pr DecisionOwner, key core.RatingKey) bool {
 	}
 	ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
 	defer cancel()
-	query := `SELECT 1 FROM plex_decision_arms WHERE user_id=? AND client_id=? AND session_id=? AND expires>=?`
+	query := ` FROM plex_decision_arms WHERE user_id=? AND client_id=? AND session_id=? AND expires>=?`
 	args := []any{pr.UserID, pr.ClientID, pr.SessionID, s.now().UnixMilli()}
 	if key != 0 {
-		query += ` AND title_key=? AND active=1`
+		query = `SELECT active` + query + ` AND title_key=?`
 		args = append(args, key)
+	} else {
+		query = `SELECT 1` + query
 	}
 	query += ` LIMIT 1`
 	var found int
-	return s.db.QueryRowContext(ctx, query, args...).Scan(&found) == nil
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&found)
+	return err == nil && found == 1 || err == sql.ErrNoRows && pending
 }
 
 // Current distinguishes delivery generations inside the same public player.
@@ -135,6 +171,15 @@ func (s *DecisionArms) Current(pr DecisionOwner, key core.RatingKey) bool {
 	if pr.Generation == "" {
 		return true
 	}
+	s.mu.Lock()
+	a, local := s.decisionArms[pr.ID]
+	local = local && s.now().Sub(a.at) <= 3*time.Minute
+	localGeneration := a.generations[key]
+	negotiating := local && a.negotiating[key]
+	s.mu.Unlock()
+	if negotiating && localGeneration != "" {
+		return localGeneration == pr.Generation
+	}
 	if s.db != nil {
 		ctx, cancel := context.WithTimeout(s.ctx, decisionDBTimeout)
 		defer cancel()
@@ -142,10 +187,7 @@ func (s *DecisionArms) Current(pr DecisionOwner, key core.RatingKey) bool {
 		err := s.db.QueryRowContext(ctx, `SELECT generation FROM plex_decision_arms WHERE user_id=? AND client_id=? AND session_id=? AND title_key=? AND expires>=?`, pr.UserID, pr.ClientID, pr.SessionID, key, s.now().UnixMilli()).Scan(&generation)
 		return err == sql.ErrNoRows || err == nil && (generation == "" || generation == pr.Generation)
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	a, ok := s.decisionArms[pr.ID]
-	return !ok || s.now().Sub(a.at) > 3*time.Minute || a.generations[key] == "" || a.generations[key] == pr.Generation
+	return !local || localGeneration == "" || localGeneration == pr.Generation
 }
 
 // Stopped reports whether this delivery generation of the title was ended by
@@ -180,18 +222,25 @@ func (s *DecisionArms) Disarm(pr DecisionOwner, key core.RatingKey) {
 	}
 	id := pr.ID
 	s.mu.Lock()
+	var pending bool
 	if a, ok := s.decisionArms[id]; ok {
 		if _, seen := a.items[key]; seen && (pr.Generation == "" || a.generations[key] == "" || a.generations[key] == pr.Generation) {
 			a.items[key] = false
+			pending = a.negotiating[key]
+			if pending {
+				pr.Generation = a.generations[key]
+				delete(a.negotiating, key)
+			}
 			s.decisionArms[id] = a
 		}
 	}
 	s.mu.Unlock()
-	s.persistDecisionChange(pr, key, true)
+	s.persistDecisionChange(pr, key, true, pending)
 }
 
 type decisionArmWrite struct {
 	disarm          bool
+	pendingStop     bool
 	user            int64
 	client, session string
 	generation      string
@@ -202,7 +251,7 @@ type decisionArmWrite struct {
 
 // Shared runtimes acknowledge publication before the request returns, so
 // another node can serve the start without relying on this process's memory.
-func (s *DecisionArms) persistDecisionChange(pr DecisionOwner, key core.RatingKey, disarm bool) {
+func (s *DecisionArms) persistDecisionChange(pr DecisionOwner, key core.RatingKey, disarm, pendingStop bool) {
 	if s.db == nil {
 		return
 	}
@@ -211,7 +260,7 @@ func (s *DecisionArms) persistDecisionChange(pr DecisionOwner, key core.RatingKe
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.writeDecisionArms() }()
 	})
-	cmd := decisionArmWrite{disarm: disarm, user: pr.UserID, client: pr.ClientID, session: pr.SessionID, generation: pr.Generation, key: key, expires: s.now().Add(3 * time.Minute).UnixMilli(), done: make(chan struct{})}
+	cmd := decisionArmWrite{disarm: disarm, pendingStop: pendingStop, user: pr.UserID, client: pr.ClientID, session: pr.SessionID, generation: pr.Generation, key: key, expires: s.now().Add(3 * time.Minute).UnixMilli(), done: make(chan struct{})}
 	select {
 	case s.decisionWriter <- cmd:
 	case <-s.ctx.Done():
@@ -243,6 +292,13 @@ func (s *DecisionArms) writeDecisionArms() {
 			tx, err := s.db.BeginTx(ctx, nil)
 			if err == nil {
 				for _, cmd := range batch {
+					if cmd.pendingStop {
+						_, err = tx.ExecContext(ctx, `INSERT INTO plex_decision_arms(user_id,client_id,session_id,title_key,expires,node_id,active,generation) VALUES(?,?,?,?,?,?,0,?) ON CONFLICT(user_id,client_id,session_id,title_key) DO UPDATE SET active=0 WHERE plex_decision_arms.generation=excluded.generation OR plex_decision_arms.generation=''`, cmd.user, cmd.client, cmd.session, cmd.key, cmd.expires, s.node, cmd.generation)
+						if err != nil {
+							break
+						}
+						continue
+					}
 					if cmd.disarm {
 						query := `UPDATE plex_decision_arms SET active=0 WHERE user_id=? AND client_id=? AND session_id=? AND title_key=?`
 						args := []any{cmd.user, cmd.client, cmd.session, cmd.key}
@@ -292,6 +348,9 @@ func (s *DecisionArms) Refresh(now time.Time) {
 			continue
 		}
 		for key, active := range arm.items {
+			if arm.negotiating[key] {
+				continue
+			}
 			rows = append(rows, decisionArmWrite{disarm: !active, user: arm.user, client: arm.client, session: arm.session, generation: arm.generations[key], key: key, expires: arm.at.Add(3 * time.Minute).UnixMilli()})
 		}
 	}

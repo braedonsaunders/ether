@@ -10,6 +10,7 @@ import (
 // recordDeliveredRelease records source changes only after media reaches the
 // client. Resolver picks and encoder input probes do not establish playback.
 func (m *Manager) recordDeliveredRelease(s *session, g *generation) {
+	m.activateDecisionSource(context.Background(), s)
 	history, ok := m.deps.Resolver.(interface {
 		RecordDeliveredRelease(core.RatingKey, string, string, string, core.Release, bool, string)
 	})

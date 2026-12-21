@@ -179,6 +179,88 @@ func TestPlexDecisionPreparationWritesOnlyForNewEnforcedAdmission(t *testing.T) 
 	}
 }
 
+func TestPlexNegotiationDefersPlaybackRecording(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		head       bool
+		limit      int
+		wantWrites int64
+	}{
+		{name: "GET unlimited"},
+		{name: "GET enforced", limit: 1, wantWrites: 1},
+		{name: "HEAD enforced", head: true, limit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := twoNodes(t, func(h *harness, o *Options) {
+				h.cfg.Server.MaxStreams = tc.limit
+				h.cfg.Server.DefaultStreamLimit = tc.limit
+				h.cfg.Usenet.Providers = nil
+				o.SessionHeartbeat = time.Hour
+			})
+			holdDecisionPayload(t, a)
+			release := holdDecisionReconciliation(t, a.m.reg)
+			var timelineMu sync.Mutex
+			var timeline []TimelineEvent
+			a.m.deps.Timeline = func(ev TimelineEvent) {
+				timelineMu.Lock()
+				defer timelineMu.Unlock()
+				timeline = append(timeline, ev)
+			}
+			openingMilestones := func() []TimelineEvent {
+				timelineMu.Lock()
+				defer timelineMu.Unlock()
+				return append([]TimelineEvent(nil), timeline...)
+			}
+			caps := defaultCaps("plex-tv")
+			caps.Protocol = "plex"
+			negotiation := core.WithPlexDecision(core.WithExplicitPlay(t.Context()), tc.head)
+
+			request, trace := store.WithQueryStats(negotiation)
+			prepared, err := a.m.PrepareWithin(request, 0, owner, movieKey, caps, "", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkDecisionSQL(t, trace, tc.wantWrites, tc.wantWrites)
+			repeat, repeatTrace := store.WithQueryStats(negotiation)
+			reused, err := a.m.PrepareWithin(repeat, 0, owner, movieKey, caps, "", false)
+			if err != nil || reused.ID != prepared.ID {
+				t.Fatalf("repeat decision source = %+v, %v", reused, err)
+			}
+			checkDecisionSQL(t, repeatTrace, 0, 0)
+			if events := openingMilestones(); len(events) != 0 {
+				t.Fatalf("decision emitted a persisted timeline: %+v", events)
+			}
+			release()
+			rows := a.m.reg.desired()
+			if tc.wantWrites == 0 && len(rows) != 0 || tc.wantWrites > 0 && (len(rows) != 1 || rows[0].kind != unitPending) {
+				t.Fatalf("negotiation heartbeat contains %v", rows)
+			}
+
+			if tc.head {
+				// A subsequent GET must acquire the real slot, independently
+				// of the HEAD which only checked availability.
+				get, getTrace := store.WithQueryStats(core.WithPlexDecision(core.WithExplicitPlay(t.Context()), false))
+				prepared, err = a.m.PrepareWithin(get, 0, owner, movieKey, caps, "", false)
+				if err != nil || prepared.ID == reused.ID {
+					t.Fatalf("GET after HEAD source = %+v, %v", prepared, err)
+				}
+				checkDecisionSQL(t, getTrace, 1, 1)
+			}
+			if !a.m.MarkSurfaceOpened(prepared.ID) {
+				t.Fatal("open prepared source")
+			}
+			a.m.SetDecision(prepared.ID, core.Decision{Kind: core.DecisionDirectPlay})
+			if events := openingMilestones(); len(events) < 2 || events[0].Kind != "started" || events[len(events)-1].Kind != "decision" {
+				t.Fatalf("delivery did not publish opening milestones: %+v", events)
+			}
+			rows = a.m.reg.desired()
+			if len(rows) != 1 || rows[0].id != prepared.ID || rows[0].kind != unitSession {
+				t.Fatalf("delivery heartbeat contains %v", rows)
+			}
+		})
+	}
+}
+
 type heldDecisionSourceEngine struct {
 	core.Engine
 	open    <-chan struct{}

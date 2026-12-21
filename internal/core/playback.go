@@ -674,6 +674,42 @@ func (s *PlaySession) SourcePosition(client time.Duration) time.Duration {
 
 type playbackProbeKey struct{}
 
+type plexDecisionKey struct{}
+
+// WithPlexDecision marks source negotiation before a Plex client asks for delivery.
+func WithPlexDecision(ctx context.Context, head bool) context.Context {
+	return context.WithValue(ctx, plexDecisionKey{}, head)
+}
+
+func PlexDecision(ctx context.Context) bool {
+	_, ok := ctx.Value(plexDecisionKey{}).(bool)
+	return ok
+}
+
+func PlexDecisionHEAD(ctx context.Context) bool {
+	return ctx.Value(plexDecisionKey{}) == true
+}
+
+type plexDecisionHistoryKey struct{}
+
+// WithPlexDecisionHistory gives a prepared source ownership of its resolver
+// history. The source can publish it when a player actually starts delivery.
+func WithPlexDecisionHistory(ctx context.Context, retain func(func())) context.Context {
+	return context.WithValue(ctx, plexDecisionHistoryKey{}, retain)
+}
+
+// RetainPlexDecisionHistory reports whether persistence belongs to the
+// prepared source. Decision-only lookups without a source have no play history.
+func RetainPlexDecisionHistory(ctx context.Context, publish func()) bool {
+	if !PlexDecision(ctx) {
+		return false
+	}
+	if retain, ok := ctx.Value(plexDecisionHistoryKey{}).(func(func())); ok {
+		retain(publish)
+	}
+	return true
+}
+
 // WithPlaybackProbe identifies a metadata-only request for attempt accounting.
 func WithPlaybackProbe(ctx context.Context) context.Context {
 	return context.WithValue(ctx, playbackProbeKey{}, true)

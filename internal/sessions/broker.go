@@ -1782,6 +1782,17 @@ func (b *Broker) Open(ctx context.Context, req frontend.OpenRequest) (openedSess
 		}
 		return frontend.Session{}, core.ErrNotAvailable
 	}
+	if req.Protocol == "plex" && p.external && core.PlexDecisionHEAD(ctx) {
+		id := p.request.Intent.ClientSessionID
+		unlockID, err := b.gates.Acquire(ctx, "broker/external/"+id)
+		if err != nil {
+			return frontend.Session{}, err
+		}
+		defer unlockID()
+		p.uploadReservation.Release()
+		probe, _, err := b.reusePlexSession(ctx, v, req, p, ps, id)
+		return probe, err
+	}
 	if reused, ok := b.reuseDirectFileSession(v, req, p, ps); ok {
 		// The deferred release drops the plan's own source reference; the
 		// kept session holds its own.

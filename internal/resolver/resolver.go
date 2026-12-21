@@ -1349,6 +1349,9 @@ func (s *Service) resolveRequest(ctx context.Context, req core.ResolveRequest) (
 	if core.HasPlaybackIdentityCheck(ctx) {
 		key += "/playback-identity"
 	}
+	if core.PlexDecision(ctx) {
+		key += "/plex-decision"
+	}
 	if channelAvailabilityCheck(ctx) {
 		key += "/channel-availability"
 	}
@@ -1729,7 +1732,7 @@ func (s *Service) resolvePass(ctx context.Context, req core.ResolveRequest, prof
 		}
 		s.addTrace(retained)
 		// Background searches keep one row per title (search_history.go).
-		s.queueHistory(trace, nil)
+		s.queueResolveHistory(ctx, trace, nil)
 		s.emitResolveOutcome(req, profile, trace, resolved, resolveErr)
 	}()
 
