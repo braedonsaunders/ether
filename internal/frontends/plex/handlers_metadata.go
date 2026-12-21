@@ -1113,9 +1113,15 @@ func (s *Server) sameDayUnavailableFunc(ctx context.Context, pr *Request, items 
 
 // showOnDeck picks the episode to resume or start next.
 func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) (*frontend.Title, map[frontend.RatingKey]frontend.WatchStatus) {
+	eps := s.showOnDeckEpisodes(ctx, pr, show, memo)
+	st := s.stateFor(ctx, pr, eps)
+	return s.selectShowOnDeck(ctx, pr, eps, st), st
+}
+
+func (s *Server) showOnDeckEpisodes(ctx context.Context, pr *Request, show frontend.RatingKey, memo showEpisodes) []frontend.Title {
 	eps, err := s.episodesOfShow(ctx, pr, memo, show)
 	if err != nil {
-		return nil, nil
+		return nil
 	}
 	if len(eps) == 0 && frontend.ColdDetail(ctx, show) {
 		seasons, _ := s.metadataChildren(ctx, pr, show)
@@ -1131,21 +1137,26 @@ func (s *Server) showOnDeck(ctx context.Context, pr *Request, show frontend.Rati
 		}
 	}
 	if len(eps) == 0 {
-		return nil, nil
+		return nil
 	}
 	vis := frontend.Visibility{Policy: s.policy()}
-	eps = vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps)
-	st := s.stateFor(ctx, pr, eps)
+	return vis.Listed(frontend.WithCatalogViewer(ctx, pr.User), eps)
+}
+
+func (s *Server) selectShowOnDeck(ctx context.Context, pr *Request, eps []frontend.Title, st map[frontend.RatingKey]frontend.WatchStatus) *frontend.Title {
+	if len(eps) == 0 {
+		return nil
+	}
 	next := s.exp().ShowOnDeck(eps, st, nil)
 	if next == nil || st[next.Key].CurrentResume() {
-		return next, st
+		return next
 	}
 	if !s.sameDayUnavailableFunc(ctx, pr, []frontend.Title{*next})(next) {
-		return next, st
+		return next
 	}
 	// The next ordered episode is gated. Check its alternatives in one
 	// batch so a series with many held episodes never opens them one by one.
-	return s.exp().ShowOnDeck(eps, st, s.sameDayUnavailableFunc(ctx, pr, eps)), st
+	return s.exp().ShowOnDeck(eps, st, s.sameDayUnavailableFunc(ctx, pr, eps))
 }
 
 const detailWarmWaitBudget = 1500 * time.Millisecond

@@ -3038,31 +3038,42 @@ func (s *Server) applyProjectedListLeafCounts(ctx context.Context, pr *Request, 
 	}
 }
 
-func (s *Server) stateFor(ctx context.Context, pr *Request, ts []frontend.Title) map[frontend.RatingKey]frontend.WatchStatus {
-	if s.state() == nil || pr.User == nil || len(ts) == 0 {
+func (s *Server) stateFor(ctx context.Context, pr *Request, pages ...[]frontend.Title) map[frontend.RatingKey]frontend.WatchStatus {
+	if s.state() == nil || pr.User == nil {
 		return nil
 	}
-	keys := make([]frontend.RatingKey, 0, len(ts))
-	seen := make(map[frontend.RatingKey]bool, len(ts))
-	for i := range ts {
-		if k := ts[i].Key; !seen[k] {
-			seen[k] = true
-			keys = append(keys, k)
+	count := 0
+	for _, titles := range pages {
+		count += len(titles)
+	}
+	if count == 0 {
+		return nil
+	}
+	keys := make([]frontend.RatingKey, 0, count)
+	seen := make(map[frontend.RatingKey]bool, count)
+	for _, titles := range pages {
+		for i := range titles {
+			if k := titles[i].Key; !seen[k] {
+				seen[k] = true
+				keys = append(keys, k)
+			}
 		}
 	}
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
 	var spoken map[frontend.RatingKey]spokenTrackProgress
-	for i := range ts {
-		if book, span, ok := s.spokenPartState(ctx, pr, &ts[i]); ok {
-			if spoken == nil {
-				spoken = make(map[frontend.RatingKey]spokenTrackProgress)
-			}
-			spoken[ts[i].Key] = spokenTrackProgress{book.book.Key, span}
-			if !seen[book.book.Key] {
-				seen[book.book.Key] = true
-				keys = append(keys, book.book.Key)
+	for _, titles := range pages {
+		for i := range titles {
+			if book, span, ok := s.spokenPartState(ctx, pr, &titles[i]); ok {
+				if spoken == nil {
+					spoken = make(map[frontend.RatingKey]spokenTrackProgress)
+				}
+				spoken[titles[i].Key] = spokenTrackProgress{book.book.Key, span}
+				if !seen[book.book.Key] {
+					seen[book.book.Key] = true
+					keys = append(keys, book.book.Key)
+				}
 			}
 		}
 	}
