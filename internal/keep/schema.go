@@ -213,4 +213,28 @@ CREATE INDEX keep_routes_by_item ON keep_routes(item_id,hold_id) WHERE item_id<>
 	store.Register("keep", 8, `
 CREATE INDEX keep_jobs_adopting ON keep_jobs(adopting_hash) WHERE status='running' AND adopting_hash<>'';
 `)
+	// An old route starts at zero. The leader checks its binding before
+	// arming it. NULL routes include copies left behind by Unkeep.
+	store.Register("keep", 9, `
+CREATE TABLE keep_identities(
+ provider_id TEXT PRIMARY KEY,
+ credential_fp TEXT NOT NULL,
+ account_fp TEXT NOT NULL
+);
+ALTER TABLE keep_routes ADD COLUMN next_due INTEGER DEFAULT 0;
+`)
+	store.Register("keep", 10, `
+CREATE INDEX keep_routes_due ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL;
+`)
+	store.Register("keep", 11, `
+CREATE INDEX keep_routes_account ON keep_routes(account_fp,provider_id,hold_id,item_id) WHERE next_due IS NOT NULL;
+`)
+	store.Register("keep", 12, `
+ALTER TABLE keep_routes ADD COLUMN first_miss_at INTEGER;
+ALTER TABLE keep_routes ADD COLUMN gone_at INTEGER;
+CREATE TABLE keep_account_freezes(
+ account_fp TEXT PRIMARY KEY,
+ frozen_at INTEGER NOT NULL
+);
+`)
 }

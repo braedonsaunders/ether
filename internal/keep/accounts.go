@@ -1,0 +1,128 @@
+package keep
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"time"
+
+	"github.com/braedonsaunders/ether/internal/store"
+)
+
+const accountInterval = 6 * time.Hour
+
+// The earliest bound route sets the deadline for the whole account. A
+// later bind cannot move it out. All its routes advance together. This
+// also keeps unbound history out of both the deadline and the read.
+func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=?,updated_at=?
+ WHERE hold_id=? AND (next_due IS NULL OR next_due=0) AND item_id<>'' AND status IN ('present','gone')
+ AND EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)
+ AND EXISTS(SELECT 1 FROM keep_holds WHERE id=? AND protocol='torrent')`, ms(now.Add(accountInterval)), ms(now), id, id, id)
+	return err
+}
+
+const earliestAccountSQL = `SELECT next_due,provider_id,account_fp,hold_id FROM keep_routes
+ WHERE next_due>=0 ORDER BY next_due,provider_id,account_fp,hold_id LIMIT 1`
+
+// NextAccountRead returns the one deadline for the runner to merge.
+// A zero stored millisecond is upgrade work, distinct from no deadline.
+func (s *Store) NextAccountRead(ctx context.Context) (time.Time, string, string, int64, error) {
+	var provider, fp string
+	var at, hold int64
+	err := s.db.QueryRowContext(ctx, earliestAccountSQL).Scan(&at, &provider, &fp, &hold)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, "", "", 0, nil
+	}
+	return time.UnixMilli(at), provider, fp, hold, err
+}
+
+// PrepareAccountReads revisits replaced accounts on leadership or settings
+// change. No application request needs to walk the library.
+func (s *Store) PrepareAccountReads(ctx context.Context) error {
+	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`)
+		return 0, err
+	})
+	return err
+}
+
+// SeedAccountRead arms only bound copies left by an earlier version.
+func (s *Store) SeedAccountRead(ctx context.Context, hold int64) error {
+	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		now, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if err = st.trackHold(ctx, hold, now); err != nil {
+			return 0, err
+		}
+		_, err = st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=NULL WHERE hold_id=? AND next_due=0`, hold)
+		return 0, err
+	})
+	return err
+}
+
+// AccountIdentity returns the last identified user only for the configured
+// credential. Consumers supply the current credential fingerprint.
+func (s *Store) AccountIdentity(ctx context.Context, provider, credential string) (string, error) {
+	var fp string
+	err := s.db.QueryRowContext(ctx, `SELECT account_fp FROM keep_identities WHERE provider_id=? AND credential_fp=?`, provider, credential).Scan(&fp)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return fp, err
+}
+
+// RememberAccount records a resolved user even on a partial listing.
+// Only a different user moves routes off the schedule. Current rejects
+// readings from an entry replaced while the request was in flight.
+func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp string, current func() bool) error {
+	if provider == "" || credential == "" || fp == "" || current == nil || !current() {
+		return ErrStale
+	}
+	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		var old, user string
+		err := st.db.QueryRowContext(ctx, `SELECT credential_fp,account_fp FROM keep_identities WHERE provider_id=?`+store.ForUpdate(store.DialectOf(st.pool)), provider).Scan(&old, &user)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return 0, err
+		}
+		if old == credential && user == fp {
+			return 0, nil
+		}
+		if user != "" && user != fp {
+			now, err := st.DatabaseTime(ctx)
+			if err != nil {
+				return 0, err
+			}
+			if _, err = st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=CASE WHEN account_fp=? THEN CAST(? AS BIGINT) ELSE -1 END
+ WHERE provider_id=? AND account_fp IN (?,?) AND next_due IS NOT NULL`, fp, ms(now.Add(accountInterval)), provider, user, fp); err != nil {
+				return 0, err
+			}
+		}
+		if !current() {
+			return 0, ErrStale
+		}
+		_, err = st.db.ExecContext(ctx, `INSERT INTO keep_identities(provider_id,credential_fp,account_fp) VALUES(?,?,?) ON CONFLICT(provider_id) DO UPDATE SET credential_fp=excluded.credential_fp,account_fp=excluded.account_fp`, provider, credential, fp)
+		return 0, err
+	})
+	return err
+}
+
+// FinishAccountRead moves the deadline even when no evidence was obtained.
+// Only a replaced account sleeps until configuration or leadership changes.
+func (s *Store) FinishAccountRead(ctx context.Context, a ReadStart, retry time.Time, swapped bool) error {
+	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
+		now, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return 0, err
+		}
+		due := max(ms(now.Add(accountInterval)), ms(retry))
+		if swapped {
+			due = -1
+		}
+		_, err = st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=? WHERE account_fp=? AND provider_id=? AND next_due>0`, due, a.fp, a.provider)
+		return 0, err
+	})
+	return err
+}
