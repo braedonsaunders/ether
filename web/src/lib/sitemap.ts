@@ -265,9 +265,11 @@ const PAGES = localized<PageDef[]>(() => [
         keywords: searchTerms(msg("blocked bad release unblock terms groups")),
       },
       {
-        key: "pinned",
-        title: t("Pinned"),
-        keywords: searchTerms(msg("pin release override search interactive manual pick find")),
+        key: "kept",
+        title: t("Kept titles"),
+        keywords: searchTerms(
+          msg("keep kept ready pin release override search interactive manual pick find"),
+        ),
       },
       {
         key: "history",

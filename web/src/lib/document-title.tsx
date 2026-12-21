@@ -7,7 +7,7 @@ import {
   useRef,
   type ReactNode,
 } from "react";
-import { t } from "../i18n";
+import { t, tc } from "../i18n";
 import { pluginLocalId, type PageMeta, type PageSectionMeta } from "./console-descriptors";
 import { BUILTIN, textOf, type Descriptor } from "./extend";
 
@@ -227,7 +227,7 @@ function resolveBuiltinSubparts(
           check: () => t("Who gets what"),
           searching: () => t("Searching"),
           blocklist: () => t("Blocklist"),
-          pinned: () => t("Pinned"),
+          kept: () => tc("kept titles tab", "Kept"),
           history: () => t("History"),
         },
         "profiles",

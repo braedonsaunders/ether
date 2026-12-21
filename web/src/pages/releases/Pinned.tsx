@@ -15,7 +15,7 @@ import { Section } from "../../components/layout";
 import { PagedTable } from "../../components/PagedTable";
 import "../../components/paged-table-toolbar.css";
 import { t } from "../../i18n";
-import { errorMessage } from "../../lib/api";
+import { ApiError, errorMessage } from "../../lib/api";
 import { formatBytes, formatDateTime, relativeTime } from "../../lib/format";
 import { useAsync } from "../../lib/hooks";
 import {
@@ -347,11 +347,13 @@ export function PinnedTab() {
   );
 }
 
-export function PinnedSettings({ hidden }: { hidden: boolean }) {
+export function PinnedSettings() {
   const availability = useAvailabilityDraft();
+  if (availability.error instanceof ApiError && availability.error.status === 403)
+    return <p className="text-sm text-fg">{t("Only the owner can change these settings.")}</p>;
   if (!availability.draft) return null;
   return (
-    <div hidden={hidden}>
+    <div>
       <SettingsSection title={t("Pinned releases")}>
         <PinUpkeepSetting availability={availability.draft} onChange={availability.setDraft} />
       </SettingsSection>

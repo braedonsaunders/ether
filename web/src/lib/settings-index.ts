@@ -5,7 +5,7 @@
  * (its data-more key) that hides the row, so the jump can open it.
  */
 
-import { t } from "../i18n";
+import { t, tc } from "../i18n";
 import { splitGroup } from "./lifted-fields";
 import type { FieldDef, FieldGroup } from "../pages/settings/SchemaForm";
 import * as S from "../pages/settings/schema";
@@ -302,7 +302,7 @@ function builtInIndex(): SettingHit[] {
       ],
       "daily-budgets",
     ),
-    ...rows("/releases/pinned?section=settings", `${releases} › ${t("Pinned")}`, [
+    ...rows("/releases/kept?section=settings", `${releases} › ${tc("kept titles tab", "Kept")}`, [
       ["check-preferred-pins", t("Check preferred pins")],
     ]),
     ...rows("/sources/indexers?section=definitions", t("Site definitions"), [

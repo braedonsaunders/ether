@@ -355,7 +355,7 @@ export function useAvailabilityDraft() {
       }}
     />
   );
-  return { draft, setDraft, saveBar };
+  return { draft, setDraft, saveBar, error: config.error };
 }
 
 /** Sources › Indexers: daily availability budgets, under More options. */

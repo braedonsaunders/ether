@@ -1760,12 +1760,12 @@
           }
         },
         {
-          "key": "pinned",
+          "key": "kept",
           "label": {
-            "source": "Pinned"
+            "source": "Kept titles"
           },
           "keywords": {
-            "source": "pin release override search interactive manual pick find"
+            "source": "keep kept ready pin release override search interactive manual pick find"
           }
         },
         {

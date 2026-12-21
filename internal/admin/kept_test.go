@@ -29,6 +29,8 @@ type keptFixture struct {
 	h                      http.Handler
 	viewer, read, manage   string
 	film, waiting, episode core.RatingKey
+	// names overrides the catalogue stub per key; nil means not stored.
+	names map[core.RatingKey]*core.Title
 }
 
 // newKeptFixture keeps a bound film with a copy on a configured account, an
@@ -86,17 +88,24 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 			}
 			return "HD", nil
 		},
-		Configured: func() map[string]string { return map[string]string{"deb-1": "cred-k1"} },
+		Configured: func() map[string]string { return map[string]string{"deb-1": "cred-k1", "deb-2": "cred-k2"} },
 		Titles: func(_ context.Context, keys []core.RatingKey) ([]core.Title, error) {
 			var out []core.Title
 			for _, k := range keys {
+				if name, ok := f.names[k]; ok {
+					if name != nil {
+						out = append(out, *name)
+					}
+					continue
+				}
 				out = append(out, core.Title{Key: k, Title: "Name " + k.String(), Year: 2021})
 			}
 			return out, nil
 		}}
 	cfg := newStore(t, func(c *config.Config) {
 		c.SetupComplete = true
-		c.Debrid.Providers = []config.DebridProvider{{ID: "deb-1", Kind: config.DebridRealDebrid, Name: "Home", APIKey: "k1", Enabled: true}}
+		c.Debrid.Providers = []config.DebridProvider{{ID: "deb-1", Kind: config.DebridRealDebrid, Name: "Home", APIKey: "k1", Enabled: true},
+			{ID: "deb-2", Kind: config.DebridTorBox, APIKey: "k2", Enabled: true}}
 	})
 	f.h = admin.NewHandler(admin.Deps{Config: cfg, Kept: svc, Admins: roles, IdentityGrants: grants,
 		ResolveOwnerToken: func(_ context.Context, s string) (*core.User, error) {
@@ -110,6 +119,7 @@ func newKeptFixture(t *testing.T, prepare ...func(*sql.DB)) *keptFixture {
 		}
 	}
 	must(f.st.RememberAccount(ctx, "deb-1", "cred-k1", "acct-fp-1", func() bool { return true }))
+	must(f.st.RememberAccount(ctx, "deb-2", "cred-k2", "acct-fp-2", func() bool { return true }))
 	film, err := f.st.Add(ctx, keep.Keep{TitleKey: f.film}, mine)
 	must(err)
 	hold, err := f.st.PutHold(ctx, keep.Hold{ReleaseID: "rel-film", Name: "Film.2021.1080p", Size: 9, Protocol: "torrent", ContentKey: keptHash})
