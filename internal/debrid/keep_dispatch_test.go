@@ -107,8 +107,8 @@ func TestKeepDispatchWindow(t *testing.T) {
 					answer := lifecycleAnswer(a)
 					if i < 4 {
 						want := replayResults[kind][i].answer
-						if kind == "torbox" && state == "terminal" {
-							want = "-" // Play goes on asking for a failed torrent; Keep has its end
+						if state == "terminal" && (kind == "torbox" || kind == "realdebrid" || kind == "offcloud") {
+							want = "-" // Play goes on as before; Keep has its item's end
 						}
 						if answer != want {
 							t.Fatalf("Keep changed the provider answer: got %q want %q", answer, want)

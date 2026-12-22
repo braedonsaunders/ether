@@ -31,6 +31,7 @@ var keepPreSendSentinels = []struct {
 	{"ErrTooLarge", ErrTooLarge, KeepPreSendRefused},
 	{"errAddNameSkipped", errAddNameSkipped, KeepPreSendRefused},
 	{"errKeepMarked", errKeepMarked, KeepPreSendRefused},
+	{"errItemEnded", errItemEnded, KeepPreSendRefused},
 	{"errKeepNoSelection", errKeepNoSelection, KeepPreSendRefused},
 	{"errKeepNotChosen", errKeepNotChosen, KeepPreSendRefused},
 	{"errKeepDead", errKeepDead, KeepPreSendRefused},

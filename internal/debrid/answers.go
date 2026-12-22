@@ -705,7 +705,7 @@ func (p *accountPacer) acquireLocked(ctx context.Context, req AcquireRequest, no
 		}
 	case errors.Is(err, errKeepItemFailed) && req.TorrentID != "" && req.TorrentID == a.torrentID:
 		p.writeAnswer(ctx, key, learnedAnswer{}, now())
-	case keepRefusedHere(ctx, err):
+	case keepTellsPlayNothing(ctx, err):
 		// A Keep refusal is remembered by Keep alone (keep_refusals.go).
 	case errors.Is(err, ErrBlockedFile) && chosen.ID != "":
 		file := fileAnswerKey(req.InfoHash, chosen.Path, chosen.Size, chosen.ID)

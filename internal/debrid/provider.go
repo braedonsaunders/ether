@@ -81,6 +81,10 @@ var (
 	// AllDebrid MAGNET_TOO_LARGE, Debrid-Link torrentTooBig). Another
 	// provider may still serve it, and it is not a provider outage.
 	ErrTooLarge = fmt.Errorf("debrid: torrent exceeds provider size limit: %w", core.ErrNotCached)
+	// errItemEnded is core.ErrNotCached for an item that ended in an error:
+	// it can serve nothing, but the provider did not say whether it has the
+	// torrent cached.
+	errItemEnded error = itemEndedError{}
 	// errProviderZipped is a torrent that the provider only holds collapsed
 	// into a single server-side zip archive instead of its individual files.
 	// Another provider may still hold the unzipped files.
@@ -179,6 +183,11 @@ func pending(torrentID string, err error) error {
 	}
 	return &pendingError{torrentID: torrentID, err: err}
 }
+
+type itemEndedError struct{}
+
+func (itemEndedError) Error() string { return core.ErrNotCached.Error() }
+func (itemEndedError) Unwrap() error { return core.ErrNotCached }
 
 // pendingTorrent is the torrent id a pendingError names, or "".
 func pendingTorrent(err error) string {

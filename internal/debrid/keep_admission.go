@@ -286,6 +286,15 @@ func keepRefusedHere(ctx context.Context, err error) bool {
 	return err != nil && keepSent(ctx) && (keepRefusal(ctx) != nil || keepRefused(err))
 }
 
+// keepTellsPlayNothing reports err as an outcome of the admitted Keep add
+// in ctx that says nothing true for a Play of the torrent: a refusal, which
+// Keep remembers on its own, or an item that ended or was taken off the
+// account as private before the provider showed whether it has the torrent
+// cached.
+func keepTellsPlayNothing(ctx context.Context, err error) bool {
+	return keepRefusedHere(ctx, err) || keepSent(ctx) && (errors.Is(err, errItemEnded) || errors.Is(err, errKeepPrivateSelect))
+}
+
 // keepRefusal reports the provider's refusal of the admitted Keep add in
 // ctx, as the provider answered it; nil when there was none.
 func keepRefusal(ctx context.Context) error {

@@ -163,7 +163,7 @@ func adError(status int, code, msg string) error {
 	case code == "MAGNET_INVALID_URI" || code == "MAGNET_NO_URI" || code == "MAGNET_INVALID_FILE":
 		return fmt.Errorf("alldebrid: %s: %w", msg, core.ErrReleaseRejected)
 	case code == "MAGNET_PROCESSING_FAILED" || code == "MAGNET_CANT_BOOTSTRAP" || code == "MAGNET_TOOK_TOO_LONG":
-		return fmt.Errorf("alldebrid: %s: %w", msg, core.ErrNotCached)
+		return fmt.Errorf("alldebrid: %s: %w", msg, errItemEnded)
 	}
 	if status < 300 {
 		status = http.StatusBadGateway
@@ -669,7 +669,7 @@ func (p *allDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquire
 			var verdict error
 			switch st.StatusCode {
 			case 7, 10, 15: // no download or peers within the provider's window
-				verdict = core.ErrNotCached
+				verdict = errItemEnded
 			case 8:
 				verdict = ErrTooLarge
 			case 11:

@@ -352,7 +352,7 @@ func (p *offcloud) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired
 		if state == "error" || state == "canceled" {
 			logProviderResponse(ctx, p.key, http.StatusOK, state, "cloud download "+state)
 			cleanup(reasonFailedTrial)
-			return nil, keepEnded(ctx, fmt.Errorf("offcloud: cloud download %s: %w", state, core.ErrNotCached))
+			return nil, keepEnded(ctx, fmt.Errorf("offcloud: cloud download %s: %w", state, errItemEnded))
 		}
 		if err := sleep(ctx, p.opts.PollInterval); err != nil {
 			return nil, err

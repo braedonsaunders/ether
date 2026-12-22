@@ -673,6 +673,12 @@ func TestKeepAddMatchesBase(t *testing.T) {
 					}
 					g.Err, e.Err = "", ""
 				}
+				if silent, all := parityTellsNothing(row); silent && g.Request == "add returned" {
+					if learned := g.Answers + g.Torrents + g.Learned + g.Known; all && learned != "" {
+						t.Fatalf("step %d: Play learned %s", i, learned)
+					}
+					g.Answers, g.Torrents, g.Learned, g.Known = e.Answers, e.Torrents, e.Learned, e.Known
+				}
 				if g != e {
 					t.Fatalf("step %d differs from the base:\n got  %+v\n want %+v", i, g, e)
 				}
@@ -761,6 +767,23 @@ func parityCleanupTrace(t *testing.T, row parityRow, base parityTrace, goldens m
 		base.Steps = append(slices.Clone(base.Steps[:i]), kept[len(kept)-1])
 	}
 	return base
+}
+
+// parityTellsNothing reports a conversation after which the base told Play
+// that the torrent is not cached, and a Keep add here does not: its item
+// ended, or the release is private and nobody said whether it is cached. all
+// is false when an earlier state of the item did say something true.
+func parityTellsNothing(row parityRow) (silent, all bool) {
+	if len(row.states) == 0 {
+		return row.private, true
+	}
+	ended := map[string][]string{
+		"realdebrid": {"magnet_error", "error", "virus", "dead"},
+		"alldebrid":  {"7", "10", "15"},
+		"offcloud":   {"error", "canceled"},
+	}[row.kind]
+	last := row.states[len(row.states)-1]
+	return slices.Contains(ended, last), len(row.states) == 1
 }
 
 // parityDeviations are the conversations where a Keep add here leaves out a

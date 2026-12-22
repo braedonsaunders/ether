@@ -2847,7 +2847,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			observe(perr)
 			if errors.Is(perr, core.ErrNotCached) && !errors.Is(perr, core.ErrDownloadLimit) {
 				e.count(func(st *ProviderStats) { st.NotCached++ })
-				s.setKnown(ctx, e.config().ID, hash, "", false)
+				if !keepSent(ctx) { // an unknown cache reads as a miss here
+					s.setKnown(ctx, e.config().ID, hash, "", false)
+				}
 			}
 			return Payload{}, perr
 		}
@@ -3008,7 +3010,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 			return nil, core.ErrBudgetExhausted
 		}
 		var slate *debridgeSlateError
-		if !errors.As(err, &slate) && !keepRefusedHere(ctx, err) {
+		if !errors.As(err, &slate) && !keepTellsPlayNothing(ctx, err) {
 			// A pending item the provider named is taken up before a
 			// private miss hides its id.
 			s.takeUp(e.accountFP(), pendingTorrent(err))
@@ -3091,8 +3093,8 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		return Payload{}, fmt.Errorf("%s: %w", displayName(e.config()), err)
 	}
 	observe(err)
-	if keepRefusedHere(ctx, err) {
-		// Remembered by Keep alone: Play's marks stay as they were.
+	if keepTellsPlayNothing(ctx, err) {
+		// Play's marks stay as they were.
 		return Payload{}, err
 	}
 	if errors.Is(err, ErrAddRefused) {
