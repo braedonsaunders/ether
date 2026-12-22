@@ -68,11 +68,12 @@ type databaseMoveStatus struct {
 // failure at any point leaves SQLite serving with nothing lost and empties
 // the target again.
 type databaseMove struct {
-	mu      sync.Mutex
-	dir     string
-	status  databaseMoveStatus
-	tracker *startup.Tracker
-	log     *slog.Logger
+	mu       sync.Mutex
+	onlineMu sync.Mutex // serializes a serving copy with startup cleanup
+	dir      string
+	status   databaseMoveStatus
+	tracker  *startup.Tracker
+	log      *slog.Logger
 	// front holds clients during the switch.
 	front *frontDoor
 	// switching is the move whose copy is ready: the App stopped for it,
@@ -100,6 +101,10 @@ func (m *databaseMove) snapshot() databaseMoveStatus {
 func (m *databaseMove) record(st databaseMoveStatus) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.recordLocked(st)
+}
+
+func (m *databaseMove) recordLocked(st databaseMoveStatus) error {
 	raw, err := json.Marshal(st)
 	if err != nil {
 		return err
@@ -252,14 +257,23 @@ func (m *databaseMove) savePrevious() error {
 	return m.stage("restart")
 }
 
-// saveTarget keeps an online move's connection for a restart (resume) or
-// for emptying the target after a failure.
-func (m *databaseMove) saveTarget(cfg *config.Store, url string) error {
+// saveOnlineStart publishes the status and encrypted destination together
+// to the startup cleanup job. A restart needs both to resume a move.
+func (m *databaseMove) saveOnlineStart(cfg *config.Store, url string, st databaseMoveStatus) error {
 	sealed, err := cfg.SealField(url, "database-move", "target")
 	if err != nil {
 		return err
 	}
-	return atomicfile.Write(filepath.Join(m.dir, databaseMoveTarget), []byte(sealed), 0600)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := atomicfile.Write(filepath.Join(m.dir, databaseMoveTarget), []byte(sealed), 0600); err != nil {
+		return err
+	}
+	if err := m.recordLocked(st); err != nil {
+		m.dropTarget()
+		return err
+	}
+	return nil
 }
 
 func (m *databaseMove) readTarget(cfg *config.Store) (string, bool, error) {
@@ -299,26 +313,47 @@ func (m *databaseMove) serving(a *App) {
 		m.log.Warn("could not read the earlier database move's connection", "err", err)
 	}
 	a.background.Start(func(ctx context.Context) {
-		if !saved || err != nil {
-			if err := store.RemoveMoveCapture(ctx, a.db); err != nil {
-				m.log.Warn("could not remove an earlier database move's change capture", "err", err)
-			}
-			return
-		}
-		if err := store.AbortOnlineMove(ctx, a.db, url, m.log); err != nil {
-			if ctx.Err() == nil {
-				m.log.Warn("could not empty the earlier database move's PostgreSQL database; Ether tries again at its next start", "err", err)
-			}
-			return
-		}
-		m.dropTarget()
+		m.cleanEarlierMove(ctx, a.db, url, saved && err == nil)
 	})
+}
+
+func (m *databaseMove) cleanEarlierMove(ctx context.Context, db *sql.DB, url string, saved bool) {
+	m.onlineMu.Lock()
+	defer m.onlineMu.Unlock()
+	// The listener opened before this job was queued. A newly accepted move
+	// may already own the journal and the saved destination.
+	if m.snapshot().State == "running" {
+		return
+	}
+	if !saved {
+		if err := store.RemoveMoveCapture(ctx, db); err != nil {
+			m.log.Warn("could not remove an earlier database move's change capture", "err", err)
+		}
+		return
+	}
+	if err := store.AbortOnlineMove(ctx, db, url, m.log); err != nil {
+		if ctx.Err() == nil {
+			m.log.Warn("could not empty the earlier database move's PostgreSQL database; Ether tries again at its next start", "err", err)
+		}
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// A new request can save its destination while we finish the old one.
+	if m.status.State != "running" {
+		m.dropTarget()
+	}
 }
 
 // runOnline copies, replays and verifies in the server's background, then
 // starts the switch. A server that stops meanwhile leaves the move for the
 // next start to resume.
 func (m *databaseMove) runOnline(ctx context.Context, a *App, url string) {
+	m.onlineMu.Lock()
+	defer m.onlineMu.Unlock()
+	if st := m.snapshot(); st.Kind != "move" || st.State != "running" || !onlineStage(st.Stage) || ctx.Err() != nil {
+		return
+	}
 	err := waitForUpgrade(ctx, a.db)
 	var mv *store.OnlineMove
 	waiting := false
@@ -665,14 +700,9 @@ func (a *App) handleDatabaseTransition(kind string) http.HandlerFunc {
 			// serving: no backup first (SQLite stays as it is until the
 			// switch, and is then the copy from before the move) and no
 			// wait for streams.
-			if err := s.move.saveTarget(a.cfg, req.DatabaseURL); err != nil {
-				fail(500, extend.T("Ether could not save the setup request. Check that its data folder is writable and has free space.").Source)
-				return
-			}
 			// FirstRun: chosen in the setup wizard, before setup finished.
 			st := databaseMoveStatus{Kind: kind, State: "running", Stage: "prepare", FirstRun: !a.cfg.Get().SetupComplete}
-			if err := s.move.record(st); err != nil {
-				s.move.dropTarget()
+			if err := s.move.saveOnlineStart(a.cfg, req.DatabaseURL, st); err != nil {
 				fail(500, extend.T("Ether could not save the setup request. Check that its data folder is writable and has free space.").Source)
 				return
 			}

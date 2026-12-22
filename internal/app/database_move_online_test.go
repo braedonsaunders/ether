@@ -26,6 +26,36 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
+func TestStartupMoveCleanupPreservesNewCapture(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `INSERT INTO ether_move_capture(id,script,triggers) VALUES(1,'fixture','fixture');
+		INSERT INTO ether_move_journal(tbl,k) VALUES('audit_log','7');`); err != nil {
+		t.Fatal(err)
+	}
+	move := &databaseMove{dir: dir, log: quietLog(), status: databaseMoveStatus{Kind: "move", State: "running", Stage: "copy"}}
+	// The cleanup was queued before an owner accepted this move, when the
+	// server had no saved destination. The new move now owns the journal.
+	move.cleanEarlierMove(ctx, db, "", false)
+	check := func(want int) {
+		t.Helper()
+		var captured, entries int
+		if err := db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM ether_move_capture),
+			(SELECT COUNT(*) FROM ether_move_journal WHERE tbl='audit_log' AND k='7')`).Scan(&captured, &entries); err != nil || captured != want || entries != want {
+			t.Fatalf("capture=%d journal=%d, want both=%d: %v", captured, entries, want, err)
+		}
+	}
+	check(1)
+	move.status.State = "failed"
+	move.cleanEarlierMove(ctx, db, "", false)
+	check(0)
+}
+
 // These tests run a whole server through Serve, with its real listeners,
 // and move it from SQLite to PostgreSQL while clients keep calling it and
 // every table keeps changing. They need a PostgreSQL server
