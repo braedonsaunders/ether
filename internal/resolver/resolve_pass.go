@@ -186,6 +186,7 @@ var resolvePassStages = [...]func(*resolvePass) passAnswer{
 	(*resolvePass).tryTitleChoice,
 	(*resolvePass).loadShowChoice,
 	(*resolvePass).loadPrepared,
+	(*resolvePass).tryKept,
 	(*resolvePass).tryLibrary,
 	(*resolvePass).prepareSearch,
 	(*resolvePass).tryReadySource,
