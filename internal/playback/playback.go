@@ -2781,10 +2781,11 @@ func (m *Manager) setSurfacePrepared(id string, prepared bool) bool {
 
 // addBuffered reports how far media is ready ahead of the current playhead.
 // HLS sessions publish a decoded buffer; direct sources report downloaded
-// read-ahead bytes.
-func (m *Manager) addBuffered(ps *core.PlaySession) {
+// read-ahead bytes. measured is true when the source looked up what is kept
+// for this session's own playhead, a finished reserve included.
+func (m *Manager) addBuffered(ps *core.PlaySession) (measured bool) {
 	if ps == nil {
-		return
+		return false
 	}
 	if m.deps.HLSLookup != nil {
 		if hls, ok := m.deps.HLSLookup(ps.ID); ok && hls != nil {
@@ -2793,18 +2794,30 @@ func (m *Manager) addBuffered(ps *core.PlaySession) {
 				if b.ReadyUntil > b.Position {
 					ps.BufferedUntil = b.ReadyUntil
 					ps.BufferedBytes = bytesForDuration(ps.Info, b.ReadyUntil-b.Position)
-					return
+					return false
 				}
+			}
+		}
+	}
+	if src, ok := ps.Source.(core.PlayheadBufferSource); ok && ps.ViewOffset != nil {
+		pos := time.Duration(*ps.ViewOffset) * time.Millisecond
+		if from, ok := indexedOffset(ps.Info, pos); ok {
+			if n, ok := src.BufferedFrom(ps.ID, from); ok {
+				ps.BufferedBytes = n
+				if n > 0 {
+					ps.BufferedUntil = max(pos, indexedTime(ps.Info, from+n))
+				}
+				return true
 			}
 		}
 	}
 	src, ok := ps.Source.(core.BufferedSource)
 	if !ok {
-		return
+		return false
 	}
 	ps.BufferedBytes = src.BufferedAhead()
 	if ps.BufferedBytes <= 0 || ps.Info.Size <= 0 || ps.Info.Duration <= 0 {
-		return
+		return false
 	}
 	ahead := time.Duration(float64(ps.BufferedBytes) / float64(ps.Info.Size) * float64(ps.Info.Duration))
 	pos := time.Duration(0)
@@ -2812,6 +2825,7 @@ func (m *Manager) addBuffered(ps *core.PlaySession) {
 		pos = time.Duration(*ps.ViewOffset) * time.Millisecond
 	}
 	ps.BufferedUntil = pos + ahead
+	return false
 }
 
 // addReserved counts a completed source reserve (reserve.go) as read-ahead
@@ -2986,8 +3000,9 @@ func (m *Manager) snapshotSessions(includeReservations bool) []*core.PlaySession
 		if claims[s] > 0 && !core.SessionVisible(ps) {
 			ps.Liveness = core.SessionLivenessStarting
 		}
-		m.addBuffered(ps)
-		m.addReserved(s, ps)
+		if !m.addBuffered(ps) {
+			m.addReserved(s, ps)
+		}
 		out = append(out, ps)
 	}
 	sort.Slice(out, func(i, j int) bool {
