@@ -18,8 +18,8 @@ import (
 //
 // and the rows of one table in ascending key order. Several jobs are locked
 // only through lockIDs (ascending ID), and an update of several jobs then
-// changes only the IDs it locked (byIDs). SQLite serializes writers at
-// BEGIN.
+// changes only the IDs it locked (byIDs). A writer that changes several
+// routes locks them first (lockRoutes). SQLite serializes writers at BEGIN.
 //
 // A complete reading and the confirmation of a loss take the rows of
 // keep_account_reads (lockReadings), then keep_account_freezes, before their
@@ -39,12 +39,52 @@ func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingK
 	return id, err
 }
 
-func (s *Store) lockHolds(ctx context.Context, former, next int64) error {
+func (s *Store) lockHolds(ctx context.Context, ids ...int64) error {
+	if store.DialectOf(s.pool) != store.Postgres || len(ids) == 0 {
+		return nil
+	}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_holds WHERE id IN (`+store.Placeholders(len(ids))+`) ORDER BY id FOR UPDATE`, args...)
+	return err
+}
+
+// lockRoutes locks the routes a statement or several are about to change, in
+// key order: an UPDATE alone takes them in the order it finds them.
+func (s *Store) lockRoutes(ctx context.Context, where string, args ...any) error {
 	if store.DialectOf(s.pool) != store.Postgres {
 		return nil
 	}
-	_, err := s.db.ExecContext(ctx, `SELECT id FROM keep_holds WHERE id IN (?,?) ORDER BY id FOR UPDATE`, former, next)
+	_, err := s.db.ExecContext(ctx, `SELECT 1 FROM keep_routes WHERE `+where+` ORDER BY hold_id,provider_id,account_fp,item_id FOR UPDATE`, args...)
 	return err
+}
+
+// lockHoldRoutes locks the routes of the holds a writer changes, all at once:
+// a rebinding and an unkeep change those of more than one.
+func (s *Store) lockHoldRoutes(ctx context.Context, holds ...int64) error {
+	if len(holds) == 0 {
+		return nil
+	}
+	args := make([]any, len(holds))
+	for i, id := range holds {
+		args[i] = id
+	}
+	return s.lockRoutes(ctx, `hold_id IN (`+store.Placeholders(len(holds))+`)`, args...)
+}
+
+// lockRead locks every route an account's reading may change: those it
+// follows, and all of a hold it records a copy of (trackHold).
+func (s *Store) lockRead(ctx context.Context, account string, tied []Route) error {
+	where, args := `account_fp=? AND next_due>0`, []any{account}
+	for _, r := range tied {
+		args = append(args, r.HoldID)
+	}
+	if len(tied) > 0 {
+		where += ` OR hold_id IN (` + store.Placeholders(len(tied)) + `)`
+	}
+	return s.lockRoutes(ctx, where, args...)
 }
 
 // Serialize creation of the destination key too. A missing destination

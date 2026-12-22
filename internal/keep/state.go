@@ -140,8 +140,8 @@ const (
 	heldNone      held = iota // no route recorded
 	heldPresent               // some route present or cached
 	heldPending               // only downloading
-	heldGone                  // every route lost
-	heldUncovered             // no known selection includes this file
+	heldGone                  // every route lost, or every one that had this file
+	heldUncovered             // no known selection, lost ones included, has this file
 )
 
 var heldNames = [...]string{"none", "present", "pending", "gone", "uncovered"}
@@ -154,25 +154,26 @@ func routesHeld(routes []FileRoute) held {
 	if len(routes) == 0 {
 		return heldNone
 	}
-	result := heldGone
+	left, lost, pending := false, false, false
 	for _, r := range routes {
-		if r.Status == RouteGone {
-			continue
-		}
-		if result == heldGone {
-			result = heldUncovered
-		}
-		if !r.Covers {
-			continue
-		}
-		switch r.Status {
-		case RoutePresent, RouteCached:
+		left = left || r.Status != RouteGone
+		switch {
+		case !r.Covers:
+		case r.Status == RoutePresent, r.Status == RouteCached:
 			return heldPresent
-		case RoutePending:
-			result = heldPending
+		case r.Status == RoutePending:
+			pending = true
+		case r.Status == RouteGone:
+			lost = true
 		}
 	}
-	return result
+	switch {
+	case pending:
+		return heldPending
+	case left && !lost:
+		return heldUncovered
+	}
+	return heldGone
 }
 
 // view is Input with the routes taken together: the whole of what the

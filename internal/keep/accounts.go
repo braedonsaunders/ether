@@ -17,6 +17,8 @@ const accountInterval = 6 * time.Hour
 // The earliest bound route sets the deadline for the whole account. A
 // later bind cannot move it out. All its routes advance together. This
 // also keeps unbound history out of both the deadline and the read.
+// The caller has locked the hold's routes (lockHoldRoutes), except
+// SettleDispatch: it holds the leader row by then, too late for more routes.
 func (s *Store) trackHold(ctx context.Context, id int64, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=?,updated_at=?
  WHERE hold_id=? AND (next_due IS NULL OR next_due=0) AND item_id<>'' AND status IN ('present','gone')
@@ -88,6 +90,9 @@ func (s *Store) PrepareAccountReads(ctx context.Context, configured map[string]s
 		if err := st.refreshJobs(ctx, ids); err != nil {
 			return 0, err
 		}
+		if err := st.lockRoutes(ctx, `next_due=-1`); err != nil {
+			return 0, err
+		}
 		_, err := st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=0 WHERE next_due=-1`)
 		return 0, err
 	})
@@ -99,6 +104,9 @@ func (s *Store) SeedAccountRead(ctx context.Context, hold int64) error {
 	_, err := s.fenced(ctx, func(st *Store) (int64, error) {
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
+			return 0, err
+		}
+		if err = st.lockHoldRoutes(ctx, hold); err != nil {
 			return 0, err
 		}
 		if err = st.trackHold(ctx, hold, now); err != nil {
@@ -200,6 +208,9 @@ func (s *Store) RememberAccount(ctx context.Context, provider, credential, fp st
 			if err != nil {
 				return 0, err
 			}
+			if err = st.lockRoutes(ctx, `provider_id=? AND account_fp IN (?,?) AND next_due IS NOT NULL`, provider, user, fp); err != nil {
+				return 0, err
+			}
 			if _, err = st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=CASE WHEN account_fp=? THEN CAST(? AS BIGINT) ELSE -1 END
  WHERE provider_id=? AND account_fp IN (?,?) AND next_due IS NOT NULL`, fp, ms(now.Add(accountInterval)), provider, user, fp); err != nil {
 				return 0, err
@@ -228,6 +239,9 @@ func (s *Store) FinishAccountRead(ctx context.Context, a ReadStart, retry time.T
 		due := max(ms(now.Add(accountInterval)), ms(retry))
 		if swapped {
 			due = -1
+		}
+		if err = st.lockRoutes(ctx, `account_fp=? AND provider_id=? AND next_due>0`, a.fp, a.provider); err != nil {
+			return 0, err
 		}
 		_, err = st.db.ExecContext(ctx, `UPDATE keep_routes SET next_due=? WHERE account_fp=? AND provider_id=? AND next_due>0`, due, a.fp, a.provider)
 		return 0, err

@@ -168,6 +168,9 @@ VALUES(?,'usenet',?,?,?,?,?,?) ON CONFLICT(protocol,content_key) DO UPDATE SET
 		if err != nil {
 			return err
 		}
+		if err = st.lockHoldRoutes(ctx, id, out.ID); err != nil {
+			return err
+		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO keep_routes(hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at)
 SELECT ?,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at FROM keep_routes WHERE hold_id=?
 ON CONFLICT(hold_id,provider_id,account_fp,item_id) DO UPDATE SET
@@ -242,6 +245,9 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 			}
 		}
 		h, err = st.publishLocked(ctx, former, h, r, nil, func(h Hold) error {
+			if err := st.lockHoldRoutes(ctx, former, h.ID); err != nil {
+				return err
+			}
 			if job.ID != 0 && r.Origin == OriginAdded {
 				return recordAdd(ctx, tx, job, h, at)
 			}
@@ -343,6 +349,9 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 		if err = st.lockHolds(ctx, former, b.HoldID); err != nil {
 			return err
 		}
+		if err = st.lockHoldRoutes(ctx, former, b.HoldID); err != nil {
+			return err
+		}
 		if err := st.bindLocked(ctx, k, b, former, parked); err != nil {
 			return err
 		}
@@ -404,6 +413,8 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 	return nil
 }
 
+// removeUnused drops a hold nothing is bound to any more, or takes its routes
+// off the schedule. Its routes are locked as for trackHold.
 func removeUnused(ctx context.Context, q querier, id int64) error {
 	if _, err := q.ExecContext(ctx, `UPDATE keep_routes SET next_due=NULL WHERE hold_id=? AND next_due IS NOT NULL AND NOT EXISTS(SELECT 1 FROM keep_bindings WHERE hold_id=?)`, id, id); err != nil {
 		return err
@@ -442,7 +453,10 @@ func (s *Store) Unbind(ctx context.Context, b Binding) error {
 		if err != nil {
 			return err
 		}
-		if err = st.lockHolds(ctx, former, 0); err != nil {
+		if err = st.lockHolds(ctx, former); err != nil {
+			return err
+		}
+		if err = st.lockHoldRoutes(ctx, former); err != nil {
 			return err
 		}
 		if err := st.replaceChoice(ctx, Binding{KeepID: k.ID, TitleKey: b.TitleKey, Revision: b.Revision}, former, parked); err != nil {

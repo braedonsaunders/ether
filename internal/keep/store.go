@@ -758,6 +758,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		if err := s.WithTx(tx).recordStopped(ctx, id, r, true); err != nil {
 			return err
 		}
+		if err := s.WithTx(tx).lockHoldRoutes(ctx, ids...); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM keep_titles WHERE id=?`, id); err != nil {
 			return err
 		}

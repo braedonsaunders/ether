@@ -7,9 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
+	"reflect"
+	"slices"
 	"strings"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -20,7 +24,16 @@ func sighting(status RouteStatus) bool {
 // PutRoute records positive evidence, including from presence-only lists.
 // Only a complete account read can advance the generation or count a miss.
 func (s *Store) PutRoute(ctx context.Context, r Route) error {
-	return s.putRoute(ctx, r, nil)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		if err := st.lockHolds(ctx, r.HoldID); err != nil {
+			return err
+		}
+		if err := st.lockHoldRoutes(ctx, r.HoldID); err != nil {
+			return err
+		}
+		return st.putRoute(ctx, r, nil)
+	})
 }
 
 // Only a settlement that proved creation supplies a claim. A later sighting
@@ -102,9 +115,51 @@ type Listing struct {
 	CanMiss   bool            // the walk itself proves absence
 	// CheckMissing verifies a missing item on a presence-only account.
 	// Only RouteGone proves absence. An empty answer is inconclusive.
-	CheckMissing  func(id, hash string) RouteStatus
+	CheckMissing func(id, hash string) RouteStatus
+	// CopyFacts asks a finished item of a kept hash, once a recorded one is
+	// missing, for the files bound to it, in their order. Nil: it could not
+	// be read whole, or a removal of it has begun.
+	CopyFacts     func(id, hash string, bound []BoundFile) []CopyFact
 	StillComplete func() bool // exact requests can reveal a partial HTTP reading
 	Current       func() bool
+
+	copies map[string][]CopyFact // what CopyFacts answered; nil before it ran
+	// asked is the files bound to each hold before its copies were read.
+	asked map[int64][]boundFile
+}
+
+// CopyFact is what one listed copy says about one bound file.
+type CopyFact uint8
+
+const (
+	CopyUnknown CopyFact = iota // its whole answer leaves it open
+	CopyHas                     // it has exactly this file
+	CopyLacks
+)
+
+// BoundFile is a file a title is bound to: its path within the release and
+// its size.
+type BoundFile struct {
+	Path string
+	Size int64
+}
+
+// boundFile is the file one title is bound to on a hold.
+type boundFile struct {
+	keep, revision int64
+	title          core.RatingKey
+	BoundFile
+}
+
+// named reports a binding with an exact file. One without has a file that no
+// copy has.
+func (f boundFile) named() bool { return f.Path != "" && f.Size > 0 }
+
+// holdCopies is what a reading needs of a hold to judge its copies.
+type holdCopies struct {
+	files    []boundFile
+	recorded map[string][]Route // its tracked routes on the account, by item
+	adding   bool               // an add of it by Keep is open on the account
 }
 
 type ListedCopy struct {
@@ -137,13 +192,178 @@ type readRoute struct {
 type readChanges struct {
 	seen, reset, first, second []readRoute
 	unchecked                  []readRoute
+	unread                     []readRoute // copies to read: only id, hash and hold
+	tied                       []Route     // copies to record
 	outage, unresolved         bool
+
+	// The holds whose copies were read, as they were judged, and as they
+	// are once locked.
+	judged map[int64]holdCopies
+	again  func() (map[int64]holdCopies, error)
+}
+
+// doubt is a hold with a recorded copy missing from a reading that can miss,
+// and no other listed copy that has every title's file on its own: only then
+// do the files of the listed copies matter.
+type doubt struct {
+	hold     int64
+	hash     string
+	gone     bool     // a missing copy is proven gone
+	finished []string // the listed finished items of the hash
+	other    bool     // it lists one that is not finished as well
+}
+
+func (a ReadStart) doubts(routes []readRoute, l Listing, exact map[string]string) []*doubt {
+	if !l.CanMiss {
+		return nil
+	}
+	whole, by := map[int64]bool{}, map[int64]*doubt{}
+	for _, r := range routes {
+		whole[r.hold] = whole[r.hold] || r.covers && r.listed(l)
+	}
+	hashes := map[string][]*doubt{}
+	var out []*doubt
+	for _, r := range routes {
+		if _, found := l.Items[r.id]; found || whole[r.hold] || r.updated >= ms(a.at) {
+			continue
+		}
+		d := by[r.hold]
+		if d == nil {
+			d = &doubt{hold: r.hold, hash: r.hash}
+			by[r.hold], out, hashes[r.hash] = d, append(out, d), append(hashes[r.hash], d)
+		}
+		d.gone = d.gone || r.status == RouteGone || r.proven(exact)
+	}
+	for _, id := range slices.Sorted(maps.Keys(l.Items)) {
+		for _, d := range hashes[l.Items[id].Hash] {
+			if l.Items[id].Status == RoutePresent {
+				d.finished = append(d.finished, id)
+			} else {
+				d.other = true
+			}
+		}
+	}
+	return out
+}
+
+// proven reports that nothing more is asked about a missing item: the
+// listing proves absence, or the exact lookup did.
+func (r readRoute) proven(exact map[string]string) bool {
+	return exact == nil || r.hash != "" && exact[r.id] == r.hash
+}
+
+// verdict is what the listed copies of a hold in doubt say together.
+type verdict uint8
+
+const (
+	copyLost   verdict = iota // a title has its file on none of them
+	copyHeld                  // each title has its file on one of them
+	copyOpen                  // a later reading can settle it
+	copyUnsaid                // no reading will: they are read whole and leave it open
+)
+
+// judge takes the copies of a hold together, title by title. A copy that has
+// the exact file proves its title, whatever the others say. A title is lost
+// only when each copy says it lacks the file. A miss counts for the whole
+// recorded copy, so one title in question holds it back. Copies to read go to
+// c.unread, proven ones to c.tied.
+func (a ReadStart) judge(c *readChanges, d *doubt, h holdCopies, l Listing, now time.Time) verdict {
+	has, unsaid := make([]bool, len(h.files)), make([]bool, len(h.files))
+	wanted, open := false, false
+	for i, f := range h.files {
+		if !f.named() {
+			continue
+		}
+		for _, id := range d.finished {
+			has[i] = has[i] || slices.ContainsFunc(h.recorded[id], func(r Route) bool { return r.Selection.Covers(f.Path) })
+		}
+		wanted = wanted || !has[i]
+	}
+	for _, id := range d.finished {
+		if !wanted || l.CopyFacts == nil {
+			continue
+		}
+		// A recorded copy is asked as well: its selection cannot tell a file
+		// it lacks from one that its answer left open.
+		recorded := h.recorded[id]
+		if h.adding && len(recorded) == 0 {
+			open = true // it may be that add's: its settlement records it
+			continue
+		}
+		if l.copies == nil {
+			c.unread = append(c.unread, readRoute{id: id, hash: d.hash, hold: d.hold})
+			continue
+		}
+		facts := l.copies[id]
+		if facts == nil || !slices.Equal(h.files, l.asked[d.hold]) {
+			// Not read, or the bindings are not the ones it was read under.
+			// A removal cannot begin while the torrent is bound, so the check
+			// made with the read stands as long as these are unchanged.
+			// Asking again here would need the claims database inside this
+			// write, which can block.
+			open = true
+			continue
+		}
+		var paths []string
+		for i, f := range h.files {
+			switch {
+			case !f.named():
+			case facts[i] == CopyHas:
+				if has[i] = true; !slices.Contains(paths, f.Path) {
+					paths = append(paths, f.Path)
+				}
+			case facts[i] == CopyUnknown:
+				unsaid[i] = true
+			}
+		}
+		c.tied = append(c.tied, a.ties(d.hold, id, recorded, paths, now)...)
+	}
+	lost, quiet := false, false
+	for i := range h.files {
+		lost, quiet = lost || !has[i], quiet || !has[i] && unsaid[i]
+	}
+	switch {
+	case len(h.files) > 0 && !lost:
+		return copyHeld
+	case open:
+		return copyOpen
+	case quiet:
+		return copyUnsaid
+	}
+	return copyLost
+}
+
+// ties is the routes to write for an item proven to have the files at paths:
+// a new one with just these, or its recorded ones with those they miss.
+func (a ReadStart) ties(hold int64, id string, recorded []Route, paths []string, now time.Time) []Route {
+	if len(paths) == 0 {
+		return nil
+	}
+	if len(recorded) == 0 {
+		return []Route{{HoldID: hold, ProviderID: a.provider, AccountFP: a.fp, ItemID: id, Selection: Selection{Paths: paths}, Origin: OriginMatched, Status: RoutePresent, SeenAt: now}}
+	}
+	var out []Route
+	for _, r := range recorded {
+		more := slices.DeleteFunc(slices.Clone(paths), r.Selection.Covers)
+		if len(more) > 0 {
+			r.Selection.Paths = append(slices.Clone(r.Selection.Paths), more...)
+			r.Status, r.SeenAt = RoutePresent, now
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// listed reports that the reading shows the recorded copy finished.
+func (r readRoute) listed(l Listing) bool {
+	item := l.Items[r.id]
+	return item.Hash == r.hash && item.Status == RoutePresent
 }
 
 // Count each hold once across all aliases. Missing holds include first
 // negatives now and losses in the preceding day. Older losses fall out
 // of both sets until the copy is seen again.
-func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string) readChanges {
+func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact map[string]string, doubts []*doubt, holds map[int64]holdCopies) readChanges {
 	var c readChanges
 	held, missing := map[int64]bool{}, map[int64]bool{}
 	covered, listed := map[int64]bool{}, map[string]bool{}
@@ -151,9 +371,19 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 		listed[item.Hash] = true
 	}
 	for _, r := range routes {
-		item := l.Items[r.id]
-		if item.Hash == r.hash && item.Status == RoutePresent {
+		if r.listed(l) {
 			covered[r.hold] = covered[r.hold] || r.covers
+		}
+	}
+	unproven, verdicts := map[int64]bool{}, map[int64]verdict{}
+	for _, d := range doubts {
+		_, known := covered[d.hold]
+		unproven[d.hold] = !known && (d.other || l.CopyFacts == nil && len(d.finished) > 0)
+		if h, ok := holds[d.hold]; ok {
+			verdicts[d.hold] = a.judge(&c, d, h, l, now)
+			if known || verdicts[d.hold] == copyHeld {
+				covered[d.hold] = verdicts[d.hold] == copyHeld
+			}
 		}
 	}
 	for _, r := range routes {
@@ -177,12 +407,19 @@ func (a ReadStart) changes(routes []readRoute, l Listing, now time.Time, exact m
 			continue
 		case r.status == RouteGone:
 			continue
-		case found || l.Uncertain[r.hash] || listed[r.hash] && !known:
+		case found || l.Uncertain[r.hash] || unproven[r.hold] || !l.CanMiss && listed[r.hash] && !known:
 			if r.first.Valid {
 				c.reset = append(c.reset, r)
 			}
-		case exact != nil && (r.hash == "" || exact[r.id] != r.hash):
+		case !r.proven(exact):
 			c.unchecked = append(c.unchecked, r)
+		case verdicts[r.hold] == copyOpen:
+			// The first miss stands and none is added: a later reading decides.
+		case verdicts[r.hold] == copyUnsaid:
+			// Nor here, and no later reading decides. A finished copy is
+			// listed, so the hold neither weighs in an outage nor keeps a
+			// freeze open.
+			continue
 		case l.CanMiss:
 			missing[r.hold] = true
 			if !r.first.Valid {
@@ -238,7 +475,7 @@ func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]read
 		// sightings. These are bounded by the listing itself, one
 		// route per (provider, account, hash, item).
 		if len(routes) >= 16000 {
-			l.CanMiss, l.CheckMissing = false, nil
+			l.CanMiss, l.CheckMissing, l.CopyFacts = false, nil, nil
 			item := l.Items[r.id]
 			if r.provider != a.provider || item.Hash != r.hash || item.Status != RoutePresent {
 				continue
@@ -249,10 +486,145 @@ func (s *Store) readRoutes(ctx context.Context, a ReadStart, l *Listing) ([]read
 	return routes, rows.Err()
 }
 
+// boundFiles is the files bound to a hold, in key order.
+func (s *Store) boundFiles(ctx context.Context, hold int64) ([]boundFile, error) {
+	var out []boundFile
+	err := s.each(ctx, `SELECT keep_id,title_key,revision,file_path,file_size FROM keep_bindings WHERE hold_id=? ORDER BY keep_id,title_key`, func(rows *sql.Rows) error {
+		var f boundFile
+		err := rows.Scan(&f.keep, &f.title, &f.revision, &f.Path, &f.Size)
+		out = append(out, f)
+		return err
+	}, hold)
+	return out, err
+}
+
+// holdCopies reads what changes needs of the holds in doubt whose missing
+// copy is proven gone and that have a finished one listed.
+func (s *Store) holdCopies(ctx context.Context, a ReadStart, routes []readRoute, doubts []*doubt) (map[int64]holdCopies, error) {
+	out := map[int64]holdCopies{}
+	for _, d := range doubts {
+		if d.gone && len(d.finished) > 0 {
+			out[d.hold] = holdCopies{recorded: map[string][]Route{}}
+		}
+	}
+	type key struct {
+		provider, id string
+	}
+	tracked := map[int64]map[key]bool{}
+	for _, r := range routes {
+		if _, ok := out[r.hold]; ok {
+			if tracked[r.hold] == nil {
+				tracked[r.hold] = map[key]bool{}
+			}
+			tracked[r.hold][key{r.provider, r.id}] = true
+		}
+	}
+	for id, h := range out {
+		var err error
+		if h.files, err = s.boundFiles(ctx, id); err != nil {
+			return nil, err
+		}
+		recorded, err := s.AllRoutes(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		for _, r := range recorded {
+			if r.AccountFP == a.fp && tracked[id][key{r.ProviderID, r.ItemID}] {
+				h.recorded[r.ItemID] = append(h.recorded[r.ItemID], r)
+			}
+		}
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM keep_dispatches d JOIN keep_holds h ON h.content_key=d.content_key WHERE h.id=? AND d.account_fp=?)`, id, a.fp).Scan(&h.adding); err != nil {
+			return nil, err
+		}
+		out[id] = h
+	}
+	return out, nil
+}
+
 // Match the reconciliation pass's per-account lookup budget. Each ID
 // gets at most one check across aliases. Conflicts and excess IDs stay
 // unresolved. No cursor or transaction is held during these requests.
 const maxMissingChecks = 16
+
+// Advance one budget through the distinct IDs per completed reading.
+// The account generation survives a restart or leadership change. A list
+// within the budget starts elsewhere each time too: on a slow account only
+// its first ones are answered in time.
+func budgeted(ids []string, generation int64) []string {
+	if len(ids) == 0 {
+		return nil
+	}
+	step := 1
+	if len(ids) > maxMissingChecks {
+		step = maxMissingChecks
+	}
+	start := int(generation%int64(len(ids))) * step
+	out := make([]string, min(len(ids), maxMissingChecks))
+	for i := range out {
+		out[i] = ids[(start+i)%len(ids)]
+	}
+	return out
+}
+
+// budgetedHolds is budgeted for copies: all of a hold's or none, since only
+// together do they say that a title is lost. Each hold comes first in turn.
+// One with more copies than a budget is not read.
+func budgetedHolds(unread []readRoute, generation int64) []readRoute {
+	var holds [][]readRoute
+	for _, r := range unread {
+		if n := len(holds); n > 0 && holds[n-1][0].hold == r.hold {
+			holds[n-1] = append(holds[n-1], r)
+		} else {
+			holds = append(holds, []readRoute{r})
+		}
+	}
+	var out []readRoute
+	for i := range holds {
+		h := holds[(int(generation%int64(len(holds)))+i)%len(holds)]
+		if len(out)+len(h) <= maxMissingChecks {
+			out = append(out, h...)
+		}
+	}
+	return out
+}
+
+// readCopies asks listed copies for the files bound to their hold, one
+// budget per reading. The bound hold and its recorded route are the durable
+// reference Keep commits before it reads the removals: they protect the hash,
+// so every item of it, from a removal that begins later, and CopyFacts
+// refuses one that has begun. The bindings read here must still be the hold's
+// when the copy is recorded (judge): the reference has then stood all along,
+// because a binding made or changed since has another keep or revision.
+func (s *Store) readCopies(ctx context.Context, l *Listing, generation int64, unread []readRoute) error {
+	l.copies, l.asked = map[string][]CopyFact{}, map[int64][]boundFile{}
+	for _, r := range budgetedHolds(unread, generation) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !l.Current() {
+			return ErrStale
+		}
+		files, done := l.asked[r.hold]
+		if !done {
+			var err error
+			if files, err = s.boundFiles(ctx, r.hold); err != nil {
+				return err
+			}
+			l.asked[r.hold] = files
+		}
+		if len(files) == 0 {
+			continue // nothing is bound to it any more
+		}
+		bound := make([]BoundFile, len(files))
+		for i, f := range files {
+			bound[i] = f.BoundFile
+		}
+		if facts := l.CopyFacts(r.id, r.hash, bound); len(facts) == len(files) {
+			l.copies[r.id] = facts
+		}
+	}
+	return nil
+}
 
 func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []readRoute, gone map[string]string) error {
 	hashes := map[string]string{}
@@ -267,14 +639,7 @@ func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []r
 			ids = append(ids, r.id)
 		}
 	}
-	// Advance one budget through the distinct IDs per completed reading.
-	// The account generation survives a restart or leadership change.
-	start := 0
-	if len(ids) > maxMissingChecks {
-		start = int(generation%int64(len(ids))) * maxMissingChecks
-	}
-	for i := range min(len(ids), maxMissingChecks) {
-		id := ids[(start+i)%len(ids)]
+	for _, id := range budgeted(ids, generation) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -304,7 +669,7 @@ func (l *Listing) checkMissing(ctx context.Context, generation int64, routes []r
 // RecordSightings applies positive listings from other work. They can
 // never supply a negative, regardless of walk coverage.
 func (s *Store) RecordSightings(ctx context.Context, provider, fp string, at time.Time, l Listing) error {
-	l.CanMiss, l.CheckMissing = false, nil
+	l.CanMiss, l.CheckMissing, l.CopyFacts = false, nil, nil
 	return s.CompleteRead(ctx, ReadStart{provider: provider, fp: fp, at: at}, l)
 }
 
@@ -325,7 +690,7 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		l.CanMiss = true
 	}
 	var notice bool
-	var plan []readRoute
+	var unread, plan []readRoute
 	apply := func(st *Store) (int64, error) {
 		now, err := st.DatabaseTime(ctx)
 		if err != nil {
@@ -335,12 +700,27 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		if err != nil {
 			return 0, err
 		}
-		c := a.changes(routes, l, now, exact)
+		doubts := a.doubts(routes, l, exact)
+		holds, err := st.holdCopies(ctx, a, routes, doubts)
+		if err != nil {
+			return 0, err
+		}
+		c := a.changes(routes, l, now, exact, doubts, holds)
 		// A healthy reading finishes in this transaction. Only a walk
 		// that needs provider I/O must recheck the routes in a new one.
+		// The missing items come first: only for one that is gone are
+		// the files of other copies read.
 		if l.CheckMissing != nil && len(c.unchecked) > 0 {
 			plan = c.unchecked
 			return 0, nil
+		}
+		if len(c.unread) > 0 {
+			unread = c.unread
+			return 0, nil
+		}
+		if l.copies != nil {
+			c.judged = holds
+			c.again = func() (map[int64]holdCopies, error) { return st.holdCopies(ctx, a, routes, doubts) }
 		}
 		if l.CanMiss {
 			if _, err = st.db.ExecContext(ctx, `INSERT INTO keep_account_reads(provider_id,account_fp,updated_at) VALUES(?,?,?) ON CONFLICT DO NOTHING`, a.provider, a.fp, ms(now)); err != nil {
@@ -364,6 +744,12 @@ func (s *Store) CompleteRead(ctx context.Context, a ReadStart, l Listing) error 
 		l.CheckMissing = nil
 		if l.StillComplete != nil && !l.StillComplete() {
 			l.CanMiss = false
+		}
+		_, err = s.fenced(ctx, apply)
+	}
+	if err == nil && len(unread) != 0 {
+		if err = s.readCopies(ctx, &l, a.generation, unread); err != nil {
+			return err
 		}
 		_, err = s.fenced(ctx, apply)
 	}
@@ -467,15 +853,50 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		keys = append(keys, EvidenceHold(r.hold))
 		holds[r.hold] = r.provider
 	}
-	if len(keys) > 0 {
-		if err := s.noteCopies(ctx, holds); err != nil {
-			return false, err
+	for _, r := range c.tied {
+		holds[r.HoldID] = r.ProviderID
+	}
+	// Every hold is locked, and what its titles have is noted, before the
+	// first write to a route (locks.go).
+	lock := slices.Collect(maps.Keys(holds))
+	for id := range c.judged {
+		if _, ok := holds[id]; !ok {
+			lock = append(lock, id)
 		}
+	}
+	if err := s.lockHolds(ctx, lock...); err != nil {
+		return false, err
+	}
+	if len(c.judged) > 0 {
+		// Their bindings now stay as they are until the commit. The verdicts
+		// stand only if that is how they were judged.
+		if now, err := c.again(); err != nil {
+			return false, err
+		} else if !reflect.DeepEqual(now, c.judged) {
+			return false, ErrStale
+		}
+	}
+	if err := s.noteCopies(ctx, holds); err != nil {
+		return false, err
+	}
+	if len(keys) > 0 {
 		if err := s.evidence(ctx, s.db, keys...); err != nil {
 			return false, err
 		}
 	}
-	// The first write to a route: the holds are locked by now (locks.go).
+	if err := s.lockRead(ctx, a.fp, c.tied); err != nil {
+		return false, err
+	}
+	for _, r := range c.tied {
+		// An item Keep added itself and does not track yet stays its own.
+		err := s.db.QueryRowContext(ctx, `SELECT origin FROM keep_routes WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`, r.HoldID, r.ProviderID, r.AccountFP, r.ItemID).Scan(&r.Origin)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		if err = s.PutRoute(ctx, r); err != nil {
+			return false, err
+		}
+	}
 	if thawed {
 		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
 			return false, err
