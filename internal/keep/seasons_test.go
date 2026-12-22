@@ -69,6 +69,13 @@ func (f *seasonFixture) service(s *Store) {
 		return nil, core.ErrNotFound
 	}
 	f.svc.Season = func(t *core.Title) (int, bool) { return t.Season, t.Type == core.TypeEpisode && t.Season > 0 }
+	f.svc.EpisodeSeasons = func(context.Context, core.RatingKey) (map[core.RatingKey]int, error) {
+		seasons := map[core.RatingKey]int{}
+		for key, t := range f.titles {
+			seasons[key] = t.Season
+		}
+		return seasons, nil
+	}
 	f.svc.HeldOn = func(context.Context) (map[string][]Place, bool) { return f.held, true }
 	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
 		f.searched.Add(1)
@@ -548,27 +555,30 @@ func TestSeasonEpisodes(t *testing.T) {
 	f.titles[ep(1)].Released = time.Time{}
 	f.titles[ep(2)].Released = testEpoch.AddDate(0, 0, 1)
 	delete(f.titles, ep(3))
-	// One the catalogue allocated a key for, and one whose key says this season
-	// and whose title another.
-	allocated, moved := core.RatingKey(core.AllocatedEpisodeBase+7), ep(5)
-	f.titles[allocated] = &core.Title{Key: allocated, ShowKey: core.ShowKey(5), Type: core.TypeEpisode, Season: 1, Episode: 9}
-	f.titles[moved] = &core.Title{Key: moved, Type: core.TypeEpisode, Season: 1, Episode: 5}
-	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, allocated))
-	must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, moved))
-	f.titles[moved].Season = 3
-	must(f.db.ExecContext(t.Context(), `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,1,9)`, allocated, core.ShowKey(5), core.SeasonKey(5, 1), core.KindEpisode))
+	// Two the catalogue allocated a key for, one of them it cannot read, and
+	// two that the show's order puts in another season than their key says.
+	allocated, lost := core.RatingKey(core.AllocatedEpisodeBase+7), core.RatingKey(core.AllocatedEpisodeBase+8)
+	out, in := ep(5), core.EpisodeKey(5, 2, 2)
+	for key, at := range map[core.RatingKey][2]int{allocated: {1, 9}, lost: {1, 10}, out: {3, 1}, in: {1, 12}} {
+		f.titles[key] = &core.Title{Key: key, ShowKey: core.ShowKey(5), Type: core.TypeEpisode, Season: at[0], Episode: at[1]}
+		must(f.svc.Keep(t.Context(), Principal{Owner: true, ID: 1}, key))
+		if key.Allocated() {
+			must(f.db.ExecContext(t.Context(), `INSERT INTO catalog_allocated_child(key,show_key,parent_key,kind,season,episode) VALUES(?,?,?,?,?,?)`, key, core.ShowKey(5), core.SeasonKey(5, 1), core.KindEpisode, at[0], at[1]))
+		}
+	}
+	delete(f.titles, lost)
 	f.press(1)
 	f.press2(next)
 	for _, asked := range f.asked {
 		slices.Sort(asked)
 	}
-	if !reflect.DeepEqual(f.asked, [][]int{{1, 4, 9}, {1}}) {
+	if !reflect.DeepEqual(f.asked, [][]int{{1, 4, 9, 12}, {1}}) {
 		t.Errorf("ranked for %v", f.asked)
 	}
 	for key, want := range map[core.RatingKey]struct {
 		season   int
 		unranked bool
-	}{ep(1): {1, false}, ep(2): {1, true}, ep(3): {1, true}, ep(4): {1, false}, allocated: {1, false}, moved: {0, false}, next: {2, false}} {
+	}{ep(1): {1, false}, ep(2): {1, true}, ep(3): {1, true}, ep(4): {1, false}, allocated: {1, false}, lost: {1, true}, out: {0, false}, in: {1, false}, next: {2, false}} {
 		if got := must(f.svc.SeasonCandidates(t.Context(), f.manager, key)); got.Season != want.season || got.Unranked != want.unranked {
 			t.Errorf("%d: season %d, unranked %v", key, got.Season, got.Unranked)
 		}

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -36,7 +37,7 @@ func TestKeepStartup(t *testing.T) {
 	if kept == nil || kept.Store != r.Store || kept.ProfileFor == nil || kept.Titles == nil || kept.Episodes == nil || kept.Configured == nil || kept.Configured() == nil {
 		t.Fatal("Kept API not on the runner's store")
 	}
-	if kept.Season == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
+	if kept.Season == nil || kept.EpisodeSeasons == nil || kept.ReviewSeason == nil || kept.HeldOn == nil || kept.PackEpisodes == nil {
 		t.Fatal("no season search")
 	}
 	if _, err := kept.ProfileFor(ctx, 0, core.MovieKey(424242)); !errors.Is(err, core.ErrNotFound) {
@@ -215,5 +216,56 @@ func TestKeptAccounts(t *testing.T) {
 func TestKeepReconcileChecksRemovals(t *testing.T) {
 	if r := (&App{debrid: &debrid.Service{}}).keepReconcile(); r.Observe == nil || r.RemovalStarted == nil {
 		t.Fatal("the account reader has no removal check")
+	}
+}
+
+type movedSeasonSource struct{ toggleTestPluginMetadataSource }
+
+func (*movedSeasonSource) Seasons(context.Context, core.ProviderRef, core.EpisodeOrder) ([]core.SeasonSummary, error) {
+	return []core.SeasonSummary{{Season: 1, EpisodeCount: 1}, {Season: 2, EpisodeCount: 1}}, nil
+}
+
+func (*movedSeasonSource) Episodes(_ context.Context, _ core.ProviderRef, _ core.EpisodeOrder, season int) ([]core.EpisodeDetail, error) {
+	id := int64(1000 + season)
+	return []core.EpisodeDetail{{Ref: core.ProviderRef{Source: core.MetadataTVDB, ID: fmt.Sprint(id), Type: core.TypeEpisode},
+		IDs: core.IDs{TMDB: id}, Season: season, Episode: 1, Title: "Episode", AirDate: "2020-01-01"}}, nil
+}
+
+// A season search finds the episodes of a season by the order the show is set
+// to: there the second episode is the first of season 2, and its title says so
+// as well, while its key stays that of season 1.
+func TestKeepEpisodeSeasons(t *testing.T) {
+	a := setupTestAppConfigured(t, true, Options{}, func(cfg *config.Config) { cfg.Catalog.TMDBDisabled = true })
+	ctx := t.Context()
+	a.catalog.SetEpisodeOrderDefault(nil)
+	a.catalog.SetEpisodeOrderBatchDefault(nil)
+	source := &movedSeasonSource{toggleTestPluginMetadataSource{id: core.MetadataTVDB, name: "Fixture", mediaTypes: []core.MediaType{core.TypeShow}, orders: []string{core.OrderDVD}}}
+	source.enabled.Store(true)
+	a.catalog.MetadataSources().Register(source)
+	show, ids, past := core.ShowKey(71), core.IDs{TMDB: 71, TVDB: 321}, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	first, second := core.EpisodeKey(71, 1, 1), core.EpisodeKey(71, 1, 2)
+	items := []core.Title{{Key: show, Type: core.TypeShow, IDs: ids, Title: "Harbour", Released: past},
+		{Key: core.SeasonKey(71, 1), Type: core.TypeSeason, ShowKey: show, ShowIDs: ids, Season: 1, Released: past}}
+	for n, key := range []core.RatingKey{first, second} {
+		items = append(items, core.Title{Key: key, Type: core.TypeEpisode, IDs: core.IDs{TMDB: int64(1001 + n)}, ShowKey: show, ShowIDs: ids, Season: 1, Episode: n + 1, Title: "Episode", Released: past})
+	}
+	if err := a.catalog.UpsertDetailedTitles(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.episodeSeasons(ctx, show); err != nil || got[first] != 1 || got[second] != 1 {
+		t.Fatalf("in the order of the keys %v, %v", got, err)
+	}
+	if err := a.catalog.SetEpisodeOrder(ctx, show, core.EpisodeOrder{Source: core.MetadataTVDB, Kind: core.OrderDVD}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.catalog.HydrateEpisodeLayout(ctx, show); err != nil {
+		t.Fatal(err)
+	}
+	title, err := a.catalog.Get(ctx, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := a.episodeSeasons(ctx, show); err != nil || got[first] != 1 || got[second] != 2 || title.Season != 2 {
+		t.Fatalf("in the show's order %v, the title says %d, %v", got, title.Season, err)
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // A season search asks the sources once for a whole season and makes a
@@ -288,7 +289,14 @@ func (s Service) searchSeason(work context.Context, season seasonKey, pressed *c
 // them, in the order their titles are locked in. The maxSeasonEpisodes nearest
 // to it that are out have their title and are ranked.
 func (s Service) seasonEpisodes(ctx context.Context, season seasonKey, pressed *core.Title) ([]seasonEpisode, error) {
-	keeps, err := s.Store.seasonKeeps(ctx, season, pressed.Key)
+	var order map[core.RatingKey]int
+	if s.EpisodeSeasons != nil {
+		var err error
+		if order, err = s.EpisodeSeasons(ctx, season.show); err != nil {
+			return nil, fmt.Errorf("%w: catalogue: %v", ErrSearchFailed, err)
+		}
+	}
+	keeps, err := s.Store.seasonKeeps(ctx, season, pressed.Key, order)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +316,7 @@ func (s Service) seasonEpisodes(ctx context.Context, season seasonKey, pressed *
 			if err != nil {
 				t = nil
 			} else if n, ok := s.Season(t); !ok || n != season.season || t.EpisodeShowKey() != season.show {
-				continue // its key is of another numbering
+				continue // not of this season after all
 			} else if t.IsFutureRelease(now) {
 				t = nil
 			}
@@ -517,22 +525,38 @@ func (s Service) seasonLists(ctx context.Context, episodes []seasonEpisode, foun
 }
 
 // seasonKeeps are the keeps of the season's episodes, pressed always among
-// them, by ID. An episode is one by its key, or by the record of a key the
-// catalogue allocated, so one without a date or without its metadata is too.
-func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed core.RatingKey) ([]Keep, error) {
+// them, by ID. seasons has the season each episode of the show's order is in;
+// an episode it does not have, as one that is not in the catalogue any more, is
+// in the season its key was made for.
+func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed core.RatingKey, seasons map[core.RatingKey]int) ([]Keep, error) {
 	var first, last core.RatingKey
 	if id := season.show.TMDB(); id > 0 {
-		first, last = core.EpisodeKey(id, season.season, 0), core.EpisodeKey(id, season.season+1, 0)-1
+		first, last = core.EpisodeKey(id, 0, 0), core.EpisodeKey(id+1, 0, 0)-1
 	}
 	const own = ` FROM keep_titles WHERE scope='title' AND slot=? AND title_key`
-	var out []Keep
-	err := s.each(ctx, `SELECT `+keepColumns+own+` BETWEEN ? AND ? UNION SELECT `+keepColumns+own+`=? UNION SELECT `+keepColumns+own+` IN (
- SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=? AND season=?) ORDER BY id`, func(rows *sql.Rows) error {
+	var show []Keep
+	if err := s.each(ctx, `SELECT `+keepColumns+own+` BETWEEN ? AND ? UNION SELECT `+keepColumns+own+`=? UNION SELECT `+keepColumns+own+` IN (
+ SELECT key FROM catalog_allocated_child WHERE show_key=? AND kind=?) ORDER BY id`, func(rows *sql.Rows) error {
 		k, err := scanKeep(rows)
-		out = append(out, k)
+		show = append(show, k)
 		return err
-	}, AutoSlot, first, last, AutoSlot, pressed, AutoSlot, season.show, core.KindEpisode, season.season)
-	return out, err
+	}, AutoSlot, first, last, AutoSlot, pressed, AutoSlot, season.show, core.KindEpisode); err != nil {
+		return nil, err
+	}
+	var out []Keep
+	for _, k := range show {
+		n, ok := seasons[k.TitleKey]
+		if !ok {
+			var err error
+			if _, _, n, _, err = store.ChildCoordinates(ctx, s.db, k.TitleKey); err != nil {
+				return nil, err
+			}
+		}
+		if n == season.season || k.TitleKey == pressed {
+			out = append(out, k)
+		}
+	}
+	return out, nil
 }
 
 // seasonRests reports whether the season is not to be searched again yet for
