@@ -84,3 +84,54 @@ func TestWebPlayerBehindLoopbackTunnelOpensOnConsoleOrigin(t *testing.T) {
 		t.Fatalf("published vela = %q, want https://vela.example.com/", got["vela"])
 	}
 }
+
+type noWebPlayerFrontends struct{ allConnectFrontends }
+
+func (noWebPlayerFrontends) List(context.Context) ([]admin.FrontendInfo, error) {
+	return []admin.FrontendInfo{
+		{Descriptor: frontend.Descriptor{ID: "vela"}, Enabled: false},
+		{Descriptor: frontend.Descriptor{ID: "jellyfin"}, Enabled: false},
+	}, nil
+}
+
+// With no player frontend on, the console's availability check is answered,
+// not refused: a 503 there logs a WARN on every page load and focus.
+func TestWebPlayerWithNoPlayerOnAnswersUnavailable(t *testing.T) {
+	ctx := context.Background()
+	db := store.OpenTest(t)
+	users, err := auth.New(ctx, db, auth.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, _ := identity.NewLocal(db)
+	viewerID, _ := local.CreateViewer(ctx, "alice", "password-1234")
+	if err := users.RefreshViewers(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := newStore(t, nil)
+	grants, err := identity.NewGrants(db, users, time.Hour, nil, cfgStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	portal, _ := grants.Issue(ctx, viewerID, nil, "viewer-portal", core.Device{})
+	h := admin.NewHandler(admin.Deps{Config: cfgStore, Frontends: noWebPlayerFrontends{}, IdentityGrants: grants})
+	get := func(path string) (int, bool) {
+		r := req(http.MethodGet, path, "")
+		r.Header.Set("Authorization", "Bearer "+portal)
+		rec := serve(h, r)
+		var out struct {
+			Available bool  `json:"available"`
+			Players   []any `json:"players"`
+		}
+		if rec.Code == http.StatusOK {
+			decode(t, rec, &out)
+		}
+		return rec.Code, out.Available
+	}
+	if code, available := get("/ether/api/web-player"); code != http.StatusOK || available {
+		t.Fatalf("GET web-player = %d available=%v, want 200 available=false", code, available)
+	}
+	if code, _ := get("/ether/api/web-player?app=vela"); code != http.StatusServiceUnavailable {
+		t.Fatalf("GET web-player?app=vela = %d, want 503", code)
+	}
+}

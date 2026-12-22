@@ -121,6 +121,13 @@ func (h *Handler) webPlayer(w http.ResponseWriter, r *http.Request) {
 		target = "vela"
 	}
 	if origins[target] == "" {
+		// The console asks on every page load and focus whether a player is
+		// on. With none enabled that is an answer, not an outage: say so
+		// without a 503, which the perf log records as a WARN each time.
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Query().Get("app") == "" {
+			writeJSON(w, 200, map[string]any{"available": false, "players": []any{}})
+			return
+		}
 		writeError(w, 503, "unavailable", "Web player unavailable")
 		return
 	}
