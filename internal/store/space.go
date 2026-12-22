@@ -11,6 +11,10 @@ import (
 	"github.com/braedonsaunders/ether/internal/datafs"
 )
 
+// SQLiteUpgradeSpaceModel identifies the measured lean-schema upgrade budget.
+// A release that changes its storage requirements must update the model.
+const SQLiteUpgradeSpaceModel = "lean-v1"
+
 // SQLite space policy.
 //
 // Deleted rows leave free pages that SQLite reuses for later writes, but the

@@ -5,6 +5,16 @@ import (
 	"strings"
 )
 
+// SQLiteMigrationVersions names the receipts a release expects a fully
+// upgraded SQLite database to hold, including components with version gaps.
+func SQLiteMigrationVersions() map[string][]int {
+	versions := map[string][]int{}
+	for _, m := range registered() {
+		versions[m.component] = append(versions[m.component], m.version)
+	}
+	return versions
+}
+
 // MigrationScript describes one registered migration as an upgrade treats it
 // on each engine. Tests use it to hold new migrations to the rule that
 // nothing reads or writes rows in proportion to a table before the server

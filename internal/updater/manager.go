@@ -1300,8 +1300,9 @@ type AvailableUpdate struct {
 	InstallAfter *time.Time `json:"installAfter,omitempty"`
 	// DownloadURL / DownloadName: what a notify-only install downloads (the
 	// macOS DMG, the .deb/.rpm package, the platform installer).
-	DownloadURL  string `json:"downloadUrl,omitempty"`
-	DownloadName string `json:"downloadName,omitempty"`
+	DownloadURL   string             `json:"downloadUrl,omitempty"`
+	DownloadName  string             `json:"downloadName,omitempty"`
+	SQLiteUpgrade *SQLiteUpgradePlan `json:"-"`
 }
 
 // ManagerStatus is the admin-facing snapshot.
@@ -1414,11 +1415,12 @@ func (m *Manager) Status() ManagerStatus {
 	if enabled && m.available != nil {
 		mf := m.available.Manifest
 		st.Available = &AvailableUpdate{
-			Version:  mf.Version,
-			Kind:     m.available.Artifact.Kind,
-			NotesURL: mf.NotesURL,
-			Notes:    mf.Notes,
-			Staged:   m.staged != "",
+			Version:       mf.Version,
+			Kind:          m.available.Artifact.Kind,
+			NotesURL:      mf.NotesURL,
+			Notes:         mf.Notes,
+			Staged:        m.staged != "",
+			SQLiteUpgrade: mf.SQLiteUpgrade,
 		}
 		if !mf.PublishedAt.IsZero() {
 			pub := mf.PublishedAt

@@ -13,6 +13,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -29,6 +30,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/logredact"
 	"github.com/braedonsaunders/ether/internal/notify"
 	"github.com/braedonsaunders/ether/internal/service"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/updater"
 )
 
@@ -41,6 +43,14 @@ func main() {
 	}
 	if len(os.Args) > 1 && os.Args[1] == "version" {
 		fmt.Printf("ether %s (commit %s, commit date %s)\n", updater.Version, updater.Commit, updater.Date)
+		return
+	}
+	if len(os.Args) == 2 && os.Args[1] == "database-update-plan" {
+		if err := json.NewEncoder(os.Stdout).Encode(updater.SQLiteUpgradePlan{
+			Version: updater.Version, Model: store.SQLiteUpgradeSpaceModel, Receipts: store.SQLiteMigrationVersions(),
+		}); err != nil {
+			fatal(err)
+		}
 		return
 	}
 

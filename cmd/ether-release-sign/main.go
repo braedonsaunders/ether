@@ -23,6 +23,7 @@
 //	    -rollout-hours staggers automatic installs over N hours (default:
 //	    24 for stable, 0 for beta); -critical marks a security fix that
 //	    installs at the next quiet moment, skipping rollout and window.
+//	    -sqlite-upgrade-plan takes JSON from the target binary's database-update-plan command.
 //
 //	ether-release-sign index [-dir plugins/] [-in index.json] [-out index.json] [-sig index.json.sig] -key <b64|file>
 //	    Validate (and optionally compile from YAML) index.json and write its
@@ -267,6 +268,7 @@ func cmdManifest(args []string) error {
 	channel := fs.String("channel", "stable", "stable|beta")
 	notesURL := fs.String("notes", "", "release notes URL")
 	notesFile := fs.String("notes-file", "", "release notes Markdown file")
+	sqliteUpgradePlan := fs.String("sqlite-upgrade-plan", "", "SQLite plan JSON from the target binary")
 	rollout := fs.Int("rollout-hours", -1, "stagger automatic installs over this many hours (-1: 24 for stable, 0 for beta)")
 	critical := fs.Bool("critical", false, "security fix: install at the next quiet moment, skipping rollout and maintenance window")
 	out := fs.String("out", "", "output path (default stdout)")
@@ -300,6 +302,26 @@ func cmdManifest(args []string) error {
 			return err
 		}
 		m.Notes = string(b)
+	}
+	if *sqliteUpgradePlan != "" {
+		f, err := os.Open(*sqliteUpgradePlan)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		b, err := io.ReadAll(io.LimitReader(f, (128<<10)+1))
+		if err != nil {
+			return err
+		}
+		if len(b) > 128<<10 {
+			return fmt.Errorf("SQLite upgrade plan is too large")
+		}
+		if err := json.Unmarshal(b, &m.SQLiteUpgrade); err != nil {
+			return fmt.Errorf("SQLite upgrade plan: %w", err)
+		}
+		if m.SQLiteUpgrade == nil {
+			return fmt.Errorf("SQLite upgrade plan is empty")
+		}
 	}
 	m.RenewFreshness(time.Now())
 	for _, spec := range arts {

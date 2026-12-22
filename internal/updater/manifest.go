@@ -50,6 +50,15 @@ type Artifact struct {
 	Filename string `json:"filename,omitempty"`
 }
 
+// SQLiteUpgradePlan is release metadata for the database space preview.
+// Receipts are the exact component versions emitted by the target build.
+// Model describes the storage estimate that build is prepared to honor.
+type SQLiteUpgradePlan struct {
+	Version  string           `json:"version"`
+	Model    string           `json:"model"`
+	Receipts map[string][]int `json:"receipts"`
+}
+
 // Manifest is the signed release document for one channel.
 type Manifest struct {
 	Version     string    `json:"version"`
@@ -76,6 +85,8 @@ type Manifest struct {
 	// skip the rollout and the maintenance window and install at the next
 	// quiet moment (still never while anyone is watching).
 	Critical bool `json:"critical,omitempty"`
+	// SQLiteUpgrade is optional for feeds published before the space preview.
+	SQLiteUpgrade *SQLiteUpgradePlan `json:"sqliteUpgrade,omitempty"`
 	// Signature is base64 ed25519 over SigningBytes(). Empty when the
 	// signature is detached (served from "<manifest URL>.sig").
 	Signature string `json:"signature,omitempty"`
@@ -228,6 +239,23 @@ func (m *Manifest) Validate() error {
 	}
 	if len(m.Notes) > MaxReleaseNotesBytes {
 		return fmt.Errorf("updater: release notes exceed %d bytes", MaxReleaseNotesBytes)
+	}
+	if p := m.SQLiteUpgrade; p != nil {
+		if ReleaseVersionKey(p.Version) != ReleaseVersionKey(m.Version) || p.Model == "" || len(p.Receipts) == 0 {
+			return errors.New("updater: invalid SQLite upgrade plan for this release")
+		}
+		for component, versions := range p.Receipts {
+			previous := 0
+			for _, version := range versions {
+				if version <= previous {
+					return fmt.Errorf("updater: unordered SQLite migration versions for %q", component)
+				}
+				previous = version
+			}
+			if component == "" || previous == 0 {
+				return errors.New("updater: empty SQLite upgrade receipt entry")
+			}
+		}
 	}
 	if m.RolloutHours < 0 || m.RolloutHours > MaxRolloutHours {
 		return fmt.Errorf("updater: manifest rolloutHours %d (want 0..%d)", m.RolloutHours, MaxRolloutHours)

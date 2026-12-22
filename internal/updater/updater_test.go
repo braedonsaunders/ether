@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -235,6 +236,23 @@ func TestValidateRejectsBadManifests(t *testing.T) {
 	bad.Artifacts = []Artifact{{OS: "linux", Arch: "amd64", Kind: "nope", URL: "u", SHA256: "XYZ"}}
 	if err := bad.Validate(); err == nil {
 		t.Error("expected artifact validation failure")
+	}
+}
+
+func TestCheckCarriesSQLiteUpgradeReceipts(t *testing.T) {
+	f := newFeed(t, func(m *Manifest) {
+		m.SQLiteUpgrade = &SQLiteUpgradePlan{Version: m.Version, Model: "lean-v1", Receipts: map[string][]int{"catalog": {1, 3}}}
+	}, false)
+	upd, err := f.client(t, "1.1.0").Check(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd == nil || upd.Manifest.SQLiteUpgrade == nil || !slices.Equal(upd.Manifest.SQLiteUpgrade.Receipts["catalog"], []int{1, 3}) {
+		t.Fatalf("update did not carry exact migration receipts: %+v", upd)
+	}
+	upd.Manifest.SQLiteUpgrade.Version = "2.0.0"
+	if err := upd.Manifest.Validate(); err == nil {
+		t.Fatal("a plan for a different release was accepted")
 	}
 }
 
