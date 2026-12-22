@@ -889,6 +889,21 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	if composed {
 		candidateSelection = nil
 	}
+	firstIndex := slices.IndexFunc(allowedSecs, func(sec Section) bool { return sec.ID == firstSec })
+	checkpoint := func(rows []model.Hub) {
+		if firstIndex < 0 || onlySection != 0 && onlySection != firstSec {
+			return
+		}
+		hc := s.hubContext(pr, firstSec)
+		if composed {
+			hc = s.hubContext(pr, 0)
+		}
+		inScope := func(row model.Hub) bool {
+			return inLibraryBlock(row, allowedSecs[firstIndex]) &&
+				(pinnedLibraries == nil || row.Library == 0 || row.ExplicitLibrary || pinnedLibraries[row.Library])
+		}
+		s.checkpointHomeRows(r.WithContext(ctx), rows, hc, count, composed, false, promoteContinue, selection, inScope)
+	}
 	var firstProgress []hubSpec
 	var early []hubRender
 	var earlyRows []model.Hub
@@ -897,32 +912,11 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		(onlySection == 0 || onlySection == firstSec) {
 		firstProgress = s.homeProgressSpecs(ctx, pr, candidateSelection, true, count)
 		early, earlyRows = s.prepareHomeContinue(ctx, pr, firstProgress)
-		if len(earlyRows) > 0 {
-			hc := s.hubContext(pr, firstSec)
-			if composed {
-				hc = s.hubContext(pr, 0)
-			}
-			s.checkpointHomeContinue(r.WithContext(ctx), earlyRows[0], hc, count, composed, false, promoteContinue, selection)
-		}
-	}
-
-	needDiscovery := false
-	for _, sec := range allowedSecs {
-		if isVideoSection(sec) {
-			needDiscovery = true
-			break
-		}
-	}
-	var sharedDisc []frontend.Hub
-	if needDiscovery {
-		var filter *homefilter.Snapshot
-		sharedDisc, filter = s.homeDiscovery(ctx, pr, count)
-		ctx = homefilter.With(ctx, filter)
+		checkpoint(earlyRows)
 	}
 
 	var live []model.Hub
-	if !shelves &&
-		slices.ContainsFunc(allowedSecs, func(sec Section) bool { return sec.ID == firstSec }) {
+	if !shelves && firstIndex >= 0 {
 		var err error
 		live, err = s.liveHomeRows(r.WithContext(ctx), count)
 		if err != nil {
@@ -931,6 +925,16 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		if candidateSelection != nil {
 			live = slices.DeleteFunc(live, func(row model.Hub) bool { return !candidateSelection[row.HubIdentifier] })
 		}
+		if len(live) > 0 {
+			checkpoint(append(slices.Clone(earlyRows), live...))
+		}
+	}
+
+	var sharedDisc []frontend.Hub
+	if slices.ContainsFunc(allowedSecs, isVideoSection) {
+		var filter *homefilter.Snapshot
+		sharedDisc, filter = s.homeDiscovery(ctx, pr, count)
+		ctx = homefilter.With(ctx, filter)
 	}
 	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender

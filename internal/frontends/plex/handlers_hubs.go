@@ -1306,7 +1306,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	if !nativeContinue && (!excludeContinue || promoteContinue) {
 		if pages, painted := s.prepareHomeContinue(ctx, pr, progress); len(painted) > 0 {
 			early, ready = pages, map[int]model.Hub{0: painted[0]}
-			s.checkpointHomeContinue(r.WithContext(ctx), painted[0], hc, count, composed, promotedOnly, promoteContinue, selection)
+			s.checkpointHomeRows(r.WithContext(ctx), painted, hc, count, composed, promotedOnly, promoteContinue, selection, nil)
 		}
 	}
 	var hubs []frontend.Hub

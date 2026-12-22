@@ -2,6 +2,7 @@ package plex
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -70,6 +71,12 @@ func (s *Server) startColdHomeLocked(r *http.Request, build homeBuildFunc, key, 
 			}
 			close(flight.done)
 			c.mu.Unlock()
+		}()
+		defer func() {
+			if value := recover(); value != nil {
+				s.log.Error("Plex Home build panicked", "path", tmpl.URL.Path, "panic", value)
+				flight.err = errors.New("Plex Home build failed")
+			}
 		}()
 		work, finish, ok := frontend.StartHomeBuild(ctx, func(stage string) {
 			s.log.Warn("Plex Home build timed out", "stage", stage)
@@ -168,14 +175,18 @@ func (s *Server) prepareHomeContinue(ctx context.Context, pr *Request, progress 
 	return pages, s.paintHomePages(ctx, pr, pages)
 }
 
-func (s *Server) checkpointHomeContinue(r *http.Request, row model.Hub, hc frontend.HubContext, count int, composed, promoted, moved bool, selection homeHubSelection) {
-	if row.Size == 0 {
+func (s *Server) checkpointHomeRows(r *http.Request, rows []model.Hub, hc frontend.HubContext, count int, composed, promoted, moved bool, selection homeHubSelection, inScope func(model.Hub) bool) {
+	ctx := r.Context()
+	if _, timed := ctx.Value(homeCheckpointKey{}).(*coldHomeBuild); !timed || len(rows) == 0 {
 		return
 	}
-	ctx := r.Context()
 	pr := FromContext(ctx)
-	hub, neutral := homeLayoutFacts(row)
-	rows := s.arrangeHomeRows(ctx, pr, hc, "home", []model.Hub{row}, []frontend.Hub{hub}, []frontend.NeutralHomeRow{neutral})
+	hubs := make([]frontend.Hub, len(rows))
+	neutral := make([]frontend.NeutralHomeRow, len(rows))
+	for i, row := range rows {
+		hubs[i], neutral[i] = homeLayoutFacts(row)
+	}
+	rows = s.arrangeHomeRows(ctx, pr, hc, "home", rows, hubs, neutral)
 	mc := hubContainer()
 	mc.Hub = stableHomeHubs(pr, rows)
 	if composed {
@@ -189,6 +200,14 @@ func (s *Server) checkpointHomeContinue(r *http.Request, row model.Hub, hc front
 			}
 		}
 	}
-	finalizeHomeHubs(pr, mc, count, func(row model.Hub) bool { return selection.keep(row.HubIdentifier, "home.continue") })
+	finalizeHomeHubs(pr, mc, count, func(row model.Hub) bool {
+		if inScope != nil && !inScope(row) {
+			return false
+		}
+		if row.HubIdentifier == movedContinueHubID {
+			return selection.keep(row.HubIdentifier, "home.continue")
+		}
+		return selection.keep(row.HubIdentifier)
+	})
 	s.checkpointHome(r, mc)
 }

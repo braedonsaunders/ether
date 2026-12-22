@@ -40,7 +40,7 @@ func TestWholeHomeDeadlineReusesReadyAndFinishedRows(t *testing.T) {
 						mc.Hub = []model.Hub{progress}
 						mc.Size = len(mc.Hub)
 						pr := FromContext(ctx)
-						srv.checkpointHomeContinue(r, progress, srv.hubContext(pr, 0), 12, false, false, false, homeHubSelection{})
+						srv.checkpointHomeRows(r, mc.Hub, srv.hubContext(pr, 0), 12, false, false, false, homeHubSelection{}, nil)
 					}
 					select {
 					case <-release:
