@@ -92,13 +92,16 @@ def check_case(media_path, event_path, policy="strict"):
     hashes = {cap: {s["mediaSHA256"] for s in media if s.get("mediaSHA256")} for cap, media in settled_media.items()}
     on_full = bool(hashes[0] & hashes[3000])
     shared_full_height = 1080 if policy == "cpu-baseline-share" else 720
-    if policy != "strict" and not on_full:
+    processor_share = policy != "strict"
+    if processor_share and not on_full:
         failures.append("this processor-only policy requires cap 3000 to share full")
+    if not processor_share and (on_full or any(s["height"] < 1080 for s in settled_media[0])):
+        failures.append("the full 1080p or 4K rendition must stay separate from cap 3000")
     small_caps = SMALL if limit == 2 and not on_full else {2500, 2000}
     expected_steady = 3 if limit == 3 and not on_full else 2
     if len(settled) < 2 or any(e["count"] != expected_steady for e in settled):
         failures.append(f"expected {expected_steady} physical encoders after settling")
-    if policy == "cpu-baseline-share" and peak_joining != 2:
+    if processor_share and peak_joining != 2:
         failures.append(f"processor baseline-share used {peak_joining} physical encoders before VOD, expected two")
     if on_full:
         if any(s["height"] != shared_full_height for cap in (0, 3000) for s in settled_media[cap]) or any(
@@ -120,7 +123,7 @@ def check_case(media_path, event_path, policy="strict"):
     if shared & hashes[0]:
         failures.append("full and smaller viewers received the same settled media")
     if expected_steady == 3 and shared & hashes[3000]:
-        failures.append("cap 3000 shared the smaller media while a third encoder was charged")
+        failures.append("cap 3000 did not receive its distinct step at the three-slot limit")
 
     vod_media = viewers.get(-1, {})
     vod = {"requested": case.get("vod", False), "firstDecodableFetchSeconds": vod_media.get("firstDecodableFetchSeconds")}
@@ -145,6 +148,8 @@ def check_case(media_path, event_path, policy="strict"):
         vod.update(status=status, code=code, pathKind=path_kind, disposition=disposition)
         if (limit == 3 and not disposition.startswith("encoded_")) or disposition == "unverified":
             failures.append("forced VOD outcome did not meet the configured capacity case")
+        if policy == "cpu-720-baseline-share" and limit == 2 and disposition != "capacity_refused":
+            failures.append("two occupied processor-only slots should return the beta 9 playback-capacity response")
         if disposition.startswith("encoded_"):
             if "vod" not in phases:
                 failures.append("forced VOD lacks a simultaneous playback observation window")
@@ -176,10 +181,10 @@ def check_case(media_path, event_path, policy="strict"):
         if len(late_programme) < 2:
             failures.append("the full viewer lacks two decoded programme segments after departure and settling")
     restored = None
-    if policy == "cpu-baseline-share":
-        restored = next((s for s in late_programme if s.get("height") == 1080 and (s.get("publishedKbps") or 0) > 3000), None)
+    if processor_share:
+        restored = next((s for s in late_programme if s.get("height") == shared_full_height and (s.get("publishedKbps") or 0) > 3000), None)
         if restored is None or rate(late_programme) is None or rate(late_programme) <= 3000:
-            failures.append("no decoded 1080p media above the shared 3000 kbps after departure and settling")
+            failures.append(f"no decoded {shared_full_height}p media above the shared 3000 kbps after departure and settling")
 
     return {
         "sha": case["sha"], "policy": policy, "limit": limit, "trial": trial, "reverse": case["reverse"],
@@ -194,12 +199,82 @@ def check_case(media_path, event_path, policy="strict"):
     }
 
 
+def check_plex_case(media_path, event_path, wire_path):
+    media = json.loads(media_path.read_text())
+    events = read_events(event_path)
+    wire = json.loads(wire_path.read_text())
+    case = next(e for e in events if e.get("event") == "case")
+    failures = []
+    if case.get("plex") is not True or case.get("limit") != 2 or case.get("trial") != "default":
+        failures.append("the Plex case requires the native client and a normal two-slot server")
+    if (
+        wire.get("client") != "Plex"
+        or wire.get("maxHeight") != 720
+        or wire.get("maxBitrateKbps") != 4000
+    ):
+        failures.append("the wire capture does not establish a native Plex 720p/4000 cap")
+    phases = {e["phase"]: utc(e["utc"]) for e in events if e.get("event") == "phase"}
+    viewers = {v["requestedCapKbps"]: v for v in media["viewers"]}
+    physical = [e for e in events if e.get("event") == "physical" and e.get("phase") != "closed"]
+    if not physical or any(e["count"] > 2 or e["count"] != len(set(e["pids"])) or e["limit"] != 2 for e in physical):
+        failures.append("physical evidence must count at most two encoders throughout")
+    if any(e.get("charged") is not None and e["charged"] > 2 for e in physical):
+        failures.append("charged slots exceeded the configured limit")
+    observations = {}
+    sampled_pids = {}
+    for phase, count in (("pair_joined", 1), ("vod", 2)):
+        if phase not in phases:
+            failures.append(f"missing {phase} observation window")
+            continue
+        start = phases[phase]
+        until = min((stamp for stamp in phases.values() if stamp > start), default=float("inf"))
+        rows = [e for e in physical if start + SETTLE_SECONDS <= utc(e["utc"]) < until]
+        if len(rows) < 2 or any(e["count"] != count for e in rows):
+            failures.append(f"{phase} did not settle at {count} physical encoders")
+        if any(e.get("charged") is not None and e["charged"] != e["count"] for e in rows):
+            failures.append(f"{phase} charged slots disagree with its settled physical encoder count")
+        sampled_pids[phase] = set.intersection(*(set(e["pids"]) for e in rows)) if rows else set()
+        observations[phase] = {}
+        for cap in (0, 4000):
+            samples = captured_between(viewers.get(cap, {}), phases, phase, SETTLE_SECONDS)
+            observed = rate(samples)
+            observations[phase][cap] = {"measuredKbps": observed, "segments": len(samples)}
+            if len(samples) < 2 or observed is None or observed > 4000 or any(
+                s.get("height") != 720 or not s.get("videoFrames") or "error" in s for s in samples
+            ):
+                failures.append(f"the {cap} viewer lacks continuous decoded 720p media within 4000 kbps during {phase}")
+    if not sampled_pids.get("pair_joined", set()) & sampled_pids.get("vod", set()):
+        failures.append("no stable channel encoder served both clients before and during VOD")
+    for cap in (0, 4000):
+        viewer = viewers.get(cap, {})
+        if viewer.get("firstProgrammeMarker") is None or any(
+            b["sequenceGap"] or any(abs(b.get(track + "GapSeconds") or 0) > MAX_CLOCK_GAP_SECONDS for track in ("video", "audio"))
+            for b in viewer.get("boundaries", [])
+        ):
+            failures.append(f"the {cap} viewer lacks first picture or clean clock continuity")
+    request = next((e for e in events if e.get("event") == "vod_request" and e.get("cap") == -1), {})
+    outcome = next((e for e in reversed(events) if e.get("event") == "vod_outcome"), {})
+    vod = viewers.get(-1, {})
+    if request.get("forced") is not True or request.get("maxBitrate") != 1_000_000 or outcome.get("pathKind") != "transcode" or vod.get("firstDecodableSegment") is None:
+        failures.append("no real forced movie transcode with decodable media")
+    return {
+        "sha": case["sha"], "limit": case["limit"], "wire": wire,
+        "stablePids": {phase: sorted(pids) for phase, pids in sampled_pids.items()},
+        "simultaneousChannelMedia": observations, "vodOutcome": outcome,
+        "vodFirstDecodableFetchSeconds": vod.get("firstDecodableFetchSeconds"), "failures": failures,
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--case", nargs=2, action="append", required=True, type=Path, metavar=("MEDIA_JSON", "EVENTS"))
-    parser.add_argument("--policy", choices=("strict", "cpu-baseline-share"), default="strict")
+    parser.add_argument("--case", nargs=2, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS"))
+    parser.add_argument("--plex-case", nargs=3, action="append", default=[], type=Path, metavar=("MEDIA_JSON", "EVENTS", "WIRE_JSON"))
+    parser.add_argument("--policy", choices=("strict", "cpu-baseline-share", "cpu-720-baseline-share"), default="strict")
     args = parser.parse_args()
+    if not (args.case or args.plex_case):
+        parser.error("provide at least one --case or --plex-case")
     runs = [check_case(media, events, args.policy) for media, events in args.case]
+    plex = [check_plex_case(media, events, wire) for media, events, wire in args.plex_case]
     orders = defaultdict(set)
     for run in runs:
         orders[run["sha"], run["limit"], run["trial"], run["vod"]["requested"]].add(run["reverse"])
@@ -207,8 +282,8 @@ def main():
         {"sha": sha, "limit": limit, "trial": trial, "vod": vod}
         for (sha, limit, trial, vod), seen in orders.items() if seen != {False, True}
     ]
-    print(json.dumps({"runs": runs, "missingMatchedOrder": incomplete}, indent=2))
-    return 1 if incomplete or any(run["failures"] for run in runs) else 0
+    print(json.dumps({"runs": runs, "missingMatchedOrder": incomplete, "plex": plex}, indent=2))
+    return 1 if incomplete or any(run["failures"] for run in runs + plex) else 0
 
 
 if __name__ == "__main__":
