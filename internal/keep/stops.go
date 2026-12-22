@@ -36,40 +36,39 @@ const (
 type StopRule uint8
 
 const (
-	// StopWaits: only the item, or what the reason names, changing. When it
-	// comes with a time of its own the title tries again then.
+	// StopWaits: only the item, or what the reason names, changing.
 	StopWaits StopRule = iota + 1
 	// StopDisprovable: a reading that is able to resume the selection
 	// (Settlement.CanResume), taken with the settings and the claim checked
 	// again. Any other stop stands for as long as the item is the same,
-	// whatever the settings do meanwhile. No reading can do that without
-	// the claim that proves the add made the item: see Unproven.
+	// whatever the settings do meanwhile.
 	StopDisprovable
 	// StopOnAccount: the account refused, not the release. Going on would
 	// spend add after add on it, so the title keeps waiting until the
 	// account's credentials change (the add closes) or a Retry.
 	StopOnAccount
 	// StopRepeats: the title tries again while the add has a selection left,
-	// at the time the refusal ends, else after StopRepeat. A refusal without
-	// such a time ends the add as failed StopLimit after it was sent.
+	// at the time the refusal ends, else every StopRepeat.
 	StopRepeats
 	// StopEnds: the add ends as failed and the next release has its turn.
 	StopEnds
+	// StopTimed: the title has no open add. It looks again at the time the
+	// stop came with.
+	StopTimed
 )
 
 const (
-	StopRepeat = 24 * time.Hour
-	StopLimit  = 7 * 24 * time.Hour
-	// StopUnproven is how long an add waits for the proof that it made its
-	// item. The claim is written within moments of the send or, on a busy
-	// machine, never.
-	StopUnproven = 24 * time.Hour
+	StopRepeat = 6 * time.Hour
+	// StopLimit is how long an add waits for the selection of its item's
+	// files from its send on, whatever it waits for (Dispatch.unselected
+	// names the two exceptions).
+	StopLimit = 24 * time.Hour
 )
 
 var stopRules = map[string]StopRule{
 	StopAddsOff: StopDisprovable, StopDownloadOff: StopDisprovable, StopTrial: StopDisprovable, StopNoAccount: StopDisprovable,
 	StopNotResumable: StopDisprovable, StopNotOurs: StopDisprovable, StopIdentity: StopDisprovable,
-	StopInstallation: StopWaits, StopProvider: StopWaits, StopTarget: StopWaits, StopPrivate: StopWaits, StopHeld: StopWaits,
+	StopInstallation: StopDisprovable, StopProvider: StopWaits, StopTarget: StopWaits, StopPrivate: StopWaits, StopHeld: StopTimed,
 	StopPermission: StopOnAccount,
 	StopNoFile:     StopRepeats, StopBlocked: StopRepeats, StopInvalid: StopRepeats,
 	StopSelectionsSpent: StopEnds,
@@ -85,27 +84,82 @@ func StopRuleOf(reason string) (StopRule, bool) {
 // Stopped is what a selection of d that stopped for reason at at leads to:
 // the title waits (due zero), tries again at due, or the add has failed.
 // until is when the refusal itself ends, zero when it has no such time.
-func (d Dispatch) Stopped(reason string, until, at time.Time) (due time.Time, failed bool) {
-	switch stopRules[reason] {
-	case StopEnds:
+// cachedOnly: the server starts no download, so no selection is sent again
+// and a refusal of the release has nothing to wait for. A stop of the turn d
+// was given after the limit ends it, whatever the reason, unless the account
+// refused or the stop has a time of its own.
+func (d Dispatch) Stopped(reason string, until time.Time, cachedOnly bool, at time.Time) (due time.Time, failed bool) {
+	switch rule := stopRules[reason]; {
+	case rule == StopEnds, rule != StopOnAccount && until.IsZero() && d.lastTurn():
 		return time.Time{}, true
-	case StopRepeats:
-		switch {
-		case d.SelectCount >= MaxSelections:
-			return time.Time{}, true
-		case !until.IsZero():
-			return until, false
-		case stamped(ms(d.AuthorizedAt)) && !at.Before(d.AuthorizedAt.Add(StopLimit)):
+	case rule == StopRepeats:
+		if cachedOnly || d.SelectCount >= MaxSelections || until.IsZero() && d.waited(at) {
 			return time.Time{}, true
 		}
-		return at.Add(StopRepeat), false
+		if until.IsZero() {
+			until = at.Add(StopRepeat)
+			if end := d.AuthorizedAt.Add(StopLimit); stamped(ms(d.AuthorizedAt)) && end.Before(until) {
+				until = end
+			}
+		}
 	}
 	return until, false
 }
 
-// Unproven reports that the wait of d for the proof that it made its item
-// (LinkCreated) is over at at: its files can never be selected, and the add
-// has failed. The item stays on the account.
-func (d Dispatch) Unproven(at time.Time) bool {
-	return stamped(ms(d.AuthorizedAt)) && !at.Before(d.AuthorizedAt.Add(StopUnproven))
+// StopEndsBy is when j's add, sent at sent, ends at the latest although its
+// file selection stopped with no time of its own; zero when an account
+// refused (StopOnAccount), or the title has no stop or no open add.
+func StopEndsBy(j Job, sent time.Time) time.Time {
+	if j.SelectionStop == "" || stopRules[j.SelectionStop] == StopOnAccount || !stamped(ms(sent)) {
+		return time.Time{}
+	}
+	return sent.Add(StopLimit)
+}
+
+// waited reports that d was sent StopLimit before at.
+func (d Dispatch) waited(at time.Time) bool {
+	return stamped(ms(d.AuthorizedAt)) && !at.Before(d.AuthorizedAt.Add(StopLimit))
+}
+
+// lastTurn reports that the selection was handed back to d's job after the
+// limit (UpdatedAt says when) and the job has not acted on it.
+func (d Dispatch) lastTurn() bool {
+	return d.State == DispatchResumeReady && d.waited(d.UpdatedAt)
+}
+
+// unselected is how d ends at a reading that shows its item still waiting
+// for the file selection, "" when it goes on waiting for it.
+//
+//   - An account that refuses is not the release's failure: the add waits
+//     for its credentials or a Retry.
+//   - When the server starts no download, the first selection was a trial
+//     that no later one can repeat (its item could not be removed again). The
+//     same release may be sent again, as a new trial, until
+//     UnconfirmedMisses; one the provider or its own files refused may not.
+//   - An add with no selection left has failed.
+//   - A file the provider blocks waits until the block ends.
+//   - Any other wait ends StopLimit after the send: at once when no reading
+//     disproves its reason or the selection cannot be sent (can), else
+//     StopRepeat after the selection was handed back for its last turn.
+func (d Dispatch) unselected(j Job, in Settlement, can bool, at time.Time) string {
+	rule := stopRules[j.SelectionStop]
+	switch {
+	case rule == StopOnAccount:
+		return ""
+	case in.CachedOnly && rule != StopRepeats:
+		return unselectedMiss
+	case in.CachedOnly, d.SelectCount >= MaxSelections:
+		return attemptFailed
+	case j.held(at):
+		return ""
+	case d.waited(at) && (rule == StopWaits || !can || d.lastTurn() && !at.Before(d.UpdatedAt.Add(StopRepeat))):
+		return attemptFailed
+	}
+	return ""
+}
+
+// held reports that j's stop holds its add's selection back at at, whatever
+// a reading says: the account refuses, or the provider's block has not ended.
+func (j Job) held(at time.Time) bool {
+	return stopRules[j.SelectionStop] == StopOnAccount || j.SelectionStop == StopBlocked && ms(j.WaitUntil) > ms(at)
 }

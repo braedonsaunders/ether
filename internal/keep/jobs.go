@@ -412,8 +412,15 @@ WHERE id=? AND revision=? AND adds<=? AND tried<=? AND status IN ('queued','runn
 	if err == nil && (out.Status != current.Status || out.Outcome != current.Outcome) {
 		err = s.refreshNeeds(ctx, oneBinding, out.KeepID, out.TitleKey)
 	}
+	if err == nil && out.SelectionStop != "" {
+		// A stop that sent nothing leaves the selection where the last
+		// reading put it: with the job, which no longer has it.
+		_, err = s.db.ExecContext(ctx, stopSelectionSQL, out.ID)
+	}
 	return out, err
 }
+
+const stopSelectionSQL = `UPDATE keep_dispatches SET state='` + DispatchSelecting + `' WHERE job_id=? AND state='` + DispatchResumeReady + `'`
 
 // afterWrite moves a deadline the step set in its future but the write
 // clock at has reached to just after the write.

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/releasepolicy"
 )
 
@@ -152,6 +153,31 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 		s.ruledOutForKeep(review, t, p, rows, ranked, gated, trace)
 	}
 	return out, incomplete
+}
+
+// KeepWithinLimits reports whether a release an add recorded still meets the
+// stored profile's size and quality limits, by the rules that rank a search
+// row. The other rules were asked when the release was chosen. An add records
+// the release's name and size, not its indexer nor what that said about it,
+// so what depends on its source and resolution, the size limits, the lower
+// quality limit and the listed qualities, is asked only of a name that says
+// both; the quality limits only while no indexer keeps its own order (such
+// rows are not held to them).
+func (s *Service) KeepWithinLimits(t *core.Title, profile string, rel core.Release) (bool, error) {
+	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
+	if !ok {
+		return false, ErrUnknownProfile
+	}
+	rel.Info = releaseparse.Parse(rel.Name)
+	named := rel.Info.Source != core.SourceUnknown && rel.Info.ResolutionTier() > 0
+	if !named || rel.Target != nil && rel.Target.PackID != "" {
+		rel.Size = 0 // not asked: its limits are unknown, or it is the whole pack's
+	}
+	s.cfgMu.RLock()
+	ordered := len(s.indexerAddonOrder) > 0
+	s.cfgMu.RUnlock()
+	below := named && !ordered && belowPreferredQuality(rel.Info, p)
+	return !below && rejectPolicy(rel, t, p, core.ClientCaps{}, false, false) == "", nil
 }
 
 // countIndexerTorrents counts the torrents an indexer search returned,

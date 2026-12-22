@@ -938,6 +938,11 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 		if keepLeftover(ctx, id) {
 			return nil, errKeepLeftover
 		}
+		if keepTicketOf(ctx) != nil && (info.ID != id || !strings.EqualFold(info.Hash, req.InfoHash)) {
+			// As ResumeKeepSelection asks.
+			keepSelectionStopped(ctx, id, errKeepSelectOwner)
+			return nil, errKeepSelectOwner
+		}
 		if chosen, err = req.Choose(rdFiles(info)); err != nil {
 			if keepUndecided(ctx, err) {
 				return nil, err

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"slices"
 	"strings"
 	"testing"
@@ -95,6 +96,9 @@ type ownRun struct {
 	now     time.Time
 	removal bool // uncached items of cached-only adds are removed
 	key     string
+	kind    string // the account's provider
+	install string // the service's installation; the matcher's by default
+	private bool   // the first release's content is recorded as private
 	// followed is every item an open add ever recorded; readings counts the
 	// reconciliations.
 	followed []string
@@ -110,21 +114,25 @@ func newOwnRun(t *testing.T, account *ownAccount, releases int) *ownRun {
 func newOwnRunOn(t *testing.T, account *ownAccount, transport http.RoundTripper, releases int) *ownRun {
 	t.Helper()
 	s, j := execution(t)
-	o := &ownRun{s: s, j: j, account: account, now: executionTime, key: "test-key-123"}
+	o := &ownRun{s: s, j: j, account: account, now: executionTime, key: "test-key-123", kind: config.DebridRealDebrid, install: s.InstallID}
 	account.files = map[string][]string{}
 	for i := range releases {
 		account.files[rankedHash(i)] = []string{member}
 	}
 	o.s.Download = func() bool { return true }
+	o.s.StoredPrivate = func(_ context.Context, hash, _ string) (bool, error) { return o.private && hash == rankedHash(0), nil }
 	o.s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return o.now, nil })
 	o.s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(releases), nil }
-	db := store.OpenTest(t)
+	stored, _ := testDBs.Load(o.s.Store)
+	db := stored.(*sql.DB) // one database, as a server has
 	o.sql = db
 	o.db = func() *debrid.Service {
-		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: o.key}}},
-			debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return o.now },
+		svc := debrid.NewService(config.Debrid{RemoveUncached: o.removal, Providers: []config.DebridProvider{{ID: "one", Kind: o.kind, Enabled: true, APIKey: o.key}}},
+			debrid.Options{DB: db, InstallID: o.install, Now: func() time.Time { return o.now },
 				ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
-		check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+		if err := svc.SetKeepAdds(true, o.kind); !errors.Is(err, debrid.ErrKeepUnmeasured) { // such an account takes no Keep adds
+			check(t, err)
+		}
 		return svc
 	}
 	o.restart(t)
@@ -189,8 +197,8 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 	t.Helper()
 	src := ReconcileSources{Configured: o.svc.KeepAccountConfigured, Observe: o.svc.ObserveKeepAccount, Lookup: o.svc.LookupKeepItem, Claim: o.svc.ReadKeepClaim,
-		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault, nil), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
-			return o.svc.CanResumeKeepSelection(c, item, hash, known, o.s.Download())
+		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault, o.s.StoredPrivate), Download: o.s.Download, ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+			return o.svc.KeepResumeStop(c, item, hash, known, o.s.Download())
 		}}
 	in, _ := src.Pass()(t.Context(), d)
 	must(o.s.Store.SettleDispatch(t.Context(), keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
@@ -198,6 +206,8 @@ func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 }
 
 // next is when the job runs or its open add is read, whichever is due first.
+// Of what is due by then the add is read before the job runs, as in a turn
+// of the runner.
 func (o *ownRun) next(t *testing.T) (due time.Time, read []keep.Dispatch) {
 	t.Helper()
 	rows := o.open(t)
@@ -205,7 +215,7 @@ func (o *ownRun) next(t *testing.T) (due time.Time, read []keep.Dispatch) {
 	if o.j.RetryAt.After(due) {
 		due = o.j.RetryAt
 	}
-	if len(rows) > 0 && (rows[0].ReadAt.Before(due) || o.j.Park != "") {
+	if len(rows) > 0 && (!rows[0].ReadAt.After(due) || !rows[0].ReadAt.After(o.now) || o.j.Park != "") {
 		return rows[0].ReadAt, rows[:1]
 	}
 	return due, nil
@@ -228,6 +238,11 @@ func (o *ownRun) advance(t *testing.T) {
 		o.reconcile(t, read[0])
 	} else {
 		o.step(t, false)
+	}
+	// A selection is handed back to its job only when the job may take it.
+	stopped := o.j.SelectionStop != "" && (o.j.Park != "" || o.j.WaitUntil.After(o.now))
+	if rows := o.open(t); stopped && len(rows) > 0 && rows[0].State == keep.DispatchResumeReady {
+		t.Fatalf("stopped for %q until %v, and its selection was handed back", o.j.SelectionStop, o.j.WaitUntil.Sub(executionTime))
 	}
 }
 
@@ -254,7 +269,12 @@ func (o *ownRun) drive(t *testing.T, for_ time.Duration) {
 // most one send is spent on it.
 func TestOwnItem(t *testing.T) {
 	const waiting, downloading, finished, failed = "waiting_files_selection", "downloading", "downloaded", "error"
-	for _, job := range []string{"automatic", "automatic, one release", "picked"} {
+	// Every row runs all migrations for a schema of its own on PostgreSQL,
+	// two at a time in the whole process: there each combination runs once,
+	// for one kind of job in turn, not for all three. SQLite runs them all.
+	onPostgres := os.Getenv(store.TestPostgresEnv) != ""
+	for k, job := range []string{"automatic", "automatic, one release", "picked"} {
+		row := -1
 		for _, answer := range []string{"normal", "arrived", "dropped", "held"} {
 			for _, stranger := range []string{"", waiting, downloading, finished, failed} {
 				for _, appears := range []bool{false, true} {
@@ -262,6 +282,9 @@ func TestOwnItem(t *testing.T) {
 						continue
 					}
 					for _, crash := range []string{"", "before the send", "after the send"} {
+						if row++; onPostgres && (row+row/3+row/27)%3 != k { // 3 restarts, 9 strangers, 4 answers
+							continue
+						}
 						name := fmt.Sprintf("%s, %s, stranger %q appears with the add %v, restart %q", job, answer, stranger, appears, crash)
 						t.Run(name, func(t *testing.T) {
 							t.Parallel()

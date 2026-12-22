@@ -35,7 +35,7 @@ func (a *App) initKeep(installID string) {
 	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster, Enabled: a.keepOn,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
-				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, Vault: a.vault,
+				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
 				Inventories: a.debrid.KeepInventories, Add: a.debrid.AcquireForKeep,
 				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
@@ -284,9 +284,10 @@ func (a *App) keepProtected(ctx context.Context, item debrid.KeepRemoval) (bool,
 func (a *App) keepReconcile() *runner.Reconcile {
 	s := a.debrid
 	return &runner.Reconcile{Credentials: s.KeepCredentials, Observe: s.ObserveKeepAccount, RemovalStarted: s.KeepAdoptionRemovalStarted, Removals: s.RecoverKeepRemovals, SubscribeRemovals: s.SubscribeKeepRemovals, Evidence: match.ReconcileSources{
-		CanResume: func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
-			return s.CanResumeKeepSelection(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
+		ResumeStop: func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+			return s.KeepResumeStop(claim, item, hash, known, !a.cfg.Read().Debrid.CachedOnly)
 		},
+		Download:   func() bool { return !a.cfg.Read().Debrid.CachedOnly },
 		Content:    match.Content(a.vault, s.StoredPrivate),
 		Configured: s.KeepAccountConfigured, Observe: s.ObserveKeepAccount,
 		Lookup: s.LookupKeepItem, Claim: s.ReadKeepClaim, Clock: a.keepRunner.Store.DatabaseTime,

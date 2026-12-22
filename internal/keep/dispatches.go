@@ -72,7 +72,7 @@ type Dispatch struct {
 const (
 	DispatchAuthorized  = "authorized"   // the add may have left
 	DispatchSelecting   = "selecting"    // the item is known; a file selection may have left
-	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed
+	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed and handed it back to the job
 	DispatchPending     = "pending"      // our item is on the account, not yet usable
 )
 

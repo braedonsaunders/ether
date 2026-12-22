@@ -1,6 +1,7 @@
 package match
 
 import (
+	"context"
 	"fmt"
 	"go/ast"
 	"go/parser"
@@ -29,11 +30,11 @@ func TestEverySelectionStopHasARule(t *testing.T) {
 		"selection unavailable on this installation":               keep.StopDisprovable,
 		"creation not confirmed":                                   keep.StopDisprovable,
 		"creation or item identity not confirmed":                  keep.StopDisprovable,
-		"another installation":                                     keep.StopWaits,
+		"another installation":                                     keep.StopDisprovable,
 		"unsupported provider":                                     keep.StopWaits,
 		"invalid stored file target":                               keep.StopWaits,
 		"a private item on the account waits for a file selection": keep.StopWaits,
-		"an item on the account waits for a file selection":        keep.StopWaits,
+		"an item on the account waits for a file selection":        keep.StopTimed,
 		"permission denied":                                        keep.StopOnAccount,
 		"no selectable file":                                       keep.StopRepeats,
 		"file blocked by the provider":                             keep.StopRepeats,
@@ -121,6 +122,7 @@ func TestSelectionStopEnds(t *testing.T) {
 		files   []string
 		answers []string      // of the first release's selections; then ok
 		listed  time.Duration // when its item lists files; 0 from the start, <0 never
+		valid   time.Duration // until then a resumed selection is invalid
 		act     string        // retry, credentials, claim (found from then on) or finished (the item)
 
 		unclaimed bool          // the add's claim was never written
@@ -137,15 +139,21 @@ func TestSelectionStopEnds(t *testing.T) {
 		{name: "pack and file blocked", files: pair, answers: []string{"blocked", "blocked", "ok"}, ends: true, stop: keep.StopBlocked, after: time.Hour, asked: 2, loses: true},
 		{name: "file blocked, still blocked when the block ends", answers: []string{"blocked", "blocked", "ok"}, ends: true, stop: keep.StopBlocked, before: 7 * day, after: 7*day + time.Minute, asked: 2, loses: true},
 		{name: "file blocked, free when the block ends", answers: []string{"blocked", "ok"}, stop: keep.StopBlocked, before: 7 * day, after: 7*day + time.Hour, asked: 2},
-		{name: "no files, listed after two days", answers: []string{"ok"}, listed: 2*day - time.Hour, stop: keep.StopNoFile, before: day, after: 2*day + time.Hour, asked: 1},
-		{name: "no files, never listed", answers: []string{"ok"}, listed: -1, ends: true, stop: keep.StopNoFile, before: 7 * day, after: 8*day + time.Hour},
+		{name: "no files, listed after two hours", answers: []string{"ok"}, listed: 2 * time.Hour, stop: keep.StopNoFile, before: 6 * time.Hour, after: 7 * time.Hour, asked: 1},
+		{name: "no files, listed shortly before the day is over", answers: []string{"ok"}, listed: 23 * time.Hour, stop: keep.StopNoFile, before: day, after: day + time.Hour, asked: 1},
+		{name: "invalid, valid shortly before the day is over", answers: []string{"lost", "ok"}, valid: 23 * time.Hour, stop: keep.StopInvalid, before: day, after: day + time.Hour, asked: 2},
+		{name: "invalid, valid after two days", answers: []string{"lost", "ok"}, valid: 2 * day, ends: true, stop: keep.StopInvalid, before: day, after: day + time.Hour, asked: 1},
+		{name: "no files, listed after two days", answers: []string{"ok"}, listed: 2 * day, ends: true, stop: keep.StopNoFile, before: day, after: day + time.Hour},
+		{name: "no files, never listed", answers: []string{"ok"}, listed: -1, ends: true, stop: keep.StopNoFile, before: day, after: day + time.Hour},
 		{name: "both answers lost", answers: []string{"lost", "lost", "ok"}, ends: true, stop: keep.StopSelectionsSpent, after: 2 * time.Hour, asked: 2, loses: true},
 		{name: "account refuses, nothing changes", answers: []string{"denied"}, stop: keep.StopPermission, before: 20 * day, asked: 1},
 		{name: "account refuses, credentials change", answers: []string{"denied", "ok"}, act: "credentials", at: 2 * day, ends: true, stop: keep.StopPermission, before: 2 * day, after: 2*day + time.Hour, asked: 1},
-		{name: "account refuses, retry, allowed", answers: []string{"denied", "ok"}, act: "retry", at: 2 * day, stop: keep.StopPermission, before: 2 * day, after: 2*day + 10*time.Minute, asked: 2},
+		{name: "account refuses, retry, allowed", answers: []string{"denied", "ok"}, act: "retry", at: 2 * day, stop: keep.StopPermission, before: 2 * day, after: 2*day + 30*time.Minute, asked: 2},
 		{name: "account refuses, retry, refuses again, retry", answers: []string{"denied", "denied", "ok"}, act: "retry", at: 2 * day, again: true, ends: true, stop: keep.StopPermission, before: 3 * day, after: 3*day + 10*time.Minute, asked: 2},
 		{name: "claim never written", answers: []string{"lost", "ok"}, unclaimed: true, ends: true, stop: keep.StopNotOurs, before: day, after: day + time.Hour, asked: 1},
 		{name: "claim never written, both answers lost", files: pair, answers: []string{"blocked", "lost", "ok"}, unclaimed: true, ends: true, stop: keep.StopSelectionsSpent, after: 2 * time.Hour, asked: 2},
+		{name: "claim never written, file blocked", answers: []string{"blocked", "ok"}, unclaimed: true, ends: true, stop: keep.StopBlocked, before: 7 * day, after: 7*day + time.Hour, asked: 1},
+		{name: "claim never written, no files", answers: []string{"ok"}, listed: -1, unclaimed: true, ends: true, stop: keep.StopNoFile, before: day, after: day + time.Hour},
 		{name: "claim read after two hours", answers: []string{"lost", "ok"}, unclaimed: true, act: "claim", at: 2 * time.Hour, stop: keep.StopNotOurs, before: 2 * time.Hour, after: 3 * time.Hour, asked: 2},
 		{name: "claim never written, the item finishes", answers: []string{"lost", "ok"}, unclaimed: true, act: "finished", at: 2 * time.Hour, stop: keep.StopNotOurs, before: 2 * time.Hour, after: 3 * time.Hour, asked: 1},
 	} {
@@ -167,6 +175,15 @@ func TestSelectionStopEnds(t *testing.T) {
 						account.filesAt = executionTime.Add(tc.listed)
 						if tc.listed < 0 {
 							account.filesAt = executionTime.Add(1000 * day)
+						}
+					}
+					if tc.valid != 0 {
+						resume := o.s.ResumeSelection
+						o.s.ResumeSelection = func(ctx context.Context, id string, q debrid.KeepResume) error {
+							if o.now.Before(executionTime.Add(tc.valid)) {
+								return debrid.ErrKeepInvalid
+							}
+							return resume(ctx, id, q)
 						}
 					}
 					if picked {

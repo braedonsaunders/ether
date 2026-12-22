@@ -153,6 +153,9 @@ func TestReleaseOpenForAnotherTitle(t *testing.T) {
 					if r.Verdict != runner.Retry || !errors.Is(r.Err, keep.ErrDispatchOpen) {
 						t.Fatalf("title %d: %+v", i, r)
 					}
+					if until := core.SourceRetryAt(r.Err); tc.stopped && !tc.picked && !until.Equal(executionTime.Add(keep.HeldFor)) {
+						t.Fatalf("title %d tries again at %v", i, until)
+					}
 				}
 				j = finish(t, s, j, r)
 				for _, a := range j.Attempts {

@@ -325,8 +325,8 @@ func TestPermissionStopWakes(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				claimed(t, svc, must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))[0])
 				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime,
-					Content: Content(s.Vault, nil), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
-						return svc.CanResumeKeepSelection(c, item, hash, known, downloads)
+					Content: Content(s.Vault, nil), ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+						return svc.KeepResumeStop(c, item, hash, known, downloads)
 					}}
 				read := func() {
 					t.Helper()

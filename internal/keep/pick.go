@@ -218,7 +218,8 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 // adds, the send cap or the spent-send rule).
 var pickFailures = map[string]string{
 	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", "gone": "gone",
-	"unconfirmed-miss": "not-arrived", // a repeated clean miss, once it spends
+	// Repeated misses, once they spend.
+	unconfirmedMiss: "not-arrived", unselectedMiss: attemptFailed,
 }
 
 // pickFailure is why the failed pick p of job j ended: one of pickFailures'

@@ -160,8 +160,8 @@ func TestDeadContent(t *testing.T) {
 				t.Cleanup(svc.Close)
 				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
 				s.Inventories, s.Add, s.Claim, s.ResumeSelection = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection
-				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, nil), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
-					return svc.CanResumeKeepSelection(c, item, hash, known, true)
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, nil), ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+					return svc.KeepResumeStop(c, item, hash, known, true)
 				}}
 				if when == "before the send" {
 					markDead(t, s, rankedHash(0))
@@ -261,8 +261,8 @@ func TestStoredPrivateContent(t *testing.T) {
 				core.ForgetPrivateHashes()
 				claimed(t, svc, open[0])
 				now = open[0].ReadAt.Add(time.Minute)
-				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, svc.StoredPrivate), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
-					return svc.CanResumeKeepSelection(c, item, hash, known, true)
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, svc.StoredPrivate), ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
+					return svc.KeepResumeStop(c, item, hash, known, true)
 				}}
 				in, err := src.Pass()(ctx, open[0])
 				check(t, err)

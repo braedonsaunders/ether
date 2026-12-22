@@ -120,7 +120,7 @@ func TestDownloadRuleOverAJob(t *testing.T) {
 					o.svc.UpdateConfig(cfg)
 				})
 				o.step(t, false)
-			}, sends: 1, stop: "a private item on the account waits for a file selection"},
+			}, sends: 1, stop: debrid.KeepStopTrial}, // the trial is over; the next release waits for the settings
 		{name: "turns private between add and selection",
 			run:   func(t *testing.T, o *ownRun) { at(o, func() { markPrivate(t, o.s) }); o.step(t, false) },
 			sends: 1, stop: "a private item on the account waits for a file selection"},

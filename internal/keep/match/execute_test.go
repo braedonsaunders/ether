@@ -931,7 +931,8 @@ func TestResumeWait(t *testing.T) {
 				t.Fatal("unexpected selection")
 				return nil
 			}
-			r := p.resume(t.Context(), j, d)
+			p.Download = func() bool { return true }
+			r := p.resume(t.Context(), j, d, "HD")
 			if !p.loaded || p.reload["other"] || p.reload[a.Fingerprint] != (name == "sent" || name == "refused after send" || name == "permission") {
 				t.Errorf("inventory reset: %v %v", p.loaded, p.reload)
 			}
@@ -975,7 +976,7 @@ func TestResumeTransportReportedOnEntry(t *testing.T) {
 	j.WaitingSince = executionTime
 	for _, outcome := range []keep.JobOutcome{keep.JobDownloading, keep.JobWaiting} {
 		j.Outcome = outcome
-		if r := p.resume(t.Context(), j, d); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
+		if r := p.resume(t.Context(), j, d, "HD"); r.Verdict != runner.Retry || !errors.Is(r.Err, debrid.ErrTransport) {
 			t.Fatal(r)
 		}
 		if bytes.Count(log.Bytes(), []byte("provider transport failure")) != 1 || bytes.Contains(log.Bytes(), []byte("private detail")) {

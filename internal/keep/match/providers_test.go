@@ -50,7 +50,7 @@ func TestExecuteProviders(t *testing.T) {
 			t.Run(kind+"/"+state, func(t *testing.T) {
 				ctx := t.Context()
 				s, j := execution(t)
-				s.Download = func() bool { return state == "pending" }
+				s.Download = func() bool { return state == "pending" || state == "selection-denied" }
 				adds := 0
 				transport := scriptedProvider(t, s, j, kind, state, &adds)
 				cfg := config.Debrid{RemoveUncached: true, Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}}

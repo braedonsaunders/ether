@@ -88,7 +88,10 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		return r, false
 	}
 	if i < 0 && w.open != nil && j.Adds < keep.MaxAdds {
-		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Retry, keep.ErrDispatchOpen, w.open.ID, w.open.TorrentInfoHash()
+		// The other title may stay stopped for long: try again as rarely as
+		// for a release passed over.
+		r.Verdict, r.Found, r.FoundContent = runner.Retry, w.open.ID, w.open.TorrentInfoHash()
+		r.Err = &core.SourceCooldownError{Until: now.Add(keep.HeldFor), Cause: keep.ErrDispatchOpen}
 		return r, false
 	}
 	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
@@ -183,7 +186,7 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 		case class == debrid.KeepPreSendHeld:
 			until := core.SourceRetryAt(err)
 			if !until.After(now) {
-				until = now.Add(6 * time.Hour)
+				until = now.Add(keep.HeldFor)
 			}
 			here = sooner(here, until)
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
@@ -330,19 +333,21 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	return d, true
 }
 
+// downloads reports whether the server starts downloads now.
+func (p *pass) downloads() bool { return p.Download != nil && p.Download() }
+
 func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
-	canDownload := func() bool { return p.Download != nil && p.Download() }
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, rel.InfoHash, rel.ID)
 		return c, err
 	}
-	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
+	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && p.downloads(), AllowDownload: p.downloads, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
-		if !req.CachedOnly && !canDownload() {
+		if !req.CachedOnly && !p.downloads() {
 			return keep.ErrStale
 		}
 		if req.CredentialFP != a.CredentialFP || !current(p.accounts) {
@@ -392,7 +397,7 @@ func (p *pass) bindSelection(ctx context.Context, j keep.Job, id string, sel deb
 // resume finishes the file selection of the add d. For a picked job (Run
 // checked d with Resume.dispatched) the release carries the pick's stored
 // target and its sticky private flag.
-func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.Result {
+func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile string) runner.Result {
 	r := runner.Result{Coverage: j.Coverage}
 	// ended closes the add as failed, as it would have at its answer.
 	ended := func() runner.Result {
@@ -409,7 +414,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 			return runner.Result{Err: err}
 		}
 		slog.Warn("keep: selection stopped", "dispatch", d.ID, "reason", reason)
-		until, failed := d.Stopped(reason, debrid.KeepStopUntil(r.Err, at), at)
+		until, failed := d.Stopped(reason, debrid.KeepStopUntil(r.Err, at), !p.downloads(), at)
 		if failed {
 			if r = ended(); r.Settle != nil {
 				r.Settle.SelectionStop = reason
@@ -430,7 +435,7 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 	case d.SelectCount >= keep.MaxSelections:
 		return stop(keep.StopSelectionsSpent)
 	}
-	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, InfoHash: d.ContentKey, Private: d.Private}
+	rel := core.Release{Protocol: core.ProtocolTorrent, ID: d.ReleaseID, Name: d.ReleaseName, Size: d.ReleaseSize, InfoHash: d.ContentKey, Private: d.Private}
 	var pick Resume
 	if j.Reason == keep.ReasonPicked && json.Unmarshal([]byte(j.ResumeRelease), &pick) == nil {
 		rel.Private = rel.Private || pick.Private
@@ -453,6 +458,14 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		return runner.Result{Err: err}
 	} else if c.Dead {
 		return ended() // whatever its account says
+	}
+	if p.WithinLimits != nil {
+		// The profile may have changed since the release was ranked.
+		if ok, err := p.WithinLimits(t, profile, rel); err != nil {
+			return runner.Result{Err: err}
+		} else if !ok {
+			return ended()
+		}
 	}
 	var sent bool
 	r.Err = p.ResumeSelection(ctx, d.ProviderID, debrid.KeepResume{Sent: &sent,
@@ -496,6 +509,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 			ClaimID: rc.ClaimID, Origin: keep.ClaimOrigin(rc.Origin), Proof: keep.ClaimProof(rc.Proof),
 		},
 	}
+	in.CachedOnly = !p.downloads()
 	r.Settle = in
 	defer func() { in.RetryAt = core.SourceRetryAt(r.Err) }()
 	if !rc.Sent {

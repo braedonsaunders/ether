@@ -160,7 +160,7 @@ func TestActionRetryAtAStoppedSelection(t *testing.T) {
 					if reason == StopBlocked {
 						until = testEpoch.Add(7 * 24 * time.Hour)
 					}
-					due, _ := d.Stopped(reason, until, clock.db)
+					due, _ := d.Stopped(reason, until, false, clock.db)
 					j.StopSelection(reason, due)
 					j = must(s.UpdateJob(ctx, j))
 					_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET read_at=? WHERE dispatch_id=?`, ms(testEpoch.Add(24*time.Hour)), d.ID))

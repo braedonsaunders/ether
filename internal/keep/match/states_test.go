@@ -94,7 +94,8 @@ func TestSearchState(t *testing.T) {
 					}
 					return debrid.ErrBlockedFile
 				}
-				r = s.newPass().resume(ctx, j, d)
+				s.Download = func() bool { return true }
+				r = s.newPass().resume(ctx, j, d, "HD")
 			}
 			got := must(runner.Continuation(r)(j, keep.Settled{Current: true, Decision: keep.DispatchDecision{Action: keep.DispatchRelease}}, executionTime))
 			got.OwnerNode = j.OwnerNode

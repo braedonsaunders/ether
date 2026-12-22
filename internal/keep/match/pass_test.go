@@ -103,8 +103,11 @@ func TestSelectionPass(t *testing.T) {
 			src.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
 				return debrid.KeepClaim{ItemID: "item"}, name != "missing", nil
 			}
-			src.CanResume = func(c debrid.KeepClaim, id, _ string, _ debrid.KeepContent) bool {
-				return name != "disabled" && c.ItemID == id
+			src.ResumeStop = func(c debrid.KeepClaim, id, _ string, _ debrid.KeepContent) string {
+				if name == "disabled" || c.ItemID != id {
+					return keep.StopAddsOff
+				}
+				return ""
 			}
 			d := rcDispatch(func(d *keep.Dispatch) { d.ItemID = "item" })
 			if name == "unsupported" {

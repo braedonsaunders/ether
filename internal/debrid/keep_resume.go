@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,16 +27,26 @@ type KeepResume struct {
 	AuthorizeSelect               func(context.Context, KeepSelection) error
 }
 
-// CanResumeKeepSelection reports whether the selection of item's files may
-// be sent now: this installation's claim c, as reconciliation read it, says
-// the add created the item, and the rule for a request that can start a
+// KeepResumeStop is why the selection of item's files may not be sent now,
+// "" when it may: this installation's claim c, as reconciliation read it,
+// says the add created the item, and the rule for a request that can start a
 // download allows it (keepMayLeave). ResumeKeepSelection checks both again.
-func (s *Service) CanResumeKeepSelection(c KeepClaim, item, hash string, known KeepContent, downloads bool) bool {
+func (s *Service) KeepResumeStop(c KeepClaim, item, hash string, known KeepContent, downloads bool) string {
+	switch {
+	case c.InstallID != "" && c.InstallID != s.opts.InstallID:
+		return "another installation"
+	case !s.keepSelectable(c, item):
+		return KeepSelectionStop(errKeepSelectOwner, false)
+	}
 	var off error
 	if !downloads {
 		off = errKeepDownloadOff
 	}
-	return s.keepSelectable(c, item) && keepMayLeave(s.keepAdds.enabled(config.DebridRealDebrid), strings.ToLower(hash), known, false, off) == nil
+	err := keepMayLeave(s.keepAdds.enabled(config.DebridRealDebrid), strings.ToLower(hash), known, false, off)
+	if err == nil {
+		return ""
+	}
+	return cmp.Or(KeepSelectionStop(err, false), "selection unavailable on this installation")
 }
 
 func (s *Service) keepSelectable(c KeepClaim, item string) bool {
@@ -111,11 +122,21 @@ func KeepSelectionStops() []string {
 // ends: a file the provider blocks is remembered for so long. Zero for one
 // that has no such time.
 func KeepStopUntil(err error, now time.Time) time.Time {
+	var known rememberedBlock
+	if errors.As(err, &known) {
+		return known.until
+	}
 	if errors.Is(err, ErrBlockedFile) {
 		return now.Add(answerBlockedTTL)
 	}
 	return time.Time{}
 }
+
+// rememberedBlock is ErrBlockedFile from memory, with the time it ends.
+type rememberedBlock struct{ until time.Time }
+
+func (rememberedBlock) Error() string { return ErrBlockedFile.Error() }
+func (rememberedBlock) Unwrap() error { return ErrBlockedFile }
 
 // keepChoiceRefused is why the choice of a file of a waiting item failed
 // with err. A list of files Keep's chooser refuses proves the item holds
@@ -212,6 +233,10 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 	if err != nil {
 		return fmt.Errorf("%w: %w", keepChoiceRefused(files, err), err)
 	}
+	// What the first selection asks before it goes out (accountPacer.acquire).
+	if a := e.api.answer(ctx, fileAnswerKey(hash, chosen.Path, chosen.Size, chosen.ID), s.now()); a.verdict == answerBlockedFile {
+		return rememberedBlock{a.expires}
+	}
 	send := func(ids string) error {
 		var sent bool
 		err := p.send(ctx, apiRequest{method: http.MethodPost, path: "/torrents/selectFiles/" + url.PathEscape(c.ItemID), form: url.Values{"files": {ids}}, dispatched: &sent}, nil)
@@ -226,5 +251,12 @@ func (s *Service) ResumeKeepSelection(ctx context.Context, providerID string, q 
 			return e.withCooldown(err)
 		}
 	}
-	return e.withCooldown(send(chosen.ID))
+	err = send(chosen.ID)
+	if errors.Is(err, ErrBlockedFile) {
+		// Remembered as any refusal of a Keep add is.
+		if rerr := s.noteKeepOutcome(ctx, e, hash, err); rerr != nil {
+			err = errors.Join(err, rerr)
+		}
+	}
+	return e.withCooldown(err)
 }

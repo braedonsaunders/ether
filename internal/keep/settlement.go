@@ -62,8 +62,13 @@ type Settlement struct {
 	// item that is not the add's. Nothing was added; the release is passed
 	// over there (HeldUntil), not spent.
 	Held bool
-	// CanResume is the local eligibility check for the observed selection.
+	// CanResume is the local eligibility check for the observed selection;
+	// ResumeStop is why it failed, when that is known.
 	CanResume  bool
+	ResumeStop string
+	// CachedOnly: the server starts no download now, so no selection of a
+	// waiting item is sent again.
+	CachedOnly bool
 	DispatchID string
 	Receipt    Receipt
 	Claim      Claim
@@ -259,33 +264,36 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		}
 		// A selection that stopped on the add's own item: the title waits,
 		// tries again, or the add has failed (Dispatch.Stopped).
-		stop, until, failed := "", time.Time{}, false
+		stop, until, ended := "", time.Time{}, ""
+		// can: the selection of the add's own item can be sent.
+		can := dec.Action == DispatchResume && dec.Created && in.CanResume && !(d.SelectCount > 0 && d.ItemID != dec.ItemID)
 		why := cmp.Or(in.SelectionStop, j.SelectionStop) // of a job the closed add leaves failed
 		switch {
 		case inline:
 			if dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending && in.SelectionStop != "" {
 				stop = in.SelectionStop
-				until, failed = d.Stopped(stop, in.StopUntil, at)
+				var failed bool
+				if until, failed = d.Stopped(stop, in.StopUntil, in.CachedOnly, at); failed {
+					ended = attemptFailed
+				}
 			}
-		case (dec.Action == DispatchFollow || dec.Action == DispatchResume) && j.active() && dec.Ours && in.Reading.Item == ItemSelect:
-			rule, stopped := StopRuleOf(j.SelectionStop)
+		case j.active() && dec.Ours && in.Reading.Item == ItemSelect && (dec.Action == DispatchFollow || dec.Action == DispatchResume):
+			ended = d.unselected(j, in, can, at)
 			switch {
-			case rule == StopOnAccount:
-				// An account that refuses is not the release's failure.
 			case d.SelectCount >= MaxSelections:
-				_, failed = d.Stopped(StopSelectionsSpent, time.Time{}, at)
 				why = cmp.Or(why, StopSelectionsSpent)
-			case !dec.Created && (rule == StopDisprovable || !stopped) && d.Unproven(at):
-				failed, why = true, StopNotOurs
+			case !dec.Created:
+				why = cmp.Or(why, StopNotOurs)
 			}
+			why = cmp.Or(why, in.ResumeStop, StopNotResumable)
 		}
-		if failed {
-			dec.Action, stop = DispatchClose, ""
+		if ended != "" {
+			dec.Action, dec.Charge, stop = DispatchClose, !d.Charged, ""
 		}
 		// What happened to the send, before any rewrite below.
 		outcome := attemptOutcome(dec, in, d)
-		if failed {
-			outcome = "failed"
+		if ended != "" {
+			outcome = ended
 		}
 		if !j.active() && (dec.Action == DispatchFollow || dec.Action == DispatchResume) {
 			// No job wants the item any more: it stays on the account as a
@@ -296,9 +304,27 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// wait. Keep blocked items pending so newly available proof or
 		// permission can make the same item actionable on a later reading.
 		selection := !inline && in.Reading.Item == ItemSelect && (dec.Action == DispatchResume || dec.Action == DispatchFollow)
-		resume := selection && dec.Action == DispatchResume && dec.Created && in.CanResume && !(d.SelectCount > 0 && d.ItemID != dec.ItemID)
+		resume := selection && dec.Action == DispatchResume && can
 		if selection && !resume {
 			dec.Action = DispatchFollow
+		}
+		// An unchanged observation must not replace a selection wait, unless
+		// it disproves the reason the selection stopped for. The row's state
+		// does not count for a stopped one: a setting that goes off and on
+		// moves it. The last turn, after the limit, replaces any wait but the
+		// two that go on, and is given once.
+		last := resume && d.waited(at) && !d.lastTurn() && !j.held(at)
+		selectionState := d.State == DispatchSelecting || d.State == DispatchResumeReady
+		same := selectionState
+		if j.SelectionStop != "" {
+			rule, _ := StopRuleOf(j.SelectionStop)
+			same = rule != StopDisprovable
+		}
+		same = same && d.ItemID == dec.ItemID && !last
+		// A stop with a due time waits for it as one without waits for evidence.
+		passive := j.Park != "" || j.Status == JobParked && j.SelectionStop != "" && ms(j.WaitUntil) > ms(at)
+		if selection && same && passive && j.Park == "" && j.WaitUntil.Before(dec.ReadAt) {
+			dec.ReadAt = j.WaitUntil // read when the stop ends: that reading hands the selection back
 		}
 		unreadable := in.Reading.State == ReadFailed || in.Reading.State == ReadPartial
 		out = Settled{Decision: dec, Unreadable: unreadable, Current: current, Adopt: adopt, Malformed: !stamped(ms(d.AuthorizedAt))}
@@ -328,7 +354,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			j.Adds++
 		}
 		if appended {
-			j = addAttempt(j, Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey})
+			a := Attempt{ReleaseID: id, Outcome: outcome, Content: d.ContentKey}
+			if outcome == attemptHeld {
+				a.Until = ms(at.Add(HeldFor))
+			}
+			j = addAttempt(j, a)
 		}
 		if dec.Action == DispatchBind && j.active() && out.Current {
 			if d.Private && !descriptorPrivate {
@@ -388,7 +418,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				state = DispatchPending
 			} else if dec.Action == DispatchResume {
 				state = DispatchSelecting
-				if resume {
+				if resume && (!(same && passive) || d.lastTurn()) {
+					// The selection is handed back to the job, which can take
+					// it now or at a time of its own; not while its stop stands.
 					state = DispatchResumeReady
 				}
 			}
@@ -396,6 +428,9 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if dec.Action == DispatchWait && !stamped(ms(d.AuthorizedAt)) {
 				// Its backoff runs from updated_at (settleRules).
 				updated = d.UpdatedAt
+			}
+			if d.State == state && state == DispatchResumeReady && !last {
+				updated = d.UpdatedAt // since when (lastTurn)
 			}
 			err = changed(tx.ExecContext(ctx, settleMoveSQL, state, item, queue, ms(dec.ReadAt), ms(updated), d.ID))
 			if err == nil && in.Reading.State == ReadLookup && item != d.ItemID && d.SelectCount > 0 && d.SelectCount < MaxSelections {
@@ -418,21 +453,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 				n.OwnerNode = j.OwnerNode
 			}
 			if !inline && current && (n.Status == JobParked || n.Status == JobQueued) {
-				// The continuation normally follows the dispatch deadline. An
-				// unchanged observation must not replace a selection wait, unless
-				// it disproves the reason the selection stopped for. The row's
-				// state does not count for a stopped one: a setting that goes
-				// off and on moves it.
-				selectionState := d.State == DispatchSelecting || d.State == DispatchResumeReady
-				stands := selectionState
-				if j.SelectionStop != "" {
-					rule, _ := StopRuleOf(j.SelectionStop)
-					stands = rule != StopDisprovable
-				}
-				same := stands && d.ItemID == dec.ItemID
+				// The continuation normally follows the dispatch deadline.
 				retry := j.Outcome == JobWaiting && (!j.WaitingSince.IsZero() || !j.RetryAt.IsZero())
-				// A stop with a due time waits for it as one without waits for evidence.
-				passive := j.Park != "" || j.Status == JobParked && j.SelectionStop != "" && ms(j.WaitUntil) > ms(at)
 				waiting := passive || retry && selectionState
 				switch {
 				case out.Adopt || dec.Action == DispatchClose || resume && !(same && waiting):
@@ -451,7 +473,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 					}
 					n = j
 				case selection:
-					out.SelectionStopped = StopNotResumable
+					out.SelectionStopped = cmp.Or(in.ResumeStop, StopNotResumable)
 					if !dec.Created {
 						out.SelectionStopped = StopNotOurs
 					}
@@ -631,16 +653,17 @@ func oneItem(d Dispatch, in Settlement) bool {
 // ("" when it has none, or it is not known) for this job: its last recorded
 // send was refused, failed, never arrived or found no account, or
 // UnconfirmedMisses of its sends were never seen on the account before a
-// clean reading missed them. Every release of a spent content is spent
+// clean reading missed them, or their file selection did not get through
+// (unselectedMiss). Every release of a spent content is spent
 // (Attempt). Matching skips a spent release and found never names one.
 func Spent(attempts []Attempt, id, hash string) bool {
 	switch lastOutcome(attempts, id, hash) {
-	case "refused", "failed", "not-arrived", "no-account":
+	case "refused", attemptFailed, "not-arrived", "no-account":
 		return true
 	}
 	misses := 0
 	for _, a := range attempts {
-		if a.Outcome == unconfirmedMiss && a.about(id, hash) {
+		if (a.Outcome == unconfirmedMiss || a.Outcome == unselectedMiss) && a.about(id, hash) {
 			misses++
 		}
 	}
@@ -655,13 +678,27 @@ func Spent(attempts []Attempt, id, hash string) bool {
 // UnconfirmedMisses of these spend it.
 const unconfirmedMiss = "unconfirmed-miss"
 
+// unselectedMiss is the attempt record of an add whose item waits for its
+// file selection on a server that starts no download (Dispatch.unselected):
+// the selection did not get through and is not sent again. The item stays on
+// the account, claimed as the add's own.
+const unselectedMiss = "unselected"
+
+// attemptFailed is the attempt record of an add whose item can never be of
+// use.
+const attemptFailed = "failed"
+
 // UnconfirmedMisses spends a release for a job: two sends again after the
-// first unconfirmed miss, then the next candidate.
+// first miss, unconfirmed or unselected, then the next candidate.
 const UnconfirmedMisses = 3
 
 // attemptHeld is the attempt record of a release an account has already
 // under an item Keep may not use.
 const attemptHeld = "held"
+
+// HeldFor is how long a release is passed over on an account that has its
+// torrent already.
+const HeldFor = 6 * time.Hour
 
 // HeldNote records that every account that could take the release id of
 // content hash has its torrent already, until the given time.
@@ -716,7 +753,7 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 	case in.Reading.State == ReadLookup && in.Reading.Item == ItemNoAccount:
 		return "no-account"
 	case in.Receipt.Outcome == ReceiptFailed || (in.Reading.Item == ItemFailed || in.Reading.Item == ItemUnusable) && linkOf(d, in.Receipt, in.Claim, in.Reading.ItemID, in.Reading.QueueID) != LinkNone:
-		return "failed"
+		return attemptFailed
 	case in.Receipt.Outcome == ReceiptNone && strange(d, in), resendable(d, in):
 		return unconfirmedMiss
 	}

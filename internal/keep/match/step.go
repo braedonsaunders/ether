@@ -38,6 +38,7 @@ type Sources struct {
 	StoredPrivates    *TermNote                                                       // shared by the passes
 	Title             func(context.Context, core.RatingKey) (*core.Title, error)
 	Search            func(context.Context, *core.Title, string) ([]core.Release, error)
+	WithinLimits      func(t *core.Title, profile string, rel core.Release) (bool, error) // resolver.KeepWithinLimits; nil allows every release
 	Inventories       func(context.Context) []debrid.KeepInventory
 	UsenetFingerprint string
 	MemberHealth      func(context.Context, vault.Key, vault.Member) (vault.Health, time.Time)
@@ -280,7 +281,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		d, ok = p.copyOf(ctx, j, k.Profile, prior, picked, now)
 		sawPrivate = picked && d.result.PickPrivate
 		if !ok {
-			return p.resume(stepCtx, j, *selecting)
+			return p.resume(stepCtx, j, *selecting, k.Profile)
 		}
 	}
 	if !ok && p.own == nil {
@@ -347,7 +348,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		if !p.verified(ctx, &d) {
 			r.Release()
 			if selecting != nil {
-				return p.resume(stepCtx, j, *selecting)
+				return p.resume(stepCtx, j, *selecting, k.Profile)
 			}
 			delete(p.results, key)
 			resume := d.result.ResumeRelease
@@ -360,7 +361,7 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			r.Settle, r.Err = p.adopt(ctx, j, &d)
 			if selecting != nil && errors.Is(r.Err, keep.ErrTitleAddOpen) {
 				r.Release()
-				return p.resume(stepCtx, j, *selecting) // it found only the add's own item
+				return p.resume(stepCtx, j, *selecting, k.Profile) // it found only the add's own item
 			}
 			if r.Err != nil {
 				r.Verdict = runner.Retry

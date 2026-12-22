@@ -228,20 +228,27 @@ func TestKeepPrivateAddPerProvider(t *testing.T) {
 }
 
 // The same rule says which waiting selections reconciliation makes ready.
-func TestCanResumeKeepSelectionRule(t *testing.T) {
+func TestKeepResumeStop(t *testing.T) {
 	s := keepAll(newLifecycle(t, "realdebrid", "ready").service(store.OpenTest(t), nil))
 	c := KeepClaim{InstallID: claimTestInstall, Lane: "keep-add", State: claimAcked, Origin: originCreated, Proof: proofStrong, ItemKind: itemTorrent, ItemID: "77"}
-	can := func(k KeepContent, downloads bool) bool {
-		return s.CanResumeKeepSelection(c, "77", testHash, k, downloads)
+	can := func(k KeepContent, downloads bool) string {
+		return s.KeepResumeStop(c, "77", testHash, k, downloads)
 	}
-	got := []bool{can(KeepContent{}, true), can(KeepContent{Private: true}, true), can(KeepContent{Dead: true}, true), can(KeepContent{}, false)}
+	got := []string{can(KeepContent{}, true), can(KeepContent{Private: true}, true), can(KeepContent{Dead: true}, true), can(KeepContent{}, false)}
 	t.Cleanup(core.ForgetPrivateHashes)
 	core.NotePrivateHashes(t.Context(), []string{testHash})
 	got = append(got, can(KeepContent{}, true))
 	core.ForgetPrivateHashes()
 	s.keepAdds.set(false, "realdebrid")
-	if got = append(got, can(KeepContent{}, true)); !slices.Equal(got, []bool{true, false, false, false, false, false}) {
-		t.Fatal(got)
+	got = append(got, can(KeepContent{}, true))
+	s.keepAdds.set(true, "realdebrid")
+	c.InstallID = "another"
+	got = append(got, can(KeepContent{}, true))
+	c.InstallID, c.Proof = claimTestInstall, proofWeak
+	got = append(got, can(KeepContent{}, true))
+	const private = "a private item on the account waits for a file selection"
+	if want := []string{"", private, "selection unavailable on this installation", "download permission unavailable", private, "adds disabled", "another installation", "creation or item identity not confirmed"}; !slices.Equal(got, want) {
+		t.Fatalf("got  %q\nwant %q", got, want)
 	}
 }
 

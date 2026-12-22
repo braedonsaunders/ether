@@ -36,10 +36,12 @@ var notQueued = debrid.IsKeepNotQueued
 // ReconcileSources supplies a pass's reads: debrid.Service's
 // ObserveKeepAccount (one account's scheduled reading, which tracks
 // incomplete HTTP successes), LookupKeepItem, ReadKeepClaim,
-// KeepAccountConfigured, CanResumeKeepSelection and the database clock
-// (keep.Store.DatabaseTime).
+// KeepAccountConfigured, KeepResumeStop and the database clock
+// (keep.Store.DatabaseTime). Download says whether the server starts
+// downloads; without it, it does.
 type ReconcileSources struct {
-	CanResume  func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool
+	ResumeStop func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) string
+	Download   func() bool
 	Content    func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
@@ -173,10 +175,12 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 	return func(ctx context.Context, d keep.Dispatch) (keep.Settlement, error) {
 		ev := a.Evidence(ctx, d)
 		in := Reduce(d, ev)
-		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.CanResume != nil {
+		in.CachedOnly = s.Download != nil && !s.Download()
+		if in.Reading.Item == keep.ItemSelect && d.ProviderKind == config.DebridRealDebrid && ev.ClaimFound && s.ResumeStop != nil {
 			known := ev.Content
 			known.Private = known.Private || d.Private
-			in.CanResume = s.CanResume(ev.Claim, in.Reading.ItemID, d.ContentKey, known)
+			in.ResumeStop = s.ResumeStop(ev.Claim, in.Reading.ItemID, d.ContentKey, known)
+			in.CanResume = in.ResumeStop == ""
 		}
 		for _, err := range []error{ev.ClaimErr, ev.ContentErr, ev.Lookup.Err, ev.Reading.Err, ev.DetailErr} {
 			if at := core.SourceRetryAt(err); at.After(in.RetryAt) {
