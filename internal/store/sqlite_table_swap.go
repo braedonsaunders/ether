@@ -785,7 +785,7 @@ func (w tableSwap) copyTurn(ctx context.Context, db *sql.DB, plan swapPlan, curs
 	_, err := runOnlineStep(withSQLiteIndexBuild(ctx), db, func(ctx context.Context, tx *sql.Tx) (bool, error) {
 		defer swapTurnHeld(ctx, time.Now())
 		holdCensusIndexBuild(ctx, w.swap)
-		from := quoteIdent(w.table)
+		from := quoteIdent(w.table) + " NOT INDEXED"
 		key := plan.copyKey()
 		var after string
 		var args []any
@@ -1271,29 +1271,27 @@ func retireBatch(ctx context.Context, db *sql.DB, table string) (bool, error) {
 			return false, err
 		}
 		from := quoteIdent(table)
-		key := "rowid"
+		var keys []string
 		if withoutRowid != 0 {
 			rows, err := tx.QueryContext(ctx, `SELECT name FROM pragma_table_info(?) WHERE pk>0 ORDER BY pk`, table)
 			if err != nil {
 				return false, err
 			}
-			var keys []string
 			for rows.Next() {
 				var name string
 				if err := rows.Scan(&name); err != nil {
 					rows.Close()
 					return false, err
 				}
-				keys = append(keys, quoteIdent(name))
+				keys = append(keys, name)
 			}
 			rows.Close()
 			if err := rows.Err(); err != nil {
 				return false, err
 			}
-			key = strings.Join(keys, ",")
 		}
 		batch := ChunkRows(ctx, swapBatch)
-		res, err := tx.ExecContext(ctx, `DELETE FROM `+from+` WHERE (`+key+`) IN (SELECT `+key+` FROM `+from+` LIMIT ?)`, batch)
+		res, err := DeleteRetiredSQLiteRows(ctx, tx, table, keys, batch)
 		if err != nil {
 			return false, err
 		}

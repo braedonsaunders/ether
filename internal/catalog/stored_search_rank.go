@@ -272,7 +272,7 @@ func rebuildSQLitePostings(ctx context.Context, tx *sql.Tx, cursor string) (stri
 			return "", false, err
 		}
 		var last sql.NullInt64
-		if err := tx.QueryRowContext(ctx, `SELECT MAX(rowid) FROM (SELECT rowid FROM catalog_search_postings WHERE rowid>? ORDER BY rowid LIMIT ?)`,
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(rowid) FROM (SELECT rowid FROM catalog_search_postings NOT INDEXED WHERE rowid>? ORDER BY rowid LIMIT ?)`,
 			after, postingsBatch).Scan(&last); err != nil {
 			return "", false, err
 		}
@@ -281,7 +281,7 @@ func rebuildSQLitePostings(ctx context.Context, tx *sql.Tx, cursor string) (stri
 		}
 		// A row a trigger already wrote holds the same values.
 		if _, err := tx.ExecContext(ctx, `INSERT INTO `+postingsNext+`(`+postingsColumns+`) SELECT `+postingsColumns+
-			` FROM catalog_search_postings WHERE rowid>? AND rowid<=? ORDER BY rowid ON CONFLICT DO NOTHING`, after, last.Int64); err != nil {
+			` FROM catalog_search_postings NOT INDEXED WHERE rowid>? AND rowid<=? ORDER BY rowid ON CONFLICT DO NOTHING`, after, last.Int64); err != nil {
 			return "", false, err
 		}
 		return "copy:" + strconv.FormatInt(last.Int64, 10), false, nil
@@ -297,7 +297,7 @@ func rebuildSQLitePostings(ctx context.Context, tx *sql.Tx, cursor string) (stri
 		if err != nil || ddl == "" {
 			return "", err == nil, err
 		}
-		result, err := tx.ExecContext(ctx, `DELETE FROM `+postingsRetired+` WHERE rowid IN (SELECT rowid FROM `+postingsRetired+` LIMIT ?)`, postingsRetireBatch)
+		result, err := store.DeleteRetiredSQLiteRows(ctx, tx, postingsRetired, nil, postingsRetireBatch)
 		if err != nil {
 			return "", false, err
 		}
