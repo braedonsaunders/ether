@@ -131,6 +131,7 @@ func (m *Manager) applyPlaybackProgressWithAction(sessions []*session, watching 
 			if s.exp.pictureAt.IsZero() && rejectStartProgress {
 				s.exp.plexStartUncertain = true
 			}
+			s.exp.earlyPlaying = s.caps.Protocol == "plex"
 			s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", newPos, state)
 		}
 		s.observeViewing(now, newPos, state, s == watching)

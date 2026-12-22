@@ -46,6 +46,7 @@ func (m *Manager) SourcePlaybackProgress(ctx context.Context, id, revision strin
 	redirectGen := m.confirmRedirect(s, position, state, now)
 	if !s.caps.NoPlaybackTelemetry {
 		s.observeRedirectPictureLocked(now)
+		s.exp.earlyPlaying = s.caps.Protocol == "plex"
 		s.exp.observe(now, !s.caps.InferBuffering && s.caps.Protocol != "jellyfin", position, state)
 	}
 	s.observeViewing(now, position, state, true)

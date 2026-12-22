@@ -28,6 +28,14 @@ const (
 	// bufferingCap bounds one explicit buffering spell so a client that
 	// vanished mid-buffer cannot add hours.
 	bufferingCap = 10 * time.Minute
+	// loadAdvance and loadWindow bound the first load at a new position:
+	// buffering reported this close to where playback started or jumped,
+	// and this soon after it, is that load rather than a stall.
+	loadAdvance = time.Second
+	loadWindow  = 10 * time.Second
+	// startLoadMax is how long a start's load may run before it counts as a
+	// stall anyway, so a stuck start is still noticed.
+	startLoadMax = 10 * time.Second
 )
 
 type experienceState struct {
@@ -61,9 +69,21 @@ type experienceState struct {
 	basePos time.Duration
 
 	// Explicit buffering (Plex timelines). A spell that began with a
-	// position jump is a seek, not a stall.
+	// position jump is a seek, not a stall; one that began before playback
+	// left its first position is still the start.
 	bufferingSince time.Time
+	bufferingPos   time.Duration
 	bufferingSeek  bool
+	bufferingStart bool
+	// Where a Plex player last started or jumped to, until it plays on from
+	// there. Some report "playing" at the new position before they load it.
+	loadAt    time.Time
+	loadPos   time.Duration
+	loadStart bool
+	// earlyPlaying marks Plex players, whose first "playing" can precede
+	// the picture.
+	earlyPlaying bool
+	lastPause    bool // lastAt was a paused report: the playhead stood still
 	// Inferred stalls (Jellyfin, Emby, Silo).
 	lastAt  time.Time
 	lastPos time.Duration
@@ -89,7 +109,7 @@ func (e *experienceState) newPlay(at time.Time) {
 	if at.IsZero() || !e.pictureAt.IsZero() || (e.requestedAt.IsZero() && !e.reported) {
 		return
 	}
-	*e = experienceState{newPlayAt: at}
+	*e = experienceState{newPlayAt: at, earlyPlaying: e.earlyPlaying}
 	e.noteRequest(at)
 }
 
@@ -115,20 +135,18 @@ func (e *experienceState) observe(now time.Time, explicit bool, pos time.Duratio
 	e.observeStartupStill(now, pos, state)
 	if explicit {
 		if !e.bufferingSince.IsZero() && state != "buffering" {
-			if d, ok := e.explicitStall(now); ok {
-				e.events++
-				e.buffered += d
-			}
-			e.bufferingSince, e.bufferingSeek = time.Time{}, false
+			e.endBuffering(now, state)
 		}
-		if state == "buffering" && e.bufferingSince.IsZero() {
-			e.bufferingSince = now
-			// Players rebuffer after every seek or scrub: a buffering
-			// report whose position left the playback line is the seek.
-			e.bufferingSeek = !e.lastAt.IsZero() && (pos < e.lastPos-time.Second || pos-e.lastPos > now.Sub(e.lastAt)+stallSeekSlack)
+		if state == "buffering" {
+			e.observeBuffering(now, pos)
 		}
 		if state == "playing" || state == "paused" {
-			e.lastAt, e.lastPos = now, pos
+			if e.jumped(now, pos) {
+				e.loadAt, e.loadPos, e.loadStart = now, pos, false
+			} else if !e.loading(now, pos) {
+				e.loadAt = time.Time{}
+			}
+			e.lastAt, e.lastPos, e.lastPause = now, pos, state == "paused"
 		}
 		return
 	}
@@ -155,6 +173,78 @@ func (e *experienceState) observe(now time.Time, explicit bool, pos time.Duratio
 		}
 	}
 	e.stalled = stall >= stallMinimum && dp < time.Second
+}
+
+// jumped reports whether a Plex position left the playback line since the
+// last playing or paused report.
+func (e *experienceState) jumped(now time.Time, pos time.Duration) bool {
+	if e.lastAt.IsZero() {
+		return false
+	}
+	var elapsed time.Duration
+	if !e.lastPause {
+		elapsed = now.Sub(e.lastAt)
+	}
+	return pos < e.lastPos-time.Second || pos-e.lastPos > elapsed+stallSeekSlack
+}
+
+// loading reports whether playback has yet to move on from the position it
+// last started at or jumped to.
+func (e *experienceState) loading(now time.Time, pos time.Duration) bool {
+	return !e.loadAt.IsZero() && now.Sub(e.loadAt) <= loadWindow && (pos-e.loadPos).Abs() < loadAdvance
+}
+
+// observeBuffering opens a buffering spell, or notes a seek during one.
+// Players rebuffer after every seek or scrub. The seek shows as a jump on
+// the buffering report itself, on the playing or paused report just before
+// it, or on a later buffering report.
+func (e *experienceState) observeBuffering(now time.Time, pos time.Duration) {
+	if e.bufferingSince.IsZero() {
+		jumped, loading := e.jumped(now, pos), e.loading(now, pos)
+		e.bufferingSince, e.bufferingPos = now, pos
+		e.bufferingSeek = jumped || (loading && !e.loadStart)
+		e.bufferingStart = !e.bufferingSeek && loading
+		return
+	}
+	if pos >= e.bufferingPos-time.Second && pos-e.bufferingPos <= stallSeekSlack {
+		return
+	}
+	// The viewer skipped while the player was loading. A wait that was
+	// already a stall stays one; the new position's load is the seek's.
+	if d, ok := e.explicitStall(now); ok {
+		e.events++
+		e.buffered += d
+	}
+	e.bufferingSince, e.bufferingPos = now, pos
+	e.bufferingSeek, e.bufferingStart = true, false
+}
+
+// endBuffering closes the open buffering spell. A start's load belongs to
+// the start time once playback follows; a viewer who stopped during it
+// waited through a stall.
+func (e *experienceState) endBuffering(now time.Time, state string) {
+	d, stalled := e.explicitStall(now)
+	if e.bufferingStart && !stalled {
+		switch state {
+		case "playing":
+			if e.failure == "" {
+				e.pictureAt = now
+			}
+		case "stopped":
+			d = max(0, now.Sub(e.bufferingSince))
+			stalled = d >= stallMinimum
+		}
+	}
+	if stalled {
+		e.events++
+		e.buffered += d
+	}
+	if (e.bufferingSeek || e.bufferingStart) && state == "playing" {
+		// That load is done: buffering here again is a stall.
+		e.loadAt = time.Time{}
+		e.lastAt, e.lastPos, e.lastPause = now, e.bufferingPos, false
+	}
+	e.bufferingSince, e.bufferingSeek, e.bufferingStart = time.Time{}, false, false
 }
 
 // A first picture followed by silence is not a stall. Require playing reports
@@ -227,6 +317,9 @@ func (e *experienceState) observeStart(now time.Time, explicit bool, pos time.Du
 			at = e.plexPictureTime(now, pos)
 			e.pictureAt = at
 			e.lastAt, e.lastPos = now, pos
+			if e.earlyPlaying && at.Equal(now) {
+				e.loadAt, e.loadPos, e.loadStart = now, pos, true
+			}
 		} else if state == "stopped" {
 			e.plexStartUncertain = true
 		}
@@ -334,12 +427,15 @@ func (e *experienceState) stallCount(now time.Time) int {
 // explicitStall reports a Plex buffering spell as a stall: one that began
 // mid-play (not with a seek) and lasted at least stallMinimum, the same
 // floor inferred stalls use. Shorter blips and post-seek rebuffering are not
-// counted.
+// counted, nor is a start's own load until startLoadMax.
 func (e *experienceState) explicitStall(now time.Time) (time.Duration, bool) {
 	if e.bufferingSince.IsZero() || e.bufferingSeek {
 		return 0, false
 	}
 	d := min(max(0, now.Sub(e.bufferingSince)), bufferingCap)
+	if e.bufferingStart {
+		return d, d >= startLoadMax
+	}
 	return d, d >= stallMinimum
 }
 
