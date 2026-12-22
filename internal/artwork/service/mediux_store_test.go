@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -255,6 +256,18 @@ func TestMediUXSyncRechecksRevertAfterStaging(t *testing.T) {
 func TestMediUXFeedRechecksOptOutAfterStaging(t *testing.T) {
 	left, right, owner, show, season, _ := mediuxTwoStores(t)
 	ctx := t.Context()
+	if _, err := left.ManualArtworkDB.ExecContext(ctx, `DROP INDEX IF EXISTS artwork_mediux_app_sync`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range mediuxFeedPageSize + 1 {
+		// These ordinary Whole Library applications sort before the opted-in
+		// set. At least one complete batch contains no feed targets.
+		if _, err := left.ManualArtworkDB.ExecContext(ctx, `INSERT INTO artwork_mediux_application
+			(id,owner,target,created,next_sync,selection,payload) VALUES(?,?,?,1,0,'library','{}')`,
+			fmt.Sprintf("-%04d", i), owner.ID, show); err != nil {
+			t.Fatal(err)
+		}
+	}
 	ref := mediux.Ref{Kind: mediux.Show, ID: 80}
 	asset := mediuxTestAsset("specials", season, ref, mediux.SeasonPoster)
 	current, next := mediuxTestPNG(t, 10), mediuxTestPNG(t, 20)
@@ -272,6 +285,9 @@ func TestMediUXFeedRechecksOptOutAfterStaging(t *testing.T) {
 	app, err := left.UpdateMediUXPreferences(ctx, owner.ID, p.ID, nil, &enable)
 	if err != nil || !app.FeedUpdates || len(app.Assets) != 1 {
 		t.Fatalf("feed opt-in: %+v %v", app, err)
+	}
+	if eligible, err := right.MediUXFeedTargets(ctx, owner.ID); err != nil || len(eligible) != 1 || len(eligible[ref]) != 1 || eligible[ref][0] != p.ID {
+		t.Fatalf("feed missed the opted-in set after an empty page: %v %v", eligible, err)
 	}
 	asset = app.Assets[0].MediUXPreviewAsset
 	asset.Source.Art.ID = "replacement"

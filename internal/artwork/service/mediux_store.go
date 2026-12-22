@@ -118,10 +118,11 @@ func (app MediUXApplication) FeedAvailable() bool {
 	}
 }
 
-// Feed opt-ins use the existing scheduling index for discovery. There is no
-// per-set deadline. The sentinel is beyond the reach of the old due-set worker
-// during a rolling upgrade.
+// Feed opt-ins have no per-set deadline. The sentinel is beyond the reach of
+// the old due-set worker during a rolling upgrade.
 const mediuxFeedOptIn = math.MaxInt64
+
+const mediuxFeedPageSize = 256
 
 type MediUXImage struct {
 	Asset MediUXPreviewAsset
@@ -755,31 +756,48 @@ func (a Source) syncMediUX(ctx context.Context, owner int64, id string, header m
 // MediUXFeedTargets returns only current owner applications with an explicit
 // opt-in and a selected image that still wins its slot.
 func (a Source) MediUXFeedTargets(ctx context.Context, owner int64) (map[mediux.Ref][]string, error) {
-	rows, err := a.ManualArtworkDB.QueryContext(ctx, `SELECT app.id,app.payload FROM artwork_mediux_application app
-		WHERE app.next_sync=? AND app.owner=? AND EXISTS (
-			SELECT 1 FROM artwork_mediux_asset asset JOIN catalog_manual_artwork current
-				ON current.key=asset.target AND current.kind=asset.kind AND current.stamp=asset.applied
-			WHERE asset.application=app.id AND asset.reverted=0
-		) ORDER BY app.id`, int64(mediuxFeedOptIn), owner)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	out := make(map[mediux.Ref][]string)
-	for rows.Next() {
-		var id, payload string
-		if err := rows.Scan(&id, &payload); err != nil {
+	after := ""
+	for {
+		// Walk the existing primary key once. The limit counts applications,
+		// including those with updates off, and only opted-in rows read slots.
+		rows, err := a.ManualArtworkDB.QueryContext(ctx, `SELECT app.id, CASE WHEN app.owner=? AND app.next_sync=? AND EXISTS (
+				SELECT 1 FROM artwork_mediux_asset asset JOIN catalog_manual_artwork current
+					ON current.key=asset.target AND current.kind=asset.kind AND current.stamp=asset.applied
+				WHERE asset.application=app.id AND asset.reverted=0
+			) THEN app.payload END FROM artwork_mediux_application app
+			WHERE app.id>? ORDER BY app.id LIMIT ?`, owner, int64(mediuxFeedOptIn), after, mediuxFeedPageSize)
+		if err != nil {
 			return nil, err
 		}
-		var app MediUXApplication
-		if err := json.Unmarshal([]byte(payload), &app); err != nil {
+		count := 0
+		for rows.Next() {
+			count++
+			var payload sql.NullString
+			if err := rows.Scan(&after, &payload); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !payload.Valid {
+				continue
+			}
+			var app MediUXApplication
+			if err := json.Unmarshal([]byte(payload.String), &app); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if app.FeedUpdates && app.SyncAvailable() && !app.Set.YAML {
+				out[app.Set] = append(out[app.Set], after)
+			}
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		if app.FeedUpdates && app.SyncAvailable() && !app.Set.YAML {
-			out[app.Set] = append(out[app.Set], id)
+		if count < mediuxFeedPageSize {
+			return out, nil
 		}
 	}
-	return out, rows.Err()
 }
 
 type MediUXSyncJob struct {
