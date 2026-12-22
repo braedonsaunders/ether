@@ -31,60 +31,8 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 	if upgrade := store.OnlineUpgrade(ctx, a.db); upgrade.Pending() {
 		t.Fatalf("fresh fixture has pending upgrade work: %+v", upgrade)
 	}
-	const plexID, token = 730, "home-video-plex-viewer"
-	if err := a.users.SyncFriends(ctx, []plextv.Friend{{PlexID: plexID, Username: "home-video-viewer", Token: token, AllLibs: true}}); err != nil {
-		t.Fatal(err)
-	}
-	viewer := a.users.ActivePlexUserByPlexID(plexID)
-	if viewer == nil || viewer.IsOwner {
-		t.Fatal("expected the synced non-owner Plex viewer")
-	}
-	lib, err := a.libraries.Create(ctx, "Family videos", core.TypeHomeVideo, nil, "show", libraries.DefaultCataloguePresentations(core.TypeHomeVideo), libraries.WithCatalogueSources([]string{}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	svc := a.localMediaService()
-	root, err := svc.CreateRoot(ctx, lib.ID, t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	const clip = "Family/Privately filmed reunion.mp4"
-	if err := svc.ApplyChanges(ctx, root.ID, []localmedia.Change{{Op: localmedia.OpAdded, Entry: localmedia.Entry{
-		RelPath: clip, Size: 1024, ModTime: time.Unix(1700000000, 0), Kind: localmedia.KindVideo,
-		Key: localmedia.FileKey{Volume: 1, Index: 1},
-	}}}); err != nil {
-		t.Fatal(err)
-	}
-	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{{RelPath: clip, Kind: "personal"}}); err != nil {
-		t.Fatal(err)
-	}
-	personal, err := svc.ListRecentPersonal(ctx, lib.ID, 2)
-	if err != nil || len(personal) != 1 {
-		t.Fatalf("Home Video fixture: %v, %v", personal, err)
-	}
-	personalKey := core.LocalKey(personal[0].FileID).String()
-	const movieName = "Orchard Paper Lantern"
-	movie := core.MovieKey(7301)
-	show, first, next := core.ShowKey(7302), core.EpisodeKey(7302, 1, 1), core.EpisodeKey(7302, 1, 2)
-	released := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
-	if err := a.catalog.UpsertDetailedTitles(ctx, []core.Title{
-		{Key: movie, Type: core.TypeMovie, IDs: core.IDs{TMDB: 7301}, Title: movieName, Released: released, ContentRating: "PG"},
-		{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 7302}, Title: "Fixture series", Released: released, ContentRating: "TV-PG"},
-		{Key: first, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "First episode", Released: released},
-		{Key: next, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2, Title: "Next episode", Released: released},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	const resume = 10 * time.Minute
-	if err := a.state.Progress(ctx, viewer.ID, movie, resume, time.Hour, "paused"); err != nil {
-		t.Fatal(err)
-	}
-	if err := a.state.Flush(ctx); err != nil {
-		t.Fatal(err)
-	}
-	if saved, err := a.state.Get(ctx, viewer.ID, movie); err != nil || saved.ViewOffset != resume {
-		t.Fatalf("saved progress = %v, %v", saved, err)
-	}
+	fixture := seedHomeVideoFlow(t, a)
+	var err error
 	inst, ok := a.frontends.registry.Instance("plex")
 	if !ok {
 		inst, err = a.frontends.registry.Mount(ctx, "plex")
@@ -106,7 +54,7 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		r.RemoteAddr = "192.0.2.20:1234"
 		r.Header.Set("Accept", "application/json")
-		r.Header.Set("X-Plex-Token", token)
+		r.Header.Set("X-Plex-Token", homeVideoPlexToken)
 		r.Header.Set("X-Plex-Product", "Plex for Mac")
 		r.Header.Set("X-Plex-Platform", "macOS")
 		r.Header.Set("X-Plex-Client-Identifier", "home-video-mac")
@@ -136,7 +84,7 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 				hasSection := func(id core.LibraryID) bool {
 					return slices.ContainsFunc(sections.Directory, func(dir struct{ Key string }) bool { return dir.Key == fmt.Sprint(id) })
 				}
-				if hasSection(core.LibraryMovies) != moviesVisible || !hasSection(lib.ID) {
+				if hasSection(core.LibraryMovies) != moviesVisible || !hasSection(fixture.library) {
 					t.Fatalf("unexpected Plex sections: %+v", sections.Directory)
 				}
 				deck := get(t, "/hubs/home/continueWatching?count=12").Metadata
@@ -146,16 +94,16 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 				contains := func(items []item, key string) bool {
 					return slices.ContainsFunc(items, func(it item) bool { return it.RatingKey == key })
 				}
-				movieSearch, personalSearch := search(movieName), search("Privately filmed reunion")
-				if contains(movieSearch, movie.String()) != moviesVisible || contains(personalSearch, personalKey) {
+				movieSearch, personalSearch := search(homeVideoMovieName), search(homeVideoPersonalName)
+				if contains(movieSearch, fixture.movie.String()) != moviesVisible || contains(personalSearch, fixture.personal.String()) {
 					t.Errorf("search visibility: movie=%+v personal=%+v", movieSearch, personalSearch)
 				}
-				if contains(deck, movie.String()) != moviesVisible || contains(deck, personalKey) || contains(deck, next.String()) != withHistory {
+				if contains(deck, fixture.movie.String()) != moviesVisible || contains(deck, fixture.personal.String()) || contains(deck, fixture.next.String()) != withHistory {
 					t.Errorf("Continue Watching membership: %+v", deck)
 				}
 				for _, it := range deck {
-					if it.RatingKey == movie.String() && it.ViewOffset != resume.Milliseconds() {
-						t.Errorf("Continue Watching movie offset %d, want %d", it.ViewOffset, resume.Milliseconds())
+					if it.RatingKey == fixture.movie.String() && it.ViewOffset != homeVideoResume.Milliseconds() {
+						t.Errorf("Continue Watching movie offset %d, want %d", it.ViewOffset, homeVideoResume.Milliseconds())
 					}
 				}
 				for _, entry := range a.logs.Entries(100, "", "load in-progress") {
@@ -169,11 +117,84 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 	check(false)
 	// A single completed episode also exercises the owned successor lookup
 	// behind the same deck. The movie remains the only unfinished item.
-	if err := a.state.Scrobble(ctx, viewer.ID, first); err != nil {
+	if err := a.state.Scrobble(ctx, fixture.viewer.ID, fixture.first); err != nil {
 		t.Fatal(err)
 	}
 	if err := a.state.Flush(ctx); err != nil {
 		t.Fatal(err)
 	}
 	check(true)
+}
+
+const (
+	homeVideoPlexToken    = "home-video-plex-viewer"
+	homeVideoMovieName    = "Orchard Paper Lantern"
+	homeVideoShowName     = "Fixture series"
+	homeVideoPersonalName = "Privately filmed reunion"
+	homeVideoResume       = 10 * time.Minute
+)
+
+type homeVideoFlowFixture struct {
+	viewer             *core.User
+	library            core.LibraryID
+	personal           core.RatingKey
+	movie, first, next core.RatingKey
+}
+
+func seedHomeVideoFlow(t *testing.T, a *App) homeVideoFlowFixture {
+	t.Helper()
+	ctx := t.Context()
+	const plexID = 730
+	if err := a.users.SyncFriends(ctx, []plextv.Friend{{PlexID: plexID, Username: "home-video-viewer", Token: homeVideoPlexToken, AllLibs: true}}); err != nil {
+		t.Fatal(err)
+	}
+	viewer := a.users.ActivePlexUserByPlexID(plexID)
+	if viewer == nil || viewer.IsOwner {
+		t.Fatal("expected the synced non-owner Plex viewer")
+	}
+	lib, err := a.libraries.Create(ctx, "Family videos", core.TypeHomeVideo, nil, "show", libraries.DefaultCataloguePresentations(core.TypeHomeVideo), libraries.WithCatalogueSources([]string{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := a.localMediaService()
+	root, err := svc.CreateRoot(ctx, lib.ID, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const clip = "Family/" + homeVideoPersonalName + ".mp4"
+	if err := svc.ApplyChanges(ctx, root.ID, []localmedia.Change{{Op: localmedia.OpAdded, Entry: localmedia.Entry{
+		RelPath: clip, Size: 1024, ModTime: time.Unix(1700000000, 0), Kind: localmedia.KindVideo,
+		Key: localmedia.FileKey{Volume: 1, Index: 1},
+	}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ApplyProposals(ctx, root.ID, []localmedia.Proposal{{RelPath: clip, Kind: "personal"}}); err != nil {
+		t.Fatal(err)
+	}
+	personal, err := svc.ListRecentPersonal(ctx, lib.ID, 2)
+	if err != nil || len(personal) != 1 {
+		t.Fatalf("Home Video fixture: %v, %v", personal, err)
+	}
+	personalKey := core.LocalKey(personal[0].FileID)
+	movie := core.MovieKey(7301)
+	show, first, next := core.ShowKey(7302), core.EpisodeKey(7302, 1, 1), core.EpisodeKey(7302, 1, 2)
+	released := time.Date(2023, 1, 1, 0, 0, 0, 0, time.UTC)
+	if err := a.catalog.UpsertDetailedTitles(ctx, []core.Title{
+		{Key: movie, Type: core.TypeMovie, IDs: core.IDs{TMDB: 7301}, Title: homeVideoMovieName, Released: released, ContentRating: "PG"},
+		{Key: show, Type: core.TypeShow, IDs: core.IDs{TMDB: 7302}, Title: homeVideoShowName, Released: released, ContentRating: "TV-PG"},
+		{Key: first, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 1, Title: "First episode", Released: released},
+		{Key: next, Type: core.TypeEpisode, ShowKey: show, Season: 1, Episode: 2, Title: "Next episode", Released: released},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.state.Progress(ctx, viewer.ID, movie, homeVideoResume, time.Hour, "paused"); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.state.Flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := a.state.Get(ctx, viewer.ID, movie); err != nil || saved.ViewOffset != homeVideoResume {
+		t.Fatalf("saved progress = %v, %v", saved, err)
+	}
+	return homeVideoFlowFixture{viewer: viewer, library: lib.ID, personal: personalKey, movie: movie, first: first, next: next}
 }
