@@ -73,7 +73,7 @@ func (s *Service) AppAvailabilityMany(ctx context.Context, viewers []*core.User)
 
 func (s *Service) runAvailabilityBatch(requester context.Context, work []appAvailabilityWork) {
 	var batch *appAvailabilityBatch
-	if len(work) > 1 && s.appAvailabilityContext.Err() == nil {
+	if len(work) > 1 && s.waitForAvailabilityCheck(slices.ContainsFunc(work, func(check appAvailabilityWork) bool { return check.cold })) == nil {
 		base := store.CarryQueryStats(perftrace.WithOrigin(s.appAvailabilityContext, availabilityOrigin), requester)
 		ctx, cancel := context.WithTimeout(base, 10*time.Second)
 		batch = s.loadAppAvailabilityBatch(ctx, work)

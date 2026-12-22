@@ -231,6 +231,7 @@ type appAvailabilityWork struct {
 	entry  *appAvailabilityEntry
 	check  *appAvailabilityCheck
 	viewer core.User
+	cold   bool
 }
 
 // readAppAvailabilityLocked registers the same per-audience check for a single
@@ -271,7 +272,8 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 		// The check runs on the availability worker, but the request that
 		// found it due started it: its statements are that request's.
 		cache.active.Add()
-		enqueue(appAvailabilityWork{key: key, entry: entry, check: check, viewer: *u})
+		cold := entry.checked.IsZero() && !entry.availability.homeReady
+		enqueue(appAvailabilityWork{key: key, entry: entry, check: check, viewer: *u, cold: cold})
 		entry.check = check
 		cache.entries[key] = entry
 	}
@@ -281,7 +283,7 @@ func (s *Service) readAppAvailabilityLocked(u *core.User, key appAudience, revis
 func (s *Service) runAvailabilityCheck(requester context.Context, work appAvailabilityWork, batch *appAvailabilityBatch) {
 	cache := &s.appAvailability
 	defer cache.active.Done()
-	if err := s.appAvailabilityContext.Err(); err != nil {
+	if err := s.waitForAvailabilityCheck(work.cold); err != nil {
 		cache.mu.Lock()
 		work.entry.check = nil
 		work.check.err = err
@@ -290,6 +292,14 @@ func (s *Service) runAvailabilityCheck(requester context.Context, work appAvaila
 		return
 	}
 	s.updateAppAvailability(requester, work.key, work.entry, work.check, &work.viewer, batch)
+}
+
+func (s *Service) waitForAvailabilityCheck(cold bool) error {
+	ctx := s.appAvailabilityContext
+	if cold && s.o.WaitForCatalogueIdle != nil {
+		return s.o.WaitForCatalogueIdle(ctx)
+	}
+	return ctx.Err()
 }
 
 // enqueueLocked hands a check to the worker; the caller holds c.mu.

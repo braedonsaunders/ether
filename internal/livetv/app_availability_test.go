@@ -136,6 +136,45 @@ func TestAppAvailabilityOffersLiveTVUntilViewerCheckCompletes(t *testing.T) {
 	}
 }
 
+func TestColdAppAvailabilityWaitsForCatalogueIdle(t *testing.T) {
+	var gate store.CatalogueReadGate
+	started := make(chan struct{})
+	signalStarted := sync.OnceFunc(func() { close(started) })
+	s := testService(t, Options{WaitForCatalogueIdle: func(ctx context.Context) error {
+		signalStarted()
+		return gate.WaitForClientIdle(ctx)
+	}})
+	ctx, cancel := context.WithTimeout(core.WithLiveApp(t.Context(), "plex"), 5*time.Second)
+	defer cancel()
+	viewer := &core.User{ID: 7}
+	saveAccessChannels(t, s, "a")
+	if err := s.SavePolicy(ctx, Policy{UserID: viewer.ID, Restricted: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	leave := sync.OnceFunc(gate.ClientRequest())
+	defer leave()
+	if visible, _ := s.AppAvailability(ctx, viewer); !visible {
+		t.Fatal("cold availability did not return its pending value")
+	}
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("cold availability did not use catalogue admission")
+	}
+	if visible, _ := s.AppAvailability(ctx, viewer); !visible || s.AppAvailabilityIdle() == nil {
+		t.Fatal("availability settled while the viewer request was active")
+	}
+
+	leave()
+	if err := s.WaitForAppAvailability(ctx, viewer); err != nil {
+		t.Fatal(err)
+	}
+	if visible, _ := s.AppAvailability(ctx, viewer); visible {
+		t.Fatal("settled availability did not apply the viewer's restriction")
+	}
+}
+
 func TestAppAvailabilityShutdownReleasesQueuedChecks(t *testing.T) {
 	// Queue single and batched reads before starting the worker so shutdown always
 	// races outstanding work, independent of scheduler timing.

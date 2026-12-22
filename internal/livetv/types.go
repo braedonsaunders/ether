@@ -478,6 +478,8 @@ type Options struct {
 	AdmitWork       func(context.Context) (context.Context, func(), error)
 	PlacedGuide     func(context.Context, string) (PlacedGuideSnapshot, error)
 	PlacedVODSearch func(context.Context, core.SearchRequest, func([]core.Release)) ([]core.Release, error)
+	// WaitForCatalogueIdle admits cold background app availability checks.
+	WaitForCatalogueIdle func(context.Context) error
 
 	CheckProfilePIN func(context.Context, int64, core.LivePIN) error
 	OperatorPolicy  operatorpolicy.Policy
