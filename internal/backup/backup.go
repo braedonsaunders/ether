@@ -362,10 +362,10 @@ func listArchives(dir string) ([]Snapshot, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Name > out[j].Name })
 	return out, nil
 }
-func validateDB(ctx context.Context, path string) error {
+func openBackupSQLite(path string, immutable bool) (*sql.DB, error) {
 	abs, e := filepath.Abs(path)
 	if e != nil {
-		return e
+		return nil, e
 	}
 	// A path is data, not a URI: escape literal ?, # and % before adding
 	// the read-only option. Keep drive-letter paths absolute on Windows.
@@ -374,7 +374,14 @@ func validateDB(ctx context.Context, path string) error {
 		uriPath = "/" + uriPath
 	}
 	u := url.URL{Scheme: "file", Path: uriPath, RawQuery: "mode=ro"}
-	db, e := sql.Open("sqlite", u.String())
+	if immutable {
+		u.RawQuery += "&immutable=1"
+	}
+	return sql.Open("sqlite", u.String())
+}
+
+func validateDB(ctx context.Context, path string) error {
+	db, e := openBackupSQLite(path, false)
 	if e != nil {
 		return e
 	}

@@ -61,6 +61,7 @@ func addMatrixConsoleCoverage(c *Client, availabilityMonitor bool) {
 		Step{Name: "GET /plex-servers/step-aside/explain", Class: classConsole, Path: "/plex-servers/step-aside/explain?key={consoleKey}"},
 	)
 	for _, path := range []string{
+		"/adoption/backups/upgrade-copies",
 		"/catalog/title/{consoleKey}/library", "/catalog/title/{consoleMovieKey}/releases",
 		"/catalog/title/{consoleKey}/tags", "/availability/title/{consoleKey}",
 		"/discovery/overlays/artwork/{consoleKey}",

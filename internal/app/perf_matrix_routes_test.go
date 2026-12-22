@@ -288,6 +288,8 @@ func matrixRouteExceptions() map[perfharness.MatrixRouteKey]string {
 		"/ether/api/adoption/backups/export/{name}")
 	add("console", http.MethodDelete, "requires a report or staged archive from a completed restore-plan request",
 		"/ether/api/adoption/backups/restore/report", "/ether/api/adoption/backups/restore/staged/{id}")
+	add("console", http.MethodDelete, "requires a disposable, unprotected SQLite upgrade copy",
+		"/ether/api/adoption/backups/upgrade-copies/{id}")
 	add("console", http.MethodPost, "requires a legacy non-incremental SQLite database with enough reclaimable pages",
 		"/ether/api/status/database/compact")
 	add("console", http.MethodPost, "checks the release service, which is unavailable to the offline fixture",

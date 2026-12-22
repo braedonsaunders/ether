@@ -23,6 +23,8 @@ import (
 //	POST /settings       change the schedule              owner, setup complete
 //	POST /               create a bundle now              owner, setup complete
 //	POST /export/{name}  {"password"} → .etherbackup      owner, setup complete
+//	GET  /upgrade-copies                 local SQLite upgrade copies
+//	DELETE /upgrade-copies/{id}           remove an unprotected upgrade copy
 //	GET  /restore              guided restore: report, pending, one-click?
 //	POST /restore              stage an uploaded bundle (below)
 //	POST /restore/snapshot/{n} stage a bundle kept here     owner, setup complete
@@ -91,6 +93,33 @@ func (s *Service) HandlerWithCheckProgress(check func(int64, int64), end func())
 			e = se
 		}
 		reply(w, map[string]any{"snapshots": snaps, "settings": v, "warning": FilesystemWarning(r.Context(), filepath.Dir(s.configPath))}, e)
+	})
+	m.HandleFunc("GET /upgrade-copies", func(w http.ResponseWriter, r *http.Request) {
+		if !ownerReady(w, r) {
+			return
+		}
+		copies, err := s.upgradeCopies(r.Context())
+		if err != nil {
+			fail(w, http.StatusInternalServerError, "upgrade_copies_unavailable", "could not read the database copies")
+			return
+		}
+		reply(w, map[string]any{"copies": copies}, nil)
+	})
+	m.HandleFunc("DELETE /upgrade-copies/{id}", func(w http.ResponseWriter, r *http.Request) {
+		if !ownerReady(w, r) {
+			return
+		}
+		err := s.deleteUpgradeCopy(r.Context(), r.PathValue("id"))
+		switch {
+		case err == nil:
+			w.WriteHeader(http.StatusNoContent)
+		case errors.Is(err, os.ErrNotExist):
+			fail(w, http.StatusNotFound, "backup_not_found", "database copy not found")
+		case errors.Is(err, errUpgradeCopyInUse):
+			fail(w, http.StatusConflict, "backup_in_use", errUpgradeCopyInUse.Error())
+		default:
+			fail(w, http.StatusInternalServerError, "backup_delete_failed", "could not delete the database copy")
+		}
 	})
 	m.HandleFunc("POST /settings", func(w http.ResponseWriter, r *http.Request) {
 		if !ownerReady(w, r) {

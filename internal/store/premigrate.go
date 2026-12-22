@@ -86,6 +86,13 @@ func removeOlderPreMigrate(dst string) {
 	}
 }
 
+// PreMigrateSnapshotProtected reports whether the rollback copy is still
+// needed for an interrupted upgrade or one whose verification is pending.
+func PreMigrateSnapshotProtected(path string) bool {
+	_, err := os.Lstat(path + PreMigrateSuffix + preMigrateIncomplete)
+	return !errors.Is(err, fs.ErrNotExist)
+}
+
 // sweepPreMigrate removes numbered .pre-migrate.bak.* leftovers from earlier
 // releases and retires the single .pre-migrate.bak snapshot once the migrated
 // database has run cleanly for PreMigrateMaxAge. Call only after quick_check
@@ -101,7 +108,7 @@ func sweepPreMigrate(ctx context.Context, db *sql.DB, path string, now time.Time
 	if err != nil || now.Sub(st.ModTime()) <= PreMigrateMaxAge {
 		return
 	}
-	if _, err := os.Stat(dst + preMigrateIncomplete); !errors.Is(err, fs.ErrNotExist) {
+	if PreMigrateSnapshotProtected(path) {
 		return
 	}
 	if db != nil {
