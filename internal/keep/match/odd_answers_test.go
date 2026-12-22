@@ -40,8 +40,9 @@ func oddService(t *testing.T, s Sources, kind string, rest providerTransport, an
 }
 
 // The search Play makes before an add takes the first row it can use and
-// skips the others. Keep has read the account by its own rule before that: a
-// row of the wanted hash it cannot judge holds the title back. A row whose hash
+// skips the others. Keep has read the account by its own rule before that: an
+// item of the wanted hash in a state it cannot judge is asked for by its id, and
+// is used or holds the title back. A row whose hash
 // or id it cannot read leaves the listing incomplete, which proves nothing. On
 // Real-Debrid and Offcloud, where the add asks that listing, and on AllDebrid,
 // whose upload reads it, no add leaves. TorBox adds nothing it already has, so
@@ -52,7 +53,7 @@ func TestOddRowSendsNoAdd(t *testing.T) {
 	wrap := map[string]string{
 		config.DebridRealDebrid: "[%s]",
 		config.DebridAllDebrid:  `{"status":"success","data":{"magnets":[%s]}}`,
-		config.DebridTorBox:     `{"success":true,"data":[%s]}`,
+		config.DebridTorBox:     `{"success":true,"data":[%s,{"id":5,"hash":"ffffffffffffffffffffffffffffffffffffffff","download_state":"completed"}]}`,
 		config.DebridOffcloud:   "[%s]",
 	}
 	paths := map[string]string{config.DebridRealDebrid: "/torrents", config.DebridAllDebrid: "/v4.1/magnet/status", config.DebridTorBox: "/torrents/mylist", config.DebridOffcloud: "/cloud/history"}
@@ -92,7 +93,8 @@ func TestOddRowSendsNoAdd(t *testing.T) {
 				return
 			}
 			unread := r.Verdict == runner.AccountUnreadable || tc.kind == config.DebridAllDebrid && errors.Is(r.Err, debrid.ErrListIncomplete)
-			if adds != 0 || r.Settle != nil || r.Publish != nil || !unread {
+			used := strings.Contains(tc.name, "state") && r.Verdict == runner.Matched
+			if adds != 0 || r.Settle != nil || r.Publish != nil && !used || !unread && !used {
 				t.Fatalf("%d adds: %v %v %+v", adds, r.Verdict, r.Err, r.Settle)
 			}
 		})

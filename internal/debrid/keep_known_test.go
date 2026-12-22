@@ -36,30 +36,26 @@ func TestKeepAddAsksWhatIsNotKnown(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		before  []findRow // the account at the reading
-		partial bool      // which is answered in part
 		lookup  bool      // or no reading: item 88 was looked up
 		now     []findRow // the account at the add
 		outcome KeepOutcome
 		id      string
 		listed  bool // the add costs what an unknown release costs
 	}{
-		{"nothing read yet", nil, false, false, nil, KeepReady, "77", true},
-		{"not in the reading", []findRow{{"5", keepHash(5), "finished"}}, false, false, nil, KeepReady, "77", true},
-		{"finished", []findRow{finished}, false, false, []findRow{finished}, KeepReused, "88", false},
-		{"finished, read in part", []findRow{finished}, true, false, []findRow{finished}, KeepReused, "88", false},
-		{"finished, looked up", nil, false, true, []findRow{finished}, KeepReused, "88", false},
-		{"moving", []findRow{moving}, false, false, []findRow{moving}, KeepPending, "88", false},
-		{"moving, finished since", []findRow{moving}, false, false, []findRow{finished}, KeepReused, "88", false},
-		{"gone since", []findRow{finished}, false, false, nil, KeepReady, "77", true},
-		{"failed since", []findRow{finished}, false, false, []findRow{{"88", testHash, "failed"}}, KeepReady, "77", true},
+		{"nothing read yet", nil, false, nil, KeepReady, "77", true},
+		{"not in the reading", []findRow{{"5", keepHash(5), "finished"}}, false, nil, KeepReady, "77", true},
+		{"finished", []findRow{finished}, false, []findRow{finished}, KeepReused, "88", false},
+		{"finished, one row unreadable", []findRow{finished, {"5", "", "finished"}}, false, []findRow{finished}, KeepReused, "88", false},
+		{"finished, looked up", nil, true, []findRow{finished}, KeepReused, "88", false},
+		{"moving", []findRow{moving}, false, []findRow{moving}, KeepPending, "88", false},
+		{"moving, finished since", []findRow{moving}, false, []findRow{finished}, KeepReused, "88", false},
+		{"gone since", []findRow{finished}, false, nil, KeepReady, "77", true},
+		{"failed since", []findRow{finished}, false, []findRow{{"88", testHash, "failed"}}, KeepReady, "77", true},
 	} {
 		for _, kind := range keepAdding {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
 				a := newFindAccount(t, kind, tc.before...)
 				s := keepAll(a.service(store.OpenTest(t), nil))
-				if tc.partial {
-					a.status = 206
-				}
 				if tc.lookup {
 					a.set(finished)
 					if l := s.LookupKeepItem(t.Context(), "account", s.active()[0].accountFP(), ObservedTorrent, "88"); l.Answer != KeepPresent {
@@ -108,7 +104,7 @@ func TestKeepReadingKeepsWhatIsNewer(t *testing.T) {
 	k.learn(item("1", 1), began.Add(-time.Second))
 	k.learn(item("2", 2), began.Add(-time.Second))
 	k.learn(item("3", 3), began.Add(time.Second))
-	k.note([]ObservedItem{item("2", 2)}, began, true)
+	k.took(Observation{Coverage: CoverageComplete, Rows: []ObservedItem{item("2", 2)}}, began, began)
 	for hash, want := range map[int]string{1: "", 2: "2", 3: "3"} {
 		if found, err := k.find(&realDebrid{}, keepHash(hash), ""); found.id != want || err != nil {
 			t.Errorf("hash %d: %q, want %q: %v", hash, found.id, want, err)
@@ -171,6 +167,11 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 		{"a Play waits", keepAdding, func(_ *testing.T, _ *Service, e *entry, _ *findAccount) { e.api.waiting++ }, false},
 		{"adds paused after refusals", keepAdding, func(_ *testing.T, _ *Service, e *entry, a *findAccount) { e.addsUntil = a.clock.now().Add(time.Hour) }, true},
 		{"the gate of adds", keepAdding, nil, true},
+		{"the owner's list of names", []string{config.DebridRealDebrid}, func(_ *testing.T, s *Service, _ *entry, _ *findAccount) {
+			cfg := s.Config()
+			cfg.RealDebridSkipAddNames = []string{"film"}
+			s.UpdateConfig(cfg)
+		}, true},
 		{"the pace of adds", []string{config.DebridRealDebrid}, func(t *testing.T, s *Service, _ *entry, a *findAccount) {
 			film := keepFilm()
 			film.InfoHash = keepHash(9)
@@ -230,11 +231,9 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 	}
 }
 
-// The matcher reads the whole list of an account once in six hours, whatever
-// comes out of it: the scheduled reading is the same one, and a list that
-// never comes to its end is not read again for it. A reading that got no
-// answer, or was told to wait, does not count and is made by the next job.
-// "Duplicate" shows that a whole reading missed something and ends its time.
+// The matcher reads the whole list of an account once in six hours, and the
+// scheduled reading is the same one. A reading that broke off, got no answer or
+// was told to wait does not count and is made by the next job.
 func TestKeepMatcherSharesOneReading(t *testing.T) {
 	const minute, hour = time.Minute, time.Hour
 	held := func(s *Service, _ *findAccount) { s.KeepInventories(t.Context()) }
@@ -250,8 +249,7 @@ func TestKeepMatcherSharesOneReading(t *testing.T) {
 		{"just before six hours", held, 0, 0, 6*hour - minute, false},
 		{"after six hours", held, 0, 0, 6 * hour, true},
 		{"after the scheduled reading", func(s *Service, a *findAccount) { a.observe(s) }, 0, 0, hour, false},
-		{"a list in part", held, 206, 0, hour, false},
-		{"a list in part, after six hours", held, 206, 0, 6 * hour, true},
+		{"a list in part", held, 206, 0, hour, true},
 		{"no answer", held, 500, 0, hour, true},
 		{"no account named", held, 0, 500, hour, true},
 		{"told to wait", held, 429, 0, hour, true},
@@ -343,45 +341,63 @@ func TestKeepMatcherSeesWhatChanged(t *testing.T) {
 	}
 }
 
-// "Duplicate" ends the time of the whole reading that missed the item, however
-// new, but not of one that never comes to the end of the list. One that the
-// next reading misses as well is looked for again some minutes later.
+// "Duplicate" shows that the last reading missed an item: the account is read
+// again at once, also when that reading ended with a row that cannot be read.
+// While the items stay unfound, further readings wait longer and longer.
 func TestKeepDuplicateOutdatesTheReading(t *testing.T) {
 	for _, kind := range []string{config.DebridTorBox, config.DebridAllDebrid} {
-		for _, status := range []int{0, 206} {
-			t.Run(fmt.Sprint(kind, "/", status), func(t *testing.T) {
-				a := newFindAccount(t, kind)
-				a.status = status
+		for _, odd := range []bool{false, true} {
+			if odd && kind == config.DebridAllDebrid {
+				continue // its adds read the list themselves and stop at such a row
+			}
+			t.Run(fmt.Sprintf("%s/a row it cannot read %t", kind, odd), func(t *testing.T) {
+				rows := []findRow{{"6", keepHash(6), "finished"}}
+				if odd {
+					rows = append(rows, findRow{"5", "", "finished"})
+				}
+				a := newFindAccount(t, kind, rows...)
 				s := keepAll(a.service(store.OpenTest(t), nil))
 				s.KeepInventories(t.Context())
-				a.status, a.answer, a.late = 0, "duplicate", true // the item appears with the first add
-				step := func(after time.Duration, hash string, again bool) {
-					t.Helper()
-					a.clock.add(after)
+				a.answer, a.late = "duplicate", true // the item appears with the first add
+				a.set(append(rows, findRow{"88", testHash, "finished"})...)
+				for i, step := range []struct {
+					after time.Duration
+					found bool
+					again bool
+				}{
+					{time.Second, true, true},
+					{time.Second, false, true}, // that one was settled
+					{keepPageLife - time.Minute, false, false},
+					{time.Minute, false, true},
+					{2*keepPageLife - time.Minute, false, false},
+					{time.Minute, false, true},
+					{keepPauseMax, false, true},
+					{keepPauseMax - time.Minute, false, false},
+					{time.Minute, false, true},
+				} {
+					a.clock.add(step.after)
 					a.users = 0
 					film := keepFilm()
-					film.InfoHash = hash
-					a.hash.Store(hash)
+					if !step.found {
+						film.InfoHash = keepHash(100 + i)
+					}
+					a.hash.Store(film.InfoHash)
 					r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: film, Download: true}))
 					if r.Outcome != KeepRejected || !KeepHeld(err) {
 						t.Fatal(r, err)
 					}
 					inv := s.KeepInventories(t.Context())[0]
-					if (a.users == 1) != again || (len(inv.Items[testHash]) == 1) != (status == 0) {
-						t.Errorf("after %v: %d readings, %+v", after, a.users, inv.Items)
+					if (a.users == 1) != step.again || a.users > 1 || inv.Err != nil || len(inv.Items[testHash]) != 1 {
+						t.Errorf("step %d: %d readings, %+v", i, a.users, inv)
 					}
 				}
-				a.set(findRow{"88", testHash, "finished"})
-				step(time.Second, testHash, status == 0)
-				step(time.Minute, keepHash(3), false)
-				step(keepPageLife, keepHash(4), status == 0)
 			})
 		}
 	}
 }
 
-// A listed item that had not finished is asked for by its id once its answer
-// is minutes old, and a finished one that ended since is reported gone.
+// A listed item that had not finished is asked for by its id at each use, and a
+// finished one that ended since is reported gone.
 func TestKeepMatcherAsksByID(t *testing.T) {
 	for _, kind := range keepAdding {
 		for state, want := range map[string]ObservedState{"moving": ObservedTransfer, "finished": ObservedFinished, "failed": ObservedFailed, "": ObservedFailed} {
@@ -389,16 +405,16 @@ func TestKeepMatcherAsksByID(t *testing.T) {
 				a := newFindAccount(t, kind, findRow{"88", testHash, "moving"}, findRow{"89", testHash, "finished"})
 				s := keepAll(a.service(store.OpenTest(t), nil))
 				inv := s.KeepInventories(t.Context())[0]
-				a.set()
+				a.set(findRow{"88", testHash, "moving"})
 				asked := a.asked
-				if got, err := inv.State(t.Context(), testHash, "88"); got != ObservedTransfer || err != nil || a.asked != asked {
+				if got, err := inv.State(t.Context(), testHash, "88"); got != ObservedTransfer || err != nil || a.asked == asked {
 					t.Errorf("at once: %v, %d requests: %v", got, a.asked-asked, err)
 				}
+				a.set()
 				lists := 0
 				if kind == config.DebridOffcloud && state != "" {
 					lists = 1 // only its history names an item's hash
 				}
-				a.clock.add(keepPageLife)
 				if state != "" {
 					a.set(findRow{"88", testHash, state})
 				}

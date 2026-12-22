@@ -32,7 +32,7 @@ func TestPackListedAgain(t *testing.T) {
 			item := "old"
 			src := Sources{Vault: must(vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})), Store: s, RemovalStarted: noRemoval,
 				Inventories: func(context.Context) []debrid.KeepInventory {
-					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "user", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: item}}},
+					return []debrid.KeepInventory{{ProviderID: "p", CredentialFP: "cred", Fingerprint: "user", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: item, State: debrid.ObservedFinished}}},
 						Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 							return []debrid.KeepFile{file(first), file(member)}, nil
 						}}}

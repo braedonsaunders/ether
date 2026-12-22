@@ -1099,7 +1099,7 @@ func (p *realDebrid) Remove(ctx context.Context, torrentID string) error {
 	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(torrentID)
-		p.pace.known.forget(torrentID)
+		p.pace.known.forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
 }

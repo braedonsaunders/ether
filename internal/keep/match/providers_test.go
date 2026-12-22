@@ -117,8 +117,8 @@ func TestExecuteProviders(t *testing.T) {
 	}
 }
 
-// A row in a state Ether does not know leaves its own hash undecided, on every
-// provider with a listing: the title of that release waits, and any other
+// An item in a state Ether does not know, by its id too, leaves its own hash
+// undecided, on every provider with a listing: the title of that release waits, and any other
 // title is decided as on an account without the row.
 func TestUnknownStateIsAboutItsOwnHash(t *testing.T) {
 	const other = "ffffffffffffffffffffffffffffffffffffffff"
@@ -142,10 +142,15 @@ func TestUnknownStateIsAboutItsOwnHash(t *testing.T) {
 				rest := scriptedProvider(t, s, j, kind, "", new(int))
 				svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}}},
 					debrid.Options{ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: providerTransport(func(r *http.Request) (*http.Response, error) {
-						if r.URL.Path != listPath[kind] {
+						answer := fmt.Sprintf(body, tc.hash)
+						switch r.URL.Path {
+						case listPath[kind]:
+						case "/torrents/info/77", "/api/jobs/77", "/cloud/status":
+							answer = strings.Trim(answer, "[]")
+						default:
 							return rest(r)
 						}
-						return &http.Response{StatusCode: 200, Header: http.Header{"X-Total-Count": {"1"}}, Body: io.NopCloser(strings.NewReader(fmt.Sprintf(body, tc.hash))), Request: r}, nil
+						return &http.Response{StatusCode: 200, Header: http.Header{"X-Total-Count": {"1"}}, Body: io.NopCloser(strings.NewReader(answer)), Request: r}, nil
 					})}}})
 				t.Cleanup(svc.Close)
 				s.Inventories = svc.KeepInventories
@@ -357,7 +362,12 @@ func TestUncertainAddResentThroughAdmission(t *testing.T) {
 				t.Fatalf("at +61 s: open %+v, %d add requests", open, adds)
 			}
 			open := reconcile(rows[0].AuthorizedAt.Add(keep.DispatchSendBound + keep.DispatchSendWindow + keep.DispatchReadAfter + time.Second))
-			partial = false // the matcher's own reading is whole: the open add alone holds the send
+			if tc.partial {
+				// The matcher's own reading, after a pause, is whole: the open add
+				// alone holds the send.
+				partial = false
+				at(must(s.Store.DatabaseTime(ctx)).Add(time.Hour))
+			}
 			j = leaseJob(t, s, must(s.Store.Job(ctx, j.ID)))
 			r = s.NewPass().Run(ctx, j)
 			if tc.partial {

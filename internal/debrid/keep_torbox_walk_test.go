@@ -208,7 +208,9 @@ func TestKeepTorBoxAbsenceFlag(t *testing.T) {
 	for _, on := range []bool{false, true} {
 		if on {
 			was := keepPolicies[config.DebridTorBox]
-			keepPolicies[config.DebridTorBox] = keepPolicy{lists: true, absence: true}
+			proves := was
+			proves.absence = true
+			keepPolicies[config.DebridTorBox] = proves
 			t.Cleanup(func() { keepPolicies[config.DebridTorBox] = was })
 		}
 		for _, c := range tbWalkCases() {

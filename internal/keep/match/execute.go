@@ -288,16 +288,16 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	a := p.accounts[i]
+	budget := probes{left: 2, prefix: sha256.New()}
 	for _, it := range a.Items[o.ContentKey] {
 		if it.ID == o.ItemID {
-			if state, err := itemState(ctx, a, o.ContentKey, it); err != nil || state != debrid.ObservedFinished {
+			if state, err := p.itemState(ctx, a, o.ContentKey, it, &budget); err != nil || state != debrid.ObservedFinished {
 				return decision{}, false
 			}
 		}
 	}
 	// The detail read answers only for this item, with this content,
 	// finished.
-	budget := probes{left: 1, prefix: sha256.New()}
 	budget.candidate(rel, nil)
 	files, err := p.files(ctx, a, o.ContentKey, o.ItemID, &budget)
 	if err != nil || !current(p.accounts) {

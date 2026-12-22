@@ -3,6 +3,7 @@ package runner_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -28,10 +29,25 @@ import (
 // and the rows its listings answered with.
 type countedAccount struct {
 	kind string
+	pack bool // every torrent is a season of two episodes
 	mu   sync.Mutex
 	rows []string // hashes, oldest first; the id is the place + 1000
 	seen map[string]int
 	at   time.Time
+	lose int // the add whose answer is lost, counted from 1
+}
+
+// files are the names in every torrent, as a JSON list of what each makes of
+// a name (%[1]s) and its place (%[2]d).
+func (a *countedAccount) files(each string) string {
+	names := []string{"Film.mkv"}
+	if a.pack {
+		names = []string{"Show.S01E01.mkv", "Show.S01E02.mkv"}
+	}
+	for i, name := range names {
+		names[i] = fmt.Sprintf(each, name, i+1)
+	}
+	return "[" + strings.Join(names, ",") + "]"
 }
 
 func (a *countedAccount) now() time.Time { a.mu.Lock(); defer a.mu.Unlock(); return a.at }
@@ -47,13 +63,20 @@ func (a *countedAccount) row(id int) string {
 	hash := a.rows[id-1000]
 	switch a.kind {
 	case config.DebridRealDebrid:
-		return fmt.Sprintf(`{"id":"%d","hash":%q,"status":"downloaded","filename":"x","bytes":2000000000,"files":[{"id":1,"path":"/Film.mkv","bytes":2000000000,"selected":1}],"links":["https://rd.example/%d"]}`, id, hash, id)
+		return fmt.Sprintf(`{"id":"%d","hash":%q,"status":"downloaded","filename":"x","bytes":2000000000,"files":%s,"links":%s}`, id, hash,
+			a.files(`{"id":%[2]d,"path":"/%[1]s","bytes":2000000000,"selected":1}`), a.files(`"https://rd.example/%[1]s"`))
 	case config.DebridAllDebrid:
 		return fmt.Sprintf(`{"id":%d,"hash":%q,"statusCode":4}`, id, hash)
 	case config.DebridOffcloud:
 		return fmt.Sprintf(`{"requestId":"%d","originalLink":"magnet:?xt=urn:btih:%s","status":"downloaded"}`, id, hash)
 	}
-	return fmt.Sprintf(`{"id":%d,"hash":%q,"download_state":"cached","download_present":true,"download_finished":true,"files":[{"id":1,"name":"Film.mkv","size":2000000000}]}`, id, hash)
+	return fmt.Sprintf(`{"id":%d,"hash":%q,"download_state":"cached","download_present":true,"download_finished":true,"files":%s}`, id, hash, a.files(`{"id":%[2]d,"name":"%[1]s","size":2000000000}`))
+}
+
+func (a *countedAccount) count(class string) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.seen[class]
 }
 
 // page is part of the list, newest first.
@@ -126,11 +149,11 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	case path == "/torrents/mylist":
 		class, body = "item", `{"success":true,"data":`+a.row(number("id", 0))+`}`
 	case path == "/v4/magnet/files":
-		class, body = "item", fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":"%s","files":[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film"}]}]}}`, sent[strings.LastIndex(sent, "=")+1:])
+		class, body = "item", fmt.Sprintf(`{"status":"success","data":{"magnets":[{"id":"%s","files":%s}]}}`, sent[strings.LastIndex(sent, "=")+1:], a.files(`{"n":"%[1]s","s":2000000000,"l":"https://alldebrid.com/f/%[1]s"}`))
 	case path == "/cloud/status":
 		class, body = "item", `{"status":"downloaded"}`
 	case strings.HasPrefix(path, "/cloud/explore/"):
-		class, body = "item", `[{"id":"1","path":"Film.mkv","size":2000000000,"url":"https://cdn.example/film"}]`
+		class, body = "item", a.files(`{"id":"%[2]d","path":"%[1]s","size":2000000000,"url":"https://cdn.example/%[1]s"}`)
 	case path == "/unrestrict/link":
 		class, body = "link", `{"download":"https://cdn.example/film","filesize":2000000000}`
 	case path == "/v4/link/unlock":
@@ -146,6 +169,9 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		code, body = 404, "{}"
 	}
 	a.seen[class]++
+	if class == "add" && a.seen[class] == a.lose {
+		return nil, errors.New("connection reset")
+	}
 	a.seen["requests"]++
 	return &http.Response{Request: r, StatusCode: code, Header: h, Body: io.NopCloser(strings.NewReader(body))}, nil
 }
@@ -154,18 +180,23 @@ func (a *countedAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 // 1,241 other torrents. The account is read once, and once more after a
 // restart in the middle, not for each add; only AllDebrid's upload reads it
 // every time, and the reconciler does for an add that was cut short after it
-// was sent. Two titles in one torrent make one add.
+// was sent. Two episodes of one torrent make one add, and one whose answer was
+// lost is not sent again.
 func TestRequestsForManyAdds(t *testing.T) {
 	const held, titles = 1241, 120
 	for _, kind := range []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud} {
 		for _, tc := range []struct {
-			restart bool
-			share   int // titles in one torrent
-		}{{false, 1}, {true, 1}, {false, 2}} {
-			t.Run(fmt.Sprintf("%s/restart %t, %d in a torrent", kind, tc.restart, tc.share), func(t *testing.T) {
+			restart, lost bool // an answer to an add is lost, and the process with it
+			share         int  // titles in one torrent
+		}{{false, false, 1}, {true, false, 1}, {false, false, 2}, {true, false, 2}, {true, true, 1}, {true, true, 2}} {
+			t.Run(fmt.Sprintf("%s/restart %t, lost %t, %d in a torrent", kind, tc.restart, tc.lost, tc.share), func(t *testing.T) {
 				restart, adds := tc.restart, titles/tc.share
+				key, name, file := func(i int) core.RatingKey { return core.MovieKey(int64(i + 1)) }, "Film.1999.1080p", "Film"
+				if tc.share == 2 {
+					key, name, file = func(i int) core.RatingKey { return core.EpisodeKey(int64(i/2+1), 1, i%2+1) }, "Show.S01.1080p", "Show"
+				}
 				ctx := t.Context()
-				a := &countedAccount{kind: kind, seen: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}
+				a := &countedAccount{kind: kind, pack: tc.share == 2, seen: map[string]int{}, at: time.UnixMilli(1_900_000_000_000)}
 				for i := range held {
 					a.add(fmt.Sprintf("%040x", 1<<30+i))
 				}
@@ -178,7 +209,7 @@ func TestRequestsForManyAdds(t *testing.T) {
 				v, err := vault.Open(ctx, vault.Options{Dir: t.TempDir(), DB: db})
 				check(t, err)
 				for i := range titles {
-					k, err := st.Add(ctx, keep.Keep{TitleKey: core.MovieKey(int64(i + 1)), Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"})
+					k, err := st.Add(ctx, keep.Keep{TitleKey: key(i), Profile: "HD"}, keep.Reason{Reason: "owner", Source: "1"})
 					check(t, err)
 					_, err = st.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd})
 					check(t, err)
@@ -193,15 +224,22 @@ func TestRequestsForManyAdds(t *testing.T) {
 					download := func() bool { return kind != config.DebridTorBox }
 					return runner.Runner{Store: st, Enabled: func() bool { return true },
 						NewPass: match.Sources{Store: st, Vault: v, InstallID: install, Download: download,
-							Title: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
-								return &core.Title{Key: key, Type: core.TypeMovie, Title: "Film", Year: 1999}, nil
+							Title: func(_ context.Context, k core.RatingKey) (*core.Title, error) {
+								if tc.share == 2 {
+									i := 0
+									for key(i) != k {
+										i++
+									}
+									return &core.Title{Key: k, Type: core.TypeEpisode, Title: file, Season: 1, Episode: i%2 + 1}, nil
+								}
+								return &core.Title{Key: k, Type: core.TypeMovie, Title: file, Year: 1999}, nil
 							},
 							Search: func(_ context.Context, title *core.Title, _ string) ([]core.Release, error) {
 								i := 0
-								for title.Key != core.MovieKey(int64(i+1)) {
+								for title.Key != key(i) {
 									i++
 								}
-								return []core.Release{{ID: fmt.Sprintf("r%d", i), IndexerID: "idx", Name: "Film.1999.1080p", Size: 2_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: fmt.Sprintf("%040x", i/tc.share+1)}}, nil
+								return []core.Release{{ID: fmt.Sprintf("r%d", i), IndexerID: "idx", Name: name, Size: 2_000_000_000, Protocol: core.ProtocolTorrent, InfoHash: fmt.Sprintf("%040x", i/tc.share+1)}}, nil
 							},
 							Inventories: svc.KeepInventories, Add: svc.AcquireForKeep, ResumeSelection: svc.ResumeKeepSelection,
 							Claim: svc.ReadKeepClaim, RemovalStarted: svc.KeepAdoptionRemovalStarted,
@@ -209,12 +247,15 @@ func TestRequestsForManyAdds(t *testing.T) {
 						Reconcile: &runner.Reconcile{Credentials: svc.KeepCredentials, Observe: svc.ObserveKeepAccount, RemovalStarted: svc.KeepAdoptionRemovalStarted,
 							Evidence: match.ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: st.DatabaseTime, Download: download, Content: match.Content(v, nil)}.Pass}}
 				}
+				if tc.lost {
+					a.lose = adds / 2
+				}
 				r, began, turns, open := start(), a.now(), 0, titles
 				for ; open > 0 && turns < 2000; turns++ {
 					check(t, runner.TurnOnce(ctx, r, "node"))
 					var due int64
 					check(t, db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(MIN(due_at),0) FROM keep_jobs WHERE status<>'done'`).Scan(&open, &due))
-					if restart && open <= titles/2 {
+					if restart && (a.lose == 0 && open <= titles/2 || a.lose != 0 && a.count("add") >= a.lose) {
 						r, restart = start(), false
 					}
 					if at := time.UnixMilli(due); at.After(a.now()) {
@@ -233,6 +274,9 @@ func TestRequestsForManyAdds(t *testing.T) {
 				most := 7 // whole readings, by their rows
 				if kind == config.DebridAllDebrid {
 					most += adds
+				}
+				if tc.lost {
+					most += 2 // to settle the add whose answer was lost
 				}
 				if a.seen["rows"] > most*(held+titles) || a.seen["requests"] > 7*titles {
 					t.Errorf("%d requests, %d rows", a.seen["requests"], a.seen["rows"])

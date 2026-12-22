@@ -1,7 +1,10 @@
 package match
 
 import (
+	"fmt"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,7 +23,14 @@ func TestExecuteQueuedAnswerStaysOpen(t *testing.T) {
 	s, j := execution(t)
 	s.Download = func() bool { return false }
 	adds := 0
-	transport := scriptedProvider(t, s, j, config.DebridTorBox, "pending", &adds)
+	scripted := scriptedProvider(t, s, j, config.DebridTorBox, "pending", &adds)
+	transport := providerTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := scripted(r)
+		if err == nil && adds > 0 && r.URL.Path == "/queued/getqueued" {
+			resp.Body = io.NopCloser(strings.NewReader(fmt.Sprintf(`{"success":true,"data":[{"id":555,"hash":"%s","type":"torrent"}]}`, rankedHash(0))))
+		}
+		return resp, err
+	})
 	cfg := config.Debrid{CachedOnly: true, Providers: []config.DebridProvider{{ID: "p0", Kind: config.DebridTorBox, Enabled: true, APIKey: "test-key-123"}}}
 	svc := debrid.NewService(cfg, debrid.Options{DB: store.OpenTest(t), InstallID: s.InstallID, ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: transport}, ReadyPolls: 1, PollInterval: time.Millisecond}})
 	t.Cleanup(svc.Close)

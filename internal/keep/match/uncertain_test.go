@@ -127,7 +127,7 @@ func TestUncertainAddRule(t *testing.T) {
 		{name: "another item in an unknown state: the same release again", candidates: 3, receipt: uncertain, account: []uaAccount{odd(strings.Repeat("f", 40))},
 			sends: []string{"r000", "r000"}, outcomes: []string{"unconfirmed-miss"}, observed: 3},
 		{name: "this release in an unknown state: stays open, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{odd(rankedHash(0))},
-			sends: []string{"r000"}, open: "-", observed: 1},
+			sends: []string{"r000"}, open: "-", verdict: runner.AccountUnreadable, observed: 1},
 		{name: "account unreadable: stays open, nothing sent", candidates: 3, receipt: uncertain, account: []uaAccount{{cov: debrid.CoverageFailed}},
 			sends: []string{"r000"}, open: "-", observed: 1},
 		// Another add's item is never the open add's: the add closes, and the
@@ -223,9 +223,9 @@ func TestUncertainAddRule(t *testing.T) {
 				t.Fatalf("open add: sent %v, open %v", sends[before:], open)
 			case tc.open != "" && open[0].ItemID != strings.TrimPrefix(tc.open, "-"):
 				t.Fatalf("open add follows %q, want %q", open[0].ItemID, tc.open)
-			case tc.open != "" && tc.open != "-" && r.Verdict != tc.verdict:
+			case tc.open != "" && (tc.open != "-" || tc.verdict != 0) && r.Verdict != tc.verdict:
 				t.Fatalf("verdict %v, want %v", r.Verdict, tc.verdict)
-			case tc.open == "-" && !errors.Is(r.Err, keep.ErrTitleAddOpen):
+			case tc.open == "-" && tc.verdict == 0 && !errors.Is(r.Err, keep.ErrTitleAddOpen):
 				t.Fatalf("final run %+v, want the open add's wait", r)
 			case tc.open == "" && tc.verdict != 0 && r.Verdict != tc.verdict:
 				t.Fatalf("verdict %v, want %v", r.Verdict, tc.verdict)

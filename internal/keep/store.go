@@ -920,6 +920,38 @@ func (s *Store) Routes(ctx context.Context, holdID int64, accounts map[string]st
 	return current, nil
 }
 
+// HeldItems adds to each account's fingerprint the items Keep has bound there
+// for the given torrents, by their hash, whatever the account's list shows now.
+func (s *Store) HeldItems(ctx context.Context, hashes []string) (map[string]map[string][]string, error) {
+	out := map[string]map[string][]string{}
+	for part := range slices.Chunk(hashes, 500) {
+		args := []any{core.ProtocolTorrent, RouteGone}
+		for _, h := range part {
+			args = append(args, h)
+		}
+		rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT r.account_fp,h.content_key,r.item_id FROM keep_holds h JOIN keep_routes r ON r.hold_id=h.id
+ WHERE h.protocol=? AND r.item_id<>'' AND r.status<>? AND h.content_key IN (`+marks(len(part))+`) ORDER BY r.item_id`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var fp, hash, id string
+			if err := rows.Scan(&fp, &hash, &id); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if out[fp] == nil {
+				out[fp] = map[string][]string{}
+			}
+			out[fp][hash] = append(out[fp][hash], id)
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
 // AllRoutes includes former accounts for inventory and backup.
 func (s *Store) AllRoutes(ctx context.Context, holdID int64) ([]Route, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at FROM keep_routes WHERE hold_id=? ORDER BY provider_id,account_fp,item_id`, holdID)

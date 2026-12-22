@@ -2811,6 +2811,11 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 		}
 		// After an unanswered add the whole list is read instead (keepProgress).
 		if !remembered.needsReconciliation() && !e.api.keepUnanswered(hash) {
+			if e.config().Kind == config.DebridRealDebrid && cfg.RealDebridSkippedAddName(base.Release) != "" {
+				err := fmt.Errorf("%s: %w", displayName(e.config()), errAddNameSkipped)
+				keepNoteAnswer(ctx, err)
+				return Payload{}, err
+			}
 			found, err := s.keepLook(ctx, e, hash, "", base.Private)
 			if err != nil {
 				observe(err)

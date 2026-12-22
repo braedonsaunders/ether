@@ -159,8 +159,10 @@ func TestKeepObservationEveryKind(t *testing.T) {
 	for i, o := range obs {
 		kind := kinds[i]
 		lists, absence := slices.Contains(obsListingKinds, kind), slices.Contains(obsAbsenceKinds, kind)
-		if policy := keepPolicies[kind]; policy.lists != lists || policy.absence != absence {
-			t.Errorf("%s: policy %+v, want lists %t, absence %t", kind, policy, lists, absence)
+		want := keepPolicy{lists: lists, absence: absence, byID: lists && kind != config.DebridDebridLink,
+			adds: slices.Contains(keepAdding, kind), settles: kind == config.DebridAllDebrid || kind == config.DebridTorBox}
+		if policy := keepPolicies[kind]; policy != want {
+			t.Errorf("%s: policy %+v, want %+v", kind, policy, want)
 		}
 		// For every configured kind, the policy table and the adapter list name
 		// the same readable kinds. (The plugin fixture is a Real-Debrid adapter
@@ -178,10 +180,10 @@ func TestKeepObservationEveryKind(t *testing.T) {
 			continue
 		}
 		// The account lookup and the listing; TorBox reads its queue too.
-		want := map[string]int32{config.DebridRealDebrid: 2, config.DebridAllDebrid: 2, config.DebridTorBox: 3,
+		reads := map[string]int32{config.DebridRealDebrid: 2, config.DebridAllDebrid: 2, config.DebridTorBox: 3,
 			config.DebridDebridLink: 2, config.DebridOffcloud: 2, config.DebridTorrin: 2}[kind]
-		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() != want || len(o.Rows) != 0 {
-			t.Errorf("%s: empty account not read in full: %+v, %d requests, want %d", kind, o, requests[kind].Load(), want)
+		if o.Coverage != CoverageComplete || o.Err != nil || !o.At.Equal(obsTime) || o.AccountFP == "" || requests[kind].Load() != reads || len(o.Rows) != 0 {
+			t.Errorf("%s: empty account not read in full: %+v, %d requests, want %d", kind, o, requests[kind].Load(), reads)
 		}
 		if o.Absence != absence || !o.CanShowPresence() || o.CanProveAbsence() != absence {
 			t.Errorf("%s: absence %t, can prove %t, want %t", kind, o.Absence, o.CanProveAbsence(), absence)
@@ -565,11 +567,11 @@ func TestKeepObservationRowRules(t *testing.T) {
 					}
 					inv := o.inventory()
 					err := inv.Err
-					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && want != ObservedUnknown && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
-						(!id.valid || want == ObservedFailed || want == ObservedUnknown) && len(got) != 0 {
+					if got := inv.Items[hashB]; id.valid && want != ObservedFailed && !slices.Equal(got, []KeepItem{{id.want, want}}) ||
+						(!id.valid || want == ObservedFailed) && len(got) != 0 {
 						t.Errorf("view rows %v", got)
 					}
-					if id.valid && err != nil || inv.Uncertain[testHash] || inv.Uncertain[hashB] != (id.valid && want == ObservedUnknown) {
+					if id.valid && err != nil || len(inv.Uncertain) != 0 {
 						t.Errorf("view error %v, uncertain %v", err, inv.Uncertain)
 					}
 				})
@@ -801,7 +803,7 @@ func TestKeepInventoryViewChanges(t *testing.T) {
 		items      []KeepItem // when set, the matcher is still offered exactly these
 	}{
 		{"AllDebrid code after the documented errors", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
-			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, false, []KeepItem{}},
+			[]string{ad(`"magnets":[{"id":1,"hash":"` + testHash + `","statusCode":16}]`)}, false, []KeepItem{{"1", ObservedUnknown}}},
 		{"AllDebrid id zero", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
 			[]string{ad(`"magnets":[{"id":0,"hash":"` + testHash + `","statusCode":4}]`)}, true, nil},
 		{"AllDebrid fractional id", func(o ProviderOptions) Provider { return newAllDebrid(testKey, o) },
@@ -1070,13 +1072,14 @@ func TestKeepObservationAccountBound(t *testing.T) {
 
 // obsDupBase is the matcher's view the earlier inventory gave for rows that
 // share one hash, in order: a failed row was dropped before its id was
-// looked at, an unknown row made the account incomplete without taking its
-// id, the first other row with an id won, and the row bound counted the ids
-// kept. With boundAll the bound counts every distinct id read instead,
-// failed and unknown ones included (the listed change).
+// looked at, the first other row with an id won, and the row bound counted the
+// ids kept. With boundAll the bound counts every distinct id read instead,
+// failed ones included (the listed change). A row in an unknown state is
+// offered too, to be asked for by its id, unless another row of the id says
+// more.
 func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 	var items []KeepItem
-	seen, read := map[string]bool{}, map[string]bool{}
+	seen, read, met := map[string]bool{}, map[string]bool{}, map[string]bool{}
 	incomplete := false
 	for _, r := range rows {
 		if boundAll && !read[r.ID] {
@@ -1088,16 +1091,22 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 		}
 		switch {
 		case r.State == ObservedFailed:
-		case r.State == ObservedUnknown:
-			incomplete = true
 		case seen[r.ID]:
 			incomplete = true
+		case r.State == ObservedUnknown:
+			if met[r.ID] {
+				incomplete = true
+			} else {
+				items = append(items, KeepItem{r.ID, r.State})
+			}
 		case !boundAll && len(seen) >= rdListMaxRows:
 			incomplete = true
 		default:
 			seen[r.ID] = true
-			items = append(items, KeepItem{r.ID, r.State})
+			items = append(slices.DeleteFunc(items, func(it KeepItem) bool { return it.ID == r.ID }), KeepItem{r.ID, r.State})
+			incomplete = incomplete || met[r.ID]
 		}
+		met[r.ID] = true
 	}
 	return items, incomplete
 }
@@ -1106,7 +1115,7 @@ func obsDupBase(rows []ObservedItem, boundAll bool) ([]KeepItem, bool) {
 // row the earlier inventory offered, in the same order, up to the row bound
 // (the pair is also read with the bound's worth of other ids between).
 // Where a failed row shares the id the account is now incomplete, and past
-// the bound failed and unknown ids count too (listed changes).
+// the bound failed ids count too (listed changes).
 func TestKeepInventoryDuplicateIDs(t *testing.T) {
 	states := []ObservedState{ObservedFinished, ObservedTransfer, ObservedFailed, ObservedUnknown}
 	ad := map[ObservedState]string{ObservedFinished: "4", ObservedTransfer: "1", ObservedFailed: "5", ObservedUnknown: "null"}

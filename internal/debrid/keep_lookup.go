@@ -88,20 +88,23 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	if e == nil || credentialFP == "" || e.accountFP() != credentialFP {
 		return KeepLookup{Err: errKeepLookupAccount}
 	}
-	_, ad := e.p.(*allDebrid)
 	_, tb := e.p.(*torBox)
-	// Debrid-Link has no by-id lookup until its answer to an unknown id is
-	// measured: its ids= list can answer with the whole account, so an empty
-	// answer proves nothing. Its listing and detail reads are unchanged.
-	_, dl := e.p.(*debridLink)
-	if dl || !keepPolicies[e.config().Kind].lists || !keepLists(e.p) || kind != ObservedTorrent && (kind != ObservedQueue || !tb) {
+	if !keepPolicies[e.config().Kind].byID || !keepLists(e.p) || kind != ObservedTorrent && (kind != ObservedQueue || !tb) {
 		return KeepLookup{Answer: KeepUnsupported, Err: ErrUnsupported}
 	}
+	return s.lookupKeepItem(ctx, e, kind, id)
+}
+
+// lookupKeepItem is LookupKeepItem on a kind with a listing. On one without a
+// lookup by id (keepPolicy.byID) it shows only an item that is there.
+func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, id string) KeepLookup {
+	_, ad := e.p.(*allDebrid)
+	_, tb := e.p.(*torBox)
 	if !keepAddressable(e.p, id) || len(id) > 256 || (ad || tb) && !reKeepNumericID.MatchString(id) {
 		return KeepLookup{Err: errKeepLookupID}
 	}
 	var out KeepLookup
-	current := func() bool { return s.entryByID(providerID) == e }
+	current := func() bool { return s.entryByID(e.config().ID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		ctx, whole := withKeepWhole(ctx)
 		out = keepLookup(ctx, e.p, kind, id)
@@ -116,7 +119,7 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	case KeepPresent:
 		e.keepKnown().learn(ObservedItem{kind, id, out.Hash, out.State}, s.now())
 	case KeepGone:
-		e.keepKnown().forget(id)
+		e.keepKnown().forget(kind, id, s.now())
 	}
 	return out
 }
@@ -198,6 +201,12 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 				return KeepLookup{Err: errKeepLookupAnswer}
 			}
 			hash, state, err = h, classifyKeepRow(keepCloudRow{Status: status}), nil
+		}
+	case *debridLink:
+		if t, terr := p.keepTorrent(ctx, id); terr == nil {
+			hash, state, err = t.Row.HashString, t.State, nil
+		} else if !errors.Is(terr, ErrGone) { // not listed says nothing here
+			err = terr
 		}
 	case *torrin:
 		job, jerr := p.keepJob(ctx, id, &reply)

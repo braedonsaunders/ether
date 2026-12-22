@@ -28,21 +28,25 @@ type KeepInventory struct {
 	// add's receipt names it (not Keep's user fingerprint).
 	CredentialFP string
 	Items        map[string][]KeepItem
-	// Uncertain are the hashes with an item in a state Ether does not know:
-	// that release is neither held nor absent. Err is about the account.
+	// Uncertain are the hashes with an item nobody can ask for: that release
+	// is neither held nor absent. Err is about the account.
 	Uncertain map[string]bool
 	Err       error
 	Current   func() bool
-	// State is the state of an item (hash, id) that had not finished when it
-	// was learned; ObservedFailed is also one that is gone.
+	// State is the state of an item (hash, id) as the provider says now;
+	// ObservedFailed is also one that is gone.
 	State func(context.Context, string, string) (ObservedState, error)
+	// Recalls: State also decides about an item that is not listed, since the
+	// provider can say that it is gone.
+	Recalls bool
 	// Files are those of a finished item; ErrGone is one that has ended since.
 	Files func(context.Context, string, string) ([]KeepFile, error)
 }
 
 // KeepItem is a listed item in its state: finished, in transfer, or waiting
 // for its file selection. What a state means for a title is the reader's
-// question; failed and unknown items are never listed.
+// question. A failed item is never listed. One in a state Ether does not know
+// (ObservedUnknown) is to be asked for (KeepInventory.State).
 type KeepItem struct {
 	ID    string
 	State ObservedState
@@ -348,7 +352,7 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 				}
 			}
 			if !kept {
-				return ErrListIncomplete
+				return errKeepListChanged
 			}
 			if len(rows) < 50 {
 				return partial

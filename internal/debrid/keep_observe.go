@@ -98,6 +98,9 @@ type Observation struct {
 	lookupMissing func(context.Context, string) KeepLookup
 	copyFacts     func(context.Context, string, string, []KeepFile) ([]KeepCopyFact, error)
 	whole         *keepWhole
+	// answered: the list was asked for, and the caller, Play and the
+	// provider's pauses let the reading go as far as it went.
+	answered bool
 }
 
 // Identified reports whether the current entry resolved its account,
@@ -143,17 +146,28 @@ func (o Observation) CopyFacts() func(context.Context, string, string, []KeepFil
 // keepPolicy is what Keep may read from a provider kind. Every kind in
 // config.DebridKinds has an entry; a kind without one (plugins, a new
 // kind) is Unsupported and gets no request.
-type keepPolicy struct{ lists, absence bool }
+type keepPolicy struct {
+	lists   bool // its library has a listing
+	absence bool // which can prove that an item is not held
+	byID    bool // an item's own answer can say that it is gone
+	adds    bool // Keep searches it itself before an add (keepFind)
+	// settles: an add settles by itself whether the account holds the hash.
+	// AllDebrid reads the account inside its upload, and TorBox answers
+	// "duplicate". Neither is listed before the add as well.
+	settles bool
+}
 
 var keepPolicies = map[string]keepPolicy{
-	config.DebridRealDebrid: {lists: true, absence: true},
-	config.DebridAllDebrid:  {lists: true, absence: true},
+	config.DebridRealDebrid: {lists: true, absence: true, byID: true, adds: true},
+	config.DebridAllDebrid:  {lists: true, absence: true, byID: true, adds: true, settles: true},
 	// Presence only until their walks are shown stable.
-	config.DebridTorrin:     {lists: true},
-	config.DebridTorBox:     {lists: true},
+	config.DebridTorrin: {lists: true, byID: true},
+	config.DebridTorBox: {lists: true, byID: true, adds: true, settles: true},
+	// Its answer to an unknown id is not measured: the ids= list can answer
+	// with the whole account, so an empty answer proves nothing.
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true},
+	config.DebridOffcloud: {lists: true, byID: true, adds: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
@@ -169,6 +183,16 @@ func keepLists(p Provider) bool {
 	}
 	return false
 }
+
+func keepPolicyOf(p Provider) keepPolicy {
+	if !keepLists(p) {
+		return keepPolicy{}
+	}
+	return keepPolicies[p.Kind()]
+}
+
+func keepFinds(p Provider) bool      { return keepPolicyOf(p).adds }
+func keepListsAtAdd(p Provider) bool { return keepPolicyOf(p).settles }
 
 // ObserveKeepAccounts reads every active account once for Keep, in
 // priority order, on the kept background lane, refusing during explicit
@@ -203,16 +227,26 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 // observeKeepAccount is one reading of e's account, one at a time: the matcher
 // waits for a scheduled one and uses it (keepInventory).
 func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
-	k := e.keepKnown()
-	k.reading.Lock()
-	defer k.reading.Unlock()
-	return s.readKeepAccount(ctx, e, cfg, clock)
+	failed := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Coverage: CoverageFailed}
+	release, err := e.keepKnown().reading.take(ctx)
+	if err != nil {
+		failed.Err = err
+		return failed
+	}
+	defer release()
+	o, taken := s.readKeepAccount(ctx, e, cfg, clock)
+	if failed.Err = noteKeepReading(ctx, o, taken); failed.Err != nil {
+		return failed
+	}
+	return o
 }
 
-// readKeepAccount is observeKeepAccount with the account's reading held.
-func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
-	o := s.keepView(e, cfg)
-	current := o.Current
+// readKeepAccount is observeKeepAccount with the reading permit held, and
+// before the leader notes the reading. taken is not nil when the matcher may
+// use it (keepKnown.took).
+func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) (o Observation, taken *keepSnapshot) {
+	o = s.keepView(e, cfg)
+	current, caller := o.Current, ctx
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
@@ -263,13 +297,9 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
-	e.keepKnown().observed(o, began)
-	if hook.record != nil && o.Identified() {
-		if err := hook.record(ctx, o); err != nil {
-			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
-		}
-	}
-	return o
+	o.answered = started && caller.Err() == nil && !errors.Is(o.Err, ErrAuth) && !errors.Is(o.Err, ErrRateLimited) && core.SourceRetryAt(o.Err).IsZero() &&
+		!errors.Is(o.Err, core.ErrDebridThrottled) && !errors.Is(o.Err, core.ErrBudgetExhausted) && !errors.Is(o.Err, core.ErrWaitingForSlot)
+	return o, e.keepKnown().took(o, began, s.now())
 }
 
 // keepView is an account with its by-id reads and no listing.
@@ -331,16 +361,16 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 const keepQueuedPrefix = "queued:"
 
 // inventory is the matcher's view. It omits failed rows (the matcher would
-// probe their details), names the hash of an Unknown row as uncertain, and
-// spells a queue id "queued:<id>".
+// probe their details), names the hash of a row nobody can ask for as
+// uncertain, and spells a queue id "queued:<id>".
 func (o Observation) inventory() KeepInventory {
 	inv := KeepInventory{Refresh: o.refresh, ProviderID: o.ProviderID, Kind: o.Kind, Fingerprint: o.AccountFP, CredentialFP: o.CredentialFP,
 		Items: make(map[string][]KeepItem), Err: o.Err, Current: o.Current, Files: o.Files}
 	for _, r := range o.Rows {
-		switch r.State {
-		case ObservedFailed:
+		switch {
+		case r.State == ObservedFailed:
 			continue
-		case ObservedUnknown:
+		case r.State == ObservedUnknown && r.ID == "":
 			if inv.Uncertain == nil {
 				inv.Uncertain = map[string]bool{}
 			}

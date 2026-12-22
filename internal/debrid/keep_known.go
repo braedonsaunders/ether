@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -11,7 +13,6 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // keepPageLife is how long one read of an account's newest page serves the
@@ -22,147 +23,242 @@ const keepPageLife = 5 * time.Minute
 // matcher. The scheduled reading comes round in the same time.
 const keepReadingLife = 6 * time.Hour
 
+// keepPauseMax is the longest pause between two readings that are asked for
+// before that time is over.
+const keepPauseMax = 30 * time.Minute
+
+// keepChangesMax bounds what is remembered between two readings; the oldest
+// goes first.
+const keepChangesMax = 4096
+
 // keepKnown is what Ether knows of an account's items without asking the
-// provider: what the last readings showed, and what Ether itself added, looked
-// up or deleted since. It is kept in memory only, one for each account. A row
-// is a hint: an item is read by its id before anything follows from it, and a
-// hash without a row says nothing.
+// provider: the last reading of its whole list, and what happened since, which
+// is what Ether itself added, looked up or deleted and what the newest page
+// showed. It is kept in memory only, one for each account. A row is a hint: an
+// item is read by its id before anything follows from it, and a hash without a
+// row says nothing.
 type keepKnown struct {
-	mu   sync.Mutex
-	rows map[string][]knownItem // by hash
-	hash map[string]string      // by item id
-	page time.Time              // the newest page was last read
-	// read is when the last reading of the whole list began, whole whether it
-	// came to the end, and account the user it named.
-	read    time.Time
-	whole   bool
-	account string
-	// missed is set when that reading turned out to miss an item, and reread
-	// when one was last made for such an item.
-	missed bool
-	reread time.Time
+	reading, paging keepPermit // for the whole list and the newest page
 
-	reading sync.Mutex // held for the matcher's readings: one at a time
+	mu      sync.Mutex
+	last    *keepSnapshot
+	changes map[keepRowKey]keepChange // newer than last
+	page    time.Time                 // the newest page was last read
+	ended   int                       // readings that got an answer
+
+	// A reading is asked for early by a release that is on the account and
+	// not in the last one (want), or because the last one broke off. The first
+	// such reading comes at once. Those after it wait for next, with growing
+	// pauses, until one settles it.
+	want   string
+	failed *Observation
+	broken int // readings in a row that broke off after the newest page
+	pause  time.Duration
+	next   time.Time
 }
 
-type knownItem struct {
-	ObservedItem
-	at time.Time
+// keepSnapshot is a reading as it was. The reading permit guards noted: the
+// leader has written it down.
+type keepSnapshot struct {
+	Observation
+	began  time.Time
+	byHash map[string][]ObservedItem
+	noted  bool
 }
 
-// note takes the rows of a reading that began at the given time. A whole
-// reading replaces what was known before it began; any other adds to it.
-func (k *keepKnown) note(rows []ObservedItem, began time.Time, whole bool) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if whole {
-		old := k.rows
-		k.rows, k.hash = nil, nil
-		for _, items := range old {
-			for _, it := range items {
-				if it.at.After(began) {
-					k.put(it.ObservedItem, it.at)
-				}
-			}
-		}
-	}
-	for _, r := range rows {
-		k.put(r, began)
-	}
-	if whole {
-		k.page = began
-	}
+type keepChange struct {
+	ObservedItem // ObservedFailed is also one that is gone
+	at           time.Time
 }
 
-// observed takes a reading of the whole list. One that came as far as the
-// provider answers counts for its time. One that a wait or a refusal cut short
-// is made again.
-func (k *keepKnown) observed(o Observation, began time.Time) {
-	if o.Coverage < CoveragePartial {
-		return
-	}
-	k.note(o.Rows, began, o.Coverage == CoverageComplete)
-	if errors.Is(o.Err, ErrAuth) || errors.Is(o.Err, ErrRateLimited) || errors.Is(o.Err, core.ErrDebridThrottled) || !core.SourceRetryAt(o.Err).IsZero() {
-		return
-	}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.missed {
-		k.missed, k.reread = false, began
-	}
-	k.account, k.read, k.whole = o.AccountFP, began, o.Coverage == CoverageComplete
+// keepPermit admits one reader at a time. Who waits for it may leave.
+type keepPermit struct {
+	once sync.Once
+	c    chan struct{}
 }
 
-// put records one item. The caller holds mu.
-func (k *keepKnown) put(it ObservedItem, at time.Time) {
-	if k.rows == nil {
-		k.rows, k.hash = map[string][]knownItem{}, map[string]string{}
-	}
-	if old, ok := k.hash[it.ID]; ok && it.ID != "" {
-		if i := slices.IndexFunc(k.rows[old], func(o knownItem) bool { return o.ID == it.ID }); i >= 0 && k.rows[old][i].at.After(at) {
-			return // learned after this reading began
-		}
-		k.drop(it.ID)
-	} else if it.ID == "" { // named by its hash alone
-		k.rows[it.Hash] = slices.DeleteFunc(k.rows[it.Hash], func(o knownItem) bool { return o.ID == "" })
-	}
-	if it.State == ObservedFailed {
-		return
-	}
-	k.rows[it.Hash] = append(k.rows[it.Hash], knownItem{it, at})
-	if it.ID != "" {
-		k.hash[it.ID] = it.Hash
+func (p *keepPermit) take(ctx context.Context) (release func(), err error) {
+	p.once.Do(func() { p.c = make(chan struct{}, 1) })
+	select {
+	case p.c <- struct{}{}:
+		return func() { <-p.c }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
 	}
 }
 
-func (k *keepKnown) drop(id string) {
-	hash, ok := k.hash[id]
-	if !ok {
-		return
-	}
-	delete(k.hash, id)
-	if k.rows[hash] = slices.DeleteFunc(k.rows[hash], func(it knownItem) bool { return it.ID == id }); len(k.rows[hash]) == 0 {
-		delete(k.rows, hash)
-	}
-}
+// known is the item's identity. A row without a usable id is known by its hash.
+func (it ObservedItem) known() keepRowKey { return keepRowKey{it.Kind, cmp.Or(it.ID, it.Hash)} }
 
-// learn records what the provider just said of one item.
+// learn records what the provider said of one item at the given time.
 func (k *keepKnown) learn(it ObservedItem, at time.Time) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.put(it, at)
+	key := it.known()
+	if k.last != nil && at.Before(k.last.began) || k.changes[key].at.After(at) {
+		return
+	}
+	if k.changes == nil {
+		k.changes = map[keepRowKey]keepChange{}
+	}
+	k.changes[key] = keepChange{it, at}
+	if len(k.changes) > keepChangesMax {
+		for other, c := range k.changes {
+			if c.at.Before(k.changes[key].at) {
+				key = other
+			}
+		}
+		delete(k.changes, key)
+	}
 }
 
-func (k *keepKnown) forget(id string) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	k.drop(id)
+// forget records that an item is gone.
+func (k *keepKnown) forget(kind ItemKind, id string, at time.Time) {
+	k.learn(ObservedItem{Kind: kind, ID: id, State: ObservedFailed}, at)
 }
 
-// ended forgets an item that turned out gone or failed: the account changed
+// gone forgets a torrent that turned out gone or failed: the account changed
 // since the newest page was read.
-func (k *keepKnown) ended(id string) {
+func (k *keepKnown) gone(id string, at time.Time) {
+	k.forget(ObservedTorrent, id, at)
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.drop(id)
 	k.page = time.Time{}
 }
 
-// outdate ends the time of a whole reading that missed an item the account
-// has, but not more than once in some minutes. One that did not come to the
-// end of the list would miss it again.
-func (k *keepKnown) outdate() {
+// took takes a reading of the whole list that began and is over at the given
+// times, and returns it when the matcher may use it. One that ended by itself
+// replaces the last, with every change from before it began. One that broke off
+// changes nothing, but the third in a row serves as far as it got: an account
+// that never reads whole takes adds all the same. A reading nobody got an
+// answer from (the caller left, Play went first, the provider asked for a wait
+// or refused the login) is as if it had not been made.
+func (k *keepKnown) took(o Observation, began, now time.Time) *keepSnapshot {
+	ended := o.ended()
+	if !ended && !o.answered {
+		return nil
+	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	k.missed = k.whole
+	k.ended++
+	early := k.want != "" || k.failed != nil
+	if k.failed = nil; ended {
+		k.broken = 0
+	} else {
+		k.failed = &o
+		if o.sawNewest() {
+			k.broken++
+		}
+	}
+	var taken *keepSnapshot
+	if ended || o.sawNewest() && k.broken >= 3 {
+		taken = &keepSnapshot{Observation: o, began: began, byHash: map[string][]ObservedItem{}}
+		for _, r := range o.Rows {
+			taken.byHash[r.Hash] = append(taken.byHash[r.Hash], r)
+		}
+		k.last = taken
+		maps.DeleteFunc(k.changes, func(_ keepRowKey, c keepChange) bool { return !c.at.After(began) })
+		if o.Coverage == CoverageComplete {
+			k.page = began
+		}
+	}
+	switch {
+	case ended && (k.want == "" || slices.ContainsFunc(taken.byHash[k.want], func(r ObservedItem) bool { return r.Kind == ObservedTorrent })):
+		k.pause, k.next = 0, time.Time{}
+	case early:
+		k.pause = min(max(2*k.pause, keepPageLife), keepPauseMax)
+		k.next = now.Add(k.pause)
+	}
+	if ended {
+		k.want = ""
+	}
+	return taken
+}
+
+// errKeepListChanged: the pages of a list did not belong together.
+var errKeepListChanged = fmt.Errorf("debrid: the list changed while it was read: %w", ErrListIncomplete)
+
+// ended reports a reading that ended by itself: at the list's end, at Ether's
+// own limit, or with a row that cannot be read.
+func (o Observation) ended() bool {
+	return o.Coverage == CoverageComplete || len(o.Rows) > 0 && o.stopped()
+}
+
+func (o Observation) stopped() bool {
+	switch {
+	case !o.answered || errors.Is(o.Err, errListUnsettled) || errors.Is(o.Err, errKeepListChanged):
+		return false
+	case errors.Is(o.Err, errRDListBudget): // which also cuts an answer short
+		return true
+	}
+	return errors.Is(o.Err, ErrListIncomplete) && o.whole.complete() && !o.whole.failed.Load()
+}
+
+// sawNewest reports that the provider answered at least for the newest page.
+func (o Observation) sawNewest() bool {
+	return o.stopped() || errors.Is(o.Err, errListUnsettled) || slices.ContainsFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == ObservedTorrent })
+}
+
+// missed asks for a reading, since the account has the torrent and the last
+// one does not show it.
+func (k *keepKnown) missed(hash string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	k.want = hash
+}
+
+// readings counts those that got an answer.
+func (k *keepKnown) readings() int {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	return k.ended
+}
+
+// current is the last reading while it counts, and whether another is due.
+func (k *keepKnown) current(now time.Time) (_ *keepSnapshot, due bool) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	last := k.last
+	if last != nil && !now.Before(last.began.Add(keepReadingLife)) {
+		last = nil
+	}
+	if k.failed != nil || last != nil {
+		return last, (k.failed != nil || k.want != "") && !now.Before(k.next)
+	}
+	return nil, true
+}
+
+// items are the known items of one torrent, or all with no hash, in a fixed
+// order.
+func (k *keepKnown) items(hash string) (out []ObservedItem) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.last != nil {
+		rows := k.last.Rows
+		if hash != "" {
+			rows = k.last.byHash[hash]
+		}
+		for _, r := range rows {
+			if _, ok := k.changes[r.known()]; !ok {
+				out = append(out, r)
+			}
+		}
+	}
+	for _, c := range k.changes {
+		if c.State != ObservedFailed && (hash == "" || c.Hash == hash) {
+			out = append(out, c.ObservedItem)
+		}
+	}
+	slices.SortFunc(out, func(a, b ObservedItem) int {
+		return cmp.Or(cmp.Compare(a.Hash, b.Hash), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID))
+	})
+	return out
 }
 
 // find is keepFind among the known torrents.
 func (k *keepKnown) find(p Provider, hash, not string) (keepFound, error) {
 	s := keepSearch{p: p, hash: hash, not: not}
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	for _, it := range k.rows[strings.ToLower(hash)] {
+	for _, it := range k.items(strings.ToLower(hash)) {
 		if it.Kind == ObservedTorrent {
 			s.row(it.ID, it.Hash, it.State)
 		}
@@ -238,67 +334,101 @@ func (s *Service) keepLook(ctx context.Context, e *entry, hash, not string, priv
 	return found, err
 }
 
-// keepPage reads the newest page through read, unless it was read in the last
-// minutes. An account whose adds need no page (keepListsAtAdd) has none.
+// keepPage reads the newest page through read, which holds the account's slot,
+// unless it was read in the last minutes. An account whose adds need no page
+// (keepListsAtAdd) has none. An answer in part shows nothing.
 func (s *Service) keepPage(ctx context.Context, e *entry, read func(func(context.Context) error) error) error {
 	if !keepFinds(e.p) || keepListsAtAdd(e.p) {
 		return nil
 	}
-	k, now := e.keepKnown(), s.now()
-	k.mu.Lock()
-	shared := now.Before(k.page.Add(keepPageLife))
-	k.mu.Unlock()
-	if shared {
+	k := e.keepKnown()
+	shared := func() bool {
+		k.mu.Lock()
+		defer k.mu.Unlock()
+		return s.now().Before(k.page.Add(keepPageLife))
+	}
+	if shared() {
 		return nil
 	}
-	err := read(func(ctx context.Context) error {
+	return read(func(ctx context.Context) error {
+		release, err := k.paging.take(ctx)
+		if err != nil {
+			return err
+		}
+		defer release()
+		if shared() {
+			return nil
+		}
+		now, key := s.now(), e.config().APIKey
+		ctx, whole := withKeepWhole(ctx)
 		rows, err := keepNewest(ctx, e.p)
-		key := e.config().APIKey
 		scrubProviderError(ctx, &err, key)
 		if slices.ContainsFunc(rows, func(row ObservedItem) bool {
 			return providerCredentialEcho(key, row.ID) || providerCredentialEcho(key, row.Hash)
 		}) {
 			return errProviderCredentialEcho
 		}
-		k.note(rows, now, false)
+		if !whole.complete() {
+			return cmp.Or(err, ErrListIncomplete)
+		}
+		for _, r := range rows {
+			k.learn(r, now)
+		}
+		if err == nil {
+			k.mu.Lock()
+			k.page = now
+			k.mu.Unlock()
+		}
 		return err
 	})
-	if err == nil {
-		k.mu.Lock()
-		k.page = now
-		k.mu.Unlock()
-	}
-	return err
 }
 
-// keepInventory is the matcher's view of one account: what Ether knows of it,
-// from a reading of the whole list in the last six hours, whoever asked for
-// it, and the newest page since. Without such a reading it makes one, once in
-// that time: a list that cannot be read to its end shows what it holds and no
-// more, and is not read again for it. A reading that got no answer is an error,
-// and the next job makes it again.
+// keepInventory is the matcher's view of one account: the last reading of its
+// whole list while it counts, whoever asked for it, what happened since, and
+// the newest page. A reading that is due is made first. Who waited for another
+// one takes what came out of it. Without a reading that counts, the view is
+// what the last one got and its error.
 func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.DebridProvider) KeepInventory {
-	k := e.keepKnown()
-	k.reading.Lock()
-	defer k.reading.Unlock()
-	if !k.fresh(s.now()) {
-		if o := s.readKeepAccount(ctx, e, cfg, nil); !k.fresh(s.now()) {
-			return o.inventory()
+	k, before := e.keepKnown(), e.keepKnown().readings()
+	o := s.keepView(e, cfg)
+	release, err := k.reading.take(ctx)
+	if err != nil {
+		o.Err = err
+		return o.inventory()
+	}
+	defer release()
+	last, due := k.current(s.now())
+	if due && (last != nil || k.readings() == before) {
+		read, _ := s.readKeepAccount(ctx, e, cfg, nil)
+		if last, _ = k.current(s.now()); last == nil {
+			o = read
+			err = noteKeepReading(ctx, o, nil)
+		}
+	} else if last == nil {
+		k.mu.Lock()
+		o.take(*k.failed)
+		k.mu.Unlock()
+	}
+	if last != nil {
+		o.take(last.Observation)
+		if err = noteKeepReading(ctx, o, last); err == nil {
+			o.Err = s.keepPage(ctx, e, func(fn func(context.Context) error) error { return s.readForKeep(ctx, e, o.Current, fn) })
+			o.Rows = k.items("")
 		}
 	}
-	o := s.keepView(e, cfg)
-	o.Err = s.keepPage(ctx, e, func(fn func(context.Context) error) error { return s.readForKeep(ctx, e, o.Current, fn) })
-	o.AccountFP, o.Rows = k.view()
+	if err != nil { // what is not written down is not used
+		o.Rows, o.Err = nil, err
+	}
 	inv := o.inventory()
+	inv.Recalls = keepPolicies[cfg.Kind].byID
 	inv.State = func(ctx context.Context, hash, id string) (ObservedState, error) {
 		return s.keepState(ctx, e, cfg.ID, hash, id)
 	}
-	files := inv.Files
 	inv.Files = func(ctx context.Context, hash, id string) ([]KeepFile, error) {
-		out, err := files(ctx, hash, id)
+		out, err := o.Files(ctx, hash, id)
 		if errors.Is(err, ErrGone) || errors.Is(err, ErrListIncomplete) {
 			// The item may have ended since it was listed.
-			if state, serr := s.keepAsk(ctx, e, cfg.ID, hash, id); serr == nil && state == ObservedFailed {
+			if state, serr := s.keepState(ctx, e, cfg.ID, hash, id); serr == nil && state == ObservedFailed {
 				return nil, ErrGone
 			}
 		}
@@ -307,55 +437,37 @@ func (s *Service) keepInventory(ctx context.Context, e *entry, cfg config.Debrid
 	return inv
 }
 
-// fresh reports a reading of the whole list in the last hours.
-func (k *keepKnown) fresh(now time.Time) bool {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	if k.missed {
-		return now.Before(k.reread.Add(keepPageLife))
-	}
-	return !k.read.IsZero() && now.Before(k.read.Add(keepReadingLife))
+// take makes o the view of an earlier reading.
+func (o *Observation) take(r Observation) {
+	o.AccountFP, o.At, o.Coverage, o.Rows, o.Err, o.QueueRead, o.whole = r.AccountFP, r.At, r.Coverage, r.Rows, r.Err, r.QueueRead, r.whole
 }
 
-// view is the account and every item known of it, in a fixed order.
-func (k *keepKnown) view() (account string, rows []ObservedItem) {
-	k.mu.Lock()
-	defer k.mu.Unlock()
-	for _, items := range k.rows {
-		for _, it := range items {
-			rows = append(rows, it.ObservedItem)
-		}
+// noteKeepReading lets the Keep leader write a reading down, once if it is one
+// the matcher goes on using. Its caller holds the reading permit.
+func noteKeepReading(ctx context.Context, o Observation, taken *keepSnapshot) error {
+	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
+	if hook.record == nil || !o.Identified() || taken != nil && taken.noted {
+		return nil
 	}
-	slices.SortFunc(rows, func(a, b ObservedItem) int {
-		return cmp.Or(cmp.Compare(a.Hash, b.Hash), cmp.Compare(a.Kind, b.Kind), cmp.Compare(a.ID, b.ID))
-	})
-	return k.account, rows
+	err := hook.record(ctx, o)
+	if err == nil && taken != nil {
+		taken.noted = true
+	}
+	return err
 }
 
-// keepState is the state of a known item that had not finished: as it was
-// learned in the last minutes, or as the provider says now. ObservedFailed is
-// also an item that is gone.
+// keepState is the state of a known item as the provider says now, by its id.
+// ObservedFailed is also an item that is gone.
 func (s *Service) keepState(ctx context.Context, e *entry, provider, hash, id string) (ObservedState, error) {
-	k := e.keepKnown()
-	k.mu.Lock()
-	for _, it := range k.rows[hash] {
-		if name, queued := strings.CutPrefix(id, keepQueuedPrefix); it.ID == name && (it.Kind == ObservedQueue) == queued && s.now().Before(it.at.Add(keepPageLife)) {
-			k.mu.Unlock()
-			return it.State, nil
-		}
-	}
-	k.mu.Unlock()
-	return s.keepAsk(ctx, e, provider, hash, id)
-}
-
-// keepAsk is keepState as the provider says now.
-func (s *Service) keepAsk(ctx context.Context, e *entry, provider, hash, id string) (ObservedState, error) {
 	kind := ObservedTorrent
 	id, queued := strings.CutPrefix(id, keepQueuedPrefix)
 	if queued {
 		kind = ObservedQueue
 	}
-	l := s.LookupKeepItem(ctx, provider, e.accountFP(), kind, id)
+	if s.entryByID(provider) != e {
+		return ObservedUnknown, errKeepLookupAccount
+	}
+	l := s.lookupKeepItem(ctx, e, kind, id)
 	switch {
 	case l.Answer == KeepGone, l.Answer == KeepPresent && l.Hash != hash:
 		return ObservedFailed, nil
@@ -363,8 +475,7 @@ func (s *Service) keepAsk(ctx context.Context, e *entry, provider, hash, id stri
 		return l.State, nil
 	case IsKeepNotQueued(l.Err):
 		// It became a torrent or is gone: only the list tells.
-		e.keepKnown().forget(id)
-		e.keepKnown().outdate()
+		e.keepKnown().missed(hash)
 	}
 	return ObservedUnknown, l.Err
 }

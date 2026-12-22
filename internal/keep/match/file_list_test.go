@@ -434,7 +434,7 @@ func TestUnlistedItemEndsStop(t *testing.T) {
 // answers incomplete, does not hold the title: its release is not added
 // there, which could only name the same item, the next release has its turn,
 // and the item is a match like any other once its files are known. An item
-// the matcher's listing showed too late costs one add at most. An answer
+// the matcher's listing showed too late costs no add either. An answer
 // that failed says nothing: the title waits.
 func TestUnlistedItemFromBefore(t *testing.T) {
 	const day = 24 * time.Hour
@@ -512,10 +512,6 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 				t.Fatalf("bound %+v, want %s", r, item)
 			}
 		}
-		first := []string(nil) // what is sent for the first release
-		if tc.late && tc.kind == config.DebridTorBox {
-			first = []string{rankedHash(0)}
-		}
 		adds := tc.kind != config.DebridDebridLink
 		t.Run(tc.name+", the next release is held", func(t *testing.T) {
 			o, items, sent, _ := start(t, 2, 2)
@@ -532,7 +528,7 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 			o, items, sent, _ := start(t, 2, 1)
 			o.drive(t, 2*day)
 			bound(t, o, "78")
-			if !slices.Equal(sent(), append(slices.Clone(first), rankedHash(1))) || items.removed != 0 {
+			if !slices.Equal(sent(), []string{rankedHash(1)}) || items.removed != 0 {
 				t.Fatalf("sent %v, removed %d", sent(), items.removed)
 			}
 			if o.now.Sub(executionTime) > time.Hour {
@@ -542,13 +538,13 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 		t.Run(tc.name+", no other release, listed on the fourth day", func(t *testing.T) {
 			o, items, sent, list := start(t, 1, 1)
 			o.drive(t, 3*day)
-			if !slices.Equal(sent(), first) || len(o.open(t)) != 0 || o.j.Outcome == keep.JobDownloading || items.removed != 0 {
+			if len(sent()) != 0 || len(o.open(t)) != 0 || o.j.Outcome == keep.JobDownloading || items.removed != 0 {
 				t.Fatalf("sent %v, open %+v, job %+v", sent(), o.open(t), o.j)
 			}
 			list()
 			o.drive(t, 10*day)
 			bound(t, o, "77")
-			if !slices.Equal(sent(), first) {
+			if len(sent()) != 0 {
 				t.Fatalf("sent %v", sent())
 			}
 		})
@@ -556,7 +552,7 @@ func TestUnlistedItemFromBefore(t *testing.T) {
 			o, _, sent, _ := start(t, 2, 1)
 			o.j.Reason, o.j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
 			o.drive(t, 2*day)
-			if !slices.Equal(sent(), first) || len(o.open(t)) != 0 || adds != (o.j.Status == keep.JobFailed) {
+			if len(sent()) != 0 || len(o.open(t)) != 0 || adds != (o.j.Status == keep.JobFailed) {
 				t.Fatalf("sent %v, open %+v, job %+v", sent(), o.open(t), o.j)
 			}
 		})

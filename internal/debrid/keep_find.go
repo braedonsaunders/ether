@@ -123,15 +123,6 @@ func keepProgress(ctx context.Context, p Provider, hash string) (string, error) 
 	return found.id, err
 }
 
-// keepFinds reports a provider Keep searches itself (keepFind).
-func keepFinds(p Provider) bool {
-	switch p.(type) {
-	case *realDebrid, *allDebrid, *torBox, *offcloud:
-		return true
-	}
-	return false
-}
-
 // keepHint is an id Ether remembers for the hash, from Keep's knowledge of the
 // account or from Play's lists. It may be old: its item is read before
 // anything follows from it, and no id says nothing.
@@ -167,17 +158,6 @@ func keepForget(p Provider, id string) {
 	}
 }
 
-// keepListsAtAdd reports a provider whose add settles by itself whether the
-// account holds the hash: AllDebrid reads the account inside its upload, and
-// TorBox answers "duplicate". Neither is listed before the add as well.
-func keepListsAtAdd(p Provider) bool {
-	switch p.(type) {
-	case *allDebrid, *torBox:
-		return true
-	}
-	return false
-}
-
 // keepReclaim is reclaimOrFind for a Keep add that cannot use item stale:
 // before one is added, Ether looks for another item of the hash (keepLook).
 // The memory of an item that is gone or failed is dropped, and the newest page
@@ -189,7 +169,7 @@ func (s *Service) keepReclaim(ctx context.Context, e *entry, hash, stale string,
 		not = ""
 	} else {
 		keepForget(e.p, stale)
-		e.keepKnown().ended(stale)
+		e.keepKnown().gone(stale, s.now())
 	}
 	id, release, err := s.reclaimAdd(ctx, e, hash, stale)
 	if err != nil || id != "" {

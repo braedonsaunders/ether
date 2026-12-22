@@ -569,7 +569,7 @@ func runParity(t *testing.T, row parityRow, before bool, keepAdd func(context.Co
 		// follows the item this one made is TestKeepAddAsksWhatIsNotKnown's.
 		known := s.active()[0].keepKnown()
 		known.mu.Lock()
-		known.rows, known.hash, known.page = nil, nil, time.Time{}
+		known.last, known.changes, known.page = nil, nil, time.Time{}
 		known.mu.Unlock()
 	}
 	s.Close()

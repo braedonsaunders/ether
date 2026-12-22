@@ -823,7 +823,6 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	}
 	p.forgetKnown(torrentID)
 	p.recent.forget(torrentID)
-	p.api.known.forget(torrentID)
 	p.forgetZipCD(torrentID)
 	n, err := strconv.ParseInt(torrentID, 10, 64)
 	var idv any = torrentID
@@ -832,6 +831,9 @@ func (p *torBox) Remove(ctx context.Context, torrentID string) error {
 	}
 	body, _ := json.Marshal(map[string]any{"torrent_id": idv, "operation": "delete"})
 	_, err = p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/controltorrent", body: bytes.NewReader(body), ctype: "application/json"})
+	if err == nil || errors.Is(err, ErrGone) {
+		p.api.known.forget(ObservedTorrent, torrentID, p.opts.Now())
+	}
 	return err
 }
 

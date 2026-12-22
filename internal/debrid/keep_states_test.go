@@ -85,10 +85,11 @@ func TestKeepInventoryStates(t *testing.T) {
 				inv := KeepInventory{Items: map[string][]KeepItem{}}
 				err := inv.list(ctx, p)
 				rows := inv.Items[testHash]
-				if (err != nil) != state.incomplete || len(inv.Items) != 1 || len(rows) == 0 || rows[0] != (KeepItem{"1", ObservedFinished}) || state.skip && len(rows) != 1 || state.pending && (len(rows) != 2 || rows[1] != (KeepItem{"2", ObservedTransfer})) {
+				unknown := state.name == "unknown" || state.name == "failed" && tc.name == "DebridLink"
+				if (err != nil) != state.incomplete || len(inv.Items) != 1 || len(rows) == 0 || rows[0] != (KeepItem{"1", ObservedFinished}) || unknown && (len(rows) != 2 || rows[1] != (KeepItem{"2", ObservedUnknown})) || state.skip && !unknown && len(rows) != 1 || state.pending && (len(rows) != 2 || rows[1] != (KeepItem{"2", ObservedTransfer})) {
 					t.Errorf("%s: items %v, err %v", state.name, inv.Items, err)
 				}
-				if want := state.name == "unknown" || state.name == "failed" && tc.name == "DebridLink"; inv.Uncertain[testHash] != want || len(inv.Uncertain) > 1 {
+				if len(inv.Uncertain) != 0 {
 					t.Errorf("%s: uncertain %v", state.name, inv.Uncertain)
 				}
 			}

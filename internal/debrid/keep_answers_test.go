@@ -428,8 +428,8 @@ func TestKeepAnswersInAListing(t *testing.T) {
 					if (o.Coverage == CoverageComplete && o.Err == nil) != l.whole || !l.whole && o.CanProveAbsence() {
 						t.Errorf("coverage %v, absence %t, err %v", o.Coverage, o.CanProveAbsence(), o.Err)
 					}
-					if inv := o.inventory(); inv.Uncertain[other] != (l.name != "null" && l.state == ObservedUnknown) || inv.Uncertain[testHash] {
-						t.Errorf("uncertain %v", inv.Uncertain)
+					if inv := o.inventory(); (len(inv.Items[other]) == 1) != (l.name != "null" && l.state != ObservedFailed) || len(inv.Items[testHash]) != 1 || len(inv.Uncertain) != 0 {
+						t.Errorf("items %v, uncertain %v", inv.Items, inv.Uncertain)
 					}
 				})
 			}

@@ -799,16 +799,16 @@ func TestKeepInventoryRestViewChanges(t *testing.T) {
 		}, true, map[string][]KeepItem{testHash: {{"1", ObservedTransfer}}}},
 		{"Debrid-Link unreadable progress concerns its own row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":"unknown"`), dlRow("3", strings.Repeat("ef", 20), `"status":100,"downloadPercent":"x"`))
-		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, strings.Repeat("ef", 20): {{"3", ObservedFinished}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}, strings.Repeat("ef", 20): {{"3", ObservedFinished}}}},
 		{"Debrid-Link field Keep does not read keeps the row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":4,"downloadPercent":50,"name":5,"files":[{"id":"f","name":"m","size":9,"downloadPercent":"x"}]`))
 		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedTransfer}}}},
 		{"Debrid-Link row that does not decode costs only itself", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":100,"srvMaint":"x"`))
-		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}}},
 		{"Debrid-Link status written as a string costs only its row", config.DebridDebridLink, func(*http.Request) string {
 			return dl(held, dlRow("2", other, `"status":"4","downloadPercent":50`))
-		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}}},
+		}, false, map[string][]KeepItem{testHash: {{"1", ObservedFinished}}, other: {{"2", ObservedUnknown}}}},
 		{"Offcloud failed rows count toward the row bound", config.DebridOffcloud, func(*http.Request) string {
 			rows := make([]string, 0, rdListMaxRows+1)
 			for i := range rdListMaxRows {

@@ -52,7 +52,7 @@ func (p *torBox) keepTorrents(ctx context.Context) ([]keepListed[keepTBTorrent],
 			}
 		}
 	}
-	return rows, ErrListIncomplete
+	return rows, errKeepListChanged
 }
 
 func sameKeepPage(a, b []keepListed[keepTBTorrent]) bool {
