@@ -62,7 +62,9 @@ type findAccount struct {
 	answer string // of the add: "", "duplicate" or "lost"
 	gone   map[string]bool
 	lists  int
+	refuse int  // the status of the account's name; 200 when 0
 	asked  int  // requests of any kind
+	users  int  // reads of the account's name: one for each whole reading
 	late   bool // the rows show only once an add left
 }
 
@@ -101,6 +103,10 @@ func (a *findAccount) serve(w http.ResponseWriter, r *http.Request) bool {
 	id := q.Get("id")
 	switch {
 	case obsAccounts[path] != "":
+		a.users++
+		if a.refuse != 0 {
+			w.WriteHeader(a.refuse)
+		}
 		fmt.Fprint(w, obsAccounts[path])
 		return true
 	case path == "/torrents", path == "/cloud/history", path == "/v4.1/magnet/status" && id == "", path == tbListPath && id == "":

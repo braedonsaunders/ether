@@ -20,7 +20,7 @@ import (
 // KeepInventory is positive evidence only. Even an incomplete list can
 // supply a match. An error prevents treating a miss as permission to add.
 type KeepInventory struct {
-	// Refresh repeats just this listing on the original provider entry.
+	// Refresh takes this account's view again, on the original provider entry.
 	Refresh                 func(context.Context) KeepInventory
 	Kind                    string
 	ProviderID, Fingerprint string
@@ -33,7 +33,11 @@ type KeepInventory struct {
 	Uncertain map[string]bool
 	Err       error
 	Current   func() bool
-	Files     func(context.Context, string, string) ([]KeepFile, error)
+	// State is the state of an item (hash, id) that had not finished when it
+	// was learned; ObservedFailed is also one that is gone.
+	State func(context.Context, string, string) (ObservedState, error)
+	// Files are those of a finished item; ErrGone is one that has ended since.
+	Files func(context.Context, string, string) ([]KeepFile, error)
 }
 
 // KeepItem is a listed item in its state: finished, in transfer, or waiting
@@ -51,17 +55,21 @@ type KeepFile struct {
 	Selected bool
 }
 
-// KeepInventories takes one snapshot per configured account with a library
-// listing: the matcher's view of ObserveKeepAccounts. Match hashes before
+// KeepInventories takes the matcher's view of each configured account with a
+// library listing, in priority order (keepInventory). Match hashes before
 // requesting details. Hot reload replaces an entry on identity edits.
 func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	var out []KeepInventory
-	for _, o := range s.ObserveKeepAccounts(ctx, nil) {
+	for _, e := range s.active() {
+		cfg := e.config()
 		// Only adapters with a library listing can prove account holdings.
-		if o.Coverage == CoverageUnsupported {
+		if !keepPolicies[cfg.Kind].lists || !keepLists(e.p) {
 			continue
 		}
-		out = append(out, o.inventory())
+		if len(out) >= 16 || ctx.Err() != nil {
+			return append(out, KeepInventory{Err: ErrListIncomplete})
+		}
+		out = append(out, s.keepInventory(ctx, e, cfg))
 	}
 	return out
 }

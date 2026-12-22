@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -225,6 +226,192 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The matcher reads the whole list of an account once in six hours, whatever
+// comes out of it: the scheduled reading is the same one, and a list that
+// never comes to its end is not read again for it. A reading that got no
+// answer, or was told to wait, does not count and is made by the next job.
+// "Duplicate" shows that a whole reading missed something and ends its time.
+func TestKeepMatcherSharesOneReading(t *testing.T) {
+	const minute, hour = time.Minute, time.Hour
+	held := func(s *Service, _ *findAccount) { s.KeepInventories(t.Context()) }
+	for _, tc := range []struct {
+		name   string
+		first  func(*Service, *findAccount)
+		status int // of the first reading's list
+		refuse int // or of the account's name
+		after  time.Duration
+		again  bool // the matcher reads the whole list then
+	}{
+		{"minutes later", held, 0, 0, 10 * minute, false},
+		{"just before six hours", held, 0, 0, 6*hour - minute, false},
+		{"after six hours", held, 0, 0, 6 * hour, true},
+		{"after the scheduled reading", func(s *Service, a *findAccount) { a.observe(s) }, 0, 0, hour, false},
+		{"a list in part", held, 206, 0, hour, false},
+		{"a list in part, after six hours", held, 206, 0, 6 * hour, true},
+		{"no answer", held, 500, 0, hour, true},
+		{"no account named", held, 0, 500, hour, true},
+		{"told to wait", held, 429, 0, hour, true},
+	} {
+		for _, kind := range keepAdding {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				a := newFindAccount(t, kind, findRow{"88", testHash, "finished"})
+				s := keepAll(a.service(store.OpenTest(t), nil))
+				a.status, a.refuse = tc.status, tc.refuse
+				tc.first(s, a)
+				if a.users != 1 {
+					t.Fatalf("%d readings", a.users)
+				}
+				a.clock.add(tc.after)
+				a.status, a.refuse, a.users = 0, 0, 0
+				inv := s.KeepInventories(t.Context())
+				if (a.users == 1) != tc.again || a.users > 1 {
+					t.Errorf("%d more readings", a.users)
+				}
+				if len(inv) != 1 || inv[0].Err != nil || inv[0].Fingerprint == "" || len(inv[0].Items[testHash]) != 1 {
+					t.Errorf("%+v", inv)
+				}
+			})
+		}
+	}
+}
+
+// A list Ether never reads to its end, for its rows or its size, is read once
+// in six hours and stops nothing: what it showed and the newest page are used.
+func TestKeepMatcherWithAListTooLong(t *testing.T) {
+	for name, tc := range map[string]struct{ total, pad int }{
+		"too many rows":          {20000, 0},
+		"too large":              {5000, 1000},
+		"a first page too large": {5000, 2000},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a := newBigAccount(t, tc.total, 50, tc.pad)
+			s := keepAll(a.service(store.OpenTest(t), nil))
+			for _, step := range []struct {
+				after time.Duration
+				users int
+			}{{0, 1}, {time.Hour, 1}, {4 * time.Hour, 1}, {time.Hour, 2}} {
+				a.clock.add(step.after)
+				inv := s.KeepInventories(t.Context())[0]
+				if a.users != step.users || inv.Err != nil || inv.Fingerprint == "" || len(inv.Items[testHash]) != 1 {
+					t.Errorf("after %v: %d readings, want %d, %d items: %v", step.after, a.users, step.users, len(inv.Items), inv.Err)
+				}
+			}
+		})
+	}
+}
+
+// What Ether adds and removes is in the matcher's view at once and costs no
+// reading, and an item another program adds is there with the next page or
+// the next whole reading.
+func TestKeepMatcherSeesWhatChanged(t *testing.T) {
+	for _, kind := range keepAdding {
+		t.Run(kind, func(t *testing.T) {
+			a := newFindAccount(t, kind)
+			s := keepAll(a.service(store.OpenTest(t), nil))
+			inv := s.KeepInventories(t.Context())[0]
+			if len(inv.Items) != 0 || a.users != 1 {
+				t.Fatal(inv, a.users)
+			}
+			if r, err := a.keep(s); r.Outcome != KeepReady {
+				t.Fatal(r, err)
+			}
+			a.set()
+			if inv = inv.Refresh(t.Context()); len(inv.Items[testHash]) != 1 || inv.Items[testHash][0].ID != "77" || a.lists != 0 {
+				t.Errorf("after the add: %+v, %d lists", inv.Items, a.lists)
+			}
+			if err := s.active()[0].p.Remove(t.Context(), "77"); err != nil {
+				t.Fatal(err)
+			}
+			if inv = inv.Refresh(t.Context()); len(inv.Items) != 0 || a.lists != 0 {
+				t.Errorf("after the removal: %+v, %d lists", inv.Items, a.lists)
+			}
+			a.set(findRow{"88", testHash, "finished"})
+			a.clock.add(keepPageLife)
+			page := !keepListsAtAdd(s.active()[0].p)
+			if inv = inv.Refresh(t.Context()); (len(inv.Items) == 1) != page || a.lists > 1 {
+				t.Errorf("another program's item, page %t: %+v, %d lists", page, inv.Items, a.lists)
+			}
+			a.clock.add(keepReadingLife)
+			if inv = inv.Refresh(t.Context()); len(inv.Items) != 1 || a.users != 2 {
+				t.Errorf("the next reading: %+v, %d readings", inv.Items, a.users)
+			}
+		})
+	}
+}
+
+// "Duplicate" ends the time of the whole reading that missed the item, however
+// new, but not of one that never comes to the end of the list. One that the
+// next reading misses as well is looked for again some minutes later.
+func TestKeepDuplicateOutdatesTheReading(t *testing.T) {
+	for _, kind := range []string{config.DebridTorBox, config.DebridAllDebrid} {
+		for _, status := range []int{0, 206} {
+			t.Run(fmt.Sprint(kind, "/", status), func(t *testing.T) {
+				a := newFindAccount(t, kind)
+				a.status = status
+				s := keepAll(a.service(store.OpenTest(t), nil))
+				s.KeepInventories(t.Context())
+				a.status, a.answer, a.late = 0, "duplicate", true // the item appears with the first add
+				step := func(after time.Duration, hash string, again bool) {
+					t.Helper()
+					a.clock.add(after)
+					a.users = 0
+					film := keepFilm()
+					film.InfoHash = hash
+					a.hash.Store(hash)
+					r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: film, Download: true}))
+					if r.Outcome != KeepRejected || !KeepHeld(err) {
+						t.Fatal(r, err)
+					}
+					inv := s.KeepInventories(t.Context())[0]
+					if (a.users == 1) != again || (len(inv.Items[testHash]) == 1) != (status == 0) {
+						t.Errorf("after %v: %d readings, %+v", after, a.users, inv.Items)
+					}
+				}
+				a.set(findRow{"88", testHash, "finished"})
+				step(time.Second, testHash, status == 0)
+				step(time.Minute, keepHash(3), false)
+				step(keepPageLife, keepHash(4), status == 0)
+			})
+		}
+	}
+}
+
+// A listed item that had not finished is asked for by its id once its answer
+// is minutes old, and a finished one that ended since is reported gone.
+func TestKeepMatcherAsksByID(t *testing.T) {
+	for _, kind := range keepAdding {
+		for state, want := range map[string]ObservedState{"moving": ObservedTransfer, "finished": ObservedFinished, "failed": ObservedFailed, "": ObservedFailed} {
+			t.Run(kind+"/"+state, func(t *testing.T) {
+				a := newFindAccount(t, kind, findRow{"88", testHash, "moving"}, findRow{"89", testHash, "finished"})
+				s := keepAll(a.service(store.OpenTest(t), nil))
+				inv := s.KeepInventories(t.Context())[0]
+				a.set()
+				asked := a.asked
+				if got, err := inv.State(t.Context(), testHash, "88"); got != ObservedTransfer || err != nil || a.asked != asked {
+					t.Errorf("at once: %v, %d requests: %v", got, a.asked-asked, err)
+				}
+				lists := 0
+				if kind == config.DebridOffcloud && state != "" {
+					lists = 1 // only its history names an item's hash
+				}
+				a.clock.add(keepPageLife)
+				if state != "" {
+					a.set(findRow{"88", testHash, state})
+				}
+				if got, err := inv.State(t.Context(), testHash, "88"); got != want || err != nil || a.lists != lists {
+					t.Errorf("later: %v, want %v, %d lists: %v", got, want, a.lists, err)
+				}
+				if files, err := inv.Files(t.Context(), testHash, "89"); !errors.Is(err, ErrGone) {
+					t.Errorf("%v, %v", files, err)
+				}
+				if inv = inv.Refresh(t.Context()); slices.ContainsFunc(inv.Items[testHash], func(it KeepItem) bool { return it.ID == "89" }) {
+					t.Errorf("%+v", inv.Items)
+				}
+			})
 		}
 	}
 }

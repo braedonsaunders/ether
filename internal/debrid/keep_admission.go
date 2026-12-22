@@ -548,6 +548,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
 	e.keepKnown().answered(rcpt, s.now())
+	if KeepHeld(err) {
+		e.keepKnown().outdate()
+	}
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)
 	defer cancel()

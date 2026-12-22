@@ -2,6 +2,7 @@ package match
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -40,9 +41,11 @@ func oddService(t *testing.T, s Sources, kind string, rest providerTransport, an
 
 // The search Play makes before an add takes the first row it can use and
 // skips the others. Keep has read the account by its own rule before that: a
-// row of the wanted hash it cannot judge holds the title back, and a row
-// whose hash it cannot read leaves the whole listing in doubt. Neither sends
-// an add.
+// row of the wanted hash it cannot judge holds the title back. A row whose hash
+// or id it cannot read leaves the listing incomplete, which proves nothing. On
+// Real-Debrid and Offcloud, where the add asks that listing, and on AllDebrid,
+// whose upload reads it, no add leaves. TorBox adds nothing it already has, so
+// one such row does not stop every add there.
 func TestOddRowSendsNoAdd(t *testing.T) {
 	hash := rankedHash(0)
 	magnet := "magnet:?xt=urn:btih:" + hash
@@ -82,7 +85,14 @@ func TestOddRowSendsNoAdd(t *testing.T) {
 			})
 			s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
 			r := s.NewPass().Run(t.Context(), j)
-			if adds != 0 || r.Settle != nil || r.Publish != nil || r.Verdict != runner.AccountUnreadable {
+			if tc.kind == config.DebridTorBox && !strings.Contains(tc.name, "state") {
+				if adds != 1 || r.Settle == nil {
+					t.Fatalf("%d adds: %v %v %+v", adds, r.Verdict, r.Err, r.Settle)
+				}
+				return
+			}
+			unread := r.Verdict == runner.AccountUnreadable || tc.kind == config.DebridAllDebrid && errors.Is(r.Err, debrid.ErrListIncomplete)
+			if adds != 0 || r.Settle != nil || r.Publish != nil || !unread {
 				t.Fatalf("%d adds: %v %v %+v", adds, r.Verdict, r.Err, r.Settle)
 			}
 		})

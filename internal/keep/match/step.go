@@ -760,6 +760,15 @@ func (b *probes) digest() string {
 	return hex.EncodeToString(data)
 }
 
+// itemState is the state of a listed item. The list may be hours old: one that
+// had not finished is asked for by its id.
+func itemState(ctx context.Context, a debrid.KeepInventory, hash string, it debrid.KeepItem) (debrid.ObservedState, error) {
+	if it.State == debrid.ObservedFinished || a.State == nil {
+		return it.State, nil
+	}
+	return a.State(ctx, hash, it.ID)
+}
+
 func (p *pass) files(ctx context.Context, a debrid.KeepInventory, hash, id string, b *probes) ([]debrid.KeepFile, error) {
 	key := itemKey{a.ProviderID, a.Fingerprint, hash, id}
 	if b.skip > 0 {
@@ -833,9 +842,17 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			if ctx.Err() != nil {
 				return decision{}, "unreadable", ctx.Err()
 			}
+			var err error
 			// An item waiting for its file selection is progress only for
 			// the open add that owns it. For anyone else it is not held
 			// and not downloading: the add path decides.
+			if it.State, err = itemState(ctx, a, hash, it); err != nil {
+				issue = errors.Join(issue, err)
+				continue
+			}
+			if it.State == debrid.ObservedFailed {
+				continue // it ended since it was listed
+			}
 			if it.State != debrid.ObservedFinished {
 				pending = pending || it.State == debrid.ObservedTransfer || p.owns(a, hash, it.ID)
 				continue
@@ -843,6 +860,9 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 			files, err := p.files(ctx, a, hash, it.ID, b)
 			if b.exhausted || b.invalid {
 				break
+			}
+			if errors.Is(err, debrid.ErrGone) {
+				continue
 			}
 			if errors.Is(err, debrid.ErrFilesIncomplete) {
 				// Only an open add waits for the files of its finished item.

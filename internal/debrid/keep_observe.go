@@ -200,11 +200,19 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 	return out
 }
 
+// observeKeepAccount is one reading of e's account, one at a time: the matcher
+// waits for a scheduled one and uses it (keepInventory).
 func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
-	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
-	o.refresh = func(ctx context.Context) KeepInventory { return s.observeKeepAccount(ctx, e, cfg, nil).inventory() }
-	current := func() bool { return s.entryByID(cfg.ID) == e }
-	o.Current = current
+	k := e.keepKnown()
+	k.reading.Lock()
+	defer k.reading.Unlock()
+	return s.readKeepAccount(ctx, e, cfg, clock)
+}
+
+// readKeepAccount is observeKeepAccount with the account's reading held.
+func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.DebridProvider, clock func(context.Context) (time.Time, error)) Observation {
+	o := s.keepView(e, cfg)
+	current := o.Current
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
@@ -255,13 +263,22 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 		o.Coverage = CoverageFailed
 		o.QueueRead = false
 	}
-	if o.Coverage >= CoveragePartial {
-		e.keepKnown().note(o.Rows, began, o.Coverage == CoverageComplete)
-	}
+	e.keepKnown().observed(o, began)
 	if hook.record != nil && o.Identified() {
 		if err := hook.record(ctx, o); err != nil {
 			return Observation{ProviderID: o.ProviderID, Kind: o.Kind, CredentialFP: o.CredentialFP, Coverage: CoverageFailed, Err: err}
 		}
+	}
+	return o
+}
+
+// keepView is an account with its by-id reads and no listing.
+func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
+	o := Observation{ProviderID: cfg.ID, Kind: cfg.Kind, CredentialFP: e.accountFP(), Absence: keepPolicies[cfg.Kind].absence}
+	o.refresh = func(ctx context.Context) KeepInventory { return s.keepInventory(ctx, e, cfg) }
+	o.Current = func() bool { return s.entryByID(cfg.ID) == e }
+	read := func(ctx context.Context, fn func(context.Context) error) error {
+		return s.readForKeep(ctx, e, o.Current, fn)
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
 		err = read(ctx, func(ctx context.Context) error {

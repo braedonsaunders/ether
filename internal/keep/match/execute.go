@@ -288,8 +288,12 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 		return decision{}, false
 	}
 	a := p.accounts[i]
-	if slices.ContainsFunc(a.Items[o.ContentKey], func(it debrid.KeepItem) bool { return it.ID == o.ItemID && it.State != debrid.ObservedFinished }) {
-		return decision{}, false
+	for _, it := range a.Items[o.ContentKey] {
+		if it.ID == o.ItemID {
+			if state, err := itemState(ctx, a, o.ContentKey, it); err != nil || state != debrid.ObservedFinished {
+				return decision{}, false
+			}
+		}
 	}
 	// The detail read answers only for this item, with this content,
 	// finished.
