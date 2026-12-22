@@ -495,14 +495,14 @@ type keepResult struct {
 // keepAddAnswer is an add's claim and answer, read under its lock.
 type keepAddAnswer struct {
 	claimID, origin, proof string
-	acked                  bool
+	acked, removed         bool
 	kind, itemID, altID    string
 }
 
 func keepAnswerOf(a *claimAttempt) keepAddAnswer {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return keepAddAnswer{claimID: a.id, origin: a.origin, proof: a.proof, acked: a.state == claimAcked,
+	return keepAddAnswer{claimID: a.id, origin: a.origin, proof: a.proof, acked: a.state == claimAcked, removed: a.removedOK,
 		kind: a.itemKind, itemID: a.itemID, altID: a.altID}
 }
 
@@ -557,9 +557,10 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 	if claim < 0 && r.ItemID == "" && r.QueueID == "" && len(answers) > 0 {
 		claim = len(answers) - 1
 	}
+	removed := false
 	if claim >= 0 {
 		a := answers[claim]
-		r.ClaimID, r.Origin, r.Proof = a.claimID, a.origin, a.proof
+		r.ClaimID, r.Origin, r.Proof, removed = a.claimID, a.origin, a.proof, a.removed
 	}
 	switch {
 	case r.ItemID != "":
@@ -586,6 +587,10 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepRejected
 	case known && keepStoppedHere(err, stopped):
 		r.Outcome = KeepInterrupted
+	case r.QueueID != "" && r.ItemID == "" && !removed && keepQueuedUncached(err):
+		// A queue entry this add made starts on its own: it is followed
+		// until it binds or is gone, never settled as nothing made.
+		r.Outcome = KeepPending
 	case known && keepDefinite(err):
 		r.Outcome = KeepFailed
 	default:
@@ -609,6 +614,16 @@ func (t *keepTicket) receipt(r KeepReceipt, p Payload, err error, stopped bool) 
 		r.Outcome = KeepUncertain
 	}
 	return r
+}
+
+// keepQueuedUncached reports a definite answer that only says the content
+// is not cached (core.ErrNotCached, which ErrPrivateUncached wraps): the
+// queue entry it left can still become the content. A refusal, which also
+// reads as not cached, is a failure even with an entry, as are a block, an
+// item gone or failed, and unusable content, none of which reads as not
+// cached.
+func keepQueuedUncached(err error) bool {
+	return keepDefinite(err) && errors.Is(err, core.ErrNotCached) && !keepRefused(err)
 }
 
 // keepStoppedHere reports an acquisition this side stopped: a dispatch
