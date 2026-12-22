@@ -1784,7 +1784,7 @@ func (s *Service) filterLineup(ctx context.Context, u *core.User, pol Policy, cs
 	// reads it. Never wait for a cold virtual schedule here; its build starts
 	// in the background and the channel is decided from durable state by
 	// unknownProgrammeHides and coldCheck.
-	current, cold, err := s.currentProgrammes(ctx, guided, now)
+	current, cold, err := s.currentProgrammes(ctx, u, pol, guided, now)
 	if err != nil {
 		return nil, err
 	}
@@ -1958,7 +1958,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if u == nil || len(ids) == 0 {
 		return out, nil
 	}
-	ctx, _, err := s.withPolicy(core.WithCatalogViewer(ctx, u), u)
+	ctx, pol, err := s.withPolicy(core.WithCatalogViewer(ctx, u), u)
 	if err != nil {
 		return nil, err
 	}
@@ -1975,7 +1975,7 @@ func (s *Service) PermittedChannels(ctx context.Context, u *core.User, ids []str
 	if len(channels) == 0 {
 		return out, nil
 	}
-	programmes, cold, err := s.currentProgrammes(ctx, channels, s.o.Now())
+	programmes, cold, err := s.currentProgrammes(ctx, u, pol, channels, s.o.Now())
 	if err != nil {
 		return nil, err
 	}
@@ -2118,12 +2118,12 @@ func (s *Service) programmesAt(ctx context.Context, cs []Channel, at time.Time) 
 // reads warm virtual snapshots and never waits for a cold one. A channel whose
 // schedule is still building has no current programme in the result; cold
 // maps it to its schedule rating bound, read from durable state.
-func (s *Service) currentProgrammes(ctx context.Context, cs []Channel, at time.Time) (map[int]Programme, map[string]string, error) {
+func (s *Service) currentProgrammes(ctx context.Context, u *core.User, pol Policy, cs []Channel, at time.Time) (map[int]Programme, map[string]string, error) {
 	ctx, ready, err := s.withWarmVirtual(ctx, cs)
 	if err != nil {
 		return nil, nil, err
 	}
-	cold, err := s.coldScheduleBounds(ctx, cs, ready)
+	cold, err := s.coldScheduleBounds(ctx, u, pol, cs, ready)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -2150,9 +2150,11 @@ func coldCheck(c Channel, cold map[string]string) Channel {
 // the schedule rating bound instead (see coldCheck). Viewers with none of
 // these see it at once.
 func (s *Service) unknownProgrammeHides(u *core.User, c Channel, cold map[string]string) bool {
-	if _, ok := cold[c.ID]; !ok {
-		return false
-	}
+	_, isCold := cold[c.ID]
+	return isCold && s.requiresCurrentProgramme(u, c)
+}
+
+func (s *Service) requiresCurrentProgramme(u *core.User, c Channel) bool {
 	if u == nil || len(c.PINLockedTitles) > 0 || len(u.AllowedLibraries) > 0 || u.PlexRestricted {
 		return true
 	}

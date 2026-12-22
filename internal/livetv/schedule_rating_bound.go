@@ -27,10 +27,9 @@ type scheduleRatingBounds struct {
 	rating   map[string]string
 }
 
-// coldScheduleBounds returns the rating bound of every enabled virtual
-// channel in cs whose schedule is not in ready. It reads saved channel records
-// and local catalogue rows only; it never starts or waits for a schedule build.
-func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready map[string]bool) (map[string]string, error) {
+// coldScheduleBounds marks channels whose schedule is still cold and
+// calculates bounds only for channels that can be admitted by rating alone.
+func (s *Service) coldScheduleBounds(ctx context.Context, u *core.User, pol Policy, cs []Channel, ready map[string]bool) (map[string]string, error) {
 	if ready == nil {
 		return nil, nil
 	}
@@ -41,10 +40,15 @@ func (s *Service) coldScheduleBounds(ctx context.Context, cs []Channel, ready ma
 	s.virtualGuide.mu.RUnlock()
 	current := cached != nil && cached.epoch == epoch && cached.revision == revision
 
+	rated := u != nil && (u.MaxContentRating != "" || pol.MaxRating != "")
 	out := map[string]string{}
 	var missing []Channel
 	for _, c := range cs {
 		if c.Kind != "virtual" || !c.Enabled || ready[c.ID] {
+			continue
+		}
+		out[c.ID] = ""
+		if !rated || s.requiresCurrentProgramme(u, c) {
 			continue
 		}
 		if current {
