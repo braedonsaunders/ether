@@ -217,7 +217,7 @@ func TestMediaPauseCapsRetryAfter(t *testing.T) {
 	e := &Engine{now: func() time.Time { return now }}
 	err := e.pauseMedia("fixture", "", http.StatusTooManyRequests, 36*time.Hour)
 	var paused *mediaPauseError
-	if !errors.As(err, &paused) || !paused.until.Equal(now.Add(mediaPauseLimit)) {
+	if !errors.As(err, &paused) || !paused.until.Equal(now.Add(mediaPauseLimit)) || !core.SourceRetryAt(err).Equal(paused.until) {
 		t.Fatalf("unexpected media pause: %v", err)
 	}
 }
