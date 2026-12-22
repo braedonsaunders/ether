@@ -100,7 +100,8 @@ func TestKeepTargetProof(t *testing.T) {
 }
 
 // Every successful page must be a whole HTTP 200 to authorize a
-// negative. Valid rows in a partial response still confirm sightings.
+// negative. Valid rows of a partial listing still confirm sightings; an
+// answer about one item in part says nothing.
 func TestKeepTargetHTTP(t *testing.T) {
 	for _, tc := range []struct {
 		kind, path, body string
@@ -138,7 +139,7 @@ func TestKeepTargetLookupHTTP(t *testing.T) {
 		want     KeepAnswer
 		complete bool
 	}{
-		{"partial positive", 206, `{"success":true,"data":` + tbRow("1", testHash, "cached") + `}`, KeepPresent, false},
+		{"partial positive", 206, `{"success":true,"data":` + tbRow("1", testHash, "cached") + `}`, KeepUnknown, false},
 		{"truncated success", 200, `{"success":true,"data":`, KeepUnknown, false},
 		{"cut 404", 404, cutBody + `{"success":false,"error":"ITEM_NOT_FOUND","data":null}`, KeepUnknown, false},
 		{"unknown ID", 422, `{"error":"VALIDATION_ERROR"}`, KeepUnknown, true},

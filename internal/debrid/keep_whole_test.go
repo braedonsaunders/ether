@@ -262,11 +262,9 @@ func TestKeepEmptyQueueIsAnArray(t *testing.T) {
 	}
 }
 
-// A lookup by id answered in part can show the item; it never says that the
-// item is gone.
+// A lookup by id answered in part decides nothing: neither that the item is
+// there nor that it is gone.
 func TestKeepLookupInPart(t *testing.T) {
-	present := wholeList(config.DebridAllDebrid, wholeRow(config.DebridAllDebrid))
-	const gone = `{"status":"error","error":{"code":"MAGNET_INVALID_ID","message":"x"}}`
 	// TorBox's queue: an entry it does not hold is "not queued" only when the
 	// answer was the whole queue.
 	const empty = `{"success":true,"data":[]}`
@@ -279,17 +277,34 @@ func TestKeepLookupInPart(t *testing.T) {
 			}
 		})
 	}
-	for _, tc := range []struct {
-		status int
-		body   string
-		want   KeepAnswer
-	}{{200, present, KeepPresent}, {206, present, KeepPresent}, {200, gone, KeepGone}, {206, gone, KeepUnknown}} {
-		t.Run(fmt.Sprint(tc.status, tc.want), func(t *testing.T) {
-			s, _ := obsService(t, []string{config.DebridAllDebrid}, func(string, *http.Request) (int, string) { return tc.status, tc.body })
+	for status, gone := range map[int]KeepAnswer{200: KeepGone, 206: KeepUnknown} {
+		t.Run(fmt.Sprint("gone ", status), func(t *testing.T) {
+			s, _ := obsService(t, []string{config.DebridAllDebrid}, func(string, *http.Request) (int, string) { return status, noSuchItem[config.DebridAllDebrid].body })
 			got := s.LookupKeepItem(keepReadContext(t.Context()), "id-alldebrid", s.entries[0].accountFP(), ObservedTorrent, "1")
-			if got.Answer != tc.want || got.Answer == KeepUnknown && got.Err == nil {
-				t.Errorf("%+v, want %v", got, tc.want)
+			if got.Answer != gone || got.Answer == KeepUnknown && got.Err == nil {
+				t.Errorf("%+v, want %v", got, gone)
 			}
 		})
+	}
+	for kind, path := range map[string]string{
+		config.DebridRealDebrid: "/torrents/info/1", config.DebridAllDebrid: "/v4.1/magnet/status", config.DebridTorBox: tbListPath,
+		config.DebridOffcloud: "/cloud/status", config.DebridTorrin: torrinJobsPath + "/1",
+	} {
+		body := wholeRow(kind)
+		switch kind {
+		case config.DebridAllDebrid, config.DebridTorBox:
+			body = wholeList(kind, body)
+		case config.DebridOffcloud:
+			body = `{"status":"downloaded"}`
+		}
+		for status, want := range map[int]KeepAnswer{200: KeepPresent, 206: KeepUnknown} {
+			t.Run(fmt.Sprintf("%s present %d", kind, status), func(t *testing.T) {
+				s, e, _ := lookupService(t, kind, map[string]lookupAnswer{path: {status, body}, "/cloud/history": {200, "[" + wholeRow(config.DebridOffcloud) + "]"}})
+				got := s.LookupKeepItem(t.Context(), "id-"+kind, e.accountFP(), ObservedTorrent, "1")
+				if got.Answer != want || got.Answer == KeepUnknown && got.Err == nil {
+					t.Errorf("%+v, want %v", got, want)
+				}
+			})
+		}
 	}
 }

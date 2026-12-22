@@ -449,6 +449,10 @@ func kindLabel(kind string) (string, bool) {
 // ---------------------------------------------------------------------------
 // HTTP plumbing shared by providers.
 
+// maxAPIResponse is how much of an answer is read when its request sets no
+// limit of its own.
+const maxAPIResponse = 32 << 20
+
 var errAPIResponseTooLarge = errors.New("debrid: provider response exceeded its byte budget")
 
 // apiRequest is one provider API call.
@@ -992,9 +996,12 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.reply != nil {
 		*r.reply = apiReply{status: resp.StatusCode, header: resp.Header}
 	}
-	limit := int64(32 << 20)
+	limit := int64(maxAPIResponse)
+	keep := keepSent(ctx) || whole != nil // Keep takes no answer that was cut
 	if r.maxResponseBytes > 0 {
 		limit = r.maxResponseBytes + 1
+	} else if keep {
+		limit++
 	}
 	data, err := readBody(limit)
 	if err != nil {
@@ -1006,8 +1013,15 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	if r.reply != nil {
 		r.reply.size, r.reply.body = int64(len(data)), data
 	}
-	if claimed && keepSent(ctx) && resp.StatusCode == http.StatusPartialContent {
-		return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+	cut := keep && r.maxResponseBytes == 0 && int64(len(data)) == limit
+	if cut || resp.StatusCode == http.StatusPartialContent && keepUnread(ctx, r, class) {
+		if r.reply != nil {
+			r.reply.body = nil // proves nothing
+		}
+		if claimed {
+			return resp.StatusCode, nil, fmt.Errorf("debrid: the add's answer came in part: %w", ErrTransport)
+		}
+		return resp.StatusCode, nil, fmt.Errorf("debrid: the answer came in part: %w", ErrListIncomplete)
 	}
 	return resp.StatusCode, data, nil
 }

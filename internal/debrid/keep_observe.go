@@ -390,6 +390,14 @@ func keepWholeOf(ctx context.Context) *keepWhole {
 	return w
 }
 
+// keepUnread reports a request of Keep's whose answer in part (206) says
+// nothing, whatever its body reads: every request of an admitted add, and
+// every read of a Keep reading but a listing. A listing's rows are sightings;
+// the reading stays incomplete (keepWhole).
+func keepUnread(ctx context.Context, r apiRequest, class string) bool {
+	return keepSent(ctx) || keepWholeOf(ctx) != nil && class != "list" && r.path != "/queued/getqueued"
+}
+
 func (w *keepWhole) grade(status int, body []byte, cut bool) {
 	if !cut && json.Valid(body) && (status/100 != 2 || status == http.StatusOK) {
 		return

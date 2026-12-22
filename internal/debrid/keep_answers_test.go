@@ -75,6 +75,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		with(201, "no id", `{}`, KeepUncertain)
 		with(201, "an id of another type", `{"id":[]}`, KeepUncertain)
 		with(206, "in part", `{"id":"77"}`, KeepUncertain)
+		with(201, "longer than what is read", `{"id":"77"}`+strings.Repeat(" ", maxAPIResponse), KeepUncertain)
 		with(404, "bare not found", "", KeepRejected) // whatever answered, no add was made
 		with(451, "refused", `{"error":"infringing_file","error_code":35}`, KeepRejected)
 
@@ -117,6 +118,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		step = stepLink
 		add("no link", `{"download":""}`, KeepUncertain)
 		add("null", "null", KeepUncertain)
+		with(206, "in part", `{"download":"https://cdn.example/film","filesize":2000000000}`, KeepUncertain)
 		with(404, "no such link", `{"error":"unknown_ressource","error_code":7}`, KeepUncertain)
 		with(451, "refused", `{"error":"infringing_file","error_code":35}`, KeepFailed)
 
@@ -185,6 +187,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 
 		step = stepLink
 		add("null", `{"status":"success","data":null}`, KeepUncertain)
+		with(206, "in part", `{"status":"success","data":{"link":"https://cdn.example/film","filesize":2000000000}}`, KeepUncertain)
 		add("down", `{"status":"error","error":{"code":"LINK_DOWN","message":"x"}}`, KeepUncertain)
 		add("refused", `{"status":"error","error":{"code":"LINK_INFRINGING_FILE","message":"x"}}`, KeepFailed)
 
@@ -234,6 +237,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 
 		step = stepLink
 		add("null", data("null"), KeepUncertain)
+		with(206, "in part", data(`"https://cdn.example/film"`), KeepUncertain)
 		with(404, "no such item", own.body, KeepUncertain)
 
 	case config.DebridOffcloud:
