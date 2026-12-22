@@ -328,6 +328,10 @@ func beginPostgresMigration(ctx context.Context, db *sql.DB, log *slog.Logger) (
 			// A builder looking for the marker holds it alone for that one
 			// statement; then this asks again at the next try.
 			if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock_shared(?, hashtext(current_schema()))`, openerWaitingKey).Scan(&marked); err != nil {
+				// The lock is session-scoped. PostgreSQL may have granted
+				// it before the statement was cancelled or its reply lost.
+				// Unlock it or discard the session before returning it.
+				marked = true
 				return nil, nil, fmt.Errorf("store: migration lock: %w", err)
 			}
 		}

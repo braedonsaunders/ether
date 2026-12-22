@@ -7,6 +7,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // TestOpenWaitsForTheCurrentBuildOnly runs a chain of back-to-back holders
@@ -84,6 +86,13 @@ func TestOpenThatGivesUpLetsGoOfItsMarker(t *testing.T) {
 		t.Skip("PostgreSQL only: SQLite has no index-build session")
 	}
 	held, free, holder := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+	defer func() {
+		select {
+		case <-free:
+		default:
+			close(free)
+		}
+	}()
 	go func() {
 		_, err := tryPostgresIndexBuild(ctx, db, func(*sql.Conn) error {
 			close(held)
@@ -94,18 +103,10 @@ func TestOpenThatGivesUpLetsGoOfItsMarker(t *testing.T) {
 	}()
 	<-held
 	opening, giveUp := context.WithCancel(ctx)
+	defer giveUp()
 	opened := make(chan error, 1)
 	go func() { opened <- Migrate(opening, db) }()
-	marked := func() bool {
-		t.Helper()
-		var n int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM pg_locks WHERE locktype='advisory' AND granted
-			AND classid::bigint=? AND objsubid=2 AND mode='ShareLock'`, int64(openerWaitingKey)).Scan(&n); err != nil {
-			t.Fatal(err)
-		}
-		return n != 0
-	}
-	for !marked() {
+	for waitingOpenerPID(t, ctx, db) == 0 {
 		select {
 		case err := <-opened:
 			t.Fatalf("the open ended while the session was held: %v", err)
@@ -122,10 +123,122 @@ func TestOpenThatGivesUpLetsGoOfItsMarker(t *testing.T) {
 	if err := <-holder; err != nil {
 		t.Fatal(err)
 	}
-	if marked() {
-		t.Fatal("the open that gave up still holds its marker")
-	}
+	awaitOpenerMarkerRelease(t, ctx, db)
 	took, err := tryPostgresIndexBuild(ctx, db, func(*sql.Conn) error { return nil })
+	if err != nil || !took {
+		t.Fatalf("the next builder did not take the session (%v, %v)", took, err)
+	}
+}
+
+func waitingOpenerPID(t *testing.T, ctx context.Context, db queryer) int {
+	t.Helper()
+	var pid int
+	err := db.QueryRowContext(ctx, `SELECT COALESCE(MIN(pid),0) FROM pg_locks
+		WHERE locktype='advisory' AND granted AND mode='ShareLock' AND objsubid=2
+		AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+		AND classid::bigint=? AND objid::bigint=(hashtext(current_schema())::bigint & 4294967295)`,
+		int64(openerWaitingKey)).Scan(&pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+func awaitOpenerMarkerRelease(t *testing.T, ctx context.Context, db *sql.DB) {
+	t.Helper()
+	// The driver can discard a cancelled connection before PostgreSQL has
+	// processed its teardown. A live pooled leak would never clear here.
+	deadline, cancel := context.WithTimeout(ctx, indexBuildUnlockTimeout)
+	defer cancel()
+	for {
+		pid := waitingOpenerPID(t, ctx, db)
+		if pid == 0 {
+			return
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatalf("the open that gave up still holds its marker on backend %d", pid)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
+func TestOpenReleasesMarkerWhenGrantResultIsLost(t *testing.T) {
+	target, ok := NewTestPostgresTarget(t)
+	if !ok {
+		t.Skip("requires PostgreSQL")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	probe, err := sql.Open(PostgresDriverName, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	gate, err := probe.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gate.Close()
+	if _, err := gate.ExecContext(ctx, `SELECT pg_advisory_lock(714012, hashtext(current_schema()))`); err != nil {
+		t.Fatal(err)
+	}
+	// Force PostgreSQL to grant the session lock and stop before sending
+	// its result. Only the opener's search path sees this wrapper.
+	if _, err := gate.ExecContext(ctx, `CREATE FUNCTION pg_try_advisory_lock_shared(integer,integer)
+		RETURNS boolean LANGUAGE plpgsql AS $$
+		DECLARE marked boolean;
+		BEGIN
+			marked := pg_catalog.pg_try_advisory_lock_shared($1,$2);
+			PERFORM pg_catalog.pg_advisory_xact_lock(714012, hashtext(current_schema()));
+			RETURN marked;
+		END $$`); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := parsePostgresConfig(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RuntimeParams["search_path"] += ",pg_catalog"
+	opener := sql.OpenDB(newPGConnector(cfg, nil))
+	defer opener.Close()
+	opener.SetMaxOpenConns(1)
+	opening, stop := context.WithCancel(ctx)
+	defer stop()
+	opened := make(chan error, 1)
+	go func() { opened <- Migrate(opening, opener) }()
+	var pid int
+	for pid == 0 {
+		pid = waitingOpenerPID(t, ctx, gate)
+		if pid != 0 {
+			break
+		}
+		select {
+		case err := <-opened:
+			t.Fatalf("open returned before the marker was granted: %v", err)
+		case <-ctx.Done():
+			t.Fatal("the open never held its marker")
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	// Cancel the SQL statement on the server so the connection itself
+	// stays open. This distinguishes unlocking from discarding a session.
+	var cancelled bool
+	if err := gate.QueryRowContext(ctx, `SELECT pg_cancel_backend(?)`, pid).Scan(&cancelled); err != nil || !cancelled {
+		t.Fatalf("cancel backend %d: cancelled=%t err=%v", pid, cancelled, err)
+	}
+	var pgErr *pgconn.PgError
+	if err := <-opened; !errors.As(err, &pgErr) || pgErr.Code != "57014" {
+		t.Fatalf("open did not return the cancelled statement: %v", err)
+	}
+	var reused int
+	if err := opener.QueryRowContext(ctx, `SELECT pg_backend_pid()`).Scan(&reused); err != nil || reused != pid {
+		t.Fatalf("expected reuse of backend %d, got %d: %v", pid, reused, err)
+	}
+	if remaining := waitingOpenerPID(t, ctx, gate); remaining != 0 {
+		t.Fatalf("backend %d returned to the pool with its marker", remaining)
+	}
+	took, err := tryPostgresIndexBuild(ctx, probe, func(*sql.Conn) error { return nil })
 	if err != nil || !took {
 		t.Fatalf("the next builder did not take the session (%v, %v)", took, err)
 	}
