@@ -52,7 +52,7 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 	for _, e := range out.Episodes {
 		stored[e.Season]++
 		if _, ok := counts[e.Season]; !ok {
-			counts[e.Season] = seasonCount{}
+			counts[e.Season] = seasonCount{} // stored without a header
 		}
 	}
 	for season, n := range counts {
