@@ -104,6 +104,10 @@ type personalShelf struct {
 	viewID    string
 	row       frontend.Row
 	titles    []frontend.Title
+	// parts are the folders of a row of movies and shows, for a client that
+	// needs one kind in each. only is the kind a part holds; "" is every kind.
+	parts []personalPart
+	only  frontend.MediaType
 }
 
 type personalIdentitySlot struct {
@@ -388,6 +392,7 @@ type storedPersonalShelf struct {
 	Name           string              `json:"name"`
 	Kind           string              `json:"kind"`
 	Count          int                 `json:"count"`
+	Parts          []personalPart      `json:"parts,omitempty"`
 }
 
 func encodeShelves(in []personalShelf) ([]byte, error) {
@@ -407,6 +412,7 @@ func encodeShelves(in []personalShelf) ([]byte, error) {
 			Name:           shelf.name,
 			Kind:           shelf.kind,
 			Count:          shelf.count,
+			Parts:          shelf.parts,
 		}
 	}
 	return json.Marshal(out)
@@ -437,6 +443,7 @@ func decodeShelves(body []byte) ([]personalShelf, error) {
 			name:      shelf.Name,
 			kind:      shelf.Kind,
 			count:     shelf.Count,
+			parts:     shelf.Parts,
 			placement: frontend.PlacementHome,
 			row:       row,
 		})
@@ -713,6 +720,9 @@ func shelvesFromRows(v *frontend.Viewer, rows []frontend.Row, placement frontend
 			shelf.count = playlists
 			shelf.kind = "playlists"
 		}
+		if collections == 0 && playlists == 0 {
+			splitPersonalRow(v.ID, rowKey, &shelf, personalKindCounts(titles))
+		}
 		out = append(out, shelf)
 	}
 	return out
@@ -751,12 +761,17 @@ func (i *instance) nativeHomeActivity(r *http.Request) bool {
 }
 
 func (i *instance) personalViewShelves(r *http.Request, shelves []personalShelf) []personalShelf {
-	if !i.nativeHomeActivity(r) {
+	native, split := i.nativeHomeActivity(r), i.splitsMixedRows(r)
+	if !native && !split {
 		return shelves
 	}
 	views := make([]personalShelf, 0, len(shelves))
 	for _, shelf := range shelves {
-		if !personalActivityRow(shelf.row) {
+		switch {
+		case native && personalActivityRow(shelf.row):
+		case split && len(shelf.parts) > 0:
+			views = append(views, personalParts(r, shelf)...)
+		default:
 			views = append(views, shelf)
 		}
 	}
