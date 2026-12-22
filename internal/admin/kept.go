@@ -2,6 +2,7 @@ package admin
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
 	"errors"
 	"maps"
@@ -237,7 +238,11 @@ func (h *Handler) keptRead(r *http.Request, p keep.Principal) (any, error) {
 		if err == nil {
 			page, err = s.Title(ctx, p, key, e)
 		}
-		return h.keptPage(r, p, page, details, true), err
+		out := h.keptPage(r, p, page, details, true)
+		if err == nil && details {
+			err = h.keptHistory(ctx, p, key, out)
+		}
+		return out, err
 	}
 	limit, after, title := 50, int64(0), core.RatingKey(0)
 	if q.Has("limit") {
@@ -334,6 +339,81 @@ func (h *Handler) keptList(r *http.Request, p keep.Principal, limit int, details
 const maxKeptPage = 100_000
 
 var keptKinds = map[core.KeyKind]string{core.KindMovie: "movie", core.KindShow: "show", core.KindSeason: "season", core.KindEpisode: "episode"}
+
+// keptHistory adds one title's saved history to its details: every event,
+// the adds among them as attempts, both newest first, and the last search.
+func (h *Handler) keptHistory(ctx context.Context, p keep.Principal, key core.RatingKey, out map[string]any) error {
+	events, err := h.deps.Kept.TitleHistory(ctx, p, key)
+	if err != nil {
+		return err
+	}
+	accounts := h.keptAccounts()
+	row := func(e keep.HistoryEvent) map[string]any {
+		m := map[string]any{"key": e.Title.String()}
+		keptTime(m, "at", e.At)
+		if e.Name != "" {
+			m["name"] = e.Name
+		}
+		if e.NameHidden {
+			m["nameHidden"] = true
+		}
+		if e.Size > 0 {
+			m["size"] = e.Size
+		}
+		service := accounts[e.Account][1]
+		if service == "" {
+			// The account is no longer configured: its kind was saved.
+			service = e.Service
+			if info, ok := debrid.LookupKind(e.Service); ok {
+				service = info.Label
+			} else if service == "usenet" {
+				service = accounts["usenet"][1]
+			}
+		}
+		for name, v := range map[string]string{"account": e.Account, "accountName": accounts[e.Account][0], "service": service, "result": e.Result, "attempt": e.Attempt} {
+			if v != "" {
+				m[name] = v
+			}
+		}
+		return m
+	}
+	attempts, history := []any{}, []any{}
+	for _, e := range keep.HistoryAttempts(events) {
+		m := row(e)
+		keptTime(m, "endAt", e.EndAt)
+		attempts = append(attempts, m)
+	}
+	for _, e := range events {
+		m := row(e)
+		m["event"] = e.Event
+		if e.Times > 1 {
+			m["times"] = e.Times
+			keptTime(m, "firstAt", e.FirstAt)
+		}
+		if e.Event == keep.EventSearched {
+			m["found"] = e.Detail.Found
+			if out["search"] == nil {
+				out["search"] = map[string]any{"at": m["at"], "found": e.Detail.Found, "result": e.Result}
+			}
+		}
+		for name, v := range map[string]string{"why": e.Detail.Why, "coverage": e.Detail.Coverage, "reason": e.Detail.Reason} {
+			if v != "" {
+				m[name] = v
+			}
+		}
+		for name, v := range e.Later {
+			if _, known := m[name]; !known && name != "userId" {
+				m[name] = v
+			}
+		}
+		if e.Actor != 0 {
+			m["userId"] = e.Actor
+		}
+		history = append(history, m)
+	}
+	out["attempts"], out["history"] = attempts, history
+	return nil
+}
 
 // keptTime sets name to a known time; an unknown one is left out.
 func keptTime(m map[string]any, name string, at time.Time) {

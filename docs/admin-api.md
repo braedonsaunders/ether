@@ -271,9 +271,69 @@ whose job is active also gets `job` with `status`, `outcome`, `reason`,
 `updatedAt`, where known. A title that has had a candidate review gets
 `interactiveSearchAt`, the time of its last one. Anyone else asking gets the plain response. These
 come from what Keep stored; a read asks no provider and writes nothing. A
-time that is not known is left out. There is no history yet: neither the
-releases tried for a title (`attempts`) nor what its last search found
-(`search`) is part of the details.
+time that is not known is left out.
+
+For one title (`GET /api/kept/{key}?details=1`) the same people also get its
+history, on two lists beside `keeps`, both newest first and empty when there
+is nothing to tell:
+
+- `attempts`: each add, once, with the title's `key`, `attempt` (its ID, for a
+  release ruled out without an add none), `at` (when it started, or when it
+  ended if the start was not recorded), `endAt` once it ended, `name`
+  (`nameHidden: true` when it is hidden), `size`, `account`, `accountName`
+  when the owner named the account, `service` and `result` (below). A release
+  that was ruled out without an add is listed with no account. An add that
+  never left the server is not listed.
+- `history`: every event, with the same fields but `endAt`, and `event`:
+  `kept` (`reason` says why, `owner` for a person), `stopped`
+  (`result: "still-kept"` while something else keeps the title),
+  `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
+  already there; `reason` says by what, `match` or
+  `pick`), `picked`, `pick-cleared`, `lost` (no copy on an
+  account in use has the title's file any more) or `found-again` (a lost copy is there again). A
+  search gives `found`
+  (the number of releases), the release it chose with `why` (`best`, `next`,
+  `picked` or `held`), and `coverage`. Repeated searches with the same end
+  and the same choice are one event with `times` and `firstAt`; `at` is the
+  latest. The owner alone gets `userId`, who acted.
+
+The `result` of an add, in both lists:
+
+| `result` | The add |
+|---|---|
+| `pending` | is open: sent, or about to be (`attempts` only) |
+| `unknown` | ended, and its end was not recorded (`attempts` only) |
+| `arrived` | is on the account and the title has it |
+| `refused` | was refused by the provider, now or earlier |
+| `account-full` | was refused because the account has no room |
+| `failed` | was accepted, and the provider then failed to get it |
+| `not-arrived` | was sent and is not on the account |
+| `no-account` | cannot be looked up: its account is no longer configured |
+| `left-on-account` | was still open, or arrived, when nothing waited for it any more: what came of it stays on the account |
+| `gone` | was not made: the picked release is no longer found |
+
+The `result` of a search:
+
+| `result` | The search |
+|---|---|
+| `matched` | found a copy that is on an account |
+| `adding` | chose a release, and its add was started |
+| `not-sent` | chose a release, and its add never left the server |
+| `no-release` | found nothing that fits |
+| `exhausted` | found releases, and none could be added |
+| `adds-off`, `awaiting-add`, `downloading`, `waiting`, `waited-too-long`, `account-unreadable`, `health-unverified` | left the title's job waiting: this is its `reason`, or else its `outcome` |
+
+`search` is there once a search was recorded: the last one's `at`, `found`
+and `result`.
+
+Later versions add kinds and results: show one you do not know as it is. The
+lists show a title's newest 100 events. They stay while the title is kept;
+once nobody keeps it they are not shown, and they go when its newest event is
+180 days old. A title kept again before that has them back. What is not on the lists can still
+have happened: they start empty for titles kept before this version, a server
+of an older version records nothing, and a restored backup brings the history
+up to that backup. No event has a link, a hash or a
+provider's message, and nothing Keep or Play decides comes from the history.
 
 `PUT` returns `keepId`, `key` and `profile`. Keeping a title that is
 already kept adds the caller's reason and keeps the first keeper's profile.

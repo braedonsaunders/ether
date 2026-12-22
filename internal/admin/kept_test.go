@@ -259,8 +259,11 @@ func TestKeptDetailsAndPrivateFields(t *testing.T) {
 			t.Fatalf("%q: a viewer's details read differs:\n%s\n%s", path, plain, asked)
 		}
 		for _, token := range []string{f.read, f.manage, "owner"} {
-			for _, body := range []string{raw(token, path), raw(token, path+sep+"details=1")} {
+			for i, body := range []string{raw(token, path), raw(token, path+sep+"details=1")} {
 				for _, secret := range []string{"acct-fp-1", "cred-k1", "item-secret-1", "resume-secret", "attempt-secret", `"44"`, "attempts", "resume"} {
+					if secret == "attempts" && path == film && token != f.read && i == 1 {
+						continue // the history's own list, in one title's details
+					}
 					if strings.Contains(body, secret) {
 						t.Fatalf("%q exposes %s: %s", path, secret, body)
 					}
