@@ -82,6 +82,13 @@ func (s *Service) recordCapture(ctx context.Context, rec Recorded, client *clien
 		return "", errors.New("recording has no id")
 	}
 	id := recordedProblemPrefix + clip(capture, 40)
+	if client == nil {
+		if _, err := s.get(ctx, s.db, id); err == nil {
+			return id, nil
+		} else if !errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+	}
 	if rec.Finished.IsZero() {
 		rec.Finished = s.now()
 	}
@@ -125,23 +132,43 @@ func (s *Service) recordCapture(ctx context.Context, rec Recorded, client *clien
 	}
 	r.LogLines = len(last.Logs)
 
-	s.recordMu.Lock()
-	defer s.recordMu.Unlock()
+	timeline := append([]TimelineEntry{first}, earlier...)
+	timeline = append(timeline, steps...)
 	if client == nil {
-		if _, err := s.get(ctx, s.db, id); err == nil {
-			return id, nil
-		} else if !errors.Is(err, ErrNotFound) {
-			return "", err
-		}
+		timeline = append(timeline, last)
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	for i := range timeline {
+		timeline[i].Detail = scrubDetail(timeline[i].Detail)
+	}
+	created, err := s.saveRecording(ctx, r, timeline, client)
 	if err != nil {
 		return "", err
 	}
-	defer tx.Rollback()
+	if created {
+		s.refreshBadge(ctx)
+		s.changed()
+		s.publish(events.EventSystemProblemOpened, r)
+	}
+	return id, nil
+}
+
+func (s *Service) saveRecording(ctx context.Context, r *record, timeline []TimelineEntry, client *clientRecording) (bool, error) {
+	tx, done, err := s.beginRecordTx(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer done()
+	if client == nil {
+		// Another request may have saved the recording before we got the writer.
+		if _, err := s.get(ctx, tx, r.ID); err == nil {
+			return false, nil
+		} else if !errors.Is(err, ErrNotFound) {
+			return false, err
+		}
+	}
 	if client != nil {
 		if err := client.admit(ctx, tx); err != nil {
-			return "", err
+			return false, err
 		}
 		info := client.view.Client
 		r.Facts["clientReport"] = info.ReportID
@@ -151,29 +178,18 @@ func (s *Service) recordCapture(ctx context.Context, rec Recorded, client *clien
 		r.Headline = problemHeadline(r).english
 	}
 	if err := s.insert(ctx, tx, r); err != nil {
-		return "", err
+		return false, err
 	}
-	timeline := append([]TimelineEntry{first}, earlier...)
-	timeline = append(timeline, steps...)
-	if client == nil {
-		timeline = append(timeline, last)
-	}
-	for i := range timeline {
-		timeline[i].Detail = scrubDetail(timeline[i].Detail)
-	}
-	if _, err := s.addSteps(ctx, tx, id, timeline); err != nil {
-		return "", err
+	if _, err := s.addSteps(ctx, tx, r.ID, timeline); err != nil {
+		return false, err
 	}
 	if client != nil {
-		if err := client.save(ctx, tx, id, s.now()); err != nil {
-			return "", err
+		if err := client.save(ctx, tx, r.ID, s.now()); err != nil {
+			return false, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return "", err
+		return false, err
 	}
-	s.refreshBadge(ctx)
-	s.changed()
-	s.publish(events.EventSystemProblemOpened, r)
-	return id, nil
+	return true, nil
 }

@@ -661,16 +661,35 @@ func problemFilters(q Query, where []string, args []any) ([]string, []any) {
 	return where, args
 }
 
+// beginRecordTx serializes changes to the durable problems and their in-memory
+// signal state. On SQLite take the writer turn first, so a busy writer never
+// holds up the read-only recovery check or prevents other problems work from
+// taking recordMu. PostgreSQL has no shared writer turn.
+func (s *Service) beginRecordTx(ctx context.Context) (*sql.Tx, func(), error) {
+	sqlite := store.DialectOf(s.db) == store.SQLite
+	if !sqlite {
+		s.recordMu.Lock()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		if !sqlite {
+			s.recordMu.Unlock()
+		}
+		return nil, nil, err
+	}
+	if sqlite {
+		s.recordMu.Lock()
+	}
+	return tx, func() {
+		_ = tx.Rollback()
+		s.recordMu.Unlock()
+	}, nil
+}
+
 // resolveOpen updates only rows that are still open and uses the returned
 // IDs for the timeline writes. The JSON set keeps the number of parameters
 // fixed even when the console resolves thousands of problems.
-func (s *Service) resolveOpen(ctx context.Context, q Query, at time.Time) ([]*record, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-
+func (s *Service) resolveOpen(ctx context.Context, tx *sql.Tx, q Query, at time.Time) ([]*record, error) {
 	where, args := problemSearch(q, []string{"status=?"}, []any{StatusOpen})
 	where, args = problemFilters(q, where, args)
 	rows, err := tx.QueryContext(ctx, `UPDATE problems SET status=?, resolved_at=?, resolved_by=?

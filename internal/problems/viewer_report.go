@@ -51,12 +51,10 @@ func (s *Service) ReportRelease(ctx context.Context, userID int64, viewer Ref, t
 		Detail: map[string]string{"viewer": clip(Scrub(viewer.Name), 200), "note": clip(Scrub(note), 1120), "releaseId": releaseID, "reportReason": reason},
 		Facts:  map[string]string{"releaseName": clip(Scrub(releaseName), 300), "titleKey": title.Key},
 	}
-	s.recordMu.Lock()
 	opened, r, err := s.recordViewerReport(ctx, userID, o)
 	for attempt := 0; attempt < 3 && (uniqueViolation(err) || errors.Is(err, ErrNotFound)) && ctx.Err() == nil; attempt++ {
 		opened, r, err = s.recordViewerReport(ctx, userID, o)
 	}
-	s.recordMu.Unlock()
 	if err != nil {
 		return "", err
 	}
@@ -69,11 +67,11 @@ func (s *Service) ReportRelease(ctx context.Context, userID int64, viewer Ref, t
 }
 
 func (s *Service) recordViewerReport(ctx context.Context, userID int64, o Occurrence) (bool, *record, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginRecordTx(ctx)
 	if err != nil {
 		return false, nil, err
 	}
-	defer tx.Rollback()
+	defer done()
 	// One atomic update serializes a viewer's submissions across nodes.
 	day := o.At.Unix() / int64((24*time.Hour)/time.Second)
 	quota, err := tx.ExecContext(ctx, `INSERT INTO problem_viewer_report_quota(user_id,report_day,total) VALUES(?,?,1)

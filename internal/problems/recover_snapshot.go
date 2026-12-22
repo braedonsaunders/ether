@@ -3,6 +3,8 @@ package problems
 import (
 	"context"
 	"strings"
+
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // recoverySnapshotTypes are the kinds whose recovery signal arrives on every
@@ -26,12 +28,12 @@ func snapshotRecovery(typ string) bool {
 // recoveryOpen reports whether k may have a row to resolve. The caller holds
 // recordMu. The first call reads every open row of the snapshot kinds in one
 // statement; the count is bounded by the server's features and volumes.
-func (s *Service) recoveryOpen(ctx context.Context, typ, k string) bool {
+func (s *Service) recoveryOpen(ctx context.Context, q store.Querier, typ, k string) bool {
 	if !snapshotRecovery(typ) {
 		return true
 	}
 	if s.recoverable == nil {
-		open, err := s.loadRecoverable(ctx)
+		open, err := loadRecoverable(ctx, q)
 		if err != nil {
 			return true
 		}
@@ -40,13 +42,13 @@ func (s *Service) recoveryOpen(ctx context.Context, typ, k string) bool {
 	return s.recoverable[k]
 }
 
-func (s *Service) loadRecoverable(ctx context.Context) (map[string]bool, error) {
+func loadRecoverable(ctx context.Context, q store.Querier) (map[string]bool, error) {
 	args := make([]any, 0, len(recoverySnapshotTypes)+1)
 	for _, t := range recoverySnapshotTypes {
 		args = append(args, t)
 	}
 	args = append(args, StatusOpen)
-	rows, err := s.db.QueryContext(ctx, `SELECT type, subject_id FROM problems WHERE type IN (?`+
+	rows, err := q.QueryContext(ctx, `SELECT type, subject_id FROM problems WHERE type IN (?`+
 		strings.Repeat(",?", len(recoverySnapshotTypes)-1)+`) AND status=?`, args...)
 	if err != nil {
 		return nil, err

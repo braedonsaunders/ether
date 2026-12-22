@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/debuggate"
@@ -28,6 +29,59 @@ func newTestService(t *testing.T, opts Options) (*Service, *clock) {
 	opts.DB = store.OpenTest(t)
 	opts.Now = c.now
 	return New(opts), c
+}
+
+func TestUpgradeHealthEventUsesBackgroundWriter(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		db, err := store.Open(t.Context(), t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		bus, rec := events.NewTestBus(t)
+		s := New(Options{DB: db, Bus: bus})
+		s.Start()
+		defer s.Close()
+		synctest.Wait()
+
+		hold, err := db.BeginTx(t.Context(), nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer hold.Rollback()
+		census := store.StartCensus()
+		defer census.Stop()
+		bus.Publish(envelope(t, events.EventSystemHealthChanged, time.Now(), events.SystemHealthChangedPayload{
+			Component: "database_upgrade", FromStatus: "ok", ToStatus: "degraded", Summary: "The database upgrade has made no progress",
+		}))
+		synctest.Wait()
+		waiting := false
+		for _, origin := range census.Origins() {
+			waiting = waiting || origin.Origin == "problem events" && origin.WriterWaits == 1
+		}
+		if !waiting {
+			t.Fatalf("expected the Problems subscriber to wait for the writer, got %+v", census.Origins())
+		}
+		if !s.recordMu.TryLock() {
+			t.Fatal("the Problems subscriber held recordMu while waiting for the SQLite writer")
+		}
+		s.recordMu.Unlock()
+		s.Recover(t.Context(), TypeHealth, "disk:data", "")
+		if err := hold.Rollback(); err != nil {
+			t.Fatal(err)
+		}
+		opened := rec.WaitFor(t, events.EventSystemProblemOpened, 5*time.Second)
+		payload, err := events.DecodePayload[events.SystemProblemPayload](opened)
+		if err != nil || payload.Kind != TypeHealth {
+			t.Fatalf("upgrade problem event = %+v, err = %v", payload, err)
+		}
+		for _, origin := range census.Origins() {
+			if origin.Origin == "problem events" && origin.BackgroundTurns == 1 && origin.ForegroundTurns == 0 && origin.WriteTxns == 1 {
+				return
+			}
+		}
+		t.Fatalf("expected one background write transaction for the Problems subscriber, got %+v", census.Origins())
+	})
 }
 
 func TestPluginSourceHealthIsCoalescedAndNeverStored(t *testing.T) {

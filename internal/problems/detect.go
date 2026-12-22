@@ -33,7 +33,8 @@ func (s *Service) Start() {
 	s.mu.Unlock()
 
 	if s.opts.Bus != nil {
-		s.sub = s.opts.Bus.SubscribeFunc(ctx, events.SubscriptionOptions{Name: "problems", Buffer: 1024, Patterns: eventPatterns()},
+		eventCtx := store.WithSQLiteBackgroundWriter(perftrace.WithOrigin(ctx, "problem events"))
+		s.sub = s.opts.Bus.SubscribeFunc(eventCtx, events.SubscriptionOptions{Name: "problems", Buffer: 1024, Patterns: eventPatterns()},
 			func(ctx context.Context, ev events.Envelope) {
 				if s.opts.LocalNode != "" && ev.Node != "" && ev.Node != s.opts.LocalNode {
 					return
@@ -215,15 +216,10 @@ func (s *Service) Report(ctx context.Context, o Occurrence) {
 	if muted {
 		return
 	}
-	s.recordMu.Lock()
 	opened, reopened, r, seq, err := s.record(ctx, o)
 	for try := 0; try < 3 && uniqueViolation(err) && ctx.Err() == nil; try++ {
 		opened, reopened, r, seq, err = s.record(ctx, o)
 	}
-	if err == nil {
-		s.noteRecoverable(r)
-	}
-	s.recordMu.Unlock()
 	if err != nil {
 		if ctx.Err() == nil {
 			s.log.Warn("problems: could not record", "type", o.Type, "err", err)
@@ -250,11 +246,11 @@ func (s *Service) Report(ctx context.Context, o Occurrence) {
 }
 
 func (s *Service) record(ctx context.Context, o Occurrence) (opened, reopened bool, r *record, seq int64, err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	tx, done, err := s.beginRecordTx(ctx)
 	if err != nil {
 		return false, false, nil, 0, err
 	}
-	defer tx.Rollback()
+	defer done()
 	k := key(o.Type, o.Subject.ID)
 	state := s.pending[k]
 	opened, reopened, r, seq, err = s.recordInTx(ctx, tx, o, &state)
@@ -263,6 +259,7 @@ func (s *Service) record(ctx context.Context, o Occurrence) (opened, reopened bo
 	}
 	if err == nil {
 		s.savePending(k, state)
+		s.noteRecoverable(r)
 	}
 	return
 }
@@ -465,9 +462,7 @@ func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
 	if at.IsZero() {
 		at = s.now()
 	}
-	s.recordMu.Lock()
 	r, err := s.recoverSubject(ctx, rc, at)
-	s.recordMu.Unlock()
 	if err != nil {
 		s.log.Debug("problems: recovery failed", "type", rc.Type, "err", err)
 	}
@@ -475,10 +470,60 @@ func (s *Service) recover(ctx context.Context, rc Recovery, at time.Time) {
 }
 
 func (s *Service) recoverSubject(ctx context.Context, rc Recovery, at time.Time) (*record, error) {
+	id, err := s.readRecoveryTarget(ctx, rc, at)
+	if err != nil || id == "" {
+		return nil, err
+	}
+	tx, done, err := s.beginRecordTx(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	// The problem may have changed while we waited for the writer.
+	id, err = s.recoveryTarget(ctx, tx, rc, at)
+	if err != nil || id == "" {
+		return nil, err
+	}
+	return s.changeStatusInTx(ctx, tx, id, StatusResolved, "auto", KindRecovery, rc.Text, at, func(r *record) bool {
+		retryAt, _ := time.Parse(time.RFC3339Nano, r.Facts[throttleRetryAt])
+		return !isThrottle(r.Type) || !at.Before(retryAt)
+	})
+}
+
+func (s *Service) readRecoveryTarget(ctx context.Context, rc Recovery, at time.Time) (string, error) {
+	if snapshotRecovery(rc.Type) {
+		k := key(rc.Type, rc.SubjectID)
+		s.recordMu.Lock()
+		knownAbsent := s.recoverable != nil && !s.recoverable[k]
+		if knownAbsent {
+			s.savePending(k, transition(s.pending[k], nil, Occurrence{}, at).pending)
+		}
+		s.recordMu.Unlock()
+		if knownAbsent {
+			return "", nil
+		}
+	}
+	var reader store.Querier = s.db
+	if store.DialectOf(s.db) == store.SQLite {
+		// Check out before locking, including for single-connection databases.
+		conn, err := s.db.Conn(ctx)
+		if err != nil {
+			return "", err
+		}
+		defer conn.Close()
+		reader = conn
+	}
+	s.recordMu.Lock()
+	defer s.recordMu.Unlock()
+	return s.recoveryTarget(ctx, reader, rc, at)
+}
+
+// recoveryTarget checks or updates the cached recovery state under recordMu.
+func (s *Service) recoveryTarget(ctx context.Context, q store.Querier, rc Recovery, at time.Time) (string, error) {
 	k := key(rc.Type, rc.SubjectID)
-	if !s.recoveryOpen(ctx, rc.Type, k) {
+	if !s.recoveryOpen(ctx, q, rc.Type, k) {
 		s.savePending(k, transition(s.pending[k], nil, Occurrence{}, at).pending)
-		return nil, nil
+		return "", nil
 	}
 	var id string
 	query := `SELECT id FROM problems WHERE type=? AND subject_id=? AND status=? LIMIT 1`
@@ -487,21 +532,15 @@ func (s *Service) recoverSubject(ctx context.Context, rc Recovery, at time.Time)
 AND (status=? OR (status='resolved' AND resolved_by='observed'))
 ORDER BY CASE WHEN status='open' THEN 0 ELSE 1 END, last_seen DESC LIMIT 1`
 	}
-	err := s.db.QueryRowContext(ctx, query, rc.Type, rc.SubjectID, StatusOpen).Scan(&id)
+	err := q.QueryRowContext(ctx, query, rc.Type, rc.SubjectID, StatusOpen).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		if s.recoverable != nil {
 			delete(s.recoverable, k)
 		}
 		s.savePending(k, transition(s.pending[k], nil, Occurrence{}, at).pending)
-		return nil, nil
+		return "", nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	return s.changeStatusAt(ctx, id, StatusResolved, "auto", KindRecovery, rc.Text, at, func(r *record) bool {
-		retryAt, _ := time.Parse(time.RFC3339Nano, r.Facts[throttleRetryAt])
-		return !isThrottle(r.Type) || !at.Before(retryAt)
-	})
+	return id, err
 }
 
 // Recover resolves an open problem of typ for subjectID (direct sources
@@ -522,19 +561,17 @@ func (s *Service) setStatus(ctx context.Context, id, status, by, text string) er
 }
 
 func (s *Service) setStatusAt(ctx context.Context, id, status, by, kind, text string, at time.Time, match func(*record) bool) error {
-	s.recordMu.Lock()
-	r, err := s.changeStatusAt(ctx, id, status, by, kind, text, at, match)
-	s.recordMu.Unlock()
+	tx, done, err := s.beginRecordTx(ctx)
+	if err != nil {
+		return err
+	}
+	r, err := s.changeStatusInTx(ctx, tx, id, status, by, kind, text, at, match)
+	done()
 	s.statusChanged(ctx, r)
 	return err
 }
 
-func (s *Service) changeStatusAt(ctx context.Context, id, status, by, kind, text string, at time.Time, match func(*record) bool) (*record, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
+func (s *Service) changeStatusInTx(ctx context.Context, tx *sql.Tx, id, status, by, kind, text string, at time.Time, match func(*record) bool) (*record, error) {
 	r, err := s.get(ctx, tx, id)
 	if err != nil {
 		return nil, err
@@ -620,15 +657,19 @@ func (s *Service) Resolve(ctx context.Context, id string) error {
 // "Fixed" notification per problem; the console and the flows still see each
 // one resolve.
 func (s *Service) ResolveAll(ctx context.Context, q Query) (int, error) {
-	s.recordMu.Lock()
-	resolved, err := s.resolveOpen(ctx, q, s.now())
+	at := s.now()
+	tx, done, err := s.beginRecordTx(ctx)
+	if err != nil {
+		return 0, err
+	}
+	resolved, err := s.resolveOpen(ctx, tx, q, at)
 	if err == nil {
 		resolved = append(resolved, s.resolveOpenSourceProblems(q)...)
 		for _, r := range resolved {
 			s.endFocus(r)
 		}
 	}
-	s.recordMu.Unlock()
+	done()
 	if err != nil {
 		return 0, err
 	}
