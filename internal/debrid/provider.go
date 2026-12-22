@@ -988,8 +988,8 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 	readBody := func(limit int64) ([]byte, error) {
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
-		if whole != nil && !stated {
-			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit)
+		if whole != nil {
+			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit, stated)
 		}
 		return data, err
 	}

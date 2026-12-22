@@ -1,7 +1,6 @@
 package debrid
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/config"
@@ -41,17 +41,18 @@ func addFilm(t *testing.T, s *Service) (KeepReceipt, error) {
 	return s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 }
 
-// However often the reading of a list breaks off, and whatever ends it, what
-// its newest page showed is known, and no add leaves for a torrent on it. The
-// account is used if a reading ended before.
-func TestKeepBrokenReadingKeepsTheNewestPage(t *testing.T) {
+// A reading that breaks off, however often and whatever ends it, shows nothing.
+// What was known before stays, with the newest page where an add needs it, and
+// no add leaves for a torrent on that. The account is used if a reading ended
+// before, where adds settle by themselves for the time that one counts.
+func TestKeepBrokenReadingShowsNothing(t *testing.T) {
 	const rd, tb = config.DebridRealDebrid, config.DebridTorBox
 	changes := func(a *listedAccount) {
 		id := 90000 + a.asked
 		a.rows = append([]findRow{{strconv.Itoa(id), fmt.Sprintf("%040x", id), "finished"}}, a.rows...)
 	}
 	later := func(do func(*listedAccount, http.ResponseWriter) bool) func(*listedAccount, int, http.ResponseWriter) bool {
-		return func(a *listedAccount, page int, w http.ResponseWriter) bool { return page%2 == 0 && do(a, w) }
+		return func(a *listedAccount, page int, w http.ResponseWriter) bool { return (page == 2 || a.kind == tb && page%2 == 0) && do(a, w) }
 	}
 	status := func(code int) func(*listedAccount, int, http.ResponseWriter) bool {
 		return later(func(_ *listedAccount, w http.ResponseWriter) bool { w.WriteHeader(code); return code >= 400 })
@@ -101,37 +102,209 @@ func TestKeepBrokenReadingKeepsTheNewestPage(t *testing.T) {
 				if before {
 					readInventories(s, t.Context())
 					a.readings()
-					a.clock.add(keepReadingLife + time.Minute)
+					s.active()[0].keepKnown().missed(keepHash(7)) // asks for another reading
+					a.clock.add(time.Hour)
 				}
 				broken.Store(true)
-				newest := rows[:100] // as the last newest page showed them
-				a.broken = func(page int, w http.ResponseWriter) bool {
-					if page == 1 || tc.kind == tb && page%2 == 1 { // TorBox's list is read up to three times
-						newest = slices.Clone(a.rows[:100])
-					}
-					return tc.page != nil && tc.page(a, page, w)
-				}
+				a.broken = func(page int, w http.ResponseWriter) bool { return tc.page != nil && tc.page(a, page, w) }
 				for reading := 1; reading <= 3; reading++ {
 					inv := readInventories(s, t.Context())[0]
 					if a.readings() != 1 || (inv.Err == nil) != before || inv.Left != (!before && reading == 3) {
 						t.Errorf("reading %d: left out %t: %v", reading, inv.Left, inv.Err)
 					}
 					known := 0
-					for _, r := range newest {
+					for _, r := range rows[:100] {
 						known += len(inv.Items[r.hash])
 					}
-					if known != 100 {
-						t.Errorf("reading %d: %d of the newest 100 are known", reading, known)
+					if !before && len(inv.Items) != 0 || before && known != 100 {
+						t.Errorf("reading %d: %d items, %d of the first 100", reading, len(inv.Items), known)
 					}
 					if reading < 3 {
 						a.clock.add(10 * time.Minute)
 					}
 				}
-				if r, err := addFilm(t, s); r.Sent || r.Outcome != KeepReused || a.adds.Load() != 0 {
+				if tc.kind == tb && !before { // an add settles there by itself what the account has
+					return
+				}
+				if r, err := addFilm(t, s); r.Sent || (r.Outcome == KeepReused) != before || a.adds.Load() != 0 {
 					t.Errorf("sent %t, %v: %v", r.Sent, r.Outcome, err)
 				}
 			})
 		}
+	}
+}
+
+// A page that is refused, in part or at odds with its count ends the reading,
+// and no page after it counts, as the newest one or at all. What was known
+// stays as it was.
+func TestKeepReadingCountsWholeOrNotAtAll(t *testing.T) {
+	later := func(r *http.Request) bool { return r.URL.Query().Get("offset") != "" }
+	for name, answer := range map[string]func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool{
+		"the first page in part": func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+			return !later(r) && r.URL.Query().Get("limit") != "1" && relist(a, partly{w}, r, func(body string) string { return body })
+		},
+		"a page in part": func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+			return later(r) && relist(a, partly{w}, r, func(body string) string { return body })
+		},
+		"a page shorter than its count": func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+			return later(r) && relist(a, w, r, func(body string) string { return body[:strings.LastIndex(body, ",{")] + "]" })
+		},
+		"a page that is refused": func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+			if later(r) {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+			return later(r)
+		},
+		"an id with another hash on the next page": func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+			return later(r) && relist(a, w, r, func(body string) string { return strings.Replace(body, `"id":"7000"`, `"id":"1003"`, 1) })
+		},
+	} {
+		for _, before := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/read before %t", name, before), func(t *testing.T) {
+				a, s, on := failing(t, config.DebridRealDebrid, many(6500), answer)
+				if before {
+					readInventories(s, t.Context())
+					a.clock.add(keepReadingLife)
+				}
+				k := s.active()[0].keepKnown()
+				last, page, changes := k.last, k.page.at, len(k.changes)
+				on.Store(true)
+				o := s.ObserveKeepAccounts(t.Context(), func(context.Context) (time.Time, error) { return a.clock.now(), nil })[0]
+				if o.Err == nil || k.last != last || !k.page.at.Equal(page) || len(k.changes) != changes || k.whole.failed != 1 {
+					t.Errorf("another snapshot %t, the page of %v, %d changes, %d failures: %v", k.last != last, k.page.at, len(k.changes), k.whole.failed, o.Err)
+				}
+			})
+		}
+	}
+}
+
+type partly struct{ http.ResponseWriter }
+
+func (w partly) Write(b []byte) (int, error) {
+	w.WriteHeader(http.StatusPartialContent)
+	return w.ResponseWriter.Write(b)
+}
+
+// Ether's own limit ends a reading. It replaces what it covers, and what was
+// known beyond it stays, with what happened there since.
+func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
+	large := func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Query().Get("offset") == "" {
+			return false
+		}
+		return relist(a, w, r, func(body string) string {
+			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 6000)+`","status"`)
+		})
+	}
+	hash := func(i int) string { return fmt.Sprintf("%040x", i) }
+	for _, before := range []bool{false, true} {
+		t.Run(fmt.Sprintf("read before %t", before), func(t *testing.T) {
+			rows := many(6000)
+			for i := range rows {
+				rows[i].hash = hash(i + 1)
+			}
+			a, s, on := failing(t, config.DebridRealDebrid, rows, large)
+			k := s.active()[0].keepKnown()
+			if before {
+				readInventories(s, t.Context())
+				a.clock.add(time.Minute)
+				k.forget(ObservedTorrent, rows[5900].id, a.clock.now())
+				k.learn(ObservedItem{ObservedTorrent, "1", hash(9001), ObservedFinished}, a.clock.now())
+				a.with(func() { a.rows = slices.Delete(slices.Clone(a.rows), 50, 51) })
+				a.clock.add(keepReadingLife)
+			}
+			on.Store(true)
+			ctx := WithKeepReadings(t.Context(), func(context.Context) (time.Time, error) { return a.clock.now(), nil }, func(_ context.Context, o Observation) error {
+				if o.At.Equal(a.clock.now()) && len(o.Rows) != 5000 {
+					t.Errorf("%d items are written down as seen", len(o.Rows))
+				}
+				return nil
+			})
+			for reading := range 2 {
+				inv := readInventories(s, ctx)[0]
+				if inv.Err != nil || k.whole.failed != 0 {
+					t.Fatalf("%d failures: %v", k.whole.failed, inv.Err)
+				}
+				for i, there := range map[int]bool{1: true, 51: !before, 4999: true, 5500: before, 5901: false, 6000: before, 9001: before} {
+					if (len(inv.Items[hash(i)]) == 1) != there {
+						t.Errorf("reading %d, torrent %d: %d items, want %t", reading, i, len(inv.Items[hash(i)]), there)
+					}
+				}
+				a.clock.add(keepReadingLife)
+			}
+		})
+	}
+}
+
+// A 204 that counts no torrents is the whole list of an empty account.
+func TestKeepEmptyAccountIsRead(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		fails, another bool // before
+	}{{"a new one", false, false}, {"after a failure", true, false}, {"of another user", false, true}, {"of another user, after a failure", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			var down, empty, other atomic.Bool
+			a, s := breaking(t, config.DebridRealDebrid, many(50), func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+				switch {
+				case r.URL.Path == "/user" && other.Load():
+					fmt.Fprint(w, `{"username":"another","type":"premium"}`)
+				case r.URL.Path == "/torrents" && down.Load():
+					w.WriteHeader(http.StatusBadGateway)
+				case r.URL.Path == "/torrents" && empty.Load():
+					w.Header().Set("X-Total-Count", "0")
+					w.WriteHeader(http.StatusNoContent)
+				default:
+					return false
+				}
+				return true
+			})
+			if tc.another {
+				readInventories(s, t.Context())
+				a.clock.add(keepReadingLife)
+			}
+			if tc.fails {
+				down.Store(true)
+				if inv := readInventories(s, t.Context())[0]; inv.Err == nil {
+					t.Fatal("no failure")
+				}
+				down.Store(false)
+				a.clock.add(keepPauseMin)
+			}
+			other.Store(tc.another)
+			empty.Store(true)
+			inv, k := readInventories(s, t.Context())[0], s.active()[0].keepKnown()
+			if inv.Err != nil || len(inv.Items) != 0 || k.last == nil || k.whole.failed != 0 || k.page.failed != 0 {
+				t.Errorf("%d items, read %t, %d failures: %v", len(inv.Items), k.last != nil, k.whole.failed, inv.Err)
+			}
+		})
+	}
+}
+
+// The memory of the user before ends when another one is met behind the key,
+// also when nothing else is asked then.
+func TestKeepAnotherUserEndsTheMemory(t *testing.T) {
+	for _, kind := range obsListingKinds {
+		t.Run(kind, func(t *testing.T) {
+			var other atomic.Bool
+			var s *Service
+			var a *listedAccount
+			a, s = breaking(t, kind, []findRow{{"88", testHash, "finished"}}, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+				body := obsAccounts[r.URL.Path]
+				if body == "" || !other.Load() {
+					return false
+				}
+				s.active()[0].api.pause(time.Minute) // the list is not asked for
+				fmt.Fprint(w, strings.ReplaceAll(body, "owner", "another"))
+				return true
+			})
+			first := readInventories(s, t.Context())[0]
+			a.clock.add(keepReadingLife)
+			other.Store(true)
+			inv := readInventories(s, t.Context())[0]
+			if first.Fingerprint == "" || inv.Err == nil || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 0 || s.active()[0].keepKnown().last != nil {
+				t.Errorf("the same user %t, %d items: %v", inv.Fingerprint == first.Fingerprint, len(inv.Items), inv.Err)
+			}
+		})
 	}
 }
 
@@ -300,7 +473,7 @@ func TestKeepAnotherUserBehindTheKey(t *testing.T) {
 	k.whole.failed, k.seek.failed = 5, 5
 	a.clock.add(keepReadingLife)
 	inv := readInventories(s, t.Context())[0]
-	if inv.Err == nil || inv.Left || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 5000 || len(inv.Items[testHash]) != 0 {
+	if inv.Err == nil || inv.Left || inv.Fingerprint == first.Fingerprint || len(inv.Items) != 0 {
 		t.Errorf("%d items, left out %t: %v", len(inv.Items), inv.Left, inv.Err)
 	}
 	if k.whole.failed != 1 || k.seek.failed != 0 || len(k.want) != 0 {
@@ -406,9 +579,10 @@ func TestKeepQueueThatIsNoList(t *testing.T) {
 	})
 	a.queue = []findRow{{"9", keepHash(9), ""}}
 	readInventories(s, t.Context())
+	s.active()[0].keepKnown().missed(keepHash(7)) // asks for another reading
 	broken.Store(true)
 	for i := range 4 {
-		a.clock.add(keepReadingLife)
+		a.clock.add(time.Hour)
 		inv := readInventories(s, t.Context())[0]
 		if inv.Err != nil || inv.Left || len(inv.Items[keepHash(9)]) != 1 || len(inv.Items[testHash]) != 1 {
 			t.Errorf("reading %d: left out %t, %+v: %v", i, inv.Left, inv.Items, inv.Err)
@@ -520,8 +694,8 @@ func bigRows(body string) string {
 
 // Until the list of an account was read whole once, a part of it is no reason
 // to add anything: whatever ended the reading, no add leaves for a torrent the
-// account has, and its rows are known. A reading that ended before, however
-// old, says enough.
+// account has, and nothing of the part is known. A reading that ended before,
+// however old, says enough.
 func TestKeepNoAddBeforeAWholeReading(t *testing.T) {
 	page := func(r *http.Request) (offset string, limit int) {
 		limit, _ = strconv.Atoi(r.URL.Query().Get("limit"))
@@ -529,34 +703,34 @@ func TestKeepNoAddBeforeAWholeReading(t *testing.T) {
 	}
 	refuse := func(w http.ResponseWriter) bool { w.WriteHeader(http.StatusBadGateway); return true }
 	for _, tc := range []struct {
-		name        string
-		rows, known int // of them, once the reading broke off
-		answer      func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool
+		name   string
+		rows   int
+		answer func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool
 	}{
-		{"the whole list fails", 1241, 0, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		{"the whole list fails", 1241, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			_, limit := page(r)
 			return limit == rdListPage && refuse(w)
 		}},
-		{"its second page fails", 6000, 5000, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		{"its second page fails", 6000, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			offset, _ := page(r)
 			return offset != "" && refuse(w)
 		}},
-		{"no count", 300, 300, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return a.serve(noCount{w}, r) }},
-		{"a count one too high", 1241, 0, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		{"no count", 300, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return a.serve(noCount{w}, r) }},
+		{"a count one too high", 1241, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			_, limit := page(r)
 			return limit == rdListPage && relist(a, w, r, func(body string) string {
 				w.Header().Set("X-Total-Count", "1242")
 				return body
 			})
 		}},
-		{"the list grows between two pages", 6000, 6000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		{"the list grows between two pages", 6000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			offset, _ := page(r)
 			return offset != "" && relist(a, w, r, func(body string) string {
 				w.Header().Set("X-Total-Count", "6001")
 				return body
 			})
 		}},
-		{"half pages too large", 5000, 0, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return relist(a, w, r, bigRows) }},
+		{"half pages too large", 5000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return relist(a, w, r, bigRows) }},
 	} {
 		for _, always := range []bool{false, true} {
 			for _, before := range []bool{false, true} {
@@ -573,8 +747,8 @@ func TestKeepNoAddBeforeAWholeReading(t *testing.T) {
 						if !always {
 							on.Store(false)
 						}
-						if i == 0 && !before && len(inv.Items) != tc.known {
-							t.Errorf("%d items are known, want %d", len(inv.Items), tc.known)
+						if inv.Err != nil && len(inv.Items) != 0 {
+							t.Errorf("title %d: %d items are known", i, len(inv.Items))
 						}
 						if inv.Err != nil {
 							waited++
@@ -702,7 +876,8 @@ func TestKeepReadingEndsWithEveryJoin(t *testing.T) {
 			}
 			readInventories(s, t.Context())
 			a.readings()
-			a.clock.add(keepReadingLife)
+			s.active()[0].keepKnown().missed(keepHash(7)) // asks for another reading
+			a.clock.add(time.Hour)
 			on.Store(true)
 			for i := range 2 {
 				if inv := readInventories(s, t.Context())[0]; inv.Err != nil || len(inv.Items[last]) != 1 || a.readings() != 1 {
@@ -851,110 +1026,106 @@ func TestKeepAnswerOfAnotherEntry(t *testing.T) {
 	}
 }
 
-// An older read of the newest page never replaces a newer one, nor does its
-// failure count against it.
+// Of two reads of the newest page the one that began later counts, good or bad,
+// whichever is over first. The other changes nothing.
 func TestKeepOlderPageIsNotKept(t *testing.T) {
-	for _, fails := range []bool{false, true} {
-		t.Run(fmt.Sprintf("the older one fails %t", fails), func(t *testing.T) {
-			a, s := newListed(t, config.DebridRealDebrid, many(50)...)
+	for _, older := range []bool{true, false} {
+		for _, newer := range []bool{true, false} {
+			t.Run(fmt.Sprintf("the older one is good %t, the newer one %t", older, newer), func(t *testing.T) {
+				a, s := newListed(t, config.DebridRealDebrid, many(50)...)
+				readInventories(s, t.Context())
+				e := s.active()[0]
+				k := e.keepKnown()
+				before := a.clock.now()
+				a.clock.add(keepPageLife)
+				started, release := make(chan struct{}), make(chan struct{})
+				var first atomic.Bool
+				hold := func() {
+					if first.CompareAndSwap(false, true) {
+						close(started)
+						<-release
+					}
+				}
+				a.hold.Store(&hold)
+				answers := func(good bool, row string) {
+					a.with(func() {
+						a.rows = append([]findRow{{row, keepHash(7), "finished"}}, a.rows...)
+						a.broken = func(_ int, w http.ResponseWriter) bool {
+							if !good {
+								w.WriteHeader(http.StatusBadGateway)
+							}
+							return !good
+						}
+					})
+				}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = s.readKeepPage(t.Context(), e, k)
+				}()
+				<-started
+				a.clock.add(time.Minute)
+				want, failed := a.clock.now(), 0
+				if !newer {
+					want, failed = before, 1
+				}
+				answers(newer, "501")
+				if err := s.readKeepPage(t.Context(), e, k); (err == nil) != newer {
+					t.Fatal(err)
+				}
+				answers(older, "502")
+				close(release)
+				<-done
+				_, noted := k.changes[keepRowKey{ObservedTorrent, "502"}]
+				if !k.page.at.Equal(want) || k.page.failed != failed || noted {
+					t.Errorf("the page of %v, want %v, %d failures, a row of the older one is known %t", k.page.at, want, k.page.failed, noted)
+				}
+			})
+		}
+	}
+}
+
+// Between the writing down of a reading and its use no other takes its place,
+// though the newest page is read meanwhile.
+func TestKeepReadingIsUsedAsItWasNoted(t *testing.T) {
+	for _, kind := range []string{config.DebridRealDebrid, config.DebridOffcloud} {
+		t.Run(kind, func(t *testing.T) {
+			a, s := newListed(t, kind, many(50)...)
 			readInventories(s, t.Context())
-			e := s.active()[0]
-			k := e.keepKnown()
+			k := s.active()[0].keepKnown()
 			a.clock.add(keepPageLife)
-			started, release := make(chan struct{}), make(chan struct{})
-			var first atomic.Bool
+			asked := 0
 			hold := func() {
-				if first.CompareAndSwap(false, true) {
-					close(started)
-					<-release
+				asked++
+				if release, ok := k.reading.try(); ok {
+					release()
+					t.Error("another reading could begin")
 				}
 			}
 			a.hold.Store(&hold)
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_ = s.readKeepPage(t.Context(), e, k)
-			}()
-			<-started
-			a.clock.add(time.Minute)
-			newer := a.clock.now()
-			if err := s.readKeepPage(t.Context(), e, k); err != nil {
-				t.Fatal(err)
-			}
-			if fails {
-				a.with(func() {
-					a.broken = func(_ int, w http.ResponseWriter) bool { w.WriteHeader(http.StatusBadGateway); return true }
-				})
-			}
-			close(release)
-			<-done
-			if !k.page.at.Equal(newer) || k.page.failed != 0 {
-				t.Errorf("the page of %v before, %d failures", newer.Sub(k.page.at), k.page.failed)
+			if inv := readInventories(s, t.Context())[0]; inv.Err != nil || asked != 1 {
+				t.Errorf("%d requests: %v", asked, inv.Err)
 			}
 		})
 	}
 }
 
-// A reading that broke off is written down before its rows are used, by the
-// next caller if the first could not.
-func TestKeepBrokenReadingIsNotedBeforeItsUse(t *testing.T) {
-	a, s := newListed(t, config.DebridRealDebrid, many(6000)...)
-	down := errors.New("the database is away")
-	noted := 0
-	ctx := WithKeepReadings(t.Context(), func(context.Context) (time.Time, error) { return a.clock.now(), nil }, func(_ context.Context, o Observation) error {
-		if down == nil {
-			noted++
-		}
-		return down
-	})
-	a.broken = refusePage(2)
-	for i := range 3 {
-		inv := readInventories(s, ctx)[0]
-		if i < 2 && (!errors.Is(inv.Err, down) || len(inv.Items) != 0) || i == 2 && (errors.Is(inv.Err, down) || len(inv.Items) != 5000 || noted != 1) {
-			t.Errorf("caller %d: %d items, noted %d times: %v", i, len(inv.Items), noted, inv.Err)
-		}
-		if i == 1 {
-			down = nil
-		}
-	}
-	if a.readings() != 1 {
-		t.Error("read again for it")
-	}
-}
-
-type deadlines struct {
-	http.RoundTripper
-	left map[string]time.Duration // by path
-}
-
-func (d deadlines) RoundTrip(r *http.Request) (*http.Response, error) {
-	if at, ok := r.Context().Deadline(); ok {
-		d.left[r.URL.Path] = time.Until(at)
-	}
-	return d.RoundTripper.RoundTrip(r)
-}
-
 // The newest page has the time of a reading when an add reads it too, however
 // long the add itself has.
 func TestKeepPageOfAnAddHasItsTime(t *testing.T) {
-	a, s := newListed(t, config.DebridRealDebrid, many(50)...)
-	keepAll(s)
-	readInventories(s, t.Context())
-	a.clock.add(keepPageLife)
-	p := s.active()[0].p.(*realDebrid)
-	client := *p.opts.HTTPClient
-	seen := deadlines{cmp.Or[http.RoundTripper](client.Transport, http.DefaultTransport), map[string]time.Duration{}}
-	client.Timeout, client.Transport = 0, seen // its own end is that of one request, without the wait before it
-	p.opts.HTTPClient = &client
-	ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
-	defer cancel()
-	a.hash.Store(keepHash(9))
-	film := keepFilm()
-	film.InfoHash = keepHash(9)
-	if r, err := s.AcquireForKeep(ctx, "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: film, Download: true})); !r.Sent {
-		t.Fatalf("%v: %v", r.Outcome, err)
-	}
-	if left, ok := seen.left["/torrents"]; !ok || left > keepReadTimeout {
-		t.Errorf("the page has %v (seen %t)", left, ok)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		p := readAccountFixture("offcloud", time.Now, func(r *http.Request) (*http.Response, error) {
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})
+		s, e := &Service{now: time.Now}, newEntry(config.DebridProvider{ID: "account", Kind: config.DebridOffcloud, APIKey: testKey}, 1)
+		e.p = p
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		began := time.Now()
+		_, err := s.keepLook(ctx, e, &keepKnown{}, testHash, "")
+		if took := time.Since(began); err == nil || took != keepReadTimeout || ctx.Err() != nil {
+			t.Errorf("the page had %v: %v", took, err)
+		}
+	})
 }

@@ -230,6 +230,78 @@ func TestReleaseWaitsForTheUnreadableAccount(t *testing.T) {
 	}
 }
 
+// An account whose list was read whole and has failed since still serves what it
+// had then: the title is bound to its copy, which is asked for by its id. On
+// Offcloud only the list names an item's torrent, so there the title waits.
+func TestCopyIsFoundWhileTheListFails(t *testing.T) {
+	for _, kind := range measuredKinds {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, picked %t", kind, picked), func(t *testing.T) {
+				s, j := execution(t)
+				rows := rankedRows(1)
+				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rows, nil }
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rows[0]).encode()
+					j = must(s.Store.UpdateJob(t.Context(), j))
+				}
+				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}}}
+				const halfHours = 11
+				now, down, adds := executionTime.Add(-halfHours*30*time.Minute), false, 0
+				svc := accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", &adds), func(r *http.Request) (int, string, bool) {
+					asked := a.lists
+					code, body, ok := a.answer(r)
+					if down && a.lists != asked {
+						return 502, `{"error":"x"}`, true
+					}
+					return code, body, ok
+				}, kind)
+				s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
+				s.Inventories(leading(t, s))[0].Refresh(leading(t, s))
+				if down = true; a.lists == 0 {
+					t.Fatal("the list was not read")
+				}
+				for range halfHours { // the scheduled reading comes round
+					now = now.Add(30 * time.Minute)
+					svc.ObserveKeepAccounts(t.Context(), s.Store.DatabaseTime)
+				}
+				r := s.NewPass().Run(leading(t, s), j)
+				want := runner.Matched
+				if kind == config.DebridOffcloud {
+					want = runner.AccountUnreadable
+				}
+				if r.Verdict != want || adds != 0 {
+					t.Errorf("%v, %d adds: %v", r.Verdict, adds, r.Err)
+				}
+				if r.Release != nil {
+					r.Release()
+				}
+			})
+		}
+	}
+}
+
+// An account that asks Ether to slow down cannot be read, and the title says
+// both that and when it is tried again. A wait for a slot of Ether's own is no
+// such account.
+func TestThrottledAccountIsUnreadable(t *testing.T) {
+	for _, kind := range measuredKinds {
+		t.Run(kind, func(t *testing.T) {
+			s, j := execution(t)
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
+			s.Download = func() bool { return true }
+			now, adds := executionTime, 0
+			svc := accounts(t, s, &now, scriptedProvider(t, s, j, kind, "", &adds), func(*http.Request) (int, string, bool) {
+				return 429, `{"error":"x"}`, true
+			}, kind)
+			s.Inventories, s.Add = svc.KeepInventories, svc.AcquireForKeep
+			r := s.NewPass().Run(leading(t, s), j)
+			if until := core.SourceRetryAt(r.Err); r.Verdict != runner.AccountUnreadable || !until.After(now) || adds != 0 {
+				t.Errorf("%v until %v, %d adds: %v", r.Verdict, until, adds, r.Err)
+			}
+		})
+	}
+}
+
 var measuredKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud}
 
 // The copy a title is bound to is in Keep's own record. After a restart it is

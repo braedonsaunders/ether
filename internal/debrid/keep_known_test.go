@@ -129,7 +129,7 @@ func TestKeepReadingKeepsWhatIsNewer(t *testing.T) {
 	k.learn(item("1", 1), began.Add(-time.Second))
 	k.learn(item("2", 2), began.Add(-time.Second))
 	k.learn(item("3", 3), began.Add(time.Second))
-	k.took(nil, Observation{At: began, Coverage: CoverageComplete, reach: keepReach{newest: true}, Rows: []ObservedItem{item("2", 2)}}, began, began)
+	k.took(nil, Observation{At: began, Coverage: CoverageComplete, reach: keepReach{ended: true}, Rows: []ObservedItem{item("2", 2)}}, began, began)
 	for hash, want := range map[int]string{1: "", 2: "2", 3: "3"} {
 		if found, err := k.find(&realDebrid{}, keepHash(hash), ""); found.id != want || err != nil {
 			t.Errorf("hash %d: %q, want %q: %v", hash, found.id, want, err)

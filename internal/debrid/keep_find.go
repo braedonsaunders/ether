@@ -88,7 +88,7 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 		s.found.id = held.live
 		return s.result(err)
 	case *torBox:
-		rows, _, _, err := p.keepTorrents(ctx)
+		rows, _, err := p.keepTorrents(ctx)
 		for _, r := range rows {
 			s.row(keepTBID(r.Row.ID), r.Row.Hash, r.State)
 		}

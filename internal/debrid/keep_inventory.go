@@ -157,10 +157,13 @@ type keepRowKey struct {
 func (o *Observation) list(ctx context.Context, p Provider) error {
 	form := keepForm{p: p}
 	err := o.walk(ctx, p, &form)
-	o.reach.rows, o.reach.ended = form.rows, o.reach.ended && !form.torn
-	if _, rd := p.(*realDebrid); !rd { // it cuts answers itself, and grades page by page
-		o.reach.ended = o.reach.ended && keepWholeOf(ctx).complete()
+	rest, torn := form.done()
+	if o.reach.page == nil {
+		o.reach.page = rest
 	}
+	// Real-Debrid's reader cuts answers itself, and walk judges each page.
+	_, rd := p.(*realDebrid)
+	o.reach.ended = o.reach.ended && torn == nil && (rd || keepWholeOf(ctx).complete())
 	o.Rows = slices.DeleteFunc(o.Rows, func(r ObservedItem) bool { return r.Kind == 0 })
 	return err
 }
@@ -199,6 +202,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 	var partial error
 	_, isOffcloud := p.(*offcloud)
 	add := func(kind ItemKind, hash, id string, state ObservedState) {
+		form.add(kind, id, hash, state)
 		it, ok := keepRowOf(p, kind, id, hash, state)
 		switch {
 		case !ok:
@@ -215,6 +219,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			// The row bound counts distinct ids: an id already read never
 			// meets it.
 			partial = ErrListIncomplete
+			o.reach.limits(kind)
 			return
 		}
 		if i > 0 {
@@ -238,35 +243,26 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		o.Rows = append(o.Rows, it)
 		seen[key] = len(o.Rows)
 	}
-	get, whole := apiRequest{method: http.MethodGet, strict: true}, keepWholeOf(ctx)
-	// newest ends the newest page. One out of form makes no snapshot. Its rows
-	// stay in the observation, which shows what is there and never what is not.
-	newest := func(whole bool) {
-		rows, err := form.done(whole)
-		o.reach.page, o.reach.newest = rows, err == nil
-	}
+	get := apiRequest{method: http.MethodGet, strict: true}
 	switch p := p.(type) {
 	case *realDebrid:
-		pages := keepRDPages{read: p.keepListRows}
-		rows, _, err := p.listPages(ctx, true, rdKeepBounds, pages.next)
-		for i, page := range pages.pages {
-			if i == 0 { // the newest page, as an add reads it
-				first := keepForm{p: p}
-				for _, r := range page[:min(len(page), keepPageRows)] {
-					first.add(ObservedTorrent, r.ID, r.Hash, classifyKeepRow(r))
-				}
-				newest, err := first.done(true)
-				o.reach.page, o.reach.newest = newest, err == nil
+		part := false
+		rows, _, err := p.listPages(ctx, true, rdKeepBounds, func(ctx context.Context, r apiRequest) ([]rdListItem, error) {
+			ctx, whole := withKeepWhole(ctx)
+			page, err := p.keepListRows(ctx, r)
+			part = part || err == nil && !whole.complete() // not one that is read again in smaller pages
+			return page, err
+		})
+		for i, r := range rows {
+			if i == keepPageRows { // the newest page, as an add reads it
+				o.reach.page, _ = form.done()
 			}
-			for _, r := range page {
-				form.add(ObservedTorrent, r.ID, r.Hash, classifyKeepRow(r))
-			}
-			_, _ = form.done(true)
+			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
 		}
 		// Ether's own limit ends a reading too, once a page was read.
-		o.reach.ended = !pages.torn && (err == nil || IsListBudgetStop(err) && len(rows) > 0)
-		for _, r := range rows {
-			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
+		o.reach.ended = !part && (err == nil || IsListBudgetStop(err) && len(rows) > 0)
+		if err != nil && o.reach.ended {
+			o.reach.limits(ObservedTorrent)
 		}
 		if IsListBudgetStop(err) && (partial != nil || len(rows) == 0) {
 			// A skipped row, or no validated page: not a clean newest-first prefix.
@@ -287,11 +283,9 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			if !reKeepNumericID.MatchString(id) {
 				id = "" // not an exact id: the row cannot be identified
 			}
-			form.add(ObservedTorrent, id, r.Row.Hash, r.State)
 			add(ObservedTorrent, r.Row.Hash, id, r.State)
 		}
 		o.reach.ended = rows != nil && !one
-		newest(o.reach.ended && whole.complete())
 		if err != nil || one {
 			return ErrListIncomplete
 		}
@@ -310,33 +304,22 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
-		list = list && whole.complete()
-		rows, sound, ended, err := p.keepTorrents(ctx)
-		for i, r := range rows {
-			if i == keepTBPage {
-				newest(sound >= 0)
-			}
-			if i < sound {
-				form.add(ObservedTorrent, keepTBID(r.Row.ID), r.Row.Hash, r.State)
-			}
+		rows, ended, err := p.keepTorrents(ctx)
+		for _, r := range rows {
 			add(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
 		}
-		if len(rows) <= keepTBPage {
-			newest(sound >= 0)
-		} else {
-			_, _ = form.done(true)
-		}
 		o.reach.ended = ended && list // what is no list says nothing of the entries
+		if len(queued) >= keepQueueLimit {
+			o.reach.limits(ObservedQueue)
+		}
 		listed := partial
 		partial = queueErr
 		for _, q := range queued {
 			if !keepQueuedTorrent(&q.Row) {
 				continue
 			}
-			form.add(ObservedQueue, keepTBID(q.Row.ID), q.Row.Hash, q.State)
 			add(ObservedQueue, q.Row.Hash, keepTBID(q.Row.ID), q.State)
 		}
-		_, _ = form.done(list)
 		o.QueueRead = partial == nil
 		if partial == nil {
 			partial = listed
@@ -356,19 +339,19 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 		}
 		rows, err := keepListedRows(data, keepDLNamed)
 		for _, r := range rows {
-			form.add(ObservedTorrent, r.Row.ID, r.Row.HashString, r.State)
 			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State)
 		}
 		o.reach.ended = rows != nil
-		newest(o.reach.ended && whole.complete())
-		if err != nil || len(rows) >= 100 {
+		if len(rows) >= 100 {
+			o.reach.limits(ObservedTorrent)
+			return ErrListIncomplete
+		}
+		if err != nil {
 			return ErrListIncomplete
 		}
 	case *offcloud:
 		rows, err := p.keepHistory(ctx, get)
-		form.cloud(rows)
 		o.reach.ended = rows != nil
-		newest(o.reach.ended && whole.complete())
 		for _, r := range rows {
 			hash, skip := keepCloudHash(r.Row.OriginalLink)
 			if skip {
@@ -401,33 +384,28 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			kept := true
 			for _, l := range rows {
 				r := l.Row
-				form.add(ObservedTorrent, r.ID, r.InfoHash, l.State)
 				add(ObservedTorrent, r.InfoHash, r.ID, l.State)
 				if page > 0 && (r.CreatedAt.IsZero() || r.CreatedAt.After(before) || r.ID == get.query.Get("before_id")) {
 					kept = false
 				}
 			}
-			if page == 0 {
-				newest(whole.complete())
-			} else {
-				_, _ = form.done(kept && whole.complete())
-			}
 			if !kept {
 				return errKeepListChanged
 			}
-			o.reach.ended = len(rows) < 50 || page == 15
 			if len(rows) < 50 {
+				o.reach.ended = true
 				return partial
 			}
 			last := rows[len(rows)-1].Row
 			if last.CreatedAt.IsZero() || last.ID == "" { // no page can follow a row it cannot read
-				o.reach.ended = false
 				return ErrListIncomplete
 			}
 			before = last.CreatedAt
 			get.query.Set("before", last.CreatedAt.Format(time.RFC3339Nano))
 			get.query.Set("before_id", last.ID)
 		}
+		o.reach.ended = true
+		o.reach.limits(ObservedTorrent)
 		return ErrListIncomplete
 	default:
 		return ErrUnsupported

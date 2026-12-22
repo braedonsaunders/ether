@@ -12,14 +12,14 @@ import (
 )
 
 // keepReadsPage reports that an add there needs the newest page, which is read
-// for it. Of any other account the page is that of the last whole reading.
+// for it. No other account needs it.
 func keepReadsPage(p Provider) bool { return keepFinds(p) && !keepListsAtAdd(p) }
 
 // paged says why the account cannot be used, or that its newest page is due.
 func (k *keepKnown) paged(p Provider, now time.Time) (due bool, err error) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if t := k.unread(p, now); t.err != nil && (t.rests(now) || t != &k.page.keepTry || !keepReadsPage(p)) {
+	if t := k.unread(p, now); t.err != nil && (t.rests(now) || t != &k.page.keepTry) {
 		return false, t.err
 	}
 	return keepReadsPage(p) && !now.Before(k.page.at.Add(keepPageLife)), nil
@@ -80,16 +80,13 @@ func (s *Service) readKeepPage(ctx context.Context, e *entry, k *keepKnown) erro
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	switch {
-	case err == nil:
-		k.showed(rows, now)
-		for _, r := range rows {
-			k.note(r, now)
-		}
-	case !keepHeldBack(caller, whole, err) && !k.page.at.After(now):
-		k.page.fails(err, s.now(), keepPauseMin, keepPauseMax)
+	if err != nil && keepHeldBack(caller, whole, err) || !k.showed(rows, err, now, s.now()) || err != nil {
+		return err
 	}
-	return err
+	for _, r := range rows {
+		k.note(r, now)
+	}
+	return nil
 }
 
 // keepRowOf reads one row of an account's list, for all that read it. ok is
@@ -111,21 +108,19 @@ func keepRowOf(p Provider, kind ItemKind, id, hash string, state ObservedState) 
 	return ObservedItem{kind, id, hash, state}, true
 }
 
-// keepForm judges the pages of an account's list one after another, for a
-// reading of the whole list and for an add alike. A page in the provider's own
-// form names no id with two hashes, on it or together with the pages before,
-// and of the rows so far, if there are any, one at least can be read. A page
-// out of form leaves nothing, and nor does one after it.
+// keepForm judges the rows of an account's list, for a reading of the whole
+// list and for an add alike. A list in the provider's own form names no id with
+// two hashes, and of its rows, if there are any, one at least can be read. One
+// out of form leaves nothing.
 type keepForm struct {
 	p         Provider
 	hashes    map[keepRowKey]string // by item, so an item twice is one row
 	read, odd int                   // rows, and those that cannot be read
-	page      []ObservedItem        // the one being read
-	rows      []ObservedItem        // of the pages in form
-	torn      bool                  // a page was out of form
+	page      []ObservedItem        // the rows since the last done
+	torn      bool
 }
 
-// add reads a row of the page. One that names its torrent and no usable id
+// add reads a row. One that names its torrent and no usable id
 // holds that torrent back where an add reads the page: nobody can ask for it.
 func (f *keepForm) add(kind ItemKind, id, hash string, state ObservedState) {
 	it, ok := keepRowOf(f.p, kind, id, hash, state)
@@ -147,14 +142,13 @@ func (f *keepForm) add(kind ItemKind, id, hash string, state ObservedState) {
 	}
 }
 
-// done ends the page. whole: its answer was a whole list.
-func (f *keepForm) done(whole bool) ([]ObservedItem, error) {
+// done ends a page.
+func (f *keepForm) done() ([]ObservedItem, error) {
 	page := f.page
 	f.page = nil
-	if f.torn = f.torn || !whole || f.read > 0 && f.odd == f.read; f.torn {
+	if f.torn = f.torn || f.read > 0 && f.odd == f.read; f.torn {
 		return nil, ErrListIncomplete
 	}
-	f.rows = append(f.rows, page...)
 	return page, nil
 }
 
@@ -177,9 +171,13 @@ func keepNewest(ctx context.Context, p Provider) ([]ObservedItem, error) {
 		if page == nil {
 			return nil, err
 		}
-		form.cloud(page)
+		for _, r := range page {
+			if hash, skip := keepCloudHash(r.Row.OriginalLink); !skip {
+				form.add(ObservedTorrent, r.Row.RequestID, hash, r.State)
+			}
+		}
 	}
-	return form.done(true)
+	return form.done()
 }
 
 // keepPageRows is how many rows of a list count as its newest page.
@@ -193,35 +191,6 @@ func (p *offcloud) keepHistory(ctx context.Context, get apiRequest) ([]keepListe
 		return nil, err
 	}
 	return keepListedRows(data, func(r *keepCloudRow) bool { return r.OriginalLink != "" })
-}
-
-func (f *keepForm) cloud(page []keepListed[keepCloudRow]) {
-	for _, r := range page {
-		if hash, skip := keepCloudHash(r.Row.OriginalLink); !skip {
-			f.add(ObservedTorrent, r.Row.RequestID, hash, r.State)
-		}
-	}
-}
-
-// keepRDPages reads the pages of a Real-Debrid walk and keeps them.
-type keepRDPages struct {
-	read  rdListRead
-	pages [][]rdListItem
-	torn  bool // an answer in part, or none at all
-}
-
-func (w *keepRDPages) next(ctx context.Context, r apiRequest) ([]rdListItem, error) {
-	ctx, whole := withKeepWhole(ctx)
-	page, err := w.read(ctx, r)
-	switch {
-	case err != nil:
-		w.torn = w.torn || !errors.Is(err, errRDListBudget) // a smaller page may follow that one
-	case !whole.complete():
-		w.torn = true
-	case r.query.Get("limit") != "1": // that is a check of the head
-		w.pages = append(w.pages, page)
-	}
-	return page, err
 }
 
 // keepRDForm reports that the rows of a page of Real-Debrid's list, the answer

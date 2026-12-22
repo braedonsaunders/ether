@@ -106,14 +106,20 @@ type Observation struct {
 }
 
 // keepReach is how far a walk of the list got, told by the code that reads the
-// pages. A page is read in its proper form when its answer is whole and a list,
-// and its count and its rows do not contradict each other (keepForm). It ended
-// only when each page was joined to the one before.
+// pages. It ended only when every answer was a whole one and a list, its count
+// and its rows did not contradict each other (keepForm), and each page was
+// joined to the one before.
 type keepReach struct {
-	page   []ObservedItem // the rows of the newest page
-	rows   []ObservedItem // of every page
-	newest bool           // it was read in its proper form
-	ended  bool           // so was every page, to the list's end or to Ether's own limit
+	page  []ObservedItem    // the rows of the newest page
+	ended bool              // at the list's end or at Ether's own limit
+	limit map[ItemKind]bool // of these kinds the list goes on after that
+}
+
+func (r *keepReach) limits(kind ItemKind) {
+	if r.limit == nil {
+		r.limit = map[ItemKind]bool{}
+	}
+	r.limit[kind] = true
 }
 
 // Identified reports whether the current entry resolved its account,
@@ -286,7 +292,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 			started = true
 			err = o.list(ctx, e.p)
 			scrubProviderError(ctx, &err, cfg.APIKey)
-			if slices.ContainsFunc(slices.Concat(o.Rows, o.reach.rows, o.reach.page), func(row ObservedItem) bool {
+			if slices.ContainsFunc(slices.Concat(o.Rows, o.reach.page), func(row ObservedItem) bool {
 				return providerCredentialEcho(cfg.APIKey, row.ID) || providerCredentialEcho(cfg.APIKey, row.Hash)
 			}) {
 				o.Rows, o.reach = nil, keepReach{}
@@ -476,8 +482,8 @@ func keepADHeld(data json.RawMessage) (ms []adListed, unread bool, err error) {
 // or an item's files carries one (withKeepWhole).
 type keepWhole struct {
 	// part: an answer was cut, was not JSON (no body is not), or was a
-	// success other than 200. A 204 whose headers state an empty list is not
-	// graded: each provider says itself when its 204 is a whole answer
+	// success other than 200. A 204 whose headers state an empty list is a
+	// whole answer: each provider says itself when its 204 is one
 	// (apiRequest.statesEmpty).
 	part atomic.Bool
 	// failed: a request got no answer, or the provider's server failed.
@@ -514,8 +520,8 @@ func (w *keepWhole) ask() {
 	}
 }
 
-func (w *keepWhole) grade(status int, body []byte, cut bool) {
-	part := cut || !json.Valid(body) || status/100 == 2 && status != http.StatusOK
+func (w *keepWhole) grade(status int, body []byte, cut, stated bool) {
+	part := !stated && (cut || !json.Valid(body) || status/100 == 2 && status != http.StatusOK)
 	for ; w != nil; w = w.outer {
 		w.asked.Store(true)
 		if part {

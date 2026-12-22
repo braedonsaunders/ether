@@ -656,8 +656,9 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 				return decision{result: runner.Result{Attempts: attempts, Err: errors.Join(searchErr, issue, err)}}
 			}
 			issue = errors.Join(issue, err)
-			// An incomplete account list still permits positive evidence. An
-			// unread detail could itself be the higher ranked match.
+			// What was known of an account that cannot be read now still
+			// counts: its items are read by their ids. An unread detail could
+			// itself be the higher ranked match.
 			if budget.detailFailed {
 				break
 			}
@@ -673,7 +674,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	result := runner.Result{Attempts: attempts}
 	if issue != nil || searchErr != nil {
 		result.Err = errors.Join(issue, searchErr)
-		if issue != nil && !errors.Is(result.Err, core.ErrWaitingForSlot) && core.SourceRetryAt(result.Err).IsZero() {
+		if issue != nil && !errors.Is(result.Err, core.ErrWaitingForSlot) {
 			result.Verdict = runner.AccountUnreadable
 		}
 		if shareWait && issue == nil {

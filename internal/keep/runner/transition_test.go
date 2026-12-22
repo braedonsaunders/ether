@@ -179,9 +179,10 @@ func TestDelays(t *testing.T) {
 		{Result{Verdict: Unreleased}, 7 * 24 * time.Hour},
 		{Result{Verdict: Unreleased, ReleaseDate: now.Add(7 * 24 * time.Hour)}, 24 * time.Hour},
 		{Result{Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
+		{Result{Verdict: AccountUnreadable, Err: &core.SourceCooldownError{Until: now.Add(4 * time.Hour)}}, 4 * time.Hour},
 	} {
 		got := resolve(keep.Job{}, event{now: now, result: tc.r})
-		if got.WaitUntil.Sub(now) != tc.want {
+		if got.WaitUntil.Sub(now) != tc.want || (got.Reason == keep.ReasonAccountUnreadable) != (tc.r.Verdict == AccountUnreadable) {
 			t.Fatal(got)
 		}
 	}
