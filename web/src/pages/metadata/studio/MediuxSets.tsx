@@ -1038,7 +1038,7 @@ function SetDetail({
       {app?.feedAvailable ? (
         <div className="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-2 text-sm">
           <label htmlFor={`${headingId}-feed`} className="cursor-pointer">
-            {t("Apply updates from MediUX’s daily feed")}
+            {t("Keep this set up to date")}
           </label>
           <Switch
             id={`${headingId}-feed`}

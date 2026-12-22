@@ -35,6 +35,7 @@ type MediUXLibrarySample struct {
 type MediUXLibraryJob struct {
 	ID               string                `json:"id"`
 	Options          MediUXLibraryOptions  `json:"options"`
+	FeedUpdates      bool                  `json:"feedUpdates,omitempty"`
 	Library          string                `json:"library"`
 	Phase            string                `json:"phase"`
 	Scanned          int                   `json:"scanned"`
@@ -339,47 +340,47 @@ func (a Source) MediUXLibraryProtected(ctx context.Context, key core.RatingKey) 
 	return protected, err
 }
 
-func (a Source) checkMediUXLibraryApply(ctx context.Context, tx *sql.Tx, owner int64, p MediUXPreview) error {
+func (a Source) checkMediUXLibraryApply(ctx context.Context, tx *sql.Tx, owner int64, p MediUXPreview) (bool, error) {
 	// No-op UPDATE holds the PostgreSQL row lock until artwork commits.
 	// SQLite already holds the writer slot through the owner artwork gate.
 	result, err := tx.ExecContext(ctx, `UPDATE artwork_mediux_application SET next_sync=next_sync
 		WHERE id=? AND owner=? AND target=-1`, p.LibraryBatch, owner)
 	if err != nil {
-		return err
+		return false, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if n != 1 {
-		return core.ErrNotFound
+		return false, core.ErrNotFound
 	}
 	batch, err := readMediUXLibrary(ctx, tx, owner, p.LibraryBatch)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if batch.Phase != "applying" && batch.Phase != "adding" {
-		return ErrMediUXChanged
+		return false, ErrMediUXChanged
 	}
 	var protected bool
 	key := ownerStorageKey(p.Target)
 	if err := tx.QueryRowContext(ctx, mediuxLibraryProtectedSQL, key, key).Scan(&protected); err != nil {
-		return err
+		return false, err
 	}
 	if protected {
-		return ErrMediUXChanged
+		return false, ErrMediUXChanged
 	}
 	for _, kind := range []string{"poster", "backdrop", "logo"} {
 		if ownerFileStamp(a.ownerPath(key, kind)) != "" {
-			return ErrMediUXChanged
+			return false, ErrMediUXChanged
 		}
 	}
 	for _, asset := range p.Assets {
 		if ownerFileStamp(a.ownerPath(asset.Key, mediuxSlot(asset.Source.Kind))) != "" {
-			return ErrMediUXChanged
+			return false, ErrMediUXChanged
 		}
 	}
-	return nil
+	return batch.FeedUpdates, nil
 }
 
 func (a Source) MediUXLibraryHasOwnerFile(ctx context.Context, key core.RatingKey, kinds ...string) bool {

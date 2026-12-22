@@ -110,12 +110,17 @@ func (app MediUXApplication) SyncAvailable() bool {
 }
 
 func (app MediUXApplication) FeedAvailable() bool {
-	if !app.SyncAvailable() || app.Set.YAML {
+	return !app.Reverted && supportsMediUXFeed(app.Set) &&
+		slices.ContainsFunc(app.Assets, func(asset MediUXAppliedAsset) bool { return asset.Status == "applied" })
+}
+
+func supportsMediUXFeed(set mediux.Ref) bool {
+	if set.ID <= 0 || set.YAML {
 		return false
 	}
-	switch app.Set.Kind {
+	switch set.Kind {
 	case mediux.Movie, mediux.Show, mediux.Collection:
-		return slices.ContainsFunc(app.Assets, func(asset MediUXAppliedAsset) bool { return asset.Status == "applied" })
+		return true
 	default:
 		return false
 	}
@@ -288,12 +293,16 @@ func (a Source) ApplyMediUX(ctx context.Context, owner int64, p MediUXPreview, i
 	} else if !errors.Is(err, core.ErrNotFound) {
 		return MediUXApplication{}, nil, err
 	}
+	var feedUpdates bool
 	if p.LibraryBatch != "" {
-		if err := a.checkMediUXLibraryApply(ctx, tx, owner, p); err != nil {
+		feedUpdates, err = a.checkMediUXLibraryApply(ctx, tx, owner, p)
+		if err != nil {
 			return MediUXApplication{}, nil, err
 		}
 	}
-	app := MediUXApplication{ID: p.ID, LibraryBatch: p.LibraryBatch, Target: ownerStorageKey(p.Target), Set: p.Set.Ref, Header: p.Set.Header, AppliedAt: a.now(), AutoSync: autoSync, SkipTitleOverlays: skip}
+	app := MediUXApplication{ID: p.ID, LibraryBatch: p.LibraryBatch, Target: ownerStorageKey(p.Target), Set: p.Set.Ref,
+		Header: p.Set.Header, AppliedAt: a.now(), AutoSync: autoSync, SkipTitleOverlays: skip,
+		FeedUpdates: feedUpdates && supportsMediUXFeed(p.Set.Ref)}
 	selected := make(map[MediUXSlot]bool, len(images))
 	for _, img := range images {
 		selected[MediUXSlot{img.Asset.Key, img.Asset.Source.Kind}] = true
@@ -373,7 +382,7 @@ func (a Source) priorMediUXImage(ctx context.Context, tx *sql.Tx, key core.Ratin
 }
 
 func (app MediUXApplication) nextSync(now time.Time, delay time.Duration) int64 {
-	if app.FeedUpdates && app.SyncAvailable() {
+	if app.FeedUpdates && !app.Reverted && supportsMediUXFeed(app.Set) {
 		return mediuxFeedOptIn
 	}
 	if app.AutoSync && app.SyncAvailable() {
@@ -801,7 +810,7 @@ func (a Source) MediUXFeedTargets(ctx context.Context, owner int64) (map[mediux.
 				rows.Close()
 				return nil, err
 			}
-			if app.FeedUpdates && app.SyncAvailable() && !app.Set.YAML {
+			if app.FeedUpdates && !app.Reverted && supportsMediUXFeed(app.Set) {
 				out[app.Set] = append(out[app.Set], after)
 			}
 		}

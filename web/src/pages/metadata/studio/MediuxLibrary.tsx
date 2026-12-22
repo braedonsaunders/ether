@@ -7,7 +7,7 @@ import {
   Spinner,
   confirmDialog,
 } from "@braedonsaunders/appkit-ui";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import { Drawer } from "../../../components/Drawer";
 import { ErrorPanel } from "../../../components/feedback";
 import { t } from "../../../i18n";
@@ -43,6 +43,7 @@ type LibraryJob = {
   id: string;
   options: { libraryId: number; type: Scope["type"] };
   phase: Phase;
+  feedUpdates?: boolean;
   scanned: number;
   withSets: number;
   eligible: number;
@@ -96,6 +97,7 @@ function MediuxLibrary({
   restoreFocus: () => void;
 }) {
   const { locale } = useLocale();
+  const updateHintId = useId();
   const [open, setOpen] = useState(true);
   const [state, setState] = useState<LibraryList>();
   const [languageCodes, setLanguageCodes] = useState<string[]>([]);
@@ -106,6 +108,7 @@ function MediuxLibrary({
   const [slots, setSlots] = useState<Slot[]>([...allSlots]);
   const [ignored, setIgnored] = useState("");
   const [excluded, setExcluded] = useState<string[]>([]);
+  const [feedOptIn, setFeedOptIn] = useState<string>();
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<unknown>();
   const [reload, setReload] = useState(0);
@@ -165,12 +168,17 @@ function MediuxLibrary({
   const job =
     scopeJobs.find((entry) => entry.started && entry.phase !== "reverted") ?? scopeJobs[0];
   const review = job?.phase === "ready" && job.id !== ignored;
+  const feedUpdates = Boolean(job && feedOptIn === job.id);
   const showForm =
     enabled &&
     (!job ||
       job.id === ignored ||
       ((job.phase === "stopped" || job.phase === "failed") && !job.started));
   const canRestore = job?.started && ["active", "stopped", "failed"].includes(job.phase);
+  const canStop =
+    job &&
+    (["previewing", "applying", "adding"].includes(job.phase) ||
+      (job.phase === "active" && job.feedUpdates));
   const moviesOnly =
     scope === "movie" ||
     state?.libraries.some((lib) => String(lib.id) === scope && lib.type === "movie");
@@ -221,7 +229,7 @@ function MediuxLibrary({
           method: "POST",
           body: JSON.stringify(
             action
-              ? { action, excluded }
+              ? { action, excluded, ...(action === "apply" ? { feedUpdates } : {}) }
               : {
                   libraryId: Number(scope) || 0,
                   type: scope === "movie" || scope === "show" ? scope : "",
@@ -291,7 +299,7 @@ function MediuxLibrary({
               {t("Put back the old artwork")}
             </Button>
           ) : null}
-          {job && ["previewing", "applying", "active", "adding"].includes(job.phase) ? (
+          {canStop ? (
             <Button variant="outline" disabled={pending} onClick={() => void submit("stop")}>
               {t("Stop")}
             </Button>
@@ -428,6 +436,22 @@ function MediuxLibrary({
                 count: job.scanned - job.withSets,
               })}
             </p>
+            <div>
+              <label className="flex cursor-pointer items-center gap-2 text-sm">
+                <Checkbox
+                  aria-describedby={updateHintId}
+                  checked={feedUpdates}
+                  disabled={pending}
+                  onChange={(event) =>
+                    setFeedOptIn(event.currentTarget.checked ? job.id : undefined)
+                  }
+                />
+                {t("Keep this library up to date")}
+              </label>
+              <p className="ml-6 mt-1 text-xs text-fg-muted" id={updateHintId}>
+                {t("New titles get artwork too, and sets you use are updated.")}
+              </p>
+            </div>
             <MediuxThumbnailScope>
               <ul className="grid grid-cols-2 gap-3 sm:grid-cols-3">
                 {job.samples.map((sample) => {
@@ -494,7 +518,11 @@ function MediuxLibrary({
               </>
             ) : null}
             {job.phase === "active" ? (
-              <p>{t("New titles will get artwork once when added.")}</p>
+              <p>
+                {job.feedUpdates
+                  ? t("New titles get artwork too, and sets you use are updated.")
+                  : t("Finished")}
+              </p>
             ) : null}
             {job.phase === "adding" ? <Spinner size={18} label={t("Applying…")} /> : null}
             {job.phase === "stopped" && job.started ? (

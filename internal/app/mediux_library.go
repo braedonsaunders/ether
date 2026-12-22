@@ -99,7 +99,7 @@ func (m *ownerMediUX) MediUXLibraryStart(ctx context.Context, owner int64, opts 
 	})
 }
 
-func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id, action string, excluded []string) (any, error) {
+func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id string, req admin.MediUXLibraryUpdateRequest) (any, error) {
 	art := m.app.artwork
 	for {
 		job, err := art.ReadMediUXLibrary(ctx, owner, id)
@@ -107,7 +107,7 @@ func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id, 
 			return nil, err
 		}
 		now := time.Now().Unix()
-		switch action {
+		switch req.Action {
 		case "apply":
 			if art.OwnerEnabled != nil && !art.OwnerEnabled() {
 				return nil, core.ErrNotAvailable
@@ -125,17 +125,18 @@ func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id, 
 			for _, sample := range job.Samples {
 				valid[sample.Key] = true
 			}
-			for _, key := range excluded {
+			for _, key := range req.Excluded {
 				if !valid[key] {
 					return nil, mediux.ErrInput
 				}
 				delete(valid, key)
 			}
-			job.Total = job.Eligible - len(excluded)
+			job.Total = job.Eligible - len(req.Excluded)
 			if job.Total <= 0 {
 				return nil, mediux.ErrInput
 			}
-			job.Excluded = excluded
+			job.Excluded = req.Excluded
+			job.FeedUpdates = req.FeedUpdates
 			job.Phase, job.Next, job.Cursor, job.Started = "applying", now, 0, true
 			job.Media = mediuxLibraryFirstType(job.Options.Type)
 		case "stop":
@@ -155,7 +156,7 @@ func (m *ownerMediUX) MediUXLibraryUpdate(ctx context.Context, owner int64, id, 
 			return nil, mediux.ErrInput
 		}
 		job.Waiting = false
-		if action == "apply" {
+		if req.Action == "apply" {
 			err = art.StartMediUXLibraryApply(ctx, owner, &job)
 		} else {
 			err = art.SaveMediUXLibrary(ctx, owner, &job)
@@ -244,6 +245,15 @@ func (m *ownerMediUX) workMediUXLibrary(ctx context.Context, pace func(context.C
 	if err != nil {
 		return
 	}
+	// Old jobs may still have a scheduled pass from before recurring work
+	// required consent. Retire the schedule before opening the remote client.
+	if !job.FeedUpdates && (job.Phase == "active" || job.Phase == "adding") {
+		err = m.finishMediUXLibrary(ctx, work.Owner, &job)
+		if err != nil && ctx.Err() == nil && !errors.Is(err, artworkservice.ErrMediUXChanged) {
+			m.app.log.Warn("Could not retire MediUX library schedule", "job", job.ID, "error", err)
+		}
+		return
+	}
 	user, err := m.app.users.User(ctx, work.Owner)
 	if err == nil && !user.IsOwner {
 		err = core.ErrNotFound
@@ -310,7 +320,7 @@ func (m *ownerMediUX) scanMediUXLibrary(ctx context.Context, pace func(context.C
 		}
 	}
 	job.Waiting = false
-	trackMembers := job.Options.LibraryID != 0 && job.Phase != "previewing"
+	trackMembers := job.FeedUpdates && job.Options.LibraryID != 0 && job.Phase != "previewing"
 	ctx = core.WithSearchLocalOnly(core.WithCatalogViewer(ctx, artworkOwner(owner)))
 	var index *mediux.TitleIndex
 	var filter core.Filter
@@ -428,12 +438,14 @@ func (m *ownerMediUX) scanMediUXLibrary(ctx context.Context, pace func(context.C
 }
 
 func (m *ownerMediUX) finishMediUXLibrary(ctx context.Context, owner int64, job *artworkservice.MediUXLibraryJob) error {
-	job.Cursor, job.Next = 0, 0
+	job.Cursor, job.Next, job.Waiting = 0, 0, false
 	switch job.Phase {
 	case "previewing":
 		job.Phase = "ready"
 	case "applying", "adding":
 		job.Phase, job.Through = "active", max(job.Through, job.Until)
+	}
+	if job.Phase == "active" && job.FeedUpdates {
 		job.Next = time.Now().Add(5*time.Minute + time.Duration(time.Now().UnixNano()%int64(time.Minute))).Unix()
 	}
 	return m.app.artwork.SaveMediUXLibrary(ctx, owner, job)

@@ -12,8 +12,14 @@ type mediuxLibraryService interface {
 	MediUXLibraryList(context.Context, int64) (any, error)
 	MediUXLibraryLanguages(context.Context) (any, error)
 	MediUXLibraryStart(context.Context, int64, artworkservice.MediUXLibraryOptions) (any, error)
-	MediUXLibraryUpdate(context.Context, int64, string, string, []string) (any, error)
+	MediUXLibraryUpdate(context.Context, int64, string, MediUXLibraryUpdateRequest) (any, error)
 	MediUXLibraryImage(context.Context, int64, string, string, bool) ([]byte, string, error)
+}
+
+type MediUXLibraryUpdateRequest struct {
+	Action      string   `json:"action"`
+	Excluded    []string `json:"excluded"`
+	FeedUpdates bool     `json:"feedUpdates"`
 }
 
 type mediuxRouteGuard func(func(http.ResponseWriter, *http.Request, int64) error) http.HandlerFunc
@@ -36,10 +42,7 @@ func mediuxLibraryRoutes(api func(string, http.HandlerFunc), service mediuxLibra
 		return mediuxJSON(w, result, err)
 	}))
 	api("POST /api/artwork/mediux/libraries/{job}", owner(func(w http.ResponseWriter, r *http.Request, owner int64) error {
-		var body struct {
-			Action   string   `json:"action"`
-			Excluded []string `json:"excluded"`
-		}
+		var body MediUXLibraryUpdateRequest
 		if err := mediuxDecode(w, r, &body, 1024); err != nil {
 			return err
 		}
@@ -48,7 +51,7 @@ func mediuxLibraryRoutes(api func(string, http.HandlerFunc), service mediuxLibra
 		default:
 			return mediux.ErrInput
 		}
-		result, err := service.MediUXLibraryUpdate(r.Context(), owner, r.PathValue("job"), body.Action, body.Excluded)
+		result, err := service.MediUXLibraryUpdate(r.Context(), owner, r.PathValue("job"), body)
 		return mediuxJSON(w, result, err)
 	}))
 	api("GET /api/artwork/mediux/libraries/{job}/images/{key}", remote(func(w http.ResponseWriter, r *http.Request, owner int64) error {

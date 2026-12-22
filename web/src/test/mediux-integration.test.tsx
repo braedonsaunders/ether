@@ -57,6 +57,66 @@ describe("MediUX integration setting", () => {
     expect(calls(fake, "GET", "/artwork/mediux/applications")).toHaveLength(0);
   });
 
+  it.each([false, true])(
+    "submits only explicit whole-library update consent (%s)",
+    async (optIn) => {
+      const endpoint = "/artwork/mediux/libraries";
+      const job = {
+        id: "review-ready",
+        options: { libraryId: 0, type: "show" },
+        phase: "ready",
+        eligible: 172,
+        scanned: 172,
+        withSets: 172,
+        samples: [],
+      };
+      const { fake } = renderAppWith("/services", (method, path) => {
+        if (method === "GET" && path === endpoint)
+          return { enabled: true, libraries: [], jobs: [job] };
+        if (method === "GET" && path === `${endpoint}/languages`) return { languages: [] };
+        if (method === "POST" && path === `${endpoint}/review-ready`) {
+          Object.assign(job, {
+            phase: "active",
+            started: true,
+            total: 172,
+            done: 172,
+            feedUpdates: optIn,
+          });
+          return job;
+        }
+      });
+      const card = await screen.findByRole("article", { name: "MediUX" }, wait);
+      fireEvent.click(within(card).getByRole("button", { name: "Use for a whole library…" }));
+      const drawer = within(
+        await screen.findByRole("dialog", { name: "MediUX for a whole library" }, wait),
+      );
+      const hint = "New titles get artwork too, and sets you use are updated.";
+      const consent = await drawer.findByRole(
+        "checkbox",
+        { name: "Keep this library up to date" },
+        wait,
+      );
+      expect(consent).not.toBeChecked();
+      expect(consent).toHaveAccessibleDescription(hint);
+      expect(drawer.getByText(hint)).toBeVisible();
+      expect(calls(fake, "POST", endpoint)).toHaveLength(0);
+      if (optIn) fireEvent.click(consent);
+      fireEvent.click(drawer.getByRole("button", { name: "Apply to 172 titles" }));
+      await waitFor(() =>
+        expect(calls(fake, "POST", `${endpoint}/review-ready`)[0]?.body).toEqual({
+          action: "apply",
+          excluded: [],
+          feedUpdates: optIn,
+        }),
+      );
+      expect(
+        await within(drawer.getByRole("status")).findByText(optIn ? hint : "Finished"),
+      ).toBeVisible();
+      expect(Boolean(drawer.queryByRole("button", { name: "Stop" }))).toBe(optIn);
+      expect(drawer.getByRole("button", { name: "Put back the old artwork" })).toBeVisible();
+    },
+  );
+
   it("reports installed artwork, rather than checked titles, after stopping a library job", async () => {
     const url = "/artwork/mediux/libraries";
     let phase = "applying";

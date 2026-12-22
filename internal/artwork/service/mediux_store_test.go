@@ -560,10 +560,12 @@ func TestMediUXLibraryRevertContinuesAfterAnEpisodeIsRemoved(t *testing.T) {
 		{Asset: assets[1], Data: selected, Type: "image/png"},
 	}
 	id := MediUXLibraryChild(batch.ID, show)
-	if _, _, err := source.ApplyMediUX(ctx, owner.ID, MediUXPreview{
+	if app, _, err := source.ApplyMediUX(ctx, owner.ID, MediUXPreview{
 		ID: id, LibraryBatch: batch.ID, Target: show, Set: mediux.Set{Ref: set}, Assets: assets,
 	}, images, batch.ID, false, false); err != nil {
 		t.Fatal(err)
+	} else if !app.FeedAvailable() || app.FeedUpdates {
+		t.Fatalf("an older library job must leave eligible sets opted out: %+v", app)
 	}
 	if _, err := source.ManualArtworkDB.ExecContext(ctx, `DELETE FROM catalog_titles WHERE key=?`, episode); err != nil {
 		t.Fatal(err)

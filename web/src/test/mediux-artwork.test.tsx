@@ -359,12 +359,10 @@ describe("MediUX sets in the Title artwork drawer", () => {
       }
     });
     const view = within(drawer);
-    expect(
-      view.queryByRole("switch", { name: "Apply updates from MediUX’s daily feed" }),
-    ).toBeNull();
+    expect(view.queryByRole("switch", { name: "Keep this set up to date" })).toBeNull();
     fireEvent.click(await view.findByRole("button", { name: /by RedHeadJedi/ }, WAIT));
     const consent = await view.findByRole("switch", {
-      name: "Apply updates from MediUX’s daily feed",
+      name: "Keep this set up to date",
     });
     expect(consent).not.toBeChecked();
     expect(calls(fake, "PATCH", path)).toHaveLength(0);
@@ -379,7 +377,7 @@ describe("MediUX sets in the Title artwork drawer", () => {
     await waitFor(() => expect(consent).toBeChecked(), WAIT);
     fireEvent.click(view.getByRole("button", { name: "Back to gallery" }));
     fireEvent.click(view.getByRole("button", { name: /by RedHeadJedi/ }));
-    const reopened = view.getByRole("switch", { name: "Apply updates from MediUX’s daily feed" });
+    const reopened = view.getByRole("switch", { name: "Keep this set up to date" });
     expect(reopened).toBeChecked();
     fireEvent.click(reopened);
     await waitFor(() => expect(reopened).not.toBeChecked(), WAIT);
@@ -402,9 +400,7 @@ describe("MediUX sets in the Title artwork drawer", () => {
       });
       const view = within(drawer);
       fireEvent.click(await view.findByRole("button", { name: /by RedHeadJedi/ }, WAIT));
-      expect(
-        view.queryByRole("switch", { name: "Apply updates from MediUX’s daily feed" }),
-      ).toBeNull();
+      expect(view.queryByRole("switch", { name: "Keep this set up to date" })).toBeNull();
       expect(view.getByRole("button", { name: "Check for updates" })).toBeEnabled();
       expect(view.getByRole("button", { name: "Restore previous artwork" })).toBeEnabled();
     },
