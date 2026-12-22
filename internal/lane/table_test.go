@@ -34,6 +34,7 @@ live-search           unless-cached unless-cached    unless-cached unless-cached
 rescue                unless-cached no               unless-cached no            no  no no
 grab                  yes           when-granted     yes-keep-granted when-granted when-granted  no no
 burst                 yes           when-detail      yes  no            no  no no
+keep-season           no            no               no   no            yes no no
 `
 
 func TestTableMatchesWrittenTable(t *testing.T) {
@@ -125,7 +126,7 @@ func TestPinnedCells(t *testing.T) {
 	}
 	for a := Action(0); a < numActions; a++ {
 		for c := Class(0); c < numClasses; c++ {
-			if k, b := Lookup(BackgroundKept, a, c), Lookup(Background, a, c); a != Grab && k != b {
+			if k, b := Lookup(BackgroundKept, a, c), Lookup(Background, a, c); a != Grab && a != KeepSeason && k != b {
 				t.Errorf("background-kept %s %s is %s, background is %s", a, c, k, b)
 			}
 			if Lookup(Play, a, c) == Yields {
@@ -273,7 +274,7 @@ func TestKeepAdmittedCells(t *testing.T) {
 						t.Errorf("%s %s: %s, want yields", want, a, got)
 					}
 				}
-				for _, a := range []Action{PlayHints, SearchHints, SharedListRead, ListWarm, OnDemand, LiveSearch, Rescue, Grab, Burst, SeasonPacks, Ceiling} {
+				for _, a := range []Action{PlayHints, SearchHints, SharedListRead, ListWarm, OnDemand, LiveSearch, Rescue, Grab, Burst, SeasonPacks, Ceiling, KeepSeason} {
 					if got := Decide(granted, a, c); got != No {
 						t.Errorf("%s %s on %s: %s, want no", want, a, c, got)
 					}

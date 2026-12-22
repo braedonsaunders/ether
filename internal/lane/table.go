@@ -25,13 +25,14 @@ const (
 	Rescue     // a second-pass rescue search
 	Grab       // download an NZB
 	Burst      // a parallel fallback burst
+	KeepSeason // Keep's one search for a whole season
 	numActions
 )
 
 var actionNames = [numActions]string{
 	"add", "cached-acquire", "download", "list-read", "shared-list-read", "list-warm", "wait",
 	"on-demand", "play-hints", "search-hints", "season-packs",
-	"share", "grab-share", "ceiling", "pace", "live-search", "rescue", "grab", "burst",
+	"share", "grab-share", "ceiling", "pace", "live-search", "rescue", "grab", "burst", "keep-season",
 }
 
 func (a Action) String() string { return nameOf(actionNames[:], a) }
@@ -194,6 +195,7 @@ var table = [numActions]row{
 	Rescue:         {Play: UnlessCached, Prepare: No, Ask: UnlessCached, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
 	Grab:           {Play: Yes, Prepare: WhenGranted, Ask: YesKeepGranted, Background: WhenGranted, BackgroundKept: WhenGranted, KeepAdd: No, KeptPutBack: No},
 	Burst:          {Play: Yes, Prepare: WhenDetail, Ask: Yes, Background: No, BackgroundKept: No, KeepAdd: No, KeptPutBack: No},
+	KeepSeason:     {Play: No, Prepare: No, Ask: No, Background: No, BackgroundKept: Yes, KeepAdd: No, KeptPutBack: No},
 }
 
 // Lookup returns the table's cell for lane l doing a on class c.
