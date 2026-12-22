@@ -272,7 +272,8 @@ func TestNeedUpgrade(t *testing.T) {
 	b := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(2)}, owner))
 	job(b, b.TitleKey, "queued", "", "", 0)
 	job(b, b.TitleKey, "failed", "exhausted", "", 0)
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner))
+	must(db.ExecContext(ctx, `INSERT INTO keep_titles(title_key,scope,created_at,updated_at) VALUES(?,'show',0,0)`, core.ShowKey(2)))
+	show := must(s.Find(ctx, core.ShowKey(2), ScopeShow, AutoSlot))
 	job(show, core.EpisodeKey(2, 1, 1), "waiting", "waited-too-long", "evidence", Passive.UnixMilli())
 	var legacy bytes.Buffer
 	check(t, store.ExportLogical(ctx, db, &legacy))

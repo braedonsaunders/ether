@@ -31,6 +31,9 @@ type showWorld struct {
 
 const showNumber = 9
 
+// keeper is the person who keeps a showWorld's show.
+var keeper = Principal{ID: 1, Owner: true}
+
 func ep(season, n int) core.RatingKey { return core.EpisodeKey(showNumber, season, n) }
 
 // newShowWorld keeps a show whose seasons have so many episodes, all out for
@@ -48,7 +51,7 @@ func newShowWorld(t *testing.T, p Policy, seasons ...int) *showWorld {
 		w.list.Seasons = append(w.list.Seasons, core.ListedSeason{Season: i + 1, Count: n, Whole: true})
 	}
 	w.show = must(s.Add(t.Context(), Keep{TitleKey: w.list.Show, Scope: ScopeShow, Profile: "HD",
-		Monitor: must(json.Marshal(ShowPolicy{Policy: p, Feeds: true, Auto: true}))}, owner))
+		Monitor: must(json.Marshal(ShowPolicy{Policy: p, Feeds: true, Auto: true}))}, keeper.reason()))
 	check(t, s.LookAt(t.Context(), w.list.Show))
 	return w
 }
@@ -496,7 +499,8 @@ func TestReconcileWhileThingsChange(t *testing.T) {
 
 	w.at(ep(2, 1)).AirDate = time.Time{}
 	w.edit(Policy{Future: true, Since: day(1).AddDate(20, 0, 0)}, "")
-	w.reading = func() { w.hold(ep(2, 1)) }
+	// By an add that was settled before the edit.
+	w.reading = func() { w.exec(`UPDATE keep_bindings SET ever_held=1 WHERE title_key=?`, ep(2, 1)) }
 	check(t, once(w))
 	w.wants("a copy arrived", "s2e1")
 

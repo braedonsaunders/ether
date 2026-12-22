@@ -98,30 +98,42 @@ func pruneAll(t *testing.T, s *Store) (steps int) {
 	return steps
 }
 
-// The end of a show's keep leaves alone an episode someone keeps by itself.
+// The end of a show leaves alone an episode someone keeps by itself, and the
+// history of the others goes in its time.
 func TestHistoryStopShow(t *testing.T) {
-	s, db, clock := newTestStore(t)
+	s, _, clock := newTestStore(t)
 	ctx := t.Context()
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
+	show := keptShow(t, s, 9)
 	one, two := core.EpisodeKey(9, 1, 1), core.EpisodeKey(9, 1, 2)
-	must(s.Add(ctx, Keep{TitleKey: one}, owner))
-	for _, e := range []core.RatingKey{one, two} {
-		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, show.ID, int64(e)))
+	must(s.Add(ctx, Keep{TitleKey: one, Profile: "4K"}, owner))
+	for n, e := range []core.RatingKey{one, two} {
+		byShow(t, s, show, n+1)
 		recordNow(t, s, clock.db, HistoryEvent{Title: e, Event: EventLost})
 	}
 	clock.db = clock.db.Add(historyAfter)
 	pruneAll(t, s)
-	wantSaid(t, s, two, "lost") // the show keeps it
+	wantSaid(t, s, two, "kept monitor", "lost") // the show keeps it
 	wantSaid(t, s, show.TitleKey, "kept owner")
-	// Its own keep ends first: the show still keeps it.
+	// The person's keep ends first: the show still keeps it.
 	k := must(s.Find(ctx, one, ScopeTitle, AutoSlot))
 	must(s.RemoveReason(ctx, k.ID, owner))
-	wantSaid(t, s, one, "kept owner", "lost", "stopped still-kept")
-	must(s.Add(ctx, Keep{TitleKey: one}, owner))
+	must(s.Add(ctx, Keep{TitleKey: one, Profile: "4K"}, owner))
 	must(s.RemoveReason(ctx, show.ID, owner))
+	none := func(context.Context, core.RatingKey) (core.EpisodeList, error) {
+		return core.EpisodeList{}, core.ErrNotFound
+	}
+	if _, done, err := s.ReconcileShow(ctx, show.ID, none, 9); err != nil || !done {
+		t.Fatal(done, err)
+	}
 	pruneAll(t, s)
-	wantSaid(t, s, one, "kept owner", "lost", "stopped still-kept", "kept owner")
+	said := []string{"kept owner", "kept monitor", "lost", "stopped still-kept", "kept owner", "stopped still-kept"}
+	wantSaid(t, s, one, said...)
+	wantSaid(t, s, two, "kept monitor", "lost", "stopped")
+	clock.db = clock.db.Add(historyAfter)
+	pruneAll(t, s)
+	wantSaid(t, s, one, said...)
 	wantSaid(t, s, two)
+	wantSaid(t, s, show.TitleKey)
 }
 
 // Every way an add ends is told by what is known of it, in a word the API's

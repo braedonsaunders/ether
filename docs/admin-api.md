@@ -317,7 +317,8 @@ is nothing to tell:
   (`result: "still-kept"` while something else keeps the title),
   `searched`, `add-started`, `add-ended`, `tied` (bound to a copy that was
   already there; `reason` says by what, `match` or
-  `pick`), `picked`, `pick-cleared`, `lost` (no usable copy on an
+  `pick`), `picked`, `pick-cleared`, `switched-on` and `switched-off` (the
+  episode by itself, in a kept show), `lost` (no usable copy on an
   account in use has the title's file any more; `result: "failed"` when the
   provider still lists one and marks it failed), `found-again` (a lost or
   failed copy is there again, or another one is found) or `renumbered` (the
@@ -400,6 +401,8 @@ batch of their own and return `batch`. They answer HTTP 409 with code `busy`
 while the title's job is queued or running, or an add for the title is
 still being confirmed. Retry needs a timed wait, which includes "no release
 found" and "adds off", and otherwise answers 409 with code `not_eligible`.
+Retry, Search and `pick` answer that too for an episode that only its show
+keeps and the show does not want: keep the episode first.
 Search also replaces a wait that only new evidence ends and starts again
 after a job has finished. Each new job has its own limit on adds. Retry of
 a waiting pick keeps the picked release. Search answers 409 with code

@@ -85,7 +85,7 @@ type Service struct {
 func (s Service) On() bool { return s.Enabled != nil && s.Enabled() }
 
 // Keep records the wish and, for a film or episode, its first job atomically.
-// Show expansion will enqueue episodes together after catalogue resolution.
+// A show is kept with the default policy (KeepShow).
 func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Keep, error) {
 	if !p.allows("sources.manage") {
 		return Keep{}, ErrForbidden
@@ -93,8 +93,7 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	k := Keep{TitleKey: key, Scope: ScopeTitle, Slot: AutoSlot}
 	switch key.Kind() {
 	case core.KindShow:
-		k.Scope = ScopeShow
-		k.Monitor = []byte(`{"seasons":"all","future":true}`)
+		return s.KeepShow(ctx, p, key, nil)
 	case core.KindMovie, core.KindEpisode:
 	default:
 		return Keep{}, errors.New("keep: expected a film, episode or show")
@@ -119,19 +118,24 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	}
 	// Resolve outside the write transaction. If another first press wins
 	// meanwhile, the upsert below preserves its settings.
+	if k.Profile, err = s.profile(ctx, p, key); err != nil {
+		return Keep{}, err
+	}
+	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
+	return k, s.refused(key, err)
+}
+
+// profile is the library profile the title is kept with for p, else the home
+// profile.
+func (s Service) profile(ctx context.Context, p Principal, key core.RatingKey) (string, error) {
 	profile, err := s.ProfileFor(ctx, p.ID, key)
 	if err == nil && profile == "" && p.ID != 0 {
 		profile, err = s.ProfileFor(ctx, 0, key)
 	}
-	if err != nil {
-		return Keep{}, err
+	if err == nil && profile == "" {
+		err = errors.New("keep: missing home profile")
 	}
-	if profile == "" {
-		return Keep{}, errors.New("keep: missing home profile")
-	}
-	k.Profile = profile
-	k, err = s.Store.add(ctx, k, p.reason(), rand.Text())
-	return k, s.refused(key, err)
+	return profile, err
 }
 
 // keptBefore is the key of its show the episode is still kept under although

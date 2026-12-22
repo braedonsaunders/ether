@@ -1,6 +1,7 @@
 package keep
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -373,6 +374,9 @@ func (s *Store) bindLocked(ctx context.Context, k Keep, b Binding, former int64,
 	}
 	if !k.covers(b.TitleKey) {
 		return fmt.Errorf("keep: invalid binding title")
+	}
+	if ok, err := s.wanted(ctx, k.ID); err != nil || !ok {
+		return cmp.Or(err, ErrStale)
 	}
 	return s.replaceChoice(ctx, b, former, parked)
 }

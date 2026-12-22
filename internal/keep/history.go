@@ -76,6 +76,9 @@ const (
 	EventTied            = "tied" // bound to a copy that was already there
 	EventPicked          = "picked"
 	EventPickCleared     = "pick-cleared"
+	EventShowChanged     = "show-changed" // what a show keeps, or how; result narrowed if a part was taken away
+	EventSwitchedOn      = "switched-on"  // an episode by itself, in its show
+	EventSwitchedOff     = "switched-off"
 	EventLost            = "lost"        // no usable copy has the title's file any more; result failed when one is there and failed
 	EventFoundAgain      = "found-again" // one that was gone or had failed is there again
 	EventRenumbered      = "renumbered"  // its episode has another number now

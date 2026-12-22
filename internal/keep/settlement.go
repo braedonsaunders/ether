@@ -259,6 +259,12 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// the job can take a handoff now while the dispatch waits to be read.
 		st.clock = func(context.Context) (time.Time, error) { return at, nil }
 		current := j.ID != 0 && j.KeepID == k.ID && k.Revision == j.KeepRevision && binding == j.BindingRevision
+		if current {
+			// What arrives for a show that stopped wanting it is bound to nothing.
+			if current, err = st.wanted(ctx, k.ID); err != nil {
+				return err
+			}
+		}
 		dec, adopt := settleRules(d, in, at, !inline, j.active() && current)
 		// An adoption reading only binds its item or, proven unusable,
 		// closes its add.

@@ -23,11 +23,13 @@ func keptShow(t *testing.T, s *Store, n int64) Keep {
 	return must(s.Add(t.Context(), Keep{TitleKey: core.ShowKey(n), Scope: ScopeShow, Profile: "4K"}, owner))
 }
 
-// byShow has the show keep an episode, as its reconciliation will: with an
-// empty binding and no job, or beside whoever keeps it already.
+// byShow has the show keep an episode as a pass does: with an empty binding
+// and no job, or beside whoever keeps it already.
 func byShow(t *testing.T, s *Store, show Keep, episode int) Keep {
 	t.Helper()
-	return must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show.TitleKey.TMDB(), 1, episode), Profile: "4K"}, monitorOf(show)))
+	k := must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show.TitleKey.TMDB(), 1, episode), Profile: "4K"}, monitorOf(show)))
+	must(s.db.ExecContext(t.Context(), `INSERT INTO keep_members(show_id,title_key,season,episode,out,state) VALUES(?,?,1,?,1,'monitored') ON CONFLICT DO NOTHING`, show.ID, k.TitleKey, episode))
+	return k
 }
 
 func activeJobs(t *testing.T, s *Store, k Keep) (out []Job) {

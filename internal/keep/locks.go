@@ -23,7 +23,9 @@ import (
 //
 // A show is locked before the films and episodes, whatever its ID: an episode
 // kept before its show has the lower one. A show has no binding and no job of
-// its own, so no writer comes to it from a hold or a job (Keep.covers).
+// its own, so no writer comes to it from a hold or a job (Keep.covers). Whoever
+// has an episode locked and asks what its show wants reads the show without a
+// lock (wanted). keep_members is written under its show's lock alone.
 //
 // A complete reading and the confirmation of a loss take the rows of
 // keep_account_reads (lockReadings), then keep_account_freezes, before their

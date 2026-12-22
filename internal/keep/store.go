@@ -606,6 +606,13 @@ func (s *Store) add(ctx context.Context, k Keep, r Reason, batch string) (Keep, 
 		if kind != core.KindShow {
 			return Keep{}, fmt.Errorf("keep: expected a show")
 		}
+		want := ShowPolicy{Policy: Policy{All: true, Future: true}, Feeds: true, Auto: true}
+		if len(k.Monitor) > 0 {
+			if err := json.Unmarshal(k.Monitor, &want); err != nil {
+				return Keep{}, err
+			}
+		}
+		return s.keepShow(ctx, k, want, r)
 	default:
 		return Keep{}, fmt.Errorf("keep: invalid scope")
 	}
@@ -749,7 +756,9 @@ func validReason(reason string) bool {
 }
 
 // RemoveReason drops the keep with its last reason. Only its former
-// holds are candidates for cleanup. Provider items are never touched.
+// holds are candidates for cleanup. Provider items are never touched. A show
+// without a reason is not kept any more; it goes when a pass has let go of its
+// episodes.
 func (s *Store) RemoveReason(ctx context.Context, id int64, r Reason) (bool, error) {
 	removed, _, err := s.removeReason(ctx, id, r)
 	return removed, err
@@ -762,7 +771,10 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 		return false, false, fmt.Errorf("keep: unknown reason")
 	}
 	err = s.tx(ctx, func(tx *sql.Tx) error {
-		if _, err := tx.ExecContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=?`, id); err != nil {
+		var scope Scope
+		if err := tx.QueryRowContext(ctx, `UPDATE keep_titles SET revision=revision WHERE id=? RETURNING scope`, id).Scan(&scope); errors.Is(err, sql.ErrNoRows) {
+			return nil
+		} else if err != nil {
 			return err
 		}
 		res, err := tx.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id=? AND reason=? AND source=?`, id, r.Reason, r.Source)
@@ -790,6 +802,17 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 				return err
 			}
 			return s.notify(ctx, tx)
+		}
+		if scope == ScopeShow {
+			st := s.WithTx(tx)
+			if err := st.showReady(ctx); err != nil {
+				return err
+			}
+			removed = true
+			if err := st.recordStopped(ctx, []int64{id}, r, true); err != nil {
+				return err
+			}
+			return st.showChanged(ctx, id)
 		}
 		if err := s.WithTx(tx).endKeeps(ctx, []int64{id}, r); err != nil {
 			return err
@@ -898,12 +921,12 @@ func (s *Store) Reasons(ctx context.Context, id int64) ([]Reason, error) {
 	return out, rows.Err()
 }
 
-// Update writes k's settings if k.Revision is
+// Update writes the settings of a film or episode if k.Revision is
 // still current, and returns k with its new revision. A writer holding an
-// older revision gets ErrStale.
+// older revision gets ErrStale. A show is changed by changeShow alone.
 func (s *Store) Update(ctx context.Context, k Keep) (Keep, error) {
-	if k.Slot == "" {
-		return Keep{}, fmt.Errorf("keep: empty slot")
+	if k.Slot == "" || k.Scope == ScopeShow {
+		return Keep{}, fmt.Errorf("keep: empty slot, or a show")
 	}
 	monitor, targets, err := encodeKeep(k)
 	if err != nil {

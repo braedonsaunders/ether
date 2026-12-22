@@ -17,7 +17,9 @@ var (
 	// ErrBusy refuses an owner action while the title's job is queued or
 	// running, or an add of the title is still open: that work settles first.
 	ErrBusy = errors.New("keep: the title is busy")
-	// ErrNotEligible refuses Retry when the title has no wait a retry changes.
+	// ErrNotEligible refuses Retry when the title has no wait a retry changes,
+	// and Retry, Search and Pick of an episode only a show keeps and the show
+	// does not want (wanted): to keep it is the person's to say first.
 	ErrNotEligible = errors.New("keep: nothing to retry")
 )
 
@@ -93,6 +95,9 @@ func (s Service) Act(ctx context.Context, p Principal, key core.RatingKey, a Act
 			return err
 		}
 		if _, err := lockKeep(ctx, tx, k.ID); err != nil {
+			return err
+		}
+		if err := st.eligible(ctx, k.ID); err != nil {
 			return err
 		}
 		open, err := st.TitleDispatches(ctx, k.ID, key)
@@ -235,10 +240,14 @@ func (s Service) refused(key core.RatingKey, err error) error {
 // and reports whether another reason still keeps it. ErrNotFound when the
 // caller had none.
 func (s Service) UnkeepTitle(ctx context.Context, p Principal, key core.RatingKey) (stillKept bool, err error) {
+	return s.unkeep(ctx, p, key, ScopeTitle)
+}
+
+func (s Service) unkeep(ctx context.Context, p Principal, key core.RatingKey, scope Scope) (stillKept bool, err error) {
 	if !p.allows("sources.manage") {
 		return false, ErrForbidden
 	}
-	k, err := s.Store.Find(ctx, key, ScopeTitle, AutoSlot)
+	k, err := s.Store.Find(ctx, key, scope, AutoSlot)
 	if err != nil {
 		return false, err
 	}

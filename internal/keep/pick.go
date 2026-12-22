@@ -419,6 +419,11 @@ func (s Service) pickTx(ctx context.Context, key core.RatingKey, clearing bool, 
 		if k, err = lockKeep(ctx, tx, k.ID); err != nil {
 			return err
 		}
+		if !clearing {
+			if err := st.eligible(ctx, k.ID); err != nil {
+				return err
+			}
+		}
 		// The pin is read now: a strict pin set after a review changes no
 		// revision the list is judged by. Clearing a pick is always allowed.
 		if pinned, err := st.strictPin(ctx, key); !clearing && (err != nil || pinned) {
