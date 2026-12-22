@@ -671,6 +671,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	names := []string{"config.json"}
 	var writeLogical func(context.Context, io.Writer) error
 	var closeLogical func()
+	var clearsUpgradeNotice bool
 	if dialect != "" {
 		// Pin the database view before copying the vault packs it references.
 		// A pack append can land while the files are being copied.
@@ -692,6 +693,8 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		if e = space.check(dbBytes); e != nil {
 			return out, fmt.Errorf("could not make a copy of the database (%d bytes): %w", dbBytes, e)
 		}
+		clearsUpgradeNotice = store.SafetyCopyShortfall(ctx, s.db) > 0 &&
+			!store.UpgradeSnapshotPending(ctx, s.db) && !store.OnlineUpgrade(ctx, s.db).Pending()
 		endRead := store.BeginLongRead(s.db, "a backup")
 		_, e = s.db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dbPath, "'", "''")+`'`)
 		endRead()
@@ -951,6 +954,9 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 	if observation != nil {
 		s.rememberDatabaseBackup(observation, out, target, manifest)
 		observation = nil
+	}
+	if clearsUpgradeNotice {
+		store.ClearSafetyCopyShortfall(ctx, s.db)
 	}
 	return out, nil
 }

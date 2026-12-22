@@ -13,7 +13,6 @@ import (
 
 	"modernc.org/sqlite"
 
-	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
@@ -56,6 +55,7 @@ type fencedSnapshot struct {
 	path    string
 	mark    string
 	copying atomic.Pointer[chan struct{}] // the serving copier's completion signal
+	reserve atomic.Int64                  // space the upgrade still needs on the database volume
 	mu      sync.Mutex                    // one copier
 	hold    *sql.DB
 }
@@ -243,13 +243,7 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 		if wal == "" {
 			wal = walFileOf(f.path)
 		}
-		var short bool
-		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
-		if short {
-			_ = os.Remove(dst)
-			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
-			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
-		}
+		err = reserveFencedSnapshot(dst, wal, st.Size(), budget, f.reserve.Load())
 	}
 	if err == nil {
 		RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
@@ -261,6 +255,9 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 	if err != nil && ctx.Err() != nil {
 		_ = os.Remove(tmp)
 		return ctx.Err()
+	}
+	if published || err != nil {
+		recordSafetyCopySpace(gate, f.path, err)
 	}
 	if err != nil && !published {
 		_ = os.Remove(tmp)

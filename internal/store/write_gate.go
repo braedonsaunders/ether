@@ -71,6 +71,9 @@ type writeGate struct {
 	// snapshot is the copy of the database from before an online upgrade
 	// while it is still being written (see premigrate_online.go).
 	snapshot atomic.Pointer[fencedSnapshot]
+	// safetyCopyShortfall records the measured space missing for the most
+	// recent safety copy Ether skipped.
+	safetyCopyShortfall atomic.Int64
 	// work counts the pages each statement reads while a test accounts for
 	// the work an open does (see sqlite_work.go).
 	work atomic.Pointer[sqliteWork]

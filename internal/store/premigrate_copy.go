@@ -9,6 +9,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/braedonsaunders/ether/internal/datafs"
 )
@@ -23,7 +24,7 @@ const snapshotFreeReserve = 256 << 20
 // With background set, a file that cannot be cloned is not copied here.
 // image then describes the checkpointed main file, which is the whole
 // database while the exclusive lock is held, for a fenced copy later.
-func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string, background bool) (method, image string, err error) {
+func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string, background *writeGate, upgradeReserve int64) (method, image string, err error) {
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
 		return "", "", err
@@ -96,9 +97,11 @@ func copyCheckpointedSnapshot(ctx context.Context, db *sql.DB, path, tmp string,
 	if err != nil {
 		return "", "", err
 	}
-	if background {
-		// The copy is written after the server listens, and so is the
-		// answer to a volume without room for it (finishFencedSnapshot).
+	if background != nil {
+		if err := reserveFencedSnapshot(strings.TrimSuffix(tmp, ".tmp"), walFileOf(file), st.Size(), background.walBudget.Load(), upgradeReserve); err != nil {
+			return "", "", err
+		}
+		// The copy itself is written after the server listens.
 		image, err = snapshotImage(ctx, conn, st)
 		return "background", image, err
 	}
@@ -130,7 +133,7 @@ func snapshotVolumeShort(path string, size int64) bool {
 // be measured, as on some network filesystems.
 // The boolean identifies a shortfall on the snapshot volume, where removing
 // the previous snapshot may help.
-func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string) (int64, int64, error)) (bool, error) {
+func fencedSnapshotSpace(dst, wal string, size, budget, upgradeReserve int64, usage func(string) (int64, int64, error)) (bool, error) {
 	dir := filepath.Dir(dst)
 	var reserve int64
 	if budget > 0 {
@@ -151,7 +154,7 @@ func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string)
 				return false, nil
 			}
 			if free < reserve {
-				return false, fmt.Errorf("insufficient space for the upgrade WAL (%d bytes free, %d bytes of headroom needed)", free, reserve)
+				return false, &safetyCopySpaceError{missing: reserve - free, volume: walDir}
 			}
 			reserve = 0
 		}
@@ -160,10 +163,37 @@ func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string)
 	if err != nil {
 		return false, nil
 	}
-	if free < size || free-size < snapshotFreeReserve+reserve {
-		return true, fmt.Errorf("insufficient space for the upgrade snapshot (%d bytes free, %d bytes for the copy, %d bytes of WAL headroom and %d bytes of free space needed)", free, size, reserve, snapshotFreeReserve)
+	required := size + snapshotFreeReserve + reserve + upgradeReserve
+	if free < required {
+		return true, &safetyCopySpaceError{missing: required - free, volume: dir}
 	}
 	return false, nil
+}
+
+// reserveFencedSnapshot remeasures just before allocating the copy. On the
+// snapshot volume, retiring the last upgrade's copy can make room, but
+// keep it if even its whole file size would leave a known shortfall.
+func reserveFencedSnapshot(dst, wal string, size, budget, upgradeReserve int64) error {
+	short, err := fencedSnapshotSpace(dst, wal, size, budget, upgradeReserve, datafs.Usage)
+	if !short {
+		return err
+	}
+	spaceErr := err.(*safetyCopySpaceError)
+	if old, statErr := os.Stat(dst); statErr == nil && old.Size() >= spaceErr.missing {
+		_ = os.Remove(dst)
+		_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+		_, err = fencedSnapshotSpace(dst, wal, size, budget, upgradeReserve, datafs.Usage)
+	}
+	return err
+}
+
+type safetyCopySpaceError struct {
+	missing int64
+	volume  string
+}
+
+func (e *safetyCopySpaceError) Error() string {
+	return fmt.Sprintf("the upgrade safety copy needs %d more free bytes on %s", e.missing, e.volume)
 }
 
 type snapshotReader struct {

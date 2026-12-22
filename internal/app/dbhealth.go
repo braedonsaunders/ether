@@ -48,6 +48,8 @@ type databaseHealth struct {
 	// Upgrade is set while an upgrade is finishing after the server started
 	// listening. The server answers every request meanwhile.
 	Upgrade *databaseUpgrade `json:"upgrade,omitempty"`
+	// A capacity refusal remains visible after the upgrade until there is a backup.
+	SafetyCopyShortfallBytes int64 `json:"safetyCopyShortfallBytes,omitempty"`
 	// IndexRepair is set while Ether rebuilds indexes of its own that the
 	// database lacks (repairMissingIndexes).
 	IndexRepair *databaseIndexRepair `json:"indexRepair,omitempty"`
@@ -271,6 +273,7 @@ func describeDatabaseUpgradeStep(step store.UpgradeStep) *databaseUpgradeStep {
 func (a *App) databaseHealth() databaseHealth {
 	if a.dbAvail == nil {
 		h := databaseHealth{Engine: "sqlite", State: "ok", Reachable: true, Integrity: a.integrity.Load(), Check: a.databaseCheckState(), SQLite: a.sqliteHealth(), Upgrade: a.databaseUpgrade(), IndexRepair: a.databaseIndexRepair()}
+		h.SafetyCopyShortfallBytes = store.SafetyCopyShortfall(context.Background(), a.db)
 		if h.SQLite != nil {
 			h.State, h.Reachable = h.SQLite.State, h.SQLite.State == "ok"
 		}

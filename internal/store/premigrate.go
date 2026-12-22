@@ -255,16 +255,19 @@ func copyUpgradeSnapshot(ctx context.Context, db *sql.DB, tmp string, compact bo
 // database. It reports whether a snapshot was written. Callers treat errors as
 // non-fatal and call verifyPreMigrate once Migrate succeeds.
 func snapshotBeforeMigrate(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress)) (bool, error) {
-	return snapshotBeforeUpgrade(ctx, db, path, ms, files, progress, nil)
+	return snapshotBeforeUpgrade(ctx, db, path, ms, files, progress, nil, 0)
 }
 
 // snapshotBeforeUpgrade is snapshotBeforeMigrate for a server that can finish
 // the copy after it listens. With background set, a filesystem that cannot
 // clone the file gets a fenced snapshot instead of a copy that takes as long
 // as the database is large (see premigrate_online.go).
-func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress), background *writeGate) (bool, error) {
-	if background.snapshotFenced() {
-		return false, nil // the copy from before this upgrade is still being written
+func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []migration, files []SnapshotFile, progress func(Progress), background *writeGate, upgradeReserve int64) (bool, error) {
+	if background != nil {
+		if f := background.snapshot.Load(); f != nil {
+			f.reserve.Store(upgradeReserve)
+			return false, nil // the copy from before this upgrade is still being written
+		}
 	}
 	pending, err := pendingMigrations(ctx, db, ms)
 	if err != nil || pending == 0 {
@@ -295,7 +298,7 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 	}
 	report(progress, Progress{Stage: StageSnapshot, Total: pending})
 	start := time.Now()
-	method, image, fastErr := copyCheckpointedSnapshot(ctx, db, path, tmp, background != nil)
+	method, image, fastErr := copyCheckpointedSnapshot(ctx, db, path, tmp, background, upgradeReserve)
 	if fastErr == nil && image != "" {
 		// The main file now is the database from before the upgrade, and
 		// stays so while the fence keeps every checkpoint out. The marker
@@ -309,11 +312,18 @@ func snapshotBeforeUpgrade(ctx context.Context, db *sql.DB, path string, ms []mi
 			cleanup()
 			return false, err
 		}
-		background.snapshot.Store(&fencedSnapshot{path: path, mark: mark})
+		f := &fencedSnapshot{path: path, mark: mark}
+		f.reserve.Store(upgradeReserve)
+		background.snapshot.Store(f)
 		storeLog().Info("store: the pre-migrate snapshot will be copied in the background", "path", dst)
 		return false, nil
 	}
 	if fastErr != nil {
+		var shortage *safetyCopySpaceError
+		if errors.As(fastErr, &shortage) {
+			cleanup()
+			return false, fastErr
+		}
 		if err := ctx.Err(); err != nil {
 			cleanup()
 			return false, err

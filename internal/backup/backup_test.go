@@ -71,6 +71,55 @@ func TestSnapshotRestoreIntegrityAndRetention(t *testing.T) {
 		t.Fatal("overwrote existing restore")
 	}
 }
+func TestBackupClearsUpgradeSafetyCopyShortfall(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	db, err := store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "ether.db"+store.PreMigrateSuffix+".space-shortfall")
+	if err := os.WriteFile(marker, []byte("12345"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := store.SafetyCopyShortfall(ctx, db); got != 12345 {
+		t.Fatalf("restart lost the shortage: %d", got)
+	}
+	configPath := filepath.Join(dir, "config.json")
+	s := New(db, configPath, filepath.Join(dir, "backups"), 1)
+	if _, err := s.Create(ctx); err == nil || store.SafetyCopyShortfall(ctx, db) != 12345 {
+		t.Fatalf("a failed backup changed the notice: %v", err)
+	}
+	if err := os.WriteFile(configPath, []byte(`{"server":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Create(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := store.SafetyCopyShortfall(ctx, db); got != 0 {
+		t.Fatalf("the new backup left a shortage visible: %d", got)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if got := store.SafetyCopyShortfall(ctx, db); got != 0 {
+		t.Fatalf("restart brought back an obsolete shortage: %d", got)
+	}
+}
+
 func TestRejectTraversalAndTamperedBundle(t *testing.T) {
 	for _, name := range []string{"../escape", "ether.db"} {
 		t.Run(name, func(t *testing.T) {

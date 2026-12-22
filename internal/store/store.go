@@ -688,13 +688,28 @@ func openSQLiteWithOptions(ctx context.Context, path string, opts Options) (*sql
 		resumedCapture, receipts = pendingMoveCapture(ctx, db, log)
 	}
 	if path != ":memory:" {
-		var background *writeGate
-		if backgroundSnapshot {
-			background = gateOfDB(ctx, db)
+		gate := gateOfDB(ctx, db)
+		if existing {
+			loadSafetyCopySpace(gate, path)
+		} else {
+			recordSafetyCopySpace(gate, path, nil)
 		}
-		ok, err := snapshotBeforeUpgrade(ctx, db, path, registered(), files, progress, background)
-		if fenced := gateOfDB(ctx, db); fenced.snapshotFenced() {
-			if holdErr := fenced.snapshot.Load().holdOpen(ctx); holdErr != nil {
+		var background *writeGate
+		var upgradeReserve int64
+		if backgroundSnapshot {
+			background = gate
+			upgradeReserve, err = sqliteUpgradeDiskReserve(ctx, db, path)
+			if err != nil {
+				db.Close()
+				return nil, err
+			}
+		}
+		ok, err := snapshotBeforeUpgrade(ctx, db, path, registered(), files, progress, background, upgradeReserve)
+		if ok || err != nil {
+			recordSafetyCopySpace(gate, path, err)
+		}
+		if gate.snapshotFenced() {
+			if holdErr := gate.snapshot.Load().holdOpen(ctx); holdErr != nil {
 				log.Warn("store: could not hold the database open for the snapshot copy", "err", holdErr)
 			}
 		}
