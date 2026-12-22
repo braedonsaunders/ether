@@ -216,7 +216,8 @@ func (c *Catalog) readStoredFrequencyTotal(ctx context.Context, arms []storedPos
 		"," + extra + "," + uncoveredSQL + " FROM (" + futureSQL + ") AS future"
 	var total, exactTotal int
 	var hasNamed, uncovered, hasExtras bool
-	if err := c.metadataReader(ctx).QueryRowContext(ctx, query, args...).Scan(&total, &exactTotal, &hasNamed, &hasExtras, &uncovered); err != nil {
+	db := c.metadataReader(ctx)
+	if err := db.QueryRowContext(ctx, store.PlanOnce(db, query), args...).Scan(&total, &exactTotal, &hasNamed, &hasExtras, &uncovered); err != nil {
 		return storedFrequencyCount{}, err
 	}
 	if uncovered {

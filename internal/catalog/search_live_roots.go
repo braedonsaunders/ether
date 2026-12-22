@@ -126,7 +126,8 @@ func (c *Catalog) hasExactStoredRoot(ctx context.Context, query searchQuery, typ
 	}
 	source := c.renderStoredPostingRanks(ctx, arms, visible, args, 1, false)
 	var exists bool
-	err = c.metadataReader(ctx).QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM ("+source.sql+") AS exact_hit)", source.args...).Scan(&exists)
+	db := c.metadataReader(ctx)
+	err = db.QueryRowContext(ctx, store.PlanOnce(db, "SELECT EXISTS (SELECT 1 FROM ("+source.sql+") AS exact_hit)"), source.args...).Scan(&exists)
 	return exists, err
 }
 
