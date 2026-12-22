@@ -453,9 +453,9 @@ func TestRecoverySweep(t *testing.T) {
 
 func backlog(t *testing.T, s *keep.Store, n int) keep.Job {
 	ctx := t.Context()
-	k := must(s.Add(ctx, keep.Keep{TitleKey: core.ShowKey(1), Scope: keep.ScopeShow}, reason))
 	for i := 1; i <= n; i++ {
-		must(s.AddJob(ctx, keep.Job{KeepID: k.ID, TitleKey: core.EpisodeKey(1, 1, i), Kind: keep.JobAdd, Status: keep.JobParked, Outcome: keep.JobDownloading}))
+		k := must(s.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(1, 1, i)}, reason))
+		must(s.AddJob(ctx, keep.Job{KeepID: k.ID, Kind: keep.JobAdd, Status: keep.JobParked, Outcome: keep.JobDownloading}))
 	}
 	return seed(t, s)
 }

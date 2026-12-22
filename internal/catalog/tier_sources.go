@@ -86,7 +86,7 @@ var tierTouchSources = []touchSource{
 	{table: "state_playlists", column: "smart_uri", form: touchScan},
 	{table: "collections_members", column: "key", tierA: true},
 	// Titles the owner asked to keep ready, and the titles their chosen
-	// releases are bound to (an episode of a kept show).
+	// releases are bound to.
 	{table: "keep_titles", column: "title_key", tierA: true},
 	{table: "keep_bindings", column: "title_key", tierA: true},
 	// Kept for a while after the title is no longer kept, and shown with it.

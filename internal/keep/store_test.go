@@ -33,6 +33,45 @@ func newTestStore(t *testing.T) (*Store, *sql.DB, *testClock) {
 	return clock.store(db), db, clock
 }
 
+// keptEpisode keeps an episode of the first season of a show.
+func keptEpisode(t *testing.T, s *Store, show int64, episode int) Keep {
+	t.Helper()
+	return must(s.Add(t.Context(), Keep{TitleKey: core.EpisodeKey(show, 1, episode)}, owner))
+}
+
+// episodeJob is job j of such an episode.
+func episodeJob(t *testing.T, s *Store, show int64, episode int, j Job) Job {
+	t.Helper()
+	k := keptEpisode(t, s, show, episode)
+	j.KeepID, j.TitleKey = k.ID, k.TitleKey
+	if j.Kind == "" {
+		j.Kind = JobAdd
+	}
+	return must(s.AddJob(t.Context(), j))
+}
+
+// A show has no binding and no job of its own: its episodes are kept by
+// themselves.
+func TestShowHoldsNothing(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
+	h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA}))
+	for _, title := range []core.RatingKey{0, show.TitleKey, core.EpisodeKey(9, 1, 1)} {
+		if j, err := s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: title, Kind: JobAdd}); err == nil {
+			t.Errorf("title %d: a job %+v", title, j)
+		}
+		if err := s.Bind(ctx, Binding{KeepID: show.ID, KeepRevision: show.Revision, TitleKey: title, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch}); err == nil {
+			t.Errorf("title %d: bound", title)
+		}
+	}
+	var rows int
+	check(t, db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM keep_bindings)+(SELECT COUNT(*) FROM keep_jobs)`).Scan(&rows))
+	if rows != 0 {
+		t.Fatalf("%d rows of a show", rows)
+	}
+}
+
 // fixedStore opens a store whose clocks both stand at testEpoch.
 func fixedStore(db *sql.DB) *Store {
 	return (&testClock{t: testEpoch, db: testEpoch}).store(db)
@@ -269,11 +308,11 @@ func TestHoldsBindingsRoutesRoundTrip(t *testing.T) {
 func TestRemoveReason(t *testing.T) {
 	s, db, _ := newTestStore(t)
 	ctx := t.Context()
-	a, err := s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner)
+	a, err := s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, owner)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if a, err = s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, Reason{Reason: "list", Source: "top-250"}); err != nil {
+	if a, err = s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 1)}, Reason{Reason: "list", Source: "top-250"}); err != nil {
 		t.Fatal(err)
 	}
 	b, err := s.Add(ctx, Keep{TitleKey: core.MovieKey(1), Slot: "hdr"}, owner)
@@ -291,7 +330,8 @@ func TestRemoveReason(t *testing.T) {
 	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: a.ID, KeepRevision: a.Revision, TitleKey: core.EpisodeKey(1, 1, 1), HoldID: own.ID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: a.ID, KeepRevision: a.Revision, TitleKey: core.EpisodeKey(1, 1, 2), HoldID: shared.ID, BoundBy: BoundByAdd}); err != nil {
+	other := keptEpisode(t, s, 1, 2)
+	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: other.ID, KeepRevision: other.Revision, TitleKey: other.TitleKey, HoldID: shared.ID, BoundBy: BoundByAdd}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.Bind(ctx, Binding{Revision: 1, KeepID: b.ID, KeepRevision: b.Revision, TitleKey: b.TitleKey, HoldID: shared.ID, BoundBy: BoundByMatch}); err != nil {
@@ -312,6 +352,9 @@ func TestRemoveReason(t *testing.T) {
 	}
 	if _, err := s.Get(ctx, a.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("keep after its last reason: %v", err)
+	}
+	if !must(s.RemoveReason(ctx, other.ID, owner)) {
+		t.Fatal("the other episode is still kept")
 	}
 	count := func(q string, args ...any) int {
 		var n int

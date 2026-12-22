@@ -11,7 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
@@ -291,10 +290,9 @@ func TestReconcileTitleGateEndedAndEpisodes(t *testing.T) {
 		}
 	}
 	s, _, clock := newTestStore(t)
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(7), Scope: ScopeShow}, owner))
 	var jobs []Job
 	for e := 1; e <= 2; e++ {
-		jobs = append(jobs, must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(7, 1, e), Kind: JobAdd, Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.db.Add(90 * time.Second)})))
+		jobs = append(jobs, episodeJob(t, s, 7, e, Job{Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.db.Add(90 * time.Second)}))
 	}
 	must(s.BeginDispatch(ctx, dispatchFor(jobs[0], "acct", hashA)))
 	if _, err := s.BeginDispatch(ctx, dispatchFor(jobs[1], "acct", hashB)); err != nil {

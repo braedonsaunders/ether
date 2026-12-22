@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"testing"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // Every settlement counts in one place: a charged dispatch is an add of
@@ -144,9 +142,12 @@ func TestAddStatusPresses(t *testing.T) {
 	s, db, _ := newTestStore(t)
 	ctx := t.Context()
 	presses := func() int64 { return s.AddStatus().Presses }
-	k := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
+	var kept [7]Keep
+	for e := range kept {
+		kept[e] = keptEpisode(t, s, 9, e+1)
+	}
 	base := presses()
-	job := func(e int) Job { return Job{KeepID: k.ID, TitleKey: core.EpisodeKey(9, 1, e), Kind: JobAdd} }
+	job := func(e int) Job { return Job{KeepID: kept[e].ID, Kind: JobAdd} }
 
 	first := must(s.AddJob(ctx, job(1)))
 	if presses() != base+1 {

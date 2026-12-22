@@ -278,7 +278,6 @@ func TestActionTitleAndAttention(t *testing.T) {
 		t.Fatalf("after the last card %+v", next)
 	}
 	// Several cards keep their own keeps; a parked one carries its batch.
-	// A show keep's warning episode is not a card of its own.
 	var warned []Keep
 	for _, key := range []core.RatingKey{core.MovieKey(3), core.MovieKey(4), core.MovieKey(5)} {
 		k := must(svc.Keep(ctx, two, key))
@@ -287,8 +286,6 @@ func TestActionTitleAndAttention(t *testing.T) {
 		must(s.UpdateJob(ctx, j))
 		warned = append(warned, k)
 	}
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(6), Scope: ScopeShow}, owner))
-	must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(6, 1, 1), Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
 	cards = must(svc.Attention(ctx, viewer, 0, 0, 10, e))
 	if len(cards.Keeps) != 4 || cards.Keeps[0].ID != other.ID {
 		t.Fatalf("cards %+v", cards.Keeps)
@@ -301,13 +298,6 @@ func TestActionTitleAndAttention(t *testing.T) {
 	}
 	if len(cards.Batches) != 3 {
 		t.Fatal(cards.Batches)
-	}
-	// Only the show's episode warns: nothing to list, no signal.
-	alone, _, _ := newTestStore(t)
-	show = must(alone.Add(ctx, Keep{TitleKey: core.ShowKey(6), Scope: ScopeShow}, owner))
-	must(alone.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(6, 1, 1), Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
-	if jobs, _, err := alone.Attention(ctx); err != nil || jobs || len(must(alone.AttentionPage(ctx, 0, 0, 10, e))) != 0 {
-		t.Fatal("a show keep's warning listed", jobs, err)
 	}
 }
 

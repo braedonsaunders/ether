@@ -199,13 +199,6 @@ func TestMirrorMatchesPageReady(t *testing.T) {
 	check(t, w.s.PutRoute(ctx, Route{HoldID: h8.ID, ProviderID: "p", AccountFP: "a", ItemID: "item8", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}}))
 	w.bind(slot, h8, true)
 	show := must(w.s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
-	ep := core.EpisodeKey(9, 1, 1)
-	key9 := w.descriptor(9, 109)
-	h9 := must(w.s.PutHold(ctx, Hold{ReleaseID: "rel9", Protocol: core.ProtocolTorrent, ContentKey: hashOf(9), VaultKey: key9}))
-	check(t, w.s.PutRoute(ctx, Route{HoldID: h9.ID, ProviderID: "p", AccountFP: "a", ItemID: "item9", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}}))
-	b := Binding{Revision: 1, KeepID: show.ID, KeepRevision: show.Revision, TitleKey: ep, HoldID: h9.ID, ReleaseID: "rel9", FilePath: "movie", FileSize: 1024, BoundBy: BoundByMatch}
-	b.proof = &torrentProof{key9, "movie", 1024, 109}
-	check(t, w.s.Bind(ctx, b))
 	usenet := must(w.s.Add(ctx, Keep{TitleKey: core.MovieKey(10)}, owner))
 	hu := must(w.s.PutHold(ctx, Hold{ReleaseID: "nzb", Protocol: "usenet", ContentKey: "nzb:abc", VaultKey: "nzbkey"}))
 	check(t, w.s.PutRoute(ctx, Route{HoldID: hu.ID, ProviderID: "p", AccountFP: "a", ItemID: "u", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{All: true}}))
@@ -222,7 +215,7 @@ func TestMirrorMatchesPageReady(t *testing.T) {
 		got.Routes[1] != (HeldRoute{ProviderID: "q", AccountFP: "b", CredentialFP: "credq", ItemID: "x", Status: RoutePresent}) {
 		t.Fatalf("ready film %+v %v", got, ok)
 	}
-	for _, k := range []core.RatingKey{unproven.TitleKey, uncovered.TitleKey, core.MovieKey(4), pinned.TitleKey, changed.TitleKey, core.MovieKey(8), ep, usenet.TitleKey} {
+	for _, k := range []core.RatingKey{unproven.TitleKey, uncovered.TitleKey, core.MovieKey(4), pinned.TitleKey, changed.TitleKey, core.MovieKey(8), show.TitleKey, usenet.TitleKey} {
 		if _, ok := m.Lookup(k, AutoSlot); ok {
 			t.Errorf("title %d is held", k)
 		}

@@ -110,10 +110,11 @@ func TestOverlap(t *testing.T) {
 	ctx, stop := context.WithCancel(t.Context())
 	defer stop()
 	s, j := fixture(t)
-	show := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.ShowKey(2), Scope: keep.ScopeShow, Profile: "HD"}, keep.Reason{Reason: "owner"}))
-	j2 := must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: episode.Key, Kind: keep.JobAdd}))
+	second := must(s.Store.Add(ctx, keep.Keep{TitleKey: episode.Key, Slot: "second", Profile: "HD"}, keep.Reason{Reason: "owner"}))
+	j2 := must(s.Store.AddJob(ctx, keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))
 	// The next title ends leadership after both matching transactions.
-	must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: core.EpisodeKey(2, 1, 3), Kind: keep.JobAdd}))
+	last := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.EpisodeKey(2, 1, 3), Profile: "HD"}, keep.Reason{Reason: "owner"}))
+	must(s.Store.AddJob(ctx, keep.Job{KeepID: last.ID, Kind: keep.JobAdd}))
 	searches, lists, reads := 0, 0, 0
 	s.Title = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 		if key != episode.Key {
@@ -341,8 +342,8 @@ func TestProfileAndAccountIsolation(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	j = leaseJob(t, s, j)
-	show := must(s.Store.Add(ctx, keep.Keep{TitleKey: core.ShowKey(2), Scope: keep.ScopeShow, Profile: "4K"}, keep.Reason{Reason: "owner"}))
-	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: show.ID, TitleKey: j.TitleKey, Kind: keep.JobAdd}))
+	second := must(s.Store.Add(ctx, keep.Keep{TitleKey: j.TitleKey, Slot: "second", Profile: "4K"}, keep.Reason{Reason: "owner"}))
+	other := must(s.Store.AddJob(ctx, keep.Job{KeepID: second.ID, Kind: keep.JobAdd}))
 	s.Search = func(_ context.Context, _ *core.Title, profile string) ([]core.Release, error) {
 		if profile == "HD" {
 			return []core.Release{pack}, nil

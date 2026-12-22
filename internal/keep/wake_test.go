@@ -6,8 +6,6 @@ import (
 	"reflect"
 	"testing"
 	"time"
-
-	"github.com/braedonsaunders/ether/internal/core"
 )
 
 // WakeAddsOff makes due now exactly the jobs parked because adds were off or
@@ -27,12 +25,10 @@ func TestWakeAddsOff(t *testing.T) {
 		t.Fatalf("wake with a failing clock: %d, %v", n, err)
 	}
 	s.SetDatabaseClock(clock.database)
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(3), Scope: ScopeShow}, owner))
 	n := 0
 	add := func(j Job) Job {
 		n++
-		j.KeepID, j.TitleKey, j.Kind = show.ID, core.EpisodeKey(3, 1, n), JobAdd
-		return must(s.AddJob(ctx, j))
+		return episodeJob(t, s, 3, n, j)
 	}
 	later := now.Add(6 * time.Hour)
 	rows := []struct {

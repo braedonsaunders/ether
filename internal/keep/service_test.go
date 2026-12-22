@@ -116,11 +116,12 @@ func TestWishPage(t *testing.T) {
 	ep := core.EpisodeKey(9, 1, 1)
 	direct := must(svc.Keep(ctx, a, ep))
 	j := must(s.Jobs(ctx, direct.ID))[0]
+	var others []Job
 	for n := 1; n <= 3; n++ {
-		job := must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(9, 1, n), Batch: j.Batch, Kind: JobAdd}))
+		job := episodeJob(t, s, 9, n+1, Job{Batch: j.Batch})
 		job.Status, job.Outcome = JobParked, JobWaiting
 		job.Reason = []string{"", ReasonAwaitingAdd, ReasonPicked, ReasonAccountUnreadable}[n]
-		must(s.UpdateJob(ctx, job))
+		others = append(others, must(s.UpdateJob(ctx, job)))
 	}
 	r := Route{ProviderID: "p", AccountFP: "current", Origin: OriginMatched, Status: RoutePresent, Selection: Selection{Paths: []string{"file"}}, ItemID: "item"}
 	check(t, s.Publish(ctx, j, Hold{ContentKey: "nzb:abc", VaultKey: "key"}, r, Binding{BoundBy: BoundByPick, FilePath: "file"}))
@@ -134,8 +135,8 @@ func TestWishPage(t *testing.T) {
 	if len(page.Keeps) != 1 || page.Keeps[0].ID != direct.ID || len(page.Keeps[0].Rows) != 1 || page.Counts[State{Kind: Ready}] != 1 || page.Batches[j.Batch] != (Progress{Total: 1, Finished: 1}) {
 		t.Fatal(page)
 	}
-	if must(s.BatchProgress(ctx, j.Batch)) != (Progress{Total: 4, Finished: 1}) || must(s.Jobs(ctx, show.ID))[0].Reason != ReasonAwaitingAdd {
-		t.Fatal("show jobs")
+	if must(s.BatchProgress(ctx, j.Batch)) != (Progress{Total: 4, Finished: 1}) || must(s.Job(ctx, others[0].ID)).Reason != ReasonAwaitingAdd {
+		t.Fatal("the batch's jobs")
 	}
 	read := func() TitleRow { return must(svc.List(ctx, a, show.ID, 1, e)).Keeps[0].Rows[0] }
 	row := read()
@@ -164,7 +165,7 @@ func TestWishPage(t *testing.T) {
 	if !must(svc.Unkeep(ctx, a, direct.ID)) || len(must(s.AllRoutes(ctx, row.HoldID))) != 2 {
 		t.Fatal("lost routes")
 	}
-	if len(must(s.Page(ctx, show.ID, 10, e)).Keeps) != 0 {
+	if len(must(s.Page(ctx, others[2].KeepID, 10, e)).Keeps) != 0 {
 		t.Fatal("empty page")
 	}
 }

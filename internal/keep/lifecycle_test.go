@@ -135,15 +135,12 @@ func TestLateAddAfterUnkeep(t *testing.T) {
 func TestActiveJob(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
-	k := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
-	request := Job{KeepID: k.ID, Kind: JobAdd, TitleKey: core.EpisodeKey(10, 1, 1)}
+	k := keptEpisode(t, s, 9, 1)
+	request := Job{KeepID: k.ID, Kind: JobAdd, TitleKey: core.EpisodeKey(9, 1, 2)}
 	if _, err := s.AddJob(ctx, request); err == nil {
-		t.Fatal("episode from a different show")
+		t.Fatal("another episode")
 	}
-	request.TitleKey = core.EpisodeKey(9, 1, 1)
-	if (Keep{Scope: ScopeShow, TitleKey: core.MovieKey(9)}).covers(request.TitleKey) {
-		t.Fatal("a movie cannot supply episode ancestry")
-	}
+	request.TitleKey = k.TitleKey
 	j := must(s.AddJob(ctx, request))
 	if j.BindingRevision != 1 {
 		t.Fatal(j)
@@ -179,9 +176,8 @@ SELECT keep_id,title_key,keep_revision,binding_revision,kind,'queued',created_at
 func TestLeaseRecovery(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
-	k := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
 	run := func(n int, node string, lease time.Duration) Job {
-		return must(s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: core.EpisodeKey(9, 1, n), Kind: JobAdd, Status: JobRunning, OwnerNode: node, LeaseUntil: clock.t.Add(lease)}))
+		return episodeJob(t, s, 9, n, Job{Status: JobRunning, OwnerNode: node, LeaseUntil: clock.t.Add(lease)})
 	}
 	a, b, c := run(1, "a", time.Hour), run(2, "b", time.Hour), run(3, "b", time.Minute)
 	_, err := db.ExecContext(ctx, `UPDATE keep_jobs SET lease_until=1 WHERE id=?`, c.ID)
@@ -201,7 +197,7 @@ func TestLeaseRecovery(t *testing.T) {
 		t.Fatal("expired lease renewed", err)
 	}
 	if must(s.Requeue(ctx, "a")) != 2 || must(s.Job(ctx, a.ID)).Status != JobQueued || must(s.Job(ctx, c.ID)).Status != JobQueued || must(s.Job(ctx, b.ID)).Status != JobRunning {
-		t.Fatal(must(s.Jobs(ctx, k.ID)))
+		t.Fatal(must(s.Job(ctx, a.ID)), must(s.Job(ctx, b.ID)), must(s.Job(ctx, c.ID)))
 	}
 }
 

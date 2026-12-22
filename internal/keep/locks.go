@@ -21,6 +21,10 @@ import (
 // changes only the IDs it locked (byIDs). A writer that changes several
 // routes locks them first (lockRoutes). SQLite serializes writers at BEGIN.
 //
+// A show is locked before the films and episodes, whatever its ID: an episode
+// kept before its show has the lower one. A show has no binding and no job of
+// its own, so no writer comes to it from a hold or a job (Keep.covers).
+//
 // A complete reading and the confirmation of a loss take the rows of
 // keep_account_reads (lockReadings), then keep_account_freezes, before their
 // holds and routes, and no title, job or binding. keep_copy_turns is written

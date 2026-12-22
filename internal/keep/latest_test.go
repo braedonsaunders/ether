@@ -52,8 +52,7 @@ func TestLatestJobPage(t *testing.T) {
 		t.Fatalf("replacement batch %q", repl.Batch)
 	}
 	// The page lists films and episodes only, also around a show.
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner))
-	must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: core.EpisodeKey(2, 1, 1), Kind: JobAdd}))
+	must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner))
 	film := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(3)}, owner))
 	if p := must(s.Page(ctx, 0, 10, Evidence{})); len(p.Keeps) != 2 || p.Keeps[1].ID != film.ID || len(p.Keeps[1].Rows) != 1 {
 		t.Fatalf("page lists %d keeps", len(p.Keeps))

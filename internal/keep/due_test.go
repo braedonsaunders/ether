@@ -87,12 +87,10 @@ func TestDueAtFollowsEveryWrite(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	now := must(s.DatabaseTime(ctx))
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(7), Scope: ScopeShow}, owner))
 	n := 0
 	add := func(j Job) Job {
 		n++
-		j.KeepID, j.TitleKey, j.Kind = show.ID, core.EpisodeKey(7, 1, n), JobAdd
-		return must(s.AddJob(ctx, j))
+		return episodeJob(t, s, 7, n, j)
 	}
 	update := func(j Job, f func(*Job)) Job {
 		f(&j)
@@ -141,7 +139,7 @@ func TestDueAtFollowsEveryWrite(t *testing.T) {
 			}
 		}},
 		{"settings release", func() {
-			must(s.Update(ctx, must(s.Get(ctx, show.ID))))
+			must(s.Update(ctx, must(s.Get(ctx, parked.KeepID))))
 			released(t, s, "settings", parked)
 			later = add(Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})
 		}},
@@ -184,7 +182,6 @@ func TestDueAtBackfill(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	now := must(s.DatabaseTime(ctx))
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(7), Scope: ScopeShow}, owner))
 	for i, j := range []Job{
 		{}, {RetryAt: now.Add(time.Hour)},
 		{Status: JobParked, WaitUntil: now.Add(time.Minute)},
@@ -196,8 +193,7 @@ func TestDueAtBackfill(t *testing.T) {
 		{Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.t.Add(time.Hour)},
 		{Status: JobDone}, {Status: JobFailed}, {Status: JobCancelled},
 	} {
-		j.KeepID, j.TitleKey, j.Kind = show.ID, core.EpisodeKey(7, 1, i+1), JobAdd
-		must(s.AddJob(ctx, j))
+		episodeJob(t, s, 7, i+1, j)
 	}
 	for _, q := range []string{
 		`DROP INDEX keep_jobs_due_at`, `DROP INDEX keep_jobs_lease`, `DROP INDEX keep_jobs_owner`, `DROP INDEX keep_jobs_parked`,
@@ -566,15 +562,22 @@ func testDuePlans(t *testing.T, backlog bool) {
 	pg := store.DialectOf(db) == store.Postgres
 	now := must(s.DatabaseTime(ctx))
 	nowMS := now.UnixMilli()
-	show := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner))
+	// All titles are put under one keep, whose jobs no release or lock of one
+	// title may walk.
+	many := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+	must(db.ExecContext(ctx, `DELETE FROM keep_bindings`))
 	title := core.EpisodeKey(1, 1, 1)
 	next := func() core.RatingKey {
 		title++
 		return title
 	}
 	add := func(j Job) Job {
-		j.KeepID, j.TitleKey, j.Kind = show.ID, next(), JobAdd
-		return must(s.AddJob(ctx, j))
+		k := must(s.Add(ctx, Keep{TitleKey: next()}, owner))
+		j.KeepID, j.Kind = k.ID, JobAdd
+		j = must(s.AddJob(ctx, j))
+		must(db.ExecContext(ctx, `UPDATE keep_bindings SET keep_id=? WHERE keep_id=?`, many.ID, k.ID)) // its job follows
+		j.KeepID = many.ID
+		return j
 	}
 	add(Job{Status: JobDone})
 	add(Job{Status: JobParked, WaitUntil: Passive, Park: ParkEvidence})
@@ -584,41 +587,33 @@ func testDuePlans(t *testing.T, backlog bool) {
 	// copy its own title; with a backlog, due work and future waits too.
 	for range 13 {
 		var low, high int64
-		check(t, db.QueryRowContext(ctx, `SELECT MIN(title_key),MAX(title_key) FROM keep_bindings WHERE keep_id=?`, show.ID).Scan(&low, &high))
+		check(t, db.QueryRowContext(ctx, `SELECT MIN(title_key),MAX(title_key) FROM keep_bindings WHERE keep_id=?`, many.ID).Scan(&low, &high))
 		shift := high - low + 1
-		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) SELECT keep_id,title_key+? FROM keep_bindings WHERE keep_id=?`, shift, show.ID))
+		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) SELECT keep_id,title_key+? FROM keep_bindings WHERE keep_id=?`, shift, many.ID))
 		must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,wait_until,park,due_at,created_at,updated_at)
  SELECT keep_id,title_key+?,keep_revision,binding_revision,kind,status,wait_until,park,due_at,created_at,updated_at FROM keep_jobs
- WHERE keep_id=? AND (due_at IS NULL OR ?=1)`, shift, show.ID, store.BoolInt(backlog)))
+ WHERE keep_id=? AND (due_at IS NULL OR ?=1)`, shift, many.ID, store.BoolInt(backlog)))
 	}
-	check(t, db.QueryRowContext(ctx, `SELECT MAX(title_key) FROM keep_bindings WHERE keep_id=?`, show.ID).Scan(&title))
+	check(t, db.QueryRowContext(ctx, `SELECT MAX(title_key) FROM keep_bindings WHERE keep_id=?`, many.ID).Scan(&title))
 	// A few permanent parks, one bound to a hold.
 	var parked []Job
 	for range 40 {
 		parked = append(parked, add(Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
 	}
 	h := must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:1"}))
-	b := must(s.Bindings(ctx, show.ID))
-	for _, x := range b {
-		if x.TitleKey == parked[0].TitleKey {
-			x.HoldID, x.BoundBy = h.ID, BoundByMatch
-			check(t, s.Bind(ctx, x))
-		}
-	}
-	// The bind cancelled that title's park: park it again, now bound.
-	parked[0] = must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: parked[0].TitleKey, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
+	must(db.ExecContext(ctx, `UPDATE keep_bindings SET hold_id=?,bound_by='match' WHERE keep_id=? AND title_key=?`, h.ID, many.ID, parked[0].TitleKey))
 	// Running work on three nodes, written directly so no lease can expire
 	// while the fixture is built.
 	for i := range 300 {
 		key := next()
-		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, show.ID, key))
+		must(db.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?)`, many.ID, key))
 		must(db.ExecContext(ctx, `INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,kind,status,owner_node,lease_until,created_at,updated_at)
- VALUES(?,?,1,1,'add','running',?,?,?,?)`, show.ID, key, string(rune('a'+i%3)), nowMS+int64(i+1)*10_000, nowMS, nowMS))
+ VALUES(?,?,1,1,'add','running',?,?,?,?)`, many.ID, key, string(rune('a'+i%3)), nowMS+int64(i+1)*10_000, nowMS, nowMS))
 	}
 	var total, done, evidence, due int
-	check(t, db.QueryRowContext(ctx, `SELECT COUNT(*), SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), SUM(CASE WHEN park='evidence' THEN 1 ELSE 0 END), COUNT(due_at) FROM keep_jobs WHERE keep_id=?`, show.ID).Scan(&total, &done, &evidence, &due))
+	check(t, db.QueryRowContext(ctx, `SELECT COUNT(*), SUM(CASE WHEN status='done' THEN 1 ELSE 0 END), SUM(CASE WHEN park='evidence' THEN 1 ELSE 0 END), COUNT(due_at) FROM keep_jobs WHERE keep_id=?`, many.ID).Scan(&total, &done, &evidence, &due))
 	if done < 8000 || evidence < 8000 || backlog != (due > 16000) {
-		t.Fatalf("the show has %d jobs: %d finished, %d evidence waits, %d with a deadline", total, done, evidence, due)
+		t.Fatalf("the keep has %d jobs: %d finished, %d evidence waits, %d with a deadline", total, done, evidence, due)
 	}
 	// An open dispatch for every running job, read earliest (the rows the
 	// dispatch deadline skips), and one for each of the permanent parks.
@@ -647,8 +642,8 @@ func testDuePlans(t *testing.T, backlog bool) {
 		// Several parks are locked in ID order (lockIDs): a sort of the
 		// locked set alone, read from its partial index.
 		{"lock at start", "keep_jobs_parked", parkedSQL + order, nil},
-		{"lock by keep", "keep_jobs_parked", parkedSQL + " AND " + releaseKeep + order, []any{show.ID}},
-		{"title park", "keep_jobs_parked", titleParkSQL + order, []any{show.ID, parked[1].TitleKey}},
+		{"lock by keep", "keep_jobs_parked", parkedSQL + " AND " + releaseKeep + order, []any{many.ID}},
+		{"title park", "keep_jobs_parked", titleParkSQL + order, []any{many.ID, parked[1].TitleKey}},
 		{"parked by hold", "keep_bindings_hold", parkedSQL + " AND " + releaseHold + order, []any{h.ID}},
 		// The updates then change the locked IDs only.
 		{"release locked", "PRIMARY KEY|keep_jobs_pkey", releaseSQL + " IN (?,?,?)", []any{nowMS, parked[1].ID, parked[2].ID, parked[3].ID}},
@@ -689,7 +684,7 @@ func testDuePlans(t *testing.T, backlog bool) {
 				ok = ok || all
 			}
 			// A release or a lock touches one keep, title, hold or job: it
-			// must not walk the show's history.
+			// must not walk the keep's history.
 			walks := strings.Contains(plan, "keep_jobs_latest") || strings.Contains(plan, "keep_jobs_active") || strings.Contains(plan, "SCAN keep_jobs\n")
 			sorts := (strings.Contains(plan, "TEMP B-TREE") || strings.Contains(plan, "Sort")) && !strings.HasSuffix(q.query, order)
 			if !ok || walks || sorts || strings.Contains(plan, "Seq Scan on keep_jobs") || strings.Contains(plan, "Seq Scan on keep_bindings") || strings.Contains(plan, "SCAN keep_bindings\n") {

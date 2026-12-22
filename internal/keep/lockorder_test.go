@@ -5,20 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"maps"
-	"slices"
 	"testing"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// parkFixture is two show keeps, A and B, with two episodes each, all four
-// bound to one provisional Usenet hold and parked permanently. The jobs'
-// IDs run against both the index order (keep, title) and the heap order:
-// the lowest ID is the last episode of B and its row was rewritten last.
+// parkFixture is four kept episodes, all bound to one provisional Usenet
+// hold and parked permanently. The jobs' IDs run against both the index
+// order (keep, title) and the heap order: the lowest ID is of the last keep
+// and its row was rewritten last.
 type parkFixture struct {
-	a, b Keep
 	hold Hold
 	jobs []Job // ascending ID
 }
@@ -26,21 +23,13 @@ type parkFixture struct {
 func newParkFixture(t *testing.T, s *Store, db *sql.DB) parkFixture {
 	t.Helper()
 	ctx := t.Context()
-	f := parkFixture{
-		a:    must(s.Add(ctx, Keep{TitleKey: core.ShowKey(1), Scope: ScopeShow}, owner)),
-		b:    must(s.Add(ctx, Keep{TitleKey: core.ShowKey(2), Scope: ScopeShow}, owner)),
-		hold: must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:pack"})),
+	f := parkFixture{hold: must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:pack"}))}
+	for e := 1; e <= 4; e++ {
+		k := keptEpisode(t, s, 1, e)
+		check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: f.hold.ID, BoundBy: BoundByMatch}))
 	}
-	type title struct {
-		k  Keep
-		ep core.RatingKey
-	}
-	titles := []title{{f.b, core.EpisodeKey(2, 1, 2)}, {f.b, core.EpisodeKey(2, 1, 1)}, {f.a, core.EpisodeKey(1, 1, 2)}, {f.a, core.EpisodeKey(1, 1, 1)}}
-	for _, x := range slices.Backward(titles) {
-		check(t, s.Bind(ctx, Binding{KeepID: x.k.ID, KeepRevision: x.k.Revision, TitleKey: x.ep, Revision: 1, HoldID: f.hold.ID, BoundBy: BoundByMatch}))
-	}
-	for _, x := range titles {
-		f.jobs = append(f.jobs, must(s.AddJob(ctx, Job{KeepID: x.k.ID, TitleKey: x.ep, Kind: JobAdd, Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})))
+	for e := 4; e > 0; e-- {
+		f.jobs = append(f.jobs, episodeJob(t, s, 1, e, Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent}))
 	}
 	must(db.ExecContext(ctx, `UPDATE keep_jobs SET updated_at=updated_at+1 WHERE id=?`, f.jobs[0].ID))
 	return f
@@ -60,19 +49,19 @@ func TestJobLocksAscend(t *testing.T) {
 		{"leadership start", func(f parkFixture) []Job { return f.jobs }, func(ctx context.Context, s *Store, _ parkFixture) (int, error) {
 			return s.RequeueParked(ctx)
 		}, nil},
-		{"settings", func(f parkFixture) []Job { return f.jobs[2:] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
-			_, err := s.Update(ctx, f.a)
-			return 2, err
+		{"settings", func(f parkFixture) []Job { return f.jobs[2:3] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
+			_, err := s.Update(ctx, must(s.Get(ctx, f.jobs[2].KeepID)))
+			return 1, err
 		}, nil},
 		{"rekey", func(f parkFixture) []Job { return f.jobs }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
 			_, err := s.RekeyUsenet(ctx, f.hold.ID, "nzb:pack")
 			return 4, err
 		}, nil},
-		{"unkeep", func(f parkFixture) []Job { return f.jobs[2:] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
-			_, err := s.RemoveReason(ctx, f.a.ID, owner)
+		{"unkeep", func(f parkFixture) []Job { return f.jobs[2:3] }, func(ctx context.Context, s *Store, f parkFixture) (int, error) {
+			_, err := s.RemoveReason(ctx, f.jobs[2].KeepID, owner)
 			return 0, err
 		}, func(f parkFixture) map[int64]string {
-			return map[int64]string{f.jobs[0].ID: ParkPermanent, f.jobs[1].ID: ParkPermanent}
+			return map[int64]string{f.jobs[0].ID: ParkPermanent, f.jobs[1].ID: ParkPermanent, f.jobs[3].ID: ParkPermanent}
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

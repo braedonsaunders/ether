@@ -104,7 +104,7 @@ func checkNeeds(t *testing.T, s *Store) {
 func TestNeedTransitions(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
-	var k, show, five Keep
+	var k, ep, five Keep
 	var j, old, fj Job
 	var pack, other Hold
 	var d Dispatch
@@ -124,7 +124,6 @@ func TestNeedTransitions(t *testing.T) {
 		}
 		j = must(s.Job(ctx, j.ID))
 	}
-	episode := func(n int) core.RatingKey { return core.EpisodeKey(3, 1, n) }
 	for _, step := range []struct {
 		name  string
 		apply func()
@@ -216,16 +215,16 @@ func TestNeedTransitions(t *testing.T) {
 				return j, nil
 			}))
 		}},
-		{"show", func() {
-			show = must(s.Add(ctx, Keep{TitleKey: core.ShowKey(3), Scope: ScopeShow}, owner))
+		{"pack", func() {
 			pack = must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "pre:pack"}))
 			for n := 1; n <= 2; n++ {
-				check(t, s.Bind(ctx, Binding{KeepID: show.ID, KeepRevision: show.Revision, TitleKey: episode(n), Revision: 1, HoldID: pack.ID, BoundBy: BoundByMatch}))
+				ep = keptEpisode(t, s, 3, n)
+				check(t, s.Bind(ctx, Binding{KeepID: ep.ID, KeepRevision: ep.Revision, TitleKey: ep.TitleKey, Revision: 1, HoldID: pack.ID, BoundBy: BoundByMatch}))
 			}
 		}},
 		{"permanent park", func() {
-			must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: episode(1), Kind: JobAdd, Status: JobParked, Outcome: JobExhausted, WaitUntil: Passive, Park: ParkPermanent}))
-			must(s.AddJob(ctx, Job{KeepID: show.ID, TitleKey: episode(2), Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
+			episodeJob(t, s, 3, 1, Job{Status: JobParked, Outcome: JobExhausted, WaitUntil: Passive, Park: ParkPermanent})
+			episodeJob(t, s, 3, 2, Job{Status: JobFailed, Outcome: JobExhausted})
 		}},
 		{"rekey onto known content", func() {
 			other = must(s.PutHold(ctx, Hold{Protocol: "usenet", ContentKey: "nzb:known"}))
@@ -247,7 +246,7 @@ func TestNeedTransitions(t *testing.T) {
 		checkNeeds(t, s)
 	}
 	// A wrong stored warning, as a dump could carry, is not believed.
-	must(db.ExecContext(ctx, `UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, show.ID))
+	must(db.ExecContext(ctx, `UPDATE keep_bindings SET job_need='exhausted' WHERE keep_id=?`, ep.ID))
 	var dump bytes.Buffer
 	check(t, store.ExportLogical(ctx, db, &dump))
 	dst := store.OpenTest(t)

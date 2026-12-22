@@ -69,12 +69,12 @@ func TestContentIdentity(t *testing.T) {
 func TestEpisodePublication(t *testing.T) {
 	s, db, clock := newTestStore(t)
 	ctx := t.Context()
-	k := must(s.Add(ctx, Keep{TitleKey: core.ShowKey(9), Scope: ScopeShow}, owner))
-	queue := func(n int) Job {
-		return must(s.AddJob(ctx, Job{KeepID: k.ID, TitleKey: core.EpisodeKey(9, 1, n), Kind: JobAdd}))
-	}
+	queue := func(n int) Job { return episodeJob(t, s, 9, n, Job{}) }
 	one, two, stale := queue(1), queue(2), queue(1)
 	s = clock.store(db)
+	bindings := func() []Binding {
+		return append(must(s.Bindings(ctx, one.KeepID)), must(s.Bindings(ctx, two.KeepID))...)
+	}
 	publish := func(j Job, name string) error {
 		return s.Publish(ctx, must(s.Job(ctx, j.ID)), Hold{ReleaseID: name, Name: name, Protocol: "torrent", ContentKey: "abc"}, Route{AccountFP: "account", ProviderID: "rd", ItemID: name, Origin: OriginAdded, Status: RoutePresent}, Binding{BoundBy: BoundByAdd, FilePath: name})
 	}
@@ -83,7 +83,7 @@ func TestEpisodePublication(t *testing.T) {
 	if err := publish(stale, "overwrite"); !errors.Is(err, ErrStale) {
 		t.Fatalf("stale title: %v", err)
 	}
-	bs := must(s.Bindings(ctx, k.ID))
+	bs, k := bindings(), must(s.Get(ctx, two.KeepID))
 	if len(bs) != 2 || bs[0].FilePath != "first" || bs[1].FilePath != "second" || bs[0].KeepRevision != k.Revision || bs[0].HoldID != bs[1].HoldID {
 		t.Fatal(bs)
 	}
@@ -97,16 +97,16 @@ func TestEpisodePublication(t *testing.T) {
 	if err := publish(edit, "old settings"); !errors.Is(err, ErrStale) {
 		t.Fatalf("stale keep: %v", err)
 	}
-	b := must(s.Bindings(ctx, k.ID))[0]
+	b := bindings()[0]
 	b.RecentLosses = []time.Time{clock.t}
 	b.PutBacks = 1
 	check(t, s.UpdateHistory(ctx, b))
 	if err := s.UpdateHistory(ctx, b); !errors.Is(err, ErrStale) {
 		t.Fatal("stale history", err)
 	}
-	check(t, s.Unbind(ctx, must(s.Bindings(ctx, k.ID))[0]))
+	check(t, s.Unbind(ctx, bindings()[0]))
 	verify := func(bound bool) {
-		bs := must(s.Bindings(ctx, k.ID))
+		bs := bindings()
 		if len(bs) != 2 || (bs[0].HoldID != 0) != bound || bs[0].PutBacks != 1 || len(bs[0].RecentLosses) != 1 || !bs[0].RecentLosses[0].Equal(clock.t) || len(bs[1].RecentLosses) != 0 || bs[1].PutBacks != 0 {
 			t.Fatal(bs)
 		}

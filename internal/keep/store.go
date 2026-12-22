@@ -94,8 +94,7 @@ const (
 	BoundByDelivery BoundBy = "delivery" // it played
 )
 
-// Binding is a keep's current hold for one title: the kept title, or an
-// episode of a kept show.
+// Binding is a keep's current hold for its title. A show has none.
 type Binding struct {
 	ReleaseID       string        // the chosen release of this file, even when the content is shared
 	proof           *torrentProof // only supplied by a fresh file check
@@ -718,14 +717,10 @@ func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, 
 	return st.recordKept(ctx, k, r)
 }
 
+// covers reports whether the keep can have a copy of title and a job for it.
+// A show has neither: each of its episodes is kept by itself (locks.go).
 func (k Keep) covers(title core.RatingKey) bool {
-	if k.Scope == ScopeShow {
-		// Allocated keys do not encode ancestry. The caller must verify
-		// those relationships against the catalogue.
-		return k.TitleKey.Kind() == core.KindShow && title.Kind() == core.KindEpisode &&
-			(title.Allocated() || k.TitleKey.Allocated() || title.TMDB() == k.TitleKey.TMDB())
-	}
-	return title != 0 && title == k.TitleKey
+	return k.Scope == ScopeTitle && title != 0 && title == k.TitleKey
 }
 
 func validReason(reason string) bool {

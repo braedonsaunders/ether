@@ -327,11 +327,6 @@ func (s *Store) Bind(ctx context.Context, b Binding) error {
 		if err != nil {
 			return err
 		}
-		if b.Revision == 1 && k.Scope == ScopeShow && k.covers(b.TitleKey) {
-			if _, err := tx.ExecContext(ctx, `INSERT INTO keep_bindings(keep_id,title_key) VALUES(?,?) ON CONFLICT DO NOTHING`, k.ID, b.TitleKey); err != nil {
-				return err
-			}
-		}
 		former, err := st.lockChoice(ctx, b.KeepID, b.TitleKey)
 		if err != nil {
 			return err
