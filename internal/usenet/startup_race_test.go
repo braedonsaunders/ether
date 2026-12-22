@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,5 +248,65 @@ func TestStartupRaceCountsRememberedRefusals(t *testing.T) {
 		if s.BodyRequests(id) != want {
 			t.Fatalf("provider %d: BODY %d, want %d", i, s.BodyRequests(id), want)
 		}
+	}
+}
+
+// Playback drops a source that receives nothing for four seconds, so the
+// winner's bytes must be reported while they arrive.
+func TestStartupRaceReportsProgress(t *testing.T) {
+	const id = "progress@x"
+	payload := bytes.Repeat([]byte("x"), 300<<10)
+	servers, providers := raceFarm(t, 4, 0)
+	addSeg(t, servers[2], id, payload)
+	f := newFetcher(t, providers, Options{})
+	var received atomic.Int64
+	ctx := core.WithSourceProgress(startupCtx(context.Background()), &core.SourceProgress{
+		Received: func(n int) { received.Add(int64(n)) },
+	})
+	// Not live: a live fetch counts through its own path as well.
+	if _, err := f.Body(ctx, id, nil, core.PriorityPrefetch); err != nil {
+		t.Fatal(err)
+	}
+	if n := received.Load(); n < int64(len(payload)) {
+		t.Fatalf("reported %d bytes of %d", n, len(payload))
+	}
+}
+
+// The pool's own retry of a broken winner is used, not thrown away.
+func TestStartupRaceWinnerRetryCounts(t *testing.T) {
+	const id = "break@x"
+	payload := bytes.Repeat([]byte("x"), 200<<10)
+	servers, providers := raceFarm(t, 4, 0)
+	providers[3].Backfill = true
+	addSeg(t, servers[3], id, payload)
+	var asked atomic.Int64
+	servers[3].SetFault(func(cmd, _ string) nntptest.Fault {
+		return nntptest.Fault{Truncate: cmd == "BODY" && asked.Add(1) == 1}
+	})
+	f := newFetcher(t, providers, Options{})
+	wantBody(t, f, id, string(payload))
+	if n := asked.Load(); n != 2 {
+		t.Fatalf("the paid account was asked %d times, want 2", n)
+	}
+}
+
+// A caller that gives up keeps the refusals it already paid for.
+func TestStartupRaceCancelKeepsRefusals(t *testing.T) {
+	const id = "gone@x"
+	servers, providers := raceFarm(t, 6, 0)
+	servers[5].SetFault(onBody(nntptest.Fault{Delay: 2600 * time.Millisecond}))
+	f := newFetcher(t, providers, Options{})
+	ctx, cancel := context.WithTimeout(startupCtx(context.Background()), 500*time.Millisecond)
+	defer cancel()
+	if _, err := f.Body(ctx, id, nil, core.PriorityLive); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("err = %v, want deadline exceeded", err)
+	}
+	// The live path returns before its fetch has finished its bookkeeping.
+	deadline := time.Now().Add(time.Second)
+	for len(f.misses.get("<"+id+">")) < 5 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if n := len(f.misses.get("<" + id + ">")); n != 5 {
+		t.Fatalf("remembered %d refusals, want 5", n)
 	}
 }

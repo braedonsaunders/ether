@@ -65,7 +65,7 @@ type raceAnswer struct {
 // answered, or when startupRaceTimeout passes without a winner.
 // Providers already known to miss, locked out, backing off or cooling down
 // are not asked.
-func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []string, prio core.Priority, rest []*pool, known []string) (out raceOutcome, ok bool) {
+func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []string, prio core.Priority, rest []*pool, known []string) (out raceOutcome) {
 	var free, paid []*pool
 	for _, p := range rest {
 		if slices.Contains(known, p.key) || p.brk.accountCooldown() != nil || p.brk.allow() != nil {
@@ -78,7 +78,7 @@ func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []strin
 		}
 	}
 	if len(free)+len(paid) < 2 {
-		return out, false
+		return out
 	}
 	started := time.Now()
 	// A loser still waiting for its reply finishes on its own within the
@@ -94,6 +94,9 @@ func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []strin
 	claim := func(p *pool) bool {
 		mu.Lock()
 		defer mu.Unlock()
+		if winner == p {
+			return true // its connection broke and the pool is trying again
+		}
 		if winner != nil || expired {
 			return false
 		}
@@ -159,6 +162,17 @@ func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []strin
 	head := time.NewTimer(startupRacePaidDelay)
 	defer head.Stop()
 
+	note := func(a raceAnswer) {
+		if a.started {
+			out.present = append(out.present, a.p)
+		}
+		switch {
+		case a.err == nil:
+			out.winner, out.part = a.p, a.part
+		case errors.Is(a.err, ErrNoSuchArticle):
+			out.missing = append(out.missing, raceMiss{a.p, a.err})
+		}
+	}
 	answered := 0
 	for answered < out.asked || len(paid) > 0 {
 		if answered == out.asked {
@@ -167,22 +181,24 @@ func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []strin
 		}
 		select {
 		case <-ctx.Done():
-			return out, true
+			// Keep the refusals that already arrived: the next read of this
+			// article must not ask those providers again.
+			for {
+				select {
+				case a := <-answers:
+					note(a)
+					continue
+				default:
+				}
+				return out
+			}
 		case <-head.C:
 			if len(paid) > 0 {
 				askPaid()
 			}
 		case a := <-answers:
 			answered++
-			if a.started {
-				out.present = append(out.present, a.p)
-			}
-			switch {
-			case a.err == nil:
-				out.winner, out.part = a.p, a.part
-			case errors.Is(a.err, ErrNoSuchArticle):
-				out.missing = append(out.missing, raceMiss{a.p, a.err})
-			}
+			note(a)
 		}
 		mu.Lock()
 		over := winner != nil && (out.winner != nil || slices.Contains(out.present, winner))
@@ -203,7 +219,7 @@ func (f *Fetcher) startupBodyRace(ctx context.Context, id string, groups []strin
 			"duration", time.Since(started),
 		)
 	}
-	return out, true
+	return out
 }
 
 // raceBody asks p for one article on a connection of its own. begin is called
@@ -225,6 +241,11 @@ func (f *Fetcher) raceBody(ctx context.Context, cancel context.CancelFunc, p *po
 		}
 		before := c.wireBytes()
 		defer func() { wire += c.wireBytes() - before }()
+		if sp := core.SourceProgressFrom(ctx); sp != nil && sp.Received != nil {
+			// Playback drops a source that receives nothing for a while.
+			c.wireConn.onRead = sp.Received
+			defer func() { c.wireConn.onRead = nil }()
+		}
 		br, err := c.body(ctx, id, nil, nil)
 		if err != nil {
 			return err
@@ -232,6 +253,7 @@ func (f *Fetcher) raceBody(ctx context.Context, cancel context.CancelFunc, p *po
 		bodyStarted = true
 		if lost || !begin() {
 			lost = true
+			c.wireConn.onRead = nil
 			if paid {
 				c.broken = true
 				br.finish(errBodyRaceSettled)

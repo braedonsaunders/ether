@@ -612,12 +612,12 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	if !metered {
 		req.joinable = func(p *pool) bool { return p.joinableLimited(id, groups, rprio, articleDecodeLimit(ctx)) }
 	}
-	req.race = func(ctx context.Context, rest []*pool, known []string) (raceOutcome, bool) {
-		out, ok := f.startupBodyRace(ctx, id, groups, prio, rest, known)
+	req.race = func(ctx context.Context, rest []*pool, known []string) raceOutcome {
+		out := f.startupBodyRace(ctx, id, groups, prio, rest, known)
 		if out.winner != nil {
 			part = out.part
 		}
-		return out, ok
+		return out
 	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
 		if core.IsBackgroundCheck(ctx) {
@@ -1536,14 +1536,7 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 	refusals := 0
 	race := func(from int) (served bool, err error) {
 		raceable = false
-		out, raced := req.race(ctx, pools[from:], known)
-		if cerr := ctxErr(ctx); cerr != nil && out.winner == nil {
-			core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
-			return false, cerr
-		}
-		if !raced {
-			return false, nil
-		}
+		out := req.race(ctx, pools[from:], known)
 		for _, m := range out.missing {
 			// The same bookkeeping as a "no" in the loop below. The loop
 			// counts these providers when it skips them as known.
@@ -1571,6 +1564,10 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		}
 		w := out.winner
 		if w == nil {
+			if cerr := ctxErr(ctx); cerr != nil {
+				core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+				return false, cerr
+			}
 			return false, nil
 		}
 		evidence.NoteHost(w.cfg.Host)
