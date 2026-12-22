@@ -88,6 +88,7 @@ type AccountBackupInfo struct {
 
 const (
 	maxAccountBytes = 32 << 20
+	maxAccountRows  = 16000
 	// Ordinary backups: one of 1,200 items takes about 267 KB, so the number
 	// is reached before the size.
 	accountKeepFor                 = 7 * 24 * time.Hour
@@ -117,7 +118,18 @@ var (
 	accountID      = regexp.MustCompile(`^v1-([0-9]{19})-(manual|scheduled|pre-delete|import)-(true|false)-[A-Z2-7]{26}$`)
 	accountHash    = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	errAccountFile = errors.New("invalid account backup")
+	errAccountRows = fmt.Errorf("%w: too many rows", errAccountFile)
 )
+
+// backupInfo is what a backup's id says of it.
+func backupInfo(id string) (AccountBackupInfo, bool) {
+	m := accountID.FindStringSubmatch(id)
+	if m == nil {
+		return AccountBackupInfo{}, false
+	}
+	n, err := strconv.ParseInt(m[1], 10, 64)
+	return AccountBackupInfo{ID: id, Reason: m[2], OK: m[3] == "true", Created: time.Unix(0, n).UTC()}, err == nil
+}
 
 func (b *AccountBackups) List(ctx context.Context) ([]AccountBackupInfo, error) {
 	if _, err := backupOwner(ctx); err != nil {
@@ -139,13 +151,8 @@ func (b *AccountBackups) List(ctx context.Context) ([]AccountBackupInfo, error) 
 		if !ok || !e.Type().IsRegular() {
 			continue
 		}
-		m := accountID.FindStringSubmatch(id)
-		if m == nil {
-			continue
-		}
-		n, err := strconv.ParseInt(m[1], 10, 64)
-		if err == nil {
-			list = append(list, AccountBackupInfo{ID: id, Reason: m[2], OK: m[3] == "true", Created: time.Unix(0, n).UTC()})
+		if info, ok := backupInfo(id); ok {
+			list = append(list, info)
 		}
 	}
 	slices.Reverse(list)
@@ -169,8 +176,11 @@ func (b *AccountBackups) Download(ctx context.Context, id string) ([]byte, error
 
 func decodeAccount(data []byte) ([]accountRow, error) {
 	var rows []accountRow
-	if len(data) > maxAccountBytes || json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 16000 {
+	if len(data) > maxAccountBytes || json.Unmarshal(data, &rows) != nil || rows == nil {
 		return nil, errAccountFile
+	}
+	if len(rows) > maxAccountRows {
+		return nil, errAccountRows
 	}
 	for i, r := range rows {
 		if !accountHash.MatchString(r.Hash) || r.Size < 0 {
@@ -181,16 +191,18 @@ func decodeAccount(data []byte) ([]accountRow, error) {
 	return rows, nil
 }
 
-func (b *AccountBackups) Import(ctx context.Context, data []byte) (string, error) {
+// Import stores an uploaded backup and says how many rows it has.
+func (b *AccountBackups) Import(ctx context.Context, data []byte) (id string, items int, err error) {
 	if _, err := backupOwner(ctx); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	rows, err := decodeAccount(data)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	// An upload has no account reading to establish completeness.
-	return b.save(ctx, "import", debrid.Observation{}, rows)
+	id, err = b.save(ctx, "import", debrid.Observation{}, rows)
+	return id, len(rows), err
 }
 
 func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Observation, rows []accountRow) (string, error) {
@@ -261,18 +273,20 @@ func (b *AccountBackups) room(reason string, size int) bool {
 	return files > 0 && bytes >= 0
 }
 
-func (b *AccountBackups) Take(ctx context.Context, providerID, reason string) (string, error) {
+// Take backs the account up and says how many items the backup has.
+func (b *AccountBackups) Take(ctx context.Context, providerID, reason string) (id string, items int, err error) {
 	if _, err := backupOwner(ctx); err != nil {
-		return "", err
+		return "", 0, err
 	}
 	if reason != "manual" && reason != "scheduled" || providerID == "" {
-		return "", errAccountFile
+		return "", 0, errAccountFile
 	}
 	o := b.read(ctx, providerID)
 	if o.ProviderID != providerID || o.Coverage == debrid.CoverageUnsupported {
-		return "", debrid.ErrUnsupported
+		return "", 0, debrid.ErrUnsupported
 	}
-	return b.capture(ctx, o, reason, o.Rows)
+	id, err = b.capture(ctx, o, reason, o.Rows)
+	return id, len(o.Rows), err
 }
 
 // BeforeDelete must succeed before the first delete. Never substitute
@@ -301,6 +315,9 @@ func (b *AccountBackups) capture(ctx context.Context, o debrid.Observation, reas
 	// Without rows only a whole answer says that the account is empty.
 	if !o.CanShowPresence() || len(items) == 0 && !o.CompleteForBackup(0) {
 		return "", errors.Join(debrid.ErrListIncomplete, o.Err)
+	}
+	if len(items) > maxAccountRows {
+		return "", errAccountRows
 	}
 	hashes := make([]string, len(items))
 	for i, item := range items {

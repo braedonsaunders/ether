@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/clusterbus"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
@@ -46,6 +47,8 @@ func (f *fakeRestore) Restore(hash, _ string) (debrid.RestoreOutcome, error, err
 
 func (f *fakeRestore) Sent() int { return len(f.asked) }
 
+func (f *fakeRestore) Selected() int { return 0 }
+
 func (f *fakeRestore) Listing() *debrid.RestoreListing { return f.listing }
 
 func (f *fakeRestore) Close() { f.closed++ }
@@ -69,7 +72,7 @@ func restoreFixture(t *testing.T, hashes ...string) (*AccountBackups, context.Co
 	if err != nil {
 		t.Fatal(err)
 	}
-	id, err := b.Import(ctx, data)
+	id, _, err := b.Import(ctx, data)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +163,7 @@ func TestAccountRestorePlanInPart(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			id, err := b.Import(ctx, data)
+			id, _, err := b.Import(ctx, data)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -229,7 +232,7 @@ func TestAccountRestoreDuplicates(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	data, _ := json.Marshal([]accountRow{{Filename: "a", Hash: backupHash}, {Filename: "b", Hash: backupHash, Private: true}})
-	if id, err = b.Import(ctx, data); err != nil {
+	if id, _, err = b.Import(ctx, data); err != nil {
 		t.Fatal(err)
 	}
 	if plan, err = b.Plan(ctx, id, "account"); err != nil || plan.Rows[0].Action != "private" || plan.Rows[1].Action != "duplicate" || plan.Token != "" {
@@ -478,7 +481,7 @@ func TestAccountPrivate(t *testing.T) {
 	for i, h := range []string{marked, later, plain} {
 		o.Rows = append(o.Rows, debrid.ObservedItem{Kind: debrid.ObservedTorrent, ID: fmt.Sprint(i), Hash: h, State: debrid.ObservedFinished})
 	}
-	id, err := b.Take(ctx, "account", "manual")
+	id, _, err := b.Take(ctx, "account", "manual")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +489,7 @@ func TestAccountPrivate(t *testing.T) {
 	if err != nil || strings.Count(string(data), "private") != 1 || !strings.Contains(string(data), marked+`","provider":"realdebrid","private":true`) {
 		t.Fatalf("%s %v", data, err)
 	}
-	if id, err = b.Import(ctx, data); err != nil {
+	if id, _, err = b.Import(ctx, data); err != nil {
 		t.Fatal(err)
 	}
 	// Known now, not when the backup was taken; the flag stands alone.
@@ -570,7 +573,7 @@ func TestAccountBackupCompleteness(t *testing.T) {
 				})
 				ctx := context.WithValue(t.Context(), accessKey{}, Access{Owner: true, OwnerID: 7})
 				b := NewAccountBackups(t.TempDir(), s)
-				id, err := b.Take(ctx, "account", "manual")
+				id, _, err := b.Take(ctx, "account", "manual")
 				if tc.list == "" {
 					if !errors.Is(err, debrid.ErrUnsupported) {
 						t.Fatal(err)
@@ -592,7 +595,7 @@ func TestAccountBackupCompleteness(t *testing.T) {
 				if err != nil || len(list) != 1 || list[0].OK != whole {
 					t.Errorf("list %+v err %v, want whole %v", list, err, whole)
 				}
-				id, err = b.Import(ctx, []byte(`[{"hash":"`+strings.Repeat("1", 40)+`"}]`))
+				id, _, err = b.Import(ctx, []byte(`[{"hash":"`+strings.Repeat("1", 40)+`"}]`))
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -656,7 +659,7 @@ func TestAccountRestoreNeverDeletes(t *testing.T) {
 	})
 	ctx := context.WithValue(t.Context(), accessKey{}, Access{Owner: true, OwnerID: 7})
 	b := NewAccountBackups(t.TempDir(), s)
-	id, err := b.Take(ctx, "account", "manual")
+	id, _, err := b.Take(ctx, "account", "manual")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -664,10 +667,10 @@ func TestAccountRestoreNeverDeletes(t *testing.T) {
 	if want := `[{"filename":"pack","hash":"` + backupHash + `","size":43,"added":"2026-01-01T00:00:00Z","provider":"torbox"}]`; err != nil || string(data) != want {
 		t.Fatalf("backup %s, %v", data, err)
 	}
-	if _, err := b.Take(ctx, "unknown", "manual"); !errors.Is(err, debrid.ErrUnsupported) {
+	if _, _, err := b.Take(ctx, "unknown", "manual"); !errors.Is(err, debrid.ErrUnsupported) {
 		t.Fatalf("unknown account: %v", err)
 	}
-	id, err = b.Import(ctx, []byte(`[{"filename":"pack","hash":"`+backupHash+`"},{"filename":"gone","hash":"`+missing+`"},{"filename":"slow","hash":"`+slow+`"}]`))
+	id, _, err = b.Import(ctx, []byte(`[{"filename":"pack","hash":"`+backupHash+`"},{"filename":"gone","hash":"`+missing+`"},{"filename":"slow","hash":"`+slow+`"}]`))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -702,6 +705,195 @@ func TestAccountRestoreNeverDeletes(t *testing.T) {
 	for _, call := range calls {
 		if strings.Contains(call, "DELETE") || strings.Contains(call, "controltorrent") {
 			t.Errorf("sent %s", call)
+		}
+	}
+}
+
+// A token is spent when it is taken, and not by a refusal. A run tells of
+// every row it asked for, and ends when it is told to.
+func TestAccountRestoreTake(t *testing.T) {
+	first, second := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	b, ctx, _, now, f, id := restoreFixture(t, first, second)
+	plan, err := b.Plan(ctx, id, "account")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, rows := range [][]int{nil, {}, {2}, {0, 0}, {0, 1, 0}} {
+		if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: rows}, nil); !errors.Is(err, errRestoreChoice) {
+			t.Errorf("%v: %v", rows, err)
+		}
+	}
+	if _, err := b.take(t.Context(), plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); err == nil {
+		t.Error("taken by somebody else")
+	}
+	no := errors.New("no")
+	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, func(*restorePreview) error { return no }); !errors.Is(err, no) {
+		t.Error(err)
+	}
+	if at, good := b.expires(plan.Token); !good || !at.Equal(now.Add(providerImportTTL)) {
+		t.Fatal("a refusal spent the token")
+	}
+	p, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil)
+	if err != nil || !slices.Equal(p.open, []int{0, 1}) {
+		t.Fatal(p, err)
+	}
+	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil); !errors.Is(err, errRestorePlan) {
+		t.Fatal("taken twice", err)
+	}
+	f.answers[second] = restoreAnswer{outcome: debrid.RestoreChoosing, reason: errors.New("not yet")}
+	var heard []string
+	var fails error
+	each := func(s restoreStep) error {
+		heard = append(heard, fmt.Sprintf("%d %s %t %t", s.index, s.row.Outcome, s.sent, s.open))
+		return fails
+	}
+	if _, err := b.work(ctx, &p, each); err != nil || !slices.Equal(p.open, []int{1}) {
+		t.Fatal(p.open, err)
+	}
+	if want := []string{"0 added true false", "1 files still to be chosen true true"}; !slices.Equal(heard, want) {
+		t.Errorf("heard %q", heard)
+	}
+	token, ok := b.goOn(p, *now)
+	if _, err := b.take(ctx, token, AccountRestoreChoice{Rows: []int{1}}, nil); !ok || !errors.Is(err, errRestoreChoice) {
+		t.Errorf("going on with rows: %v", err)
+	}
+	if _, ok := b.goOn(p, *now); ok {
+		t.Error("offered beside a newer plan")
+	}
+	if p, err = b.take(ctx, token, AccountRestoreChoice{Rows: []int{}}, nil); err != nil || !slices.Equal(p.open, []int{1}) {
+		t.Fatal(p.open, err)
+	}
+
+	if plan, err = b.Plan(ctx, id, "account"); err != nil {
+		t.Fatal(err)
+	}
+	if p, err = b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{1, 0}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	fails, f.asked = no, nil
+	if _, err := b.work(ctx, &p, each); !errors.Is(err, no) || len(f.asked) != 1 || !slices.Equal(p.open, []int{0, 1}) {
+		t.Errorf("told to end: %v, asked %v, left %v", err, f.asked, p.open)
+	}
+	if plan, err = b.Plan(ctx, id, "account"); err != nil {
+		t.Fatal(err)
+	}
+	*now = now.Add(providerImportTTL)
+	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); !errors.Is(err, errRestorePlan) || errors.Is(err, errRestoreChoice) {
+		t.Errorf("expired: %v", err)
+	}
+}
+
+// A list that is too long for a plan is not stored either.
+func TestAccountBackupRows(t *testing.T) {
+	b, ctx, o, _ := backupFixture(t)
+	var rows []accountRow
+	for i := range maxAccountRows + 1 {
+		hash := fmt.Sprintf("%040x", i)
+		rows = append(rows, accountRow{Filename: "name", Hash: hash})
+		o.Rows = append(o.Rows, debrid.ObservedItem{Kind: debrid.ObservedTorrent, ID: fmt.Sprint(i + 1), Hash: hash})
+	}
+	data, err := json.Marshal(rows)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := b.Take(ctx, "account", "manual"); !errors.Is(err, errAccountRows) {
+		t.Error(err)
+	}
+	if _, _, err := b.Import(ctx, data); !errors.Is(err, errAccountRows) {
+		t.Error(err)
+	}
+	if list, err := b.List(ctx); err != nil || len(list) != 0 {
+		t.Fatal(list, err)
+	}
+	o.Rows = o.Rows[1:]
+	if _, items, err := b.Take(ctx, "account", "manual"); err != nil || items != maxAccountRows {
+		t.Error(items, err)
+	}
+}
+
+// Every account in use is named by the id it answers to. Two that answer to
+// one id are refused, and a name does not repeat the key.
+func TestAccountsById(t *testing.T) {
+	account := func(id, name, key string, on bool) config.DebridProvider {
+		return config.DebridProvider{ID: id, Name: name, Kind: config.DebridTorBox, APIKey: key, Enabled: on}
+	}
+	s := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{account("", "First", "key-one", true), account("torbox-0", "Second", "key-two", true),
+		account("own", "with key-three in it", "key-three", true), account("off", "Off", "key-four", false)}},
+		debrid.Options{DB: store.OpenTest(t), InstallID: "test", Logger: slog.New(slog.DiscardHandler)})
+	t.Cleanup(s.Close)
+	var got []string
+	for _, a := range s.Accounts() {
+		got = append(got, a.ID+" "+a.Name)
+	}
+	if want := []string{"torbox-0 First", "torbox-0 Second", "own TorBox"}; !slices.Equal(got, want) {
+		t.Errorf("accounts %q", got)
+	}
+	for id, want := range map[string]error{"torbox-0": debrid.ErrAccountAmbiguous, "own": nil, "": debrid.ErrNoProvider, "off": debrid.ErrNoProvider} {
+		if err := s.CanList(id); !errors.Is(err, want) {
+			t.Errorf("%q: backup %v", id, err)
+		}
+		if err := s.CanRestore(id); !errors.Is(err, want) {
+			t.Errorf("%q: restore %v", id, err)
+		}
+	}
+}
+
+// What a page is told before it asks for a backup or a restore.
+func TestAccountReadiness(t *testing.T) {
+	quiet := accountTransport(func(r *http.Request) (int, string) { t.Errorf("sent %s", r.URL.Path); return 500, "" })
+	seen := map[string]bool{}
+	for _, tc := range []struct {
+		kind          string
+		list, restore error
+		mayDownload   bool
+	}{
+		{config.DebridRealDebrid, nil, debrid.ErrKeepAddsOff, true},
+		{config.DebridAllDebrid, nil, debrid.ErrKeepAddsOff, true},
+		{config.DebridTorBox, nil, debrid.ErrKeepAddsOff, false},
+		{config.DebridTorrin, nil, debrid.ErrKeepUnmeasured, true},
+		{config.DebridOffcloud, nil, debrid.ErrRestoreListing, true},
+		{config.DebridPremiumize, debrid.ErrUnsupported, debrid.ErrRestoreListing, true},
+		{config.DebridDebridLink, nil, debrid.ErrKeepUnmeasured, true},
+		{config.DebridDebridge, debrid.ErrUnsupported, debrid.ErrRestoreListing, true},
+		{config.DebridEasyDebrid, debrid.ErrUnsupported, debrid.ErrRestoreListing, true},
+		{config.DebridDebrider, debrid.ErrUnsupported, debrid.ErrRestoreListing, true},
+	} {
+		seen[tc.kind] = true
+		s := accountService(t, tc.kind, quiet)
+		if err := s.CanList("account"); !errors.Is(err, tc.list) {
+			t.Errorf("%s: backup %v", tc.kind, err)
+		}
+		if err := s.RestoreReady("account"); !errors.Is(err, tc.restore) {
+			t.Errorf("%s: restore %v", tc.kind, err)
+		}
+		if errors.Is(tc.restore, debrid.ErrKeepAddsOff) {
+			if err := s.SetKeepAdds(true, tc.kind); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.RestoreReady("account"); err != nil {
+				t.Errorf("%s with adds on: %v", tc.kind, err)
+			}
+		}
+		for _, cachedOnly := range []bool{true, false} {
+			cfg := s.Config()
+			cfg.CachedOnly = cachedOnly
+			s.UpdateConfig(cfg)
+			if got := s.RestoreNeedsAgreement("account"); got != (tc.mayDownload && cachedOnly) {
+				t.Errorf("%s, cached only %t: needs an agreement %t", tc.kind, cachedOnly, got)
+			}
+		}
+		if s.CanList("other") == nil || s.RestoreReady("other") == nil {
+			t.Errorf("%s: an account that is not there", tc.kind)
+		}
+		s.SetCluster(clusterbus.NewHub().Node("a"))
+		if err := s.RestoreReady("account"); !errors.Is(err, debrid.ErrRestoreCluster) {
+			t.Errorf("%s in a cluster: %v", tc.kind, err)
+		}
+		s.SetCluster(nil)
+	}
+	for _, kind := range config.DebridKinds {
+		if !seen[kind] {
+			t.Errorf("%s is not in this test", kind)
 		}
 	}
 }

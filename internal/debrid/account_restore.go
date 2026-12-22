@@ -257,6 +257,7 @@ type AccountRestore struct {
 	done    map[string]restoredRow
 	reread  map[string]bool // hashes the account was read again for
 	sent    int             // adds that left
+	chosen  int             // file selections that may have left
 	agreed  bool
 }
 
@@ -290,9 +291,9 @@ func (r *AccountRestore) mayDownload() error {
 // CanRestore says why an account's provider allows no restore at all: it
 // cannot say what is missing, or Ether has no measured pace for adds there.
 func (s *Service) CanRestore(providerID string) error {
-	e := s.entryByID(providerID)
-	if e == nil {
-		return ErrNoProvider
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return err
 	}
 	kind := e.config().Kind
 	if policy := keepPolicies[kind]; !policy.lists || policy.history {
@@ -302,6 +303,80 @@ func (s *Service) CanRestore(providerID string) error {
 		return fmt.Errorf("%w: %s", ErrKeepUnmeasured, kind)
 	}
 	return nil
+}
+
+// ErrAccountAmbiguous: two accounts in use answer to the same id.
+var ErrAccountAmbiguous = errors.New("debrid: two accounts have the same id")
+
+// oneAccount is the account in use with that id, when it is the only one.
+func (s *Service) oneAccount(id string) (*entry, error) {
+	var found *entry
+	for _, e := range s.active() {
+		if e.config().ID != id {
+			continue
+		}
+		if found != nil {
+			return nil, ErrAccountAmbiguous
+		}
+		found = e
+	}
+	if found == nil {
+		return nil, ErrNoProvider
+	}
+	return found, nil
+}
+
+// AccountRef names an account in use by the id it is asked for with.
+type AccountRef struct{ ID, Name, Kind string }
+
+// Accounts are the accounts in use. A name that holds the account's key is
+// not repeated.
+func (s *Service) Accounts() []AccountRef {
+	var out []AccountRef
+	for _, e := range s.active() {
+		c := e.config()
+		if providerCredentialEcho(c.APIKey, c.Name) {
+			c.Name = ""
+		}
+		out = append(out, AccountRef{ID: c.ID, Name: displayName(c), Kind: c.Kind})
+	}
+	return out
+}
+
+// CanList says why nothing on an account can be backed up: it is not in use,
+// or its provider has no listing by hash.
+func (s *Service) CanList(providerID string) error {
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return err
+	}
+	if !keepPolicies[e.config().Kind].lists {
+		return ErrUnsupported
+	}
+	return nil
+}
+
+// RestoreReady says why a restore to the account would be refused now. It is
+// for showing: BeginRestore asks again.
+func (s *Service) RestoreReady(providerID string) error {
+	if s.clusterNode() != nil {
+		return ErrRestoreCluster
+	}
+	if err := s.CanRestore(providerID); err != nil {
+		return err
+	}
+	if e := s.entryByID(providerID); e == nil {
+		return ErrNoProvider
+	} else if !s.keepAdds.enabled(keepClass(e.config().Kind)) {
+		return ErrKeepAddsOff
+	}
+	return nil
+}
+
+// RestoreNeedsAgreement reports that a restore to the account ends in
+// ErrRestoreDownloads unless the person agrees to downloads.
+func (s *Service) RestoreNeedsAgreement(providerID string) bool {
+	return s.RestoreMayDownload(providerID) && s.Config().CachedOnly
 }
 
 // BeginRestore starts a restore on the provider, which must still be the
@@ -338,6 +413,12 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 	}
 	work, cancel := context.WithCancel(work)
 	stop := context.AfterFunc(ctx, cancel)
+	begun := false
+	defer func() {
+		if !begun {
+			r.Close() // also when the reading panics
+		}
+	}()
 	r.ctx = work
 	r.end = func() {
 		stop()
@@ -346,9 +427,9 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 		s.cleaning.Store(false)
 	}
 	if err := r.haveListing(); err != nil {
-		r.Close()
 		return nil, err
 	}
+	begun = true
 	return r, nil
 }
 
@@ -365,6 +446,9 @@ func (r *AccountRestore) Listing() *RestoreListing { return r.listing }
 
 // Sent is how many adds this run sent.
 func (r *AccountRestore) Sent() int { return r.sent }
+
+// Selected is how often this run chose an item's files, or may have.
+func (r *AccountRestore) Selected() int { return r.chosen }
 
 func (r *AccountRestore) current() bool {
 	return r.end != nil && !r.s.closing() && r.s.entryByID(r.e.config().ID) == r.e
@@ -537,6 +621,9 @@ func (r *AccountRestore) Restore(hash, name string) (outcome RestoreOutcome, rea
 	if rcpt.Sent {
 		r.sent++
 	}
+	if selected {
+		r.chosen++
+	}
 	if KeepHeld(err) && !r.reread[hash] {
 		// The account has it after all: added since the listing, or under an
 		// item an earlier answer meant. A new listing names it.
@@ -622,6 +709,9 @@ func (r *AccountRestore) onAccount(row ObservedItem, name string) (RestoreOutcom
 		AllowDownload:   func() bool { return r.mayDownload() == nil },
 		AuthorizeSelect: r.maySelect(row.Hash, &selected),
 	})
+	if selected {
+		r.chosen++
+	}
 	outcome, reason, stop := r.result(r.judge(row, name, true, selected, err))
 	if !outcome.OpenAfter(stop) {
 		r.done[row.Hash] = restoredRow{outcome, reason}
