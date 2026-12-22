@@ -59,7 +59,7 @@ func TestMarkedTitleTakesTheHeldCopy(t *testing.T) {
 		t.Fatalf("%+v", b)
 	}
 	// The owner presses Search.
-	service, owner := keep.Service{Store: s.Store, CatalogTitle: s.Title}, keep.Principal{ID: 1, Owner: true}
+	service, owner := keep.Service{Store: s.Store, StoredTitle: s.Title}, keep.Principal{ID: 1, Owner: true}
 	if _, err := service.Act(ctx, owner, episode.Key, keep.ActionRetry); !errors.Is(err, keep.ErrNotEligible) {
 		t.Errorf("retry: %v", err)
 	}
@@ -161,5 +161,110 @@ func TestJobOfAnotherEpisode(t *testing.T) {
 				t.Errorf("about %q with copy %d", story, hold)
 			}
 		})
+	}
+}
+
+// The only file that a marked title's release has for its number is the one the
+// title was marked with. No job binds it or adds its release, also if that has
+// left the account: a search goes on to the next one, whatever an answer from
+// before the mark says, and a pick of it ends.
+func TestMarkedTitleLeavesItsFile(t *testing.T) {
+	ctx := t.Context()
+	next, items := pack, map[string][]debrid.KeepItem(nil)
+	next.ID, next.InfoHash, next.Name = "next", "89abcdef0123456789abcdef0123456789abcdef", "Signal.S01.2160p"
+	for _, tc := range []struct {
+		name    string
+		rows    []core.Release
+		pick    bool
+		lost    bool
+		sent    []string
+		verdict runner.Verdict
+	}{
+		{"another release", []core.Release{pack, next}, false, false, []string{"next"}, runner.AddsOff},
+		{"another release, the copy is lost", []core.Release{pack, next}, false, true, []string{"next"}, runner.AddsOff},
+		{"no other release", []core.Release{pack}, false, false, nil, runner.Exhausted},
+		{"no other release, the copy is lost", []core.Release{pack}, false, true, nil, runner.Exhausted},
+		{"picked", []core.Release{pack, next}, true, false, nil, runner.Exhausted},
+		{"picked, the copy is lost", []core.Release{pack, next}, true, true, nil, runner.Exhausted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, j := fixture(t)
+			s.Inventories = func(context.Context) []debrid.KeepInventory {
+				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Items: items,
+					Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
+						return []debrid.KeepFile{file(member)}, nil
+					}}}
+			}
+			items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}
+			story := episode
+			story.IDs.TMDB = 5
+			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
+			s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return tc.rows, nil }
+			var sent []string
+			s.InstallID = "i"
+			s.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+				return debrid.KeepClaim{}, false, nil
+			}
+			s.Add = func(_ context.Context, _ string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+				sent = append(sent, q.Release.ID)
+				return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepAddsOff
+			}
+			j = leaseJob(t, s, j)
+			p := s.NewPass()
+			r := p.Run(ctx, j)
+			if r.Verdict != runner.Matched {
+				t.Fatalf("%+v", r)
+			}
+			check(t, r.Publish(ctx, s.Store, j))
+			r.Release()
+
+			story.IDs.TMDB = 77 // another episode under the same number
+			db, _ := testDBs.Load(s.Store)
+			must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1`))
+			j.BindingRevision = must(s.Store.Bindings(ctx, j.KeepID))[0].Revision
+			if tc.pick {
+				j.Reason, j.ResumeRelease = keep.ReasonPicked, keep.Pick{Version: 1, Source: "idx", Release: pack.ID, Content: fixtureHash, Target: keep.TargetKeyOf(pack.Target), Name: pack.Name, Episode: "tmdb:77"}.Encode()
+			}
+			if tc.lost {
+				items, p = nil, s.NewPass()
+			}
+			r = p.Run(ctx, j)
+			if r.Release != nil {
+				r.Release()
+			}
+			if !slices.Contains(r.Attempts, keep.Attempt{ReleaseID: pack.ID, Outcome: keep.WrongFile}) {
+				t.Errorf("nothing says why: %+v", r.Attempts)
+			}
+			if r.Verdict != tc.verdict || r.Err != nil || r.Publish != nil || r.Settle != nil || !slices.Equal(sent, tc.sent) {
+				t.Errorf("%+v, sent %q", r, sent)
+			}
+		})
+	}
+}
+
+// What a job compares with its title's episode is what it searches for: the
+// catalogue is read once, also when it changes meanwhile.
+func TestJobReadsItsTitleOnce(t *testing.T) {
+	ctx := t.Context()
+	s, j := fixture(t)
+	db, _ := testDBs.Load(s.Store)
+	must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET story='tmdb:50'`))
+	reads := 0
+	s.Title = func(context.Context, core.RatingKey) (*core.Title, error) {
+		t := episode
+		t.IDs.TMDB = 50
+		if reads++; reads > 1 {
+			t.IDs.TMDB = 99
+		}
+		return &t, nil
+	}
+	var searched []int64
+	s.Search = func(_ context.Context, t *core.Title, _ string) ([]core.Release, error) {
+		searched = append(searched, t.IDs.TMDB)
+		return nil, nil
+	}
+	s.NewPass().Run(ctx, leaseJob(t, s, j))
+	if reads != 1 || !slices.Equal(searched, []int64{50}) {
+		t.Errorf("%d reads, searched for %v", reads, searched)
 	}
 }

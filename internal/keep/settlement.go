@@ -728,6 +728,10 @@ func Spent(attempts []Attempt, id, hash string) bool {
 	return misses >= UnconfirmedMisses
 }
 
+// WrongFile is the attempt record of a release whose file for the title is not
+// one to bind.
+const WrongFile = "wrong-file"
+
 // unconfirmedMiss is the attempt record of an add that nothing ever showed
 // on its account (no item or queue entry recorded, received or named by
 // its answered claim, no refusal recorded) and that a reading with the

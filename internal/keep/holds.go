@@ -388,10 +388,17 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		crc = b.proof.crc
 	}
 	set, args := ``, []any{b.HoldID, b.ReleaseID, crc, b.FilePath, b.FileSize, b.BoundBy, ms(b.BoundAt)}
-	if b.HoldID != 0 && b.Story != (Story{}) {
+	if b.HoldID != 0 {
 		about, marked, err := s.About(ctx, b.KeepID, b.TitleKey)
 		if err != nil {
 			return err
+		}
+		if same, _ := about.Same(b.Story); marked && !same && b.HoldID == former {
+			if _, path, err := s.MarkedFile(ctx, b.KeepID, b.TitleKey); err != nil {
+				return err
+			} else if path == b.FilePath {
+				return ErrStale // the file it was marked with
+			}
 		}
 		story, ok := about.bound(b.Story, marked)
 		if !ok {
@@ -399,7 +406,7 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 		}
 		if ok, err := s.applied(ctx, "keep", renumberStep); err != nil {
 			return err
-		} else if ok {
+		} else if ok && b.Story != (Story{}) {
 			set, args = `story=?,story_number=?,`, append(args, story.id(), story.number())
 		}
 	}

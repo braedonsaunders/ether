@@ -81,6 +81,9 @@ func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w
 			continue
 		}
 		eligible = true
+		if !p.marked.Allows(rel.TorrentInfoHash(), "") {
+			continue // never added and never waited for: match has noted it (keep.WrongFile)
+		}
 		if until := keep.HeldUntil(j.Attempts, rel.ID, rel.TorrentInfoHash(), now); !until.IsZero() {
 			held = sooner(held, until)
 			continue
@@ -374,41 +377,18 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 	if o.Target != "" && json.Unmarshal([]byte(o.Target), &rel.Target) != nil {
 		return decision{}, false
 	}
-	t, err := p.Title(ctx, j.TitleKey)
-	if err != nil || t == nil || t.Key != j.TitleKey || t.IsFutureRelease(now) {
+	t, _ := p.title(ctx, j.TitleKey)
+	if t == nil || t.IsFutureRelease(now) {
 		return decision{}, false // Run reports it
 	}
-	if p.load(ctx, now) != nil {
-		return decision{}, false
-	}
-	i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
-		return a.ProviderID == o.ProviderID && a.Fingerprint == o.AccountFP && a.CredentialFP == o.CredentialFP
-	})
-	// A pass that read its accounts before the add was authorized cannot
-	// settle it.
-	if i < 0 || p.readAt.Before(o.AuthorizedAt) {
-		return decision{}, false
-	}
-	a := p.accounts[i]
-	ctx = debrid.WithKeepRequests(ctx, 4) // an item's state, and its files in two
-	budget := probes{prefix: sha256.New()}
-	for _, it := range a.Items[o.ContentKey] {
-		if it.ID == o.ItemID {
-			if state, err := p.itemState(ctx, a, o.ContentKey, it, &budget); err != nil || budget.exhausted || state != debrid.ObservedFinished {
-				return decision{}, false
-			}
-		}
-	}
-	// The detail read answers only for this item, with this content,
-	// finished.
-	budget.candidate(rel, nil)
-	files, err := p.files(ctx, a, o.ContentKey, o.ItemID, &budget)
-	if err != nil || budget.exhausted || !current(p.accounts) {
+	a, files, ok := p.ownFiles(ctx, o, rel, now)
+	if !ok {
 		return decision{}, false
 	}
 	d := decision{uncached: true}
 	dead := false
-	if d.addItem(t, rel, a, o.ItemID, files, now) {
+	if d.addItem(t, rel, a, o.ItemID, files, now, p.marked) {
+		d.binding.Story = chosenBy(d.binding.Story, rel.Target)
 		err := p.describe(ctx, &d, rel, files, now)
 		if dead = errors.Is(err, vault.ErrDead); err != nil && !dead {
 			return decision{}, false
@@ -425,19 +405,98 @@ func (p *pass) ownAdd(ctx context.Context, j keep.Job, o keep.Dispatch, prior Re
 			Attempts: []keep.Attempt{{ReleaseID: rel.ID, Outcome: "matched", Content: o.ContentKey}}}
 		return d, true
 	}
-	if !dead && !unusable(t, rel, files) {
+	if !dead && !unusable(t, rel, files, p.marked) {
 		return decision{}, false
 	}
+	d.result = p.failOwn(ctx, j, o)
+	return d, true
+}
+
+// ownFiles reads the files of the finished item of j's own add o by its id; not
+// ok when it is not finished or cannot be read now.
+func (p *pass) ownFiles(ctx context.Context, o keep.Dispatch, rel core.Release, now time.Time) (a debrid.KeepInventory, files []debrid.KeepFile, ok bool) {
+	if p.load(ctx, now) != nil {
+		return a, nil, false
+	}
+	i := slices.IndexFunc(p.accounts, func(a debrid.KeepInventory) bool {
+		return a.ProviderID == o.ProviderID && a.Fingerprint == o.AccountFP && a.CredentialFP == o.CredentialFP
+	})
+	// A pass that read its accounts before the add was authorized cannot
+	// settle it.
+	if i < 0 || p.readAt.Before(o.AuthorizedAt) {
+		return a, nil, false
+	}
+	a = p.accounts[i]
+	ctx = debrid.WithKeepRequests(ctx, 4) // an item's state, and its files in two
+	budget := probes{prefix: sha256.New()}
+	for _, it := range a.Items[o.ContentKey] {
+		if it.ID == o.ItemID {
+			if state, err := p.itemState(ctx, a, o.ContentKey, it, &budget); err != nil || budget.exhausted || state != debrid.ObservedFinished {
+				return a, nil, false
+			}
+		}
+	}
+	// The detail read answers only for this item, with this content,
+	// finished.
+	budget.candidate(rel, nil)
+	files, err := p.files(ctx, a, o.ContentKey, o.ItemID, &budget)
+	return a, files, err == nil && !budget.exhausted && current(p.accounts)
+}
+
+// failOwn ends j's own add o, whose finished item is of no use to its title.
+func (p *pass) failOwn(ctx context.Context, j keep.Job, o keep.Dispatch) runner.Result {
 	c, found, err := p.Claim(ctx, o.ClaimID, o.InstallID, o.ProviderID, o.CredentialFP, o.ContentKey)
 	if err != nil {
-		return decision{result: runner.Result{Err: err}}, true
+		return runner.Result{Err: err}
 	}
 	in := &keep.Settlement{DispatchID: o.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: p.readAt, Item: keep.ItemUnusable, ItemID: o.ItemID}}
 	if found {
 		in.Claim = claimEvidence(c)
 	}
-	d.result = runner.Result{Settle: in, Coverage: j.Coverage}
-	return d, true
+	return runner.Result{Settle: in, Coverage: j.Coverage}
+}
+
+// chosenBy is the story of a file that KeepChoose took for a release with this
+// target: the target's number, which the file has also when the episode got
+// another one since (keep.Binding.Story).
+func chosenBy(s keep.Story, c *core.ReleaseTarget) keep.Story {
+	if c == nil || c.Episode <= 0 || s.Episode <= 0 {
+		return s
+	}
+	if s.Season, s.Episode, s.Absolute = c.Season, c.Episode, c.AbsoluteEpisode; c.CanonicalEpisode > 0 {
+		s.Season, s.Episode = c.CanonicalSeason, c.CanonicalEpisode
+	}
+	return s
+}
+
+// elsewhere is the step of a job whose title's key is another episode's now, or
+// nobody's: it waits, and binds nothing. An own add whose item has finished
+// would wait with it for as long, and keep the owner's Search away (ErrBusy).
+// It ends keep.StopLimit after its send. The item stays on the account, where
+// the title finds it again by its content.
+func (p *pass) elsewhere(ctx context.Context, j keep.Job) runner.Result {
+	waits := runner.Result{Verdict: runner.Renumbered}
+	if p.Claim == nil {
+		return waits
+	}
+	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	now, err := p.Store.DatabaseTime(ctx)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	for _, o := range open {
+		if o.Unreadable || o.JobID != j.ID || !o.Followed() || !o.Charged || o.ItemID == "" || now.Before(o.AuthorizedAt.Add(keep.StopLimit)) {
+			continue
+		}
+		rel := core.Release{Protocol: core.ProtocolTorrent, ID: o.ReleaseID, InfoHash: o.ContentKey}
+		if _, _, ok := p.ownFiles(ctx, o, rel, now); ok {
+			return p.failOwn(ctx, j, o)
+		}
+	}
+	return waits
 }
 
 // downloads reports whether the server starts downloads now.
@@ -556,9 +615,9 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch, profile 
 			return stop(keep.StopTarget)
 		}
 	}
-	t, err := p.title(ctx, j.TitleKey)
-	if err != nil {
-		return runner.Result{Err: err}
+	t, untitled := p.title(ctx, j.TitleKey)
+	if t == nil {
+		return untitled
 	}
 	content := func(ctx context.Context) (debrid.KeepContent, error) {
 		_, c, err := p.known(ctx, d.ContentKey, d.ReleaseID)
@@ -649,7 +708,7 @@ func (p *pass) answer(ctx context.Context, j keep.Job, t *core.Title, a debrid.K
 		ctx = core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep)
 		files, err := a.Files(ctx, rel.InfoHash, rc.ItemID)
 		var d decision
-		if err != nil || !d.addItem(t, rel, a, rc.ItemID, files, now) {
+		if err != nil || !d.addItem(t, rel, a, rc.ItemID, files, now, p.marked) {
 			r.Err = err
 			return
 		}

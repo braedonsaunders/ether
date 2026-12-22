@@ -263,8 +263,8 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 		files = append(files, debrid.KeepFile{Path: m.Name, Size: m.Size, Selected: true})
 	}
 	f, _, ok := choose(t, r, files)
-	if !ok {
-		return decision{}, "wrong-file", nil
+	if !ok || p.leaves.is(string(key), f.Path) {
+		return decision{}, keep.WrongFile, nil
 	}
 	idx := slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == f.Path })
 	// The layout records the first number parsed from the filename. The

@@ -122,7 +122,8 @@ func TestJobAtAnotherEpisodesKey(t *testing.T) {
 		t.Errorf("at %d after %d runs: %+v", h.keyOf(k), h.visited(j.ID), got)
 	}
 
-	// Its episode is nowhere: a wait with the reason, no loop, and a second
+	// Its episode is nowhere: a wait that a server from before keep/30 can take over too (it knows no
+	// reason of its own for it), no loop, and a second
 	// look an hour after the first.
 	set(1, 99)
 	must(h.db.ExecContext(ctx, `UPDATE keep_jobs SET status='queued',due_at=0,retry_at=0,wait_until=0`))
@@ -130,7 +131,7 @@ func TestJobAtAnotherEpisodesKey(t *testing.T) {
 	check(t, h.c.Publish(ctx, Topic, nil))
 	s := h.settle()
 	got := must(h.view.Job(ctx, j.ID))
-	if got.Reason != keep.ReasonRenumbered || got.Status != keep.JobParked || !got.WaitUntil.Equal(h.now().Add(6*time.Hour)) || h.visited(j.ID) != 3 {
+	if got.Reason != "" || got.Outcome != keep.JobWaiting || got.Status != keep.JobParked || !got.WaitUntil.Equal(h.now().Add(6*time.Hour)) || h.visited(j.ID) != 3 {
 		t.Errorf("after %d runs: %+v", h.visited(j.ID), got)
 	}
 	if s.wait != storyFirst { // the first walk of the term

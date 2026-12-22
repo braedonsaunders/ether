@@ -51,8 +51,11 @@ type Service struct {
 	// the catalogued title, Keep's own search with what it ruled out, and
 	// one reading of the accounts. Without CatalogTitle or Review a review fails.
 	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
-	Review       func(context.Context, *core.Title, string) (core.KeepReview, error)
-	Holdings     Holdings
+	// StoredTitle is the title as the catalogue has it stored, also one it does
+	// not show: which episode a key is. Without it that is not known.
+	StoredTitle func(context.Context, core.RatingKey) (*core.Title, error)
+	Review      func(context.Context, *core.Title, string) (core.KeepReview, error)
+	Holdings    Holdings
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)
@@ -83,8 +86,11 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 	default:
 		return Keep{}, errors.New("keep: expected a film, episode or show")
 	}
-	// Without an answer the next comparison fills it in.
-	at, _ := s.episodeAt(ctx, key)
+	// An episode that is not known now gets its id at the next comparison.
+	at, _, err := s.episodeAt(ctx, key)
+	if err != nil {
+		return Keep{}, err
+	}
 	k.story = at.Story
 	existing, err := s.Store.addExisting(ctx, k, p.reason())
 	if !errors.Is(err, ErrNotFound) {
@@ -121,9 +127,12 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 func (s Service) keptBefore(ctx context.Context, key core.RatingKey, now CatalogueStory) (core.RatingKey, error) {
 	keys, err := s.Store.keptFor(ctx, now.Story, key)
 	for _, k := range keys {
-		at, linked := s.episodeAt(ctx, k)
+		at, linked, err := s.episodeAt(ctx, k)
+		if err != nil {
+			return 0, err
+		}
 		if same, _ := at.Same(now.Story); !same && !linked && at.Show == now.Show {
-			return k, err
+			return k, nil
 		}
 	}
 	return 0, err

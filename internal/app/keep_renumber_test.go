@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"testing"
@@ -141,6 +142,27 @@ func TestKeptEpisodesShiftUnderOldOutsideIDs(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An episode the catalogue has and does not show, as one that is not out yet,
+// is still the episode at its number: nobody's press for it is answered with
+// the one that is kept there.
+func TestKeepOfAHiddenEpisode(t *testing.T) {
+	a := newKeptApp(t)
+	ctx, key := t.Context(), core.EpisodeKey(81, 1, 1)
+	a.show(81, "Signal", 50)
+	k := a.keep(key, "Signal.S01E01.1080p")
+	a.show(81, "Signal", 99, 50)
+	if _, err := a.db.ExecContext(ctx, `UPDATE catalog_titles SET released_ts=? WHERE key=?`, time.Now().Add(48*time.Hour).Unix(), int64(key)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.catalog.Get(ctx, key); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("the catalogue shows it: %v", err)
+	}
+	if _, err := a.keptService().Keep(ctx, keep.Principal{ID: 2, Owner: true}, key); !errors.Is(err, keep.ErrRenumbered) {
+		t.Errorf("a second person's press: %v", err)
+	}
+	a.want("the first", k, key, false)
 }
 
 // follower is what the runner compares with.

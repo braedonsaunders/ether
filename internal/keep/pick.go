@@ -223,7 +223,7 @@ func pickSummary(j *Job, revision int64) *PickSummary {
 // outcome (pickFailure). A job that failed with any other note ran out of
 // sends (its adds, the send cap or the spent-send rule).
 var pickFailures = map[string]string{
-	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", attemptGone: attemptGone,
+	"refused": "refused", "failed": "failed", "not-arrived": "not-arrived", "no-account": "no-account", attemptGone: attemptGone, WrongFile: WrongFile,
 	// Repeated misses, once they spend.
 	unconfirmedMiss: "not-arrived", unselectedMiss: attemptFailed,
 	attemptStalled: attemptStalled,
@@ -289,9 +289,13 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		return "", ErrClosing
 	}
 	defer done()
-	now := s.storyNow(ctx, key)
+	at, _, err := s.episodeAt(ctx, key)
+	if err != nil {
+		return "", err
+	}
+	now := at.Story
 	var next Job
-	err := s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
+	err = s.pickTx(ctx, key, false, func(st *Store, tx *sql.Tx, k Keep, cur *Job) error {
 		choice, row, episode, err := st.choiceFor(ctx, k, key, token)
 		if err != nil {
 			return err

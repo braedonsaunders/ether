@@ -154,9 +154,6 @@ const (
 	ReasonAccountUnreadable = "account-unreadable"
 	ReasonPicked            = "picked"
 	ReasonUnverified        = "health-unverified"
-	// ReasonRenumbered: the title's key is another episode's now, or nobody's,
-	// so there is nothing to look for until the title is where its own is.
-	ReasonRenumbered = string(needRenumbered)
 	// ReasonInvalidJob marks a job closed because no claim could accept
 	// its stored record.
 	ReasonInvalidJob = "invalid-job"

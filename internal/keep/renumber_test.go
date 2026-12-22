@@ -142,7 +142,9 @@ func TestJudge(t *testing.T) {
 		{"shifted, the season half written", old, true, 0, true, show{a: new, b: tale(11, 2, 6)}, b, stays},
 		{"shifted, no copy yet", old, false, 0, false, show{a: new, b: tale(11, 2, 6)}, b, stays},
 		{"right, and left over elsewhere", old, true, 0, false, show{a: old, b: tale(11, 2, 6)}, a, stays},
-		{"there twice", old, true, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, stays},
+		{"there twice", old, true, 0, false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, first},
+		{"there twice, an hour later", old, true, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, marked},
+		{"there twice, an hour later, no copy", old, false, -(now - hour), false, show{a: new, b: tale(11, 2, 6), b + 1: tale(11, 2, 7)}, a, -(now - hour)},
 
 		{"nowhere", old, true, 0, false, show{a: new}, a, first},
 		{"nowhere, too soon", old, true, -(now - hour + 1), false, show{a: new}, a, -(now - hour + 1)},
@@ -450,12 +452,12 @@ func TestMarkComesAndGoes(t *testing.T) {
 		t.Errorf("the history says %q", got)
 	}
 
-	// A copy that the owner's Search binds for what the key is now ends the
-	// mark too, and the title is about that from then on.
+	// Another file that the owner's Search binds for what the key is now ends
+	// the mark too, and the title is about that from then on.
 	w.season(1, 2, 0, 0, 0, 0, 99)
 	w.twice()
 	b := must(w.s.Bindings(t.Context(), k.ID))[0]
-	b.BoundBy, b.Story, b.BoundAt = BoundByMatch, tale(99, 2, 5), time.Time{}
+	b.BoundBy, b.Story, b.BoundAt, b.FilePath = BoundByMatch, tale(99, 2, 5), time.Time{}, "another.mkv"
 	b.KeepRevision = must(w.s.Get(t.Context(), k.ID)).Revision
 	check(t, w.s.Bind(t.Context(), b))
 	if about, anew, err := w.s.About(t.Context(), k.ID, ep(5)); err != nil || anew || about != tale(99, 2, 5) {
@@ -465,6 +467,53 @@ func TestMarkComesAndGoes(t *testing.T) {
 	b.KeepRevision, b.Story = must(w.s.Get(t.Context(), k.ID)).Revision, tale(50, 2, 5)
 	if err := w.s.Bind(t.Context(), b); !errors.Is(err, ErrStale) {
 		t.Errorf("a file of another episode is bound: %v", err)
+	}
+}
+
+// A marked row does not take the file back that it was marked with, however it
+// is bound: only for its own episode again. Another file of the same copy, and
+// a file of the same name in another copy, are welcome.
+func TestMarkedRowAndItsFile(t *testing.T) {
+	for _, by := range []BoundBy{BoundByMatch, BoundByAdd, BoundByPick, BoundByDelivery} {
+		for _, tc := range []struct {
+			name   string
+			file   string // empty: the one it has
+			copied bool   // in another copy
+			story  Story
+			want   error
+		}{
+			{"its file", "", false, tale(99, 2, 5), ErrStale},
+			{"its file, for an episode without an id", "", false, Story{By: core.MetadataTMDB, Season: 2, Episode: 5}, ErrStale},
+			{"its file, for nobody knows what", "", false, Story{}, ErrStale},
+			{"its file, for its own episode", "", false, tale(50, 2, 5), nil},
+			{"another file of its copy", "another.mkv", false, tale(99, 2, 5), nil},
+			{"the same name in another copy", "", true, tale(99, 2, 5), nil},
+		} {
+			w := newTellWorld(t)
+			ctx := t.Context()
+			w.season(1, 2, 0, 0, 0, 0, 99)
+			k := w.ready(ep(5), 5, tale(50, 2, 5))
+			w.twice()
+			other := must(w.s.PutHold(ctx, Hold{Protocol: core.ProtocolTorrent, ContentKey: hashOf(7), VaultKey: "bt:" + hashOf(7)}))
+			b := must(w.s.Bindings(ctx, k.ID))[0]
+			was := b
+			b.KeepRevision, b.BoundBy, b.Story = must(w.s.Get(ctx, k.ID)).Revision, by, tc.story
+			if tc.file != "" {
+				b.FilePath = tc.file
+			}
+			if tc.copied {
+				b.HoldID = other.ID
+			}
+			if err := w.s.Bind(ctx, b); !errors.Is(err, tc.want) {
+				t.Errorf("%s, by %s: %v", tc.name, by, err)
+			}
+			if _, marked, err := w.s.About(ctx, k.ID, ep(5)); err != nil || marked != (tc.want != nil) {
+				t.Errorf("%s, by %s: marked %v, %v", tc.name, by, marked, err)
+			}
+			if now := must(w.s.Bindings(ctx, k.ID))[0]; tc.want != nil && now.Revision != was.Revision {
+				t.Errorf("%s, by %s: the row is written", tc.name, by)
+			}
+		}
 	}
 }
 
@@ -700,8 +749,9 @@ func TestOpenAddMoves(t *testing.T) {
 }
 
 // Work goes on under the new number as it is: a search with the adds it has
-// used, a pick with its exact release, the candidates that were offered. A job
-// that waited because its key was another episode's, or nobody's, is due.
+// used, a pick with its exact release. A job that waited because its key was
+// another episode's, or nobody's, is due. The candidates that were offered are
+// for files of the old number: they go.
 func TestWorkGoesAlong(t *testing.T) {
 	pick := `{"v":1,"source":"s","release":"r","target":"{\"season\":2,\"episode\":1}"}`
 	parked := func(j Job, park string, until time.Time) Job {
@@ -717,7 +767,7 @@ func TestWorkGoesAlong(t *testing.T) {
 		{"looking", Job{Kind: JobAdd, Adds: 3}, true},
 		{"picked", Job{Kind: JobRetry, Reason: ReasonPicked, ResumeRelease: pick}, true},
 		{"picked, and waits for its episode", parked(Job{Reason: ReasonPicked, ResumeRelease: pick}, "", soon), true},
-		{"waits for its episode", parked(Job{Reason: ReasonRenumbered}, "", soon), true},
+		{"waits for its episode", parked(Job{}, "", soon), true},
 		{"found no such title", parked(Job{}, ParkPermanent, Passive), true},
 		{"waits for a slot", parked(Job{Reason: ReasonWaitingForSlot}, "", soon), false},
 	} {
@@ -737,8 +787,8 @@ func TestWorkGoesAlong(t *testing.T) {
 		if due := w.count(`SELECT COUNT(*) FROM keep_jobs j JOIN keep_bindings b ON b.keep_id=j.keep_id AND b.title_key=j.title_key AND b.revision=j.binding_revision WHERE j.due_at<=?`, ms(w.clock.db)); (due == 1) != tc.due {
 			t.Errorf("%s: %d due", tc.name, due)
 		}
-		if n := w.count(`SELECT COUNT(*) FROM keep_candidates WHERE title_key=?`, int64(ep(2))); n != 1 {
-			t.Errorf("%s: the candidates are gone", tc.name)
+		if n := w.count(`SELECT COUNT(*) FROM keep_candidates`); n != 0 {
+			t.Errorf("%s: the candidates are still offered", tc.name)
 		}
 	}
 }
@@ -749,7 +799,7 @@ func (w *tellWorld) service() (s Service, compared *[]core.RatingKey) {
 	compared = new([]core.RatingKey)
 	return Service{Store: w.s, ProfileFor: func(context.Context, int64, core.RatingKey) (string, error) { return "4K", nil },
 		Compare: func(key core.RatingKey) { *compared = append(*compared, key) },
-		CatalogTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
+		StoredTitle: func(_ context.Context, key core.RatingKey) (*core.Title, error) {
 			for _, show := range w.shows {
 				if at, ok := show[key]; ok {
 					t := &core.Title{Key: key, Type: core.TypeEpisode, Season: at.Season, Episode: at.Episode, EpisodeOrder: core.EpisodeOrder{Source: at.By}}
@@ -818,6 +868,42 @@ func TestKeepWhileTheNumbersChange(t *testing.T) {
 	}
 }
 
+// A catalogue that cannot be read is not one that does not know: the press
+// says so, and nothing is kept, searched for or refused by a guess.
+func TestRequestsWhileTheCatalogueFails(t *testing.T) {
+	w := newTellWorld(t)
+	ctx := t.Context()
+	service, compared := w.service()
+	who := Principal{ID: 2, Owner: true}
+	w.season(1, 2, 99, 10)
+	w.ready(ep(1), 1, tale(10, 2, 1))
+	broken := errors.New("disk")
+	read, bad := service.StoredTitle, ep(1)
+	service.StoredTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+		if key == bad {
+			return nil, broken
+		}
+		return read(ctx, key)
+	}
+	had := w.count(`SELECT COUNT(*) FROM keep_reasons`)
+	if k, err := service.Keep(ctx, who, ep(1)); !errors.Is(err, broken) || k.ID != 0 {
+		t.Errorf("kept as %+v, %v", k, err)
+	}
+	// Here the read of the title that is kept for this episode fails.
+	if k, err := service.Keep(ctx, who, ep(2)); !errors.Is(err, broken) || k.ID != 0 {
+		t.Errorf("the new number is kept as %+v, %v", k, err)
+	}
+	if _, err := service.Act(ctx, who, ep(1), ActionSearch); !errors.Is(err, broken) {
+		t.Errorf("search: %v", err)
+	}
+	if _, err := service.Pick(ctx, who, ep(1), "t"); !errors.Is(err, broken) {
+		t.Errorf("pick: %v", err)
+	}
+	if n, jobs := w.count(`SELECT COUNT(*) FROM keep_reasons`), w.count(`SELECT COUNT(*) FROM keep_jobs`); n != had || jobs != 0 || len(*compared) != 0 {
+		t.Errorf("%d reasons, had %d; %d jobs; asks to compare %v", n, had, jobs, *compared)
+	}
+}
+
 // An episode that is still under its key is kept there, whatever else has its
 // id; one that another provider numbers now is not known, and goes by its key.
 func TestKeepOfAnUnknownEpisode(t *testing.T) {
@@ -854,8 +940,8 @@ func TestKeptTitleOfAMatchedShow(t *testing.T) {
 	w.season(3, 2, 77, 10, 20)
 	w.ready(ep(1), 1, tale(10, 2, 1))
 	w.ready(ep(2), 2, tale(20, 2, 2))
-	catalog, linked := service.CatalogTitle, core.EpisodeKey(3, 2, 1)
-	service.CatalogTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	catalog, linked := service.StoredTitle, core.EpisodeKey(3, 2, 1)
+	service.StoredTitle = func(ctx context.Context, key core.RatingKey) (*core.Title, error) {
 		if key == ep(1) {
 			key = linked
 		}
@@ -1003,6 +1089,81 @@ func TestMoveWaitsForAJob(t *testing.T) {
 	must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',owner_node='',lease_until=0`))
 	w.check()
 	w.want("after", "2=1 ready", "3=2 ready", "4=3 ready")
+}
+
+// The owner has another episode looked for under a marked title, and then the
+// title's own turns up elsewhere: the title does not take that work with it.
+// It goes when the work has ended, and at once if there is none. At its own
+// number it is right again either way.
+func TestMarkedTitleWithWorkStays(t *testing.T) {
+	ctx := t.Context()
+	soon := testEpoch.Add(24 * time.Hour)
+	for name, job := range map[string]Job{
+		"queued":  {Kind: JobRetry},
+		"waiting": {Kind: JobRetry, Status: JobParked, Outcome: JobNoRelease, WaitUntil: soon},
+		"picked":  {Kind: JobRetry, Reason: ReasonPicked, Status: JobParked, Outcome: JobWaiting, WaitUntil: soon, ResumeRelease: `{"v":1,"source":"s","release":"r","episode":"tmdb:99"}`},
+	} {
+		w := newTellWorld(t)
+		at := func(when string, want core.RatingKey, marked bool) {
+			t.Helper()
+			k := must(w.s.List(ctx))[0]
+			_, is, err := w.s.About(ctx, k.ID, k.TitleKey)
+			if err != nil || k.TitleKey != want || is != marked {
+				t.Errorf("%s, %s: at %d, marked %v, %v", name, when, k.TitleKey-ep(0), is, err)
+			}
+		}
+		k := w.ready(ep(1), 1, tale(10, 2, 1))
+		w.season(1, 2, 99)
+		w.twice()
+		job.KeepID = k.ID
+		j := must(w.s.AddJob(ctx, job))
+		w.season(1, 2, 99, 10)
+		if wait := w.check(); wait != 0 {
+			t.Errorf("%s: asks again in %s", name, wait)
+		}
+		at("while the work goes on", ep(1), true)
+		if got := must(w.s.Job(ctx, j.ID)); got.TitleKey != ep(1) || got.Revision != j.Revision {
+			t.Errorf("%s: %+v", name, got)
+		}
+		// The work begins only after the row was read.
+		must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL`))
+		l := must(w.follower().Catalogue.Show(ctx, core.ShowKey(1)))
+		m := must(w.s.rowsOf(ctx, core.ShowKey(1), l))[0].judge(l, l.places(), ms(w.clock.db))
+		must(w.s.AddJob(ctx, job))
+		if err := w.s.apply(ctx, []step{m}, w.clock.db); !errors.Is(err, ErrStale) {
+			t.Errorf("%s: moved with work that just began: %v", name, err)
+		}
+		at("with work that just began", ep(1), true)
+		must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL`))
+		w.check()
+		at("after", ep(2), false)
+	}
+
+	w := newTellWorld(t)
+	k := w.ready(ep(1), 1, tale(10, 2, 1))
+	w.season(1, 2, 99)
+	w.twice()
+	must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobRetry}))
+	w.season(1, 2, 10)
+	w.check()
+	if _, marked, err := w.s.About(ctx, k.ID, ep(1)); marked || err != nil {
+		t.Errorf("its episode is back at its number: marked %v, %v", marked, err)
+	}
+
+	// One that wants the place meanwhile is told of the title in its way, as
+	// with any title that stays: the work can go on for long.
+	w = newTellWorld(t)
+	k = w.ready(ep(1), 1, tale(10, 2, 1))
+	w.season(1, 2, 99)
+	w.twice()
+	w.ready(ep(3), 3, tale(99, 2, 3))
+	must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobRetry, Status: JobParked, Outcome: JobNoRelease, WaitUntil: soon}))
+	w.season(1, 2, 99, 10)
+	w.twice()
+	w.want("behind it", "1=1 not-held/no-release", "3=3 needs-you/renumbered by 1")
+	must(w.db.ExecContext(ctx, `UPDATE keep_jobs SET status='done',due_at=NULL`))
+	w.check()
+	w.want("then", "1=3 ready", "2=1 ready")
 }
 
 // A season that got shorter: a kept title whose old number is gone goes too,
@@ -1183,7 +1344,7 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		{"running jobs", "keep_jobs_lease|keep_jobs_owner", busySQL, nil},
 		{"lock kept titles", "INTEGER PRIMARY KEY|keep_titles_pkey", `SELECT id,title_key FROM keep_titles WHERE id IN (?,?) ORDER BY id` + lock, []any{11, 12}},
 		{"jobs of kept titles", "keep_jobs_keep|keep_jobs_latest|keep_jobs_active", `SELECT id FROM keep_jobs WHERE keep_id IN (?,?)`, []any{11, 12}},
-		{"lock jobs", "INTEGER PRIMARY KEY|keep_jobs_pkey", `SELECT status FROM keep_jobs WHERE id IN (?,?) ORDER BY id` + lock, []any{11, 12}},
+		{"lock jobs", "INTEGER PRIMARY KEY|keep_jobs_pkey", `SELECT keep_id,status FROM keep_jobs WHERE id IN (?,?) ORDER BY id` + lock, []any{11, 12}},
 		{"lock bindings", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", `SELECT ` + keptColumns + ` FROM keep_bindings b WHERE b.keep_id IN (?,?) ORDER BY b.keep_id,b.title_key` + lock, []any{11, 12}},
 		{"lock open adds", "keep_dispatches_keep", `SELECT id FROM keep_dispatches WHERE keep_id IN (?,?) ORDER BY id` + lock, []any{11, 12}},
 		{"set aside", "INTEGER PRIMARY KEY|keep_titles_pkey", asideSQL + ` IN (?,?)`, []any{11, 12}},
@@ -1193,6 +1354,7 @@ SELECT 'd'||CAST(id AS TEXT),'p','torbox','a','c','h'||CAST(id AS TEXT),'add',id
 		bulk("open adds move", "keep_dispatches_keep", addsSQL),
 		bulk("history moves", "keep_history_title", historySQL),
 		{"jobs that waited", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest|keep_jobs_parked", waitingSQL + ` IN (?,?)`, []any{11, 12}},
+		{"titles with work", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", workingSQL + ` IN (?,?)`, []any{11, 12}},
 		{"jobs that end", "keep_jobs_active|keep_jobs_keep|keep_jobs_latest", activeSQL + ` IN (?,?)`, []any{11, 12}},
 	})
 }

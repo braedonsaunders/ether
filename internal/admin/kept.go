@@ -48,7 +48,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrPinned}, http.StatusConflict, "pinned", "A strict pin chooses this title's release. Remove the pin to choose another."},
 	{[]error{keep.ErrNotReleased}, http.StatusConflict, "not_released", "This title is not out yet."},
 	{[]error{keep.ErrChanged}, http.StatusConflict, "changed", "This title changed while searching. Search again."},
-	{[]error{keep.ErrRenumbered}, http.StatusConflict, "changed", "Another episode is still kept under this number, because the numbers changed. Try again later."},
+	{[]error{keep.ErrRenumbered}, http.StatusConflict, "changed", "Another episode is still kept under this number, because the show's numbers changed. Try again later. If it still says this after an hour, use Search."},
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},

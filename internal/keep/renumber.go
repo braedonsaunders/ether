@@ -416,6 +416,9 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 		steps[i] = r.judge(l, places, now)
 		steps[i].running = busy[r.keep]
 	}
+	if err := s.stayForWork(ctx, steps); err != nil {
+		return RetrySoon, err
+	}
 	arrange(steps, now)
 	for _, m := range steps {
 		if m.waits {
@@ -437,6 +440,32 @@ func (f Follower) follow(ctx context.Context, show core.RatingKey) (wait time.Du
 // has only those.
 const busySQL = `SELECT keep_id FROM keep_jobs WHERE status='running' AND lease_until>0`
 
+// stayForWork keeps the marked rows with a job where they are. The job is the
+// owner's, for the episode at the key now, and would go along to another one's.
+// Once it has ended the next comparison decides.
+func (s *Store) stayForWork(ctx context.Context, steps []step) error {
+	at := map[int64]int{}
+	var keeps []int64
+	for i, m := range steps {
+		if m.leavesWork() {
+			at[m.keep], keeps = i, append(keeps, m.keep)
+		}
+	}
+	return inChunks(keeps, func(in string, args []any) error {
+		return s.each(ctx, workingSQL+in, func(rows *sql.Rows) error {
+			var keep int64
+			err := rows.Scan(&keep)
+			if i, ok := at[keep]; ok {
+				steps[i] = steps[i].stays()
+			}
+			return err
+		}, args...)
+	})
+}
+
+// leavesWork reports that m must not go while its title has a job.
+func (m step) leavesWork() bool { return m.seen > 0 && m.to != m.key }
+
 // now0 is how many milliseconds are left until the second look.
 func now0(at, now int64) int64 { return SecondLook.Milliseconds() - (now + at) }
 
@@ -457,7 +486,8 @@ func (r keptRow) learns(at Story) step {
 //
 // A row goes where its id is, if it is there once. It is marked if it has a
 // copy and its key is another episode, or none, at a second look, as a
-// provider's change is written in parts. What cannot be told changes nothing.
+// provider's change is written in parts; also if its id is there twice, and
+// nobody can say where it goes. What cannot be told changes nothing.
 func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
 	m := r.stays()
 	if !r.story.Known() || r.story.By != l.By {
@@ -473,7 +503,7 @@ func (r keptRow) judge(l Layout, places map[int64]place, now int64) step {
 		m.to, m.at, m.by = found.key, 0, 0
 	default:
 		m.by = 0
-		if m.at = max(r.seen, 0); found.times == 0 && (r.story.Other(at) || !there && l.whole(r.key)) {
+		if m.at = max(r.seen, 0); r.story.Other(at) || !there && l.whole(r.key) {
 			m.late(now)
 		}
 	}
@@ -698,7 +728,7 @@ func addsSQL(steps []step) (string, []any) {
 
 // lockSteps locks what steps change, in the order of locks.go, and finds
 // every row as it was read. A running job has the old key at hand: it ends
-// first.
+// first, and so does any job of a row that must not take it along.
 func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 	lock := store.ForUpdate(store.DialectOf(s.pool))
 	rows := make(map[int64]step, len(steps))
@@ -738,10 +768,10 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 		return err
 	}
 	if err := inChunks(jobs, func(in string, args []any) error {
-		return s.each(ctx, `SELECT status FROM keep_jobs WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
-			var status JobStatus
-			err := r.Scan(&status)
-			if err == nil && status == JobRunning {
+		return s.each(ctx, `SELECT keep_id,status FROM keep_jobs WHERE id`+in+` ORDER BY id`+lock, func(r *sql.Rows) error {
+			var j Job
+			err := r.Scan(&j.KeepID, &j.Status)
+			if err == nil && (j.Status == JobRunning || j.active() && rows[j.KeepID].leavesWork()) {
 				err = ErrStale
 			}
 			return err
@@ -773,8 +803,9 @@ func (s *Store) lockSteps(ctx context.Context, steps []step) error {
 }
 
 // settleWork makes the jobs due that waited because their title's key was
-// another episode's, or nobody's, and ends the work and the choices of what is
-// marked. All other work goes on under the new number.
+// another episode's, or nobody's, and ends the work of what is marked. All
+// other work goes on under the new number. The choices offered for either are
+// taken back: they are for files of the old number.
 func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 	for _, end := range []struct {
 		steps         []step
@@ -798,15 +829,20 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 			return err
 		}
 	}
-	return inChunks(keepsOf(marked), func(in string, args []any) error {
+	return inChunks(keepsOf(slices.Concat(moved, marked)), func(in string, args []any) error {
 		_, err := s.db.ExecContext(ctx, `DELETE FROM keep_candidates WHERE keep_id`+in, args...)
 		return err
 	})
 }
 
+// A job that waits for its title's episode has no reason of its own: a server
+// from before keep/30 can lead beside this one, and closes a job whose reason
+// it does not know. waitingSQL so has other timed waits without one, which are
+// only tried sooner.
 const (
-	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND (reason='` + ReasonRenumbered + `' OR reason='` + ReasonPicked + `' AND outcome='waiting')) AND keep_id`
+	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND outcome='waiting' AND reason IN ('','` + ReasonPicked + `')) AND keep_id`
 	activeSQL       = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
+	workingSQL      = `SELECT keep_id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
 	cancelActiveSQL = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
  WHERE status IN ('queued','running','waiting') AND id`
 )
@@ -829,6 +865,20 @@ func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (st
 		return Story{}, 0, nil // a job makes it
 	}
 	return parseStory(id, number), seen, err
+}
+
+// MarkedFile is the content and the file that a marked title is marked with;
+// empty for any other title. It is another episode's file, so what is looked
+// for in its place is never that one.
+func (s *Store) MarkedFile(ctx context.Context, keepID int64, key core.RatingKey) (content, path string, err error) {
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return "", "", err
+	}
+	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&content, &path)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = nil
+	}
+	return content, path, err
 }
 
 // asks refuses with ErrRenumbered what is asked of a title for the episode at

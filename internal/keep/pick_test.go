@@ -431,6 +431,7 @@ func TestPickSummary(t *testing.T) {
 		{"account full", Job{Status: JobParked, Outcome: JobWaitedTooLong}, &PickSummary{PickWaiting, "waited-too-long", "Film.2029.1080p", 9, false, ""}},
 		{"refused", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "not-held"}, {ReleaseID: "rel", Outcome: "refused"}}}, &PickSummary{PickFailed, "refused", "Film.2029.1080p", 9, false, ""}},
 		{"gone", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "gone"}}}, &PickSummary{PickFailed, "gone", "Film.2029.1080p", 9, false, ""}},
+		{"the marked file", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "wrong-file"}}}, &PickSummary{PickFailed, "wrong-file", "Film.2029.1080p", 9, false, ""}},
 		{"sends spent", Job{Status: JobFailed, Outcome: JobExhausted, Adds: MaxAdds, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "unconfirmed-miss"}}}, &PickSummary{PickFailed, "sends-spent", "Film.2029.1080p", 9, false, ""}},
 		{"spent on the last send", Job{Status: JobFailed, Outcome: JobExhausted, Adds: MaxAdds, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "failed"}}}, &PickSummary{PickFailed, "failed", "Film.2029.1080p", 9, false, ""}},
 		{"no account", Job{Status: JobFailed, Outcome: JobExhausted, Attempts: []Attempt{{ReleaseID: "rel", Outcome: "no-account"}}}, &PickSummary{PickFailed, "no-account", "Film.2029.1080p", 9, false, ""}},
