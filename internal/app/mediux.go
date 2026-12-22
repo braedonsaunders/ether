@@ -729,8 +729,7 @@ func (m *ownerMediUX) Applications(ctx context.Context, owner int64, target core
 }
 
 func (m *ownerMediUX) Update(ctx context.Context, owner int64, id string, req admin.MediUXUpdateRequest) (any, error) {
-	autoSync := false
-	app, err := m.app.artwork.UpdateMediUX(ctx, owner, id, &autoSync, req.SkipTitleOverlays)
+	app, err := m.app.artwork.UpdateMediUXPreferences(ctx, owner, id, req.SkipTitleOverlays, req.FeedUpdates)
 	return map[string]any{"application": mediuxApplicationWire(app)}, err
 }
 
@@ -758,7 +757,8 @@ func mediuxApplicationWire(app artworkservice.MediUXApplication) map[string]any 
 	}
 	return map[string]any{"id": app.ID, "targetKey": app.Target.String(), "setId": strconv.FormatInt(app.Set.ID, 10), "setType": app.Set.Kind,
 		"creator": app.Header.Creator, "title": app.Header.Title, "dateUpdated": app.Header.UpdatedAt, "appliedAt": app.AppliedAt,
-		"autoSync": false, "skipTitleOverlays": app.SkipTitleOverlays, "syncAvailable": app.SyncAvailable(), "assets": assets}
+		"autoSync": false, "skipTitleOverlays": app.SkipTitleOverlays, "syncAvailable": app.SyncAvailable(),
+		"feedUpdates": app.FeedUpdates, "feedAvailable": app.FeedAvailable(), "assets": assets}
 }
 
 func addMediuxCredit(wire map[string]any, asset mediux.Asset, parent mediux.Ref, creator mediux.Creator, revision string) {
