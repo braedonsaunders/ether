@@ -248,6 +248,9 @@ func (s Service) SearchSeason(ctx context.Context, p Principal, key core.RatingK
 func (s Service) searchSeason(work context.Context, season seasonKey, pressed *core.Title) error {
 	ctx, stop := context.WithTimeout(work, seasonDeadline)
 	defer stop()
+	if rests, err := s.Store.seasonRests(ctx, season, pressed.Key); err != nil || rests {
+		return err
+	}
 	var order map[core.RatingKey]core.EpisodeNumber
 	if s.EpisodeNumbers != nil {
 		var err error
@@ -537,6 +540,24 @@ func (s *Store) seasonKeeps(ctx context.Context, season seasonKey, pressed *core
 		}
 	}
 	return out, nil
+}
+
+// seasonRests is resting for the kept episode key, asked before a search is
+// prepared and without a lock.
+func (s *Store) seasonRests(ctx context.Context, season seasonKey, key core.RatingKey) (rests bool, err error) {
+	err = s.snapshot(ctx, func(st *Store) error {
+		k, err := st.Find(ctx, key, ScopeTitle, AutoSlot)
+		if err != nil {
+			return err
+		}
+		revision, err := st.bindingRevision(ctx, k.ID, key)
+		if err != nil {
+			return err
+		}
+		rests, err = st.resting(ctx, season, k, revision)
+		return err
+	})
+	return rests, err
 }
 
 // resting reports whether the season's last search began within seasonRest and

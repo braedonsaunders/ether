@@ -374,11 +374,15 @@ func TestSeasonSecondPress(t *testing.T) {
 			}
 			f.clock.db = f.clock.db.Add(tc.after)
 			f.review = f.packAndSingles
-			before := f.searched.Load()
+			before, orders := f.searched.Load(), 0
+			f.catalogue = func() { orders++ }
 			if got := f.read(tc.press); got.NextSearchAt.IsZero() != (tc.search > 0 && tc.after == 0) {
 				t.Errorf("before the press the next search is at %s", got.NextSearchAt)
 			}
 			got := f.press(tc.press)
+			if orders != int(tc.search) {
+				t.Errorf("the show's order was read %d times", orders)
+			}
 			if got.Unranked != tc.unranked || got.NextSearchAt.IsZero() {
 				t.Errorf("unranked %v, next at %s", got.Unranked, got.NextSearchAt)
 			}
