@@ -310,6 +310,11 @@ func (e *Engine) segmentOnce(ctx context.Context, rel *release, pf *postedFile, 
 		if core.IsUsenetCacheFill(ctx) {
 			parent = core.WithUsenetCacheFill(parent)
 		}
+		// The race for an opening article must survive the shared fetch's
+		// own context; a marked reader joining an unmarked flight gets none.
+		if core.IsStartupArticle(ctx) {
+			parent = core.WithStartupArticle(parent)
+		}
 		if prio == core.PriorityPrefetch && core.InterruptiblePrefetch(ctx) {
 			parent = core.WithInterruptiblePrefetch(parent)
 		}

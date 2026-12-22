@@ -2081,7 +2081,7 @@ func (m *Manager) openGeneration(ctx context.Context, s *session, res *core.Reso
 	}
 	if err == nil && (requireOpening || confirmWarm) && src.Size() > 0 {
 		noteStartupPhase(ctx, "read_opening")
-		readErr := confirmPlaybackOpening(ctx, src)
+		readErr := confirmPlaybackOpening(core.WithStartupArticle(ctx), src)
 		switch {
 		case readErr == nil:
 			noteStartupAdvance(ctx)

@@ -240,6 +240,9 @@ func (e *Engine) CheckRelease(ctx context.Context, releaseID string, nzbData []b
 	// articles (e.g. archive heads or multi-article PAR2 indexes) benefit from
 	// overtaken straggler hedging, matching Engine.openRelease.
 	planCtx := core.WithStreamKey(sctx, rel)
+	if !core.IsBackgroundCheck(ctx) {
+		planCtx = core.WithStartupArticle(planCtx)
+	}
 
 	// Read the PAR2 index (if small) alongside, so the first volume can be
 	// checked against it as soon as the plan is ready.

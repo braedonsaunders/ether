@@ -830,6 +830,11 @@ func (c *Conn) bodyDecode(ctx context.Context, messageID string, opt *yenc.Decod
 	if err != nil {
 		return nil, err
 	}
+	return c.decodeOpen(ctx, messageID, br, opt)
+}
+
+// decodeOpen decodes a body whose 222 reply has been read.
+func (c *Conn) decodeOpen(ctx context.Context, messageID string, br *BodyReader, opt *yenc.DecodeOptions) (*yenc.Part, error) {
 	part, derr := decodeBody(br, opt)
 	cerr := br.Close()
 	if br.ioErr != nil {

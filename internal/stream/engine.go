@@ -516,7 +516,9 @@ func (e *Engine) OpenForProbe(ctx context.Context, releaseID string, data []byte
 		return nil, err
 	}
 	ctx = context.WithValue(ctx, healthWorkKey{}, true)
-	p, err := rel.ensurePlan(context.WithValue(ctx, probeOpenKey{}, true), core.PriorityPrefetch, releaseID)
+	// Play's early warm reads the opening articles here, before Open does.
+	planCtx := core.WithStartupArticle(context.WithValue(ctx, probeOpenKey{}, true))
+	p, err := rel.ensurePlan(planCtx, core.PriorityPrefetch, releaseID)
 	if err != nil {
 		e.release(rel)
 		return nil, err
@@ -536,10 +538,13 @@ func (e *Engine) openRelease(ctx context.Context, releaseID, feedbackID string, 
 	liveStart, missingStart := rel.liveArticles.Load(), rel.missingEpoch.Load()
 	// The plan probe is the cold-start head of line: its reads are one stream.
 	priority := core.PriorityLive
+	planCtx := core.WithStreamKey(ctx, rel)
 	if core.DiscPrewarm(ctx) {
 		priority = core.PriorityPrefetch
+	} else {
+		planCtx = core.WithStartupArticle(planCtx)
 	}
-	p, err := rel.ensurePlan(core.WithStreamKey(ctx, rel), priority, releaseID)
+	p, err := rel.ensurePlan(planCtx, priority, releaseID)
 	if err != nil {
 		e.release(rel)
 		if ctx.Err() != nil {

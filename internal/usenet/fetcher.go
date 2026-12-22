@@ -612,6 +612,13 @@ func (f *Fetcher) bodyChain(ctx context.Context, id string, groups []string, pri
 	if !metered {
 		req.joinable = func(p *pool) bool { return p.joinableLimited(id, groups, rprio, articleDecodeLimit(ctx)) }
 	}
+	req.race = func(ctx context.Context, rest []*pool, known []string) (raceOutcome, bool) {
+		out, ok := f.startupBodyRace(ctx, id, groups, prio, rest, known)
+		if out.winner != nil {
+			part = out.part
+		}
+		return out, ok
+	}
 	err := f.each(ctx, id, "fetch-body", req, func(ctx context.Context, p *pool) error {
 		if core.IsBackgroundCheck(ctx) {
 			prio = core.PriorityPrefetch
@@ -1523,6 +1530,71 @@ func (f *Fetcher) eachOnce(ctx context.Context, id, kind string, req routeReq, o
 		prevReason  string
 	)
 	debug := debuggate.Enabled(ctx, f.log)
+	// An opening article refused by startupRaceAfter providers, in this pass
+	// or a recent one, is asked of all the others at once (startup_race.go).
+	raceable := req.race != nil && startupRaceWanted(ctx, kind)
+	refusals := 0
+	race := func(from int) (served bool, err error) {
+		raceable = false
+		out, raced := req.race(ctx, pools[from:], known)
+		if cerr := ctxErr(ctx); cerr != nil && out.winner == nil {
+			core.StatTraceFrom(ctx).Update(func(s *core.StatTraceStats) { s.Undecided = true })
+			return false, cerr
+		}
+		if !raced {
+			return false, nil
+		}
+		for _, m := range out.missing {
+			// The same bookkeeping as a "no" in the loop below. The loop
+			// counts these providers when it skips them as known.
+			q := m.p
+			directMisses++
+			lastMissing = m.err
+			var sibs []string
+			if sharesBackbone(q, out.present) {
+				// A sibling started sending it, so q's "no" speaks for q alone.
+				f.misses.add(id, q.key)
+			} else {
+				sibs = f.noteMissing(id, q)
+			}
+			known = append(known, q.key)
+			known = append(known, sibs...)
+			if hint != nil {
+				hint.Miss(q.key)
+				for _, k := range sibs {
+					hint.Miss(k)
+				}
+				if age > 0 && hint.WholeFileMiss(q.key) {
+					q.retention.noteWholeMiss(age)
+				}
+			}
+		}
+		w := out.winner
+		if w == nil {
+			return false, nil
+		}
+		evidence.NoteHost(w.cfg.Host)
+		if hint != nil {
+			hint.Hit(w.key)
+			w.retention.noteHit(age)
+		}
+		if w.cfg.Backfill {
+			w.backfillSaves.Add(1)
+		}
+		return true, nil
+	}
+	if raceable {
+		for _, p := range pools {
+			if slices.Contains(known, p.key) {
+				refusals++
+			}
+		}
+		if refusals >= startupRaceAfter {
+			if served, err := race(0); served || err != nil {
+				return err
+			}
+		}
+	}
 	var claim func()
 providers:
 	for i := 0; i < len(pools); i++ {
@@ -1673,6 +1745,11 @@ providers:
 				}
 				if debug {
 					prevReason = "missing"
+				}
+				if refusals++; raceable && refusals >= startupRaceAfter {
+					if served, err := race(i + 1); served || err != nil {
+						return err
+					}
 				}
 				break attempts
 			case errors.Is(err, ErrInvalidMessageID):

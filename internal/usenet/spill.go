@@ -128,6 +128,9 @@ type routeReq struct {
 	// joinable, when set, reports that a pool already has this article in
 	// flight; a request joins that work rather than spill away from it.
 	joinable func(*pool) bool
+	// race, when set, asks several providers for a BODY at once and keeps
+	// the winner's part (startup_race.go).
+	race func(ctx context.Context, rest []*pool, known []string) (raceOutcome, bool)
 }
 
 // route returns the providers to try for one request: order(), with a
