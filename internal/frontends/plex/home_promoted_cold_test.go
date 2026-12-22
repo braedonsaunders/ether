@@ -19,14 +19,16 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 	restricted := &frontend.User{ID: ownerUser.ID + 1, MaxContentRating: "PG", AllowedLibraries: []frontend.LibraryID{1, 9}}
 	denied := &frontend.User{ID: ownerUser.ID + 2, MaxContentRating: "PG", AllowedLibraries: []frontend.LibraryID{1}}
 	for _, tc := range []struct {
-		name    string
-		viewer  *frontend.User
-		slow    bool
-		android bool
+		name       string
+		viewer     *frontend.User
+		slow       bool
+		android    bool
+		pageBudget bool
 	}{
 		{name: "owner", viewer: &ownerUser},
 		{name: "restricted", viewer: restricted},
 		{name: "plugin library denied", viewer: denied},
+		{name: "Apple TV shelf completes within the whole page budget", viewer: restricted, pageBudget: true},
 		{name: "Apple TV blocked source", viewer: restricted, slow: true},
 		{name: "Android TV ready source", viewer: restricted, android: true},
 		{name: "Android TV blocked source", viewer: restricted, slow: true, android: true},
@@ -66,6 +68,8 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 								return nil, ctx.Err()
 							case <-release:
 							}
+						} else if tc.pageBudget {
+							time.Sleep(2 * pluginShelfHomeReadBudget)
 						} else {
 							time.Sleep(time.Millisecond)
 						}
@@ -78,6 +82,13 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 				}}
 				srv := newTestServer(base)
 				defer srv.Close()
+				var pageBuilds atomic.Int32
+				srv.mutateHost(func(host *frontend.Host) {
+					host.BrowseBoundary = func(context.Context, time.Time) (time.Time, error) {
+						pageBuilds.Add(1)
+						return time.Time{}, nil
+					}
+				})
 				serve := func() *httptest.ResponseRecorder {
 					budget := 15 * time.Second
 					pr := &Request{User: tc.viewer, Format: model.JSON, Product: "Plex for Apple TV", Platform: "tvOS"}
@@ -88,6 +99,9 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 					}
 					ctx, cancel := context.WithTimeout(t.Context(), budget)
 					defer cancel()
+					if tc.pageBudget {
+						ctx = frontend.WithHomeResponseBudget(ctx, time.Second)
+					}
 					ctx = withRequest(ctx, pr)
 					rr := httptest.NewRecorder()
 					srv.handlePromotedHubs(rr, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
@@ -124,7 +138,11 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 					assertComplete(serve())
 				} else {
 					assertComplete(first)
-					assertComplete(serve())
+					second := serve()
+					assertComplete(second)
+					if tc.pageBudget && (pageBuilds.Load() != 1 || second.Body.String() != first.Body.String()) {
+						t.Fatalf("unchanged second open rebuilt Home: %d page builds", pageBuilds.Load())
+					}
 				}
 				wantReads := int32(1)
 				if tc.viewer == denied {
