@@ -179,7 +179,7 @@ func measureColdStartWrites(t *testing.T, ctx context.Context, initial *App, opt
 	}
 	worker := perfharness.SweepWorker{
 		Port: server.Listener.Addr().(*net.TCPAddr).Port,
-		Cold: func() error { return nil },
+		Cold: func(bool) error { return nil },
 		IssueWebCode: func(ctx context.Context, viewerID int64) (string, error) {
 			grants, err := identity.NewGrants(a.db, a.users, time.Hour, nil, a.cfg)
 			if err != nil {

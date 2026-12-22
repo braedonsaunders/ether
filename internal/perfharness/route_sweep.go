@@ -31,6 +31,10 @@ type SweepSample struct {
 	// ResponseTime covers the request through the end of its body.
 	// Older shard parts and intentionally open streams omit it.
 	ResponseTime time.Duration `json:",omitempty"`
+	// WarmRepeats stores only additional timing confirmations. Trace and Work
+	// always describe the original request.
+	WarmRepeats     []time.Duration `json:",omitempty"`
+	WarmRepeatIssue string          `json:",omitempty"`
 	// OutputRows is the length of the longest list the response returned
 	// (responseOutputRows).
 	OutputRows  int64                 `json:",omitempty"`
@@ -101,7 +105,10 @@ func sweepMethod(step Step) string {
 type SweepWorker struct {
 	Port int
 	// Cold starts a fresh App before the next request's prerequisites run.
-	Cold func() error
+	// Force restoration of the sealed fixture when confirming a warm overrun.
+	Cold func(forceRestore bool) error
+	// ConfirmWarm enables timing confirmation for the release comparison.
+	ConfirmWarm bool
 	// BeforeCold runs immediately before each measured cold request, after
 	// its setup requests. It expires caches that keep data for a span of
 	// wall-clock time, which setup at one scale would otherwise leave warm.
@@ -354,90 +361,8 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal, restricted View
 				if request.restricted {
 					viewer = restricted
 				}
-				prepared := r.session(viewer, request.client)
-				s := &session{Viewer: prepared.Viewer, vars: maps.Clone(prepared.vars)}
-				queue := request.key.Surface == "plex" && (request.key.Pattern == "/playQueues/{pq}" || strings.HasPrefix(request.step.Path, "/playQueues/{") || strings.Contains(request.step.Path, "{playQueueItemID}"))
-				row := request.key.Surface == "vela" && (request.key.Pattern == "/vela/v0/rows/{id}" || strings.HasPrefix(request.step.Path, "/rows/{"))
-				quick := strings.HasPrefix(request.step.Path, "/QuickConnect/Connect?") && strings.Contains(request.step.Path, "{sweepQuickSecret}")
-				var velaHandle Step
-				if request.key.Surface == "vela" {
-					path, _, _ := strings.Cut(request.step.Path, "?")
-					switch {
-					case strings.Contains(request.step.Path, "cursor={collectionsCursor}"):
-						delete(s.vars, "collectionsCursor")
-						velaHandle = Step{Name: "sweep first collection page", Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor}
-					case path == "/interactions":
-						delete(s.vars, "velaRowReceipt")
-						velaHandle = Step{Name: "sweep visible row item", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows}
-					}
-				}
-				prerequisites := sweepClientFixtureSteps(request, s.vars)
-				webCode := strings.Contains(request.step.Body, "{mbWebCode}")
-				_, missing, pathOK := expand(request.step.Path, s.vars)
-				var coldErr error
-				needsCold := request.skip == "" && (pathOK || queue || row || quick || webCode || velaHandle.Path != "" || len(prerequisites) != 0)
-				if needsCold {
-					coldErr = worker.Cold()
-				}
-				if needsCold && coldErr == nil {
-					// These handles refer to memory that is lost on restart.
-					handle := velaHandle
-					switch {
-					case queue:
-						delete(s.vars, "playQueueID")
-						delete(s.vars, "playQueueItemID")
-						handle = sweepPlexQueue(s.vars)
-					case quick:
-						// Poll secrets expire against the real clock. Start the
-						// flow on the clone immediately before measuring it.
-						delete(s.vars, "sweepQuickSecret")
-						handle = sweepQuickConnect()
-					case row:
-						handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverSweepVelaRows}
-						delete(s.vars, "velaHomeRow")
-						if strings.Contains(request.step.Path, "{matrixVelaRow}") {
-							delete(s.vars, "matrixVelaRow")
-							delete(s.vars, "matrixVelaRowCursor")
-							handle = Step{Name: "sweep bootstrap handle", Path: "/bootstrap", Discover: discoverMatrixVelaRow}
-						}
-						// Settle the first visit's background work before obtaining
-						// the revision-bound handle used by the measured request.
-						prime := handle
-						prime.Name = "sweep prime row visit"
-						prime.Discover = nil
-						prerequisites = append(prerequisites, prime)
-					}
-					if handle.Path != "" {
-						prerequisites = append(prerequisites, handle)
-					}
-					for _, handle := range prerequisites {
-						res := r.doAt(ctx, "sweep-setup", request.client, s, handle, worker.Port)
-						trace, _, err := worker.Trace(res.Tag)
-						switch {
-						case res.Skipped != "" || !res.outcome().success() || res.Status < 200 || res.Status >= 300:
-							coldErr = fmt.Errorf("%s failed (HTTP %d)", handle.Name, res.Status)
-						case err != nil:
-							coldErr = fmt.Errorf("%s: %w", handle.Name, err)
-						case trace.Tag == "":
-							coldErr = fmt.Errorf("%s has no database trace", handle.Name)
-						case handle.Path == "/auth/sign-in" && s.vars["velaScratchAccess"] == "":
-							coldErr = fmt.Errorf("%s did not return an access grant", handle.Name)
-						case trace.Unsettled:
-							coldErr = fmt.Errorf("%s background work did not settle", handle.Name)
-						}
-						if coldErr != nil {
-							break
-						}
-					}
-					if coldErr == nil && webCode {
-						if worker.IssueWebCode == nil {
-							coldErr = errors.New("worker has no web sign-in code issuer")
-						} else {
-							s.vars["mbWebCode"], coldErr = worker.IssueWebCode(ctx, s.Viewer.ID)
-						}
-					}
-					_, missing, pathOK = expand(request.step.Path, s.vars)
-				}
+				s, missing, pathOK, coldErr := r.prepareSweepRequest(ctx, worker, viewer, request, false)
+				var cold sweepMeasurement
 				predecessorUnsettled := false
 				for _, phase := range request.phases() {
 					key := request.sampleKey(phase)
@@ -450,51 +375,15 @@ func (r *Runner) SweepRoutes(ctx context.Context, owner, portal, restricted View
 					} else if predecessorUnsettled {
 						sample.Issue = "cold request did not settle"
 					} else if request.skip == "" && pathOK {
-						step := sweepFixtureContract(request)
-						step.Name = request.key.Method + " " + request.key.Pattern
-						if phase == "cold" && worker.BeforeCold != nil {
-							worker.BeforeCold()
-						}
-						res := r.doAt(ctx, "sweep-"+phase, request.client, s, step, worker.Port)
-						sample.Status, sample.OutputRows = res.Status, res.OutputRows
-						expectedStatus := res.ExpectedStatus
-						sample.ExpectedStatus = &expectedStatus
-						if step.Stream == 0 {
-							sample.ResponseTime = res.Dur
-						}
-						sample.OrderedPage = res.OrderedPage
-						sample.SectionHubs = res.sectionHubs
-						record, work, workErr := worker.Trace(res.Tag)
-						sample.Work = work
-						if res.Skipped != "" {
-							sample.Issue = "missing fixture parameter " + strings.TrimPrefix(res.Skipped, "missing ")
-						} else if !res.outcome().success() || res.Status >= 500 ||
-							(res.Status == http.StatusNotFound && restrictedPluginHubSection(request) == "") {
-							// The outcome may contain arbitrary response data. Keep
-							// the shared report limited to status and error category.
-							sample.Issue = fmt.Sprintf("request failed (HTTP %d)", res.Status)
-							switch res.Err {
-							case sweepColdHomeIncomplete, sweepSectionIncomplete, sweepProtocolRejected:
-								// The harness's own fixed verdicts carry no response data.
-								sample.Issue += ": " + res.Err
-							}
-						}
-						switch {
-						case record.Unsettled:
-							predecessorUnsettled = true
-							sample.Issue = "background work did not settle"
-						case sample.Issue != "":
-						case record.Tag == "":
-							sample.Issue = "missing per-request database trace"
-						case record.Method != key.Method || record.Status != sample.Status:
-							sample.Issue = "trace method or status differs from the measured response"
-						case !sweepRegistrationMatches(request.registration(res), record.Registration):
-							sample.Issue = "served by a different registration (" + record.Registration + ")"
-						case workErr != nil:
-							sample.Issue = workErr.Error()
-						}
-						if !record.Unsettled {
-							sample.Trace = record
+						measured := r.measureSweepRequest(ctx, worker, request, s, phase)
+						sample = measured.sample
+						predecessorUnsettled = measured.unsettled
+						if phase == "cold" {
+							cold = measured
+						} else if warmRepeatEligible(worker, request, cold, measured) {
+							confirmWarmTiming(&sample, measured, func() (sweepMeasurement, string) {
+								return r.repeatSweepWarm(ctx, worker, viewer, request, cold)
+							})
 						}
 					}
 					mu.Lock()
@@ -987,10 +876,13 @@ func compareRouteSweep(w io.Writer, small, large SweepResults, reportWork bool) 
 			ok     bool
 		}{{"small", s, sok}, {"large", l, lok}} {
 			if scale.ok && scale.sample.Skip == "" {
+				if scale.sample.WarmRepeatIssue != "" {
+					issues = append(issues, scale.name+": "+scale.sample.WarmRepeatIssue)
+				}
 				if scale.sample.Issue == "" && !sweepHasResponse(scale.sample) {
 					issues = append(issues, fmt.Sprintf("%s: request failed (HTTP %d)", scale.name, scale.sample.Status))
 				}
-				if key.Phase == "warm" && scale.sample.ResponseTime > 2*time.Second {
+				if key.Phase == "warm" && scale.sample.warmResponseTime() > sweepWarmLimit {
 					issues = append(issues, scale.name+" "+sweepTimeVerdict)
 				}
 				if budget := sweepClientBudget(key, scale.sample); budget != "" {
@@ -1060,6 +952,8 @@ func compareRouteSweep(w io.Writer, small, large SweepResults, reportWork bool) 
 			fmt.Fprintf(w, "  Response time (small/large) %s / %s\n",
 				sweepResponseTime(row.s.ResponseTime), sweepResponseTime(row.l.ResponseTime))
 		}
+		writeSweepWarmRepeats(w, "small", row.s)
+		writeSweepWarmRepeats(w, "large", row.l)
 		for _, side := range []struct {
 			label   string
 			page    *sweepPageEvidence

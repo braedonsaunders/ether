@@ -40,6 +40,8 @@ type Result struct {
 	Status         int    `json:"status"`
 	ExpectedStatus int    `json:"expectedStatus,omitempty"`
 	retryAfter     bool
+	partialHome    bool
+	sweepTarget    string
 	Bytes          int           `json:"bytes"`
 	BodySHA        string        `json:"bodySha256,omitempty"`
 	Dur            time.Duration `json:"dur"`
@@ -351,6 +353,9 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 		// otherwise inert parameter so every sample starts with a cache miss.
 		req.URL.RawQuery += "&etherPerfHomeBuild=" + uuid.NewString()
 	}
+	if strings.HasPrefix(phase, "sweep-") {
+		res.sweepTarget = req.URL.RequestURI()
+	}
 	if body != "" && req.Header.Get("Content-Type") == "" && json.Valid([]byte(body)) {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -433,6 +438,7 @@ func (r *Runner) doAt(ctx context.Context, phase string, c Client, s *session, s
 		res.retryAfter = true
 	}
 	partialHome := resp.Header.Get("X-Ether-Home-Partial") == "1"
+	res.partialHome = partialHome
 	if st.requiredSectionHubs > 0 && bodyComplete {
 		evidence := readSweepSectionEvidence(buf, partialHome)
 		res.sectionHubs = &evidence

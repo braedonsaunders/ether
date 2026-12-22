@@ -115,7 +115,7 @@ func TestRouteScalingSweep(t *testing.T) {
 			reportMu.Lock()
 			defer reportMu.Unlock()
 			rec := sample.Trace
-			note := strings.ReplaceAll(strings.Join(strings.Fields(sample.Issue+" "+sample.Skip), " "), "|", "\\|")
+			note := strings.ReplaceAll(strings.Join(strings.Fields(sample.Issue+" "+sample.Skip+" "+perfharness.RedactSweepReportText(sample.WarmRepeatIssue)), " "), "|", "\\|")
 			if _, err := fmt.Fprintf(partial, "| %s | %s | %s | %s %s | %s | %s | %d | %d | %d | %d | %d | %d | %d | %s | %d | %s |\n",
 				name, key.Surface, key.Client, key.Method, strings.ReplaceAll(key.Pattern, "|", "\\|"),
 				strings.ReplaceAll(sample.Shape, "|", "\\|"), key.Phase,
@@ -1101,8 +1101,9 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 	}
 	recent := map[string]PerfTraceRecord{}
 	return perfharness.SweepWorker{
-		Port: server.Listener.Addr().(*net.TCPAddr).Port,
-		Cold: func() error {
+		Port:        server.Listener.Addr().(*net.TCPAddr).Port,
+		ConfirmWarm: os.Getenv(perfCIReleaseGateEnv) == "1",
+		Cold: func(forceRestore bool) error {
 			coldStart := time.Now()
 			// Read the watch while the previous App is still open, so its
 			// shutdown, like its startup, is part of a cold App.
@@ -1115,7 +1116,7 @@ func newRouteSweepWorker(ctx context.Context, opts Options, replica routeSweepRe
 			if err := withRouteSweepSetup(ctx, sqliteSetup, func() error {
 				closeApp()
 				restoreStart := time.Now()
-				how, err := replica.restore(keep)
+				how, err := replica.restore(keep && !forceRestore)
 				if err != nil {
 					return fmt.Errorf("restoring cold fixture: %w", err)
 				}

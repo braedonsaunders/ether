@@ -1,9 +1,14 @@
 package perfharness
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -497,4 +502,104 @@ func sweepSpecialPath(key MatrixRouteKey) string {
 		}
 	}
 	return ""
+}
+
+// prepareSweepRequest restores the worker and discovers any handles specific
+// to that cold application. A timing confirmation uses the same preparation
+// with a restart that always restores the fixture.
+func (r *Runner) prepareSweepRequest(ctx context.Context, worker SweepWorker, viewer Viewer, request sweepRequest, repeat bool) (*session, string, bool, error) {
+	prepared := r.session(viewer, request.client)
+	s := &session{Viewer: prepared.Viewer, vars: maps.Clone(prepared.vars)}
+	queue := request.key.Surface == "plex" && (request.key.Pattern == "/playQueues/{pq}" || strings.HasPrefix(request.step.Path, "/playQueues/{") || strings.Contains(request.step.Path, "{playQueueItemID}"))
+	row := request.key.Surface == "vela" && (request.key.Pattern == "/vela/v0/rows/{id}" || strings.HasPrefix(request.step.Path, "/rows/{"))
+	quick := strings.HasPrefix(request.step.Path, "/QuickConnect/Connect?") && strings.Contains(request.step.Path, "{sweepQuickSecret}")
+	var velaHandle Step
+	if request.key.Surface == "vela" {
+		path, _, _ := strings.Cut(request.step.Path, "?")
+		switch {
+		case strings.Contains(request.step.Path, "cursor={collectionsCursor}"):
+			delete(s.vars, "collectionsCursor")
+			velaHandle = Step{Name: "sweep first collection page", Path: "/libraries/{movieLibrary}/collections?limit=100", Discover: discoverVelaCollectionsCursor}
+		case path == "/interactions":
+			delete(s.vars, "velaRowReceipt")
+			velaHandle = Step{Name: "sweep visible row item", Path: "/rows?limit=24", Discover: discoverMatrixVelaRows}
+		}
+	}
+	prerequisites := sweepClientFixtureSteps(request, s.vars)
+	webCode := strings.Contains(request.step.Body, "{mbWebCode}")
+	if repeat {
+		if queue || quick || row || webCode || velaHandle.Path != "" || slices.ContainsFunc(prerequisites, func(step Step) bool {
+			return sweepMethod(step) != http.MethodGet || step.Body != "" || step.Stream != 0
+		}) {
+			return s, "", false, errors.New("request needs stateful fixture setup")
+		}
+	}
+	_, missing, pathOK := expand(request.step.Path, s.vars)
+	var coldErr error
+	needsCold := request.skip == "" && (pathOK || queue || row || quick || webCode || velaHandle.Path != "" || len(prerequisites) != 0)
+	if needsCold {
+		coldErr = worker.Cold(repeat)
+	}
+	if needsCold && coldErr == nil {
+		// These handles refer to memory that is lost on restart.
+		handle := velaHandle
+		switch {
+		case queue:
+			delete(s.vars, "playQueueID")
+			delete(s.vars, "playQueueItemID")
+			handle = sweepPlexQueue(s.vars)
+		case quick:
+			// Poll secrets expire against the real clock. Start the
+			// flow on the clone immediately before measuring it.
+			delete(s.vars, "sweepQuickSecret")
+			handle = sweepQuickConnect()
+		case row:
+			handle = Step{Name: "sweep row handle", Path: "/rows?limit=24", Discover: discoverSweepVelaRows}
+			delete(s.vars, "velaHomeRow")
+			if strings.Contains(request.step.Path, "{matrixVelaRow}") {
+				delete(s.vars, "matrixVelaRow")
+				delete(s.vars, "matrixVelaRowCursor")
+				handle = Step{Name: "sweep bootstrap handle", Path: "/bootstrap", Discover: discoverMatrixVelaRow}
+			}
+			// Settle the first visit's background work before obtaining
+			// the revision-bound handle used by the measured request.
+			prime := handle
+			prime.Name = "sweep prime row visit"
+			prime.Discover = nil
+			prerequisites = append(prerequisites, prime)
+		}
+		if handle.Path != "" {
+			prerequisites = append(prerequisites, handle)
+		}
+		for _, handle := range prerequisites {
+			res := r.doAt(ctx, "sweep-setup", request.client, s, handle, worker.Port)
+			trace, _, err := worker.Trace(res.Tag)
+			switch {
+			case res.Skipped != "" || !res.outcome().success() || res.Status < 200 || res.Status >= 300:
+				coldErr = fmt.Errorf("%s failed (HTTP %d)", handle.Name, res.Status)
+			case repeat && res.partialHome:
+				coldErr = fmt.Errorf("%s returned partial Home", handle.Name)
+			case err != nil:
+				coldErr = fmt.Errorf("%s: %w", handle.Name, err)
+			case trace.Tag == "":
+				coldErr = fmt.Errorf("%s has no database trace", handle.Name)
+			case handle.Path == "/auth/sign-in" && s.vars["velaScratchAccess"] == "":
+				coldErr = fmt.Errorf("%s did not return an access grant", handle.Name)
+			case trace.Unsettled:
+				coldErr = fmt.Errorf("%s background work did not settle", handle.Name)
+			}
+			if coldErr != nil {
+				break
+			}
+		}
+		if coldErr == nil && webCode {
+			if worker.IssueWebCode == nil {
+				coldErr = errors.New("worker has no web sign-in code issuer")
+			} else {
+				s.vars["mbWebCode"], coldErr = worker.IssueWebCode(ctx, s.Viewer.ID)
+			}
+		}
+		_, missing, pathOK = expand(request.step.Path, s.vars)
+	}
+	return s, missing, pathOK, coldErr
 }

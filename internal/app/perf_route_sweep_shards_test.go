@@ -187,6 +187,7 @@ func writeRouteSweepShard(t *testing.T, path string, shard routeSweepShard, smal
 			key.Pattern = perfharness.RedactSweepReportText(key.Pattern)
 			sample.Shape = perfharness.RedactSweepReportText(sample.Shape)
 			sample.Issue = perfharness.RedactSweepReportText(strings.Join(strings.Fields(sample.Issue), " "))
+			sample.WarmRepeatIssue = perfharness.RedactSweepReportText(strings.Join(strings.Fields(sample.WarmRepeatIssue), " "))
 			// The comparison only needs to know whether a trace was recorded.
 			if sample.Trace.Tag != "" {
 				sample.Trace.Tag = "measured"
