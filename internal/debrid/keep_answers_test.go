@@ -141,6 +141,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		with(206, "in part", magnets("["+sent+"]"), KeepUncertain)
 		with(404, "bare not found", "", KeepRejected)
 		add("refused", refused, KeepRejected)
+		add("refused, a row of another hash", magnets(`[{"hash":`+other+`,"error":{"code":"MAGNET_INFRINGING_FILE","message":"blocked"}}]`), KeepUncertain)
 		add("refused in its row", magnets(`[{"error":{"code":"MAGNET_INFRINGING_FILE","message":"blocked"}}]`), KeepRejected)
 
 		step = stepItem
@@ -176,6 +177,7 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		add("no link", files(`[{"n":"Film.mkv","s":2000000000}]`), KeepUncertain)
 		add("a node with neither", files(`[`+video+`,{"n":"d"}]`), KeepUncertain)
 		add("a file that holds nodes", files(`[{"n":"Film.mkv","l":"a","e":[`+video+`]}]`), KeepUncertain)
+		add("a file with an empty list, spaced", files(`[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film","e":[ ]}]`), KeepReady)
 		add("a file with an empty list", files(`[{"n":"Film.mkv","s":2000000000,"l":"https://alldebrid.com/f/film","e":[]}]`), KeepReady)
 		add("a file of 0 bytes", files(`[`+video+`,{"n":"empty.txt","s":0,"e":null}]`), KeepReady)
 		add("a folder", files(`[{"n":"d","e":[`+video+`]}]`), KeepReady)
@@ -234,6 +236,13 @@ func keepAnswers(kind string) (rows []keepAnswer) {
 		step = stepFiles
 		each("files", video, func(files string) string { return row("77", hash, `"cached"`, true, files) })
 		add("no video", row("77", hash, `"cached"`, true, `[{"id":1,"name":"Film.txt","size":20}]`), KeepFailed)
+
+		add("only an archive", row("77", hash, `"cached"`, true, `[{"id":1,"name":"Film.zip","size":2000000000,"zipped":true}]`), KeepFailed)
+		add("only an archive, named as a video", row("77", hash, `"cached"`, true, `[{"id":1,"name":"Film.mkv","size":2000000000,"zipped":true}]`), KeepFailed)
+		add("an archive beside the video", row("77", hash, `"cached"`, true, `[{"id":2,"name":"More.zip","size":9,"zipped":true},`+video+`]`), KeepReady)
+		for _, state := range []string{"failed (uploading)", "Failed (no seeds)", "stalled (no seeds)"} {
+			add("the files are there: "+state, row("77", hash, `"`+state+`"`, true, "["+video+"]"), KeepReady)
+		}
 
 		step = stepLink
 		add("null", data("null"), KeepUncertain)

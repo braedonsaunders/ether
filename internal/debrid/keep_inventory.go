@@ -431,11 +431,9 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) ([]KeepFile,
 			return nil, err
 		}
 		for _, f := range rows {
-			if f.Zipped {
-				return nil, ErrListIncomplete
-			}
-			files = append(files, File{Path: f.Name, Size: f.Size})
+			files = append(files, File{Path: f.Name, Size: f.Size, selected: !f.Zipped}) // Keep binds no archive
 		}
+		selected = true
 	case *debridLink:
 		r, err := p.keepTorrent(ctx, id)
 		if err != nil {

@@ -235,6 +235,14 @@ func (p *allDebrid) keepMagnetFiles(ctx context.Context, id, expectedHash string
 func (p *offcloud) keepStatus(ctx context.Context, id string, reply *apiReply) (string, error) {
 	data, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/status", reply: reply}, map[string]string{"requestId": id})
 	if err != nil {
+		var named struct {
+			RequestID json.RawMessage `json:"requestId"`
+		}
+		var of string
+		if reply != nil && json.Unmarshal(reply.body, &named) == nil && !keepJSONAbsent(named.RequestID) &&
+			(json.Unmarshal(named.RequestID, &of) != nil || of != id) {
+			return "", fmt.Errorf("%w (%v)", errKeepLookupAnswer, err) // about another request
+		}
 		return "", err
 	}
 	var wrap struct {

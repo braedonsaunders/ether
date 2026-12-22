@@ -120,8 +120,8 @@ func TestKeepAbsenceNeedsAWholeQueue(t *testing.T) {
 			if o.QueueRead != tc.whole || len(o.Rows) != 1 {
 				t.Errorf("queue read %t, rows %v", o.QueueRead, o.Rows)
 			}
-			if got := s.LookupKeepItem(ctx, "id-torbox", o.CredentialFP, ObservedQueue, "9"); got.Answer != KeepPresent {
-				t.Errorf("the entry it shows: %+v", got)
+			if got := s.LookupKeepItem(ctx, "id-torbox", o.CredentialFP, ObservedQueue, "9"); (got.Answer == KeepPresent) != (tc.status == 200) {
+				t.Errorf("the entry it shows: %+v", got) // an answer in part decides nothing, a listing keeps the row
 			}
 			if got := s.LookupKeepItem(ctx, "id-torbox", o.CredentialFP, ObservedQueue, "8"); IsKeepNotQueued(got.Err) != tc.whole || got.Answer != KeepUnknown {
 				t.Errorf("an entry it does not show: %+v", got)

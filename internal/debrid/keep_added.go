@@ -284,10 +284,10 @@ func (p *offcloud) addedFiles(ctx context.Context, id string) (files []File, err
 }
 
 // keepUploaded checks AllDebrid's answer to a Keep add's upload: one magnet,
-// this release's, or the provider's refusal of it. Anything else does not say
+// this release's, or the provider's refusal of this release. Anything else does not say
 // what the upload made.
 func keepUploaded(ctx context.Context, ms []adMagnet, err error) error {
-	if err != nil || len(ms) != 1 || ms[0].Error == nil && ms[0].Hash != "" && !strings.EqualFold(ms[0].Hash, keepTicketOf(ctx).hash) {
+	if err != nil || len(ms) != 1 || ms[0].Hash != "" && !strings.EqualFold(ms[0].Hash, keepTicketOf(ctx).hash) {
 		return fmt.Errorf("alldebrid: unreadable upload answer: %w", ErrTransport)
 	}
 	return nil

@@ -168,7 +168,8 @@ func keepADFiles(out []File, prefix string, raw json.RawMessage, depth int) ([]F
 			out, err = keepADFiles(out, name, n.E, depth+1)
 			continue
 		}
-		if !keepJSONAbsent(n.E) && string(n.E) != "[]" {
+		var held []json.RawMessage
+		if !keepJSONAbsent(n.E) && (json.Unmarshal(n.E, &held) != nil || len(held) > 0) {
 			return nil, ErrListIncomplete // a file that holds nodes
 		}
 		f := File{ID: n.L, Path: name, Link: n.L, selected: n.L != ""}

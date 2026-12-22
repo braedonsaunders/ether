@@ -636,3 +636,23 @@ func TestKeepObservationTorBoxRequestBudget(t *testing.T) {
 		t.Errorf("late shift once: %d list requests, coverage %d, %d rows", lists, o.Coverage, len(o.Rows))
 	}
 }
+
+// Keep binds no archive: a list that holds one is whole, and it is not among
+// the selected files. An item with nothing else has no usable content, which
+// an open add ends on.
+func TestKeepFilesTorBoxArchive(t *testing.T) {
+	for _, c := range []struct {
+		files string
+		want  []KeepFile
+	}{
+		{`{"name":"movie.mkv","size":9,"zipped":true}`, []KeepFile{{"movie.mkv", 9, false}}},
+		{`{"name":"more.zip","size":3,"zipped":true},{"name":"movie.mkv","size":9}`, []KeepFile{{"more.zip", 3, false}, {"movie.mkv", 9, true}}},
+	} {
+		p := newTorBox(testKey, keepReadOptions(func(*http.Request) (int, string) {
+			return 200, `{"success":true,"data":{"id":1,"hash":"` + testHash + `","download_state":"cached","download_present":true,"download_finished":true,"files":[` + c.files + `]}}`
+		}))
+		if files, err := keepFiles(keepReadContext(t.Context()), p, testHash, "1"); err != nil || !slices.Equal(files, c.want) {
+			t.Errorf("%s: files %v, err %v", c.files, files, err)
+		}
+	}
+}

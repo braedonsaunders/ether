@@ -92,8 +92,8 @@ func (s *Service) LookupKeepItem(ctx context.Context, providerID, credentialFP s
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		ctx, whole := withKeepWhole(ctx)
 		out = keepLookup(ctx, e.p, kind, id)
-		if (out.Answer == KeepGone || IsKeepNotQueued(out.Err)) && !whole.complete() {
-			out = KeepLookup{Err: ErrListIncomplete} // an answer in part shows an item, never its absence
+		if !whole.complete() && (out.Err == nil || IsKeepNotQueued(out.Err)) {
+			out = KeepLookup{Err: ErrListIncomplete} // an answer in part decides nothing about one item
 		}
 		return out.Err
 	}); err != nil {
@@ -158,9 +158,9 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 			hash, state, err = row.Row.Hash, row.State, nil
 		}
 	case *offcloud:
-		status, statusErr := p.keepStatus(ctx, id, nil)
+		status, statusErr := p.keepStatus(ctx, id, &reply)
 		if statusErr != nil {
-			err = statusErr
+			gone, err = keepNoSuchItem(p, &reply, statusErr), statusErr
 			break
 		}
 		// The hash is in the history only.
@@ -204,10 +204,9 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 // measured, AllDebrid's HTTP 200 MAGNET_INVALID_ID error (it answers errors
 // with 200), and Torrin 404 "job not found"; for Offcloud's status request,
 // 404 {"error":"Transfer not found"}. That one is second-hand: Offcloud does
-// not document it and it is not measured. Only an add relies on it (an add
-// of a magnet Offcloud still holds returns the same item); keepLookup, which
-// decides that a kept copy is lost, does not. Debrid-Link has no confirmed
-// item-specific absence response.
+// not document it and it is not measured. An add of a magnet Offcloud still
+// holds returns the same item. Debrid-Link has no confirmed item-specific
+// absence response.
 func keepNoSuchItem(p Provider, reply *apiReply, err error) bool {
 	switch p.(type) {
 	case *realDebrid:
