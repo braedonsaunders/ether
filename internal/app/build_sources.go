@@ -19,6 +19,7 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/egress"
+	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/livetv"
 	"github.com/braedonsaunders/ether/internal/newznab"
 	"github.com/braedonsaunders/ether/internal/releasehealth"
@@ -156,6 +157,9 @@ func (a *App) buildSources(ctx context.Context, cfg config.Config) error {
 		ClientIdentity: cfg.ClientIdentity,
 		ProwlarrURL:    cfg.Prowlarr.URL,
 		HostLimiter:    indexerHosts,
+		ForgetKeepGrabs: func(ctx context.Context, tx *sql.Tx, indexerID string, releaseIDs []string) error {
+			return keep.NewStore(a.db, nil).WithTx(tx).ForgetGrabs(ctx, indexerID, releaseIDs)
+		},
 		Backend: func(ix config.Indexer) (newznab.Backend, error) {
 			if ix.IsStremio() {
 				return a.addons.Backend(ix)
