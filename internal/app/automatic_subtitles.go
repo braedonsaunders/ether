@@ -267,6 +267,11 @@ func (a *App) automaticSubtitleWork(ctx context.Context, b *sessions.Broker, sta
 			tracks[0].Default = a.cfg.Read().OpenSubtitles.AutomaticPreferred
 			_ = target.Attach(ctx, p, tracks[0])
 		}
+		if len(tracks) == 0 && lookup && a.subtitles.SearchNeedsFile(p) {
+			lookupCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+			defer cancel()
+			_ = a.subtitles.RunAutomatic(lookupCtx, budget, target)
+		}
 		return
 	}
 	var missing []string

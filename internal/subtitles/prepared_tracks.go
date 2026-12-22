@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -166,8 +167,19 @@ func (s *Service) preparedLookupKey(p AutomaticPlayback, src PreparedTrackSource
 		prefs: p.Preferences, size: src.Size, providerGeneration: s.preparedProviderGeneration()}
 }
 
+// SearchNeedsFile reports whether a needed language has a provider that
+// PrepareTracks does not ask: NapiProjekt matches a hash of the opened file and
+// answers with the subtitle itself.
+func (s *Service) SearchNeedsFile(p AutomaticPlayback) bool {
+	return slices.ContainsFunc(NeededAutomaticLanguages(p), s.searchNeedsFile)
+}
+
+func (s *Service) searchNeedsFile(lang string) bool {
+	return s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl")
+}
+
 func (s *Service) preparedTrackMiss(p AutomaticPlayback, src PreparedTrackSource, lang string) bool {
-	if src.ReleaseID == "" && src.Revision == "" || s.NapiProjektEnabled() && matchesSearchLanguages(lang, "pl") {
+	if src.ReleaseID == "" && src.Revision == "" || s.searchNeedsFile(lang) {
 		return false
 	}
 	key := s.preparedLookupKey(p, src, lang)
