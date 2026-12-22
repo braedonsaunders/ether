@@ -104,11 +104,13 @@ func (r *directRange) fill(f *remoteFile, ctx context.Context, first, maxRun int
 }
 
 // PrefetchPlaybackRange warms only the open representation at the playhead.
-// It shares the file's background admission and never acquires a new link.
-func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (int64, error) {
+// It shares the file's background admission. It skips what lies before the
+// client's newest Range. Everything from start to next is stored, the last
+// unbroken stretch of it. Without any, both are offset.
+func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.WarmReadWindow, offset, length int64) (start, next int64, err error) {
 	f := s.f
 	if f.e.passThrough() || offset < 0 || length <= 0 || offset >= f.size {
-		return offset, core.ErrNotAvailable
+		return offset, offset, core.ErrNotAvailable
 	}
 	end := offset + min(length, f.size-offset)
 	maxRun, _, _ := f.e.tuning()
@@ -116,15 +118,17 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 	ctx = core.WithWarmReadWindow(core.WithReadOrigin(ctx, "playback.reserve", "resume"), window)
 	// A Range often starts well ahead of the last reported viewer position.
 	// Obsolete runs may be retired while we wait for them.
-	for next := offset; next < end; {
+	start, next = offset, offset
+	for at := offset; at < end; {
 		if err := ctx.Err(); err != nil {
-			return next, err
+			return start, next, err
 		}
-		next = min(end, max(next, window.Offset()))
-		if next == end {
+		if newest := window.Offset(); newest >= end {
 			break
+		} else if newest/f.e.block > at/f.e.block {
+			at = newest
 		}
-		idx := next / f.e.block
+		idx := at / f.e.block
 		if !f.diskHas(ctx, idx) {
 			blocks := (end-1)/f.e.block - idx + 1
 			data, err := f.prefetchBlock(ctx, idx, min(maxRun, blocks))
@@ -137,16 +141,20 @@ func (s *httpSource) PrefetchPlaybackRange(ctx context.Context, window *core.War
 				data, err = f.prefetchBlock(ctx, idx, min(maxRun, blocks))
 			}
 			if err != nil {
-				return next, err
+				return start, next, err
 			}
 			if !f.diskHas(ctx, idx) {
 				f.diskPut(idx, data)
 				if !f.diskHas(ctx, idx) {
-					return next, core.ErrNotAvailable
+					return start, next, core.ErrNotAvailable
 				}
 			}
 		}
-		next = min(end, (idx+1)*f.e.block)
+		if at > next { // skipped
+			start = at
+		}
+		at = min(end, (idx+1)*f.e.block)
+		next = at
 	}
-	return end, ctx.Err()
+	return start, next, ctx.Err()
 }

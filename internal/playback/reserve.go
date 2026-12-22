@@ -13,7 +13,14 @@ import (
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
-const playableReserve = 90 * time.Second
+const (
+	playableReserve = 90 * time.Second
+	// maxReserve is the most one reserve asks for.
+	maxReserve = int64(256 << 20)
+	// reservePlaceSlack is how far before the stored stretch the client's next
+	// byte may seem to lie. It can be an estimate from the reported position.
+	reservePlaceSlack = int64(8 << 20)
+)
 
 var (
 	errReplacementNeedsEncoding = fmt.Errorf("replacement needs video encoding: %w", core.ErrNotAvailable)
@@ -87,10 +94,23 @@ type reserveState struct {
 	running       bool
 	cancel        context.CancelFunc
 	ctx           context.Context
-	next          int64
+	start, next   int64 // the unbroken stretch of source bytes behind until
 	planned       time.Duration
 	report        *atomic.Pointer[readAheadReport]
 	configVersion uint64
+}
+
+// inPlaceLocked reports whether the reserve belongs to this place of the
+// film. Nothing is known to be stored before start: the client can come back
+// there from a Range further on.
+func (r *reserveState) inPlaceLocked(g *generation, position time.Duration, lo int64) bool {
+	return r.generation == g && position >= r.from && lo+reservePlaceSlack >= r.start
+}
+
+// holdsLocked reports whether the client's next byte lo is stored, as far as
+// the reserve knows.
+func (r *reserveState) holdsLocked(g *generation, position time.Duration, lo int64) bool {
+	return r.inPlaceLocked(g, position, lo) && lo < r.next
 }
 
 func (r *reserveState) stop() {
@@ -111,7 +131,7 @@ func (r *reserveState) clearLocked(handover bool) {
 		r.cancel, r.report = nil, nil
 	}
 	r.ctx = nil
-	r.next, r.planned = 0, 0
+	r.start, r.next, r.planned = 0, 0, 0
 	r.generation = nil
 	r.running = false
 	r.from, r.until = 0, 0
@@ -150,7 +170,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	if g == nil || g.src == nil {
 		return
 	}
-	maxBytes := int64(256 << 20)
+	maxBytes := maxReserve
 	if g.res != nil && (g.res.Release.Protocol == core.ProtocolTorrent || g.res.Release.Protocol == core.ProtocolHTTP) {
 		if config.Debrid.ReadAheadChunks < 0 {
 			return
@@ -208,7 +228,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	reserve := min(m.swapLatency.target(), cfg.PlaybackReadAhead())
 	tm := g.timeMapSnapshot()
 	source, playbackPrefetch := g.src.(interface {
-		PrefetchPlaybackRange(context.Context, *core.WarmReadWindow, int64, int64) (int64, error)
+		PrefetchPlaybackRange(context.Context, *core.WarmReadWindow, int64, int64) (start, next int64, err error)
 	})
 	deadline := 45 * time.Second
 	media := replacementBps(g, 0)
@@ -257,18 +277,19 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		return
 	}
 	r.mu.Lock()
-	from, refill := r.until-reserve, 30*time.Second
+	refill := 30 * time.Second
+	covered := r.generation == g && position >= r.until-reserve && position < r.until &&
+		(r.running || position+refill <= r.until)
+	holds := r.holdsLocked(g, position, lo)
 	if adaptiveReserve {
-		from = r.from
 		refill = min(refill, (r.until-r.from)/2)
-		if r.generation == g && position >= from && position < r.planned && r.running {
-			r.mu.Unlock()
-			s.mu.Unlock()
-			return
+		if r.running {
+			covered = r.inPlaceLocked(g, position, lo) && position < r.planned
+		} else {
+			covered = holds && position+refill <= r.until
 		}
 	}
-	if r.generation == g && position >= from && position < r.until &&
-		(r.running || position+refill <= r.until) {
+	if covered {
 		r.mu.Unlock()
 		s.mu.Unlock()
 		return
@@ -278,11 +299,11 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	parent := core.WithReadOrigin(g.ctx, "playback.reserve", "resume")
 	if adaptiveReserve {
 		ctx, cancel = context.WithCancel(parent)
-		if r.generation == g && position >= from && r.next > lo && r.next < lo+n {
+		if holds && r.next < lo+n {
 			n -= r.next - lo
 			lo = r.next
 		} else {
-			r.from, r.until, r.next = position, position, lo
+			r.from, r.until, r.start, r.next = position, position, lo, lo
 		}
 	} else {
 		ctx, cancel = context.WithTimeout(core.WithWarmReadWindow(parent, g.warmReads), deadline)
@@ -347,11 +368,16 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		m.log.Debug("source reserve planned", "session", s.id, "position", position, "offset", lo, "bytes", n, "indexPoints", len(tm.Points), "estimatedOffset", tm.OffsetAt(position))
 		started := time.Now()
 		var err error
-		next := lo
+		start, next := lo, lo
 		if playbackPrefetch {
-			next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, lo, n)
+			start, next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, lo, n)
 			if adaptiveReserve && err != nil && ctx.Err() == nil && next < lo+n && core.SourceRetryAt(err).IsZero() {
-				next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, next, lo+n-next)
+				resumed := next
+				var after int64
+				after, next, err = source.PrefetchPlaybackRange(ctx, g.warmReads, resumed, lo+n-resumed)
+				if after > resumed {
+					start = after
+				}
 			}
 		} else {
 			err = m.deps.Engine.Prefetch(ctx, g.releaseID(), g.res.NZB, lo, n)
@@ -362,7 +388,12 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		if r.ctx == ctx {
 			r.running = false
 			if adaptiveReserve {
-				r.next, r.until = next, min(until, tm.TimeAt(next))
+				if next > start { // stored something
+					if start > lo { // past a gap
+						r.start = start
+					}
+					r.next, r.until = next, min(until, tm.TimeAt(next))
+				}
 			} else if err != nil {
 				r.until = position
 			}
