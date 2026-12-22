@@ -599,6 +599,37 @@ func TestTornPinsFileStartsEmpty(t *testing.T) {
 	}
 }
 
+func TestIndexedSegmentSize(t *testing.T) {
+	dir := t.TempDir()
+	c := openT(t, dir, 0)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	check := func(what string, c *Cache, id string, seg int, size int64, want bool) {
+		t.Helper()
+		if n, ok := c.IndexedSegmentSize(id, seg); n != size || ok != want || c.HasIndexedSegment(id, seg) != want {
+			t.Errorf("%s: %d bytes, %v; want %d, %v", what, n, ok, size, want)
+		}
+	}
+	check("stored", c, "rel", 3, 28, true)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 1, 100))
+	check("replaced", c, "rel", 3, 100, true)
+	check("another segment", c, "rel", 4, 0, false)
+	check("another release", c, "other", 3, 0, false)
+	if err := c.Remove("rel"); err != nil {
+		t.Fatal(err)
+	}
+	check("removed", c, "rel", 3, 0, false)
+	mustPut(t, c, "rel", 3, payload("rel", 3, 0, 28))
+	_ = c.Close()
+
+	c = openT(t, dir, 0)
+	c.indexDisk(context.Background())
+	check("after a restart, not read yet", c, "rel", 3, 0, false)
+	if !c.Has("rel", 3) {
+		t.Fatal("lost in the restart")
+	}
+	check("after a restart, checked", c, "rel", 3, 28, true)
+}
+
 func TestIndexAccountedAfterRestart(t *testing.T) {
 	dir := t.TempDir()
 	c := openT(t, dir, 0)

@@ -1379,8 +1379,11 @@ func (e *Engine) putSegment(cacheID string, slot int, s *segData) error {
 // ordinary segment written over the target slot cannot be mistaken for it.
 const spanRefMagic = "ETR1"
 
+// spanRefSize is the length of such a record. No article's record is as short.
+const spanRefSize = 4 + 8 + 8 + 8
+
 func encodeSpanRef(target int, s *segData) []byte {
-	b := make([]byte, 4+8+8+8)
+	b := make([]byte, spanRefSize)
 	copy(b, spanRefMagic)
 	binary.LittleEndian.PutUint64(b[4:], uint64(target))
 	binary.LittleEndian.PutUint64(b[12:], uint64(s.begin))
@@ -1396,7 +1399,7 @@ func (e *Engine) cachedSegment(ctx context.Context, cacheID string, global int, 
 	if !ok {
 		return nil, false
 	}
-	if len(b) == 28 && string(b[:4]) == spanRefMagic {
+	if len(b) == spanRefSize && string(b[:4]) == spanRefMagic {
 		target := int(binary.LittleEndian.Uint64(b[4:]))
 		begin := int64(binary.LittleEndian.Uint64(b[12:]))
 		n := int(binary.LittleEndian.Uint64(b[20:]))
