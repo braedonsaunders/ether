@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -163,10 +164,23 @@ func (a *App) serveOnlineWork(ctx context.Context) {
 	store.ServeOnlineWork(ctx, a.db, func(work string, err error) {
 		if !errors.Is(err, context.Canceled) && !errors.Is(err, store.ErrWriteGateBusy) {
 			a.log.Warn("database: will retry online work", "work", work, "err", err)
+			a.recordOnlineIndexMismatch(err)
 			// A step of an upgrade that fails shows in the console now.
 			a.publishDashboard()
 		}
 	})
+}
+
+// A quick check may have missed the index mismatch that stopped online work.
+func (a *App) recordOnlineIndexMismatch(err error) {
+	if !store.IsSQLiteIndexCorrupt(err) {
+		return
+	}
+	finding := "SQLite reported an index mismatch during the database upgrade: " + err.Error()
+	last := a.integrity.Load()
+	if last == nil || last.OK || !slices.Contains(last.Findings, finding) {
+		a.recordIntegrity(store.Integrity{Findings: []string{finding}, Checked: time.Now().UTC()})
+	}
 }
 
 func (a *App) checkUpgrade(ctx context.Context, path string) (store.Integrity, error) {

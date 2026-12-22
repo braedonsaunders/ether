@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -16,6 +17,46 @@ import (
 	"github.com/braedonsaunders/ether/internal/state"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+func TestOnlineIndexMismatchReplacesCleanDatabaseStatus(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "ether.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE test_titles(id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+		INSERT INTO test_titles VALUES(1,'a'),(2,'b'),(3,'c');
+		CREATE INDEX test_titles_index ON test_titles(CASE WHEN id=2 THEN 'x' ELSE title END);
+		PRAGMA writable_schema=ON;
+		UPDATE sqlite_schema SET sql='CREATE INDEX test_titles_index ON test_titles(title)'
+			WHERE name='test_titles_index';
+		PRAGMA schema_version=99;
+		PRAGMA writable_schema=OFF;`); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := store.QuickCheck(ctx, db)
+	if err != nil || !previous.OK {
+		t.Fatalf("quick check should miss the mismatched entry: %+v, %v", previous, err)
+	}
+	a := &App{db: db, log: quietLog(), cluster: cluster.NewSolo(cluster.Local{}, nil)}
+	a.recordIntegrity(previous)
+	_, err = db.ExecContext(ctx, `DELETE FROM test_titles WHERE id=2`)
+	if !store.IsSQLiteIndexCorrupt(err) {
+		t.Fatalf("fixture should report SQLite index corruption: %v", err)
+	}
+	a.recordOnlineIndexMismatch(err)
+	got := a.databaseHealth().Integrity
+	if got == nil || got.OK || !strings.Contains(strings.Join(got.Findings, " "), "index mismatch") ||
+		!strings.Contains(strings.Join(got.Findings, " "), "(779)") {
+		t.Fatalf("database health did not report the index mismatch: %+v", got)
+	}
+	a.recordOnlineIndexMismatch(err)
+	if a.integrity.Load() != got {
+		t.Fatal("retrying the same failed work recorded it as a new finding")
+	}
+}
 
 func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 	ctx := t.Context()
