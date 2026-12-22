@@ -53,6 +53,12 @@ type reconState struct {
 	pruneAt    time.Time
 	// pruneExcluded: what keep.PruneExclusions deletes is not done yet.
 	pruneExcluded bool
+	// The walk over what is kept (Follower.Check): where it goes on, when, the
+	// shortest wait it met, and how often in a row it met one.
+	storyAfter core.RatingKey
+	storyAt    time.Time
+	storyWait  time.Duration
+	storyTries int
 }
 
 // reconciled is what one pass did: rows it settled or deferred and

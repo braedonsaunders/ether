@@ -32,7 +32,8 @@ func (a *App) initKeep(installID string) {
 		a.keepMirror.Attach(store, bus, tp)
 	}
 	storedPrivates := &match.TermNote{Note: func(ctx context.Context) error { return a.debrid.NoteStoredPrivate(ctx) }} // made later
-	a.keepRunner = runner.Runner{Store: store, Cluster: a.cluster, Enabled: a.keepOn,
+	kept := a.keptCatalogue()
+	a.keepRunner = runner.Runner{Store: store, Catalogue: &kept, Cluster: a.cluster, Enabled: a.keepOn,
 		NewPass: func(leader *keep.Store) runner.Step {
 			return match.Sources{
 				Title: a.catalog.Get, Search: a.resolver.SearchForKeep, WithinLimits: a.resolver.KeepWithinLimits, Vault: a.vault,
@@ -40,7 +41,7 @@ func (a *App) initKeep(installID string) {
 				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes,
+				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories,
 			}.LeaderPass(leader)
 		},
 		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
@@ -245,7 +246,7 @@ func (a *App) keptService() *keep.Service {
 		return nil
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
-		CatalogTitle: a.catalog.Get, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter}
+		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter}
 	s.Episodes = a.catalog.StoredEpisodeList
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany

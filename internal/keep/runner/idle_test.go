@@ -134,6 +134,7 @@ type harness struct {
 	off     atomic.Bool // Keep is switched off
 	rec     *Reconcile  // the runner's reconciliation, when set
 	addsOn  func() bool // the runner's AddsOn, when set
+	titles  *keep.Catalogue
 	visits  map[int64]int
 	onIdle  func()
 	onRead  func(n int)   // called with the count after each named call
@@ -357,7 +358,7 @@ func (h *harness) start() {
 	if h.cl != nil {
 		c = h.cl
 	}
-	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, NewPass: func(*keep.Store) Step {
+	r := Runner{Store: h.s, Cluster: c, Enabled: func() bool { return !h.off.Load() }, Reconcile: h.rec, AddsOn: h.addsOn, Catalogue: h.titles, NewPass: func(*keep.Store) Step {
 		return stepFunc(func(ctx context.Context, j keep.Job) Result {
 			h.mu.Lock()
 			h.visits[j.ID]++

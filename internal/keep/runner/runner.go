@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/cluster"
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -45,11 +46,15 @@ type Runner struct {
 	// starts and when the accounts changed (AccountsChanged, which needs
 	// Reconcile). Nil: never.
 	AddsOn func() bool
+	// Catalogue, when set, is what the leader asks where a kept episode is
+	// now (keep.Follower). Nil: kept episodes are not followed.
+	Catalogue *keep.Catalogue
 
 	seams *seams // tests only
 }
 
 // Topic wakes the leader's runner after a committed Keep change on any node.
+// A payload is the key of a kept title to compare (Compare).
 const Topic = "keep:wake"
 
 const (
@@ -110,7 +115,13 @@ func (s *seams) note(name string) {
 // With nothing due it arms no timer and makes no query.
 func (r Runner) Run(ctx context.Context) {
 	wake := newSignal()
-	poke := func([]byte) { wake.poke() }
+	asked := &looks{}
+	poke := func(title []byte) {
+		if key, err := core.ParseRatingKey(string(title)); err == nil {
+			asked.add(key)
+		}
+		wake.poke()
+	}
 	var removalGen atomic.Uint64
 	pokeRemoval := func() {
 		removalGen.Add(1)
@@ -142,7 +153,7 @@ func (r Runner) Run(ctx context.Context) {
 	if r.seams != nil && r.seams.ready != nil {
 		r.seams.ready()
 	}
-	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, removalGen.Load) })
+	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, asked, removalGen.Load) })
 }
 
 // publish tells this node's runner about a change on a single node.
@@ -181,8 +192,8 @@ type verdict struct {
 // that starts after the generation moved, whatever started it, starts both
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
-func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func() uint64) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{},
+func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64) {
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked,
 		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -401,6 +412,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
 	w.prune(ctx, recovered)
+	w.checkStories(ctx, recovered)
 	changed += handled + flags
 	reconErr = errors.Join(reconErr, evidenceErr)
 	left := err == nil && reconErr == nil && failed > 0
@@ -448,6 +460,9 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		var at time.Time
 		at, _, _, _, readErr = w.store.NextAccountRead(ctx)
 		dueRecon = due(&d, at) || dueRecon
+	}
+	if readErr == nil && w.rs != nil && w.catalogue != nil {
+		dueRecon = due(&d, w.rs.storyAt) || dueRecon
 	}
 	if readErr == nil && w.needs != nil && w.needs.pending {
 		due(&d, d.Now.Add(needsRetry))
@@ -601,6 +616,111 @@ const (
 	pruneFirst = time.Hour
 )
 
+const (
+	storySteps = 10 // of keep.StoryPage bindings each
+	storyFirst = 10 * time.Minute
+	storyEvery = 24 * time.Hour
+)
+
+// again is when to look again at what is not settled after wait, the
+// tries-th time in a row: never sooner than a minute, then ever later up to
+// an hour.
+func again(now time.Time, wait time.Duration, tries int) time.Time {
+	return now.Add(max(wait+time.Second, min(keep.RetrySoon<<min(tries, 6), keep.SecondLook)))
+}
+
+// Compare has the leader, on whatever node, compare the show of a kept title
+// with the catalogue at once: a request found another episode at its key. The
+// daily walk does it if the wake is lost.
+func Compare(ctx context.Context, c cluster.Cluster, key core.RatingKey) {
+	if err := c.Publish(ctx, Topic, []byte(key.String())); err != nil {
+		slog.Debug("keep runner wake not sent", "error", err)
+	}
+}
+
+// maxLooks bounds the keys a node remembers; past it everything is compared.
+const maxLooks = 256
+
+// looks are the kept titles whose shows are to be compared at once.
+type looks struct {
+	mu   sync.Mutex
+	keys []core.RatingKey
+}
+
+func (l *looks) add(key core.RatingKey) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.keys) <= maxLooks && !slices.Contains(l.keys, key) {
+		l.keys = append(l.keys, key)
+	}
+}
+
+func (l *looks) take() (keys []core.RatingKey, all bool) {
+	if l == nil {
+		return nil, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	keys, l.keys = l.keys, nil
+	return keys, len(keys) > maxLooks
+}
+
+// checkStories compares what is kept with the catalogue once a day, soon
+// after a term began and when a row wants a second look, and single shows
+// when a request or a job found another episode at a title's key.
+func (w worker) checkStories(ctx context.Context, now time.Time) {
+	if w.rs == nil || w.catalogue == nil {
+		return
+	}
+	if w.rs.storyAt.IsZero() {
+		w.rs.storyAt = now.Add(storyFirst)
+	}
+	if keys, all := w.looks.take(); all {
+		w.rs.storyAt = now
+	} else if len(keys) > 0 {
+		w.seams.note("look")
+		wait, err := w.follower().Look(ctx, keys)
+		if report(ctx, err); err != nil || wait > 0 {
+			w.rs.storyAt = earliest(w.rs.storyAt, again(now, wait, w.rs.storyTries))
+			w.rs.storyTries++
+		}
+	}
+	if now.Before(w.rs.storyAt) {
+		return
+	}
+	for range storySteps {
+		w.seams.note("stories")
+		next, more, wait, err := w.follower().Check(ctx, w.rs.storyAfter)
+		report(ctx, err)
+		if wait > 0 && (w.rs.storyWait == 0 || wait < w.rs.storyWait) {
+			w.rs.storyWait = wait
+		}
+		if err != nil && next == w.rs.storyAfter {
+			w.rs.storyAt = again(now, 0, w.rs.storyTries)
+			w.rs.storyTries++
+			return
+		}
+		if w.rs.storyAfter = next; more {
+			continue
+		}
+		if w.rs.storyAfter, w.rs.storyAt = 0, now.Add(storyEvery); w.rs.storyWait == 0 {
+			w.rs.storyTries = 0
+			return
+		}
+		w.rs.storyAt = again(now, w.rs.storyWait, w.rs.storyTries)
+		w.rs.storyWait, w.rs.storyTries = 0, w.rs.storyTries+1
+		return
+	}
+	w.rs.storyAt = now // the rest in the next turn, which follows at once
+}
+
+func (w worker) follower() keep.Follower {
+	return keep.Follower{Store: w.store, Catalogue: *w.catalogue}
+}
+
 func report(ctx context.Context, err error) {
 	if err != nil && ctx.Err() == nil && (!errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotLeader)) {
 		slog.Warn("keep runner", "error", err)
@@ -624,6 +744,9 @@ type worker struct {
 	// jobs it owes (wakeAddsOff).
 	addsOn func() bool
 	owed   *owedWake
+
+	catalogue *keep.Catalogue // nil: kept episodes are not followed
+	looks     *looks          // nil: none are asked for
 }
 
 // needsCheck is how far a term's one check of the stored warnings
@@ -843,6 +966,9 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 				defer r.Release()
 			}
 			seenPrivate = seenPrivate || r.PickPrivate
+			if r.Verdict == Renumbered {
+				w.looks.add(j.TitleKey)
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
