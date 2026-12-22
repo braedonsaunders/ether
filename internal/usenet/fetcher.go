@@ -222,6 +222,9 @@ type Fetcher struct {
 	misses *missCache
 	// live tracks live BODY fetches for head-of-line hedging (hedge.go).
 	live *liveHedger
+	// copyWait replaces the wait of a copy check until it may doubt a "no".
+	// Only tests set it.
+	copyWait func(ctx context.Context, until time.Time) error
 }
 
 var _ core.ArticleFetcher = (*Fetcher)(nil)
