@@ -195,12 +195,15 @@ func TestKeepTargetEmptyAnswers(t *testing.T) {
 	prefix := func(status int, total string) func(r *http.Request) (int, string, http.Header) {
 		big := "[" + strings.Repeat(" ", rdListPageBytes+16)
 		var rows []string
-		for i := range 100 {
+		for i := range rdKeepBounds.again {
+			if fmt.Sprint(i) == total {
+				break
+			}
 			rows = append(rows, fmt.Sprintf(`{"id":"%d","hash":"%040x","status":"downloaded"}`, i+1, i+1))
 		}
 		return func(r *http.Request) (int, string, http.Header) {
 			count := http.Header{"X-Total-Count": {total}}
-			if r.URL.Query().Get("limit") != "100" {
+			if q := r.URL.Query(); q.Get("limit") != fmt.Sprint(rdKeepBounds.again) || q.Get("offset") != "" {
 				return 200, big, count
 			}
 			return status, "[" + strings.Join(rows, ",") + "]", count

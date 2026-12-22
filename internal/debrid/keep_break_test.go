@@ -513,8 +513,9 @@ func relist(a *listedAccount, w http.ResponseWriter, r *http.Request, change fun
 	return true
 }
 
+// bigRows makes the rows too large for half a page.
 func bigRows(body string) string {
-	return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 850)+`","status"`)
+	return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 1800)+`","status"`)
 }
 
 // Until the list of an account was read whole once, a part of it is no reason
@@ -555,7 +556,7 @@ func TestKeepNoAddBeforeAWholeReading(t *testing.T) {
 				return body
 			})
 		}},
-		{"pages too large", 5000, 100, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return relist(a, w, r, bigRows) }},
+		{"half pages too large", 5000, 0, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool { return relist(a, w, r, bigRows) }},
 	} {
 		for _, always := range []bool{false, true} {
 			for _, before := range []bool{false, true} {
@@ -682,7 +683,7 @@ func TestKeepReadingEndsWithEveryJoin(t *testing.T) {
 		{"the last check of the first row", config.DebridRealDebrid, 6000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			return r.URL.Query().Get("limit") == "1" && relist(a, w, r, unread)
 		}},
-		{"a smaller first page", config.DebridRealDebrid, 5000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		{"half a page too large", config.DebridRealDebrid, 5000, func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
 			return relist(a, w, r, bigRows)
 		}},
 		{"one entry for the queue", config.DebridTorBox, 50, func(_ *listedAccount, w http.ResponseWriter, r *http.Request) bool {

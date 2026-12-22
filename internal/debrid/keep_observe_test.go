@@ -991,7 +991,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 			}
 			return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
 		}},
-		{"realdebrid budget: no count, then the head probe out of budget", func(limit int) (string, http.Header) {
+		{"realdebrid budget: a page too large, then no count", func(limit int) (string, http.Header) {
 			if limit == rdListPage {
 				var rows []string
 				for i := 1; i <= 100; i++ {
@@ -999,8 +999,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				}
 				return "[" + strings.Join(rows, ",") + "]", http.Header{"X-Total-Count": {fmt.Sprint(rdListMaxRows + 4000)}}
 			}
-			// The smaller retry fills what is left of the budget exactly and
-			// carries no count: the head probe has nothing left to read.
+			// The smaller retry and the check of the first row carry no count.
 			return exact(limit, rdListMaxBytes-rdListPageBytes-1), http.Header{}
 		}},
 	} {
@@ -1012,7 +1011,7 @@ func TestKeepObservationReadErrors(t *testing.T) {
 				return 200, body, h
 			})
 			o := s.ObserveKeepAccounts(keepReadContext(t.Context()), obsClock)[0]
-			if len(o.Rows) != 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) || o.Coverage == CoverageComplete {
+			if len(o.Rows) != 0 || IsListBudgetStop(o.Err) || !errors.Is(o.Err, ErrListIncomplete) && !errors.Is(o.Err, errRDListCountMissing) || o.Coverage == CoverageComplete {
 				t.Errorf("coverage %d, %d rows, err %v", o.Coverage, len(o.Rows), o.Err)
 			}
 		})

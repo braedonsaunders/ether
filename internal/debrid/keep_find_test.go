@@ -62,10 +62,11 @@ type findAccount struct {
 	answer string // of the add: "", "duplicate" or "lost"
 	gone   map[string]bool
 	lists  int
-	refuse int  // the status of the account's name; 200 when 0
-	asked  int  // requests of any kind
-	users  int  // reads of the account's name: one for each whole reading
-	late   bool // the rows show only once an add left
+	refuse int      // the status of the account's name; 200 when 0
+	asked  int      // requests of any kind
+	users  int      // reads of the account's name: one for each whole reading
+	late   bool     // the rows show only once an add left
+	pages  []string // of a big account, as limit@offset
 }
 
 func newFindAccount(t *testing.T, kind string, rows ...findRow) *findAccount {
@@ -449,6 +450,7 @@ func newBigAccount(t *testing.T, total, at, pad int) *findAccount {
 		a.lists++
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		a.pages = append(a.pages, fmt.Sprintf("%d@%d", limit, offset))
 		var rows []string
 		for i := offset + 1; i <= min(offset+limit, total); i++ {
 			hash := fmt.Sprintf("%040x", i)

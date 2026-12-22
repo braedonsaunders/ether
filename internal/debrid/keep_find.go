@@ -75,7 +75,7 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 	s := keepSearch{p: p, hash: hash, not: not}
 	switch p := p.(type) {
 	case *realDebrid:
-		rows, _, err := p.listPages(ctx, true, p.keepListRows)
+		rows, _, err := p.listPages(ctx, true, rdKeepBounds, p.keepListRows)
 		for _, r := range rows {
 			s.row(strings.TrimSpace(r.ID), r.Hash, classifyKeepRow(r))
 		}

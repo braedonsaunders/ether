@@ -248,7 +248,7 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 	switch p := p.(type) {
 	case *realDebrid:
 		pages := keepRDPages{read: p.keepListRows}
-		rows, _, err := p.listPages(ctx, true, pages.next)
+		rows, _, err := p.listPages(ctx, true, rdKeepBounds, pages.next)
 		for i, page := range pages.pages {
 			if i == 0 { // the newest page, as an add reads it
 				first := keepForm{p: p}
@@ -263,9 +263,8 @@ func (o *Observation) walk(ctx context.Context, p Provider, form *keepForm) erro
 			}
 			_, _ = form.done(true)
 		}
-		// Ether's own limit ends a reading too, but not the one of a page that
-		// was asked for again with fewer rows: the rest of it was never read.
-		o.reach.ended = !pages.torn && (err == nil || IsListBudgetStop(err) && len(rows) > keepPageRows)
+		// Ether's own limit ends a reading too, once a page was read.
+		o.reach.ended = !pages.torn && (err == nil || IsListBudgetStop(err) && len(rows) > 0)
 		for _, r := range rows {
 			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
 		}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -305,17 +306,18 @@ func TestKeepMatcherSharesOneReading(t *testing.T) {
 }
 
 // A list with more rows than Ether reads is read once in six hours and stops
-// nothing: what it showed and the newest page are used. One whose first page is
-// too large was read for its newest hundred rows alone. That is no reading of
-// the account: it takes no adds, and is left out after the third.
+// nothing: what it showed and the newest page are used. One whose rows are too
+// large for a full page is read on in half pages. If those are too large as
+// well, the account was not read: it takes no adds, and is left out after the
+// third.
 func TestKeepMatcherWithAListTooLong(t *testing.T) {
 	for name, tc := range map[string]struct {
 		total, pad int
 		serves     bool
 	}{
-		"too many rows":    {20000, 0, true},
-		"a page too large": {5000, 1000, false},
-		"a list too large": {5000, 2000, false},
+		"too many rows":         {20000, 0, true},
+		"a page too large":      {5000, 1000, true},
+		"a half page too large": {5000, 2000, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			a := newBigAccount(t, tc.total, 50, tc.pad)
@@ -329,11 +331,69 @@ func TestKeepMatcherWithAListTooLong(t *testing.T) {
 				}
 				a.clock.add(step.after)
 				inv := readInventories(s, t.Context())[0]
-				if a.users != step.users || (inv.Err == nil) != tc.serves || inv.Left != (!tc.serves && i >= 2) || inv.Fingerprint == "" || len(inv.Items[testHash]) != 1 {
+				if a.users != step.users || (inv.Err == nil) != tc.serves || inv.Left != (!tc.serves && i >= 2) || inv.Fingerprint == "" || (len(inv.Items[testHash]) == 1) != tc.serves {
 					t.Errorf("after %v: %d readings, want %d, %d items: %v", step.after, a.users, step.users, len(inv.Items), inv.Err)
 				}
 			}
 		})
+	}
+}
+
+// A list of 6,000 torrents at 1,000 bytes each is read whole, so none of them is
+// added again, not even after an add whose answer was lost. Play asks for no
+// more of it than it did.
+func TestKeepReadsLargeRows(t *testing.T) {
+	const at = 5900 // far down the list
+	a := newBigAccount(t, 6000, at, 920)
+	s := keepAll(a.service(store.OpenTest(t), nil))
+	p := s.active()[0].p.(*realDebrid)
+	whole := []string{"5000@0", "2500@0", "2500@2499", "2500@4998", "1@0"}
+	for _, step := range []struct {
+		name string
+		read func() error
+		want []string
+	}{
+		{"Keep's reading", func() error {
+			inv := readInventories(s, t.Context())[0]
+			if len(inv.Items) != 6000 || len(inv.Items[testHash]) != 1 {
+				t.Errorf("%d items", len(inv.Items))
+			}
+			return inv.Err
+		}, whole},
+		{"an add", func() error {
+			if r, err := a.keep(s); r.Sent {
+				t.Errorf("added again: %v", err)
+			}
+			return nil
+		}, nil},
+		{"the search after a lost answer", func() error {
+			found, err := keepFind(keepReadContext(t.Context()), p, testHash, "")
+			if found.id != strconv.Itoa(1000+at) {
+				t.Errorf("found %+v", found)
+			}
+			return err
+		}, whole},
+		{"Play's whole list", func() error {
+			if _, err := p.listAll(t.Context()); !errors.Is(err, errRDListBudget) {
+				t.Error(err)
+			}
+			return nil
+		}, []string{"5000@0"}},
+		{"Play's search", func() error {
+			l, err := p.loadAll(t.Context())
+			if !l.more {
+				t.Error("read whole")
+			}
+			return err
+		}, []string{"5000@0", "100@0"}},
+	} {
+		a.pages = nil
+		if err := step.read(); err != nil {
+			t.Errorf("%s: %v", step.name, err)
+		}
+		if !slices.Equal(a.pages, step.want) {
+			t.Errorf("%s asked for %v, want %v", step.name, a.pages, step.want)
+		}
 	}
 }
 
