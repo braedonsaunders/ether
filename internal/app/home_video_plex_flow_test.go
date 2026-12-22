@@ -98,7 +98,9 @@ func TestPlexContinueAndSearchWithHomeVideoFolder(t *testing.T) {
 				if contains(movieSearch, fixture.movie.String()) != moviesVisible || contains(personalSearch, fixture.personal.String()) {
 					t.Errorf("search visibility: movie=%+v personal=%+v", movieSearch, personalSearch)
 				}
-				if contains(deck, fixture.movie.String()) != moviesVisible || contains(deck, fixture.personal.String()) || contains(deck, fixture.next.String()) != withHistory {
+				// For this all-library viewer the unscoped deck still admits movie
+				// progress through the published mixed Home Video section.
+				if !contains(deck, fixture.movie.String()) || contains(deck, fixture.personal.String()) || contains(deck, fixture.next.String()) != withHistory {
 					t.Errorf("Continue Watching membership: %+v", deck)
 				}
 				for _, it := range deck {

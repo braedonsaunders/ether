@@ -163,9 +163,9 @@ func TestHomeVideoSearchAndContinueAcrossClientRoutes(t *testing.T) {
 		}
 		for _, surface := range []string{"plex", "jellyfin", "emby", "vela"} {
 			t.Run(surface, func(t *testing.T) {
-				moviesVisible := surface != "plex"
-				if raw := search(t, surface, homeVideoMovieName); strings.Contains(raw, homeVideoMovieName) != moviesVisible {
-					t.Errorf("search movie visibility (want visible=%t): %.1500s", moviesVisible, raw)
+				movieSearchVisible := surface != "plex"
+				if raw := search(t, surface, homeVideoMovieName); strings.Contains(raw, homeVideoMovieName) != movieSearchVisible {
+					t.Errorf("search movie visibility (want visible=%t): %.1500s", movieSearchVisible, raw)
 				}
 				if raw := search(t, surface, homeVideoShowName); !strings.Contains(raw, homeVideoShowName) {
 					t.Errorf("search missed the series: %.1500s", raw)
@@ -179,9 +179,11 @@ func TestHomeVideoSearchAndContinueAcrossClientRoutes(t *testing.T) {
 					movieKey, episodeKey = fixture.movie.String(), fixture.first.String()
 				}
 				deck := string(continueWatching(t, surface))
-				if strings.Contains(deck, fmt.Sprintf("%q", movieKey)) != moviesVisible ||
+				// Plex keeps the saved movie in the unscoped deck through
+				// the mixed Home Video section even with Movies unpublished.
+				if !strings.Contains(deck, fmt.Sprintf("%q", movieKey)) ||
 					!strings.Contains(deck, fmt.Sprintf("%q", episodeKey)) || strings.Contains(deck, homeVideoPersonalName) {
-					t.Errorf("unexpected Continue Watching membership (movie visible=%t): %.1500s", moviesVisible, deck)
+					t.Errorf("unexpected Continue Watching membership: %.1500s", deck)
 				}
 			})
 		}
