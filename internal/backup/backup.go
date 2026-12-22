@@ -692,7 +692,7 @@ func (s *Service) createLocked(ctx context.Context, withMedia bool, settings Set
 		if e = space.check(dbBytes); e != nil {
 			return out, fmt.Errorf("could not make a copy of the database (%d bytes): %w", dbBytes, e)
 		}
-		endRead := store.BeginLongRead(s.db, "a backup")
+		endRead := store.BeginLongRead(s.db, store.BackupRead)
 		_, e = s.db.ExecContext(ctx, `VACUUM INTO '`+strings.ReplaceAll(dbPath, "'", "''")+`'`)
 		endRead()
 		if e != nil {
@@ -1415,6 +1415,24 @@ func (s *Service) RunScheduled(ctx context.Context, now time.Time, attempts *Sch
 	return attempts.retry.next, err
 }
 
+var ErrScheduledDeferred = errors.New("scheduled backup deferred until the SQLite upgrade finishes")
+
+// ScheduledDeferred keeps a routine copy behind a progressing upgrade. A
+// stalled upgrade can take a due backup in its normal window. An upgrade
+// turn that retries then waits for the backup's read to end.
+func (s *Service) ScheduledDeferred(ctx context.Context) bool {
+	return scheduledUpgradeDeferred(store.OnlineUpgrade(ctx, s.db))
+}
+
+func scheduledUpgradeDeferred(u store.OnlineUpgradeStatus) bool {
+	if u.Snapshot || u.WaitingRead != "" {
+		return true
+	}
+	blocked := len(u.Failed) > 0 || u.QueueIdle || u.WALHeld
+	allowStalled := u.Stalled >= 24*time.Hour || (u.Stalled > 0 && blocked)
+	return u.Pending() && !allowStalled
+}
+
 // retryState spaces out attempts after scheduled backups fail.
 type retryState struct {
 	failures int
@@ -1436,6 +1454,9 @@ func (s *Service) tryScheduled(ctx context.Context, now time.Time) (Snapshot, st
 	if v.IntervalHours <= 0 || !schedule.Due(now, time.Unix(v.LastRun, 0), interval) {
 		return Snapshot{}, "", false, 0, nil
 	}
+	if s.ScheduledDeferred(ctx) {
+		return Snapshot{}, "", false, 0, ErrScheduledDeferred
+	}
 	snap, dest, encrypted, err := s.createDetailedLocked(ctx, !v.SkipOnAirMedia, v)
 	return snap, dest, encrypted, interval, err
 }
@@ -1448,7 +1469,7 @@ func (s *Service) runScheduled(ctx context.Context, now time.Time, r *retryState
 	started := time.Now()
 	snap, dest, encrypted, limit, e := s.tryScheduled(ctx, now)
 	if limit == 0 {
-		return false, nil
+		return false, e
 	}
 	if ctx.Err() != nil {
 		return true, ctx.Err()

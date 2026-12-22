@@ -96,6 +96,9 @@ describe("databaseHealth while an update finishes in the background", () => {
     expect(step({ activity: "snapshot" })).toEqual({
       label: "Saving a copy of the database from before the update",
     });
+    expect(step({ activity: "waiting_backup" })).toEqual({
+      label: "Waiting for the backup to finish",
+    });
     expect(step({ activity: "constructor" })).toBeUndefined();
     expect(step(undefined)).toBeUndefined();
     // A step that did not work still says what the update is doing.

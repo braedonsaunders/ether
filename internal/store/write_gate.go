@@ -113,7 +113,8 @@ type writeGate struct {
 	reclaiming   bool
 	// walReporter hears of holds a reader keeps going (SetWALHoldReporter).
 	walReporter  atomic.Pointer[func(WALHoldReport)]
-	walLongReads atomic.Int32
+	walLongReads map[chan struct{}]string // guarded by mu
+	walReadEnded time.Time                // when the last announced read ended, guarded by mu
 	// indexBuilds counts the index builds of online work (buildIndexTurn).
 	indexBuilds indexBuildCounts
 	// idlePasses counts the times in a row the waiting index build was

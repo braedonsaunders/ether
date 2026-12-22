@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/backup"
 	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
@@ -53,6 +54,9 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 	}
 	if err := a.maintainDatabase(ctx); !errors.Is(err, errIntegrityDeferred) {
 		t.Fatalf("maintenance check during upgrade: %v", err)
+	}
+	if _, err := a.startCompaction(ctx); !errors.Is(err, store.ErrCompactBlocked) {
+		t.Fatalf("manual compaction during upgrade: %v", err)
 	}
 	if _, err := a.checkUpgrade(ctx, filepath.Join(opts.DataDir, "ether.db")); !errors.Is(err, errIntegrityDeferred) {
 		t.Fatalf("automatic check during upgrade: %v", err)
@@ -108,9 +112,72 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		}
 	})
 
-	if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
-		t.Fatal(err)
-	}
+	t.Run("scheduled backup remains due and manual backup runs", func(t *testing.T) {
+		cfg, err := config.Open(opts.DataDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cfg.Close()
+		backups := backup.New(db, cfg.Path(), filepath.Join(opts.DataDir, "backups"), 7)
+		b := &App{db: db, cfg: cfg, backups: backups, log: quietLog(), cluster: a.cluster}
+		b.maintenance.wake = make(chan struct{}, 1)
+		work := store.MaintenanceWrite(ctx)
+		quietest := 0
+		pass := func() {
+			t.Helper()
+			if err := b.maintenancePass(work, &quietest); err != nil {
+				t.Fatal(err)
+			}
+		}
+		count := func(want int) {
+			t.Helper()
+			snapshots, err := backups.List()
+			if err != nil || len(snapshots) != want {
+				t.Fatalf("backups = %d, want %d: %v", len(snapshots), want, err)
+			}
+		}
+		pass()
+		count(0)
+		if _, err := backups.RunScheduled(ctx, time.Now(), &backup.ScheduledAttempts{}); !errors.Is(err, backup.ErrScheduledDeferred) {
+			t.Fatalf("scheduled backup bypassed its final eligibility check: %v", err)
+		}
+		end := store.BeginLongRead(db, store.BackupRead)
+		if status := b.databaseUpgrade(); status == nil || status.Step == nil || status.Step.Activity != "waiting_backup" {
+			end()
+			t.Fatalf("upgrade waiting for a backup was not visible: %+v", status)
+		}
+		end()
+		if _, err := backups.Create(ctx); err != nil {
+			t.Fatalf("owner backup during upgrade: %v", err)
+		}
+		count(1)
+		if _, err := b.requestMaintenance(ctx, "backup", true); err != nil {
+			t.Fatalf("queue manual maintenance backup: %v", err)
+		}
+		pass()
+		count(2)
+		if _, err := db.ExecContext(ctx, `UPDATE backup_settings SET last_run=0 WHERE id=1`); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.saveMaintenance(ctx, "backup", time.Time{}, time.Now().Add(-time.Minute), "", nil); err != nil {
+			t.Fatal(err)
+		}
+		pass()
+		count(2)
+		if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		// This fixture also left the database check due. Give the backup
+		// the next pass so we can observe its one pending run directly.
+		now := time.Now()
+		if err := b.saveMaintenance(ctx, "database", now, now.Add(time.Hour), "", nil); err != nil {
+			t.Fatal(err)
+		}
+		pass()
+		count(3)
+		pass()
+		count(3)
+	})
 	if a.databaseIntegrityDeferred(ctx) {
 		t.Fatal("check is still deferred after the upgrade")
 	}

@@ -361,7 +361,7 @@ func (a *App) saveMaintenance(ctx context.Context, id string, ran, due time.Time
 func (a *App) runMaintenance(ctx context.Context) {
 	// Scheduled maintenance is background work: its writes queue behind
 	// request writers.
-	ctx = store.BulkMaintenanceWrite(ctx)
+	ctx = store.MaintenanceWrite(ctx)
 	c := &a.maintenance
 	wake := make(chan struct{}, 1)
 	c.mu.Lock()
@@ -438,6 +438,9 @@ func (a *App) maintenancePass(ctx context.Context, quietest *int) error {
 		if task.id == "database" && databaseDeferred {
 			continue
 		}
+		if task.id == "backup" && !manual && a.backups.ScheduledDeferred(ctx) {
+			continue
+		}
 		if !manual && row.NextRun == nil {
 			continue
 		}
@@ -498,6 +501,9 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 		work, cancel = context.WithCancel(ctx)
 	}
 	defer cancel()
+	if req == nil {
+		work = store.BulkMaintenanceWrite(work)
+	}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -535,7 +541,7 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	workErr := work.Err()
 	cancel()
 	<-done
-	if errors.Is(runErr, errIntegrityDeferred) {
+	if errors.Is(runErr, errIntegrityDeferred) || errors.Is(runErr, backup.ErrScheduledDeferred) {
 		return nil
 	}
 	if errors.Is(runErr, errCompactionDeferred) {

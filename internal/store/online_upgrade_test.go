@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,75 @@ import (
 // builder are asked what is due at a time the test names.
 
 func quietOnlineLog() *slog.Logger { return slog.New(slog.NewTextHandler(io.Discard, nil)) }
+
+func TestOnlineUpgradeWaitsForAnExistingBackupReader(t *testing.T) {
+	onlineTestRegistry(t)
+	path := releasedDatabase(t, `CREATE TABLE hold_rows(id INTEGER PRIMARY KEY, v BLOB NOT NULL); INSERT INTO hold_rows VALUES(1, X'00');`)
+	const name = "backup_wait_fixture"
+	Register(name, 1, "")
+	RegisterSQLiteChunks(name, 1, func(ctx context.Context, tx *sql.Tx, cursor string) (string, bool, error) {
+		if cursor == "" {
+			return "ready", false, nil
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE hold_rows SET v=X'01' WHERE id=1`)
+		return "", err == nil, err
+	})
+	db := mustOpenOnline(t, path)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	queue := onlineWorkOf(db)
+	queue.mu.Lock()
+	queue.progress = time.Now().Add(-2 * upgradeStallAfter)
+	queue.mu.Unlock()
+	if status := OnlineUpgrade(ctx, db); status.Stalled < upgradeStallAfter {
+		t.Fatalf("fixture must have reached the stall threshold: %+v", status)
+	}
+	firstRead := BeginLongRead(db, BackupRead)
+	if status := OnlineUpgrade(ctx, db); status.WaitingRead != BackupRead || status.Stalled != 0 {
+		firstRead()
+		t.Fatalf("announced backup must cancel the stall report: %+v", status)
+	}
+	firstRead()
+	if status := OnlineUpgrade(ctx, db); status.WaitingRead != "" || status.Stalled != 0 || !status.Pending() {
+		t.Fatalf("ending the backup must restart the stall clock before any upgrade runs: %+v", status)
+	}
+	end := sync.OnceFunc(BeginLongRead(db, BackupRead))
+	defer end()
+	closeReader := sync.OnceFunc(pinSnapshot(t, db))
+	defer closeReader()
+	entered, result := make(chan struct{}), make(chan error, 1)
+	wait := snapshotWaitContext{ctx, sync.OnceFunc(func() { close(entered) })}
+	go func() { result <- FinishOnlineUpgrade(wait, db) }()
+	select {
+	case <-entered:
+	case err := <-result:
+		t.Fatalf("upgrade returned while backup held a read: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if status := OnlineUpgrade(ctx, db); status.WaitingRead != BackupRead || status.Done != 0 {
+		t.Fatalf("upgrade did not wait for the backup: %+v", status)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO hold_rows VALUES(2, X'00')`); err != nil {
+		t.Fatalf("foreground write during backup: %v", err)
+	}
+	if got := onlineCount(t, db, `SELECT count(*) FROM hold_rows WHERE v=X'01'`); got != 0 {
+		t.Fatal("upgrade wrote before backup ended")
+	}
+	closeReader()
+	end()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if status := OnlineUpgrade(ctx, db); status.Pending() || status.WaitingRead != "" || status.Done == 0 {
+		t.Fatalf("upgrade did not resume after backup: %+v", status)
+	}
+}
 
 func TestOnlineUpgradeReportsIndexMismatchAfterRestart(t *testing.T) {
 	onlineTestRegistry(t)

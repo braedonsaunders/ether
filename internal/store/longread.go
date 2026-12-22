@@ -4,7 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"sync"
+	"time"
 )
+
+const BackupRead = "a backup"
 
 // A long read (the integrity check, a backup's VACUUM INTO) holds one SQLite
 // read snapshot for its whole run. While it does, the checkpointer cannot
@@ -15,19 +18,59 @@ import (
 // WAL (WaitWALBudget) start again as soon as it has been truncated.
 // Interactive writes never wait here.
 // BeginLongRead marks a read that holds one snapshot of the whole database,
-// so the WAL reclaimer can distinguish maintenance from an unexpected hold.
+// so upgrades and the WAL reclaimer can report what they are waiting for.
 // The returned func ends it and wakes the reclaimer.
-func BeginLongRead(db *sql.DB, _ string) func() {
+func BeginLongRead(db *sql.DB, reason string) func() {
 	pool := sqlitePoolOf(db)
 	if pool == nil || pool.gate == nil {
 		return func() {}
 	}
 	gate := pool.gate
-	gate.walLongReads.Add(1)
+	done := make(chan struct{})
+	gate.mu.Lock()
+	if gate.walLongReads == nil {
+		gate.walLongReads = make(map[chan struct{}]string)
+	}
+	gate.walLongReads[done] = reason
+	gate.mu.Unlock()
 	return sync.OnceFunc(func() {
-		gate.walLongReads.Add(-1)
+		gate.mu.Lock()
+		delete(gate.walLongReads, done)
+		if len(gate.walLongReads) == 0 {
+			gate.walReadEnded = time.Now()
+		}
+		close(done)
+		gate.mu.Unlock()
 		gate.kickReclaim()
 	})
+}
+
+// longReadLocked returns one of the known readers, preferring a backup.
+// The caller holds g.mu.
+func (g *writeGate) longReadLocked() (wait chan struct{}, reason string) {
+	for done, name := range g.walLongReads {
+		wait, reason = done, name
+		if reason == BackupRead {
+			break
+		}
+	}
+	return wait, reason
+}
+
+func (g *writeGate) awaitLongReads(ctx context.Context) error {
+	for {
+		g.mu.Lock()
+		wait, _ := g.longReadLocked()
+		g.mu.Unlock()
+		if wait == nil {
+			return ctx.Err()
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-wait:
+		}
+	}
 }
 
 // WaitWALBudget is the bulk writers' back-pressure between batches. It

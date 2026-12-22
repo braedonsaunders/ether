@@ -1097,6 +1097,10 @@ function upgradeActivityLabel(activity: string): string {
   switch (activity) {
     case "snapshot":
       return t("Saving a copy of the database from before the update");
+    case "waiting_backup":
+      return t("Waiting for the backup to finish");
+    case "waiting_read":
+      return t("Waiting for the database");
     case "index":
       return t("Building a lookup index");
     case "index_drop":

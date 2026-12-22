@@ -183,24 +183,31 @@ func ExportLogical(ctx context.Context, db *sql.DB, w io.Writer) error {
 // dump, or if backup creation fails first.
 func PrepareLogicalExport(ctx context.Context, db *sql.DB) (write func(context.Context, io.Writer) error, closeSnapshot func(), err error) {
 	d := DialectOf(db)
+	endRead := BeginLongRead(db, "a database export")
 	tx, err := beginLogicalSnapshot(ctx, db, d)
 	if err != nil {
+		endRead()
 		return nil, nil, err
 	}
 	tables, err := listTables(ctx, tx, d)
 	if err != nil {
 		tx.Rollback()
+		endRead()
 		return nil, nil, err
 	}
 	return func(ctx context.Context, w io.Writer) error {
-		return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
-	}, func() { _ = tx.Rollback() }, nil
+			return writeLogicalSnapshot(ctx, tx, d, tables, w, nil)
+		}, func() {
+			_ = tx.Rollback()
+			endRead()
+		}, nil
 }
 
 // ExportSelectedLogical writes only the requested tables. prepare runs in
 // the same read snapshot and can collect data needed to interpret the rows.
 func ExportSelectedLogical(ctx context.Context, db *sql.DB, w io.Writer, keep map[string]bool, prepare func(*sql.Tx) error) error {
 	d := DialectOf(db)
+	defer BeginLongRead(db, "a database export")()
 	tx, err := beginLogicalSnapshot(ctx, db, d)
 	if err != nil {
 		return err

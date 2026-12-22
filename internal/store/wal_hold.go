@@ -178,7 +178,7 @@ type walHold struct {
 	failed  bool // a failed attempt has been logged
 	// reported: the hold was reported as kept by a reader
 	// (reportStuckHold), so its end is reported too.
-	reported bool
+	reported, readerAlert bool
 }
 
 // walPath is the WAL of the file SQLite opened on this gate, "" until a
@@ -295,8 +295,8 @@ func (g *writeGate) endHoldLocked(size int64, sizeErr error) (report func()) {
 	g.walHold = nil
 	g.walHolding.Store(false)
 	close(hold.done)
-	writers, attempts, reported := hold.writers, hold.attempts, hold.reported
-	if reported {
+	writers, attempts := hold.writers, hold.attempts
+	if hold.readerAlert {
 		g.reportWALHold(WALHoldReport{WAL: g.walPath(), Bytes: size, Since: hold.began, Ended: true})
 	}
 	events := g.walEvents.Load() - hold.events
@@ -367,21 +367,25 @@ func (g *writeGate) reportWALHold(r WALHoldReport) {
 }
 
 // reportStuckHold reports hold, once, after an attempt to truncate the WAL
-// was refused and the hold has lasted walHoldReportAfter. An announced long
-// read (the integrity check, a backup) is left out: it ends on its own and
-// is shown as what it is.
+// was refused and the hold has lasted walHoldReportAfter. Announced reads
+// are named in the log. Unannounced reads also raise a database problem.
 func (g *writeGate) reportStuckHold(hold *walHold, size int64, sizeErr error) {
 	g.mu.Lock()
-	if g.walHold != hold || hold.reported || g.walLongReads.Load() > 0 || time.Since(hold.began) < walHoldReportAfter {
+	if g.walHold != hold || hold.reported || time.Since(hold.began) < walHoldReportAfter {
 		g.mu.Unlock()
 		return
 	}
 	hold.reported = true
 	started := hold.began
-	g.reportWALHold(WALHoldReport{WAL: g.walPath(), Bytes: size, Since: started})
+	_, reader := g.longReadLocked()
+	if reader == "" {
+		reader = "an unannounced reader"
+		hold.readerAlert = true
+		g.reportWALHold(WALHoldReport{WAL: g.walPath(), Bytes: size, Since: started})
+	}
 	g.mu.Unlock()
 	storeLog().Warn("store: a reader has kept the write-ahead log from being truncated; background writers keep waiting for it",
-		"wal", g.walPath(), "hold", hold.seq, "wal_bytes", walLogValue(size, sizeErr), "since", started)
+		"wal", g.walPath(), "hold", hold.seq, "wal_bytes", walLogValue(size, sizeErr), "since", started, "reader", reader)
 }
 
 // endHold ends hold outside a writer's turn: the reclaimer found the WAL

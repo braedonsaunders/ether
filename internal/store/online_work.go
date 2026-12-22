@@ -112,14 +112,13 @@ func onlineFailure(db *sql.DB, key string) error {
 	return w.failure[key]
 }
 
-// onlineIdle is how long db's online work queue has gone without a turn
-// that succeeded. The caller knows whether work is owed: an empty queue
-// while it is owed is stuck too.
-func onlineIdle(db *sql.DB, now time.Time) time.Duration {
+// onlineQueueProgress reports the last success and whether the online
+// queue has neither a running turn nor an enqueued step.
+func onlineQueueProgress(db *sql.DB) (time.Time, bool) {
 	w := onlineWorkOf(db)
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return now.Sub(w.progress)
+	return w.progress, w.running == "" && len(w.order) == 0
 }
 
 // RegisterOnlineSource adds a source of unfinished work. Call it from init.

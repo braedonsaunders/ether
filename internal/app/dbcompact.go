@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -68,6 +69,9 @@ func (a *App) compactionStatus(ctx context.Context) (any, error) {
 // startCompaction starts the compaction in the background and answers with
 // its status at once; the console polls GET until it finishes.
 func (a *App) startCompaction(ctx context.Context) (any, error) {
+	if a.databaseIntegrityDeferred(ctx) {
+		return nil, fmt.Errorf("%w while the SQLite upgrade is pending", store.ErrCompactBlocked)
+	}
 	v, err := a.compactionStatus(ctx)
 	if err != nil {
 		return nil, err

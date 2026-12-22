@@ -235,10 +235,16 @@ func (a *App) databaseUpgrade() *databaseUpgrade {
 		return nil
 	}
 	upgrade := &databaseUpgrade{Steps: status.Steps, Done: status.Done, Failed: status.Failed, IndexMismatch: status.IndexMismatch}
-	upgrade.Step = describeDatabaseUpgradeStep(status.Step)
-	upgrade.LongestEstimate = describeDatabaseUpgradeStep(status.LongestEstimate)
-	if upgrade.Step == nil && status.Snapshot {
+	switch {
+	case status.WaitingRead == store.BackupRead:
+		upgrade.Step = &databaseUpgradeStep{Activity: "waiting_backup"}
+	case status.WaitingRead != "":
+		upgrade.Step = &databaseUpgradeStep{Activity: "waiting_read"}
+	case status.Snapshot:
 		upgrade.Step = &databaseUpgradeStep{Activity: "snapshot"}
+	default:
+		upgrade.Step = describeDatabaseUpgradeStep(status.Step)
+		upgrade.LongestEstimate = describeDatabaseUpgradeStep(status.LongestEstimate)
 	}
 	return upgrade
 }

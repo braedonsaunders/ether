@@ -958,7 +958,7 @@ type walLogCount struct {
 	recs []walLogRecord
 }
 
-type walLogRecord struct{ msg, wal string }
+type walLogRecord struct{ msg, wal, reader string }
 
 func (h *walLogCount) Enabled(_ context.Context, level slog.Level) bool {
 	return level >= slog.LevelInfo
@@ -966,9 +966,11 @@ func (h *walLogCount) Enabled(_ context.Context, level slog.Level) bool {
 func (h *walLogCount) Handle(_ context.Context, r slog.Record) error {
 	rec := walLogRecord{msg: r.Message}
 	r.Attrs(func(a slog.Attr) bool {
-		if a.Key == "wal" {
+		switch a.Key {
+		case "wal":
 			rec.wal = a.Value.String()
-			return false
+		case "reader":
+			rec.reader = a.Value.String()
 		}
 		return true
 	})
@@ -999,6 +1001,33 @@ func countLogs(t *testing.T) *walLogCount {
 	slog.SetDefault(slog.New(h))
 	t.Cleanup(func() { slog.SetDefault(prev) })
 	return h
+}
+
+func TestWALHoldWarningNamesAnAnnouncedBackup(t *testing.T) {
+	logs := countLogs(t)
+	db, gate, _ := openHoldDB(t)
+	endRead := BeginLongRead(db, BackupRead)
+	defer endRead()
+	defer pinSnapshot(t, db)()
+	holdBehind(t, db, gate)
+	awaitHold(t, gate, 0)
+	gate.mu.Lock()
+	hold := gate.walHold
+	hold.began = time.Now().Add(-walHoldReportAfter)
+	gate.mu.Unlock()
+	for range 2 {
+		gate.reportStuckHold(hold, measuredWAL(t, gate), nil)
+	}
+	if got := logs.count(gate, "store: a reader has kept"); got != 1 {
+		t.Fatalf("got %d reader warnings, want 1", got)
+	}
+	logs.mu.Lock()
+	defer logs.mu.Unlock()
+	for _, rec := range logs.recs {
+		if rec.wal == gate.walPath() && strings.HasPrefix(rec.msg, "store: a reader has kept") && rec.reader != BackupRead {
+			t.Fatalf("warning reader = %q, want %q", rec.reader, BackupRead)
+		}
+	}
 }
 
 type failingCheckpointConn struct {

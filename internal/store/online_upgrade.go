@@ -891,7 +891,12 @@ func (p *onlineUpgrade) resume(db *sql.DB) {
 		submitOnlineTurn(db, stepWorkKey(s), p.work(s))
 	}
 	if len(steps) == 0 && p.repair() != nil {
-		SubmitOnlineWork(db, onlineUpgradeWork, p.drainRepair)
+		submitOnlineTurn(db, onlineUpgradeWork, func(ctx context.Context, db *sql.DB) (bool, error) {
+			if err := p.gate.awaitLongReads(ctx); err != nil {
+				return false, err
+			}
+			return runOnlineStep(ctx, db, p.drainRepair)
+		})
 	}
 }
 
@@ -912,6 +917,9 @@ func (p *onlineUpgrade) work(s *onlineStep) onlineUnit {
 		p.mu.Unlock()
 		if waits {
 			return true, nil
+		}
+		if err := p.gate.awaitLongReads(ctx); err != nil {
+			return false, err
 		}
 		p.setWorking(name)
 		var turn upgradeTurn
@@ -1265,6 +1273,12 @@ type OnlineUpgradeStatus struct {
 	// Snapshot is set while the copy of the database from before the upgrade
 	// is still being written. Backfills wait for it.
 	Snapshot bool
+	// WaitingRead names an announced read that online upgrade turns wait for.
+	WaitingRead string
+	// QueueIdle can be true while the upgrade still has unfinished steps.
+	QueueIdle bool
+	// WALHeld means the write-ahead log is holding back chunk writers.
+	WALHeld bool
 	// Failed lists what failed at its last attempt, one "component/version:
 	// cause" each. Those migrations are not recorded and are tried again for
 	// as long as the server runs; one leaves the list when an attempt of it
@@ -1349,8 +1363,20 @@ func OnlineUpgrade(ctx context.Context, db *sql.DB) OnlineUpgradeStatus {
 		}
 	}
 	if status.Pending() && !status.Snapshot {
-		if idle := onlineIdle(db, time.Now()); idle > upgradeStallAfter {
-			status.Stalled = idle
+		gate.mu.Lock()
+		_, status.WaitingRead = gate.longReadLocked()
+		readEnded := gate.walReadEnded
+		status.WALHeld = gate.walHold != nil
+		gate.mu.Unlock()
+		progress, idle := onlineQueueProgress(db)
+		status.QueueIdle = idle
+		if status.WaitingRead == "" {
+			if readEnded.After(progress) {
+				progress = readEnded
+			}
+			if elapsed := time.Since(progress); elapsed >= upgradeStallAfter {
+				status.Stalled = elapsed
+			}
 		}
 	}
 	return status
