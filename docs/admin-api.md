@@ -598,15 +598,18 @@ of its episodes, on every server of a cluster, and whatever came of the
 search: a `POST` within that time asks nobody and returns what is stored. Only
 an episode that was kept, or whose profile or bound release changed, since
 that search began can start another, one press more also when that happened
-while it ran. A source is asked with queries that end at the first one that
-finds something. One that has nothing for the season is asked every query it
-supports: up to three by ID, four for each title the show is searched by, and
-up to four more to find out which of its categories to use. Answers are
-kept like those of Keep's other searches, up to six hours, so a later search
-can bring the same list without a request. The whole press takes at most 55
-seconds. A search that fails, or that has a result for no episode, stores
-nothing: the earlier lists and their tokens stay, and the press answers 503
-`search_failed`.
+while it ran. An indexer is first asked one query by ID. If that finds
+nothing, the other queries follow in groups of up to four, or one by one when
+the indexer has a daily limit or is behind Prowlarr, and the first group that
+finds something ends the search. One that has nothing for the season is asked
+every query it supports: up to three by ID, four for each title the show is
+searched by, and up to four more to find out which of its categories to use.
+Answers are kept like those of Keep's other searches, up to six hours, so a
+later search can bring the same list without a request. The whole press takes
+at most 55 seconds. A complete search that finds nothing is a result too: its
+empty lists replace the earlier ones. A search that fails, or that is
+incomplete and has a result for no episode, stores nothing: the earlier lists
+and their tokens stay, and the press answers 503 `search_failed`.
 
 The response is a candidate review's, with these fields besides:
 
@@ -618,12 +621,13 @@ The response is a candidate review's, with these fields besides:
 - `withheld`: true when the search answered but too little is known of this
   episode to rank what it found.
 - `unranked`: true when the search answered but made no list for this episode:
-  it was beyond the 100 ranked, not out, not readable in the catalogue, or it
-  changed while the search ran.
+  it was beyond the 100 ranked, not out, not readable in the catalogue in
+  time, or it changed while the search ran.
 - `pack`, on a row that can hold several episodes: `seasons`, the seasons its
   name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of
   this season it has; and `accounts`, each configured account that has the
-  torrent, with `account` (its ID), `name`, `service` and `finished`.
+  torrent, with `account` (its ID), `name`, `service` and `finished`. The
+  row's `size` is 0 when the source gave only that of one file.
   `contents` is `named` when the release name lists the episodes, `known` when
   a file list Ether already stored has been read for them, and `unknown` in
   every other case: when the name says only the season, when releases may
@@ -637,7 +641,10 @@ A token is used with `POST /ether/api/kept/{key}/pick` like any other, and a
 pick ends the tokens of both lists of its title. It takes the release for
 this one episode; what the pack has for others is offered to them by the
 other parts of Keep. The job of such a pick looks for its release by a season
-search at the source it came from, and asks no other. In a cluster where one
+search at the source it came from, and asks no other. The pick ends as no
+longer listed when that source answers without the release, or is removed or
+switched off. While the source cannot be reached or refuses Keep, as a site
+that is signed out does, the pick waits. In a cluster where one
 server still runs an older version, that server searches for the episode
 alone, and can end the pick as no longer listed; it adds nothing else in its
 place. A pick made on that server does not end the tokens of the season's
