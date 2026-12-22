@@ -32,12 +32,13 @@ func choose(t *core.Title, r core.Release, files []debrid.KeepFile) (debrid.File
 
 // unusable reports a finished item whose non-empty file list Keep cannot
 // bind for the title: the file choice takes nothing, the chosen file is
-// not selected, or the list is malformed. Reconciliation asks to adopt
+// not selected or the one the title was marked with, or the list is malformed.
+// Reconciliation asks to adopt
 // exactly such a list, so this is the one decision that ends what adoption
 // can never take.
-func unusable(t *core.Title, r core.Release, files []debrid.KeepFile) bool {
-	_, _, ok := choose(t, r, files)
-	return len(files) > 0 && !ok
+func unusable(t *core.Title, r core.Release, files []debrid.KeepFile, marked keep.Marked) bool {
+	f, _, ok := choose(t, r, files)
+	return len(files) > 0 && (!ok || !marked.Allows(r.TorrentInfoHash(), f.Path))
 }
 
 // fileList is an item's files as Keep's file choice reads them, and the
@@ -263,7 +264,7 @@ func (p *pass) usenet(ctx context.Context, t *core.Title, r core.Release, now ti
 		files = append(files, debrid.KeepFile{Path: m.Name, Size: m.Size, Selected: true})
 	}
 	f, _, ok := choose(t, r, files)
-	if !ok || p.leaves.is(string(key), f.Path) {
+	if !ok || !p.marked.Allows(string(key), f.Path) {
 		return decision{}, keep.WrongFile, nil
 	}
 	idx := slices.IndexFunc(rec.Layout.Members, func(m vault.Member) bool { return m.Name == f.Path })

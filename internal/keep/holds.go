@@ -394,9 +394,9 @@ func (s *Store) replaceChoice(ctx context.Context, b Binding, former int64, park
 			return err
 		}
 		if same, _ := about.Same(b.Story); marked && !same && b.HoldID == former {
-			if _, path, err := s.MarkedFile(ctx, b.KeepID, b.TitleKey); err != nil {
+			if m, err := s.Marked(ctx, b.KeepID, b.TitleKey); err != nil {
 				return err
-			} else if path == b.FilePath {
+			} else if !m.Allows(m.Content, b.FilePath) {
 				return ErrStale // the file it was marked with
 			}
 		}

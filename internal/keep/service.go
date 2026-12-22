@@ -126,6 +126,9 @@ func (s Service) Keep(ctx context.Context, p Principal, key core.RatingKey) (Kee
 // here.
 func (s Service) keptBefore(ctx context.Context, key core.RatingKey, now CatalogueStory) (core.RatingKey, error) {
 	keys, err := s.Store.keptFor(ctx, now.Story, key)
+	if err != nil {
+		return 0, err
+	}
 	for _, k := range keys {
 		at, linked, err := s.episodeAt(ctx, k)
 		if err != nil {
@@ -135,7 +138,7 @@ func (s Service) keptBefore(ctx context.Context, key core.RatingKey, now Catalog
 			return k, nil
 		}
 	}
-	return 0, err
+	return 0, nil
 }
 
 // Unkeep returns true only when the last reason was removed.

@@ -20,7 +20,7 @@ func TestMarkedTitleTakesTheHeldCopy(t *testing.T) {
 	ctx := t.Context()
 	s, j := fixture(t)
 	s.Inventories = func(context.Context) []debrid.KeepInventory {
-		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}},
+		return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}},
 			Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 				return []debrid.KeepFile{file("Signal.S01E01.mkv"), file(member)}, nil
 			}}}
@@ -98,7 +98,7 @@ func TestJobOfAnotherEpisode(t *testing.T) {
 				return []core.Release{pack}, nil
 			}
 			s.Inventories = func(context.Context) []debrid.KeepInventory {
-				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}},
+				return []debrid.KeepInventory{{ProviderID: "one", CredentialFP: "cred", Fingerprint: "a", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}},
 					Files: func(context.Context, string, string) ([]debrid.KeepFile, error) {
 						return []debrid.KeepFile{file(member)}, nil
 					}}}
@@ -195,7 +195,7 @@ func TestMarkedTitleLeavesItsFile(t *testing.T) {
 						return []debrid.KeepFile{file(member)}, nil
 					}}}
 			}
-			items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item"}}}
+			items = map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}
 			story := episode
 			story.IDs.TMDB = 5
 			s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
@@ -232,7 +232,7 @@ func TestMarkedTitleLeavesItsFile(t *testing.T) {
 			if r.Release != nil {
 				r.Release()
 			}
-			if !slices.Contains(r.Attempts, keep.Attempt{ReleaseID: pack.ID, Outcome: keep.WrongFile}) {
+			if !slices.Contains(r.Attempts, keep.Attempt{ReleaseID: pack.ID, Outcome: keep.WrongFile, Content: fixtureHash}) {
 				t.Errorf("nothing says why: %+v", r.Attempts)
 			}
 			if r.Verdict != tc.verdict || r.Err != nil || r.Publish != nil || r.Settle != nil || !slices.Equal(sent, tc.sent) {
@@ -266,5 +266,124 @@ func TestJobReadsItsTitleOnce(t *testing.T) {
 	s.NewPass().Run(ctx, leaseJob(t, s, j))
 	if reads != 1 || !slices.Equal(searched, []int64{50}) {
 		t.Errorf("%d reads, searched for %v", reads, searched)
+	}
+}
+
+// A marked title's own torrent, seen on the account it was on or on another
+// one, which can name its folder and its files' case differently. It is used
+// only where it is held with another file for the title. Everywhere else a
+// search goes on to the next release at once and a pick of it ends: it is not
+// added, not waited for and not asked for again. The accounts are other ones
+// than when the pass began.
+func TestMarkedTorrentOnTheAccounts(t *testing.T) {
+	ctx := t.Context()
+	next := pack
+	next.ID, next.InfoHash, next.Name = "next", "89abcdef0123456789abcdef0123456789abcdef", "Signal.S01.2160p"
+	broken := errors.New("no answer")
+	for _, account := range []string{"a", "b"} {
+		for _, spelling := range []struct{ was, is string }{
+			{member, member},
+			{"Signal.S01/" + member, member},
+			{member, "Signal.S01/" + member},
+			{"Signal.S01/" + member, "signal.s01/signal.s01e02.MKV"},
+		} {
+			for _, state := range []string{"held", "pending", "absent", "details fail", "another file", "another file, and pending", "held, and an account fails"} {
+				for _, picks := range []bool{false, true} {
+					name := account + " " + spelling.was + " as " + spelling.is + ", " + state
+					if picks {
+						name += ", picked"
+					}
+					s, j := fixture(t)
+					story, generation := episode, 0
+					story.IDs.TMDB = 5
+					files := []debrid.KeepFile{file(spelling.was)}
+					var detail error
+					accounts := []debrid.KeepInventory{{ProviderID: "a", Fingerprint: "a", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedFinished}}}}}
+					s.Inventories = func(context.Context) []debrid.KeepInventory {
+						read, out := generation, slices.Clone(accounts)
+						for i := range out {
+							out[i].CredentialFP = "cred"
+							out[i].Current = func() bool { return read == generation }
+							out[i].Files = func(context.Context, string, string) ([]debrid.KeepFile, error) { return files, detail }
+						}
+						return out
+					}
+					s.Title = func(context.Context, core.RatingKey) (*core.Title, error) { t := story; return &t, nil }
+					s.Search = func(_ context.Context, t *core.Title, _ string) ([]core.Release, error) {
+						rows := []core.Release{pack, next}
+						for i := range rows {
+							rows[i].Target = &core.ReleaseTarget{Season: 1, Episode: t.Episode, PackID: "parent"}
+						}
+						return rows, nil
+					}
+					var sent []string
+					s.InstallID = "i"
+					s.Claim = func(context.Context, string, string, string, string, string) (debrid.KeepClaim, bool, error) {
+						return debrid.KeepClaim{}, false, nil
+					}
+					s.Add = func(_ context.Context, _ string, q debrid.KeepAdd) (debrid.KeepReceipt, error) {
+						sent = append(sent, q.Release.ID)
+						return debrid.KeepReceipt{Outcome: debrid.KeepUnsent}, debrid.ErrKeepAddsOff
+					}
+					j = leaseJob(t, s, j)
+					p := s.NewPass()
+					r := p.Run(ctx, j)
+					if r.Verdict != runner.Matched {
+						t.Fatalf("%s: %+v", name, r)
+					}
+					check(t, r.Publish(ctx, s.Store, j))
+					r.Release()
+					db, _ := testDBs.Load(s.Store)
+					must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_bindings SET renumbered_revision=revision,renumbered_at=1`))
+					j.BindingRevision = must(s.Store.Bindings(ctx, j.KeepID))[0].Revision
+					must(db.(*sql.DB).ExecContext(ctx, `UPDATE keep_jobs SET binding_revision=?`, j.BindingRevision))
+
+					story.IDs.TMDB = 77
+					generation++
+					files = []debrid.KeepFile{file(spelling.is)}
+					item := []debrid.KeepItem{{ID: "item", State: debrid.ObservedFinished}}
+					accounts = []debrid.KeepInventory{{ProviderID: account, Fingerprint: account, Items: map[string][]debrid.KeepItem{fixtureHash: item}}}
+					verdict, adds := runner.AddsOff, []string{"next"}
+					if picks {
+						verdict, adds = runner.Exhausted, nil
+					}
+					switch state {
+					case "pending":
+						item[0].State = debrid.ObservedTransfer
+					case "absent":
+						accounts[0].Items = nil
+					case "details fail":
+						detail = broken
+					case "another file, and pending":
+						accounts = append(accounts, debrid.KeepInventory{ProviderID: "c", Fingerprint: "c", Items: map[string][]debrid.KeepItem{fixtureHash: {{ID: "item", State: debrid.ObservedTransfer}}}})
+						fallthrough
+					case "another file":
+						story.Episode = 1
+						files = append(files, file("Signal.S01/Signal.S01E01.mkv"))
+						verdict, adds = runner.Matched, nil
+					case "held, and an account fails":
+						accounts = append(accounts, debrid.KeepInventory{ProviderID: "c", Fingerprint: "c", Err: broken})
+						verdict, adds = runner.AccountUnreadable, nil
+					}
+					if picks {
+						target := &core.ReleaseTarget{Season: 1, Episode: story.Episode, PackID: "parent"}
+						j.Reason, j.ResumeRelease = keep.ReasonPicked, keep.Pick{Version: 1, Source: "idx", Release: pack.ID, Content: fixtureHash, Target: keep.TargetKeyOf(target), Name: pack.Name, Episode: "tmdb:77"}.Encode()
+					}
+					r = p.Run(ctx, j)
+					if r.Verdict != verdict || (r.Err != nil) != (verdict == runner.AccountUnreadable) || !slices.Equal(sent, adds) {
+						t.Errorf("%s: %+v, sent %q", name, r, sent)
+					}
+					if verdict == runner.Matched && r.Publish != nil {
+						check(t, r.Publish(ctx, s.Store, j))
+						if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; b.FilePath != "Signal.S01/Signal.S01E01.mkv" {
+							t.Errorf("%s: bound to %s", name, b.FilePath)
+						}
+					}
+					if r.Release != nil {
+						r.Release()
+					}
+				}
+			}
+		}
 	}
 }

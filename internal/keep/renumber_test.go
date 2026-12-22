@@ -485,6 +485,9 @@ func TestMarkedRowAndItsFile(t *testing.T) {
 			{"its file", "", false, tale(99, 2, 5), ErrStale},
 			{"its file, for an episode without an id", "", false, Story{By: core.MetadataTMDB, Season: 2, Episode: 5}, ErrStale},
 			{"its file, for nobody knows what", "", false, Story{}, ErrStale},
+			{"its file in a folder", "Signal.S02/%s", false, tale(99, 2, 5), ErrStale},
+			{"its file in another case", "%S", false, tale(99, 2, 5), ErrStale},
+			{"no file named", "-", false, tale(99, 2, 5), ErrStale},
 			{"its file, for its own episode", "", false, tale(50, 2, 5), nil},
 			{"another file of its copy", "another.mkv", false, tale(99, 2, 5), nil},
 			{"the same name in another copy", "", true, tale(99, 2, 5), nil},
@@ -499,7 +502,7 @@ func TestMarkedRowAndItsFile(t *testing.T) {
 			was := b
 			b.KeepRevision, b.BoundBy, b.Story = must(w.s.Get(ctx, k.ID)).Revision, by, tc.story
 			if tc.file != "" {
-				b.FilePath = tc.file
+				b.FilePath = strings.NewReplacer("%s", was.FilePath, "%S", strings.ToUpper(was.FilePath), "-", "").Replace(tc.file)
 			}
 			if tc.copied {
 				b.HoldID = other.ID
@@ -769,6 +772,8 @@ func TestWorkGoesAlong(t *testing.T) {
 		{"picked, and waits for its episode", parked(Job{Reason: ReasonPicked, ResumeRelease: pick}, "", soon), true},
 		{"waits for its episode", parked(Job{}, "", soon), true},
 		{"found no such title", parked(Job{}, ParkPermanent, Passive), true},
+		{"tries again after a failure", parked(Job{WaitingSince: testEpoch}, "", soon), false},
+		{"picked, and tries again after a failure", parked(Job{Reason: ReasonPicked, ResumeRelease: pick, WaitingSince: testEpoch}, "", soon), false},
 		{"waits for a slot", parked(Job{Reason: ReasonWaitingForSlot}, "", soon), false},
 	} {
 		w := newTellWorld(t)
@@ -778,9 +783,13 @@ func TestWorkGoesAlong(t *testing.T) {
 		tc.job.KeepID = k.ID
 		was := must(w.s.AddJob(ctx, tc.job))
 		must(w.db.ExecContext(ctx, `INSERT INTO keep_candidates(keep_id,title_key,keep_revision,binding_revision,profile,checked_at,candidates) VALUES(?,?,1,1,'4K',1,'[]')`, k.ID, int64(ep(1))))
+		must(w.db.ExecContext(ctx, `UPDATE keep_titles SET revision=revision+1`)) // its settings change
 		w.season(1, 2, 99, 10)
 		w.check()
 		now := must(w.s.Job(ctx, was.ID))
+		if kept := now.KeepRevision == was.KeepRevision; !tc.due && !kept {
+			t.Errorf("%s: it goes on with settings it was not made for", tc.name)
+		}
 		if now.TitleKey != ep(2) || !now.active() || now.Adds != was.Adds || now.ResumeRelease != was.ResumeRelease || w.count(`SELECT COUNT(*) FROM keep_jobs`) != 1 {
 			t.Errorf("%s: %+v", tc.name, now)
 		}

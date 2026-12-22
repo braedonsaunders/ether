@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
+	"maps"
 	"path"
 	"regexp"
 	"slices"
@@ -76,9 +77,16 @@ func (p *pass) heldBy(ctx context.Context, show core.RatingKey) ([]core.Release,
 	if err != nil {
 		return nil, err
 	}
+	if len(holds) == 0 {
+		return nil, nil
+	}
+	otherwise, err := p.numberedOtherwise(ctx, episodes)
+	if err != nil {
+		return nil, err
+	}
 	var out []core.Release
 	for _, h := range holds {
-		if !severalEpisodes(h.Name) {
+		if !severalEpisodes(h.Name) || otherwise[h.VaultKey] {
 			continue
 		}
 		e, err := p.Vault.Entry(ctx, vault.Key(h.VaultKey))
@@ -91,6 +99,39 @@ func (p *pass) heldBy(ctx context.Context, show core.RatingKey) ([]core.Release,
 		r := vault.ReleaseFor(e)
 		r.Private = e.Private
 		out = append(out, r)
+	}
+	return out, nil
+}
+
+// numberedOtherwise are the records of which a kept episode has a file under
+// another number than it has now: the show was renumbered since, so the name of
+// no other file in them says which episode that is.
+func (p *pass) numberedOtherwise(ctx context.Context, episodes []core.RatingKey) (map[string]bool, error) {
+	out := map[string]bool{}
+	if p.Stories == nil {
+		return out, nil
+	}
+	chosen, err := p.Store.ChosenFor(ctx, episodes)
+	if err != nil {
+		return nil, err
+	}
+	var kept []core.RatingKey
+	for _, titles := range chosen {
+		kept = slices.AppendSeq(kept, maps.Keys(titles))
+	}
+	if len(kept) == 0 {
+		return out, nil
+	}
+	now, err := p.Stories(ctx, kept)
+	if err != nil {
+		return nil, err
+	}
+	for record, titles := range chosen {
+		for title, story := range titles {
+			if at := now[title].Story; story.Other(at) || !story.SameNumber(at) {
+				out[record] = true
+			}
+		}
 	}
 	return out, nil
 }
@@ -133,7 +174,7 @@ func (p *pass) heldCopy(ctx context.Context, t *core.Title, r core.Release, now 
 				continue
 			}
 			var d decision
-			if !d.addItem(t, r, a, id, files, now) || !namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode) {
+			if !d.addItem(t, r, a, id, files, now, p.marked) || !namesEpisode(d.binding.FilePath, r.Name, t.Season, t.Episode) {
 				continue
 			}
 			started, err := p.RemovalStarted(ctx, a.CredentialFP, id, hash)

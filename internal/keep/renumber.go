@@ -837,10 +837,12 @@ func (s *Store) settleWork(ctx context.Context, moved, marked []step) error {
 
 // A job that waits for its title's episode has no reason of its own: a server
 // from before keep/30 can lead beside this one, and closes a job whose reason
-// it does not know. waitingSQL so has other timed waits without one, which are
-// only tried sooner.
+// it does not know. Like a pick that waits for it, it has not failed and has no
+// waiting_since: a retry after a failure has one, and keeps its time and the
+// settings it was made for. So does one that waits with a release found, which
+// an account refused without a send.
 const (
-	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND outcome='waiting' AND reason IN ('','` + ReasonPicked + `')) AND keep_id`
+	waitingSQL      = `SELECT id FROM keep_jobs WHERE status='waiting' AND (park='permanent' OR park='' AND outcome='waiting' AND waiting_since=0 AND found=0 AND reason IN ('','` + ReasonPicked + `')) AND keep_id`
 	activeSQL       = `SELECT id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
 	workingSQL      = `SELECT keep_id FROM keep_jobs WHERE status IN ('queued','running','waiting') AND keep_id`
 	cancelActiveSQL = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?
@@ -867,18 +869,37 @@ func (s *Store) about(ctx context.Context, keepID int64, key core.RatingKey) (st
 	return parseStory(id, number), seen, err
 }
 
-// MarkedFile is the content and the file that a marked title is marked with;
-// empty for any other title. It is another episode's file, so what is looked
-// for in its place is never that one.
-func (s *Store) MarkedFile(ctx context.Context, keepID int64, key core.RatingKey) (content, path string, err error) {
+// Marked is what a title was marked with; zero for one that is not marked.
+func (s *Store) Marked(ctx context.Context, keepID int64, key core.RatingKey) (m Marked, err error) {
 	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
-		return "", "", err
+		return m, err
 	}
-	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&content, &path)
+	err = s.db.QueryRowContext(ctx, `SELECT h.content_key,b.file_path FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.keep_id=? AND b.title_key=? AND `+currentRenumbered, keepID, int64(key)).Scan(&m.Content, &m.File)
 	if errors.Is(err, sql.ErrNoRows) {
 		err = nil
 	}
-	return content, path, err
+	return m, err
+}
+
+// ChosenFor are, by the vault key of their copies, the kept titles among titles
+// and the stories their files were chosen for, as far as that is recorded.
+func (s *Store) ChosenFor(ctx context.Context, titles []core.RatingKey) (map[string]map[core.RatingKey]Story, error) {
+	out := map[string]map[core.RatingKey]Story{}
+	if ok, err := s.applied(ctx, "keep", renumberStep); err != nil || !ok {
+		return out, err
+	}
+	return out, inChunks(titles, func(in string, args []any) error {
+		return s.each(ctx, `SELECT h.vault_key,b.title_key,b.story,b.story_number FROM keep_bindings b JOIN keep_holds h ON h.id=b.hold_id WHERE b.story_number<>'' AND b.title_key`+in, func(rows *sql.Rows) error {
+			var record, id, number string
+			var title core.RatingKey
+			err := rows.Scan(&record, &title, &id, &number)
+			if out[record] == nil {
+				out[record] = map[core.RatingKey]Story{}
+			}
+			out[record][title] = parseStory(id, number)
+			return err
+		}, args...)
+	})
 }
 
 // asks refuses with ErrRenumbered what is asked of a title for the episode at

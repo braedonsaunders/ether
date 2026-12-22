@@ -40,51 +40,29 @@ func (c *Catalog) StoredStories(ctx context.Context, keys []core.RatingKey) ([]c
 	return out, nil
 }
 
-// StoredLayout is CachedEpisodeLayout with, for each season, whether at least
-// as many of its episodes are stored as its provider says it has. keyed says
-// that the season in an episode's key is its season.
+// StoredLayout is CachedEpisodeLayout with, for each season, whether it is
+// known to be all there (seasonCount.whole). keyed says that the season in an
+// episode's key is its season.
 func (c *Catalog) StoredLayout(ctx context.Context, show core.RatingKey) (l EpisodeLayout, whole map[int]bool, keyed bool, err error) {
 	l, _, err = c.CachedEpisodeLayout(ctx, show)
 	if err != nil {
 		return l, nil, false, err
 	}
-	counts := map[int]int{}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+` WHERE show_key=? AND type='season' AND key<5000000000000000`, show)
+	t, err := c.bareStoredTitle(ctx, show)
 	if err != nil {
 		return l, nil, false, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var season, count int
-		if err := rows.Scan(&season, &count); err != nil {
-			return l, nil, false, err
-		}
-		counts[season] = count
-	}
-	if err := rows.Err(); err != nil {
+	counts, _, err := c.seasonCounts(ctx, t, l.Order)
+	if err != nil {
 		return l, nil, false, err
-	}
-	rows.Close()
-	if keyed = l.Order == tmdbAired && !show.Allocated(); !keyed {
-		seasons, _, err := c.orderManifest(ctx, show, l.Order)
-		if err != nil {
-			return l, nil, false, err
-		}
-		specials := counts[0] // the catalogue's own, unless the order has some
-		counts = map[int]int{0: specials}
-		for _, s := range seasons {
-			if counts[s.Season] = s.EpisodeCount; s.fetched <= 0 {
-				counts[s.Season] = 0
-			}
-		}
 	}
 	stored := map[int]int{}
 	for _, e := range l.Episodes {
 		stored[e.Season]++
 	}
-	whole = make(map[int]bool, len(counts))
+	whole = make(map[int]bool, len(l.Seasons))
 	for season := range l.Seasons {
-		whole[season] = counts[season] > 0 && stored[season] >= counts[season]
+		whole[season] = counts[season].whole(stored[season])
 	}
-	return l, whole, keyed, nil
+	return l, whole, !providerLayout(t, l.Order), nil
 }

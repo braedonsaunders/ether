@@ -59,7 +59,7 @@ const attemptGone = "gone"
 // send or of when the release may be tried again.
 func (a Attempt) seen() bool {
 	switch a.Outcome {
-	case "not-held", "no-hash", "missing", "unreadable", "pending", "wrong-file", "health-unverified":
+	case "not-held", "no-hash", "missing", "unreadable", "pending", WrongFile, "health-unverified":
 		return a.Account == ""
 	}
 	return false

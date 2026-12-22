@@ -100,6 +100,25 @@ func (s Story) SameNumber(other Story) bool {
 		(s.Absolute == other.Absolute || s.Absolute == 0 || other.Absolute == 0)
 }
 
+// Marked is what a title was marked with: a file of another episode, and the
+// torrent or NZB it is in. Zero for a title that is not marked.
+type Marked struct{ Content, File string }
+
+// Allows is the one rule for the content of a marked title: whether its file
+// may be taken for the title. Not the file it was marked with, which goes by
+// its name alone: accounts name the folders of one torrent differently. (Of
+// two files with one name in two folders, neither is taken then.) And nothing
+// of it while its files are not known, file is empty then: it is not added and
+// not waited for.
+func (m Marked) Allows(content, file string) bool {
+	if m.Content == "" || content != m.Content {
+		return true
+	}
+	return file != "" && m.File != "" && !strings.EqualFold(fileName(file), fileName(m.File))
+}
+
+func fileName(file string) string { return file[strings.LastIndexAny(file, `/\`)+1:] }
+
 // bound is the story of row s once a file chosen for the episode at is bound
 // to it, and whether it may be. anew says that the row is given up to what
 // its key is now.

@@ -279,6 +279,24 @@ func TestHistorySearches(t *testing.T) {
 		t.Fatalf("%+v", got[:3])
 	}
 
+	// A pick that ends because its file is the one the title was marked with
+	// says so, with its name. A search that only passed over such a release does
+	// not: what it names is the release it chose.
+	pick := Job{TitleKey: film, Reason: ReasonPicked, ResumeRelease: Pick{Version: 1, Source: "i", Release: "r", Content: hashA, Target: "{}", Name: "B", Size: 7}.Encode()}
+	ended := pick
+	ended.Status, ended.Outcome, ended.Attempts = JobFailed, JobExhausted, []Attempt{{ReleaseID: "r", Outcome: WrongFile}}
+	check(t, s.tx(t.Context(), func(tx *sql.Tx) error {
+		return s.WithTx(tx).RecordStep(t.Context(), pick, ended, &HistorySearch{Found: 1, Name: "B"}, clock.db)
+	}))
+	if a := HistoryAttempts(historyOf(t, s, film)); a[0].Result != WrongFile || a[0].Name != "B" || a[0].Size != 7 {
+		t.Fatalf("%+v", a)
+	}
+	before := len(HistoryAttempts(historyOf(t, s, film)))
+	step(JobAddsOff, HistorySearch{Found: 2, Name: "C"}, Attempt{ReleaseID: "r", Outcome: WrongFile})
+	if a := HistoryAttempts(historyOf(t, s, film)); len(a) != before {
+		t.Fatalf("%+v", a)
+	}
+
 	// So does another reason or coverage; and of two hidden names nobody
 	// can say that they are one.
 	for _, h := range []HistorySearch{{Name: "A", Why: ChoseBest}, {Name: "A", Why: ChoseNext}, {Name: "A", Why: ChoseNext, Coverage: "tunnel"},

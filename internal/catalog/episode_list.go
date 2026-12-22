@@ -35,25 +35,16 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 	}
 	out := core.EpisodeList{Show: t.Key, Title: t.Title, Year: t.Year, Order: effective.Order,
 		Ended: strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")}
-	counts := map[int]seasonCount{}
-	if providerLayout(t, out.Order) {
-		seasons, loaded, err := c.orderManifest(ctx, t.Key, out.Order)
-		if err != nil || loaded == 0 {
-			// Of an order that was never loaded nothing is known, the
-			// catalogue's specials included: it may number them elsewhere.
-			return out, err
-		}
-		out.Listed = true
-		for _, s := range seasons {
-			counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
-		}
-		if out.Order.Source != core.MetadataTMDB && t.IDs.TMDB > 0 && !t.Key.Allocated() {
-			// TMDB's specials are added to this order's. Nobody counts both.
-			counts[0] = seasonCount{}
-		}
-	} else if out.Listed, err = c.canonicalSeasonCounts(ctx, t.Key, counts); err != nil {
+	counts, listed, err := c.seasonCounts(ctx, t, out.Order)
+	if err != nil {
 		return core.EpisodeList{}, err
 	}
+	if counts == nil {
+		// Of an order that was never loaded nothing is known, the
+		// catalogue's specials included: it may number them elsewhere.
+		return out, nil
+	}
+	out.Listed = listed
 	if err := c.listEpisodes(ctx, t, &out); err != nil {
 		return core.EpisodeList{}, err
 	}
@@ -82,6 +73,28 @@ type seasonCount struct {
 // as one that was only announced, is never known to be whole.
 func (n seasonCount) whole(stored int) bool {
 	return n.published && n.episodes > 0 && stored >= n.episodes
+}
+
+// seasonCounts is what is known of the seasons of a show in an order, and
+// whether they are all it has; nil for an order that was never loaded.
+func (c *Catalog) seasonCounts(ctx context.Context, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
+	counts = map[int]seasonCount{}
+	if !providerLayout(show, order) {
+		listed, err = c.canonicalSeasonCounts(ctx, show.Key, counts)
+		return counts, listed, err
+	}
+	seasons, loaded, err := c.orderManifest(ctx, show.Key, order)
+	if err != nil || loaded == 0 {
+		return nil, false, err
+	}
+	for _, s := range seasons {
+		counts[s.Season] = seasonCount{s.EpisodeCount, s.fetched > 0}
+	}
+	if order.Source != core.MetadataTMDB && show.IDs.TMDB > 0 && !show.Key.Allocated() {
+		// TMDB's specials are added to this order's. Nobody counts both.
+		counts[0] = seasonCount{}
+	}
+	return counts, true, nil
 }
 
 // canonicalSeasonCounts reads the headers of the catalogue's own seasons, and
