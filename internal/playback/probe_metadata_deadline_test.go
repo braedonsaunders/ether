@@ -24,6 +24,46 @@ func slowProbeHarness(t *testing.T, probeAt time.Duration) *harness {
 	return h
 }
 
+func TestPlexTapRetriesSelectedSourceAfterPayloadCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := mkv("selected", 20<<20, time.Minute)
+		h := newBubbleHarness(t, []*fakeRelease{release}, []string{release.ID}, withNativeProbe(func(_ context.Context, src core.MediaSource) (*core.MediaInfo, error) {
+			return &core.MediaInfo{Container: "mkv", Duration: time.Minute, Size: src.Size(), Streams: []core.StreamInfo{
+				{Index: 0, Type: "video", Codec: "h264", Width: 1920, Height: 1080},
+				{Index: 1, Type: "audio", Codec: "aac", Language: "eng"},
+				{Index: 2, Type: "subtitle", Codec: "subrip", Language: "eng"},
+			}}, nil
+		}, nil))
+		var opens atomic.Int32
+		h.m.deps.CheckResolution = func(_ context.Context, res *core.Resolution) error {
+			if res.Release.ID != release.ID {
+				t.Errorf("opened %q, want %q", res.Release.ID, release.ID)
+			}
+			if opens.Add(1) == 1 {
+				return errPayloadFileBusy
+			}
+			return nil
+		}
+		caps := defaultCaps("plezy-payload")
+		caps.Protocol, caps.Product = "plex", "Plezy"
+		ctx, cancel := context.WithTimeout(core.WithExplicitPlay(t.Context()), 4*time.Second)
+		defer cancel()
+		if err := h.m.ProbePlexPlayHeaders(ctx, owner, movieKey, caps, "", true); err != nil {
+			t.Fatalf("play metadata abandoned the selected source: %v", err)
+		}
+		info, id, ok := h.m.WarmProbeRelease(owner, caps, movieKey)
+		if !ok || id != release.ID || len(info.Streams) != 3 || info.Streams[2].Codec != "subrip" || info.Streams[2].Language != "eng" {
+			t.Fatalf("accepted headers for %q: %+v", id, info.Streams)
+		}
+		h.resolver.mu.Lock()
+		resolves := h.resolver.calls
+		h.resolver.mu.Unlock()
+		if opens.Load() != 2 || resolves != 1 {
+			t.Fatalf("open attempts=%d resolves=%d, want two opens of one resolution", opens.Load(), resolves)
+		}
+	})
+}
+
 func TestPlexSharedAutoProbeWaitsForStartupFailover(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		lead := mkv("lead", 20<<20, time.Minute)

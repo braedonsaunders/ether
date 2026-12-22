@@ -1683,6 +1683,11 @@ func (m *Manager) prewarm(requestCtx context.Context, user *core.User, key core.
 				m.mu.Unlock()
 			}
 			src, finish, err := m.openSource(openCtx, session.sources, res)
+			if tap && waitTransientSourceOpen(openCtx, err) && !e.openingAborted() {
+				// A recent checkFiles read can be retiring this payload.
+				// Give the selected source the same bounded retry as Play.
+				src, finish, err = m.openSource(openCtx, session.sources, res)
+			}
 			if err != nil {
 				if ctx.Err() != nil {
 					// The attempt deadline firing on this candidate is the

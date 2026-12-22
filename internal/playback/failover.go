@@ -1931,18 +1931,24 @@ func preparingOpen(err error) error {
 // Retry the same resolved payload once before handing a temporary refusal
 // back to the caller. It never spends another candidate or searches again.
 func (m *Manager) openGenerationRetryDatabase(ctx context.Context, s *session, res *core.Resolution, fallback func(int64) core.MediaInfo, cached ...*probeCache) (*generation, error) {
-
 	g, err := m.openGeneration(ctx, s, res, fallback, cached...)
+	if waitTransientSourceOpen(ctx, err) {
+		return m.openGeneration(ctx, s, res, fallback, cached...)
+	}
+	return g, err
+}
+
+func waitTransientSourceOpen(ctx context.Context, err error) bool {
 	if !transientDatabaseOpen(err) || ctx.Err() != nil {
-		return g, err
+		return false
 	}
 	timer := time.NewTimer(75 * time.Millisecond)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return nil, err
+		return false
 	case <-timer.C:
-		return m.openGeneration(ctx, s, res, fallback, cached...)
+		return true
 	}
 }
 
