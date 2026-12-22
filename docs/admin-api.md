@@ -591,15 +591,17 @@ of a kept episode, have the same access and the same rules for body and query
 as a candidate review, and leave the title's own review as it is.
 
 `POST` returns the pressed episode's list. The other kept episodes of the
-season (up to 100 that are out, the nearest to the pressed one) have theirs
-from the same search under `GET`. A season is searched at most once in ten
-minutes, from whichever of its episodes, on every server of a cluster, and
-whatever came of the search: a `POST` within that time asks nobody and
-returns what is stored. An episode that was kept, or whose profile or bound
-release changed, since that search was not part of it and can start another.
-A source is asked with queries that end at the first one that finds
-something. One that has nothing for the season is asked every query it
-supports, about ten and up to 15 when the show has a second title. Answers are
+season have theirs from the same search under `GET`. It ranks up to 100 that
+are out, the nearest to the pressed one; any other kept episode answers with
+`unranked`. A season is searched at most once in ten minutes, from whichever
+of its episodes, on every server of a cluster, and whatever came of the
+search: a `POST` within that time asks nobody and returns what is stored. Only
+an episode that was kept, or whose profile or bound release changed, since
+that search began can start another, one press more also when that happened
+while it ran. A source is asked with queries that end at the first one that
+finds something. One that has nothing for the season is asked every query it
+supports: up to three by ID, four for each title the show is searched by, and
+up to four more to find out which of its categories to use. Answers are
 kept like those of Keep's other searches, up to six hours, so a later search
 can bring the same list without a request. The whole press takes at most 55
 seconds. A search that fails, or that has a result for no episode, stores
@@ -611,17 +613,23 @@ The response is a candidate review's, with these fields besides:
 - `season`: the season that was searched, once there was a search.
 - `search`: how the season's last search stands: `searching`, `done` or
   `failed`. The list can be of the one before it.
-- `nextSearchAt`: when the season can be searched again.
+- `nextSearchAt`: when the season can be searched again. It is missing for an
+  episode that changed since the last search began: it can be at once.
 - `withheld`: true when the search answered but too little is known of this
   episode to rank what it found.
+- `unranked`: true when the search answered but made no list for this episode:
+  it was beyond the 100 ranked, not out, not readable in the catalogue, or it
+  changed while the search ran.
 - `pack`, on a row that can hold several episodes: `seasons`, the seasons its
   name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of
   this season it has; and `accounts`, each configured account that has the
   torrent, with `account` (its ID), `name`, `service` and `finished`.
   `contents` is `named` when the release name lists the episodes, `known` when
-  a file list Ether already stored has them, and `unknown` when the name says
-  only the season: `keptEpisodes` is then empty, because nobody knows yet
-  whether the pack is complete.
+  a file list Ether already stored has been read for them, and `unknown` in
+  every other case: when the name says only the season, when releases may
+  number an episode in more than one way, and for a pack that no episode may
+  have. `keptEpisodes` is then empty, because nobody knows yet what the pack
+  has.
 
 A row of another single episode is left out. Everything else a rule refused is
 under `ruledOut` with its reason, a pack of the wrong season included.
@@ -629,9 +637,11 @@ A token is used with `POST /ether/api/kept/{key}/pick` like any other, and a
 pick ends the tokens of both lists of its title. It takes the release for
 this one episode; what the pack has for others is offered to them by the
 other parts of Keep. The job of such a pick looks for its release by a season
-search. In a cluster where one server still runs an older version, that server
-searches for the episode alone, and can end the pick as no longer listed; it
-adds nothing else in its place.
+search at the source it came from, and asks no other. In a cluster where one
+server still runs an older version, that server searches for the episode
+alone, and can end the pick as no longer listed; it adds nothing else in its
+place. A pick made on that server does not end the tokens of the season's
+list.
 
 There is no season search for a film, a special, or a show whose releases go
 by date. An anime is searched by its season in the catalogue, not by
