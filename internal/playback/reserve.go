@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 )
 
@@ -20,6 +21,8 @@ const (
 	// reservePlaceSlack is how far before the stored stretch the client's next
 	// byte may seem to lie. It can be an estimate from the reported position.
 	reservePlaceSlack = int64(8 << 20)
+	// reserveSample is the least a reserve must fetch to judge its source.
+	reserveSample = int64(32 << 20)
 )
 
 var (
@@ -92,6 +95,7 @@ type reserveState struct {
 	until         time.Duration
 	generation    *generation
 	running       bool
+	early         bool // the running reserve only adds to a stretch that suffices
 	cancel        context.CancelFunc
 	ctx           context.Context
 	start, next   int64 // the unbroken stretch of source bytes behind until
@@ -108,9 +112,9 @@ func (r *reserveState) inPlaceLocked(g *generation, position time.Duration, lo i
 }
 
 // holdsLocked reports whether the client's next byte lo is stored, as far as
-// the reserve knows.
+// the reserve knows. An empty stretch holds nothing.
 func (r *reserveState) holdsLocked(g *generation, position time.Duration, lo int64) bool {
-	return r.inPlaceLocked(g, position, lo) && lo < r.next
+	return r.inPlaceLocked(g, position, lo) && r.start < r.next && lo < r.next
 }
 
 func (r *reserveState) stop() {
@@ -232,7 +236,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	})
 	deadline := 45 * time.Second
 	media := replacementBps(g, 0)
-	_, reportsDelivery := g.src.(core.SourceDeliveryReporter)
+	delivery, reportsDelivery := g.src.(core.SourceDeliveryReporter)
 	adaptiveReserve := playbackPrefetch && reportsDelivery
 	if adaptiveReserve {
 		evidence, active := m.speedEvidence(s, g, m.now())
@@ -270,6 +274,16 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	if n <= 0 || until <= position {
 		return
 	}
+	var goal int64
+	if adaptiveReserve && maxBytes == maxReserve {
+		goal = m.watchedGoal(s, g, config, tm, info.Duration, position, lo)
+		r.mu.Lock()
+		grow := r.growsLocked(g, position, lo, goal)
+		r.mu.Unlock()
+		if !grow || !m.playsAlone(s) {
+			goal = 0
+		}
+	}
 	s.mu.Lock()
 	if !s.acceptsReserveLocked(q) || s.preparedOnly || s.stoppedBySurface || s.awayReleased ||
 		version != m.reserveConfigVersion.Load() {
@@ -277,16 +291,24 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		return
 	}
 	r.mu.Lock()
-	refill := 30 * time.Second
+	refill, early := 30*time.Second, false
 	covered := r.generation == g && position >= r.until-reserve && position < r.until &&
 		(r.running || position+refill <= r.until)
 	holds := r.holdsLocked(g, position, lo)
 	if adaptiveReserve {
 		refill = min(refill, (r.until-r.from)/2)
-		if r.running {
+		early = r.growsLocked(g, position, lo, goal)
+		switch {
+		case r.running && r.early:
+			// Only what was stored before it counts. A client that needs
+			// more gets its own reserve now.
+			covered = holds
+		case r.running:
 			covered = r.inPlaceLocked(g, position, lo) && position < r.planned
-		} else {
-			covered = holds && position+refill <= r.until
+		default:
+			// At a high bitrate the ordinary reserve is due at every report,
+			// also while more than one is stored.
+			covered = holds && !early && (position+refill <= r.until || r.next-lo >= n)
 		}
 	}
 	if covered {
@@ -299,10 +321,14 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	parent := core.WithReadOrigin(g.ctx, "playback.reserve", "resume")
 	if adaptiveReserve {
 		ctx, cancel = context.WithCancel(parent)
-		if holds && r.next < lo+n {
+		switch {
+		case early:
+			lo, n = r.next, maxReserve
+			until = min(info.Duration, tm.TimeAt(lo+n))
+		case holds && r.next < lo+n:
 			n -= r.next - lo
 			lo = r.next
-		} else {
+		default:
 			r.from, r.until, r.start, r.next = position, position, lo, lo
 		}
 	} else {
@@ -324,7 +350,7 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 	r.report = current
 	r.configVersion = version
 	r.generation = g
-	r.running = true
+	r.running, r.early = true, early
 	r.ctx, r.cancel, r.planned = ctx, cancel, until
 	r.mu.Unlock()
 	s.mu.Unlock()
@@ -341,7 +367,8 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		return
 	}
 	m.mu.Lock()
-	if m.closed || m.sessions[s.id] != s || m.reserveActive >= 2 {
+	// An early reserve takes no slot from the ordinary ones.
+	if m.closed || m.sessions[s.id] != s || !early && m.reserveActive >= 2 {
 		m.mu.Unlock()
 		cancel()
 		g.release()
@@ -355,18 +382,27 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 		r.mu.Unlock()
 		return
 	}
-	m.reserveActive++
+	if !early {
+		m.reserveActive++
+	}
 	m.wg.Add(1)
 	m.mu.Unlock()
 	go func() {
 		defer m.wg.Done()
-		defer func() { m.mu.Lock(); m.reserveActive--; m.mu.Unlock() }()
+		if !early {
+			defer func() { m.mu.Lock(); m.reserveActive--; m.mu.Unlock() }()
+		}
 		defer cancel()
 		defer g.release()
 		// These are source-byte hints, not proof that output has been decoded
 		// or received. RecoveryBuffer reports contiguous published segments.
 		m.log.Debug("source reserve planned", "session", s.id, "position", position, "offset", lo, "bytes", n, "indexPoints", len(tm.Points), "estimatedOffset", tm.OffsetAt(position))
 		started := time.Now()
+		var before int64
+		var asked time.Time
+		if adaptiveReserve {
+			before, asked = delivery.SourceDelivery().Bytes, m.now()
+		}
 		var err error
 		start, next := lo, lo
 		if playbackPrefetch {
@@ -394,12 +430,75 @@ func (m *Manager) maintainReserve(s *session, q reserveRequest) {
 					}
 					r.next, r.until = next, min(until, tm.TimeAt(next))
 				}
+				// A client that reads beside the reserve counts in the delivery.
+				fetched := min(delivery.SourceDelivery().Bytes-before, next-start)
+				g.noteReserve(fetched, m.now().Sub(asked), err != nil, media)
 			} else if err != nil {
 				r.until = position
 			}
 		}
 		r.mu.Unlock()
 	}()
+}
+
+// watchedGoal is the source offset up to which direct play of a debrid file
+// may store before its ordinary reserve is due, 0 for none: the time watched
+// in this place, within the configured read-ahead and a tenth of the cache.
+// next is the client's next byte.
+func (m *Manager) watchedGoal(s *session, g *generation, config config.Config, tm TimeMap, duration, position time.Duration, next int64) int64 {
+	cache, ok := m.deps.Cache.(interface{ PlaybackUsageLimit() int64 })
+	if !ok || g.res == nil || g.res.Release.Protocol != core.ProtocolTorrent || config.Debrid.ReadAheadChunks != 0 {
+		return 0
+	}
+	// A file with a single connection makes the client wait for a reserve.
+	// Viewers on other nodes are not known here.
+	if config.Debrid.MaxConnections == 1 || m.reg != nil || config.Cache.Storage == "shared" {
+		return 0
+	}
+	s.mu.Lock()
+	watched := s.watchedInPlaceLocked()
+	direct := s.decision == core.DecisionDirectPlay && !s.redirect.delivered()
+	s.mu.Unlock()
+	// The newest Range can belong to a seek not reported yet, or to a second
+	// connection.
+	if !direct || next-tm.OffsetAt(position) > maxReserve {
+		return 0
+	}
+	target := min(watched, config.Cache.PlaybackReadAhead())
+	_, goal := directPlayGoal(tm, duration, max(position, tm.TimeAt(next)), target)
+	if limit := cache.PlaybackUsageLimit(); limit >= 0 {
+		goal = min(goal, next+limit/10)
+	}
+	return goal
+}
+
+// growsLocked reports whether the stored stretch holds the client's next byte
+// lo, ends a whole reserve or more before goal, and has a source that keeps up.
+func (r *reserveState) growsLocked(g *generation, position time.Duration, lo, goal int64) bool {
+	return !r.running && r.holdsLocked(g, position, lo) && goal-r.next >= maxReserve && g.reserveKeepsUp.Load()
+}
+
+// playsAlone reports whether no other session holds a stream-limit slot and
+// no play or live channel is starting or running.
+func (m *Manager) playsAlone(s *session) bool {
+	m.mu.Lock()
+	pending := len(m.pendingSessionsLocked())
+	sessions := slices.Collect(maps.Values(m.sessions))
+	m.mu.Unlock()
+	now := m.now()
+	return pending == 0 && !slices.ContainsFunc(sessions, func(o *session) bool {
+		return o != s && m.sessionCountsForLimit(o, now)
+	})
+}
+
+// noteReserve judges the source by the bytes a reserve fetched over the
+// network and the time it took. A few bytes say nothing.
+func (g *generation) noteReserve(fetched int64, took time.Duration, failed bool, media float64) {
+	if failed {
+		g.reserveKeepsUp.Store(false)
+	} else if fetched >= reserveSample {
+		g.reserveKeepsUp.Store(media > 0 && float64(fetched) >= 1.25*media*took.Seconds())
+	}
 }
 
 // publishReadAheadLead hands direct play's read-ahead to a source whose own

@@ -1457,6 +1457,7 @@ func (m *Manager) prepareOwnedWithin(ctx context.Context, wait time.Duration, us
 							s.addonPlay = &core.OnDemandPlay{}
 						}
 						s.setViewerStateLocked("", now)
+						s.watchedAtSeek = s.viewing.watched
 						s.failovers, s.downFailovers, s.stallContinues = 0, 0, 0
 						s.inputFailureReason = ""
 						s.deliveredOutput, s.deliveredOutputAt = nil, time.Time{}

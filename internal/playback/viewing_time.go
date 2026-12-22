@@ -43,6 +43,9 @@ func (v *outputViewingClock) observe(now time.Time, pos time.Duration, state str
 // start. Once its timeline confirms motion, the interval that showed the
 // first picture can count toward History.
 func (s *session) observeViewing(now time.Time, pos time.Duration, state string, credit bool) {
+	if s.leftPlaceLocked(now, pos) {
+		s.watchedAtSeek = s.viewing.watched
+	}
 	if (!s.caps.NoPlaybackTelemetry || s.adapterReported) && s.exp.pictureAt.IsZero() {
 		s.viewing.observe(now, pos, state, false)
 		s.outputViewing.observe(now, pos, state, false)
@@ -51,6 +54,28 @@ func (s *session) observeViewing(now time.Time, pos time.Duration, state string,
 	}
 	s.viewing.observe(now, pos, state, credit)
 	s.outputViewing.observe(now, pos, state, credit)
+}
+
+// leftPlaceLocked reports whether the viewer may have moved since the previous
+// report: a seek, or a silence too long to tell. A pause takes no media time,
+// and falling behind is a stall, not a seek.
+func (s *session) leftPlaceLocked(now time.Time, pos time.Duration) bool {
+	if s.lastProgressAt.IsZero() {
+		return false
+	}
+	silence := now.Sub(s.lastProgressAt)
+	var played time.Duration
+	if s.viewerState != "paused" {
+		played = max(0, silence)
+	}
+	moved := pos - s.viewerPosition
+	return silence > viewingMaxGap || moved <= -seekDetectThreshold || moved >= played+seekDetectThreshold
+}
+
+// watchedInPlaceLocked is how long the viewer watched since the start or the
+// last seek.
+func (s *session) watchedInPlaceLocked() time.Duration {
+	return s.viewing.watched - s.watchedAtSeek
 }
 
 // observe accounts one viewer report. The interval since the previous

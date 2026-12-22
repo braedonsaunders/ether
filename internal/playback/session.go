@@ -65,6 +65,7 @@ type generation struct {
 	stalledFromRevision  string // original revision of the encoder grant carried through recovery
 	stalledEncoderID     string
 	warmReads            *core.WarmReadWindow
+	reserveKeepsUp       atomic.Bool // the last measured reserve arrived well ahead of playback
 	prewarmReads         *core.WarmReadWindow
 	backgroundReadBytes  atomic.Int64
 	backgroundReadErrors atomic.Int64
@@ -326,6 +327,7 @@ type session struct {
 	viewerAt              time.Time
 	viewerState           string
 	viewing               viewingClock          // guarded by mu
+	watchedAtSeek         time.Duration         // viewing.watched at the last seek; guarded by mu
 	outputViewing         outputViewingClock    // guarded by mu
 	choiceStartSet        bool                  // guarded by mu; tracks real-play duration on an explicit version
 	choiceLastPos         time.Duration         // guarded by mu
