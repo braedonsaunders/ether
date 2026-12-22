@@ -88,9 +88,8 @@ func TestKeepAbsenceNeedsAWholeList(t *testing.T) {
 							t.Errorf("read %d, %s: the row it showed is lost: %v", read, name, o.Rows)
 						}
 					}
-					// A list with a row it cannot read serves the matcher at once,
-					// unless an add relies on that page.
-					served := tc.whole || strings.HasPrefix(tc.name, "a ") && kind != config.DebridRealDebrid && kind != config.DebridOffcloud
+					// A list with a row it cannot read serves the matcher at once.
+					served := tc.whole || strings.HasPrefix(tc.name, "a ")
 					if inv := readInventories(s, ctx)[0]; (inv.Err == nil) != served {
 						t.Errorf("read %d: the matcher's inventory: err %v", read, inv.Err)
 					}
@@ -255,9 +254,9 @@ func TestKeepEmptyQueueIsAnArray(t *testing.T) {
 			if o.QueueRead != tc.whole || (o.Coverage == CoverageComplete && o.Err == nil) != tc.whole || (o.MissingLookup() != nil) != tc.whole {
 				t.Errorf("queue read %t, coverage %v, err %v, a missing torrent is asked for %t", o.QueueRead, o.Coverage, o.Err, o.MissingLookup() != nil)
 			}
-			// TorBox itself answers "duplicate" for an entry nobody could read.
-			served := tc.status == 200 && strings.TrimSpace(tc.body) != ""
-			if inv := readInventories(s, ctx)[0]; (inv.Err == nil) != served {
+			// The torrents are read all the same, and TorBox itself answers
+			// "duplicate" for an entry nobody could read.
+			if inv := readInventories(s, ctx)[0]; inv.Err != nil {
 				t.Errorf("the matcher's inventory: err %v", inv.Err)
 			}
 			if got := s.LookupKeepItem(ctx, "id-torbox", o.CredentialFP, ObservedQueue, "8"); IsKeepNotQueued(got.Err) != tc.whole || got.Answer != KeepUnknown || got.Err == nil {

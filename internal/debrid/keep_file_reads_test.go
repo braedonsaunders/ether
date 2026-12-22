@@ -12,7 +12,7 @@ import (
 // A listing answered in part never permits an add, whoever reads it: the
 // matcher's inventory carries an error, on its first reading and on its
 // refresh, and the reading it leaves for others is partial too. The rows that
-// were read stay valid matches. The same listing answered whole has no error.
+// were read stay in that reading and are nothing the matcher knows. The same listing answered whole has no error.
 func TestKeepReadingsAreWhole(t *testing.T) {
 	held := map[string]string{
 		config.DebridRealDebrid: `[{"id":"7","hash":"` + testHash + `","status":"downloaded"}]`,
@@ -45,7 +45,7 @@ func TestKeepReadingsAreWhole(t *testing.T) {
 				s.ObserveKeepAccount(ctx, inv.ProviderID, obsClock)
 				partial := status == http.StatusPartialContent
 				for name, got := range map[string]KeepInventory{"first": inv, "refresh": inv.Refresh(ctx)} {
-					if len(got.Items[testHash]) != 1 || got.Items[testHash][0] != (KeepItem{"7", ObservedFinished}) || errors.Is(got.Err, ErrListIncomplete) != partial || !partial && got.Err != nil {
+					if (len(got.Items[testHash]) == 0) != partial || !partial && got.Items[testHash][0] != (KeepItem{"7", ObservedFinished}) || errors.Is(got.Err, ErrListIncomplete) != partial || !partial && got.Err != nil {
 						t.Errorf("%s: items %v, error %v", name, got.Items, got.Err)
 					}
 				}
@@ -53,8 +53,8 @@ func TestKeepReadingsAreWhole(t *testing.T) {
 					t.Fatalf("%d readings recorded", len(recorded))
 				}
 				for i, o := range recorded {
-					if (o.Coverage == CoveragePartial) != partial || o.CanProveAbsence() && partial {
-						t.Errorf("reading %d recorded with coverage %v", i, o.Coverage)
+					if (o.Coverage == CoveragePartial) != partial || o.CanProveAbsence() && partial || (o.Err != nil) != partial {
+						t.Errorf("reading %d recorded with coverage %v: %v", i, o.Coverage, o.Err)
 					}
 				}
 			})

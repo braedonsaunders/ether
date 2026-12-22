@@ -107,12 +107,12 @@ type Observation struct {
 
 // keepReach is how far a walk of the list got, told by the code that reads the
 // pages. A page is read in its proper form when its answer is whole and a list,
-// and its count and its rows do not contradict each other; rows of it that
-// cannot be read do not count against that.
+// and its count and its rows do not contradict each other (keepForm); rows of
+// it that cannot be read do not count against that.
 type keepReach struct {
-	newest bool // the newest page was read in its proper form
-	ended  bool // so was every page, to the list's end or to Ether's own limit
-	odd    bool // a row could not be read, or a list beside it
+	page   []ObservedItem // the rows of the newest page
+	newest bool           // it was read in its proper form
+	ended  bool           // so was every page, to the list's end or to Ether's own limit
 }
 
 // Identified reports whether the current entry resolved its account,
@@ -244,7 +244,7 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 	}
 	defer release()
 	o, taken := s.readKeepAccount(ctx, e, cfg, clock)
-	if failed.Err = noteKeepReading(ctx, o, taken); failed.Err != nil {
+	if failed.Err = noteKeepReading(ctx, e, o, taken); failed.Err != nil {
 		return failed
 	}
 	return o
@@ -259,6 +259,7 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 	read := func(ctx context.Context, fn func(context.Context) error) error {
 		return s.readForKeep(ctx, e, current, fn)
 	}
+	k := e.keepKnown()
 	hook, _ := ctx.Value(keepReadKey{}).(keepReadHook)
 	if clock == nil {
 		clock = hook.clock
@@ -310,14 +311,14 @@ func (s *Service) readKeepAccount(ctx context.Context, e *entry, cfg config.Debr
 		o.QueueRead = false
 	}
 	o.held = keepHeldBack(caller, o.whole, o.Err)
-	return o, e.keepKnown().took(o, began, s.now())
+	return o, k.took(e.p, o, began, s.now())
 }
 
 // keepHeldBack reports a read Ether itself kept from being made, or from being
 // finished: no request of it was answered or failed, the caller left, or Play
-// goes first.
+// goes first. An account that takes longer than keepReadTimeout is not that.
 func keepHeldBack(caller context.Context, whole *keepWhole, err error) bool {
-	return !whole.asked.Load() || caller.Err() != nil || errors.Is(err, core.ErrForegroundOnly) ||
+	return !whole.asked.Load() || caller.Err() != nil && !errors.Is(context.Cause(caller), errKeepReadSlow) || errors.Is(err, core.ErrForegroundOnly) ||
 		errors.Is(err, core.ErrBudgetExhausted) || errors.Is(err, core.ErrWaitingForSlot)
 }
 
@@ -330,11 +331,12 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 		return s.readForKeep(ctx, e, o.Current, fn)
 	}
 	o.Files = func(ctx context.Context, hash, id string) (files []KeepFile, err error) {
+		k := e.keepKnown()
 		err = read(ctx, func(ctx context.Context) error {
 			var err error
 			files, err = keepFiles(ctx, e.p, hash, id)
 			if _, oc := e.p.(*offcloud); oc && err == nil { // whose files say no hash
-				named, nerr := s.keepNamed(ctx, e, id)
+				named, nerr := s.keepNamed(ctx, e, k, id)
 				if err = nerr; err == nil && named != hash {
 					err = ErrGone
 				}
@@ -364,6 +366,8 @@ func (s *Service) keepView(e *entry, cfg config.DebridProvider) Observation {
 
 const keepReadTimeout = 20 * time.Second
 
+var errKeepReadSlow = errors.New("debrid: the account did not answer in time")
+
 // readForKeep runs fn on e under a Keep reading's refusals (e no longer
 // current, explicit Play, the breaker's pause, a busy account), on the kept
 // background lane, within 20 s.
@@ -371,7 +375,7 @@ func (s *Service) readForKeep(ctx context.Context, e *entry, current func() bool
 	if !current() || core.ExplicitPlay(ctx) {
 		return ErrListIncomplete
 	}
-	ctx, cancel := context.WithTimeout(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout)
+	ctx, cancel := context.WithTimeoutCause(core.WithIndexerPurpose(core.WithKeptBackground(ctx), core.IndexerPurposeKeep), keepReadTimeout, errKeepReadSlow)
 	defer cancel()
 	if err := e.blocked(s.now()); err != nil {
 		return err

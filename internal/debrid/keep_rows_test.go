@@ -46,10 +46,8 @@ func TestKeepListingWithAnUnreadableRow(t *testing.T) {
 					if len(o.Rows) != 1 {
 						t.Errorf("the row beside it is lost: %v (%v)", o.Rows, o.Err)
 					}
-					// The matcher goes on with the rows it can read, unless an add
-					// relies on that page: the odd row may be the wanted torrent.
-					paged := l.kind == config.DebridRealDebrid || l.kind == config.DebridOffcloud
-					if inv := readInventories(s, ctx)[0]; (inv.Err != nil) != paged || len(inv.Items[testHash]) != 1 {
+					// The matcher goes on with the rows it can read.
+					if inv := readInventories(s, ctx)[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 {
 						t.Errorf("the matcher: items %v, err %v", inv.Items, inv.Err)
 					}
 				})

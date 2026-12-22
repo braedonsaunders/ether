@@ -128,14 +128,14 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	if !keepAddressable(e.p, id) || (ad || tb) && !reKeepNumericID.MatchString(id) {
 		return KeepLookup{Kind: kind, Err: errKeepLookupID}
 	}
-	out, at := KeepLookup{}, time.Time{}
+	k, out, at := e.keepKnown(), KeepLookup{}, time.Time{}
 	current := func() bool { return s.entryByID(e.config().ID) == e }
 	if err := s.readForKeep(ctx, e, current, func(ctx context.Context) error {
 		ctx, whole := withKeepWhole(ctx)
 		at = s.now()
 		out = keepLookup(ctx, e.p, kind, id)
 		if _, oc := e.p.(*offcloud); oc && errors.Is(out.Err, errKeepUnnamed) {
-			if hash, err := s.keepNamed(ctx, e, id); err != nil {
+			if hash, err := s.keepNamed(ctx, e, k, id); err != nil {
 				out = KeepLookup{Err: err}
 			} else {
 				out.Answer, out.Hash, out.Err = KeepPresent, hash, nil
@@ -150,9 +150,9 @@ func (s *Service) lookupKeepItem(ctx context.Context, e *entry, kind ItemKind, i
 	}
 	switch out.Kind, out.At = kind, at; out.Answer {
 	case KeepPresent:
-		e.keepKnown().learn(ObservedItem{kind, id, out.Hash, out.State}, at)
+		k.learn(ObservedItem{kind, id, out.Hash, out.State}, at)
 	case KeepGone:
-		e.keepKnown().forget(kind, id, at)
+		k.forget(kind, id, at)
 	}
 	return out
 }
@@ -272,11 +272,10 @@ func (k *keepKnown) named(id string, now time.Time) (hash string, ok bool) {
 
 // keepNamed is the hash of an Offcloud item: only the history names it. The
 // caller holds the account's slot.
-func (s *Service) keepNamed(ctx context.Context, e *entry, id string) (string, error) {
-	k := e.keepKnown()
+func (s *Service) keepNamed(ctx context.Context, e *entry, k *keepKnown, id string) (string, error) {
 	hash, ok := k.named(id, s.now())
 	if !ok {
-		err := s.readKeepPage(ctx, e)
+		err := s.readKeepPage(ctx, e, k)
 		if hash, ok = k.named(id, s.now()); !ok {
 			if err == nil || errors.Is(err, ErrListIncomplete) {
 				err = errKeepLookupAnswer

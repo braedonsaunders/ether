@@ -14,9 +14,9 @@ import (
 	"github.com/braedonsaunders/ether/internal/store"
 )
 
-// How far a reading got is what its pages were, not what came of them. A list
-// of the provider's own form serves at once, whatever row of it cannot be
-// read. One that never has that form shows nothing, however often it is read.
+// What a list serves is a matter of its form. One of the provider's own form
+// serves at once, whatever row of it cannot be read, as long as one can. One
+// that never has that form shows nothing, however often it is read.
 func TestKeepReadingGrade(t *testing.T) {
 	body := func(list string, count int) func(string, http.ResponseWriter) {
 		return func(kind string, w http.ResponseWriter) {
@@ -34,7 +34,9 @@ func TestKeepReadingGrade(t *testing.T) {
 		{"guard: an account with nothing", nil, nil, false, true},
 		{"null for the list", body("null", 0), nil, false, false},
 		{"rows counted and none there", body("[]", 40), nil, true, false},
-		{"an id twice", nil, []findRow{{"88", testHash, "finished"}, {"88", testHash, "finished"}}, true, false},
+		{"an id twice", nil, []findRow{{"88", testHash, "finished"}, {"88", testHash, "finished"}}, false, false},
+		{"one row it cannot read", nil, []findRow{{"5", "", "finished"}, {"88", testHash, "finished"}}, false, true},
+		{"no row it can read", nil, []findRow{{"5", "", "finished"}, {"6", "", "finished"}}, false, false},
 	} {
 		for _, kind := range obsListingKinds {
 			if tc.rd && kind != config.DebridRealDebrid {
@@ -76,8 +78,9 @@ func (w waits) Done() <-chan struct{} {
 	return w.Context.Done()
 }
 
-// A caller gets a reading it can use or the reason why there is none, and never
-// neither.
+// A caller gets what it can use or the reason why there is nothing, and never
+// neither. A reading that failed is the answer of all who come before the next.
+// It stops no account whose newest page is known.
 func TestKeepReadingHasOneAnswer(t *testing.T) {
 	for _, kind := range obsListingKinds {
 		t.Run(kind+"/a second reading fails", func(t *testing.T) {
@@ -85,14 +88,15 @@ func TestKeepReadingHasOneAnswer(t *testing.T) {
 			readInventories(s, t.Context())
 			s.active()[0].keepKnown().missed(keepHash(5))
 			a.with(func() { a.broken = refusePage(1) })
-			if inv := readInventories(s, t.Context())[0]; inv.Err == nil {
-				t.Error("the reading this caller was to wait for failed, and nobody says so")
-			}
-			a.with(func() { a.broken = nil })
 			a.readings()
-			s.active()[0].keepKnown().next = a.clock.now().Add(time.Minute)
-			if inv := readInventories(s, t.Context())[0]; inv.Err != nil || len(inv.Items[testHash]) != 1 || a.readings() != 0 {
-				t.Errorf("the next caller: %+v", inv)
+			serves := kind == config.DebridRealDebrid || kind == config.DebridOffcloud
+			for i, after := range []time.Duration{0, 0, keepPauseMin} {
+				a.clock.add(after)
+				inv := readInventories(s, t.Context())[0]
+				if (inv.Err == nil) != (serves || i == 2) || len(inv.Items[testHash]) != 1 || (a.readings() == 0) != (i == 1) {
+					t.Errorf("caller %d: %+v", i, inv)
+				}
+				a.with(func() { a.broken = nil })
 			}
 		})
 		t.Run(kind+"/it is too old when its turn comes", func(t *testing.T) {

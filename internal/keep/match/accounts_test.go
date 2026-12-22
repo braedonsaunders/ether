@@ -282,11 +282,12 @@ func TestBoundCopyNeedsNoReading(t *testing.T) {
 }
 
 // Each title asks for an item itself before it is bound to it, a finished one
-// too, however lately another title of the same pass read its files.
+// too, however lately another title of the same pass read its files or another
+// job of the same title was bound to it.
 func TestItemIsConfirmedForEachTitle(t *testing.T) {
 	for _, kind := range measuredKinds {
-		for _, gone := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/gone since %t", kind, gone), func(t *testing.T) {
+		for _, tc := range []struct{ gone, picked bool }{{false, false}, {true, false}, {false, true}, {true, true}} {
+			t.Run(fmt.Sprintf("%s/gone since %t, picked then %t", kind, tc.gone, tc.picked), func(t *testing.T) {
 				s, j := execution(t)
 				s.Search = func(context.Context, *core.Title, string) ([]core.Release, error) { return rankedRows(1), nil }
 				a := &shelf{kind: kind, items: []*shelfItem{{id: "77", hash: rankedHash(0), file: member}}}
@@ -298,9 +299,10 @@ func TestItemIsConfirmedForEachTitle(t *testing.T) {
 					t.Fatal(r.Verdict, r.Err)
 				}
 				r.Release()
-				a.items[0].gone = gone
-				j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode() // no cached decision
-				if r = step.Run(leading(t, s), j); (r.Verdict == runner.Matched) == gone || r.Err != nil {
+				if a.items[0].gone = tc.gone; tc.picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+				}
+				if r = step.Run(leading(t, s), j); (r.Verdict == runner.Matched) == tc.gone || r.Err != nil {
 					t.Errorf("%v: %v", r.Verdict, r.Err)
 				}
 				if r.Release != nil {

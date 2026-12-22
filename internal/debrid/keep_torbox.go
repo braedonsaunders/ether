@@ -18,29 +18,32 @@ import (
 // The pages stop where the earlier cut of the rows at the bound stopped them
 // (17 pages, 16,200 rows), so no account costs more list requests than it
 // did; the caller applies the bound to distinct ids after resolving repeats.
-func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], reach keepReach, err error) {
+// first is how many of the rows were on the newest page, -1 when its answer was
+// not a whole list, and ended that the pages came to an end.
+func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorrent], first int, ended bool, err error) {
 	const size, overlap = 1000, 50
 	const pages = rdListMaxRows/(size-overlap) + 1
 	q := url.Values{"bypass_cache": {"true"}, "files": {"false"}, "limit": {strconv.Itoa(size)}}
 	for range 3 {
-		rows = nil
+		rows, first = nil, -1
 		var unread error // a row it could not read, on any page
 		for offset, page := 0, 0; ; offset, page = offset+size-overlap, page+1 {
 			if page == pages {
-				reach.ended = true
-				return rows, reach, ErrListIncomplete
+				return rows, first, true, ErrListIncomplete
 			}
 			q.Set("offset", strconv.Itoa(offset))
 			ctx, whole := withKeepWhole(ctx)
 			data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/torrents/mylist", query: q, strict: true})
 			if err != nil {
-				return rows, reach, err
+				return rows, first, false, err
 			}
 			read, err := keepListedRows(data, func(t *keepTBTorrent) bool { return t.Hash != "" })
 			if read == nil || len(read) > size {
-				return rows, reach, ErrListIncomplete
+				return rows, first, false, ErrListIncomplete
 			}
-			reach.newest = reach.newest || offset == 0 && whole.complete()
+			if offset == 0 && whole.complete() {
+				first = len(read)
+			}
 			unread = cmp.Or(unread, err)
 			if offset != 0 {
 				if len(read) < overlap || !sameKeepPage(rows[offset:], read[:overlap]) {
@@ -50,12 +53,11 @@ func (p *torBox) keepTorrents(ctx context.Context) (rows []keepListed[keepTBTorr
 			}
 			rows = append(rows, read...)
 			if len(rows) < offset+size {
-				reach.ended = true
-				return rows, reach, unread
+				return rows, first, true, unread
 			}
 		}
 	}
-	return rows, reach, errKeepListChanged
+	return rows, first, false, errKeepListChanged
 }
 
 func sameKeepPage(a, b []keepListed[keepTBTorrent]) bool {

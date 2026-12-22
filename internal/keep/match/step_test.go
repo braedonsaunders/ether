@@ -147,7 +147,7 @@ func TestOverlap(t *testing.T) {
 	c := cluster.NewSolo(cluster.Local{Roles: config.NodeRoles{config.RoleServer}, Identity: cluster.Identity{NodeID: "node"}}, nil)
 	runner.Runner{Store: s.Store, Cluster: c, Enabled: func() bool { return true }, NewPass: s.LeaderPass}.Run(ctx)
 	ctx = t.Context()
-	if searches != 1 || lists != 1 || reads != 2 {
+	if searches != 2 || lists != 1 || reads != 2 { // a match is decided for each job, from files read once
 		t.Fatal(searches, lists, reads)
 	}
 	var hold int64
@@ -328,10 +328,7 @@ func TestVaultEvictionAndRecovery(t *testing.T) {
 	if _, err := s.Vault.Get(ctx, key); !errors.Is(err, vault.ErrNotFound) {
 		t.Fatalf("unbound hold retained %v", err)
 	}
-	if retry := step.Run(ctx, j); retry.Verdict != runner.Retry {
-		t.Fatal("published an evicted descriptor")
-	}
-	recovered := s.NewPass().Run(ctx, j)
+	recovered := step.Run(ctx, j) // the same pass writes it again
 	if recovered.Verdict != runner.Matched {
 		t.Fatal(recovered)
 	}

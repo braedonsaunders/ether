@@ -126,6 +126,7 @@ var keepPreSendSentinels = []struct {
 	{"errKeepOtherOp", errKeepOtherOp, KeepPreSendAbort},
 	{"errKeepPaced", errKeepPaced, KeepPreSendAbort},
 	{"errKeepPlayWaiting", errKeepPlayWaiting, KeepPreSendAbort},
+	{"errKeepReadSlow", errKeepReadSlow, KeepPreSendAbort},
 	{"errKeepSecondAdd", errKeepSecondAdd, KeepPreSendAbort},
 	{"errKeepSelectCap", errKeepSelectCap, KeepPreSendAbort},
 	{"errKeepSelectOwner", errKeepSelectOwner, KeepPreSendAbort},

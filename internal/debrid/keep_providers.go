@@ -29,8 +29,6 @@ type keepDLRow struct {
 	Files           json.RawMessage `json:"files"` // read by keepRows as keepDLFile
 }
 
-func keepCloudNamed(r *keepCloudRow) bool { return r.RequestID != "" && r.OriginalLink != "" }
-
 func keepDLNamed(r *keepDLRow) bool { return r.ID != "" && r.HashString != "" }
 
 // keepDLState is Debrid-Link's state rule. A server in maintenance, or a

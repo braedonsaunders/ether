@@ -42,11 +42,11 @@ func oddService(t *testing.T, s Sources, kind string, rest providerTransport, an
 // The search Play makes before an add takes the first row it can use and
 // skips the others. Keep has read the account by its own rule before that: an
 // item of the wanted hash in a state it cannot judge is asked for by its id, and
-// is used or holds the title back. A row whose hash
-// or id it cannot read leaves the listing incomplete, which proves nothing. On
-// Real-Debrid and Offcloud, where the add asks that listing, and on AllDebrid,
-// whose upload reads it, no add leaves. TorBox adds nothing it already has, so
-// one such row does not stop every add there.
+// is used or holds the title back. A listing none of whose rows it can read shows
+// nothing: on Real-Debrid and Offcloud, where the add asks that listing, and on
+// AllDebrid, whose upload reads it, no add leaves. On the first two an item whose
+// id alone cannot be read holds its title back too. TorBox adds nothing it
+// already has, so no such row stops an add there.
 func TestOddRowSendsNoAdd(t *testing.T) {
 	hash := rankedHash(0)
 	magnet := "magnet:?xt=urn:btih:" + hash
@@ -70,6 +70,7 @@ func TestOddRowSendsNoAdd(t *testing.T) {
 		{config.DebridOffcloud, "a magnet without a hash", `{"requestId":"77","originalLink":"magnet:?dn=x","status":"downloaded"}`},
 		{config.DebridOffcloud, "no link", `{"requestId":"77","status":"downloaded"}`},
 		{config.DebridRealDebrid, "a state of another type", `{"id":"77","hash":"` + hash + `","status":7}`},
+		{config.DebridRealDebrid, "an id of another type", `{"id":7,"hash":"` + hash + `","status":"downloaded"}`},
 		{config.DebridRealDebrid, "a hash of another type", `{"id":"77","hash":7,"status":"downloaded"}`},
 		{config.DebridAllDebrid, "a state of another type", `{"id":77,"hash":"` + hash + `","statusCode":"new"}`},
 		{config.DebridAllDebrid, "a hash of another type", `{"id":77,"hash":7,"statusCode":4}`},

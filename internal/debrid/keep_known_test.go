@@ -128,7 +128,7 @@ func TestKeepReadingKeepsWhatIsNewer(t *testing.T) {
 	k.learn(item("1", 1), began.Add(-time.Second))
 	k.learn(item("2", 2), began.Add(-time.Second))
 	k.learn(item("3", 3), began.Add(time.Second))
-	k.took(Observation{At: began, Coverage: CoverageComplete, Rows: []ObservedItem{item("2", 2)}}, began, began)
+	k.took(nil, Observation{At: began, Coverage: CoverageComplete, reach: keepReach{newest: true}, Rows: []ObservedItem{item("2", 2)}}, began, began)
 	for hash, want := range map[int]string{1: "", 2: "2", 3: "3"} {
 		if found, err := k.find(&realDebrid{}, keepHash(hash), ""); found.id != want || err != nil {
 			t.Errorf("hash %d: %q, want %q: %v", hash, found.id, want, err)
@@ -136,8 +136,8 @@ func TestKeepReadingKeepsWhatIsNewer(t *testing.T) {
 	}
 }
 
-// One read of the newest page serves the adds of five minutes. A page that was
-// not read, or has a row that may be any torrent, serves none.
+// One read of the newest page serves the adds of five minutes. The rows of it
+// that cannot be read stop none, unless no other one is there.
 func TestKeepAddsShareThePage(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -148,7 +148,9 @@ func TestKeepAddsShareThePage(t *testing.T) {
 	}{
 		{"within its time", nil, keepPageLife - time.Minute, 1, true},
 		{"after its time", nil, keepPageLife, 2, true},
-		{"a row without a hash", []findRow{{"5", "", "finished"}}, time.Minute, 1, false},
+		{"a row without a hash", []findRow{{"5", "", "finished"}, {"6", keepHash(6), "finished"}}, time.Minute, 1, true},
+		{"no row with a hash", []findRow{{"5", "", "finished"}}, keepPauseMin - time.Second, 1, false},
+		{"an id twice", []findRow{{"6", keepHash(6), "finished"}, {"6", keepHash(6), "finished"}}, keepPauseMin, 2, false},
 	} {
 		for _, kind := range []string{config.DebridRealDebrid, config.DebridOffcloud} {
 			t.Run(kind+"/"+tc.name, func(t *testing.T) {
@@ -204,7 +206,7 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 				t.Fatal(r, err)
 			}
 			a.hash.Store(testHash)
-			s.active()[0].api.known.page.at = time.Time{}
+			s.active()[0].keepKnown().page.at = time.Time{}
 			a.adds.Store(0)
 		}, true},
 		{"the minute's adds", []string{config.DebridAllDebrid, config.DebridTorBox, config.DebridOffcloud}, func(_ *testing.T, _ *Service, e *entry, a *findAccount) {
@@ -226,7 +228,7 @@ func TestKeepAddAsksWhatStopsItFirst(t *testing.T) {
 					a.set()
 					if known {
 						a.set(findRow{"88", testHash, "finished"})
-						e.api.known.learn(ObservedItem{ObservedTorrent, "88", testHash, ObservedFinished}, a.clock.now())
+						e.keepKnown().learn(ObservedItem{ObservedTorrent, "88", testHash, ObservedFinished}, a.clock.now())
 					}
 					began := a.asked
 					req := KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}

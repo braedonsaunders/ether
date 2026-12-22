@@ -329,7 +329,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 			return p.execute(stepCtx, j, t, d, now)
 		}
 		// Cache decisions, never raw search responses, account links or payloads.
-		if d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped && !d.uncached {
+		// A torrent is confirmed for each job: its item may be gone by the next.
+		held := len(d.routes) > 0 && d.hold.Protocol == core.ProtocolTorrent
+		if !held && d.candidates == nil && len(p.results) < 512 && d.result.Err == nil && !d.capped && !d.uncached {
 			cost := len(key.profile) + len(key.choice) + len(d.result.ResumeRelease) + len(d.hold.Name) + len(d.hold.ReleaseID)
 			for _, r := range d.routes {
 				for _, path := range r.Selection.Paths {
@@ -436,10 +438,10 @@ func (d decision) publicationCheck(accounts []debrid.KeepInventory) func() error
 	}
 }
 
-// privacyHolds rechecks a torrent decision, cached ones included, against
-// the current vault entry and hash record before it is offered for
-// publication: a dead copy is never bound, and a copy decided as public is
-// redecided once anything marks it private.
+// privacyHolds rechecks a torrent decision against the current vault entry and
+// hash record before it is offered for publication: a dead copy is never
+// bound, and a copy decided as public is redecided once anything marks it
+// private.
 func (p *pass) privacyHolds(ctx context.Context, d decision) bool {
 	entry, err := p.Vault.Entry(ctx, vault.Key(d.hold.VaultKey))
 	if err != nil || entry.Health == vault.HealthDead {

@@ -408,7 +408,7 @@ func (p *torrin) Remove(ctx context.Context, id string) error {
 	}
 	if err == nil || errors.Is(err, ErrGone) {
 		p.list.forget(id)
-		p.api.known.forget(ObservedTorrent, id, p.opts.Now())
+		p.api.keepKnown().forget(ObservedTorrent, id, p.opts.Now())
 	}
 	return err
 }

@@ -491,7 +491,7 @@ func (s *Service) UpdateConfig(cfg config.Debrid) {
 	sort.SliceStable(next, func(i, j int) bool { return next[i].config().Priority < next[j].config().Priority })
 	for _, e := range s.entries {
 		if e.api != nil && !slices.ContainsFunc(next, func(n *entry) bool { return n.api == e.api }) {
-			e.api.known.drop() // nobody asks for that account any more
+			e.api.known.Store(nil) // nobody asks for that account any more
 		}
 	}
 	s.cfg = cfg

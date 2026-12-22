@@ -423,7 +423,7 @@ func (p *offcloud) Remove(ctx context.Context, torrentID string) error {
 	p.recent.forget(torrentID)
 	_, err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/cloud/remove"}, map[string][]string{"requestIds": {torrentID}})
 	if err == nil || errors.Is(err, ErrGone) {
-		p.api.known.forget(ObservedTorrent, torrentID, p.opts.Now())
+		p.api.keepKnown().forget(ObservedTorrent, torrentID, p.opts.Now())
 	}
 	return err
 }

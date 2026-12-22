@@ -539,6 +539,7 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
 	choose := func(files []File) (File, error) { return KeepChoose(files, rel, req.Title) }
+	memory := e.keepKnown()
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
 	t.mu.Lock()
 	vetoed, granted, refused, denied := t.vetoed, t.granted, t.refused, t.denied
@@ -547,9 +548,9 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		err = refused // as the provider answered
 	}
 	rcpt = t.receipt(rcpt, p, err, parent.Err() != nil)
-	e.keepKnown().answered(rcpt, s.now())
+	memory.answered(rcpt, s.now())
 	if KeepHeld(err) {
-		e.keepKnown().missed(hash)
+		memory.missed(hash)
 	}
 	// Settlement does not depend on the caller still waiting.
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(parent), keepSettleTimeout)

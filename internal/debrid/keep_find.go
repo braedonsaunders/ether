@@ -88,17 +88,16 @@ func keepFind(ctx context.Context, p Provider, hash, not string) (keepFound, err
 		s.found.id = held.live
 		return s.result(err)
 	case *torBox:
-		rows, _, err := p.keepTorrents(ctx)
+		rows, _, _, err := p.keepTorrents(ctx)
 		for _, r := range rows {
 			s.row(keepTBID(r.Row.ID), r.Row.Hash, r.State)
 		}
 		return s.result(err)
 	case *offcloud:
-		data, err := p.do(ctx, apiRequest{method: http.MethodGet, path: "/cloud/history", strict: true}, nil)
-		if err != nil {
+		rows, err := p.keepHistory(ctx, apiRequest{method: http.MethodGet, strict: true})
+		if rows == nil {
 			return keepFound{}, err
 		}
-		rows, err := keepListedRows(data, func(r *keepCloudRow) bool { return r.OriginalLink != "" })
 		for _, r := range rows {
 			if link, skip := keepCloudHash(r.Row.OriginalLink); !skip {
 				s.row(r.Row.RequestID, link, r.State)

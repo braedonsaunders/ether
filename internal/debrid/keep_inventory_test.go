@@ -50,7 +50,7 @@ func TestKeepReadOnly(t *testing.T) {
 		t.Fatal(files, err)
 	}
 	user = ""
-	e.keepKnown().drop()
+	e.api.known.Store(nil)
 	unknown := readInventories(svc, ctx)[0]
 	if unknown.Err == nil || unknown.Fingerprint != "" || len(unknown.Items) != 0 {
 		t.Fatal("anonymous snapshot")
