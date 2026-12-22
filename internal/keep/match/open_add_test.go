@@ -12,6 +12,7 @@ import (
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/config"
+	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
 
@@ -25,8 +26,9 @@ type openAccount struct {
 	state  string   // of item 77: moving, waiting (Real-Debrid) or finished
 	// lost: the first add gets no answer. unnamed: whole answers about item 77
 	// do not name it; noFiles: they name it, with null where its files belong.
-	lost, unnamed, noFiles bool
-	hidden                 bool // the account does not list item 77
+	// noHash: they name it without the hash of its torrent.
+	lost, unnamed, noFiles, noHash bool
+	hidden                         bool // the account does not list item 77
 	// From the first add on: odd, it lists a row nobody can read, and one more;
 	// part, its whole list always comes in part.
 	odd, part bool
@@ -102,6 +104,9 @@ func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 		b, _ := io.ReadAll(r.Body)
 		r.Body = io.NopCloser(strings.NewReader(string(b)))
 	}
+	if p := r.URL.Path; r.Method == http.MethodDelete || p == "/v4/magnet/delete" || p == "/cloud/remove" || strings.HasPrefix(p, "/torrents/control") || strings.HasPrefix(p, "/queued/control") {
+		a.removed = append(a.removed, r.Method+" "+p)
+	}
 	code, h := 200, http.Header{}
 	body, err := a.answer(r, &code, h)
 	if a.refused != 0 && err == nil {
@@ -150,6 +155,9 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 		n, state := a.item(id)
 		if n < 0 || n == 0 && a.unnamed {
 			return none
+		}
+		if n == 0 && a.noHash {
+			return strings.Replace(fmt.Sprintf(format, a.row(n, state)), `"hash":"`+a.hashes[n]+`"`, `"hash":null`, 1)
 		}
 		if n == 0 && a.noFiles && state == "finished" {
 			return fmt.Sprintf(null, a.row(n, state))
@@ -371,6 +379,7 @@ func TestEveryOpenAddEnds(t *testing.T) {
 		{name: "finished, null for its files, named later", account: openAccount{state: "finished", noFiles: true}, after: 2 * time.Hour,
 			at: func(a *openAccount) { a.noFiles = false }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
 		{name: "finished, null for its files", account: openAccount{state: "finished", noFiles: true}, open: day, over: 32 * time.Hour},
+		{name: "finished, its hash never given", account: openAccount{state: "finished", noHash: true}, open: day, over: 32 * time.Hour},
 		// The item may be there, in what cannot be read: ending the add can cause
 		// one duplicate, never a second one, since its release is not sent again.
 		{name: "no answer, a list with an odd row", account: openAccount{state: "moving", lost: true, hidden: true, odd: true}, open: day, over: 32 * time.Hour,
@@ -388,6 +397,9 @@ func TestEveryOpenAddEnds(t *testing.T) {
 		for _, kind := range openKinds {
 			if tc.account.state == "waiting" && kind != config.DebridRealDebrid {
 				continue // no other provider waits for a selection
+			}
+			if tc.account.noHash && kind == config.DebridOffcloud {
+				continue // its answers about an item never give one
 			}
 			for _, picked := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/picked %v", tc.name, kind, picked), func(t *testing.T) {
@@ -443,6 +455,18 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The account of these tests notes what it is asked to remove.
+func TestOpenAccountNotesRemovals(t *testing.T) {
+	for _, kind := range openKinds {
+		a := &openAccount{kind: kind, state: "finished", hashes: []string{rankedHash(0)}}
+		p, err := debrid.NewProvider(config.DebridProvider{ID: "one", Kind: kind, Enabled: true, APIKey: "test-key-123"}, debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: a}})
+		check(t, err)
+		if _ = p.Remove(t.Context(), "77"); len(a.removed) != 1 {
+			t.Errorf("%s: %v", kind, a.removed)
 		}
 	}
 }

@@ -80,7 +80,16 @@ func (s *Service) readKeepPage(ctx context.Context, e *entry, k *keepKnown) erro
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if err != nil && keepHeldBack(caller, whole, err) || !k.showed(rows, err, now, s.now()) || err != nil {
+	if err != nil && keepHeldBack(caller, whole, err) {
+		return err
+	}
+	if !k.showed(rows, err, now, s.now()) { // the caller has what came of the later one
+		if s.now().Before(k.page.at.Add(keepPageLife)) {
+			return k.page.err
+		}
+		return cmp.Or(k.page.err, ErrListIncomplete)
+	}
+	if err != nil {
 		return err
 	}
 	for _, r := range rows {

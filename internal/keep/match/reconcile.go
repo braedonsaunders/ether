@@ -460,7 +460,9 @@ func own(d keep.Dispatch, o debrid.Observation) bool {
 // its claim names it, keep.Dispatch.Owns) comes first: finished, on its way,
 // failed. Another add's item says something only when it is finished or in
 // transfer, and more than an own failed one; one that waits for its
-// selection, or failed, is as if it were not there. A row of a state Ether
+// selection, or failed, is as if it were not there. So is an own failed one
+// in a reading that is not whole: such a one can show that an item is there,
+// and not that it has come to an end. A row of a state Ether
 // does not know blocks its hash. No row: a miss only after a clean walk of
 // the full listing. The row of the recorded item or entry answered by id
 // (skipKind, skipID), if any, does not count.
@@ -480,6 +482,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		slices.ContainsFunc(o.Rows, func(r debrid.ObservedItem) bool { return r.Kind == debrid.ObservedQueue && r.ID == entry }) {
 		entry = ""
 	}
+	whole := o.Coverage == debrid.CoverageComplete && o.Err == nil
 	best, rank := found{}, 0
 	for _, r := range o.Rows {
 		if !sameHash(r.Hash, d) || skipID != "" && r.Kind == skipKind && r.ID == skipID {
@@ -495,7 +498,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		f.stranger = !d.Owns(claim, f.id, f.queue)
 		var n int
 		switch {
-		case f.stranger && (f.item == keep.ItemFailed || f.item == keep.ItemSelect):
+		case f.stranger && (f.item == keep.ItemFailed || f.item == keep.ItemSelect), f.item == keep.ItemFailed && !whole:
 			continue
 		case f.item == keep.ItemFailed:
 			n = 6
@@ -514,7 +517,6 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 		}
 	}
 	best.at = o.At
-	whole := o.Coverage == debrid.CoverageComplete && o.Err == nil
 	if best.verdict == present {
 		return best
 	}

@@ -237,8 +237,9 @@ func TestKeepTargetEmptyAnswers(t *testing.T) {
 		{"real-debrid prefix stop", config.DebridRealDebrid, prefix(200, "5000"), partial, true},
 		{"real-debrid 206 page, then the prefix stop", config.DebridRealDebrid, prefix(206, "5000"), partial, true},
 		// The first page passes the byte cap and the smaller page then
-		// holds the whole account (100 of 100): still partial.
-		{"real-debrid page past the cap, then all 100 rows", config.DebridRealDebrid, prefix(200, "100"), partial, false},
+		// holds the whole account (100 of 100), or comes in part.
+		{"real-debrid page past the cap, then all 100 rows", config.DebridRealDebrid, prefix(200, "100"), complete, false},
+		{"real-debrid page past the cap, then 206 with all 100 rows", config.DebridRealDebrid, prefix(206, "100"), partial, false},
 		{"torbox empty queue 204", config.DebridTorBox, func(r *http.Request) (int, string, http.Header) {
 			if r.URL.Path == tbQueuePath {
 				return 204, "", nil

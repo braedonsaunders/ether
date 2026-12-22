@@ -226,8 +226,9 @@ func (k *keepKnown) took(p Provider, o Observation, began, now time.Time) *keepS
 }
 
 // beyond is what the last reading knew after the end of a new one, of the kinds
-// whose list goes on after Ether's own limit. read is what the new one shows.
-// The caller holds the lock.
+// whose list goes on after Ether's own limit: as many rows as one reading may
+// have, the newest of them. read is what the new one shows. The caller holds the
+// lock.
 func (k *keepKnown) beyond(limit map[ItemKind]bool, read map[keepRowKey]bool) (rows []ObservedItem) {
 	if k.last == nil {
 		return nil
@@ -240,7 +241,9 @@ func (k *keepKnown) beyond(limit map[ItemKind]bool, read map[keepRowKey]bool) (r
 	}
 	for i, r := range k.last.known {
 		if limit[r.Kind] && i >= end[r.Kind] {
-			rows = append(rows, r)
+			if rows = append(rows, r); len(rows) == rdListMaxRows {
+				break
+			}
 		}
 	}
 	return rows

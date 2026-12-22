@@ -1,11 +1,14 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -373,6 +376,13 @@ func TestKeepReadsLargeRows(t *testing.T) {
 			}
 			return err
 		}, whole},
+		{"the reading for open adds", func() error { // which may say that an item is not there
+			o := s.ObserveKeepAccount(t.Context(), "account", func(context.Context) (time.Time, error) { return s.now(), nil })
+			if len(o.Rows) != 6000 || o.Coverage != CoverageComplete || !o.CanProveAbsence() {
+				t.Errorf("%d rows, coverage %v", len(o.Rows), o.Coverage)
+			}
+			return o.Err
+		}, whole},
 		{"Play's whole list", func() error {
 			if _, err := p.listAll(t.Context()); !errors.Is(err, errRDListBudget) {
 				t.Error(err)
@@ -393,6 +403,52 @@ func TestKeepReadsLargeRows(t *testing.T) {
 		}
 		if !slices.Equal(a.pages, step.want) {
 			t.Errorf("%s asked for %v, want %v", step.name, a.pages, step.want)
+		}
+	}
+}
+
+// Whichever page is too large, Keep goes on from there in smaller ones. Rows at
+// the end of a list larger than those before are read too.
+func TestKeepReadsALargeLaterPage(t *testing.T) {
+	var pages []string
+	a, s, on := failing(t, config.DebridRealDebrid, many(9500), func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		q := r.URL.Query()
+		pages = append(pages, q.Get("limit")+"@"+cmp.Or(q.Get("offset"), "0"))
+		return relist(a, w, r, func(body string) string {
+			if q.Get("offset") == "" {
+				return body
+			}
+			return strings.ReplaceAll(body, `"status"`, `"filename":"`+strings.Repeat("x", 1000)+`","status"`)
+		})
+	})
+	on.Store(true)
+	o := s.ObserveKeepAccount(t.Context(), "account", func(context.Context) (time.Time, error) { return a.clock.now(), nil })
+	if want := []string{"5000@0", "5000@4999", "2500@4999", "2500@7498", "1@0"}; o.Err != nil || len(o.Rows) != 9500 || !slices.Equal(pages, want) {
+		t.Errorf("%d rows, %v; asked for %v, want %v", len(o.Rows), o.Err, pages, want)
+	}
+}
+
+// A list whose newest row was not read again at the end is not known to be one
+// list, so Ether's own limit there is no end of it. Play still takes it as the
+// newest part.
+func TestKeepListNeedsItsLastCheck(t *testing.T) {
+	size := int64(0)
+	a, s, on := failing(t, config.DebridRealDebrid, many(6000), func(a *listedAccount, w http.ResponseWriter, r *http.Request) bool {
+		return relist(a, w, r, func(body string) string { size += int64(len(body)); return body })
+	})
+	on.Store(true)
+	p := s.active()[0].p.(*realDebrid)
+	ctx := core.WithKeptBackground(t.Context())
+	if rows, _, err := p.listPages(ctx, true, rdKeepBounds, p.keepListRows); err != nil || len(rows) != 6000 {
+		t.Fatal(len(rows), err)
+	}
+	budget := size - 90 // all but the last answer, of one row
+	for _, bounds := range []rdListBounds{rdKeepBounds, rdPlayBounds} {
+		a.with(func() { a.page = 0 })
+		bounds.bytes = budget
+		rows, _, err := p.listPages(ctx, true, bounds, p.keepListRows)
+		if err == nil || IsListBudgetStop(err) == bounds.on || len(rows) != 6000 {
+			t.Errorf("goes on %t: %d rows, %v", bounds.on, len(rows), err)
 		}
 	}
 }

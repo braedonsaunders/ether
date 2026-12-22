@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -127,7 +126,7 @@ func (p *debridLink) keepTorrent(ctx context.Context, id string) (*keepListed[ke
 	}
 	switch {
 	case err != nil || twice:
-		return nil, errors.New("debrid-link: unexpected torrent list")
+		return nil, fmt.Errorf("debrid-link: unexpected torrent list: %w", errKeepLookupAnswer)
 	case found == nil:
 		return nil, fmt.Errorf("debrid-link: torrent %s not listed: %w", id, ErrGone)
 	}

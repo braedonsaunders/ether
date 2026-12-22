@@ -52,7 +52,9 @@ func TestKeepBrokenReadingShowsNothing(t *testing.T) {
 		a.rows = append([]findRow{{strconv.Itoa(id), fmt.Sprintf("%040x", id), "finished"}}, a.rows...)
 	}
 	later := func(do func(*listedAccount, http.ResponseWriter) bool) func(*listedAccount, int, http.ResponseWriter) bool {
-		return func(a *listedAccount, page int, w http.ResponseWriter) bool { return (page == 2 || a.kind == tb && page%2 == 0) && do(a, w) }
+		return func(a *listedAccount, page int, w http.ResponseWriter) bool {
+			return (page == 2 || a.kind == tb && page%2 == 0) && do(a, w)
+		}
 	}
 	status := func(code int) func(*listedAccount, int, http.ResponseWriter) bool {
 		return later(func(_ *listedAccount, w http.ResponseWriter) bool { w.WriteHeader(code); return code >= 400 })
@@ -233,6 +235,34 @@ func TestKeepLimitKeepsWhatLiesBeyond(t *testing.T) {
 				a.clock.add(keepReadingLife)
 			}
 		})
+	}
+}
+
+// What is kept beyond Ether's own limit is bounded: as many rows as one reading
+// may have, the newest of them.
+func TestKeepBeyondTheLimitIsBounded(t *testing.T) {
+	k, now := &keepKnown{}, time.UnixMilli(1_900_000_000_000)
+	const page = 1000
+	n := 0 // rows added so far; the newest is listed first
+	for range 3 * rdListMaxRows / (page - 1) {
+		n += page - 1
+		o := Observation{At: now, AccountFP: "account"}
+		for i := range page {
+			o.Rows = append(o.Rows, ObservedItem{ObservedTorrent, strconv.Itoa(n - i + 1), fmt.Sprintf("%040x", n-i+1), ObservedFinished})
+		}
+		o.reach.ended = true
+		o.reach.limits(ObservedTorrent)
+		k.took(&debridLink{}, o, now, now)
+		now = now.Add(keepReadingLife)
+	}
+	known := k.last.known
+	if len(known) != page+rdListMaxRows {
+		t.Fatalf("%d rows are known, want %d", len(known), page+rdListMaxRows)
+	}
+	for i, r := range known {
+		if want := strconv.Itoa(n - i + 1); r.ID != want {
+			t.Fatalf("row %d is %s, want %s", i, r.ID, want)
+		}
 	}
 }
 
@@ -1028,11 +1058,14 @@ func TestKeepAnswerOfAnotherEntry(t *testing.T) {
 }
 
 // Of two reads of the newest page the one that began later counts, good or bad,
-// whichever is over first. The other changes nothing.
+// whichever is over first. The other changes nothing, and who asked for it is
+// told what came of the later one, or that the page is not read when an item
+// turned out gone since.
 func TestKeepOlderPageIsNotKept(t *testing.T) {
 	for _, older := range []bool{true, false} {
-		for _, newer := range []bool{true, false} {
-			t.Run(fmt.Sprintf("the older one is good %t, the newer one %t", older, newer), func(t *testing.T) {
+		for _, since := range []string{"good", "bad", "an item gone"} {
+			newer := since == "good"
+			t.Run(fmt.Sprintf("the older one is good %t, since then %s", older, since), func(t *testing.T) {
 				a, s := newListed(t, config.DebridRealDebrid, many(50)...)
 				readInventories(s, t.Context())
 				e := s.active()[0]
@@ -1059,11 +1092,8 @@ func TestKeepOlderPageIsNotKept(t *testing.T) {
 						}
 					})
 				}
-				done := make(chan struct{})
-				go func() {
-					defer close(done)
-					_ = s.readKeepPage(t.Context(), e, k)
-				}()
+				done := make(chan error, 1)
+				go func() { done <- s.readKeepPage(t.Context(), e, k) }()
 				<-started
 				a.clock.add(time.Minute)
 				want, failed := a.clock.now(), 0
@@ -1071,12 +1101,18 @@ func TestKeepOlderPageIsNotKept(t *testing.T) {
 					want, failed = before, 1
 				}
 				answers(newer, "501")
-				if err := s.readKeepPage(t.Context(), e, k); (err == nil) != newer {
-					t.Fatal(err)
+				var told error
+				if since == "an item gone" {
+					k.gone("30", a.clock.now())
+					want, failed, told = time.Time{}, 0, ErrListIncomplete
+				} else if told = s.readKeepPage(t.Context(), e, k); (told == nil) != newer {
+					t.Fatal(told)
 				}
 				answers(older, "502")
 				close(release)
-				<-done
+				if err := <-done; !errors.Is(err, told) || told == nil && err != nil {
+					t.Errorf("told %v, want %v", err, told)
+				}
 				_, noted := k.changes[keepRowKey{ObservedTorrent, "502"}]
 				if !k.page.at.Equal(want) || k.page.failed != failed || noted {
 					t.Errorf("the page of %v, want %v, %d failures, a row of the older one is known %t", k.page.at, want, k.page.failed, noted)

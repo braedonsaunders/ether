@@ -195,6 +195,8 @@ func TestReduceTable(t *testing.T) {
 		// A whole answer that does not name the item: the reading decides.
 		{"id: not named, no reading", recordedItem, lookupErr(notNamed), wait(time.Time{})},
 		{"id: not named, a complete reading without the hash: closes", recordedItem, with(lookupErr(notNamed), complete()), miss(rcAt)},
+		{"id: not named, a complete reading shows it failed", recordedItem, with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedFailed))), look(keep.ItemFailed, "I1", "", rcAt)},
+		{"id: not named, a partial reading shows it failed: not shown", recordedItem, with(lookupErr(notNamed), partial(torrent("I1", debrid.ObservedFailed))), unseen(rcAt)},
 		{"id: not named, a partial reading without the hash: not shown", recordedItem, with(lookupErr(notNamed), partial()), unseen(rcAt)},
 		{"id: not named, the reading shows it in transfer", recordedItem, with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
 		{"id: not named, the reading shows it finished, its files not named either", recordedItem, detail(with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrFilesIncomplete), look(keep.ItemUnlisted, "I1", "", rcAt)},
@@ -232,7 +234,8 @@ func TestReduceTable(t *testing.T) {
 		{"hash: partial, finished, verified", nil, claims(verified(with(Evidence{}, partial(torrent("I1", debrid.ObservedFinished))), "I1"), "I1", ""), look(keep.ItemUsable, "I1", "", rcAt)},
 		{"hash: complete, finished, not verified", nil, claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), "I1", ""), wait(rcAt)},
 		{"hash: complete, finished, its files not listed in full", nil, claims(detail(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrFilesIncomplete), "I1", ""), look(keep.ItemUnlisted, "I1", "", rcAt)},
-		{"hash: partial, failed", nil, claims(with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), "I1", ""), look(keep.ItemFailed, "I1", "", rcAt)},
+		{"hash: complete, failed", nil, claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed))), "I1", ""), look(keep.ItemFailed, "I1", "", rcAt)},
+		{"hash: partial, failed: not shown", nil, claims(with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), "I1", ""), unseen(rcAt)},
 		{"hash: complete, another add's failed: a miss", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed))), miss(rcAt)},
 		{"hash: partial, another add's failed: not shown", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), unseen(rcAt)},
 		{"hash: a budget stop, another add's failed: not shown", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedFailed))), unseen(rcAt)},

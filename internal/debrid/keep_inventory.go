@@ -555,8 +555,8 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		if readErr != nil {
 			return nil, readErr
 		}
-		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
-			return nil, ErrListIncomplete
+		if err := keepFinished(r.Row.Hash, hash, r.State); err != nil {
+			return nil, err
 		}
 		finished = true
 		files, err = keepRDFiles(r.Row.Files, r.Row.Links)
@@ -565,8 +565,8 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		if statusErr != nil {
 			return nil, statusErr
 		}
-		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
-			return nil, ErrListIncomplete
+		if err := keepFinished(r.Row.Hash, hash, r.State); err != nil {
+			return nil, err
 		}
 		finished = true
 		files, err = p.keepMagnetFiles(ctx, id, hash, nil)
@@ -585,8 +585,8 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		if err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(r.Row.Hash, hash) || r.State != ObservedFinished {
-			return nil, ErrListIncomplete
+		if err := keepFinished(r.Row.Hash, hash, r.State); err != nil {
+			return nil, err
 		}
 		finished = true
 		rows, err := keepTBFiles(r.Row.Files)
@@ -605,8 +605,8 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		if err != nil {
 			return nil, err
 		}
-		if !strings.EqualFold(r.Row.HashString, hash) || r.State != ObservedFinished {
-			return nil, ErrListIncomplete
+		if err := keepFinished(r.Row.HashString, hash, r.State); err != nil {
+			return nil, err
 		}
 		if finished = true; r.Row.IsZip {
 			return nil, ErrFilesIncomplete
@@ -624,8 +624,8 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		if readErr != nil {
 			return nil, readErr
 		}
-		if !strings.EqualFold(r.Row.InfoHash, hash) || r.State != ObservedFinished {
-			return nil, ErrListIncomplete
+		if err := keepFinished(r.Row.InfoHash, hash, r.State); err != nil {
+			return nil, err
 		}
 		finished = true
 		files, err = keepTorrinFiles(reply.body)
@@ -633,6 +633,23 @@ func keepFileList(ctx context.Context, p Provider, hash, id string) (files []Fil
 		return nil, ErrUnsupported
 	}
 	return files, err
+}
+
+// keepNames reports that a whole answer about an item names it: it gives the
+// info hash of its torrent. One that does not decides nothing about the item, for
+// the lookup and for the reader of its files alike (errKeepLookupAnswer).
+func keepNames(hash string) bool { return reInfoHash.MatchString(strings.ToLower(hash)) }
+
+// keepFinished reports, as nil, that a whole answer names the item of hash want
+// as finished.
+func keepFinished(hash, want string, state ObservedState) error {
+	switch {
+	case !keepNames(hash):
+		return errKeepLookupAnswer
+	case !strings.EqualFold(hash, want) || state != ObservedFinished:
+		return ErrListIncomplete
+	}
+	return nil
 }
 
 // ErrFilesIncomplete: whole answers about an item that has finished name no

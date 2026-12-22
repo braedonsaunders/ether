@@ -989,7 +989,10 @@ func call(ctx context.Context, hc *http.Client, base string, r apiRequest, auth 
 		data, err := io.ReadAll(io.LimitReader(resp.Body, limit))
 		stated := resp.StatusCode == http.StatusNoContent && r.statesEmpty != nil && r.statesEmpty(resp.Header)
 		if whole != nil {
-			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit, stated)
+			// One over the caller's own bound is no answer of the reading: the
+			// caller asks for less instead, or has an error.
+			over := err == nil && r.maxResponseBytes > 0 && int64(len(data)) > r.maxResponseBytes
+			whole.grade(resp.StatusCode, data, err != nil || int64(len(data)) == limit, stated || over)
 		}
 		return data, err
 	}

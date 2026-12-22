@@ -251,7 +251,7 @@ func keepLookup(ctx context.Context, p Provider, kind ItemKind, id string) KeepL
 	switch hash = strings.ToLower(hash); {
 	case gone && err != nil: // and no row named the item
 		return KeepLookup{Answer: KeepGone}
-	case err == nil && reInfoHash.MatchString(hash):
+	case err == nil && keepNames(hash):
 		return KeepLookup{Answer: KeepPresent, Hash: hash, State: state, Status: word, Progress: progress}
 	}
 	return KeepLookup{Err: cmp.Or(keepGoneProved(err), errKeepLookupAnswer)}

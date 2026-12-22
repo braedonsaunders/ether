@@ -258,8 +258,9 @@ const (
 )
 
 // rdListBounds is what one read of the list may take from the account, and what
-// follows a first page over rdListPageBytes: it is asked for again with fewer
-// rows, and the read ends there unless it goes on in that size.
+// follows a page over rdListPageBytes: the first is asked for again with fewer
+// rows, and the read ends there unless it goes on in that size, as it then does
+// from any page.
 type rdListBounds struct {
 	bytes int64 // of all answers, the one that was too large included
 	again int
@@ -274,6 +275,9 @@ var (
 )
 
 var errRDListBudget = errors.New("real-debrid: torrent list exceeded its read budget")
+
+// errRDHeadUnread: the pages were read, and not whether they are one list.
+var errRDHeadUnread = fmt.Errorf("%w: its newest row was not read again", errListUnsettled)
 
 var errRDListCountMissing = fmt.Errorf("%w: missing X-Total-Count", errListUnsettled)
 
@@ -313,18 +317,22 @@ func (p *realDebrid) listAll(ctx context.Context) ([]rdListItem, error) {
 func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds rdListBounds, read rdListRead) ([]rdListItem, int, error) {
 	remaining := bounds.bytes
 	limit := rdListPage
-	page, total, err := p.listPage(ctx, 0, limit, &remaining, read)
-	if boundedLookup && errors.Is(err, errRDListBudget) {
-		// A page with unusually large rows can exceed the byte limit on
-		// its own. Spend the remaining budget on a smaller first page.
-		limit = bounds.again
-		page, total, err = p.listPage(ctx, 0, limit, &remaining, read)
-		if err == nil && !bounds.on && len(page) == limit && len(page) < total {
-			if !validRDListIDs(page, make(map[string]bool, len(page))) {
-				return nil, total, errListUnsettled
-			}
-			return page, total, errRDListBudget
+	next := func(offset int) ([]rdListItem, int, error) {
+		page, total, err := p.listPage(ctx, offset, limit, &remaining, read)
+		if boundedLookup && errors.Is(err, errRDListBudget) && limit > bounds.again && (offset == 0 || bounds.on) {
+			// A page with unusually large rows can exceed the byte limit on
+			// its own. Spend the remaining budget on a smaller one.
+			limit = bounds.again
+			page, total, err = p.listPage(ctx, offset, limit, &remaining, read)
 		}
+		return page, total, err
+	}
+	page, total, err := next(0)
+	if err == nil && limit == bounds.again && !bounds.on && len(page) == limit && len(page) < total {
+		if !validRDListIDs(page, make(map[string]bool, len(page))) {
+			return nil, total, errListUnsettled
+		}
+		return page, total, errRDListBudget
 	}
 	if errors.Is(err, errRDListCountMissing) && len(page) == limit {
 		// A response can supply clean rows without a count. Confirm an
@@ -354,7 +362,7 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds r
 			return out, total, errRDListBudget
 		}
 		var n int
-		if page, n, err = p.listPage(ctx, len(out)-1, limit, &remaining, read); err != nil {
+		if page, n, err = next(len(out) - 1); err != nil {
 			return out, total, err
 		}
 		if len(page) > 0 && (page[0].unread || out[len(out)-1].unread) {
@@ -371,6 +379,9 @@ func (p *realDebrid) listPages(ctx context.Context, boundedLookup bool, bounds r
 	}
 	if pages > 1 {
 		head, n, err := p.listPage(ctx, 0, 1, &remaining, read)
+		if bounds.on && errors.Is(err, errRDListBudget) {
+			err = errRDHeadUnread // Keep takes an end of its own for the list's
+		}
 		if err != nil {
 			return out, total, err
 		}

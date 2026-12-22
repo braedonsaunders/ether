@@ -86,10 +86,17 @@ func TestFileAnswers(t *testing.T) {
 			{"refused", 403, `{"error":"permission_denied"}`, listUnread},
 			{"links removed", 200, cmp.Or(p.gone, `{"status":"error","success":false,"error":{"code":"MAGNET_INVALID_ID","message":"removed"}}`), listUnread},
 			{"server error", 503, `{}`, listUnread},
+			{"no hash of the item", 200, strings.Replace(file, "HASH", "", 1), listNotGiven},
+			{"no hash of a torrent", 200, strings.Replace(file, "HASH", "x", 1), listNotGiven},
+			{"no hash, in part", 206, strings.Replace(file, "HASH", "", 1), listUnread},
+			{"another hash", 200, strings.Replace(file, "HASH", strings.Repeat("9", 40), 1), listUnread},
 			{"no magnet", 200, `{"status":"success","data":{"magnets":[]}}`, listNotGiven},
 		} {
 			if tc.name == "no magnet" && p.kind != "alldebrid" {
 				continue
+			}
+			if strings.Contains(tc.name, "hash") && !strings.Contains(p.body, "HASH") {
+				continue // this answer names none
 			}
 			switch {
 			case p.kind == "torrin" && (tc.name == "an object for the list" || tc.name == "a file nobody can read"):
@@ -128,7 +135,7 @@ func TestFileAnswers(t *testing.T) {
 				}
 				r, err := s.AcquireForKeep(t.Context(), "account", keepAuthorized(KeepAdd{Purpose: KeepPurposeNew, Release: keepFilm(), Download: true}))
 				ok := r.Outcome == KeepPending || r.Outcome == KeepUncertain
-				if tc.want == listNotGiven && p.kind != "realdebrid" { // whose links are checked first
+				if tc.want == listNotGiven && p.kind != "realdebrid" && !strings.Contains(tc.name, "hash") { // whose links are checked first; and without a hash the add's item is not confirmed
 					ok = r.Outcome == KeepPending && errors.Is(err, ErrFilesIncomplete)
 				} else if tc.want == listGiven {
 					ok = r.Outcome == KeepReady
