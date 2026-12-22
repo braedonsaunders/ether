@@ -222,12 +222,18 @@ def check_plex_case(media_path, event_path, wire_path):
     }
     plex_first = first_media[4000]
     applied = wire.get("applied") or {}
-    sessions = wire.get("sessions") or {}
+    sessions = wire.get("sessions") or {
+        "tune": wire.get("tuneSession"),
+        "decision": wire.get("decisionSession"),
+        "start": wire.get("startSession"),
+        "media": wire.get("firstMediaSession") or wire.get("session"),
+    }
     plex_session = sessions.get("tune")
     application_proven = False
     if (
         plex_first is not None and plex_first.get("fetchedAt")
         and plex_session and plex_session == sessions.get(wire.get("stage")) == sessions.get("media") == applied.get("session")
+        and sessions.get("start", plex_session) in (None, plex_session)
         and applied.get("maxHeight") == 720 and applied.get("maxBitrateKbps") == 4000
         and isinstance(applied.get("firstSequence"), int) and 0 <= applied["firstSequence"] <= plex_first["seq"]
         and applied.get("utc")
