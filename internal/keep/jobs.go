@@ -863,6 +863,42 @@ func (s *Store) RequeueParked(ctx context.Context) (int, error) {
 	})
 }
 
+// Jobs that parked because no account here takes Keep adds wait a timed
+// six hours (outcome JobAddsOff, no park class). addsOffSQL picks those
+// whose wait is still ahead of them and later than their retry time from
+// the due index, which holds only queued and timed waits, never history
+// or passive waits; SQLite names the index, as its statistics can favour
+// the table when many timed waits lie ahead. wakeAddsOffSQL ends the wait
+// of the locked ones: they are due at their retry time (due_at as dueAt
+// computes it with no wait), and keep their outcome, reason and pick for
+// the run that follows.
+func addsOffSQL(d store.Dialect) string {
+	from := `keep_jobs`
+	if d != store.Postgres {
+		from += ` INDEXED BY keep_jobs_due_at`
+	}
+	return `SELECT id FROM ` + from + ` WHERE due_at>? AND due_at>retry_at AND status='waiting' AND park='' AND outcome='adds-off'`
+}
+
+const wakeAddsOffSQL = `UPDATE keep_jobs SET wait_until=0,due_at=retry_at,revision=revision+1,updated_at=? WHERE status='waiting' AND park='' AND outcome='adds-off' AND id`
+
+// WakeAddsOff ends the wait of every job parked because Keep adds were
+// off here. The runner calls it when it starts leading or the provider
+// accounts changed, and only while an account here takes Keep adds.
+func (s *Store) WakeAddsOff(ctx context.Context) (int, error) {
+	return s.fenced(ctx, func(st *Store) (int64, error) {
+		at, err := st.DatabaseTime(ctx)
+		if err != nil {
+			return 0, err
+		}
+		ids, err := st.lockIDs(ctx, addsOffSQL(store.DialectOf(s.pool)), ms(at))
+		if err != nil {
+			return 0, err
+		}
+		return st.byIDs(ctx, wakeAddsOffSQL, ids)
+	})
+}
+
 // lockParked locks the permanent parks matching where (all of them when
 // where is empty) and returns their IDs for the change's update.
 func (s *Store) lockParked(ctx context.Context, where string, args ...any) ([]int64, error) {

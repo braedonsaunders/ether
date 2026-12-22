@@ -39,6 +39,12 @@ type Runner struct {
 	// the start of each leader turn (see Reconcile); its deadlines join the
 	// runner's. Nil: none.
 	Reconcile *Reconcile
+	// AddsOn reports whether a Keep add can reach any account here now
+	// (the provider kinds switched on, debrid.KeepAddsAvailable). While it
+	// does, jobs parked because adds were off are made due when a term
+	// starts and when the accounts changed (AccountsChanged, which needs
+	// Reconcile). Nil: never.
+	AddsOn func() bool
 
 	seams *seams // tests only
 }
@@ -176,7 +182,7 @@ type verdict struct {
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
 func (r Runner) lead(ctx context.Context, wake *signal, removalGeneration func() uint64) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{},
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{},
 		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -321,6 +327,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 		if err != nil {
 			return verdict{err: err}
 		}
+		w.wakeLater()
 		*started, changed, recovered = true, n+m, at
 		if observing {
 			w.rec.changed.Store(true) // owed until it succeeds, whatever fails first
@@ -349,7 +356,16 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 			w.rec.changed.Store(true)
 			return verdict{err: err}
 		}
+		w.wakeLater()
 	}
+	// A failed wake stays owed with its own retry (wakeAddsOff). A lost
+	// leadership or an ended context ends the turn here as at every step.
+	woken, wakeErr := w.wakeAddsOff(ctx)
+	if errors.Is(wakeErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: errors.Join(wakeErr, ctx.Err())}
+	}
+	report(ctx, wakeErr)
+	changed += woken
 	flags, evidenceErr := w.store.FlagAccountWaits(ctx, recovered)
 	if errors.Is(evidenceErr, keep.ErrNotLeader) || ctx.Err() != nil {
 		return verdict{err: evidenceErr}
@@ -423,6 +439,10 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 				dueRecon = due(&d, at) || dueRecon
 			}
 		}
+	}
+	if wakeErr != nil {
+		// The owed wake failed: the runner wakes to try it again.
+		due(&d, d.Now.Add(w.owed.retryAfter()))
 	}
 	if observing && readErr == nil {
 		var at time.Time
@@ -580,6 +600,10 @@ type worker struct {
 	// adds that only their job can finish.
 	noJobs bool
 	needs  *needsCheck // the term's; nil: no check
+	// addsOn is Runner.AddsOn; owed, the term's, is the wake of adds-off
+	// jobs it owes (wakeAddsOff).
+	addsOn func() bool
+	owed   *owedWake
 }
 
 // needsCheck is how far a term's one check of the stored warnings
@@ -588,6 +612,50 @@ type needsCheck struct {
 	cursor  string
 	done    bool
 	pending bool // an upgrade has not built the columns yet
+}
+
+// owedWake is a wake of adds-off jobs a term owes: pending until one
+// succeeds while adds are on, and how many in a row failed.
+type owedWake struct {
+	pending bool
+	failed  int
+}
+
+// wakeLater owes a wake of the jobs parked because Keep adds were off:
+// when a term starts and when the provider accounts changed, the moments
+// adds can have come on.
+func (w worker) wakeLater() {
+	if w.owed != nil {
+		w.owed.pending = true
+	}
+}
+
+// wakeAddsOff runs an owed wake. A wake stays owed until one succeeds
+// while an account here takes Keep adds: one skipped because none does
+// waits for one that does. The wake only saves the parked jobs the rest of
+// their wait, so a failed statement never decides a turn: it is reported, stays
+// owed and is tried on the next turn, which a deadline of its own brings
+// after the runner's retry spacing (retryAfter); the turn and its verdict
+// go on as if it had not run.
+func (w worker) wakeAddsOff(ctx context.Context) (int, error) {
+	o := w.owed
+	if o == nil || !o.pending || w.addsOn == nil || !w.addsOn() {
+		return 0, nil
+	}
+	w.seams.note("wake-adds-off")
+	n, err := w.store.WakeAddsOff(ctx)
+	if err != nil {
+		o.failed++
+		return 0, err
+	}
+	*o = owedWake{}
+	return n, nil
+}
+
+// retryAfter is how long after its failed attempts an owed wake is tried
+// again: the spacing of the runner's own retries, growing to its longest.
+func (o *owedWake) retryAfter() time.Duration {
+	return min(retryFirst<<min(max(o.failed-1, 0), retryTries), retryLast)
 }
 
 // pass visits the jobs due at the database time it returns, from the start

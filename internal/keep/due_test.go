@@ -661,6 +661,10 @@ func testDuePlans(t *testing.T, backlog bool) {
 		{"lock own and expired leases", "keep_jobs_lease|keep_jobs_owner", runningSQL + requeueStart + order, []any{"a", nowMS}},
 		{"lock expired leases", "keep_jobs_lease", runningSQL + requeueExpired + order, []any{nowMS}},
 		{"requeue locked", "PRIMARY KEY|keep_jobs_pkey", requeueSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
+		// The adds-off parks come from the due index (the timed waits),
+		// never from the history; the wake changes the locked IDs only.
+		{"lock adds-off parks", "keep_jobs_due_at", addsOffSQL(store.DialectOf(db)) + order, []any{nowMS}},
+		{"wake locked", "PRIMARY KEY|keep_jobs_pkey", wakeAddsOffSQL + " IN (?,?)", []any{nowMS, parked[1].ID, parked[2].ID}},
 	}
 	if pg {
 		plans = append(plans, planRow{"due page, next", "keep_jobs_due_at", dueNextSQL + limit(64), []any{0, 5, 1 << 40}})
@@ -778,6 +782,7 @@ func TestRecoveriesAreFenced(t *testing.T) {
 	add(Job{Status: JobRunning, OwnerNode: "a", LeaseUntil: clock.db.Add(time.Hour)})
 	add(Job{Status: JobRunning, OwnerNode: "c", LeaseUntil: clock.db.Add(time.Minute)})
 	add(Job{Status: JobParked, WaitUntil: Passive, Park: ParkPermanent})
+	add(Job{Status: JobParked, Outcome: JobAddsOff, WaitUntil: clock.db.Add(6 * time.Hour)})
 	invalid := add(Job{})
 	must(db.ExecContext(ctx, `UPDATE keep_jobs SET attempts='{' WHERE id=?`, invalid.ID))
 	refused := add(Job{RetryAt: clock.db.Add(time.Hour)})
@@ -812,6 +817,7 @@ func TestRecoveriesAreFenced(t *testing.T) {
 		{"requeue expired", func(v *Store) (bool, error) { n, err := v.RequeueExpired(ctx); return n > 0, err }},
 		{"requeue own", func(v *Store) (bool, error) { n, err := v.Requeue(ctx, "a"); return n > 0, err }},
 		{"requeue parked", func(v *Store) (bool, error) { n, err := v.RequeueParked(ctx); return n > 0, err }},
+		{"wake adds-off", func(v *Store) (bool, error) { n, err := v.WakeAddsOff(ctx); return n > 0, err }},
 		{"close invalid", func(v *Store) (bool, error) { return v.CloseInvalid(ctx, invalid.ID, invalid.Revision) }},
 		{"unblock", func(v *Store) (bool, error) {
 			found, err := v.Unblock(ctx, refused.ID, refused.Revision)
