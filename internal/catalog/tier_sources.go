@@ -89,6 +89,8 @@ var tierTouchSources = []touchSource{
 	// releases are bound to.
 	{table: "keep_titles", column: "title_key", tierA: true},
 	{table: "keep_bindings", column: "title_key", tierA: true},
+	// The episodes of a kept show: their dates and numbers decide what is kept.
+	{table: "keep_members", column: "title_key", tierA: true},
 	// Kept for a while after the title is no longer kept, and shown with it.
 	{table: "keep_history", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},

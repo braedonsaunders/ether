@@ -355,7 +355,9 @@ func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
 }
 
 // recordStopped tells of reason r leaving keeps, before their rows go; last
-// says that it was the last of each. Another keep can still have a title.
+// says that it was the last of each. Another keep can still have a title. Two
+// keeps of one title among these would each count as the other's: a page is
+// of one show in one slot, which has no title twice.
 func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last bool) error {
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err

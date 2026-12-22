@@ -341,6 +341,7 @@
 {"name":"keep_routes_due","table":"keep_routes","def":"ON keep_routes(next_due,provider_id,account_fp,hold_id) WHERE next_due IS NOT NULL"},
 {"name":"keep_season_candidates_season","table":"keep_season_candidates","def":"ON keep_season_candidates(show_key, season)"},
 {"name":"keep_season_searches_auto","table":"keep_season_searches","def":"ON keep_season_searches(auto_started_at) WHERE auto_started_at\u003e0"},
+{"name":"keep_titles_look","table":"keep_titles","def":"ON keep_titles(look_at,id) WHERE look_at IS NOT NULL"},
 {"name":"libraries_plugin_kind","table":"libraries","unique":true,"def":"ON libraries(plugin_id, kind_key) WHERE source = 'plugin'"},
 {"name":"libraries_local_mixed_member","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members(key,source_id)\n\t\tWHERE source_id LIKE 'local:%'"},
 {"name":"local_catalogue_added_asc","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members\n\t(source_id, (local_added_at IS NULL), local_added_at ASC, key) WHERE source_id LIKE 'local:%'"},
