@@ -738,7 +738,10 @@ func TestRestoreTwoOfMany(t *testing.T) {
 		}
 		want := []string{fmt.Sprintf("%040x", 5003), fmt.Sprintf("%040x", 5007)}
 		var listing *RestoreListing
-		for i := 0; i < len(want); {
+		for i, passes := 0, 0; i < len(want); passes++ {
+			if passes == 10 {
+				t.Fatalf("still waits after %d passes: %v", passes, asked)
+			}
 			run := r.goOn(listing)
 			got, reason, stop := run.Restore(want[i], "name")
 			run.Close()

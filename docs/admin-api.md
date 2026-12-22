@@ -1490,7 +1490,7 @@ A page makes these calls in this order:
 
 A `stopped` or `failed` restore usually has a `token` until `expiresAt`. Send it
 to `POST restore` without `rows` to go on with the rows that are left. A newer
-plan of the same backup takes its place. The agreement to downloads stays. Every
+plan of the same backup ends it, also one that has no `token`. The agreement to downloads stays. Every
 start uses its token up, and a restore that is stopped gives a new one. A restore
 also ends with `nothing_changes` when the rows that are left have not changed
 for about four hours.
@@ -1508,6 +1508,9 @@ next restore ends or `POST restore/stop`. Make a new plan: what is back shows as
 the account shows the torrent missing. A service whose list is late can get
 the same torrent twice.
 
+The audit log then lists what was recorded. The entry of the last request before
+the server ended may be missing.
+
 The audit log has an entry, under `provider`, for each torrent that was sent, had
 its files chosen or is back, with its name, hash, account and outcome. It is
 written before the next request. When that fails the restore ends with
@@ -1524,12 +1527,13 @@ time and the outcome, and cannot find an entry by its name or hash.
 | 409 | `downloads_need_agreement` | Send `allowDownloads`. The token stays good |
 | 409 | `restore_running` | One restore runs at a time on a server |
 | 409 | `not_supported`, `cluster`, `backups_full`, `too_many_items`, `too_many_plans`, `same_id` | The message says what is not possible |
-| 410 | `plan_expired` | The token was used, replaced or is too old, or a restore ran while the plan was read |
+| 410 | `plan_expired` | The token was used, replaced or is too old, or a restore ran or a newer plan was made while the plan was read |
 | 413 | `backup_size` | The file has more than 32 MB |
 | 502 | `sign_in`, `account_unreadable` | The service refused the key, or its list could not be read |
 | 503 | `account_busy` | The account is in use or paused, or the service did not answer in time. Try again after `Retry-After` |
 | 503 | `unavailable`, `stopping` | The server cannot do it now |
-| 500 | `not_noted` | The server cannot write to its data directory. The token stays good |
+| 500 | `not_noted` | The restore could not be noted in the data directory. The token stays good |
+| 500 | `backups_unreadable` | The folder of the backups cannot be read |
 | 500 | `account_failed` | Any other failure |
 
 A `failed` restore carries the same codes, `account_changed` when the key opens

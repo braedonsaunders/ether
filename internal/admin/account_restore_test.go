@@ -8,6 +8,8 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -667,7 +669,7 @@ func TestAccountRestoreNeverDeletes(t *testing.T) {
 	if want := `[{"filename":"pack","hash":"` + backupHash + `","size":43,"added":"2026-01-01T00:00:00Z","provider":"torbox"}]`; err != nil || string(data) != want {
 		t.Fatalf("backup %s, %v", data, err)
 	}
-	if _, _, err := b.Take(ctx, "unknown", "manual"); !errors.Is(err, debrid.ErrUnsupported) {
+	if _, _, err := b.Take(ctx, "unknown", "manual"); !errors.Is(err, debrid.ErrNoProvider) {
 		t.Fatalf("unknown account: %v", err)
 	}
 	id, _, err = b.Import(ctx, []byte(`[{"filename":"pack","hash":"`+backupHash+`"},{"filename":"gone","hash":"`+missing+`"},{"filename":"slow","hash":"`+slow+`"}]`))
@@ -719,26 +721,30 @@ func TestAccountRestoreTake(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, rows := range [][]int{nil, {}, {2}, {0, 0}, {0, 1, 0}} {
-		if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: rows}, nil); !errors.Is(err, errRestoreChoice) {
+		if _, _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: rows}, nil); !errors.Is(err, errRestoreChoice) {
 			t.Errorf("%v: %v", rows, err)
 		}
 	}
-	if _, err := b.take(t.Context(), plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); err == nil {
+	if _, _, err := b.take(t.Context(), plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); err == nil {
 		t.Error("taken by somebody else")
 	}
 	no := errors.New("no")
-	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, func(*restorePreview) error { return no }); !errors.Is(err, no) {
+	if _, _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, func(*restorePreview) error { return no }); !errors.Is(err, no) {
 		t.Error(err)
 	}
 	if at, good := b.expires(plan.Token); !good || !at.Equal(now.Add(providerImportTTL)) {
 		t.Fatal("a refusal spent the token")
 	}
-	p, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil)
+	p, putBack, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil)
 	if err != nil || !slices.Equal(p.open, []int{0, 1}) {
 		t.Fatal(p, err)
 	}
-	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil); !errors.Is(err, errRestorePlan) {
+	if _, _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil); !errors.Is(err, errRestorePlan) {
 		t.Fatal("taken twice", err)
+	}
+	putBack()
+	if p, putBack, err = b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0, 1}}, nil); err != nil || !slices.Equal(p.open, []int{0, 1}) {
+		t.Fatal("not put back", p, err)
 	}
 	f.answers[second] = restoreAnswer{outcome: debrid.RestoreChoosing, reason: errors.New("not yet")}
 	var heard []string
@@ -754,20 +760,23 @@ func TestAccountRestoreTake(t *testing.T) {
 		t.Errorf("heard %q", heard)
 	}
 	token, ok := b.goOn(p, *now)
-	if _, err := b.take(ctx, token, AccountRestoreChoice{Rows: []int{1}}, nil); !ok || !errors.Is(err, errRestoreChoice) {
+	if _, _, err := b.take(ctx, token, AccountRestoreChoice{Rows: []int{1}}, nil); !ok || !errors.Is(err, errRestoreChoice) {
 		t.Errorf("going on with rows: %v", err)
 	}
 	if _, ok := b.goOn(p, *now); ok {
 		t.Error("offered beside a newer plan")
 	}
-	if p, err = b.take(ctx, token, AccountRestoreChoice{Rows: []int{}}, nil); err != nil || !slices.Equal(p.open, []int{1}) {
+	if putBack(); b.plans[id].plan.Token != token {
+		t.Error("put back over a newer plan")
+	}
+	if p, _, err = b.take(ctx, token, AccountRestoreChoice{Rows: []int{}}, nil); err != nil || !slices.Equal(p.open, []int{1}) {
 		t.Fatal(p.open, err)
 	}
 
 	if plan, err = b.Plan(ctx, id, "account"); err != nil {
 		t.Fatal(err)
 	}
-	if p, err = b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{1, 0}}, nil); err != nil {
+	if p, _, err = b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{1, 0}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	fails, f.asked = no, nil
@@ -778,7 +787,7 @@ func TestAccountRestoreTake(t *testing.T) {
 		t.Fatal(err)
 	}
 	*now = now.Add(providerImportTTL)
-	if _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); !errors.Is(err, errRestorePlan) || errors.Is(err, errRestoreChoice) {
+	if _, _, err := b.take(ctx, plan.Token, AccountRestoreChoice{Rows: []int{0}}, nil); !errors.Is(err, errRestorePlan) || errors.Is(err, errRestoreChoice) {
 		t.Errorf("expired: %v", err)
 	}
 }
@@ -811,6 +820,44 @@ func TestAccountBackupRows(t *testing.T) {
 	}
 }
 
+// A backup that is not there, one that is no backup and a folder that cannot
+// be read are three things.
+func TestAccountBackupMissing(t *testing.T) {
+	b, ctx, _, _ := backupFixture(t)
+	id, _, err := b.Import(ctx, []byte("[]"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	path, dir := filepath.Join(b.dir, id+".json"), b.dir
+	read := func(what, id string, want error) {
+		t.Helper()
+		if _, err := b.Download(ctx, id); !errors.Is(err, want) {
+			t.Errorf("%s: %v, want %v", what, err, want)
+		}
+	}
+	read("there", id, nil)
+	read("no id", "../x", errNoBackup)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	read("removed", id, errNoBackup)
+	if err := os.Mkdir(path, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	read("a folder in its place", id, errAccountFile)
+	b.dir = filepath.Join(t.TempDir(), "file")
+	if err := os.WriteFile(b.dir, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, b.dir = range []string{b.dir, ""} {
+		read("no folder", id, errBackupDir)
+		if _, err := b.List(ctx); !errors.Is(err, errBackupDir) {
+			t.Error(err)
+		}
+	}
+	b.dir = dir
+}
+
 // Every account in use is named by the id it answers to. Two that answer to
 // one id are refused, and a name does not repeat the key.
 func TestAccountsById(t *testing.T) {
@@ -834,6 +881,18 @@ func TestAccountsById(t *testing.T) {
 		}
 		if err := s.CanRestore(id); !errors.Is(err, want) {
 			t.Errorf("%q: restore %v", id, err)
+		}
+		if id == "own" {
+			continue // the next two would ask the service
+		}
+		if o := s.ObserveForBackup(t.Context(), id, nil); !errors.Is(o.Err, want) || o.Coverage != debrid.CoverageUnsupported {
+			t.Errorf("%q: read as %v %v", id, o.Coverage, o.Err)
+		}
+		if errors.Is(want, debrid.ErrNoProvider) {
+			want = debrid.ErrRestoreAccount // the plan's account is gone
+		}
+		if _, err := s.BeginRestore(t.Context(), debrid.RestoreStart{ProviderID: id, AccountFP: "x"}); !errors.Is(err, want) {
+			t.Errorf("%q: begun with %v", id, err)
 		}
 	}
 }

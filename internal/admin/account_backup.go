@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/json"
@@ -32,8 +33,17 @@ type AccountBackups struct {
 	begin   func(ctx context.Context, q debrid.RestoreStart) (accountRestorer, error)
 	// mayDownload: see AccountRestorePlan.MayDownload.
 	mayDownload func(provider string) bool
-	mu          sync.Mutex
-	plans       map[string]restorePreview
+	write       func(path string, data []byte) error
+
+	// files is held for the work in dir, and never by who holds mu.
+	files sync.Mutex
+
+	mu    sync.Mutex
+	plans map[string]restorePreview
+	// previews counts previews as they start. previewed is the number of the
+	// newest one offered for a backup.
+	previews  uint64
+	previewed map[string]uint64
 }
 
 func NewAccountBackups(dataDir string, s *debrid.Service) *AccountBackups {
@@ -43,9 +53,9 @@ func NewAccountBackups(dataDir string, s *debrid.Service) *AccountBackups {
 			return nil, err
 		}
 		return run, nil
-	}}
+	}, write: writePrivateFile}
 	b.read = func(ctx context.Context, id string) debrid.Observation {
-		return s.ObserveKeepAccount(ctx, id, func(context.Context) (time.Time, error) { return b.now(), nil })
+		return s.ObserveForBackup(ctx, id, func(context.Context) (time.Time, error) { return b.now(), nil })
 	}
 	b.private = func(ctx context.Context, hashes []string) (map[string]bool, error) {
 		if err := s.NoteStoredPrivate(ctx); err != nil {
@@ -58,6 +68,8 @@ func NewAccountBackups(dataDir string, s *debrid.Service) *AccountBackups {
 	}
 	return b
 }
+
+func writePrivateFile(path string, data []byte) error { return atomicfile.Write(path, data, 0o600) }
 
 func backupOwner(ctx context.Context) (int64, error) {
 	a, ok := RequestAccess(ctx)
@@ -119,6 +131,8 @@ var (
 	accountHash    = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	errAccountFile = errors.New("invalid account backup")
 	errAccountRows = fmt.Errorf("%w: too many rows", errAccountFile)
+	errNoBackup    = errors.New("no such account backup")
+	errBackupDir   = errors.New("the account backups could not be read")
 )
 
 // backupInfo is what a backup's id says of it.
@@ -136,14 +150,14 @@ func (b *AccountBackups) List(ctx context.Context) ([]AccountBackupInfo, error) 
 		return nil, err
 	}
 	if b.dir == "" {
-		return nil, errAccountFile
+		return nil, errBackupDir
 	}
 	entries, err := os.ReadDir(b.dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", errBackupDir, err)
 	}
 	var list []AccountBackupInfo
 	for _, e := range entries {
@@ -159,19 +173,35 @@ func (b *AccountBackups) List(ctx context.Context) ([]AccountBackupInfo, error) 
 	return list, nil
 }
 
+// Download returns the file of a backup.
 func (b *AccountBackups) Download(ctx context.Context, id string) ([]byte, error) {
 	if _, err := backupOwner(ctx); err != nil {
 		return nil, err
 	}
-	if b.dir == "" || !accountID.MatchString(id) {
-		return nil, errAccountFile
+	if b.dir == "" {
+		return nil, errBackupDir
+	}
+	if !accountID.MatchString(id) {
+		return nil, errNoBackup
 	}
 	path := filepath.Join(b.dir, id+".json")
 	fi, err := os.Lstat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxAccountBytes {
+	if err == nil && (!fi.Mode().IsRegular() || fi.Size() > maxAccountBytes) {
 		return nil, errAccountFile
 	}
-	return atomicfile.Read(ctx, path)
+	var data []byte
+	if err == nil {
+		data, err = atomicfile.Read(ctx, path)
+	}
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return nil, errNoBackup
+	case ctx.Err() != nil:
+		return nil, ctx.Err()
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", errBackupDir, err)
+	}
+	return data, nil
 }
 
 func decodeAccount(data []byte) ([]accountRow, error) {
@@ -210,8 +240,8 @@ func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Obser
 	if err != nil || len(data) > maxAccountBytes {
 		return "", errAccountFile
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.files.Lock()
+	defer b.files.Unlock()
 	list, err := b.List(ctx)
 	if err != nil {
 		return "", err
@@ -230,7 +260,7 @@ func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Obser
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	if err := atomicfile.Write(filepath.Join(b.dir, id+".json"), data, 0600); err != nil {
+	if err := b.write(filepath.Join(b.dir, id+".json"), data); err != nil {
 		return "", err
 	}
 	if err := atomicfile.SyncDir(b.dir); err != nil {
@@ -245,9 +275,17 @@ func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Obser
 func (b *AccountBackups) prune(list []AccountBackupInfo, now time.Time) {
 	for _, old := range list {
 		if keep, _, _ := backupLimits(old.Reason); now.Sub(old.Created) > keep && os.Remove(filepath.Join(b.dir, old.ID+".json")) == nil {
-			delete(b.plans, old.ID)
+			b.forget(old.ID)
 		}
 	}
+}
+
+// forget drops what is known of a backup that is gone.
+func (b *AccountBackups) forget(id string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.plans, id)
+	delete(b.previewed, id)
 }
 
 // room reports whether a backup of size bytes fits beside those of its kind.
@@ -282,8 +320,11 @@ func (b *AccountBackups) Take(ctx context.Context, providerID, reason string) (i
 		return "", 0, errAccountFile
 	}
 	o := b.read(ctx, providerID)
-	if o.ProviderID != providerID || o.Coverage == debrid.CoverageUnsupported {
+	if o.ProviderID != providerID {
 		return "", 0, debrid.ErrUnsupported
+	}
+	if o.Coverage == debrid.CoverageUnsupported {
+		return "", 0, cmp.Or(o.Err, debrid.ErrUnsupported)
 	}
 	id, err = b.capture(ctx, o, reason, o.Rows)
 	return id, len(o.Rows), err

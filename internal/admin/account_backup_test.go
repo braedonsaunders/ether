@@ -20,7 +20,7 @@ func backupFixture(t *testing.T) (*AccountBackups, context.Context, *debrid.Obse
 	t.Helper()
 	now := time.Unix(2000000000, 0).UTC()
 	obs := &debrid.Observation{ProviderID: "account", Kind: "realdebrid", At: now, Coverage: debrid.CoverageComplete, AccountFP: "owner", CredentialFP: "private", Current: func() bool { return true }}
-	b := &AccountBackups{actions: new(debrid.Service).RestoreActions, mayDownload: func(string) bool { return false }, can: func(string) error { return nil }, private: func(context.Context, []string) (map[string]bool, error) { return nil, nil }, dir: filepath.Join(t.TempDir(), "backups"), now: func() time.Time { return now }, read: func(context.Context, string) debrid.Observation { return *obs }}
+	b := &AccountBackups{write: writePrivateFile, actions: new(debrid.Service).RestoreActions, mayDownload: func(string) bool { return false }, can: func(string) error { return nil }, private: func(context.Context, []string) (map[string]bool, error) { return nil, nil }, dir: filepath.Join(t.TempDir(), "backups"), now: func() time.Time { return now }, read: func(context.Context, string) debrid.Observation { return *obs }}
 	return b, context.WithValue(t.Context(), accessKey{}, Access{Owner: true, OwnerID: 7}), obs, &now
 }
 

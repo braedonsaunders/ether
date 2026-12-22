@@ -10,10 +10,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
-	"github.com/braedonsaunders/ether/internal/atomicfile"
 	"github.com/braedonsaunders/ether/internal/auditlog"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -26,6 +26,9 @@ import (
 // It alone offers plans and takes them. While a restore runs, the run has
 // its plan to itself and no other is offered; what it leaves is offered
 // again, with a new token, when it ends.
+//
+// mu is held for what is in memory only. File work, the audit log and the
+// provider come outside it, so that Status and Stop always answer.
 type DebridAccounts struct {
 	backups  *AccountBackups
 	accounts accountChecks
@@ -35,6 +38,10 @@ type DebridAccounts struct {
 	log   *slog.Logger
 	// pause waits for d, or ends early with the context's error.
 	pause func(ctx context.Context, d time.Duration) error
+
+	// note is held to write or dismiss the note of a restore, and never by
+	// who holds mu.
+	note sync.Mutex
 
 	mu   sync.Mutex
 	last *restoreRun // the one that runs, or ran last
@@ -76,10 +83,18 @@ func pauseFor(ctx context.Context, d time.Duration) error {
 func (d *DebridAccounts) accountName(id string) string {
 	for _, a := range d.accounts.Accounts() {
 		if a.ID == id {
-			return a.Name
+			return shortAccountName(a.Name)
 		}
 	}
 	return ""
+}
+
+// shortAccountName keeps a name from filling an entry of the audit log.
+func shortAccountName(name string) string {
+	if len(name) > maxAccountName {
+		name = strings.ToValidUTF8(name[:maxAccountName], "")
+	}
+	return name
 }
 
 type restoreState string
@@ -192,30 +207,81 @@ func (d *DebridAccounts) Plan(ctx context.Context, backup, provider string) (pla
 		// A whole restore ran meanwhile. What it left stays on offer.
 		return plan, expires, nil, errRestorePlan
 	}
-	if noRestore = d.accounts.RestoreReady(provider); noRestore != nil {
-		return p.plan, expires, noRestore, nil
+	noRestore = d.accounts.RestoreReady(provider)
+	if plan, err = d.backups.offer(p, noRestore == nil); err != nil {
+		return plan, expires, nil, err
 	}
-	if plan, err = d.backups.offer(p); err == nil {
-		expires, _ = d.backups.expires(plan.Token)
-	}
-	return plan, expires, nil, err
+	expires, _ = d.backups.expires(plan.Token)
+	return plan, expires, noRestore, nil
 }
 
 // Start begins a restore of the chosen rows, or goes on with one that ended
-// with rows left, and returns at once: the token is spent. What can be
-// refused without asking the provider is refused here, and the token stays
+// with rows left, and returns once it is noted: the token is spent. What can
+// be refused without asking the provider is refused here, and the token stays
 // good.
-func (d *DebridAccounts) Start(ctx context.Context, token string, choice AccountRestoreChoice) (restoreStatus, error) {
+func (d *DebridAccounts) Start(ctx context.Context, token string, choice AccountRestoreChoice) (status restoreStatus, err error) {
 	access, _ := RequestAccess(ctx)
+	r, p, undo, err := d.reserve(ctx, token, choice)
+	if err != nil {
+		return restoreStatus{}, err
+	}
+	// The worker has its answer whatever happens here: the restore, or nil.
+	accepted := make(chan func(context.Context), 1)
+	begun, left := false, false // left: the worker is gone; d.mu guards it
+	defer func() {
+		if !begun {
+			undo()
+			accepted <- nil
+		}
+	}()
+	if !d.start(func(ctx context.Context) {
+		select {
+		case run := <-accepted:
+			if run != nil {
+				run(ctx)
+			}
+			return
+		case <-ctx.Done():
+		}
+		// The server stops. It does not wait for the note.
+		d.mu.Lock()
+		left = true
+		d.mu.Unlock()
+		select {
+		case run := <-accepted: // before left was set
+			if run != nil {
+				run(ctx)
+			}
+		default:
+		}
+	}) {
+		return restoreStatus{}, errServerStopping
+	}
+	if err := d.mark(r); err != nil {
+		return restoreStatus{}, err
+	}
+	d.mu.Lock()
+	if begun = !left; begun {
+		status = d.status()
+		accepted <- func(ctx context.Context) { d.run(ctx, access, r, p) }
+	}
+	d.mu.Unlock()
+	if !begun {
+		d.unmark() // nothing was sent
+		return restoreStatus{}, errServerStopping
+	}
+	return status, nil
+}
+
+// reserve makes the restore the one that runs, with the plan as its own. undo
+// takes that back when it did not begin.
+func (d *DebridAccounts) reserve(ctx context.Context, token string, choice AccountRestoreChoice) (r *restoreRun, p restorePreview, undo func(), err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.last.active() {
-		return restoreStatus{}, errRestoreRunning
+		return nil, p, nil, errRestoreRunning
 	}
-	// The work waits here until the plan is its own, or gets nil.
-	accepted := make(chan func(context.Context), 1)
-	var r *restoreRun
-	p, err := d.backups.take(ctx, token, choice, func(p *restorePreview) error {
+	p, putBack, err := d.backups.take(ctx, token, choice, func(p *restorePreview) error {
 		provider := p.plan.ProviderID
 		if err := d.accounts.RestoreReady(provider); err != nil {
 			return err
@@ -224,39 +290,49 @@ func (d *DebridAccounts) Start(ctx context.Context, token string, choice Account
 			return debrid.ErrRestoreDownloads
 		}
 		r = newRestoreRun(p, d.accountName(provider), d.backups.now())
-		if !d.start(func(ctx context.Context) {
-			if run := <-accepted; run != nil {
-				run(ctx)
-			}
-		}) {
-			return errServerStopping
-		}
-		return d.mark(r)
+		return nil
 	})
 	if err != nil {
-		accepted <- nil
-		return restoreStatus{}, err
+		return nil, p, nil, err
 	}
+	before := d.last
 	d.last = r
-	accepted <- func(ctx context.Context) { d.run(ctx, access, r, p) }
-	return d.status(), nil
+	return r, p, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.last = before
+		putBack()
+	}, nil
 }
 
 // Stop ends the restore that runs, or the note of one the server's end
 // interrupted. What was put back stays.
 func (d *DebridAccounts) Stop() restoreStatus {
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch {
-	case d.last == nil:
-		d.unmark()
-	case d.last.active():
+	none := d.last == nil
+	if d.last.active() {
 		d.last.state = restoreStopping
 		if d.last.cancel != nil {
 			d.last.cancel()
 		}
 	}
-	return d.status()
+	d.mu.Unlock()
+	if none {
+		d.dismiss()
+	}
+	return d.Status()
+}
+
+// dismiss removes the note an earlier start of the server left. While
+// somebody else is at the note there is nothing to dismiss: a restore begins.
+func (d *DebridAccounts) dismiss() {
+	if !d.note.TryLock() {
+		return
+	}
+	defer d.note.Unlock()
+	if last, _ := d.latest(); last == nil {
+		d.unmark()
+	}
 }
 
 // latest is the restore that runs or ran last, and whether it runs.
@@ -268,21 +344,27 @@ func (d *DebridAccounts) latest() (*restoreRun, bool) {
 
 // Status is what is known of the restore that runs or ran last.
 func (d *DebridAccounts) Status() restoreStatus {
+	noted := restoreStatus{state: restoreNone}
+	if last, _ := d.latest(); last == nil {
+		noted = d.marked()
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.last == nil {
+		return noted
+	}
 	return d.status()
 }
 
-// status is Status with d.mu held.
+// status is what is known of the last restore, with d.mu held.
 func (d *DebridAccounts) status() restoreStatus {
-	if d.last == nil {
-		return d.marked()
-	}
 	out := d.last.restoreStatus
 	out.outcomes = maps.Clone(out.outcomes)
-	var good bool
-	if out.expires, good = d.backups.expires(out.token); !good {
-		out.token = ""
+	if out.token != "" {
+		var good bool
+		if out.expires, good = d.backups.expires(out.token); !good {
+			out.token = ""
+		}
 	}
 	return out
 }
@@ -361,8 +443,17 @@ func (d *DebridAccounts) wait(r *restoreRun, from, to restoreState, goesOn time.
 }
 
 // end settles a restore and offers what it left. When the server ends it,
-// its mark stays: the next start of the server tells of it.
+// its note stays: the next start of the server tells of it.
 func (d *DebridAccounts) end(r *restoreRun, p restorePreview, server bool, err error) {
+	if !server {
+		d.unmark() // before another restore can begin and write its own
+	}
+	if state, err, left := d.settle(r, p, server, err); state == restoreFailed {
+		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.provider, "left", left, "err", err)
+	}
+}
+
+func (d *DebridAccounts) settle(r *restoreRun, p restorePreview, server bool, err error) (state restoreState, why error, left int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	stopped, crashed := r.state == restoreStopping, errors.Is(err, errRestoreCrashed)
@@ -371,7 +462,7 @@ func (d *DebridAccounts) end(r *restoreRun, p restorePreview, server bool, err e
 	case server:
 		// Also with every row decided: an add cut off here is unclear.
 		r.state = restoreInterrupted
-		return
+		return r.state, nil, r.remaining
 	case crashed || errors.Is(err, errRestoreUnrecorded):
 		r.state, r.err = restoreFailed, err
 	case r.remaining == 0:
@@ -382,15 +473,12 @@ func (d *DebridAccounts) end(r *restoreRun, p restorePreview, server bool, err e
 	default:
 		r.state, r.err = restoreFailed, err
 	}
-	if r.err != nil {
-		d.log.Warn("Account restore ended early", "component", "admin", "provider", r.provider, "left", r.remaining, "err", r.err)
-	}
 	// After a crash nobody knows what p is worth, and the plan of another
 	// account is worth nothing.
 	if !crashed && len(p.open) > 0 && !errors.Is(err, debrid.ErrRestoreAccount) {
 		r.token, _ = d.backups.goOn(p, r.ended)
 	}
-	d.unmark()
+	return r.state, r.err, r.remaining
 }
 
 // asked takes in what became of a row, and leaves an entry in the audit log
@@ -433,15 +521,21 @@ func (d *DebridAccounts) asked(ctx context.Context, access Access, r *restoreRun
 	// Also when the restore is stopped right now.
 	ctx, cancel := context.WithTimeout(store.WithBackgroundDB(context.WithoutCancel(ctx)), 5*time.Second)
 	defer cancel()
-	err := d.audit.Add(ctx, entry)
+	var err error
+	if len(details) > auditlog.MaxDetailsBytes {
+		err = errors.New("the entry is too large") // the log would leave the details out
+	} else if err = d.audit.Add(ctx, entry); err != nil {
+		d.audit.Record(entry) // the log's own writer may still manage
+	}
+	if err != nil {
+		d.log.Warn("An account restore could not write to the audit log", "component", "admin", "provider", r.provider, "err", err)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if err == nil {
 		r.logged[i] = row.Outcome
 		return nil
 	}
-	d.log.Warn("An account restore could not write to the audit log", "component", "admin", "provider", r.provider, "err", err)
-	d.audit.Record(entry) // the log's own writer may still manage
 	r.unrecorded = &restoreRow{i, row}
 	return errRestoreUnrecorded
 }
@@ -457,6 +551,12 @@ type restoreMark struct {
 
 const maxRestoreMark = 4 << 10
 
+// readRestoreMark is the one rule for a note, for who writes it and who reads
+// it.
+func readRestoreMark(data []byte) (m restoreMark, ok bool) {
+	return m, len(data) <= maxRestoreMark && json.Unmarshal(data, &m) == nil && m.Provider != "" && m.Chosen >= 1 && m.Chosen <= maxAccountRows && !m.Started.IsZero()
+}
+
 // markPath is "" when the server has no data directory.
 func (d *DebridAccounts) markPath() string {
 	if d.backups.dir == "" {
@@ -465,15 +565,24 @@ func (d *DebridAccounts) markPath() string {
 	return filepath.Join(d.backups.dir, "restore-under-way")
 }
 
+// mark notes that r is under way. A note that could not be read later is an
+// error too. An older note stays unless the new one is written.
 func (d *DebridAccounts) mark(r *restoreRun) error {
+	d.note.Lock()
+	defer d.note.Unlock()
 	path := d.markPath()
 	data, err := json.Marshal(restoreMark{r.provider, r.started, len(r.chosen)})
-	if err == nil && path != "" {
-		if err = os.MkdirAll(d.backups.dir, 0o700); err == nil {
-			err = atomicfile.Write(path, data, 0o600)
+	if err == nil {
+		if _, ok := readRestoreMark(data); path == "" || !ok {
+			err = errors.New("there is no place for it, or it is too large")
 		}
 	}
-	if err != nil || path == "" {
+	if err == nil {
+		if err = os.MkdirAll(d.backups.dir, 0o700); err == nil {
+			err = d.backups.write(path, data)
+		}
+	}
+	if err != nil {
 		d.log.Warn("An account restore could not be noted", "component", "admin", "err", err)
 		return errRestoreUnmarked
 	}
@@ -506,8 +615,11 @@ func (d *DebridAccounts) marked() restoreStatus {
 		return out
 	}
 	data, err := os.ReadFile(path)
-	var m restoreMark
-	if err != nil || json.Unmarshal(data, &m) != nil || m.Provider == "" || m.Chosen < 1 || m.Chosen > maxAccountRows || m.Started.IsZero() {
+	if err != nil {
+		return out
+	}
+	m, ok := readRestoreMark(data)
+	if !ok {
 		return out
 	}
 	out.provider, out.account, out.started, out.chosen = m.Provider, cmp.Or(d.accountName(m.Provider), m.Provider), m.Started, m.Chosen

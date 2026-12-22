@@ -295,6 +295,10 @@ func (s *Service) CanRestore(providerID string) error {
 	if err != nil {
 		return err
 	}
+	return e.canRestore()
+}
+
+func (e *entry) canRestore() error {
 	kind := e.config().Kind
 	if policy := keepPolicies[kind]; !policy.lists || policy.history {
 		return ErrRestoreListing
@@ -343,6 +347,16 @@ func (s *Service) Accounts() []AccountRef {
 	return out
 }
 
+// ObserveForBackup is ObserveKeepAccount for the only account in use with
+// that id. For any other the reading is unsupported, with the reason in Err.
+func (s *Service) ObserveForBackup(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) Observation {
+	e, err := s.oneAccount(providerID)
+	if err != nil {
+		return Observation{ProviderID: providerID, Err: err}
+	}
+	return s.observeOneAccount(ctx, e, providerID, clock)
+}
+
 // CanList says why nothing on an account can be backed up: it is not in use,
 // or its provider has no listing by hash.
 func (s *Service) CanList(providerID string) error {
@@ -362,12 +376,14 @@ func (s *Service) RestoreReady(providerID string) error {
 	if s.clusterNode() != nil {
 		return ErrRestoreCluster
 	}
-	if err := s.CanRestore(providerID); err != nil {
+	e, err := s.oneAccount(providerID)
+	if err != nil {
 		return err
 	}
-	if e := s.entryByID(providerID); e == nil {
-		return ErrNoProvider
-	} else if !s.keepAdds.enabled(keepClass(e.config().Kind)) {
+	if err := e.canRestore(); err != nil {
+		return err
+	}
+	if !s.keepAdds.enabled(keepClass(e.config().Kind)) {
 		return ErrKeepAddsOff
 	}
 	return nil
@@ -389,11 +405,14 @@ func (s *Service) BeginRestore(ctx context.Context, q RestoreStart) (*AccountRes
 	if s.db == nil || s.claims == nil || q.AccountFP == "" {
 		return nil, ErrRestoreUnavailable
 	}
-	e := s.entryByID(q.ProviderID)
-	if e == nil || e.accountFP() != q.CredentialFP {
+	e, err := s.oneAccount(q.ProviderID)
+	if errors.Is(err, ErrAccountAmbiguous) {
+		return nil, err
+	}
+	if err != nil || e.accountFP() != q.CredentialFP {
 		return nil, ErrRestoreAccount
 	}
-	if err := s.CanRestore(q.ProviderID); err != nil {
+	if err := e.canRestore(); err != nil {
 		return nil, err
 	}
 	r := &AccountRestore{s: s, e: e, caller: ctx, account: q.AccountFP, agreed: q.MayDownload, listing: q.Listing, done: map[string]restoredRow{}, reread: map[string]bool{}}

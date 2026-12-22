@@ -12,13 +12,16 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/braedonsaunders/ether/internal/admins"
 	"github.com/braedonsaunders/ether/internal/auditlog"
@@ -439,7 +442,8 @@ func TestAccountAPITwoOfMany(t *testing.T) {
 func TestAccountAPIGoesOn(t *testing.T) {
 	for _, stopped := range []bool{true, false} {
 		t.Run(fmt.Sprintf("stopped=%t", stopped), func(t *testing.T) {
-			box := &fakeBox{owner: "me", hashes: []string{backupHash}, adds: map[string]int{}, hung: make(chan struct{})}
+			at := time.Now().Add(-time.Hour).UTC()
+			box := &fakeBox{owner: "me", hashes: []string{backupHash}, adds: map[string]int{}, hung: make(chan struct{}), now: func() time.Time { return at }}
 			s := startAccountServer(t, store.OpenTest(t), t.TempDir(), box)
 			adds := func(on bool) {
 				if err := s.svc.SetKeepAdds(on, config.DebridTorBox); err != nil {
@@ -465,7 +469,7 @@ func TestAccountAPIGoesOn(t *testing.T) {
 				s.call("POST", "/debrid/restore/stop", "", 200)
 			}
 			got := s.until("finished", "failed", "stopped")
-			if got.State != want || got.Remaining != 1 || got.Chosen != 2 || got.Token == "" || got.Token == token || !got.ExpiresAt.After(time.Now()) {
+			if got.State != want || got.Remaining != 1 || got.Chosen != 2 || got.Token == "" || got.Token == token || !got.ExpiresAt.Equal(at.Add(providerImportTTL)) {
 				t.Fatalf("ended as %+v", got)
 			}
 			if !stopped && (got.Error == nil || got.Error.Code != code) {
@@ -641,13 +645,14 @@ func TestAccountAPIOwnerOnly(t *testing.T) {
 	must(s.log.Add(ctx, auditlog.Entry{Category: "provider", Action: auditlog.AccountRestoreAction, Label: "Put a torrent back on a debrid account", Actor: "owner",
 		Target: "secret name", Details: []byte(`{"hash":"` + accountGone + `","account":"Home box","outcome":"added"}`)}))
 	must(s.log.Add(ctx, auditlog.Entry{Category: "provider", Action: "other", Label: "Other", Target: "secret elsewhere"}))
+	must(s.log.Add(ctx, auditlog.Entry{Category: "provider", Action: "other", Label: "Other", Target: "secret again"}))
 	for _, tc := range []struct {
 		who, token string
 		sees       bool
 	}{{"the owner", "owner", true}, {"an administrator", asMember, false}} {
-		for q, want := range map[string]int{"": 2, "secret": 1, accountGone[:9]: 0, "torrent": 1} {
+		for q, want := range map[string]int{"": 3, "secret": 2, accountGone[:9]: 0, "torrent": 1} {
 			if tc.sees {
-				want = map[string]int{"": 2, "secret": 2, accountGone[:9]: 1, "torrent": 1}[q]
+				want = map[string]int{"": 3, "secret": 3, accountGone[:9]: 1, "torrent": 1}[q]
 			}
 			status, _, data := s.send(tc.token, "GET", "/audit-log?category=provider&q="+q, "")
 			var page auditlog.Page
@@ -660,6 +665,26 @@ func TestAccountAPIOwnerOnly(t *testing.T) {
 			if q == "torrent" && !strings.Contains(string(data), `"account":"Home box"`) {
 				t.Errorf("%s does not see the account: %s", tc.who, data)
 			}
+		}
+		// The same search by pages of one has the same entries, once each.
+		var got []string
+		for cursor := ""; len(got) < 10; {
+			_, _, data := s.send(tc.token, "GET", "/audit-log?category=provider&limit=1&q=secret&cursor="+url.QueryEscape(cursor), "")
+			var page auditlog.Page
+			must(json.Unmarshal(data, &page))
+			for _, e := range page.Entries {
+				got = append(got, e.Target)
+			}
+			if cursor = page.NextCursor; cursor == "" {
+				break
+			}
+		}
+		want := []string{"secret again", "secret elsewhere"}
+		if tc.sees {
+			want = append(want, "secret name")
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("%s pages through %q, want %q", tc.who, got, want)
 		}
 	}
 }
@@ -677,6 +702,9 @@ func (f *stepRestore) Restore(string, string) (debrid.RestoreOutcome, error, err
 		return debrid.RestoreAdded, nil, nil
 	}
 	a := (*f.steps)[0]
+	if len(a.outcome) > 100 {
+		f.sent++
+	}
 	*f.steps = (*f.steps)[1:]
 	if f.choose {
 		f.selected++
@@ -919,7 +947,29 @@ func TestAccountRestoreAccepted(t *testing.T) {
 		r.refuse(token, errRestoreUnmarked, 0)
 		(<-r.work)()
 		r.backups.dir = dir
-		older("no note")
+		older("no directory")
+		write := r.backups.write
+		r.backups.write = func(path string, _ []byte) error {
+			if path != r.markPath() {
+				t.Errorf("writes %s", path)
+			}
+			return syscall.ENOSPC
+		}
+		r.refuse(token, errRestoreUnmarked, 0)
+		(<-r.work)()
+		older("no room")
+		r.backups.write = func(string, []byte) error { panic("broken") }
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Error("did not panic")
+				}
+			}()
+			_, _ = r.Start(r.ctx, token, AccountRestoreChoice{Rows: []int{0}})
+		}()
+		(<-r.work)() // it has its answer
+		older("a panic")
+		r.backups.write = write
 		if r.begun != 0 || r.Status().state != restoreInterrupted {
 			t.Fatal(r.begun, r.Status())
 		}
@@ -984,6 +1034,170 @@ func TestAccountPlanBesideRestore(t *testing.T) {
 		t.Errorf("a replaced token is still offered: %+v", got)
 	}
 	r.refuse(left.token, errRestorePlan)
+}
+
+// A new preview ends the older confirmation, also when it has none itself. Of
+// two that overlap the one that started later stays.
+func TestAccountPlanReplaces(t *testing.T) {
+	r := newRunRig(t, accountGone)
+	old := r.plan()
+	r.accounts = accountAllows{ready: debrid.ErrKeepAddsOff}
+	if plan, _, noRestore, err := r.Plan(r.ctx, r.backup, "account"); err != nil || plan.Token != "" || len(plan.Rows) != 1 || !errors.Is(noRestore, debrid.ErrKeepAddsOff) {
+		t.Fatal(plan, noRestore, err)
+	}
+	r.accounts = accountAllows{}
+	r.refuse(old, errRestorePlan, 0)
+
+	read := r.backups.read
+	reading, release := make(chan struct{}), make(chan struct{})
+	for _, ready := range []error{nil, debrid.ErrKeepAddsOff} {
+		r.backups.read = func(ctx context.Context, id string) debrid.Observation {
+			reading <- struct{}{}
+			<-release
+			return read(ctx, id)
+		}
+		first := make(chan error, 1)
+		go func() {
+			_, _, _, err := r.Plan(r.ctx, r.backup, "account")
+			first <- err
+		}()
+		<-reading
+		r.backups.read = read
+		r.accounts = accountAllows{ready: ready}
+		later, _, _, err := r.Plan(r.ctx, r.backup, "account")
+		if err != nil || (later.Token != "") != (ready == nil) {
+			t.Fatal(later, err)
+		}
+		r.accounts = accountAllows{}
+		release <- struct{}{}
+		if err := <-first; !errors.Is(err, errRestorePlan) || len(r.backups.plans) != len(later.Token)/max(len(later.Token), 1) {
+			t.Fatalf("the earlier preview: %v, %d plans", err, len(r.backups.plans))
+		}
+		if ready == nil {
+			r.accept(later.Token, 0)
+			(<-r.work)()
+		}
+	}
+}
+
+// Slow file work holds up nobody else: the state, the rows and Stop answer
+// while a backup or the note of a restore is being written.
+func TestAccountRestoreSlowFiles(t *testing.T) {
+	// slow makes the next write wait, and says when it is there.
+	slow := func(r *runRig) (writing, release chan struct{}) {
+		writing, release = make(chan struct{}), make(chan struct{})
+		write := r.backups.write
+		var once sync.Once
+		r.backups.write = func(path string, data []byte) error {
+			once.Do(func() { close(writing); <-release })
+			return write(path, data)
+		}
+		return writing, release
+	}
+	// answers fails the test when do has to wait for the files.
+	answers := func(t *testing.T, what string, do func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { defer close(done); do() }()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatalf("%s waits for the files", what)
+		}
+	}
+	type started struct {
+		restoreStatus
+		err error
+	}
+	begin := func(r *runRig, token string) chan started {
+		out := make(chan started, 1)
+		go func() {
+			got, err := r.Start(r.ctx, token, AccountRestoreChoice{Rows: []int{0, 1}})
+			out <- started{got, err}
+		}()
+		return out
+	}
+
+	t.Run("a backup", func(t *testing.T) {
+		r := newRunRig(t, accountGone, accountHeld)
+		r.accept(r.plan(), 0, 1)
+		writing, release := slow(r)
+		stored := make(chan error, 1)
+		go func() {
+			_, _, err := r.backups.Import(r.ctx, []byte(accountImport(accountGone)))
+			stored <- err
+		}()
+		<-writing
+		answers(t, "the restore", func() {
+			if got := r.Status(); got.state != restoreRunning {
+				t.Errorf("%+v", got)
+			}
+			if got := r.Stop(); got.state != restoreStopping {
+				t.Errorf("%+v", got)
+			}
+			(<-r.work)()
+			rows, _ := r.Rows(-1, 10)
+			if got := r.Status(); got.state != restoreStopped || got.token == "" || len(rows) != 2 {
+				t.Errorf("%+v, %d rows", got, len(rows))
+			}
+		})
+		close(release)
+		if err := <-stored; err != nil {
+			t.Fatal(err)
+		}
+	})
+	t.Run("the note, stopped meanwhile", func(t *testing.T) {
+		r := newRunRig(t, accountGone, accountHeld)
+		token := r.plan()
+		writing, release := slow(r)
+		done := begin(r, token)
+		<-writing
+		answers(t, "the state", func() {
+			if got := r.Status(); got.state != restoreRunning || got.chosen != 2 {
+				t.Errorf("%+v", got)
+			}
+			r.refuse(token, errRestoreRunning, 0, 1)
+			if got := r.Stop(); got.state != restoreStopping {
+				t.Errorf("%+v", got)
+			}
+		})
+		close(release)
+		if got := <-done; got.err != nil || got.state != restoreStopping {
+			t.Fatalf("%+v", got)
+		}
+		(<-r.work)()
+		if got := r.Status(); got.state != restoreStopped || got.remaining != 2 || got.token == "" || got.token == token || r.begun != 0 {
+			t.Fatalf("%+v, began %d", got, r.begun)
+		}
+		if _, err := os.Stat(r.markPath()); !errors.Is(err, os.ErrNotExist) {
+			t.Error("the note is left", err)
+		}
+	})
+	t.Run("the note, the server stops meanwhile", func(t *testing.T) {
+		r := newRunRig(t, accountGone, accountHeld)
+		token := r.plan()
+		server, stop := context.WithCancel(context.Background())
+		worker := make(chan struct{})
+		r.start = func(run func(context.Context)) bool {
+			go func() { defer close(worker); run(server) }()
+			return true
+		}
+		writing, release := slow(r)
+		done := begin(r, token)
+		<-writing
+		stop()
+		answers(t, "the end of the server", func() { <-worker })
+		close(release)
+		if got := <-done; !errors.Is(got.err, errServerStopping) {
+			t.Fatalf("%+v", got)
+		}
+		if got := r.Status(); got.state != restoreNone || r.begun != 0 {
+			t.Fatalf("%+v, began %d", got, r.begun)
+		}
+		if _, good := r.backups.expires(token); !good {
+			t.Error("the token is spent")
+		}
+	})
 }
 
 // A panic ends the restore with a reason and no token: the one it began with
@@ -1061,6 +1275,15 @@ func TestAccountRestoreRecords(t *testing.T) {
 		(<-r.work)()
 		if got := labels(r); len(got) != 0 {
 			t.Errorf("%q", got)
+		}
+	})
+	t.Run("an entry too large for the log", func(t *testing.T) {
+		r := newRunRig(t, accountGone, accountHeld)
+		r.steps = []restoreAnswer{{outcome: debrid.RestoreOutcome(strings.Repeat("x", auditlog.MaxDetailsBytes))}}
+		r.accept(r.plan(), 0, 1)
+		(<-r.work)()
+		if got := r.Status(); got.state != restoreFailed || !errors.Is(got.err, errRestoreUnrecorded) || got.sent != 1 || got.remaining != 1 || got.unrecorded == nil || r.audit.n != 0 {
+			t.Fatalf("%+v, %d writes", got, r.audit.n)
 		}
 	})
 	for failing, left := range []int{2, 1, 0} {
@@ -1190,6 +1413,21 @@ func TestAccountRestoreNote(t *testing.T) {
 		t.Errorf("dismissed: %+v", got)
 	}
 
+	// What could not be read later is not written, and nothing starts.
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	long := newRestoreRun(&restorePreview{open: []int{0}, plan: AccountRestorePlan{ProviderID: strings.Repeat("x", maxRestoreMark), Rows: []AccountRestoreRow{{Outcome: "added"}}}}, "Home", r.backups.now())
+	if err := r.mark(long); !errors.Is(err, errRestoreUnmarked) {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Error("wrote a note nobody can read", err)
+	}
+	if got := shortAccountName(strings.Repeat("\u00e9", maxAccountName)); len(got) != maxAccountName-1 || !utf8.ValidString(got) {
+		t.Errorf("%d bytes of a long name", len(got))
+	}
+
 	// Without a data directory there is no note, wherever the server runs.
 	t.Chdir(t.TempDir())
 	if err := os.WriteFile("restore-under-way", []byte(good), 0o600); err != nil {
@@ -1207,12 +1445,12 @@ func TestAccountRestoreNote(t *testing.T) {
 // The codes a page knows. Every error has one, and what is not known is not
 // repeated to the page.
 func TestAccountProblem(t *testing.T) {
-	want := map[string]int{"invalid_request": 400, "backups_full": 409, "too_many_items": 409, "too_many_plans": 409, "invalid_backup": 400, "restore_running": 409,
+	want := map[string]int{"invalid_request": 400, "backups_full": 409, "not_found": 404, "backups_unreadable": 500, "too_many_items": 409, "too_many_plans": 409, "invalid_backup": 400, "restore_running": 409,
 		"invalid_choice": 400, "plan_expired": 410, "nothing_changes": 409, "restore_crashed": 500, "not_noted": 500, "not_recorded": 500, "stopping": 503, "adds_off": 409,
 		"downloads_need_agreement": 409, "account_changed": 409, "cluster": 409, "not_supported": 409, "same_id": 409, "account_not_found": 404, "sign_in": 502,
 		"account_unreadable": 502, "unavailable": 503}
 	for err, code := range map[error]string{
-		errAccountRequest: "invalid_request", ErrAccountBackupsFull: "backups_full", errAccountRows: "too_many_items", errAccountPlans: "too_many_plans", errAccountFile: "invalid_backup",
+		errAccountRequest: "invalid_request", errNoBackup: "not_found", errBackupDir: "backups_unreadable", ErrAccountBackupsFull: "backups_full", errAccountRows: "too_many_items", errAccountPlans: "too_many_plans", errAccountFile: "invalid_backup",
 		errRestoreRunning: "restore_running", errRestoreChoice: "invalid_choice", errRestorePlan: "plan_expired", errRestoreIdle: "nothing_changes", errRestoreCrashed: "restore_crashed",
 		errRestoreUnmarked: "not_noted", errRestoreUnrecorded: "not_recorded", errServerStopping: "stopping", debrid.ErrKeepAddsOff: "adds_off", debrid.ErrRestoreDownloads: "downloads_need_agreement",
 		debrid.ErrRestoreAccount: "account_changed", debrid.ErrRestoreCluster: "cluster", debrid.ErrRestoreListing: "not_supported", debrid.ErrKeepUnmeasured: "not_supported",

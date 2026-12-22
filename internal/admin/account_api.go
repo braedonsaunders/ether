@@ -46,12 +46,14 @@ var accountErrors = []struct {
 	{errAccountRows, http.StatusConflict, "too_many_items", "There are more than 16,000 torrents, which is more than a backup can hold. Nothing was stored."},
 	{errAccountPlans, http.StatusConflict, "too_many_plans", "Too many plans are open. Use one of them, or try again in a few minutes."},
 	{errAccountFile, http.StatusBadRequest, "invalid_backup", "This is not a backup that can be read. It must be a JSON list whose rows have a filename and a hash."},
+	{errNoBackup, http.StatusNotFound, "not_found", "That backup is not on this server."},
+	{errBackupDir, http.StatusInternalServerError, "backups_unreadable", "The server cannot read its folder of backups. The server's log says why."},
 	{errRestoreRunning, http.StatusConflict, "restore_running", "A restore is running on this server. Wait until it ends, or stop it."},
 	{errRestoreChoice, http.StatusBadRequest, "invalid_choice", "Choose rows of the plan that can be put back. To go on with a restore, send no rows."},
 	{errRestorePlan, http.StatusGone, "plan_expired", "This plan has expired or was used. Make a new one."},
 	{errRestoreIdle, http.StatusConflict, "nothing_changes", "The rows that are left have not changed for hours, so the restore ended. What was put back stays."},
 	{errRestoreCrashed, http.StatusInternalServerError, "restore_crashed", "The restore ended unexpectedly. The server's log says why. Make a new plan to put back the rest."},
-	{errRestoreUnmarked, http.StatusInternalServerError, "not_noted", "The server cannot write to its data directory, so the restore did not start."},
+	{errRestoreUnmarked, http.StatusInternalServerError, "not_noted", "The server could not note the restore in its data directory, so it did not start."},
 	{errRestoreUnrecorded, http.StatusInternalServerError, "not_recorded", "A change to the account could not be written to the audit log, so the restore ended before the next one."},
 	{errServerStopping, http.StatusServiceUnavailable, "stopping", "The server is stopping."},
 	{debrid.ErrKeepAddsOff, http.StatusConflict, "adds_off", "Ether may not add torrents to this account by itself yet, so nothing can be put back. Backups work, and they can be put back once it may."},
@@ -221,19 +223,8 @@ func (h *Handler) writeNewBackup(w http.ResponseWriter, r *http.Request, id stri
 	}{backupView(info), items})
 }
 
-// accountBackupID is the id in the path, when the backup is there.
-func accountBackupID(r *http.Request, d *DebridAccounts) (string, bool) {
-	id := r.PathValue("id")
-	list, err := d.backups.List(r.Context())
-	return id, err == nil && slices.ContainsFunc(list, func(b AccountBackupInfo) bool { return b.ID == id })
-}
-
 func (h *Handler) handleAccountBackupFile(w http.ResponseWriter, r *http.Request, d *DebridAccounts) {
-	id, ok := accountBackupID(r, d)
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "That backup is not on this server.")
-		return
-	}
+	id := r.PathValue("id")
 	data, err := d.backups.Download(r.Context(), id)
 	if err != nil {
 		h.writeAccountError(w, r, err)
@@ -272,11 +263,7 @@ func restoreOutcomeView(outcome string) string {
 
 // handleAccountRestorePlan reads the account once, like a backup.
 func (h *Handler) handleAccountRestorePlan(w http.ResponseWriter, r *http.Request, d *DebridAccounts) {
-	id, ok := accountBackupID(r, d)
-	if !ok {
-		writeError(w, http.StatusNotFound, "not_found", "That backup is not on this server.")
-		return
-	}
+	id := r.PathValue("id")
 	account, _, err := d.readAccount(r)
 	var plan AccountRestorePlan
 	var expires time.Time
@@ -333,7 +320,7 @@ func restoreView(s restoreStatus) accountRestoreView {
 	case restoreNone:
 		out.Message = "No restore is running, and none has run since the server started."
 	case restoreInterrupted:
-		out.Message = "The server ended while this restore ran, and it does not go on by itself. The audit log lists what was sent. Make a new plan to put back the rest."
+		out.Message = "The server ended while this restore ran, and it does not go on by itself. The audit log lists what was recorded; the last request before the end may be missing. Make a new plan to put back the rest."
 	}
 	if s.counted {
 		out.Sent, out.Remaining, out.Outcomes = &s.sent, &s.remaining, map[string]int{}

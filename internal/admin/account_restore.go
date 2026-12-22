@@ -66,7 +66,8 @@ type AccountRestoreResult struct {
 
 type restorePreview struct {
 	backup              string
-	open                []int // rows left by an Apply that did not finish
+	number              uint64 // see AccountBackups.previews
+	open                []int  // rows left by an Apply that did not finish
 	sent                int
 	mayDownload         bool
 	listing             *debrid.RestoreListing // of the last Apply
@@ -106,7 +107,7 @@ func (b *AccountBackups) Plan(ctx context.Context, id, provider string) (Account
 	if err != nil {
 		return AccountRestorePlan{}, err
 	}
-	return b.offer(p)
+	return b.offer(p, true)
 }
 
 // preview reads what putting the backup back would do. Nobody can apply it
@@ -117,6 +118,10 @@ func (b *AccountBackups) preview(ctx context.Context, id, provider string) (rest
 	if err != nil {
 		return none, err
 	}
+	b.mu.Lock()
+	b.previews++
+	number := b.previews
+	b.mu.Unlock()
 	data, err := b.Download(ctx, id)
 	if err != nil {
 		return none, err
@@ -168,17 +173,25 @@ func (b *AccountBackups) preview(ctx context.Context, id, provider string) (rest
 		}
 		plan.Rows = append(plan.Rows, row)
 	}
-	return restorePreview{backup: id, plan: plan, owner: owner, account: o.AccountFP, credential: o.CredentialFP}, nil
+	return restorePreview{backup: id, number: number, plan: plan, owner: owner, account: o.AccountFP, credential: o.CredentialFP}, nil
 }
 
-// offer gives p a token, in place of any earlier one for its backup, when
-// there is something to choose. It keeps a private snapshot, so the caller
-// can choose indices but cannot change the rows.
-func (b *AccountBackups) offer(p restorePreview) (AccountRestorePlan, error) {
+// offer ends any earlier plan of p's backup and gives p a token, when it may
+// have one and there is something to choose. A preview that started after p
+// stays. It keeps a private snapshot, so the caller can choose indices but
+// cannot change the rows.
+func (b *AccountBackups) offer(p restorePreview, token bool) (AccountRestorePlan, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.previewed[p.backup] > p.number {
+		return AccountRestorePlan{}, errRestorePlan
+	}
+	if b.previewed == nil {
+		b.previewed = make(map[string]uint64)
+	}
+	b.previewed[p.backup] = p.number
 	delete(b.plans, p.backup)
-	if !slices.ContainsFunc(p.plan.Rows, AccountRestoreRow.canChoose) {
+	if !token || !slices.ContainsFunc(p.plan.Rows, AccountRestoreRow.canChoose) {
 		return p.plan, nil
 	}
 	now := b.now()
@@ -232,31 +245,39 @@ func (b *AccountBackups) expires(token string) (time.Time, bool) {
 
 // take hands over what the token stands for, its open rows being the ones to
 // work on. From then on the token is spent and the caller alone has the plan.
-// accept, when set, has the last word. A refusal leaves the token good.
-func (b *AccountBackups) take(ctx context.Context, token string, choice AccountRestoreChoice, accept func(*restorePreview) error) (restorePreview, error) {
+// accept, when set, has the last word. A refusal leaves the token good, and
+// putBack makes it good again when nothing was begun.
+func (b *AccountBackups) take(ctx context.Context, token string, choice AccountRestoreChoice, accept func(*restorePreview) error) (p restorePreview, putBack func(), err error) {
 	owner, err := backupOwner(ctx)
 	if err != nil {
-		return restorePreview{}, err
+		return restorePreview{}, nil, err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for id, p := range b.plans {
+	for id, offered := range b.plans {
+		p := offered
 		if p.plan.Token != token || p.owner != owner || !b.now().Before(p.expires) {
 			continue
 		}
 		if err := p.choose(choice.Rows); err != nil {
-			return restorePreview{}, err
+			return restorePreview{}, nil, err
 		}
 		p.mayDownload = p.mayDownload || choice.MayDownload
 		if accept != nil {
 			if err := accept(&p); err != nil {
-				return restorePreview{}, err
+				return restorePreview{}, nil, err
 			}
 		}
 		delete(b.plans, id)
-		return p, nil
+		return p, func() {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			if _, newer := b.plans[id]; !newer {
+				b.plans[id] = offered
+			}
+		}, nil
 	}
-	return restorePreview{}, errRestorePlan
+	return restorePreview{}, nil, errRestorePlan
 }
 
 // choose opens the given rows of a plan. An unfinished restore has its open
@@ -292,7 +313,7 @@ func (p *restorePreview) choose(rows []int) error {
 // ended this Apply; unless the account is another one, the rows it did not
 // reach can still be gone on with.
 func (b *AccountBackups) Apply(ctx context.Context, token string, choice AccountRestoreChoice) (AccountRestoreResult, error) {
-	p, err := b.take(ctx, token, choice, nil)
+	p, _, err := b.take(ctx, token, choice, nil)
 	if err != nil {
 		return AccountRestoreResult{}, err
 	}
