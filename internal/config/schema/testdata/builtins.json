@@ -51,7 +51,7 @@
           "more": [
             {
               "help": {
-                "source": "0.0.0.0 listens on every network interface."
+                "source": "Applies only to Ether's main port. 0.0.0.0 listens on every network interface."
               },
               "key": "bindAddress",
               "kind": "text",
@@ -2011,7 +2011,7 @@
           "more": [
             {
               "help": {
-                "source": "0.0.0.0 listens on every network interface."
+                "source": "Applies only to Ether's main port. 0.0.0.0 listens on every network interface."
               },
               "key": "bindAddress",
               "kind": "text",

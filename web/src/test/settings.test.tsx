@@ -163,6 +163,11 @@ describe("Settings", () => {
       await screen.findByRole("button", { name: "More options: Server address" }, WAIT),
     );
     expect(screen.getByLabelText("Listen address")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        "Applies only to Ether's main port. 0.0.0.0 listens on every network interface.",
+      ),
+    ).toBeInTheDocument();
     overview.unmount();
 
     renderAppWith("/apps/jellyfin", (method, path) => {

@@ -68,7 +68,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "Applies only to Ether's main port. 0.0.0.0 listens on every network interface.",
                 },
                 kind: "text",
               },
@@ -2146,7 +2147,8 @@ export const descriptors: Descriptor<SettingsSchemaMeta>[] = [
                   source: "Listen address",
                 },
                 help: {
-                  source: "0.0.0.0 listens on every network interface.",
+                  source:
+                    "Applies only to Ether's main port. 0.0.0.0 listens on every network interface.",
                 },
                 kind: "text",
               },

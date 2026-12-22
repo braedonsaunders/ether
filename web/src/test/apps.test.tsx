@@ -477,6 +477,9 @@ describe("Apps connection hub", () => {
         .length,
     ).toBeGreaterThanOrEqual(1);
     expect(screen.getByRole("link", { name: "http://192.168.1.2:8098" })).toBeInTheDocument();
+    expect(screen.getByText("Listen address")).toBeInTheDocument();
+    expect(screen.getByText("127.0.0.1:8098")).toBeInTheDocument();
+    expect(screen.getByRole("spinbutton", { name: "Port" })).toHaveValue(8096);
   });
 
   it("edits and saves a dedicated app port on the app page alongside Connect a device", async () => {
@@ -542,6 +545,23 @@ describe("Apps connection hub", () => {
     expect(
       await screen.findByRole("link", { name: "http://192.168.68.65:8099" }),
     ).toBeInTheDocument();
+  });
+
+  it("explains when an app shares the main port without offering its own port setting", async () => {
+    apiFetch.mockImplementation(async (path: string) => {
+      if (path === "/config") return defaultConfig();
+      if (path === "/frontends") {
+        return [row("stremio", "Stremio", true, { status: { addresses: [] } })];
+      }
+      if (path === "/frontends/stremio/settings") return {};
+      throw new Error(`Unexpected request: ${path}`);
+    });
+    renderApps("/apps/stremio");
+    expect(
+      await screen.findByText("Uses Ether's main port. This app has no separate port setting."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("spinbutton", { name: "Port" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Listen address")).not.toBeInTheDocument();
   });
 
   it("places Watch inside Vela's address card and shows Vela-specific setup steps", async () => {
@@ -1195,6 +1215,7 @@ describe("Apps connection hub", () => {
         "Listening on dedicated port 8098. /vela is turned off on Ether's main port.",
       ),
     ).toBeInTheDocument();
+    expect(screen.getByText("127.0.0.1:8098")).toBeInTheDocument();
     expect(appName).toHaveValue("Movie Night");
     fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() =>

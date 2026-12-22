@@ -210,18 +210,16 @@ export const entries: Record<string, Explain> = {
       return t("Listen address");
     },
     get summary() {
-      return t("The network interface Ether listens on. 0.0.0.0 listens on every interface.");
+      return t("Applies only to Ether's main port. 0.0.0.0 listens on every network interface.");
     },
     tier: "expert",
     aliases: ["0.0.0.0", "interface", "ip address", "localhost only", "listen ip"],
     config: "server.bindAddress",
     get what() {
-      return t(
-        "The network address Ether listens on. 0.0.0.0 means every network connection on the machine.",
-      );
+      return t("Dedicated app ports use their own listeners.");
     },
     get impact() {
-      return t("Choosing a single address stops other networks from reaching Ether.");
+      return t("Choosing one address limits where apps can reach the main port.");
     },
     get avoidWhen() {
       return t("You do not know your network layout: a wrong value can lock out apps.");

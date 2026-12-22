@@ -73,7 +73,7 @@ export const SERVER: FieldGroup[] = localized(() => [
         key: "bindAddress",
         label: t("Listen address"),
         kind: "text",
-        help: t("0.0.0.0 listens on every network interface."),
+        help: t("Applies only to Ether's main port. 0.0.0.0 listens on every network interface."),
       },
       {
         key: "privatePort",

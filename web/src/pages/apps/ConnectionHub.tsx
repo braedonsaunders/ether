@@ -901,6 +901,9 @@ export function AppAddressCard({
   }, [savedPlexPort]);
 
   const editableDedicatedPort = DEDICATED_PORT_APPS.has(id);
+  const listenAddresses =
+    info.enabled && (editableDedicatedPort || velaPort?.port) ? info.status.addresses : undefined;
+  const velaListeningPort = velaPort?.port ? portFromEndpoint(listenAddresses?.[0]) : undefined;
   const mainPortLock = useAppOptional()?.boot?.environmentLocks?.["server.port"];
   const editablePlexPort = id === "plex" && onSavePlexPort != null;
   const plexPortDirty = plexPortText.trim() !== String(savedPlexPort);
@@ -1118,18 +1121,20 @@ export function AppAddressCard({
           setting="apps-app-port"
           title={t("Port")}
           description={
-            velaPort.port && !velaPort.serveOnMainPort
+            velaListeningPort && !velaPort.serveOnMainPort
               ? t("Listening on dedicated port {port}. /vela is turned off on Ether's main port.", {
-                  port: String(velaPort.port),
+                  port: String(velaListeningPort),
                 })
-              : velaPort.port
+              : velaListeningPort
                 ? t("Listening on dedicated port {port} and Ether's main port ({mainPort}).", {
-                    port: String(velaPort.port),
+                    port: String(velaListeningPort),
                     mainPort: String(serverPort ?? 32400),
                   })
-                : t(
-                    "Shared on Ether's main port. Use a dedicated port if your reverse proxy gives Vela its own address.",
-                  )
+                : velaPort.port
+                  ? t("Dedicated port")
+                  : t(
+                      "Shared on Ether's main port. Use a dedicated port if your reverse proxy gives Vela its own address.",
+                    )
           }
           control={
             <div className="flex items-center gap-2">
@@ -1145,7 +1150,7 @@ export function AppAddressCard({
       ) : (
         <SettingsRow
           title={t("Port")}
-          description={t("Shared on Ether's main port.")}
+          description={t("Uses Ether's main port. This app has no separate port setting.")}
           control={
             <span className="rounded-md border border-border bg-bg-subtle px-2.5 py-1 font-mono text-xs text-fg">
               {serverPort ?? 32400}
@@ -1153,6 +1158,14 @@ export function AppAddressCard({
           }
         />
       )}
+      {listenAddresses?.length ? (
+        <SettingsRow
+          title={t("Listen address")}
+          control={
+            <code className="break-all font-mono text-xs">{listenAddresses.join(", ")}</code>
+          }
+        />
+      ) : null}
       {publishedAddressLock ? (
         <SettingsRow
           setting="publishedAddresses"
