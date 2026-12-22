@@ -216,6 +216,25 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("the wire capture does not establish a native Plex 720p/4000 cap")
     phases = {e["phase"]: utc(e["utc"]) for e in events if e.get("event") == "phase"}
     viewers = {v["requestedCapKbps"]: v for v in media["viewers"]}
+    first_media = {
+        cap: next((s for s in viewers.get(cap, {}).get("segments", []) if s.get("videoFrames", 0) > 0), None)
+        for cap in (0, 4000)
+    }
+    plex_first = first_media[4000]
+    applied = wire.get("applied") or {}
+    sessions = wire.get("sessions") or {}
+    plex_session = sessions.get("tune")
+    application_proven = False
+    if (
+        plex_first is not None and plex_first.get("fetchedAt")
+        and plex_session and plex_session == sessions.get(wire.get("stage")) == sessions.get("media") == applied.get("session")
+        and applied.get("maxHeight") == 720 and applied.get("maxBitrateKbps") == 4000
+        and isinstance(applied.get("firstSequence"), int) and 0 <= applied["firstSequence"] <= plex_first["seq"]
+        and applied.get("utc")
+    ):
+        application_proven = utc(applied["utc"]) <= utc(plex_first["fetchedAt"])
+    if not application_proven:
+        failures.append("no observed cap application and leased sequence before Plex's first media on the same session")
     physical = [e for e in events if e.get("event") == "physical" and e.get("phase") != "closed"]
     if not physical or any(e["count"] > 2 or e["count"] != len(set(e["pids"])) or e["limit"] != 2 for e in physical):
         failures.append("physical evidence must count at most two encoders throughout")
@@ -248,7 +267,7 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("no stable channel encoder served both clients before and during VOD")
     for cap in (0, 4000):
         viewer = viewers.get(cap, {})
-        first = next((s for s in viewer.get("segments", []) if s.get("videoFrames", 0) > 0), None)
+        first = first_media[cap]
         if cap == 4000 and (
             first is None or first.get("height") != 720 or (first.get("publishedKbps") or 0) <= 0 or first["publishedKbps"] > 4000
         ):
@@ -265,10 +284,7 @@ def check_plex_case(media_path, event_path, wire_path):
         failures.append("no real forced movie transcode with decodable media")
     return {
         "sha": case["sha"], "limit": case["limit"], "wire": wire,
-        "firstMediaByCap": {
-            cap: next((s for s in viewers.get(cap, {}).get("segments", []) if s.get("videoFrames", 0) > 0), None)
-            for cap in (0, 4000)
-        },
+        "capAppliedBeforeFirstMedia": application_proven, "firstMediaByCap": first_media,
         "stablePids": {phase: sorted(pids) for phase, pids in sampled_pids.items()},
         "simultaneousChannelMedia": observations, "vodOutcome": outcome,
         "vodFirstDecodableFetchSeconds": vod.get("firstDecodableFetchSeconds"), "failures": failures,
