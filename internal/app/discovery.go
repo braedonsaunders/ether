@@ -563,6 +563,15 @@ func (a *App) fanartFallbackLogo(ctx context.Context, t *core.Title, _ string) s
 	return got.Logos[0].FilePath
 }
 
+func hasTextlessVariant(variants []overlays.Variant) bool {
+	for _, v := range variants {
+		if v.Path != "" && strings.TrimSpace(v.Language) == "" {
+			return true
+		}
+	}
+	return false
+}
+
 func appendUniqueVariants(dst []overlays.Variant, src []core.ArtworkImageFile) []overlays.Variant {
 	if len(src) == 0 {
 		return dst
@@ -637,11 +646,20 @@ func (a *App) artworkVariants(ctx context.Context, t *core.Title, lang string) (
 		out.Backdrops = appendUniqueVariants(out.Backdrops, images.Backdrops)
 		out.Stills = appendUniqueVariants(out.Stills, images.Still)
 	}
-	if t != nil && a.catalog != nil && primarySource != core.MetadataFanart {
-		if fanartSrc := a.catalog.MetadataSources().Get(core.MetadataFanart); fanartSrc != nil && fanartSrc.Configured() && fanartSrc.Capabilities().Images {
-			if extra := a.sourceArtworkVariants(ctx, t, fanartSrc); extra != nil {
-				out.Posters = appendUniqueVariants(out.Posters, extra.Posters)
-				out.Backdrops = appendUniqueVariants(out.Backdrops, extra.Backdrops)
+	if t != nil && a.catalog != nil && primarySource != core.MetadataFanart && !artwork.IsCachedArtworkOnly(ctx) {
+		needFanart := true
+		switch overlays.RenderVariantTarget(ctx) {
+		case "poster":
+			needFanart = !hasTextlessVariant(out.Posters)
+		case "backdrop":
+			needFanart = !hasTextlessVariant(out.Backdrops)
+		}
+		if needFanart {
+			if fanartSrc := a.catalog.MetadataSources().Get(core.MetadataFanart); fanartSrc != nil && fanartSrc.Configured() && fanartSrc.Capabilities().Images {
+				if extra := a.sourceArtworkVariants(ctx, t, fanartSrc); extra != nil {
+					out.Posters = appendUniqueVariants(out.Posters, extra.Posters)
+					out.Backdrops = appendUniqueVariants(out.Backdrops, extra.Backdrops)
+				}
 			}
 		}
 	}

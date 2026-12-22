@@ -559,12 +559,28 @@ type resolvedArtwork struct {
 	BackdropTextless bool
 }
 
-func (s *Service) providerVariants(ctx context.Context, t *core.Title, lang string) (Artwork, error) {
+type renderVariantTargetKey struct{}
+
+// RenderVariantTarget returns "poster" or "backdrop" when Variants is called
+// during live studio rendering, or "" when called for full variant browsing
+// (e.g. the Poster Studio artwork picker).
+func RenderVariantTarget(ctx context.Context) string {
+	target, _ := ctx.Value(renderVariantTargetKey{}).(string)
+	return target
+}
+
+func (s *Service) providerVariants(ctx context.Context, t *core.Title, lang string, target artworkTarget) (Artwork, error) {
 	if s.o.Variants == nil || t == nil || artwork.IsCachedArtworkOnly(ctx) {
 		return Artwork{}, core.ErrNotAvailable
 	}
 	bounded, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
+	switch target {
+	case artworkTargetPoster:
+		bounded = context.WithValue(bounded, renderVariantTargetKey{}, "poster")
+	case artworkTargetLandscape:
+		bounded = context.WithValue(bounded, renderVariantTargetKey{}, "backdrop")
+	}
 	return s.o.Variants(bounded, t, lang)
 }
 
@@ -595,9 +611,15 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	res.FallbackBackdrop = chosenBackdrop
 	res.BackdropPinned = v.PinnedBackdrop != ""
 
-	wantsTextless := cfg.ArtworkMode == ArtworkModeTextlessOnly ||
-		(cfg.ArtworkMode == ArtworkModeTextless && (s.logoPath(ctx, t, lang) != "" || cfg.wantsStudioTitle(t)))
-	if !wantsTextless || t.Type == core.TypeEpisode {
+	if t.Type == core.TypeEpisode {
+		return res
+	}
+	wantsTextless := cfg.ArtworkMode == ArtworkModeTextlessOnly
+	if !wantsTextless && cfg.ArtworkMode == ArtworkModeTextless {
+		wantsTextless = t.LogoPath != "" || cfg.wantsStudioTitle(t) ||
+			(allowProviderVariants && s.logoPath(ctx, t, lang) != "")
+	}
+	if !wantsTextless {
 		return res
 	}
 
@@ -609,7 +631,7 @@ func (s *Service) resolveArtwork(ctx context.Context, u *core.User, t *core.Titl
 	loadProvider := func() (Artwork, error) {
 		if !provLoaded {
 			provLoaded = true
-			provArt, provErr = s.providerVariants(ctx, t, lang)
+			provArt, provErr = s.providerVariants(ctx, t, lang, target)
 			if provErr != nil && !errors.Is(provErr, core.ErrNotAvailable) && !errors.Is(provErr, core.ErrNotFound) && !errors.Is(provErr, core.ErrUnsupported) {
 				kitimages.MarkNoStore(ctx)
 			}
