@@ -56,7 +56,7 @@ func TestHomeReusesThreeIndependentlySettledPluginShelves(t *testing.T) {
 			kindVideoHubExperience: &kindVideoHubExperience{Experience: frontend.NoopExperience()},
 			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, view, _ string) ([]frontend.Row, error) {
 				reads.Add(1)
-				timer := time.NewTimer(150 * time.Millisecond)
+				timer := time.NewTimer(pluginShelfHomeWait + 50*time.Millisecond)
 				defer timer.Stop()
 				select {
 				case <-ctx.Done():
@@ -100,7 +100,7 @@ func TestHomeReusesThreeIndependentlySettledPluginShelves(t *testing.T) {
 			strings.Contains(first.Body.String(), "Library 9") {
 			t.Fatalf("Home while the shelves were running: %d %v %s", first.Code, first.Header(), first.Body.String())
 		}
-		time.Sleep(300 * time.Millisecond)
+		time.Sleep(pluginShelfHomeWait + 100*time.Millisecond)
 		synctest.Wait()
 		if frontend.HomeWorkEpoch() != epoch {
 			t.Fatal("Plex shelf completions invalidated unrelated Home work")
@@ -117,6 +117,59 @@ func TestHomeReusesThreeIndependentlySettledPluginShelves(t *testing.T) {
 		}
 		if before != 2 || builds.Load() != before || reads.Load() != 3 {
 			t.Fatalf("page builds before reopen %d, total builds %d, shelf reads %d; want 2/2/3", before, builds.Load(), reads.Load())
+		}
+	})
+}
+
+func TestLandedPluginShelvesSurviveUnrelatedHomeSettlement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var reads atomic.Int32
+		release := make(chan struct{})
+		exp := &revisionedPluginShelfExperience{pluginShelfTestExperience: &pluginShelfTestExperience{
+			kindVideoHubExperience: &kindVideoHubExperience{Experience: frontend.NoopExperience()},
+			read: func(ctx context.Context, _ *frontend.Viewer, _ frontend.Device, view, _ string) ([]frontend.Row, error) {
+				reads.Add(1)
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-release:
+					return []frontend.Row{{ID: "library-" + view}}, nil
+				}
+			},
+		}}
+		srv := newTestServer(testServerDeps{Experience: exp})
+		defer srv.Close()
+		newHome := func() context.Context {
+			ctx := context.WithValue(t.Context(), homePluginReadKey{}, &atomic.Bool{})
+			ctx = context.WithValue(ctx, pluginHomeDeadlineKey{}, time.Now().Add(10*time.Millisecond))
+			return reqmemo.With(ctx)
+		}
+		pr := &Request{User: &ownerUser, Product: "Plex for Apple TV", Platform: "tvOS"}
+		ctx := newHome()
+		for _, id := range []int{9, 10, 11} {
+			rows, _, err := srv.readPluginShelfRows(ctx, pr, Section{ID: id}, exp, nil)
+			if err != nil || len(rows.Rows) != 0 {
+				t.Fatalf("slow shelf %d was not deferred: %v, %v", id, rows, err)
+			}
+		}
+		frontend.HomeWorkSettled()
+		close(release)
+		synctest.Wait()
+		frontend.HomeWorkSettled()
+		ctx = newHome()
+		for _, id := range []int{9, 10, 11} {
+			rows, stale, err := srv.readPluginShelfRows(ctx, pr, Section{ID: id}, exp, nil)
+			if err != nil || stale || len(rows.Rows) != 1 || rows.Rows[0].ID != fmt.Sprintf("library-%d", id) {
+				t.Fatalf("landed shelf %d was lost after unrelated settlement: %v, %v, %v", id, rows, stale, err)
+			}
+		}
+		if count := reads.Load(); count != 3 {
+			t.Fatalf("shelf reads after unrelated settlement = %d, want 3", count)
+		}
+		exp.revision = "new library membership"
+		_, _, err := srv.readPluginShelfRows(newHome(), pr, Section{ID: 9}, exp, nil)
+		if err != nil || reads.Load() != 4 {
+			t.Fatalf("changed membership must read the shelf again: %v, reads=%d", err, reads.Load())
 		}
 	})
 }
@@ -336,8 +389,8 @@ func TestPluginRecommendedWaitsForColdShelvesWithinResponseBudget(t *testing.T) 
 		if rr := <-slowFirst; rr.Code != http.StatusOK || rr.Header().Get("X-Ether-Home-Partial") != "1" || rr.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("Recommended at cutoff: status=%d headers=%v body=%s", rr.Code, rr.Header(), rr.Body.String())
 		}
-		if waited := time.Since(started); waited != pluginShelfHomeReadBudget {
-			t.Errorf("a blocked plugin held Recommended for %s, want %s", waited, pluginShelfHomeReadBudget)
+		if waited := time.Since(started); waited != pluginShelfHomeWait {
+			t.Errorf("a blocked plugin held Recommended for %s, want %s", waited, pluginShelfHomeWait)
 		}
 		close(release)
 		assertComplete := func(rr *httptest.ResponseRecorder, wantPrivate bool) {
@@ -530,7 +583,7 @@ func TestColdHomeRetainedPluginLookupSharesOneBoundedDeadline(t *testing.T) {
 				t.Fatalf("expired retained read returned %v, %v", got, err)
 			}
 		}
-		if elapsed := time.Since(started); reads != 1 || elapsed != pluginShelfHomeReadBudget {
+		if elapsed := time.Since(started); reads != 1 || elapsed != pluginShelfHomeWait {
 			t.Fatalf("cold Home spent %v in %d retained reads", elapsed, reads)
 		}
 	})
@@ -558,8 +611,8 @@ func TestColdHomeOrdinaryPluginReadsShareOneDeadline(t *testing.T) {
 				t.Fatalf("blocked shelf %d returned %v, %v", id, got, err)
 			}
 		}
-		if elapsed := time.Since(started); elapsed != pluginShelfHomeReadBudget {
-			t.Fatalf("two blocked shelves held Home for %s, want %s", elapsed, pluginShelfHomeReadBudget)
+		if elapsed := time.Since(started); elapsed != pluginShelfHomeWait {
+			t.Fatalf("two blocked shelves held Home for %s, want %s", elapsed, pluginShelfHomeWait)
 		}
 	})
 }
@@ -962,7 +1015,7 @@ func TestColdPluginShelfReadDoesNotHoldHome(t *testing.T) {
 		for _, path := range paths {
 			start := time.Now()
 			rr := serve(path)
-			if waited := time.Since(start); rr.Code != http.StatusOK || waited > pluginShelfHomeReadBudget ||
+			if waited := time.Since(start); rr.Code != http.StatusOK || waited > pluginShelfHomeWait ||
 				rr.Header().Get("X-Ether-Home-Partial") != "1" || rr.Header().Get("Cache-Control") != "no-store" ||
 				strings.Contains(rr.Body.String(), "Opening Cut") {
 				t.Fatalf("%s during a cold plugin read: status=%d waited=%v body=%s", path, rr.Code, waited, rr.Body.String())

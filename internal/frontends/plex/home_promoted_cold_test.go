@@ -92,7 +92,7 @@ func TestPinnedPromotedHomeCollectsShelvesWhileNativeRowsLoad(t *testing.T) {
 									return nil, frontend.ErrForbidden
 								}
 								reads[id-9].Add(1)
-								time.Sleep(150 * time.Millisecond)
+								time.Sleep(450 * time.Millisecond)
 								return []frontend.Row{{ID: rowIDs[id-9], Title: fmt.Sprintf("Featured %d", id), Items: []frontend.Title{{
 									Key: frontend.PluginKey(int64(id * 100)), Type: frontend.TypeMovie, Title: fmt.Sprintf("Clip %d", id),
 									ContentRating: "PG", KindLevel: "clip", LibraryID: frontend.LibraryID(id),
@@ -113,7 +113,11 @@ func TestPinnedPromotedHomeCollectsShelvesWhileNativeRowsLoad(t *testing.T) {
 					srv.handlePromotedHubs(rr, httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil))
 					return rr
 				}
+				started := time.Now()
 				first := serve()
+				if elapsed := time.Since(started); elapsed != 450*time.Millisecond {
+					t.Fatalf("native and shelf builds took %v, want 450ms overlapped", elapsed)
+				}
 				body := first.Body.String()
 				if first.Code != http.StatusOK || first.Header().Get("X-Ether-Home-Partial") != "" ||
 					first.Header().Get("Cache-Control") == "no-store" || !strings.Contains(body, movie.Title) {
@@ -137,8 +141,8 @@ func TestPinnedPromotedHomeCollectsShelvesWhileNativeRowsLoad(t *testing.T) {
 				if n := recommender.builds.Load(); n != 1 {
 					t.Errorf("native Home built %d times, want 1", n)
 				}
-				if n := retainedReads.Load(); n != 0 {
-					t.Errorf("retained shelf lookups = %d, want 0 after ordinary shelves are ready", n)
+				if n := retainedReads.Load(); n != 1 {
+					t.Errorf("retained shelf lookups = %d, want 1 while the ordinary shelves finish", n)
 				}
 				for i, rowID := range rowIDs {
 					if count := reads[i].Load(); (i < want && count != 1) || (i >= want && count != 0) {
@@ -241,8 +245,8 @@ func TestPinnedPromotedHomeWaitsForColdPluginShelves(t *testing.T) {
 				}
 				started := time.Now()
 				first := serve()
-				if waited := time.Since(started); tc.slow && waited != pluginShelfHomeReadBudget {
-					t.Errorf("a blocked plugin held Home for %s, want %s", waited, pluginShelfHomeReadBudget)
+				if waited := time.Since(started); tc.slow && waited != pluginShelfHomeWait {
+					t.Errorf("a blocked plugin held Home for %s, want %s", waited, pluginShelfHomeWait)
 				}
 				if tc.slow {
 					srv.pluginShelfLastGood.mu.Lock()
