@@ -89,6 +89,8 @@ var tierTouchSources = []touchSource{
 	// releases are bound to (an episode of a kept show).
 	{table: "keep_titles", column: "title_key", tierA: true},
 	{table: "keep_bindings", column: "title_key", tierA: true},
+	// Kept for a while after the title is no longer kept, and shown with it.
+	{table: "keep_history", column: "title_key", tierA: true},
 	{table: "arr_titles", column: "key", tierA: true},
 	{table: "local_files", column: "title_key", tierA: true, where: "match_state='matched'"},
 	// Imported folder overrides store a bare TMDB id.

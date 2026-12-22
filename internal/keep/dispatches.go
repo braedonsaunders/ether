@@ -62,6 +62,10 @@ type Dispatch struct {
 	AuthorizedAt time.Time // database time
 	ReadAt       time.Time // when its next account reading is due
 	UpdatedAt    time.Time
+
+	// Search is the search that chose the release, for the title's history
+	// alone: BeginDispatch records it, the row does not.
+	Search *HistorySearch
 }
 
 // Dispatch states. Every row is open: closing removes it.
@@ -280,7 +284,12 @@ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'[]',0,?,?,?) ON CO
 		}
 		out, err = scanDispatch(tx.QueryRowContext(ctx, `UPDATE keep_dispatches SET authorized_at=?,read_at=?,updated_at=? WHERE id=? RETURNING `+dispatchColumns,
 			ms(at), ms(at.Add(DispatchReadAfter)), ms(at), rowID))
-		return err
+		if err != nil {
+			return err
+		}
+		begun := out
+		begun.Search = d.Search
+		return st.recordStarted(ctx, begun, at)
 	})
 	if errors.Is(err, sql.ErrNoRows) || errors.Is(err, ErrNotFound) {
 		return Dispatch{}, ErrStale

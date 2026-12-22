@@ -83,6 +83,9 @@ type Result struct {
 	// runner applies it and the job's continuation (Continuation) in one
 	// transaction, keep.SettleDispatch, under the job's latest lease.
 	Settle *keep.Settlement
+	// Search is the search this step ran, if it answered, for the title's
+	// history: recorded with the result unless BeginDispatch recorded it.
+	Search *keep.HistorySearch
 }
 
 type action uint8

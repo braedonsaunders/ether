@@ -278,6 +278,9 @@ func (p *pass) Run(ctx context.Context, j keep.Job) (out runner.Result) {
 		sawPrivate = picked && d.result.PickPrivate
 		// Keep's own refusals the search met, recorded with the verdict.
 		d.result.Coverage = strings.Join(coverage.KeepCoverage(), ",")
+		if d.result.Search != nil {
+			d.result.Search.Coverage = d.result.Coverage
+		}
 		if ctx.Err() != nil {
 			return runner.Result{Err: ctx.Err()}
 		}
@@ -397,6 +400,7 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	// at most a day, spread a little so titles do not wake together.
 	var gap *core.KeepGapError
 	shareWait, capped := false, false
+	chose := func(core.Release, string) {}
 	if errors.As(searchErr, &gap) {
 		if gap.Share && prior.ShareWaits >= maxShareWaits {
 			searchErr = nil
@@ -445,6 +449,15 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 			d.result.ResumeRelease = kept.encode()
 		}()
 	}
+	if searchErr == nil {
+		// Set before the pick narrows the rows; the choice is filled in
+		// below. Every exit carries it to the history.
+		search := &keep.HistorySearch{Found: len(rows)}
+		defer func() { d.result.Search = search }()
+		chose = func(r core.Release, why string) {
+			search.Name, search.Size, search.Why = r.Name, r.Size, why
+		}
+	}
 	if picked {
 		rows, prior = prior.exact(rows)
 		// Every exit says whether the pick is private now (Run, resolve).
@@ -462,9 +475,11 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 	var best Resume
 	switch {
 	case picked && len(rows) != 0:
+		chose(rows[0], keep.ChosePicked)
 		// A pick's cursor always carries its whole identity.
 		best = prior.pick()
 	case len(rows) != 0:
+		chose(rows[0], keep.ChoseBest)
 		best = Resume{Version: 1, Source: rows[0].IndexerID, Release: rows[0].ID}
 	}
 	var attempts []keep.Attempt
@@ -531,6 +546,8 @@ func (p *pass) match(ctx context.Context, t *core.Title, profile string, prior R
 		if outcome == "matched" {
 			if picked {
 				d.binding.BoundBy = keep.BoundByPick
+			} else {
+				chose(r, keep.ChoseHeld)
 			}
 			d.result = runner.Result{Verdict: runner.Matched, Attempts: attempts}
 			return d

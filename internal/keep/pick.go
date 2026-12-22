@@ -285,7 +285,10 @@ func (s Service) Pick(ctx context.Context, p Principal, key core.RatingKey, toke
 		if err != nil {
 			return err
 		}
-		return st.revokeChoices(ctx, k.ID, key)
+		if err := st.revokeChoices(ctx, k.ID, key); err != nil {
+			return err
+		}
+		return st.recordNow(ctx, HistoryEvent{Title: key, Event: EventPicked, Name: row.Name, Size: row.Size, Actor: p.ID})
 	})
 	if err != nil {
 		return "", err
@@ -338,7 +341,11 @@ func (s Service) ClearPick(ctx context.Context, p Principal, key core.RatingKey)
 		if err != nil {
 			return err
 		}
-		return st.revokeChoices(ctx, k.ID, key)
+		if err := st.revokeChoices(ctx, k.ID, key); err != nil {
+			return err
+		}
+		pick, _ := ParsePick(j.ResumeRelease)
+		return st.recordNow(ctx, HistoryEvent{Title: key, Event: EventPickCleared, Name: pick.Name, Size: pick.Size, Actor: p.ID})
 	})
 	if err != nil {
 		return err

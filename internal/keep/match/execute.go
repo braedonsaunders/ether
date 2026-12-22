@@ -69,6 +69,14 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	}
 	rel := d.candidates[i]
 	rel.InfoHash = rel.TorrentInfoHash()
+	if r.Search != nil {
+		chosen := *r.Search
+		chosen.Name, chosen.Size = rel.Name, rel.Size
+		if i != 0 && chosen.Why == keep.ChoseBest {
+			chosen.Why = keep.ChoseNext
+		}
+		r.Search = &chosen
+	}
 	if i != 0 {
 		r.ResumeRelease = Resume{Version: 1, Source: rel.IndexerID, Release: rel.ID}.encode()
 	}
@@ -79,7 +87,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
 			return r
 		}
-		receipt, row, err := p.send(ctx, j, a, rel)
+		receipt, row, err := p.send(ctx, j, a, rel, r.Search)
 		// A sibling in this walk must see the new item and choose its own file.
 		if receipt.Sent || receipt.Outcome == debrid.KeepReused || receipt.Outcome == debrid.KeepPending {
 			p.changed(a.Fingerprint)
@@ -95,6 +103,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.WaitProviderID, r.WaitAccountFP, r.ReleaseDate = a.ProviderID, a.Fingerprint, t.Released
 		}
 		if row.ID != "" {
+			r.Search = nil // recorded with the add's start
 			r.Attempts = slices.DeleteFunc(r.Attempts, func(a keep.Attempt) bool { return a.ReleaseID == rel.ID })
 			p.answer(ctx, j, t, a, rel, row.ID, receipt, now, &r)
 			if full {
@@ -120,7 +129,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	return r
 }
 
-func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel core.Release) (debrid.KeepReceipt, keep.Dispatch, error) {
+func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel core.Release, search *keep.HistorySearch) (debrid.KeepReceipt, keep.Dispatch, error) {
 	ctx, cancel := context.WithTimeout(ctx, core.DebridProviderTimeout)
 	defer cancel()
 	var row keep.Dispatch
@@ -150,6 +159,7 @@ func (p *pass) send(ctx context.Context, j keep.Job, a debrid.KeepInventory, rel
 			ContentKey: req.InfoHash, ReleaseID: rel.ID, ReleaseName: rel.Name, ReleaseSize: rel.Size, Private: private, Target: target,
 			Purpose: req.Purpose, CachedOnly: req.CachedOnly, ClaimID: req.ClaimID, InstallID: p.InstallID,
 			JobID: j.ID, KeepID: j.KeepID, TitleKey: j.TitleKey, Node: j.OwnerNode,
+			Search: search,
 		})
 		return err
 	}

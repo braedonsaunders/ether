@@ -259,6 +259,8 @@ func (s *Store) Publish(ctx context.Context, j Job, h Hold, r Route, b Binding) 
 				refused = ErrStale
 			} else if err != nil {
 				return err
+			} else if err := st.record(ctx, at, HistoryEvent{Title: job.TitleKey, Event: EventTied, Detail: HistoryDetail{Reason: string(b.BoundBy)}, Name: h.Name, Size: h.Size, Account: r.ProviderID}); err != nil {
+				return err
 			}
 		}
 		return s.notify(ctx, tx)

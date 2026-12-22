@@ -384,6 +384,7 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if observing {
 		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
+	w.prune(ctx, recovered)
 	changed += handled + flags
 	reconErr = errors.Join(reconErr, evidenceErr)
 	left := err == nil && reconErr == nil && failed > 0
@@ -525,6 +526,40 @@ func (w worker) checkNeeds(ctx context.Context) error {
 	}
 	return nil
 }
+
+// prune walks the history once a day, on turns that run anyway and after
+// their work: pruneSteps short transactions a turn, and the next turn goes
+// on. A term's first walk waits an hour, so a start has nothing extra to do.
+// A failure is reported and tried again on a later turn: the history is
+// never a reason to run or to fail one.
+func (w worker) prune(ctx context.Context, now time.Time) {
+	if w.rs == nil {
+		return
+	}
+	if w.rs.pruneAt.IsZero() {
+		w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(pruneFirst)
+	}
+	if now.Before(w.rs.pruneAt) {
+		return
+	}
+	for range pruneSteps {
+		w.seams.note("history")
+		next, more, err := w.store.PruneHistory(ctx, w.rs.pruneAfter)
+		if err != nil {
+			report(ctx, err)
+			return
+		}
+		if w.rs.pruneAfter = next; !more {
+			w.rs.pruneAfter, w.rs.pruneAt = -1, now.Add(keep.HistoryPruneEvery)
+			return
+		}
+	}
+}
+
+const (
+	pruneSteps = 20
+	pruneFirst = time.Hour
+)
 
 func report(ctx context.Context, err error) {
 	if err != nil && ctx.Err() == nil && (!errors.Is(err, keep.ErrStale) || errors.Is(err, keep.ErrNotLeader)) {
@@ -668,6 +703,11 @@ func (w worker) advance(ctx context.Context, j keep.Job, a action, r Result) (ke
 		if !ok {
 			return keep.Job{}, keep.ErrStale
 		}
+		if valid && a == finish {
+			if err := tx.RecordStep(ctx, current, next, r.Search, now); err != nil {
+				return keep.Job{}, err
+			}
+		}
 		if valid && a == finish && r.Publish != nil {
 			if err := r.Publish(ctx, tx, current); err != nil {
 				return keep.Job{}, err
@@ -720,7 +760,7 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			}
 			if r.Settle != nil {
 				in := *r.Settle
-				in.Jitter = rand.Float64()
+				in.Jitter, in.Search = rand.Float64(), r.Search
 				_, err = w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r))
 			} else {
 				_, err = w.advance(ctx, j, finish, r)

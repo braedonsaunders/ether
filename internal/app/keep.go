@@ -130,12 +130,13 @@ func (a *App) keptAccounts() keep.ListAccounts {
 	if a.debrid == nil {
 		return out
 	}
-	out.Configured = a.debrid.KeepCredentials()
+	out.Configured, out.Kinds = a.debrid.KeepCredentials(), map[string]string{"usenet": "usenet"}
 	providers := slices.Clone(a.cfg.Read().Debrid.Providers)
 	slices.SortStableFunc(providers, func(a, b config.DebridProvider) int { return cmp.Compare(a.Priority, b.Priority) })
 	for _, p := range providers {
 		info, _ := debrid.LookupKind(p.Kind)
 		out.Services = append(out.Services, keep.ListService{ProviderID: p.ID, Label: info.Label})
+		out.Kinds[p.ID] = p.Kind
 	}
 	out.Services = append(out.Services, keep.ListService{ProviderID: "usenet", Label: "Usenet"})
 	return out

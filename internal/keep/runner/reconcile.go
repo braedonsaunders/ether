@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 )
@@ -43,6 +44,9 @@ type reconState struct {
 	after   string
 	walking time.Time
 	next    time.Time
+	// The walk over the history: where it goes on, and when the next starts.
+	pruneAfter core.RatingKey
+	pruneAt    time.Time
 }
 
 // reconciled is what one pass did: rows it settled or deferred and

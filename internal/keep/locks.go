@@ -16,8 +16,16 @@ import (
 // and the rows of one table in ascending key order. Several jobs are locked
 // only through lockIDs (ascending ID), and an update of several jobs then
 // changes only the IDs it locked (byIDs). SQLite serializes writers at
-// BEGIN. keep_list is after all of them: a transaction locks its rows once,
-// as its last writes (listFlush).
+// BEGIN.
+//
+// A complete reading and the confirmation of a loss take the rows of
+// keep_account_reads (lockReadings), then keep_account_freezes, before their
+// holds and routes, and no title, job or binding.
+//
+// After all of them comes keep_list, whose rows a transaction locks once,
+// near its end (listFlush). keep_history is never waited for, so an event can
+// be written at any point, and last of all what changed of a title's copies
+// (tellCopies). PruneHistory then locks the leadership alone.
 func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingKey) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(hold_id,0) FROM keep_bindings WHERE keep_id=? AND title_key=?`+store.ForUpdate(store.DialectOf(s.pool)), keepID, title).Scan(&id)

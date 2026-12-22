@@ -124,6 +124,7 @@ type ListAccounts struct {
 	Configured map[string]string
 	// Services names the service of each provider, in the owner's order.
 	Services []ListService
+	Kinds    map[string]string // each account's provider kind, for the history
 }
 
 type ListService struct{ ProviderID, Label string }
@@ -160,6 +161,12 @@ type listMarks struct {
 	changed  bool // what the list says changed (OnListChange)
 	wrote    bool // rows were written from accounts
 	left     bool // a full read must follow
+
+	// For the history (noteCopies): the accounts in use, the titles whose
+	// copies are written, and those an add or a tie is told of.
+	current map[string]string
+	copies  map[core.RatingKey]copyNote
+	tied    map[core.RatingKey]bool
 }
 
 // touchKeep and touchHold note a write that can change a keep's row; its
@@ -171,15 +178,24 @@ func (s *Store) touchHold(id int64) { s.touch(func(m *listMarks) { m.holds[id] =
 func (s *Store) tellList() { s.touch(func(m *listMarks) { m.changed = true }) }
 
 func (s *Store) touch(note func(*listMarks)) {
+	if m := s.listMarks(); m != nil && m.on {
+		note(m)
+	}
+}
+
+// listMarks are the marks of the transaction s writes in, which uses them
+// serially; nil outside one that Store.tx began.
+func (s *Store) listMarks() *listMarks {
 	tx, ok := s.db.(*sql.Tx)
 	if !ok {
-		return
+		return nil
 	}
 	s.changes.mu.Lock()
 	defer s.changes.mu.Unlock()
-	if p := s.changes.owned[tx]; p != nil && p.list.on {
-		note(&p.list)
+	if p := s.changes.owned[tx]; p != nil {
+		return &p.list
 	}
+	return nil
 }
 
 // OnListChange adds fn to the functions called after a commit that changed

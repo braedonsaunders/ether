@@ -266,6 +266,31 @@ func (s *Store) readReasons(ctx context.Context, p *Page, where string, args ...
 	}, args...)
 }
 
+// accountsNow is e.Accounts with the account each configured credential is
+// known to belong to, of the identities where selects.
+func (s *Store) accountsNow(ctx context.Context, e Evidence, where string, args ...any) (map[string]string, error) {
+	accounts := make(map[string]string, len(e.Accounts))
+	maps.Copy(accounts, e.Accounts)
+	return accounts, s.each(ctx, `SELECT provider_id,credential_fp,account_fp FROM keep_identities`+where, func(rows *sql.Rows) error {
+		var provider, credential, fp string
+		if err := rows.Scan(&provider, &credential, &fp); err != nil {
+			return err
+		}
+		if configured, ok := e.Configured[provider]; ok && configured != credential {
+			delete(accounts, provider)
+		} else if credential != "" && configured == credential {
+			accounts[provider] = fp
+		}
+		return nil
+	}, args...)
+}
+
+// onAccount is whether r is on an account in use now. A copy on any other,
+// removed or replaced, is none.
+func (r Route) onAccount(now map[string]string) bool {
+	return r.AccountFP != "" && now[r.ProviderID] == r.AccountFP
+}
+
 // readRows reads the title rows of the bindings where (on keep_bindings b,
 // with args) selects, in key order, and the progress of the jobs they show.
 func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...any) ([]TitleRow, map[string]Progress, error) {
@@ -287,22 +312,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 		return nil, nil, err
 	}
 	if e.Configured != nil {
-		accounts := make(map[string]string, len(e.Accounts))
-		maps.Copy(accounts, e.Accounts)
-		e.Accounts = accounts
-		err = each(`SELECT provider_id,credential_fp,account_fp FROM keep_identities
- WHERE provider_id IN (SELECT provider_id FROM keep_routes WHERE hold_id IN `+heldIDs+`)`, func(rows *sql.Rows) error {
-			var provider, credential, fp string
-			if err := rows.Scan(&provider, &credential, &fp); err != nil {
-				return err
-			}
-			if configured, ok := e.Configured[provider]; ok && configured != credential {
-				delete(e.Accounts, provider)
-			} else if credential != "" && configured == credential {
-				e.Accounts[provider] = fp
-			}
-			return nil
-		})
+		e.Accounts, err = s.accountsNow(ctx, e, ` WHERE provider_id IN (SELECT provider_id FROM keep_routes WHERE hold_id IN `+heldIDs+`)`, args...)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -310,7 +320,7 @@ func (s *Store) readRows(ctx context.Context, e Evidence, where string, args ...
 	routes := map[int64][]Route{}
 	err = each(`SELECT hold_id,provider_id,account_fp,selection,item_id,origin,status,misses,seen_generation,seen_at,updated_at FROM keep_routes WHERE hold_id IN `+heldIDs+` ORDER BY hold_id,provider_id,item_id`, func(rows *sql.Rows) error {
 		r, err := scanRoute(rows)
-		if err == nil && r.AccountFP != "" && e.Accounts[r.ProviderID] == r.AccountFP {
+		if err == nil && r.onAccount(e.Accounts) {
 			routes[r.HoldID] = append(routes[r.HoldID], r)
 		}
 		return err

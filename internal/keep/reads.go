@@ -51,7 +51,9 @@ func (s *Store) putRoute(ctx context.Context, r Route, claimID *string) error {
 		var status, stored string
 		err = tx.QueryRowContext(ctx, `SELECT status,selection FROM keep_routes WHERE hold_id=? AND provider_id=? AND account_fp=? AND item_id=?`+store.ForUpdate(store.DialectOf(s.pool)), r.HoldID, r.ProviderID, r.AccountFP, r.ItemID).Scan(&status, &stored)
 		if errors.Is(err, sql.ErrNoRows) || err == nil && (status != string(r.Status) || string(selection) != "{}" && string(selection) != stored) {
-			err = s.evidence(ctx, tx, EvidenceHold(r.HoldID))
+			if err = s.WithTx(tx).noteCopies(ctx, map[int64]string{r.HoldID: r.ProviderID}); err == nil {
+				err = s.evidence(ctx, tx, EvidenceHold(r.HoldID))
+			}
 		}
 		if err != nil {
 			return err
@@ -395,7 +397,7 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	// parts, and what it then still leaves out may be too little to look
 	// like an outage. Recovery discards the whole account's negative run,
 	// including misses on this reading.
-	var notice bool
+	var notice, thawed bool
 	if c.outage && len(c.first)+len(c.second) > 0 {
 		err := changed(s.db.ExecContext(ctx, `INSERT INTO keep_account_freezes(account_fp,frozen_at) VALUES(?,?) ON CONFLICT DO NOTHING`, a.fp, ms(now)))
 		if err != nil && err != ErrStale {
@@ -403,6 +405,9 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		}
 		if notice = err == nil; notice {
 			s.tellList()
+			if err := s.record(ctx, now, HistoryEvent{Event: EventAccountFrozen, Account: a.provider}); err != nil {
+				return false, err
+			}
 		}
 		c.second = nil
 	} else if c.unresolved {
@@ -421,12 +426,12 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 		if err != nil && err != ErrStale {
 			return false, err
 		}
-		if err == nil {
-			if _, err = s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
-				return false, err
-			}
+		if thawed = err == nil; thawed {
 			c.first, c.second = nil, nil
 			s.tellList()
+			if err := s.record(ctx, now, HistoryEvent{Event: EventAccountReleased, Result: "seen-again", Account: a.provider}); err != nil {
+				return false, err
+			}
 		}
 	}
 	write := func(group []readRoute, set string, args ...any) error {
@@ -451,16 +456,28 @@ func (s *Store) applyRead(ctx context.Context, a ReadStart, c readChanges, now t
 	// A copy seen again or lost changes what Ready reads; a sighting of a
 	// present copy, a reset or a first miss does not.
 	var keys []string
+	holds := map[int64]string{}
 	for _, r := range c.seen {
 		if r.status != RoutePresent {
 			keys = append(keys, EvidenceHold(r.hold))
+			holds[r.hold] = r.provider
 		}
 	}
 	for _, r := range c.second {
 		keys = append(keys, EvidenceHold(r.hold))
+		holds[r.hold] = r.provider
 	}
 	if len(keys) > 0 {
+		if err := s.noteCopies(ctx, holds); err != nil {
+			return false, err
+		}
 		if err := s.evidence(ctx, s.db, keys...); err != nil {
+			return false, err
+		}
+	}
+	// The first write to a route: the holds are locked by now (locks.go).
+	if thawed {
+		if _, err := s.db.ExecContext(ctx, `UPDATE keep_routes SET misses=0,first_miss_at=NULL WHERE `+missingRoutes, a.fp); err != nil {
 			return false, err
 		}
 	}

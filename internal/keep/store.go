@@ -630,7 +630,7 @@ VALUES(?,?,?,?,?,?,1,?,?) ON CONFLICT(title_key,scope,slot) DO UPDATE SET slot=e
 			}
 		}
 		out = got
-		if err := s.insertReason(ctx, tx, got.ID, r, now); err != nil {
+		if err := s.insertReason(ctx, tx, got, r, now); err != nil {
 			return err
 		}
 		if err := s.evidence(ctx, tx, EvidenceKeep(got.ID)); err != nil {
@@ -663,18 +663,19 @@ func (s *Store) addExisting(ctx context.Context, k Keep, r Reason) (Keep, error)
 		if err != nil {
 			return err
 		}
-		return s.insertReason(ctx, tx, existing.ID, r, ms(s.now()))
+		return s.insertReason(ctx, tx, existing, r, ms(s.now()))
 	})
 	return existing, err
 }
 
-func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, id int64, r Reason, now int64) error {
-	err := changed(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, id, r.Reason, r.Source, now))
-	if errors.Is(err, ErrStale) {
-		return nil // they keep it already
+func (s *Store) insertReason(ctx context.Context, tx *sql.Tx, k Keep, r Reason, now int64) error {
+	n, err := changedRows(tx.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?) ON CONFLICT DO NOTHING`, k.ID, r.Reason, r.Source, now))
+	if err != nil || n == 0 {
+		return err
 	}
-	s.WithTx(tx).tellList()
-	return err
+	st := s.WithTx(tx)
+	st.tellList()
+	return st.recordKept(ctx, k, r)
 }
 
 func (k Keep) covers(title core.RatingKey) bool {
@@ -720,8 +721,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			return err
 		}
 		if left > 0 {
-			s.WithTx(tx).tellList()
-			return nil
+			st := s.WithTx(tx)
+			st.tellList()
+			return st.recordStopped(ctx, id, r, false)
 		}
 		// Lock the rows the cascade will visit before locking any hold.
 		if store.DialectOf(s.pool) == store.Postgres {
@@ -752,6 +754,9 @@ func (s *Store) removeReason(ctx context.Context, id int64, r Reason) (removed, 
 			if _, err := tx.ExecContext(ctx, `UPDATE keep_holds SET name=name WHERE id=?`, h); err != nil {
 				return err
 			}
+		}
+		if err := s.WithTx(tx).recordStopped(ctx, id, r, true); err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM keep_titles WHERE id=?`, id); err != nil {
 			return err
@@ -955,7 +960,7 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 		return fn(tx)
 	}
 	// Read before the transaction holds a lock of the database.
-	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}}
+	list := listMarks{keeps: map[int64]bool{}, holds: map[int64]bool{}, tied: map[core.RatingKey]bool{}}
 	list.accounts, list.on = s.listAccounts()
 	tx, err := s.pool.BeginTx(ctx, nil)
 	if err != nil {
@@ -969,6 +974,9 @@ func (s *Store) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	keys := s.changes.peek(tx)
 	if err := s.WithTx(tx).listFlush(ctx, &owned.list, keys); err != nil {
+		return err
+	}
+	if err := s.WithTx(tx).tellCopies(ctx, &owned.list); err != nil {
 		return err
 	}
 	if len(keys) > 0 {

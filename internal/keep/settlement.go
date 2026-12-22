@@ -70,6 +70,9 @@ type Settlement struct {
 	Jitter  float64
 	RetryAt time.Time
 	SentBy  time.Time
+	// Search is the search that led the job's owner here, for the title's
+	// history: a bind records it.
+	Search *HistorySearch
 }
 
 // Settler is who settles: the job's owner inline, with Owner the leased
@@ -422,6 +425,20 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			if err := changed(tx.ExecContext(ctx, settleJobSQL, j.Adds, j.Tried, string(data), ms(at), j.ID)); err != nil {
 				return err
 			}
+		}
+		switch dec.Action {
+		case DispatchRelease:
+			err = st.unsent(ctx, d)
+		case DispatchBind, DispatchClose:
+			if in.Search != nil && out.Bound {
+				if err := st.record(ctx, at, in.Search.event(d.TitleKey, "matched")); err != nil {
+					return err
+				}
+			}
+			err = st.recordEnded(ctx, d, outcome, out.Bound, at)
+		}
+		if err != nil {
+			return err
 		}
 		return st.notify(ctx, tx)
 	})

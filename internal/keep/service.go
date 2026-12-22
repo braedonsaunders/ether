@@ -159,7 +159,23 @@ func (s Service) confirmLoss(ctx context.Context, p Principal, set string, froze
 		if err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+		released := HistoryEvent{Event: EventAccountReleased, Result: "confirmed", Actor: p.ID}
+		holds := map[int64]string{}
+		if err := st.each(ctx, `SELECT hold_id,provider_id FROM keep_routes WHERE `+missingRoutes, func(rows *sql.Rows) error {
+			var id int64
+			err := rows.Scan(&id, &released.Account)
+			holds[id] = released.Account
+			return err
+		}, fp); err != nil {
+			return err
+		}
+		if err := st.noteCopies(ctx, holds); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE keep_routes SET `+markGone+`,updated_at=? WHERE `+missingRoutes, ms(now), ms(now), fp); err != nil {
+			return err
+		}
+		if err := st.record(ctx, now, released); err != nil {
 			return err
 		}
 		return s.Store.evidence(ctx, tx, "")
