@@ -29,7 +29,7 @@ func TestFencedSnapshotSpaceIncludesRemainingWALBudget(t *testing.T) {
 		{"allocated WAL is already excluded from free space", budget / 2, size + budget/2, false},
 		{"one byte short after accounting for existing WAL", budget / 2, size + budget/2 - 1, true},
 		{"WAL above budget needs no further bulk reserve", budget * 2, size, false},
-		{"space still needs to fit the copy itself", budget * 2, size - 1, true},
+		{"space still needs to fit the copy and the minimum reserve", budget * 2, size - 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.written >= 0 {
@@ -41,12 +41,18 @@ func TestFencedSnapshotSpaceIncludesRemainingWALBudget(t *testing.T) {
 				if path != dir {
 					t.Fatalf("measured %q, want %q", path, dir)
 				}
-				return 1 << 30, tc.free, nil
+				return 1 << 30, snapshotFreeReserve + tc.free, nil
 			})
 			if short != tc.short || (err != nil) != tc.short {
 				t.Fatalf("short=%v err=%v, want short=%v", short, err, tc.short)
 			}
 		})
+	}
+	short, err := fencedSnapshotSpace(dst, wal, size, budget, func(string) (int64, int64, error) {
+		return 0, 0, os.ErrPermission
+	})
+	if short || err != nil {
+		t.Fatalf("unmeasurable volume should still try the copy: short=%v err=%v", short, err)
 	}
 }
 
