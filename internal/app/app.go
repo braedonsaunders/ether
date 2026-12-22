@@ -1514,6 +1514,7 @@ func (a *App) Run(ctx context.Context) error {
 	})
 	background.run(ctx, "viewer push delivery", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "viewer push delivery", a.runViewerPush) })
 	background.run(ctx, "quality profile sync", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "quality profile sync", a.runQualitySync) })
+	background.run(ctx, "Mediux activity feed", func(ctx context.Context) { a.cluster.RunAsLeader(ctx, "Mediux activity feed", a.runMediuxFeed) })
 	// Any settings change, here or on another node, may switch the preferred
 	// pin upkeep on or end a pass's hold.
 	a.cfg.Subscribe(func(config.Config) { a.pinUpkeepWake.poke() })

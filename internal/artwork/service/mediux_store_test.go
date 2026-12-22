@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -249,6 +250,59 @@ func TestMediUXSyncRechecksRevertAfterStaging(t *testing.T) {
 		if _, _, _, err := left.SyncMediUX(ctx, owner.ID, p.ID, mediux.Header{}, staged, automatic); !errors.Is(err, core.ErrUnsupported) {
 			t.Fatalf("sync revived a fully reverted application: automatic=%t error=%v", automatic, err)
 		}
+	}
+}
+
+func TestMediUXFeedRechecksOptOutAfterStaging(t *testing.T) {
+	left, right, owner, show, season, _ := mediuxTwoStores(t)
+	ctx := t.Context()
+	if _, err := left.ManualArtworkDB.ExecContext(ctx, `DROP INDEX IF EXISTS artwork_mediux_app_sync`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range mediuxFeedPageSize + 1 {
+		// These ordinary Whole Library applications sort before the opted-in
+		// set. At least one complete batch contains no feed targets.
+		if _, err := left.ManualArtworkDB.ExecContext(ctx, `INSERT INTO artwork_mediux_application
+			(id,owner,target,created,next_sync,selection,payload) VALUES(?,?,?,1,0,'library','{}')`,
+			fmt.Sprintf("-%04d", i), owner.ID, show); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref := mediux.Ref{Kind: mediux.Show, ID: 80}
+	asset := mediuxTestAsset("specials", season, ref, mediux.SeasonPoster)
+	current, next := mediuxTestPNG(t, 10), mediuxTestPNG(t, 20)
+	p, err := left.SaveMediUXPreview(ctx, owner.ID, MediUXPreview{Set: mediux.Set{Ref: ref}, Target: show, Assets: []MediUXPreviewAsset{asset}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := left.ApplyMediUX(ctx, owner.ID, p, []MediUXImage{{asset, current, "image/png"}}, "choice", true, false); err != nil {
+		t.Fatal(err)
+	}
+	if eligible, err := left.MediUXFeedTargets(ctx, owner.ID); err != nil || len(eligible) != 0 {
+		t.Fatalf("legacy polling opted in an existing application: %v %v", eligible, err)
+	}
+	enable := true
+	app, err := left.UpdateMediUXPreferences(ctx, owner.ID, p.ID, nil, &enable)
+	if err != nil || !app.FeedUpdates || len(app.Assets) != 1 {
+		t.Fatalf("feed opt-in: %+v %v", app, err)
+	}
+	if eligible, err := right.MediUXFeedTargets(ctx, owner.ID); err != nil || len(eligible) != 1 || len(eligible[ref]) != 1 || eligible[ref][0] != p.ID {
+		t.Fatalf("feed missed the opted-in set after an empty page: %v %v", eligible, err)
+	}
+	asset = app.Assets[0].MediUXPreviewAsset
+	asset.Source.Art.ID = "replacement"
+	if eligible, err := right.MediUXFeedTargets(ctx, owner.ID+1); err != nil || len(eligible) != 0 {
+		t.Fatalf("feed work crossed owner scopes: %v %v", eligible, err)
+	}
+	enable = false
+	if _, err := right.UpdateMediUXPreferences(ctx, owner.ID, p.ID, nil, &enable); err != nil {
+		t.Fatal(err)
+	}
+	if err := left.SyncMediUXFromFeed(ctx, owner.ID, p.ID, mediux.Header{}, []MediUXImage{{asset, next, "image/png"}}); !errors.Is(err, ErrMediUXFeedInactive) {
+		t.Fatalf("staged feed write ignored opt-out: %v", err)
+	}
+	if !bytes.Equal(mediuxReadListed(t, right, owner, season, frontend.ImagePoster), current) {
+		t.Fatal("staged feed image replaced the choice after opt-out")
 	}
 }
 

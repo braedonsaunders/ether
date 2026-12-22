@@ -34,6 +34,7 @@ type MediUXApplyRequest struct {
 type MediUXUpdateRequest struct {
 	AutoSync          *bool `json:"autoSync"`
 	SkipTitleOverlays *bool `json:"skipTitleOverlays"`
+	FeedUpdates       *bool `json:"feedUpdates"`
 }
 
 type MediUXRevertRequest struct {
