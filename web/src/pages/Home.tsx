@@ -658,9 +658,13 @@ function ActivityPanel({ state }: { state: ReturnType<typeof useAsync<ActivityDa
       ? hoursOf(days.reduce((n, x) => n + (x.watchedMs ?? 0), 0))
       : days.reduce((n, x) => n + x.hours, 0);
     const peakViewers = days.reduce((n, x) => Math.max(n, x.uniqueViewers), 0);
-    const half = Math.floor(days.length / 2);
-    const recent = days.slice(half).reduce((n, x) => n + x.plays, 0);
-    const earlier = days.slice(0, half).reduce((n, x) => n + x.plays, 0);
+    // The rolling window can cut through its first and last calendar days.
+    // Compare equal groups of complete days, dropping an extra oldest day if needed.
+    const complete = days.slice(1, -1);
+    const half = Math.floor(complete.length / 2);
+    const split = complete.length - half;
+    const recent = complete.slice(split).reduce((n, x) => n + x.plays, 0);
+    const earlier = complete.slice(split - half, split).reduce((n, x) => n + x.plays, 0);
     return { plays, hours, peakViewers, change: earlier > 0 ? (recent - earlier) / earlier : null };
   }, [days]);
   const data = days.map((d) => ({

@@ -87,8 +87,10 @@ export function TimeBars({
   const padB = 22;
   const padT = 8;
   const max = niceMax(Math.max(0, ...data.map((d) => d.value)));
-  const ticks = [0, max / 2, max];
   const fmtTick = tickFormat ?? valueFormat;
+  const midpointLabel = fmtTick(max / 2);
+  const ticks =
+    midpointLabel === fmtTick(0) || midpointLabel === fmtTick(max) ? [0, max] : [0, max / 2, max];
   const padL = axisPad(ticks.map(fmtTick));
   const plotH = height - padB - padT;
   const slot = data.length ? (width - padL) / data.length : 0;

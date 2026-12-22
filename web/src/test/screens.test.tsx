@@ -181,6 +181,37 @@ describe("Overview", () => {
     expect(requestedUrls.some((u) => /[?&]tz=-?\d+/.test(u))).toBe(true);
   });
 
+  it.each([30, 31])(
+    "compares equal complete days with %i activity buckets and distinct ticks",
+    async (length) => {
+      renderApp("/", {}, (fake) => {
+        const original = fake.fetch;
+        fake.fetch = async (input, init) => {
+          if (!String(input).includes("/insights/activity")) return original(input, init);
+          const days = Array.from({ length }, (_, i) => ({
+            date: `2026-12-${String(i + 1).padStart(2, "0")}`,
+            plays: 1,
+            hours: 0,
+            uniqueViewers: 1,
+          }));
+          return Response.json({ days });
+        };
+      });
+      const chart = await screen.findByRole(
+        "img",
+        { name: "Plays per day over the last 30 days" },
+        WAIT,
+      );
+      const axis = [...chart.querySelectorAll(':scope > g > text[text-anchor="end"]')].map(
+        (label) => label.textContent,
+      );
+      expect(axis).toEqual(["0", "1"]);
+      const activity = chart.closest("section")!;
+      expect(within(activity).getByText(String(length))).toBeInTheDocument();
+      expect(within(activity).getByText("+0% vs. prior")).toBeInTheDocument();
+    },
+  );
+
   it("shows live server instruments: CPU, memory, network, GPU and Ether itself", async () => {
     const { fake } = renderApp("/");
     const server = (await screen.findByRole("heading", { name: "Server" }, WAIT)).closest(
