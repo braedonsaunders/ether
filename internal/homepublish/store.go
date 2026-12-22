@@ -296,8 +296,39 @@ func publish(ctx context.Context, db *sql.DB, replaceKind string, at time.Time, 
 		return 0, err
 	}
 	defer tx.Rollback()
+	var revision uint64
+	sqlite := store.DialectOf(db) == store.SQLite
+	if sqlite {
+		// SQLite takes the write lock at BEGIN. Readers still get one
+		// committed snapshot when the rows are inserted with their final
+		// revision, with no second write of the document.
+		previous, err := matchingRevision(ctx, tx, replaceKind, at.UnixNano(), artifacts, documents)
+		if err != nil {
+			return 0, err
+		}
+		if previous != 0 {
+			return previous, tx.Commit()
+		}
+		revision, err = advanceRevision(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+	}
 	if replaceKind != "" {
-		if _, err := tx.ExecContext(ctx, "DELETE FROM home_published WHERE kind = ?", replaceKind); err != nil {
+		query := "DELETE FROM home_published WHERE kind = ?"
+		args := []any{replaceKind}
+		if sqlite {
+			scopes := make([]string, 0, len(artifacts))
+			for _, artifact := range artifacts {
+				if artifact.Kind == replaceKind {
+					scopes = append(scopes, artifact.Scope)
+				}
+			}
+			wanted, arg := store.TextKeyRows(store.SQLite, scopes)
+			query += " AND scope NOT IN (" + wanted + ")"
+			args = append(args, arg)
+		}
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 			return 0, err
 		}
 	}
@@ -307,20 +338,68 @@ INSERT INTO home_published (kind, scope, revision, fetched_at, document, viewer_
 ON CONFLICT (kind, scope) DO UPDATE SET
 revision = excluded.revision, fetched_at = excluded.fetched_at, document = excluded.document,
 viewer_id = excluded.viewer_id`,
-			artifact.Kind, artifact.Scope, 0, at.UnixNano(), documents[i], artifact.ViewerID); err != nil {
+			artifact.Kind, artifact.Scope, revision, at.UnixNano(), documents[i], artifact.ViewerID); err != nil {
 			return 0, err
 		}
 	}
-	// Staged rows are private to this transaction. Take the shared
-	// revision lock after the document writes and stamp the indexed rows
-	// before commit, so a reader cannot see a mixed publication.
-	var revision uint64
-	if err := tx.QueryRowContext(ctx, `
-UPDATE home_publish_revision SET revision = revision + 1 WHERE id = 1 RETURNING revision`).Scan(&revision); err != nil {
-		return 0, err
-	}
-	if _, err := tx.ExecContext(ctx, "UPDATE home_published SET revision = ? WHERE revision = 0", revision); err != nil {
-		return 0, err
+	if !sqlite {
+		// PostgreSQL takes the shared revision lock after the artifact
+		// rows, in the same order as viewer purge and merge.
+		revision, err = advanceRevision(ctx, tx)
+		if err != nil {
+			return 0, err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE home_published SET revision = ? WHERE revision = 0", revision); err != nil {
+			return 0, err
+		}
 	}
 	return revision, tx.Commit()
+}
+
+func advanceRevision(ctx context.Context, tx *sql.Tx) (uint64, error) {
+	var revision uint64
+	err := tx.QueryRowContext(ctx, `
+UPDATE home_publish_revision SET revision = revision + 1 WHERE id = 1 RETURNING revision`).Scan(&revision)
+	return revision, err
+}
+
+// A publication can be reused only as a whole. Scoped aggregates and model
+// details must share a revision with their base, and readers use fetched_at
+// to decide when to refresh. A match includes both ownership and freshness.
+func matchingRevision(ctx context.Context, tx *sql.Tx, replaceKind string, at int64, artifacts []Artifact, documents []string) (uint64, error) {
+	var revision uint64
+	for i, artifact := range artifacts {
+		var current uint64
+		var document string
+		err := tx.QueryRowContext(ctx, `
+SELECT revision, CASE WHEN fetched_at = ? AND viewer_id = ? THEN document ELSE '' END
+FROM home_published WHERE kind = ? AND scope = ?`,
+			at, artifact.ViewerID, artifact.Kind, artifact.Scope).Scan(&current, &document)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if err != nil {
+			return 0, err
+		}
+		if document != documents[i] || current == 0 || i > 0 && revision != current {
+			return 0, nil
+		}
+		revision = current
+	}
+	if replaceKind != "" && revision != 0 {
+		scopes := make(map[string]struct{}, len(artifacts))
+		for _, artifact := range artifacts {
+			if artifact.Kind == replaceKind {
+				scopes[artifact.Scope] = struct{}{}
+			}
+		}
+		var count int
+		if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM home_published WHERE kind = ?", replaceKind).Scan(&count); err != nil {
+			return 0, err
+		}
+		if count != len(scopes) {
+			return 0, nil
+		}
+	}
+	return revision, nil
 }

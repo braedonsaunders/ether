@@ -1,6 +1,7 @@
 package homepublish
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +10,92 @@ import (
 
 type sampleDocument struct {
 	Title string
+}
+
+func TestSQLitePublicationWritesOnlyFinalRevision(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite document write count")
+	}
+	ctx := t.Context()
+	at := time.Unix(1234, 567)
+	value := sampleDocument{Title: strings.Repeat("large publication document ", 5000)}
+	changes := func() int64 {
+		t.Helper()
+		var count int64
+		if err := db.QueryRowContext(ctx, "SELECT total_changes()").Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+		return count
+	}
+	publish := func(at time.Time, value sampleDocument, wantChanges int64) uint64 {
+		t.Helper()
+		before := changes()
+		revision, err := Publish(ctx, db, "sample", "", at, value)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := changes() - before; got != wantChanges {
+			t.Fatalf("changed %d rows, want %d", got, wantChanges)
+		}
+		var read sampleDocument
+		stamp, err := Read(ctx, db, "sample", "", 0, &read)
+		if err != nil || stamp.Invalid || stamp.Revision != revision || !stamp.At.Equal(at) || read != value {
+			t.Fatalf("stored stamp=%+v, value matches=%t, err=%v", stamp, read == value, err)
+		}
+		return revision
+	}
+	first := publish(at, value, 2)
+	if repeat := publish(at, value, 0); repeat != first {
+		t.Fatalf("repeat revision %d, want %d", repeat, first)
+	}
+	value.Title += "changed"
+	changed := publish(at, value, 2)
+	if changed <= first {
+		t.Fatalf("content revision %d did not advance from %d", changed, first)
+	}
+	if refreshed := publish(at.Add(time.Minute), value, 2); refreshed <= changed {
+		t.Fatalf("freshness revision %d did not advance from %d", refreshed, changed)
+	}
+}
+
+func TestSQLiteReplacementRetainsCurrentScopesAndRemovesObsoleteOnes(t *testing.T) {
+	db := store.OpenTest(t)
+	if store.DialectOf(db) != store.SQLite {
+		t.Skip("SQLite replacement reuse")
+	}
+	ctx := t.Context()
+	at := time.Unix(1234, 0)
+	const kind = "scoped"
+	base := Artifact{Kind: kind, Value: sampleDocument{Title: "aggregate"}}
+	kept := Artifact{Kind: kind, Scope: "7", Value: sampleDocument{Title: "kept"}, ViewerID: 7}
+	removed := Artifact{Kind: kind, Scope: "8", Value: sampleDocument{Title: "removed"}, ViewerID: 8}
+	replace := func(artifacts ...Artifact) uint64 {
+		t.Helper()
+		revision, err := ReplaceKind(ctx, db, kind, at, artifacts...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return revision
+	}
+	first := replace(base, kept, removed)
+	if repeat := replace(removed, base, kept); repeat != first {
+		t.Fatalf("repeat revision %d, want %d", repeat, first)
+	}
+	// A duplicate scope must not hide the obsolete row from replacement.
+	next := replace(base, kept, kept)
+	if next <= first {
+		t.Fatalf("replacement revision %d did not advance from %d", next, first)
+	}
+	var aggregate, viewer sampleDocument
+	stamp, err := ReadWithScope(ctx, db, kind, kept.Scope, &aggregate, &viewer)
+	if err != nil || stamp.Invalid || stamp.Revision != next || aggregate.Title != "aggregate" || viewer.Title != "kept" {
+		t.Fatalf("kept scope: stamp=%+v aggregate=%+v viewer=%+v err=%v", stamp, aggregate, viewer, err)
+	}
+	stamp, err = ReadWithScope(ctx, db, kind, removed.Scope, &aggregate, &viewer)
+	if err != nil || stamp.Invalid || stamp.Revision != next || viewer != (sampleDocument{}) {
+		t.Fatalf("removed scope: stamp=%+v viewer=%+v err=%v", stamp, viewer, err)
+	}
 }
 
 func TestPublicationDecodeMissCanBeOverwritten(t *testing.T) {
