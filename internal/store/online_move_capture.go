@@ -554,7 +554,7 @@ func rejectStagedSQLiteTier(ctx context.Context, q queryer) error {
 		}
 	}
 	if staged {
-		return fmt.Errorf("%w: resume and finish the SQLite catalogue tier migration before moving to PostgreSQL", ErrMoveUpgradePending)
+		return ErrMoveTierStaged
 	}
 	return nil
 }

@@ -102,7 +102,7 @@ func TestPausedSQLiteTierStagingRefusesMove(t *testing.T) {
 	}
 	start, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
-	if _, err := store.OpenOnlineMove(start, store.OnlineMoveOptions{Source: c.db, TargetURL: "invalid"}); !errors.Is(err, store.ErrMoveUpgradePending) {
+	if _, err := store.OpenOnlineMove(start, store.OnlineMoveOptions{Source: c.db, TargetURL: "invalid"}); !errors.Is(err, store.ErrMoveTierStaged) || !errors.Is(err, store.ErrMoveUpgradePending) {
 		t.Fatalf("staged, paused tier migration should stop the move before opening the destination: %v", err)
 	}
 	if made, err := store.MoveCaptureInstalled(ctx, c.db); err != nil || made || c.getMeta(ctx, tierMetaPhase) != "copy" || !c.TierMigrationStatus(ctx).Paused {
