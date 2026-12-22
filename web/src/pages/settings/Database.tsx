@@ -27,6 +27,7 @@ import { t } from "../../i18n";
 import { ApiError, errorMessage } from "../../lib/api";
 import { databaseApi, type DatabaseAttempt } from "../../lib/database";
 import { formatBytes } from "../../lib/format";
+import { databaseSafetyCopyNotice } from "../../lib/health";
 import { useAsync, useInterval } from "../../lib/hooks";
 import { startupStatus } from "../../lib/ops";
 import { DatabaseMaintenanceTask } from "./MaintenanceSchedule";
@@ -39,6 +40,7 @@ export function DatabaseSettings() {
   // The database check below reads this too, so the card and the check say the same.
   const databaseStatus = useDatabaseStatus();
   const checked = databaseStatusHealth(databaseStatus.data?.value);
+  const safetyCopyNotice = databaseSafetyCopyNotice(databaseStatus.data?.value);
   const [live, setLive] = useState<DatabaseAttempt>();
   const [open, setOpen] = useState<boolean>();
   const [phase, setPhase] = useState<Phase>();
@@ -183,6 +185,7 @@ export function DatabaseSettings() {
                 ))}
             </div>
             {!running && updateBadge?.step ? <UpgradeStepLine step={updateBadge.step} /> : null}
+            {safetyCopyNotice ? <p className="text-sm text-fg-muted">{safetyCopyNotice}</p> : null}
             {moveStatus && (
               <p
                 role="status"

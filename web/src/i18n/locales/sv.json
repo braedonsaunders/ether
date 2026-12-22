@@ -5147,6 +5147,7 @@
   "m_0a7281e1ee5424": "Väljer standard eller snabb anslutning för de fyra uppspelningsvärdena. Om du ändrar ett tal själv visas profilen som anpassad.",
   "m_0a73427e0c6b09": "{name} {number}",
   "m_0a7388d4f77acc": "Hantera {app}",
+  "m_0a75abd5d7eca2": "Ether hoppade över säkerhetskopian för databasuppdateringen eftersom det saknades {space} ledigt utrymme.",
   "m_0a75f2d7d13e9c": "Sortera efter {column}",
   "m_0a75fe26cb7467": "Hitta en grupp…",
   "m_0a7690b24e4586": "Högst betygsatta: Science fiction",

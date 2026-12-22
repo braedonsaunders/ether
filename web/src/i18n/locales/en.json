@@ -5148,6 +5148,7 @@
   "m_0a7281e1ee5424": "Selects Standard or Fast connection values for the four streaming numbers. Editing any number yourself makes the profile show as Custom.",
   "m_0a73427e0c6b09": "{name} {number}",
   "m_0a7388d4f77acc": "Manage {app}",
+  "m_0a75abd5d7eca2": "Ether skipped the database update’s safety copy because it needed {space} more free space.",
   "m_0a75f2d7d13e9c": "Sort by {column}",
   "m_0a75fe26cb7467": "Find a group…",
   "m_0a7690b24e4586": "Top Rated Science Fiction",
