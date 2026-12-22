@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -377,6 +379,67 @@ func TestRemoveReason(t *testing.T) {
 	}
 	if _, err := s.Hold(ctx, shared.ID); err != nil {
 		t.Fatalf("shared hold removed: %v", err)
+	}
+}
+
+// Ending a page of keeps leaves what ending each by itself leaves: a hold
+// another keep binds, or an account still has, stays, and every title's
+// history says that it stopped.
+func TestEndKeepsPage(t *testing.T) {
+	left := map[string]string{}
+	for _, way := range []string{"one at a time", "a page"} {
+		s, db, _ := newTestStore(t)
+		ctx := t.Context()
+		var ids []int64
+		pack := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashA, Name: "Show.S01"}))
+		bind := func(k Keep, h Hold) {
+			check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch, FilePath: "f"}))
+		}
+		for n := 1; n <= 6; n++ {
+			k := keptEpisode(t, s, 1, n)
+			if n < 6 {
+				ids = append(ids, k.ID)
+			}
+			switch n {
+			case 1, 2, 6: // the last goes on
+				bind(k, pack)
+			case 3: // nothing has it afterwards
+				bind(k, must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashB})))
+			case 4: // on an account
+				h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashOf(4)}))
+				bind(k, h)
+				check(t, s.PutRoute(ctx, Route{HoldID: h.ID, ProviderID: "p", AccountFP: "a", ItemID: "i", Origin: OriginMatched, Status: RoutePresent}))
+			}
+			episodeJob(t, s, 1, n, Job{})
+		}
+		must(s.Add(ctx, Keep{TitleKey: core.EpisodeKey(1, 1, 5), Slot: "second"}, owner)) // still kept
+		if way == "a page" {
+			check(t, s.tx(ctx, func(tx *sql.Tx) error {
+				must(tx.ExecContext(ctx, `DELETE FROM keep_reasons WHERE keep_id IN (`+marks(len(ids))+`)`, anys(ids)...))
+				return s.WithTx(tx).endKeeps(ctx, ids, owner)
+			}))
+		} else {
+			for _, id := range ids {
+				if !must(s.RemoveReason(ctx, id, owner)) {
+					t.Fatal("not ended", id)
+				}
+			}
+		}
+		rows := snapshot(t, db)
+		check(t, s.each(ctx, `SELECT title_key,event,result,actor FROM keep_history ORDER BY id`, func(r *sql.Rows) error {
+			var key, actor int64
+			var event, result string
+			err := r.Scan(&key, &event, &result, &actor)
+			rows += fmt.Sprintln("history", key, event, result, actor)
+			return err
+		}))
+		left[way] = rows
+		if keeps, holds := len(must(s.List(ctx))), strings.Count(rows, "keep_holds "); keeps != 2 || holds != 2 || strings.Count(rows, "stopped still-kept") != 1 || strings.Count(rows, " stopped ") != 5 {
+			t.Fatalf("%s: %d keeps, %d holds\n%s", way, keeps, holds, rows)
+		}
+	}
+	if left["a page"] != left["one at a time"] {
+		t.Errorf("a page leaves\n%s\none at a time\n%s", left["a page"], left["one at a time"])
 	}
 }
 

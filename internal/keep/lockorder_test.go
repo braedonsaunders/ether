@@ -130,6 +130,40 @@ func free(t *testing.T, tx *sql.Tx, id int64) bool {
 	return true
 }
 
+// A page of keeps that end waits for a job of its last one before it holds
+// anything of the first: a hold, or a binding.
+func TestEndKeepsLocksByTable(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	if store.DialectOf(db) != store.Postgres {
+		t.Skip("row lock probe")
+	}
+	ctx := t.Context()
+	var ids []int64
+	var last Job
+	for n := 1; n <= 2; n++ {
+		k := keptEpisode(t, s, 1, n)
+		h := must(s.PutHold(ctx, Hold{Protocol: "torrent", ContentKey: hashOf(n)}))
+		check(t, s.Bind(ctx, Binding{KeepID: k.ID, KeepRevision: k.Revision, TitleKey: k.TitleKey, Revision: 1, HoldID: h.ID, BoundBy: BoundByMatch}))
+		last = episodeJob(t, s, 1, n, Job{})
+		ids = append(ids, k.ID)
+	}
+	blocker, done := blockedWriter(t, db, `SELECT id FROM keep_jobs WHERE id=? FOR UPDATE`, last.ID, func(ctx context.Context, tx *sql.Tx) error {
+		return s.WithTx(tx).endKeeps(ctx, ids, owner)
+	})
+	for table, want := range map[string]int{"keep_holds": 2, "keep_bindings": 2} {
+		rows := 0
+		check(t, s.WithTx(blocker).each(ctx, `SELECT 1 FROM `+table+` FOR UPDATE SKIP LOCKED`, func(*sql.Rows) error { rows++; return nil }))
+		if rows != want {
+			t.Errorf("%d rows of %s are free, want %d", rows, table, want)
+		}
+	}
+	check(t, blocker.Rollback())
+	check(t, <-done)
+	if left := must(s.List(ctx)); len(left) != 0 {
+		t.Fatalf("%d keeps left", len(left))
+	}
+}
+
 // The maintainer's case: a rekey of a hold several keeps bind races the
 // leadership start's release of every permanent park. Both queue at the
 // lowest job holding no other, and both finish once it is free.

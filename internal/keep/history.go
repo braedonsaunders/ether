@@ -354,28 +354,31 @@ func (s *Store) recordKept(ctx context.Context, k Keep, r Reason) error {
 	return s.recordNow(ctx, HistoryEvent{Title: k.TitleKey, Event: EventKept, Actor: r.actor(), Detail: HistoryDetail{Reason: r.Reason}})
 }
 
-// recordStopped tells of reason r leaving keep id, before the keep's rows go;
-// last says that it was the keep's last. Another keep can still have the
-// title: one of its own, or its show's.
-func (s *Store) recordStopped(ctx context.Context, id int64, r Reason, last bool) error {
+// recordStopped tells of reason r leaving keeps, before their rows go; last
+// says that it was the last of each. Another keep can still have a title.
+func (s *Store) recordStopped(ctx context.Context, ids []int64, r Reason, last bool) error {
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err
 	}
-	var key int64
-	var others bool
-	if err := s.db.QueryRowContext(ctx, `SELECT title_key,EXISTS(SELECT 1 FROM keep_titles o WHERE o.title_key=k.title_key AND o.id<>k.id)
- OR EXISTS(SELECT 1 FROM keep_bindings b WHERE b.title_key=k.title_key AND b.keep_id<>k.id) FROM keep_titles k WHERE k.id=?`, id).Scan(&key, &others); err != nil {
+	var events []HistoryEvent
+	if err := s.each(ctx, `SELECT title_key,EXISTS(SELECT 1 FROM keep_titles o WHERE o.title_key=k.title_key AND o.id<>k.id)
+ OR EXISTS(SELECT 1 FROM keep_bindings b WHERE b.title_key=k.title_key AND b.keep_id<>k.id) FROM keep_titles k WHERE k.id IN (`+marks(len(ids))+`) ORDER BY k.id`, func(rows *sql.Rows) error {
+		e := HistoryEvent{Event: EventStopped, Actor: r.actor()}
+		var others bool
+		err := rows.Scan(&e.Title, &others)
+		if !last || others {
+			e.Result = "still-kept"
+		}
+		events = append(events, e)
+		return err
+	}, anys(ids)...); err != nil {
 		return err
 	}
-	e := HistoryEvent{Title: core.RatingKey(key), Event: EventStopped, Actor: r.actor()}
-	if !last || others {
-		e.Result = "still-kept"
-	}
-	return s.recordNow(ctx, e)
+	return s.recordNow(ctx, events...)
 }
 
 // recordNow is record at the database's time, for a change that read none.
-func (s *Store) recordNow(ctx context.Context, e HistoryEvent) error {
+func (s *Store) recordNow(ctx context.Context, events ...HistoryEvent) error {
 	if ok, err := s.applied(ctx, "keep", 26); err != nil || !ok {
 		return err
 	}
@@ -383,7 +386,7 @@ func (s *Store) recordNow(ctx context.Context, e HistoryEvent) error {
 	if err != nil {
 		return err
 	}
-	return s.record(ctx, at, e)
+	return s.record(ctx, at, events...)
 }
 
 // recordStarted writes the search that chose dispatch d, if this pass ran one,
