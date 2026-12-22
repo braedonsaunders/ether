@@ -2,13 +2,20 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/store"
+	"modernc.org/sqlite"
 )
 
 // Postings carry their title's stored rank from the write that indexes them,
@@ -174,6 +181,151 @@ PRAGMA legacy_alter_table=OFF;`); err != nil {
 	}
 	if len(page.Items) != 1 || page.Items[0].Key != titles[3].Key {
 		t.Fatalf("search after the move = %+v", page.Items)
+	}
+}
+
+func TestSQLitePostingsRetirementResumesAfterCrash(t *testing.T) {
+	const crashPath = "ETHER_TEST_POSTINGS_RETIRE_CRASH_PATH"
+	const crashCursor = "ETHER_TEST_POSTINGS_RETIRE_CRASH_CURSOR"
+	const crashExit = 17
+	ctx := t.Context()
+	ceiling := store.KnownMigrations()
+	for component := range ceiling {
+		ceiling[component] = 0
+	}
+	ceiling[storedSearchRankOrder] = 1
+	migrate := func(t *testing.T, db *sql.DB) {
+		t.Helper()
+		if err := store.Migrate(store.WithMigrationCeiling(ctx, ceiling), db); err != nil {
+			t.Fatal(err)
+		}
+	}
+	open := func(t *testing.T, path string) *sql.DB {
+		t.Helper()
+		db, err := sql.Open("sqlite", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = db.Close() })
+		db.SetMaxOpenConns(1)
+		if _, err := db.ExecContext(ctx, `PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=NORMAL;`); err != nil {
+			t.Fatal(err)
+		}
+		return db
+	}
+	if path := os.Getenv(crashPath); path != "" {
+		if err := sqlite.RegisterScalarFunction("ether_test_retire_crash", 0, func(*sqlite.FunctionContext, []driver.Value) (driver.Value, error) {
+			os.Exit(crashExit)
+			return nil, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		db := open(t, path)
+		cursor := os.Getenv(crashCursor)
+		if cursor != "retire:496" && cursor != "retire:497" {
+			t.Fatalf("unexpected test cursor %q", cursor)
+		}
+		// The real migration reaches this trigger after deleting the
+		// batch and writing its cursor, but before either is committed.
+		if _, err := db.ExecContext(ctx, `CREATE TEMP TRIGGER test_retire_crash AFTER UPDATE ON main.schema_migration_progress
+			WHEN NEW.cursor='`+cursor+`' BEGIN SELECT ether_test_retire_crash(); END;`); err != nil {
+			t.Fatal(err)
+		}
+		migrate(t, db)
+		t.Fatal("did not reach the requested crash point")
+	}
+
+	path := filepath.Join(t.TempDir(), "ether.db")
+	db := open(t, path)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE schema_migrations(component TEXT, version INTEGER, PRIMARY KEY(component, version));
+		CREATE TABLE schema_migration_progress(component TEXT, version INTEGER, cursor TEXT, PRIMARY KEY(component, version));
+		INSERT INTO schema_migration_progress VALUES('catalog_search_rank_order', 1, 'retire:495');
+		CREATE TABLE catalog_search_postings_retired(gram TEXT, key INTEGER, tier INTEGER, impact INTEGER,
+			kind TEXT, year INTEGER, undated INTEGER, band INTEGER, PRIMARY KEY(gram, key));
+		CREATE INDEX retired_postings_key ON catalog_search_postings_retired(key, gram, tier);
+		CREATE INDEX retired_postings_impact ON catalog_search_postings_retired(gram, band DESC, tier, key, kind, year);
+		WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2805)
+		INSERT INTO catalog_search_postings_retired(rowid,gram,key,tier,impact,kind,year,undated,band)
+		SELECT 2*i,printf('gram%03d',i%47),i,1,2,'movie',2000,0,1 FROM n;
+		`+sqliteSearchPostingTable("catalog_search_postings", "catalog_search_postings_entry")+`
+		INSERT INTO catalog_search_postings(gram,key,tier,impact,kind,year,undated,band)
+		VALUES('live',9,1,2,'movie',2024,0,1);`); err != nil {
+		t.Fatal(err)
+	}
+	for _, trial := range []struct {
+		crash, committed string
+		rows             int
+	}{
+		{"retire:496", "retire:495", 2805},
+		{"retire:497", "retire:496", 1805},
+	} {
+		if err := db.Close(); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestSQLitePostingsRetirementResumesAfterCrash$")
+		cmd.Env = append(os.Environ(), crashPath+"="+path, crashCursor+"="+trial.crash)
+		output, err := cmd.CombinedOutput()
+		var exit *exec.ExitError
+		if !errors.As(err, &exit) || exit.ExitCode() != crashExit {
+			t.Fatalf("expected abrupt exit at %s: %v\n%s", trial.crash, err, output)
+		}
+		db = open(t, path)
+		var cursor string
+		if err := db.QueryRowContext(ctx, `SELECT cursor FROM schema_migration_progress`).Scan(&cursor); err != nil || cursor != trial.committed {
+			t.Fatalf("after %s: cursor=%q want=%q err=%v", trial.crash, cursor, trial.committed, err)
+		}
+		var rows int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_postings_retired`).Scan(&rows); err != nil || rows != trial.rows {
+			t.Fatalf("after %s: rows=%d want=%d err=%v", trial.crash, rows, trial.rows, err)
+		}
+	}
+	// Let one online chunk commit, then reject the next cursor. Visible
+	// progress should include the committed deletion only, since the
+	// earlier process had already completed some of the retirement.
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER test_retire_progress BEFORE UPDATE ON schema_migration_progress
+		WHEN NEW.cursor='retire:498' BEGIN SELECT RAISE(ABORT,'stop retirement after one committed chunk'); END;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, _, err := store.OpenWith(store.WithMigrationCeiling(ctx, ceiling), store.Options{
+		DataDir: filepath.Dir(path), OnlineUpgrade: true, DeferPlannerStats: true, DeferMigrationScan: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := store.FinishOnlineUpgrade(ctx, db); err == nil || !strings.Contains(err.Error(), "stop retirement after one committed chunk") {
+		t.Fatalf("retirement stop: %v", err)
+	}
+	status := store.UpgradeProgress(ctx, db)
+	got := status.Step.Progress
+	if !status.Pending() || status.Step.Migration != "catalog_search_rank_order/1" ||
+		got == nil || got.RowsDone != 1000 || !got.SinceOpen || got.Chunks != 1 || got.LastCommit == nil {
+		t.Fatalf("resumed retirement progress: status=%+v progress=%+v", status, got)
+	}
+	if _, err := db.ExecContext(ctx, `DROP TRIGGER test_retire_progress`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var receipt, progress, retired int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM schema_migrations WHERE component='catalog_search_rank_order' AND version=1),
+		(SELECT COUNT(*) FROM schema_migration_progress),
+		(SELECT COUNT(*) FROM sqlite_schema WHERE name='catalog_search_postings_retired')`).Scan(&receipt, &progress, &retired); err != nil ||
+		receipt != 1 || progress != 0 || retired != 0 {
+		t.Fatalf("reopened retirement: receipt=%d progress=%d retired=%d err=%v", receipt, progress, retired, err)
+	}
+	var live int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM catalog_search_postings WHERE gram='live' AND key=9`).Scan(&live); err != nil || live != 1 {
+		t.Fatalf("retirement changed the live posting: rows=%d err=%v", live, err)
+	}
+	if result, err := store.QuickCheck(ctx, db); err != nil || !result.OK {
+		t.Fatalf("retirement integrity: %+v, %v", result, err)
 	}
 }
 

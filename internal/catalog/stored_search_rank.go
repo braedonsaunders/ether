@@ -302,6 +302,10 @@ func rebuildSQLitePostings(ctx context.Context, tx *sql.Tx, cursor string) (stri
 			return "", false, err
 		}
 		if n, err := result.RowsAffected(); err != nil || n != 0 {
+			if err == nil {
+				// The exchange moved the row-count estimate to the live table.
+				store.ReportUpgradeRows(ctx, tx, "catalog_search_postings", n, cursor == "retire")
+			}
 			return "retire:" + strconv.FormatInt(done+1, 10), false, err
 		}
 		_, err = tx.ExecContext(ctx, `DROP TABLE `+postingsRetired)
