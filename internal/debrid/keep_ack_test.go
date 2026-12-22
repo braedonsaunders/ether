@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"errors"
@@ -27,6 +28,7 @@ var lifecycleKinds = []string{"realdebrid", "alldebrid", "torbox", "debridlink",
 type lifecycleAccount struct {
 	t             *testing.T
 	kind          string
+	key           string // the account's API key; testKey when ""
 	url           string
 	clock         *testClock
 	state         atomic.Value
@@ -87,7 +89,7 @@ func (f *lifecycleAccount) serviceAs(db *sql.DB, node clusterbus.Node, ids ...st
 	opts.ReadyPolls = 1
 	cfg := config.Debrid{RemoveUncached: f.state.Load() == "cleanup"}
 	for _, id := range ids {
-		key, on := testKey, true
+		key, on := cmp.Or(f.key, testKey), true
 		if strings.HasPrefix(id, "elsewhere") {
 			key = testKey + "-elsewhere"
 		}
