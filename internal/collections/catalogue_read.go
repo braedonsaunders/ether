@@ -23,6 +23,10 @@ const namedReadChunk = 500
 // spec also reads every title released after now, since refreshing it can
 // change what it matches.
 func (s *Service) ruleSnapshot(ctx context.Context, sp core.CollectionSpec, rules, excludes []*rule, ec *evalCtx, hasCatalog, anyPersonal bool, named []core.RatingKey, now time.Time) (*snapshot, error) {
+	// Preview cards omit credits. Only person rules need them to determine
+	// membership, including when the rule appears in the exclusions.
+	personRule := func(r *rule) bool { return r.field == "person" }
+	withCredits := !IsPreview(ctx) || slices.ContainsFunc(rules, personRule) || slices.ContainsFunc(excludes, personRule)
 	var items []catalogItem
 	if hasCatalog {
 		f := admitAll
@@ -34,7 +38,7 @@ func (s *Service) ruleSnapshot(ctx context.Context, sp core.CollectionSpec, rule
 			where = "(" + where + ") OR t.released_ts>?"
 			args = append(slices.Clone(args), now.Unix())
 		}
-		read, err := s.mirror.SnapshotWhere(ctx, now, where, args)
+		read, err := s.mirror.SnapshotWhere(ctx, now, where, args, withCredits)
 		if err != nil {
 			return nil, err
 		}
@@ -54,7 +58,7 @@ func (s *Service) ruleSnapshot(ctx context.Context, sp core.CollectionSpec, rule
 		read[k] = true
 		keys = append(keys, k)
 	}
-	more, err := s.namedCatalogue(ctx, keys, now)
+	more, err := s.namedCatalogue(ctx, keys, now, withCredits)
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +86,7 @@ func (s *Service) ruleSnapshot(ctx context.Context, sp core.CollectionSpec, rule
 
 // namedCatalogue reads the browsable catalogue titles among keys, which
 // must be movie or show keys, namedReadChunk at a time by primary key.
-func (s *Service) namedCatalogue(ctx context.Context, keys []core.RatingKey, now time.Time) ([]catalogItem, error) {
+func (s *Service) namedCatalogue(ctx context.Context, keys []core.RatingKey, now time.Time, withCredits bool) ([]catalogItem, error) {
 	keys = slices.Clone(keys)
 	slices.Sort(keys)
 	keys = slices.Compact(keys)
@@ -93,7 +97,7 @@ func (s *Service) namedCatalogue(ctx context.Context, keys []core.RatingKey, now
 		for i, k := range part {
 			args[i] = int64(k)
 		}
-		read, err := s.mirror.SnapshotWhere(ctx, now, "t.key IN ("+store.Placeholders(len(part))+")", args)
+		read, err := s.mirror.SnapshotWhere(ctx, now, "t.key IN ("+store.Placeholders(len(part))+")", args, withCredits)
 		if err != nil {
 			return nil, err
 		}

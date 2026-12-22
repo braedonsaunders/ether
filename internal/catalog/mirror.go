@@ -176,10 +176,10 @@ func (m *Mirror) SnapshotAt(ctx context.Context, now time.Time) ([]MirrorItem, e
 
 // snapshotRange reads the titles with lo < key <= hi and their facets.
 func (m *Mirror) snapshotRange(ctx context.Context, lo, hi int64, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem) error {
-	return m.snapshotRows(ctx, ` AND t.key>? AND t.key<=?`, []any{lo, hi}, items, byKey)
+	return m.snapshotRows(ctx, ` AND t.key>? AND t.key<=?`, []any{lo, hi}, items, byKey, true)
 }
 
-func (m *Mirror) snapshotRows(ctx context.Context, in string, args []any, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem) error {
+func (m *Mirror) snapshotRows(ctx context.Context, in string, args []any, items *[]*MirrorItem, byKey map[core.RatingKey]*MirrorItem, withCredits bool) error {
 	rows, err := m.db.QueryContext(ctx, `SELECT t.key,t.type,t.title,t.sort_title,t.year,t.released_ts,t.added_at,t.runtime_sec,t.rating,t.vote_count,t.popularity,t.language,t.content_rating,t.enforcement_rating,t.collection_id,t.poster,t.backdrop,t.detail FROM catalog_titles t WHERE `+mirrorBrowsableWhere+in+` ORDER BY t.key`, args...)
 	if err != nil {
 		return err
@@ -235,6 +235,9 @@ func (m *Mirror) snapshotRows(ctx context.Context, in string, args []any, items 
 		if err := pairs(pair.query, pair.apply); err != nil {
 			return err
 		}
+	}
+	if !withCredits {
+		return nil
 	}
 	rows, err = m.db.QueryContext(ctx, `SELECT c.key,c.person_tmdb,c.kind,COALESCE(p.imdb,'') FROM catalog_credits c JOIN catalog_titles t ON t.key=c.key LEFT JOIN catalog_people p ON p.person_tmdb=c.person_tmdb WHERE `+mirrorBrowsableWhere+in, args...)
 	if err != nil {

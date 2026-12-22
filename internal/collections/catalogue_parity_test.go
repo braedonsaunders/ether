@@ -343,7 +343,7 @@ func TestCatalogueFilterParity(t *testing.T) {
 				}
 			}
 			f := catalogueRulesFilter(d, rules, excludes, tpl.match, ec)
-			items, err := mirror.SnapshotWhere(ctx, now, f.where, f.args)
+			items, err := mirror.SnapshotWhere(ctx, now, f.where, f.args, true)
 			if err != nil {
 				t.Fatalf("%s: %v\n%s", tpl.name, err, f.where)
 			}
@@ -443,7 +443,7 @@ func TestCatalogueFilterPersonAndDisplayAdded(t *testing.T) {
 	ec := &evalCtx{now: now}
 	f := catalogueRulesFilter(store.DialectOf(db), rules, nil, MatchAll, ec)
 	mirror := catalog.NewMirror(db, clock)
-	items, err := mirror.SnapshotWhere(ctx, now, f.where, f.args)
+	items, err := mirror.SnapshotWhere(ctx, now, f.where, f.args, true)
 	if err != nil {
 		t.Fatal(err)
 	}

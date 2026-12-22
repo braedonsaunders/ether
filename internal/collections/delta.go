@@ -679,7 +679,7 @@ func (s *Service) onlySnapshot(ctx context.Context, keys []core.RatingKey, now t
 			catKeys = append(catKeys, k)
 		}
 	}
-	items, err := s.namedCatalogue(ctx, catKeys, now)
+	items, err := s.namedCatalogue(ctx, catKeys, now, true)
 	if err != nil {
 		return nil, err
 	}

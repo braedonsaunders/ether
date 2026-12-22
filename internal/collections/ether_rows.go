@@ -438,7 +438,7 @@ func (s *Service) FilterEtherRow(ctx context.Context, sp core.CollectionSpec, vi
 	}
 	catalogued := map[core.RatingKey]*entry{}
 	if s.mirror != nil && len(rules)+len(excludes) > 0 && len(catKeys) > 0 {
-		items, err := s.namedCatalogue(ctx, catKeys, now)
+		items, err := s.namedCatalogue(ctx, catKeys, now, true)
 		if err != nil {
 			return nil, err
 		}

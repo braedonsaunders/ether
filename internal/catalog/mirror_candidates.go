@@ -109,7 +109,7 @@ func (m *Mirror) SnapshotCandidates(ctx context.Context, typ core.MediaType, ord
 		part := append(args[start:end:end], typ)
 		predicate := " AND t.key IN (" + placeholders(end-start) + ") AND t.type=?"
 		byKey := make(map[core.RatingKey]*MirrorItem, end-start)
-		if err := m.snapshotRows(ctx, predicate, part, &items, byKey); err != nil {
+		if err := m.snapshotRows(ctx, predicate, part, &items, byKey, true); err != nil {
 			return nil, err
 		}
 	}

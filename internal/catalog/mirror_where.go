@@ -15,13 +15,13 @@ import (
 // SnapshotWhere is SnapshotAt for the browsable titles that also satisfy
 // predicate, a SQL condition on catalog_titles aliased t whose placeholders
 // take args. The titles carry the same facts as SnapshotAt's, in the same
-// order (most popular first, then key), so an evaluator can read only the
-// titles its rules could match.
+// order (most popular first, then key). Evaluators that do not inspect
+// credits can omit them.
 //
 // The matching keys are read in one statement and the titles are then read
 // mirrorSnapshotChunk at a time, so the statements grow with the titles
 // that match, not with the catalogue.
-func (m *Mirror) SnapshotWhere(ctx context.Context, now time.Time, predicate string, args []any) ([]MirrorItem, error) {
+func (m *Mirror) SnapshotWhere(ctx context.Context, now time.Time, predicate string, args []any, withCredits bool) ([]MirrorItem, error) {
 	cond := ""
 	if predicate != "" {
 		cond = " AND (" + predicate + ")"
@@ -39,7 +39,7 @@ func (m *Mirror) SnapshotWhere(ctx context.Context, now time.Time, predicate str
 		end := min(start+mirrorSnapshotChunk, len(keys))
 		lo, hi := int64(keys[start])-1, int64(keys[end-1])
 		part := append(append([]any{}, args...), lo, hi)
-		if err := m.snapshotRows(ctx, cond+` AND t.key>? AND t.key<=?`, part, &items, byKey); err != nil {
+		if err := m.snapshotRows(ctx, cond+` AND t.key>? AND t.key<=?`, part, &items, byKey, withCredits); err != nil {
 			return nil, err
 		}
 	}
