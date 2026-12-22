@@ -274,7 +274,9 @@ func (p *pendingWrites) put(k progressKey, w pendingWrite) (bool, error) {
 // order decides: a title's writes get increasing times (see watchFloors).
 func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, error) {
 	w.progress.kind = w.kind
-	// Everything below shares one place in the bound and one deadline.
+	// Everything below shares one place in the bound and one deadline,
+	// waits for the queue's lock included.
+	start := time.Now()
 	p.mu.Lock()
 	if err := p.overdueLocked(); err != nil {
 		p.mu.Unlock()
@@ -292,29 +294,36 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 		p.awaiting--
 		p.mu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(limit))
 	defer cancel()
 	if at, ok, err := p.answeredMark(ctx, k, w.progress); ok || err != nil {
 		return ok, at, err
 	}
-	if ctx.Err() != nil {
-		// The read used up the time. Nothing is written for a request that
-		// can no longer be told.
-		return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
-	}
-	p.mu.Lock()
-	if err := p.overdueLocked(); err != nil {
-		p.mu.Unlock()
+	a, err := p.admitRequest(ctx, k, w)
+	if err != nil {
 		return false, time.Time{}, err
+	}
+	return p.await(ctx, a)
+}
+
+// admitRequest queues a write for the next save, or finds the save it
+// shares. The deadline is checked under the lock, where nothing can delay
+// the request any more: nothing is written for one that is out of time.
+func (p *pendingWrites) admitRequest(ctx context.Context, k progressKey, w pendingWrite) (*admission, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
+	}
+	if err := p.overdueLocked(); err != nil {
+		return nil, err
 	}
 	if a := p.unansweredMarkLocked(k, w.progress); a != nil {
 		if a.abandoned || time.Since(a.arrived) >= p.limitLocked() {
-			p.mu.Unlock()
-			return false, time.Time{}, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
+			return nil, fmt.Errorf("%w: %w", errWatchNotDurable, ErrWatchSaveStalled)
 		}
 		a.waiters++
-		p.mu.Unlock()
-		return p.await(ctx, a)
+		return a, nil
 	}
 	a := &admission{key: k, write: w, done: make(chan struct{}), waiters: 1, arrived: time.Now()}
 	at := w.progress.at
@@ -338,8 +347,7 @@ func (p *pendingWrites) submit(k progressKey, w pendingWrite) (bool, time.Time, 
 		p.leading = true
 		go p.lead()
 	}
-	p.mu.Unlock()
-	return p.await(ctx, a)
+	return a, nil
 }
 
 func (p *pendingWrites) refusalLocked(user int64) error {

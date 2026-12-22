@@ -496,6 +496,22 @@ func TestSharedWaitsAreBounded(t *testing.T) {
 	}
 }
 
+// waitOnQueueLock waits until a goroutine in fn is blocked on a mutex.
+func waitOnQueueLock(t *testing.T, fn string) {
+	t.Helper()
+	buf := make([]byte, 16<<20)
+	for deadline := time.Now().Add(time.Minute); ; time.Sleep(time.Millisecond) {
+		for _, stack := range strings.Split(string(buf[:runtime.Stack(buf, true)]), "\n\n") {
+			if strings.Contains(stack, fn) && strings.Contains(stack, "sync.(*Mutex).Lock") {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%s never waited for the lock", fn)
+		}
+	}
+}
+
 func countStacks(t *testing.T, fn string) int {
 	t.Helper()
 	buf := make([]byte, 16<<20)
@@ -854,6 +870,55 @@ func TestExpiredRequestStartsNoDiskWork(t *testing.T) {
 		t.Fatalf("%d saves started for expired requests", n)
 	}
 	setWatchSaveLimit(s, time.Hour)
+	must(t, s.Scrobble(t.Context(), 1, key))
+	waitWatchIdle(t, s)
+	requirePlays(t, db, key, 1)
+}
+
+// The deadline can pass while a request waits for the queue's lock. It was
+// in time when it began to wait, and is not once it has the lock.
+func TestDeadlinePassingAtTheQueueLockStartsNothing(t *testing.T) {
+	db := openWatchFile(t, t.TempDir())
+	s := openWatchState(t, db, Options{})
+	p := s.pending
+	key := core.MovieKey(131)
+	for name, tc := range map[string]struct {
+		fn   string
+		call func(ctx context.Context) error
+	}{
+		"shared read": {"(*pendingWrites).joinJob(", func(ctx context.Context) error {
+			var slot *diskJob
+			err := p.joinJob(ctx, &slot, func() error { t.Error("an expired caller started a job"); return nil })
+			if slot != nil {
+				t.Error("an expired caller left a job behind")
+			}
+			return err
+		}},
+		"save": {"(*pendingWrites).admitRequest(", func(ctx context.Context) error {
+			a, err := p.admitRequest(ctx, progressKey{1, key}, pendingWrite{kind: watchScrobble, progress: progressWrite{kind: watchScrobble}})
+			if a != nil {
+				t.Error("an expired request was admitted")
+			}
+			return err
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, expire := context.WithCancel(t.Context())
+			defer expire()
+			result := make(chan error, 1)
+			p.mu.Lock()
+			go func() { result <- tc.call(ctx) }()
+			waitOnQueueLock(t, tc.fn)
+			expire()
+			p.mu.Unlock()
+			if err := <-result; err == nil {
+				t.Fatal("the request went on after its deadline")
+			}
+		})
+	}
+	waitSaved(t, s)
+	waitWatchIdle(t, s)
+	requirePlays(t, db, key, 0)
 	must(t, s.Scrobble(t.Context(), 1, key))
 	waitWatchIdle(t, s)
 	requirePlays(t, db, key, 1)

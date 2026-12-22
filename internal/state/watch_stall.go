@@ -365,10 +365,12 @@ type diskJob struct {
 // joinJob waits for the running job in slot, starting fn when there is none
 // and the caller still has time.
 func (p *pendingWrites) joinJob(ctx context.Context, slot **diskJob, fn func() error) error {
+	p.mu.Lock()
+	// Checked under the lock: the wait for it counts too.
 	if err := ctx.Err(); err != nil {
+		p.mu.Unlock()
 		return err
 	}
-	p.mu.Lock()
 	job := *slot
 	if job == nil {
 		job = &diskJob{started: time.Now(), done: make(chan struct{})}
