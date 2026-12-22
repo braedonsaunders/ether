@@ -101,6 +101,7 @@ type Options struct {
 // Service holds the configured debrid providers and applies priority,
 // backoff, bounded concurrency and caching to every provider call.
 type Service struct {
+	cleaning       atomic.Bool
 	vault          vault.Store
 	analysisTotals analysisCounters
 	analysisMu     sync.Mutex
@@ -156,6 +157,12 @@ type Service struct {
 	// any of them is pending; a take-up meanwhile marks it, and no delete
 	// of the item is sent.
 	pendingRemovals map[removalKey]*pendingRemoval
+	// acquiring counts the acquisitions under way by torrent, of any login
+	// (beginAcquire), under playTrialsMu.
+	acquiring map[acquireKey]int
+	// deletes moves when a delete of an account item leaves and again when
+	// it is answered: a reading of the account that saw it move is old.
+	deletes atomic.Int64
 	// keepProtected is Keep's protection (SetKeepProtected), nil without.
 	keepProtected   atomic.Pointer[KeepProtected]
 	keepRemovalWake atomic.Pointer[func()]
@@ -564,10 +571,18 @@ func (e *entry) blocked(now time.Time) error {
 			// key was rejected rather than that nothing was found.
 			return fmt.Errorf("debrid provider %q paused until %s (%s): %w", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError, ErrAuth)
 		}
-		return fmt.Errorf("debrid provider %q paused until %s (%s)", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError)
+		return &entryPausedError{e.until, fmt.Sprintf("debrid provider %q paused until %s (%s)", displayName(e.config()), e.until.Format(time.Kitchen), e.lastError)}
 	}
 	return nil
 }
+
+// entryPausedError is a provider left alone until a time after failures.
+type entryPausedError struct {
+	until time.Time
+	text  string
+}
+
+func (e *entryPausedError) Error() string { return e.text }
 
 func (e *entry) acquire(ctx context.Context) error {
 	if e.api != nil {
@@ -2669,6 +2684,7 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	if err := s.checkMediaPaused(e.config().ID, ""); err != nil {
 		return Payload{}, err
 	}
+	defer s.beginAcquire(e.config().Kind, base.InfoHash)()
 	parent := ctx
 	ctx, finish := e.cachedPlaybackContext(ctx)
 	defer finish()
@@ -2868,8 +2884,12 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	if !base.Private {
 		claimDownload = download
 	}
+	restore := restoresAccount(ctx, nil)
 	if !linkOnly {
 		req.claims = s.claimScope(e, hash, claimDownload, !claimDownload || req.CachedOnly)
+		if restore {
+			req.claims.purpose, req.RemoveUncached = purposeAccountRestore, false
+		}
 	}
 	if !linkOnly && s.db != nil && s.clusterNode() != nil {
 		ctx = context.WithValue(ctx, keepGuardKey{}, &keepGuard{db: s.db, provider: e.config().ID, hash: hash, provision: core.KeepWork(ctx) && (isDebridge || e.config().Kind == config.DebridPremiumize), log: s.log})
@@ -3133,6 +3153,9 @@ func (s *Service) acquireOn(ctx context.Context, e *entry, base Payload, choose 
 	tracked := acq.Added && !acq.maybeHeld && track && s.trackPlayTrial(ctx, e, p)
 	if !s.reusePlayTrial(ctx, p, acq.Added) {
 		return Payload{}, ErrGone
+	}
+	if restore {
+		return p, nil // the item is wanted, no link to a file of it
 	}
 	linkStart := s.now()
 	linkWallStarted := time.Now()

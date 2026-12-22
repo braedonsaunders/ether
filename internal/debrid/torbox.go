@@ -750,6 +750,8 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		}
 		return nil, pending(id, err)
 	}
+	// An account restore wants the item as it is and reads no link of it.
+	restores := restoresAccount(ctx, nil)
 	files := make([]File, 0, len(t.Files))
 	for _, f := range t.Files {
 		files = append(files, File{ID: f.ID.String(), Path: f.Name, Size: f.Size, MIMEType: f.MIMEType})
@@ -759,12 +761,12 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 	// requests (Central Directory + chosen member's Local File Header) so the
 	// named member can be streamed directly; fall back to errProviderZipped
 	// only when the zip or chosen member cannot be streamed (#667, #709).
-	if keepSent(ctx) && len(t.Files) == 1 && t.Files[0].Zipped {
+	if keepSent(ctx) && !restores && len(t.Files) == 1 && t.Files[0].Zipped {
 		// Keep binds no file of an archive, so nothing of it is read.
 		cleanup(reasonFailedTrial)
 		return nil, fmt.Errorf("torbox: torrent cached as zipped archive: %w", errProviderZipped)
 	}
-	if len(t.Files) == 1 && t.Files[0].Zipped {
+	if len(t.Files) == 1 && t.Files[0].Zipped && !restores {
 		acq, err := p.acquireFromZip(ctx, req, id, t.Name, t.Files[0], files, added, cleanup)
 		if acq != nil {
 			acq.maybeHeld = added && !created
@@ -778,7 +780,7 @@ func (p *torBox) Acquire(ctx context.Context, req AcquireRequest) (_ *Acquired, 
 		}
 		return nil, err
 	}
-	if i := slices.IndexFunc(t.Files, func(f tbFile) bool { return f.ID.String() == chosen.ID }); keepSent(ctx) && i >= 0 && t.Files[i].Zipped {
+	if i := slices.IndexFunc(t.Files, func(f tbFile) bool { return f.ID.String() == chosen.ID }); keepSent(ctx) && !restores && i >= 0 && t.Files[i].Zipped {
 		return nil, fmt.Errorf("torbox: the file is an archive: %w", errProviderZipped)
 	}
 	p.rememberKnown(req.InfoHash, id)

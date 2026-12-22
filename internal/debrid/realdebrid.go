@@ -920,6 +920,9 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			return nil, err
 		}
 		selection := rdSelection(rdFiles(info), chosen)
+		if keepTicketOf(ctx).wantsEveryFile() {
+			selection = rdEveryFile(rdFiles(info))
+		}
 		selectFiles := func(ids string) error {
 			var reply apiReply
 			err := p.do(ctx, apiRequest{method: http.MethodPost, path: "/torrents/selectFiles/" + url.PathEscape(id), form: url.Values{"files": {ids}}, reply: &reply}, nil)
@@ -929,9 +932,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 			return err
 		}
 		err = selectFiles(selection)
-		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID {
+		if errors.Is(err, ErrBlockedFile) && selection != chosen.ID && !keepTicketOf(ctx).wantsEveryFile() {
 			// A denied pack selection cannot identify which sibling was
 			// denied. Try only the requested file on the same account item.
+			// Where every file is wanted, one of them is not the item.
 			err = selectFiles(chosen.ID)
 		}
 		if err != nil {
@@ -972,6 +976,10 @@ func (p *realDebrid) acquire(ctx context.Context, req AcquireRequest) (_ *Acquir
 	}
 	if info.Hash != "" && req.InfoHash != "" && !strings.EqualFold(info.Hash, req.InfoHash) {
 		return nil, fmt.Errorf("%w after selection: %w", errRDHashChanged, ErrGone)
+	}
+	if restoresAccount(ctx, nil) {
+		// The item is wanted, not a file of it: its links do not matter.
+		return &Acquired{TorrentID: id, File: chosen, Added: added}, nil
 	}
 	files := rdFiles(info)
 	selectedCount := 0

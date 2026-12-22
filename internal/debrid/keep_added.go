@@ -105,6 +105,11 @@ func (p *realDebrid) addedInfo(ctx context.Context, id, hash string) (info *rdIn
 		case ObservedAwaitSelection:
 			info.Files, err = keepRDFileRows(r.Row.Files)
 		case ObservedFinished:
+			if restoresAccount(ctx, nil) {
+				// The item is wanted, not a file of it: its links do not matter.
+				info.Files, err = keepRDFileRows(r.Row.Files)
+				break
+			}
 			info.Files, info.Links, err = keepRDLinked(r.Row.Files, r.Row.Links)
 		}
 		return err

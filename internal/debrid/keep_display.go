@@ -17,18 +17,22 @@ type ObservedDisplay struct {
 	Size     int64
 	Added    time.Time
 	Selected []KeepFile
+	// converting: Real-Debrid still reads the magnet, so no files can be
+	// chosen yet.
+	converting bool
 }
 
 // Keep this separate from the comparable identity the matcher consumes.
 type displayKey struct{}
 
 type displayFields struct {
-	Filename, Name, Bytes, Size, FileSize, Added, UploadDate, Created, CreatedOn json.RawMessage
-	CreatedAt                                                                    json.RawMessage `json:"created_at"`
+	Filename, Name, Bytes, Size, FileSize, Added, UploadDate, Created, CreatedOn, Status json.RawMessage
+	CreatedAt                                                                            json.RawMessage `json:"created_at"`
 }
 
 func (f displayFields) display() ObservedDisplay {
 	var d ObservedDisplay
+	d.converting = string(f.Status) == `"magnet_conversion"`
 	for _, v := range []json.RawMessage{f.Filename, f.Name} {
 		if len(v) > 0 && json.Unmarshal(v, &d.Name) == nil && d.Name != "" {
 			break

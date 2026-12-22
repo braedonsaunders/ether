@@ -101,6 +101,9 @@ type KeepAdd struct {
 	// alone), only on the item this add's own answer created, and is given
 	// the item and the exact file ids. An error or a panic sends nothing.
 	AuthorizeSelect func(context.Context, KeepSelection) error
+	// run is the account restore this add belongs to; required for its
+	// purpose, which nothing outside the package can therefore use.
+	run *AccountRestore
 }
 
 // keepClass is the Keep class of a provider kind: one per provider, the
@@ -188,11 +191,15 @@ type keepTicket struct {
 	// The mutation boundary (keep_receipt.go), under mu.
 	authorize       func(context.Context, KeepDispatch) error
 	authorizeSelect func(context.Context, KeepSelection) error
-	slot            int          // the one add: free, held or spent (keepSlot*)
-	selects         int          // selection requests on the created item
-	resumeItem      string       // exact item proved by ResumeKeepSelection, with the add slot spent
-	selectionCheck  func() error // live policy for a resumed selection
-	denied          error        // why the boundary refused a mutation (the first cause)
+	// lastLook asks again, once the add's claim (its id) is stored; an
+	// account restore only.
+	lastLook       func(ctx context.Context, claim string) error
+	slot           int          // the one add: free, held or spent (keepSlot*)
+	everyFile      bool         // the restored item has no main video: every file is wanted
+	selects        int          // selection requests on the created item
+	resumeItem     string       // exact item proved by ResumeKeepSelection, with the add slot spent
+	selectionCheck func() error // live policy for a resumed selection
+	denied         error        // why the boundary refused a mutation (the first cause)
 
 	// The receipt (keep_receipt.go), under mu.
 	sent                       bool            // an add request left, in whatever lane
@@ -360,7 +367,7 @@ func keepGateRefusal(ctx context.Context) error {
 // the boundary's refusal (ErrKeepDenied), or the provider's answer.
 func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req KeepAdd) (KeepReceipt, error) {
 	rcpt := KeepReceipt{ProviderID: providerID, Purpose: req.Purpose, Outcome: KeepUnsent}
-	if req.Purpose != KeepPurposeNew && req.Purpose != KeepPurposeRestore {
+	if req.Purpose != KeepPurposeNew && req.Purpose != KeepPurposeRestore && (req.Purpose != purposeAccountRestore || req.run == nil) {
 		return rcpt, fmt.Errorf("debrid: unknown Keep purpose %q", req.Purpose)
 	}
 	switch {
@@ -437,6 +444,10 @@ func (s *Service) AcquireForKeep(ctx context.Context, providerID string, req Kee
 		ctx = context.WithValue(ctx, keepOwnPaceKey{}, true)
 	}
 	choose := func(files []File) (File, error) { return chooseKeepReleaseFile(files, rel) }
+	if req.run != nil {
+		choose = t.chooseRestored(choose)
+		t.lastLook = func(ctx context.Context, claim string) error { return req.run.lastLook(ctx, hash, claim) }
+	}
 	p, err := s.acquireOn(hintedAdd(ctx, req.Hinted), e, base, choose, download, false)
 	t.mu.Lock()
 	vetoed, granted, refused, denied := t.vetoed, t.granted, t.refused, t.denied

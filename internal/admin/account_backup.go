@@ -24,13 +24,26 @@ type AccountBackups struct {
 	dir  string
 	now  func() time.Time
 	read func(context.Context, string) debrid.Observation
+	can  func(provider string) error
 	// private says which hashes Ether knows as private.
 	private func(ctx context.Context, hashes []string) (map[string]bool, error)
-	mu      sync.Mutex
+	// actions says what a restore would do about every listed hash.
+	actions func(ctx context.Context, o debrid.Observation) (map[string]debrid.RestoreAction, error)
+	begin   func(ctx context.Context, q debrid.RestoreStart) (accountRestorer, error)
+	// mayDownload: see AccountRestorePlan.MayDownload.
+	mayDownload func(provider string) bool
+	mu          sync.Mutex
+	plans       map[string]restorePreview
 }
 
 func NewAccountBackups(dataDir string, s *debrid.Service) *AccountBackups {
-	b := &AccountBackups{now: time.Now}
+	b := &AccountBackups{now: time.Now, can: s.CanRestore, actions: s.RestoreActions, mayDownload: s.RestoreMayDownload, begin: func(ctx context.Context, q debrid.RestoreStart) (accountRestorer, error) {
+		run, err := s.BeginRestore(ctx, q)
+		if err != nil {
+			return nil, err
+		}
+		return run, nil
+	}}
 	b.read = func(ctx context.Context, id string) debrid.Observation {
 		return s.ObserveKeepAccount(ctx, id, func(context.Context) (time.Time, error) { return b.now(), nil })
 	}
@@ -219,8 +232,8 @@ func (b *AccountBackups) save(ctx context.Context, reason string, o debrid.Obser
 // next time; the backup just written stands either way.
 func (b *AccountBackups) prune(list []AccountBackupInfo, now time.Time) {
 	for _, old := range list {
-		if keep, _, _ := backupLimits(old.Reason); now.Sub(old.Created) > keep {
-			_ = os.Remove(filepath.Join(b.dir, old.ID+".json"))
+		if keep, _, _ := backupLimits(old.Reason); now.Sub(old.Created) > keep && os.Remove(filepath.Join(b.dir, old.ID+".json")) == nil {
+			delete(b.plans, old.ID)
 		}
 	}
 }

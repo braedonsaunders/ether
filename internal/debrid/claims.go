@@ -711,6 +711,8 @@ func todayWord(veto string, removed bool) string {
 func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReason, id string, enabled bool, mayRemove func(context.Context, string) bool, remove func(context.Context, string) error) (removalSnapshot, error) {
 	snap := snapshotRemoval(ctx, att, reason, id)
 	switch {
+	case restoresAccount(ctx, att):
+		snap.key.Veto = vetoRule
 	case !enabled:
 		snap.key.Veto = vetoConfig
 	case att.isTaken():
@@ -737,6 +739,9 @@ func removeProviderItem(ctx context.Context, att *claimAttempt, reason claimReas
 				break
 			}
 			err := remove(att.lastCheck(ctx, reason, id), id)
+			if s := att.scope.svc; s != nil {
+				s.deletes.Add(1)
+			}
 			if err == nil {
 				att.auditRemoval(ctx, reason)
 			}

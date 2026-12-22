@@ -145,6 +145,9 @@ const (
 	purposeRestore  = "restore"
 	purposeKeepNew  = "keep-new"
 	purposeReplace  = "replace"
+	// purposeAccountRestore is an add of the account restore: nothing may
+	// remove an item for it, at any time.
+	purposeAccountRestore = "account-restore"
 )
 
 // Item kinds.
