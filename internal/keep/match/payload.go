@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 	"time"
@@ -100,7 +101,7 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 	if !private && old != nil && old.Torrent != nil {
 		req.Torrent.Magnet = old.Torrent.Magnet
 	}
-	stored, err := p.Vault.Put(ctx, req)
+	stored, err := p.rewrite(ctx, key, req)
 	if err != nil {
 		return "", false, err
 	}
@@ -109,6 +110,25 @@ func (p *pass) descriptor(ctx context.Context, r core.Release, files []debrid.Ke
 		return "", false, vault.ErrPayloadMissing
 	}
 	return key, private, nil
+}
+
+// rewrite is the one way Keep writes a torrent record. Other titles can be
+// bound to files of the same record: the proofs the former record gave them
+// are carried over to the new one, whatever becomes of this job (a cancel,
+// a settlement that fails).
+func (p *pass) rewrite(ctx context.Context, key vault.Key, req vault.PutRequest) (vault.Key, error) {
+	_, former, formerErr := vault.ReadTorrentFrame(ctx, p.Vault, key)
+	stored, err := p.Vault.Put(ctx, req)
+	if formerErr != nil {
+		return stored, err // no record, so no proof by it
+	}
+	// Also after an error: the write can have committed.
+	carry, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err := p.Store.CarryProofs(carry, p.Vault, key, former); err != nil {
+		slog.Warn("keep: titles on a rewritten record are no longer proven", "error", err)
+	}
+	return stored, err
 }
 
 // Match the resolver vault freshness window, but require member evidence.

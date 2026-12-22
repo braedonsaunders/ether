@@ -280,9 +280,9 @@ func TestPickSelectionIdentity(t *testing.T) {
 // record as it is until publication: a privacy-only difference does not
 // rewrite it, so a failed adoption leaves the title exactly as Ready as
 // before, and a successful one rebinds the same hold as a pick. When the
-// record does not cover the picked file it must be rewritten first, and
-// the title is not Ready until the pick publishes (the base's behaviour
-// for any rewrite of a bound record).
+// record does not cover the picked file it must be rewritten first; the
+// title's proof is carried over (keep.Store.CarryProofs), so it stays Ready
+// on its old file.
 func TestPickSameContentAsBound(t *testing.T) {
 	const alt = "Signal.S01E02.REPACK.mkv"
 	for _, tc := range []struct {
@@ -293,7 +293,7 @@ func TestPickSameContentAsBound(t *testing.T) {
 	}{
 		{"adoption fails", true, false, true},
 		{"adoption succeeds", false, false, true},
-		{"record lacks the file, adoption fails", true, true, false},
+		{"record lacks the file, adoption fails", true, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()

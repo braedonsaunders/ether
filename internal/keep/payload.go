@@ -2,8 +2,11 @@ package keep
 
 import (
 	"context"
+	"database/sql"
 	"strings"
 
+	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 	"github.com/braedonsaunders/ether/internal/vault"
 )
 
@@ -42,4 +45,58 @@ func (b *Binding) VerifyTorrent(ctx context.Context, v vault.Store, key vault.Ke
 	}
 	b.proof = &torrentProof{string(key), b.FilePath, b.FileSize, crc}
 	return true
+}
+
+// CarryProofs keeps the bindings on torrent record key proven when the
+// record was rewritten: each one proven by the former frame (its checksum)
+// whose exact path and size the present frame still covers is proven by the
+// present one. Every other binding stays as it is, unproven. The writer
+// calls it right after its write; a record rewritten once more meanwhile, or
+// a crash in between, leaves the bindings to proof renewal.
+func (s *Store) CarryProofs(ctx context.Context, v vault.Store, key vault.Key, former int64) error {
+	rec, crc, err := vault.ReadTorrentFrame(ctx, v, key)
+	if err != nil || crc == former {
+		return err
+	}
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		st := s.WithTx(tx)
+		lock := store.ForUpdate(store.DialectOf(s.pool))
+		rows, err := tx.QueryContext(ctx, `SELECT keep_id,title_key,file_path,file_size FROM keep_bindings
+ WHERE hold_id IN (SELECT id FROM keep_holds WHERE protocol=? AND content_key=? AND vault_key=?) AND payload_crc=? ORDER BY keep_id,title_key`+lock,
+			core.ProtocolTorrent, rec.Torrent.InfoHash, key, former)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		var covered []Binding
+		for rows.Next() {
+			var b Binding
+			if err := rows.Scan(&b.KeepID, &b.TitleKey, &b.FilePath, &b.FileSize); err != nil {
+				return err
+			}
+			if b.CoveredBy(rec, key) {
+				covered = append(covered, b)
+			}
+		}
+		if err := rows.Err(); err != nil || len(covered) == 0 {
+			return err
+		}
+		var live int64
+		if err := tx.QueryRowContext(ctx, `SELECT crc FROM vault_releases WHERE key=?`+lock, key).Scan(&live); err != nil {
+			return err
+		}
+		if live != crc {
+			return ErrStale
+		}
+		for _, b := range covered {
+			// The choice is the same: its revision stays.
+			if err := changed(tx.ExecContext(ctx, `UPDATE keep_bindings SET payload_crc=? WHERE keep_id=? AND title_key=? AND payload_crc=?`, crc, b.KeepID, b.TitleKey, former)); err != nil {
+				return err
+			}
+			if err := st.evidence(ctx, tx, EvidenceKeep(b.KeepID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
