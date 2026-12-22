@@ -268,6 +268,7 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 		// can: the selection of the add's own item can be sent.
 		can := dec.Action == DispatchResume && dec.Created && in.CanResume && !(d.SelectCount > 0 && d.ItemID != dec.ItemID)
 		why := cmp.Or(in.SelectionStop, j.SelectionStop) // of a job the closed add leaves failed
+		notShown := !inline && dec.Action == DispatchWait && in.Reading.State == ReadPartial && in.Reading.Item == ItemAbsent && stamped(ms(d.AuthorizedAt))
 		switch {
 		case inline:
 			if dec.Action == DispatchFollow && dec.Created && in.Receipt.Outcome == ReceiptPending && in.SelectionStop != "" {
@@ -279,6 +280,11 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			}
 		case dec.Action == DispatchFollow && in.Reading.Item == ItemUnlisted:
 			ended = d.unlisted(at)
+		case notShown:
+			ended = d.unlisted(at)
+			if d.State == DispatchUnlisted { // each such check reads the whole account
+				dec.ReadAt = fromMS(max(ms(dec.ReadAt), ms(at.Add(min(at.Sub(d.UpdatedAt), StopRepeat)))))
+			}
 		case j.active() && dec.Ours && in.Reading.Item == ItemSelect && (dec.Action == DispatchFollow || dec.Action == DispatchResume):
 			ended = d.unselected(j, in, can, at)
 			switch {
@@ -410,6 +416,8 @@ func (s *Store) SettleDispatch(ctx context.Context, by Settler, in Settlement, n
 			out.ReadAt = dec.ReadAt
 			state, item, queue := d.State, d.ItemID, d.QueueID
 			switch {
+			case notShown:
+				state = DispatchUnlisted
 			case dec.Action == DispatchWait:
 			case dec.ItemID != "":
 				item, queue = dec.ItemID, ""
@@ -769,14 +777,14 @@ func attemptOutcome(dec DispatchDecision, in Settlement, d Dispatch) string {
 }
 
 // unseen reports whether nothing ever showed the add on its account: the
-// row records no item, queue entry, selection or charge (fresh), neither
+// row records no item, queue entry, selection or charge, neither
 // the receipt nor an answered claim names one, and the claim does not
 // record a refusal (the provider answered; the same release again would
 // spend adds on another refusal). A wait can drop a receipt's ids, so the
 // claim is read too.
 func unseen(d Dispatch, in Settlement) bool {
 	named := in.Claim.State == ClaimAcked && (in.Claim.ItemID != "" || in.Claim.QueueID != "")
-	return fresh(d) && in.Receipt.ItemID == "" && in.Receipt.QueueID == "" && !named && in.Claim.State != ClaimRefused
+	return d.untouched() && in.Receipt.ItemID == "" && in.Receipt.QueueID == "" && !named && in.Claim.State != ClaimRefused
 }
 
 // strange reports that the reading shows the content usable or in transfer

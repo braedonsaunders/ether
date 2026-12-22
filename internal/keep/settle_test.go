@@ -30,6 +30,7 @@ var settleRows = map[string]Dispatch{
 	"selected":       {State: DispatchSelecting, ItemID: "I1", SelectCount: 1, Charged: true},
 	"item recorded":  {State: DispatchPending, ItemID: "I1", Charged: true},
 	"unlisted":       {State: DispatchUnlisted, ItemID: "I1", Charged: true},
+	"never shown":    {State: DispatchUnlisted},
 	"queued":         {State: DispatchPending, QueueID: "Q1", Charged: true},
 	"selection only": {State: DispatchAuthorized, SelectCount: 1},
 	// A malformed row with no authorization time (settleRow leaves it zero).

@@ -74,7 +74,10 @@ const (
 	DispatchSelecting   = "selecting"    // the item is known; a file selection may have left
 	DispatchResumeReady = "resume-ready" // a fresh reading proved a selection is still needed and handed it back to the job
 	DispatchPending     = "pending"      // our item is on the account, not yet usable
-	DispatchUnlisted    = "unlisted"     // our item has finished; its file list has been incomplete since UpdatedAt
+	// DispatchUnlisted: since UpdatedAt our item has finished without a complete
+	// list of its files, or the account, which was never read whole, has not
+	// shown it.
+	DispatchUnlisted = "unlisted"
 )
 
 const (
@@ -798,7 +801,10 @@ func (d Dispatch) Downloading(job int64) bool {
 
 // Followed reports that d's item needs nothing more from Keep than to be
 // read: it downloads, or has finished and is bound once its files are known.
-func (d Dispatch) Followed() bool { return d.State == DispatchPending || d.State == DispatchUnlisted }
+// An add that nothing ever showed has no item to follow.
+func (d Dispatch) Followed() bool {
+	return d.State == DispatchPending || d.State == DispatchUnlisted && (d.ItemID != "" || d.QueueID != "")
+}
 
 // Stamped reports whether d decodes and has its authorization time: what
 // reconciliation needs to know when a reading can decide. Without it the

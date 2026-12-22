@@ -108,6 +108,7 @@ func TestReduceTable(t *testing.T) {
 		return keep.Reading{State: keep.ReadLookup, At: at, Item: keep.ItemAbsent}
 	}
 	wait := func(at time.Time) keep.Reading { return keep.Reading{State: keep.ReadFailed, At: at} }
+	unseen := func(at time.Time) keep.Reading { return keep.Reading{State: keep.ReadPartial, At: at} }
 	debridLink := func(d *keep.Dispatch) {
 		recordedItem(d)
 		d.ProviderID, d.ProviderKind = "dl1", "debridlink"
@@ -148,7 +149,7 @@ func TestReduceTable(t *testing.T) {
 		// never falls through to the reading.
 		{"id: another hash, the hash under another id in the reading: followed", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
 		{"id: another hash, a complete reading without the hash: closes", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), complete(rcRow(debrid.ObservedTorrent, "I1", rcOther, debrid.ObservedTransfer))), miss(rcAt)},
-		{"id: another hash, a partial reading without the hash: waits", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), partial()), wait(rcAt)},
+		{"id: another hash, a partial reading without the hash: not shown", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), partial()), unseen(rcAt)},
 		{"id: another hash, another account's reading: waits", recordedItem, with(byIDAnswer(present, rcOther, debrid.ObservedTransfer), other(func(o *debrid.Observation) { o.AccountFP = "else" })), wait(rcAt)},
 		// The recorded id now names other content: that id's row in the
 		// reading (taken before it was reused) does not count; another item
@@ -194,7 +195,7 @@ func TestReduceTable(t *testing.T) {
 		// A whole answer that does not name the item: the reading decides.
 		{"id: not named, no reading", recordedItem, lookupErr(notNamed), wait(time.Time{})},
 		{"id: not named, a complete reading without the hash: closes", recordedItem, with(lookupErr(notNamed), complete()), miss(rcAt)},
-		{"id: not named, a partial reading without the hash: waits", recordedItem, with(lookupErr(notNamed), partial()), wait(rcAt)},
+		{"id: not named, a partial reading without the hash: not shown", recordedItem, with(lookupErr(notNamed), partial()), unseen(rcAt)},
 		{"id: not named, the reading shows it in transfer", recordedItem, with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
 		{"id: not named, the reading shows it finished, its files not named either", recordedItem, detail(with(lookupErr(notNamed), complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrFilesIncomplete), look(keep.ItemUnlisted, "I1", "", rcAt)},
 		// The files are asked for by the id, however old the reading is.
@@ -206,7 +207,7 @@ func TestReduceTable(t *testing.T) {
 		// Debrid-Link has no by-id lookup (Unsupported): its reading decides,
 		// and a partial listing never closes.
 		{"debrid-link: the reading shows the hash", debridLink, with(byIDAnswer(debrid.KeepUnsupported, "", 0), dlReading(debrid.CoveragePartial, torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
-		{"debrid-link: partial listing without the hash waits", debridLink, with(byIDAnswer(debrid.KeepUnsupported, "", 0), dlReading(debrid.CoveragePartial)), wait(rcAt)},
+		{"debrid-link: partial listing without the hash: not shown", debridLink, with(byIDAnswer(debrid.KeepUnsupported, "", 0), dlReading(debrid.CoveragePartial)), unseen(rcAt)},
 		{"debrid-link: complete listing without the hash", debridLink, with(byIDAnswer(debrid.KeepUnsupported, "", 0), dlReading(debrid.CoverageComplete)), miss(rcAt)},
 		{"debrid-link: no reading", debridLink, byIDAnswer(debrid.KeepUnsupported, "", 0), wait(time.Time{})},
 		{"id: present, no lookup time", recordedItem, Evidence{Asked: true, Lookup: debrid.KeepLookup{Answer: present, Hash: rcHash, State: debrid.ObservedTransfer}}, wait(time.Time{})},
@@ -226,22 +227,22 @@ func TestReduceTable(t *testing.T) {
 		{"hash: complete, transfer", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
 		{"hash: partial, transfer", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
 		{"hash: partial, awaiting selection", nil, claims(with(Evidence{}, partial(torrent("I1", debrid.ObservedAwaitSelection))), "I1", ""), look(keep.ItemSelect, "I1", "", rcAt)},
-		{"hash: partial, another add's awaiting selection: waits", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedAwaitSelection))), wait(rcAt)},
+		{"hash: partial, another add's awaiting selection: not shown", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedAwaitSelection))), unseen(rcAt)},
 		{"hash: complete, another add's awaiting selection: a miss", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedAwaitSelection))), miss(rcAt)},
 		{"hash: partial, finished, verified", nil, claims(verified(with(Evidence{}, partial(torrent("I1", debrid.ObservedFinished))), "I1"), "I1", ""), look(keep.ItemUsable, "I1", "", rcAt)},
 		{"hash: complete, finished, not verified", nil, claims(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), "I1", ""), wait(rcAt)},
 		{"hash: complete, finished, its files not listed in full", nil, claims(detail(with(Evidence{}, complete(torrent("I1", debrid.ObservedFinished))), debrid.ErrFilesIncomplete), "I1", ""), look(keep.ItemUnlisted, "I1", "", rcAt)},
 		{"hash: partial, failed", nil, claims(with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), "I1", ""), look(keep.ItemFailed, "I1", "", rcAt)},
 		{"hash: complete, another add's failed: a miss", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed))), miss(rcAt)},
-		{"hash: partial, another add's failed: waits", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), wait(rcAt)},
-		{"hash: a budget stop, another add's failed: waits", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedFailed))), wait(rcAt)},
+		{"hash: partial, another add's failed: not shown", nil, with(Evidence{}, partial(torrent("I1", debrid.ObservedFailed))), unseen(rcAt)},
+		{"hash: a budget stop, another add's failed: not shown", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedFailed))), unseen(rcAt)},
 		{"hash: complete, another add's failed beside a live one: the live one", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedFailed), torrent("I2", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I2", "", rcAt)},
 		{"hash: complete, queue entry", nil, with(Evidence{}, complete(rcRow(debrid.ObservedQueue, "Q7", rcHash, debrid.ObservedTransfer))), look(keep.ItemTransfer, "", "Q7", rcAt)},
 		{"hash: complete, missing", nil, with(Evidence{}, complete(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), miss(rcAt)},
-		{"hash: partial, missing", nil, with(Evidence{}, partial(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},
-		{"hash: budget stop, missing", nil, with(Evidence{}, budget(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), wait(rcAt)},
+		{"hash: partial, missing: not shown", nil, with(Evidence{}, partial(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), unseen(rcAt)},
+		{"hash: budget stop, missing: not shown", nil, with(Evidence{}, budget(rcRow(debrid.ObservedTorrent, "I9", rcOther, debrid.ObservedTransfer))), unseen(rcAt)},
 		{"hash: budget stop, present", nil, with(Evidence{}, budget(torrent("I1", debrid.ObservedTransfer))), look(keep.ItemTransfer, "I1", "", rcAt)},
-		{"hash: complete with an error, missing", nil, with(Evidence{}, rcReading(debrid.CoverageComplete, errors.New("late"))), wait(rcAt)},
+		{"hash: complete with an error, missing: not shown", nil, with(Evidence{}, rcReading(debrid.CoverageComplete, errors.New("late"))), unseen(rcAt)},
 		{"hash: failed reading", nil, with(Evidence{}, rcReading(debrid.CoverageFailed, errors.New("throttled"))), wait(rcAt)},
 		{"hash: no reading", nil, Evidence{}, wait(time.Time{})},
 		{"hash: a row of unknown state blocks the hash", nil, with(Evidence{}, complete(torrent("I1", debrid.ObservedTransfer), torrent("I2", debrid.ObservedUnknown))), wait(rcAt)},
@@ -389,9 +390,10 @@ func TestReconcileProviderRetryFloor(t *testing.T) {
 			d := onAccount("a", "ca", nil)
 			o := readingFor("a", "ca", debrid.CoveragePartial)
 			f := &fakeAccounts{readings: []debrid.Observation{o}}
+			state := keep.ReadFailed
 			switch source {
 			case "partial account":
-				f.readings[0].Err = cooldown
+				state, f.readings[0].Err = keep.ReadPartial, cooldown
 			case "detail":
 				d.ItemID = "I1"
 				f.answers = map[string]debrid.KeepLookup{"I1": {Answer: debrid.KeepPresent, Hash: rcHash, State: debrid.ObservedFinished}}
@@ -402,7 +404,7 @@ func TestReconcileProviderRetryFloor(t *testing.T) {
 				f.answers = map[string]debrid.KeepLookup{"I1": {Err: cooldown}}
 			}
 			got, err := f.sources().Pass()(t.Context(), d)
-			if got.Reading.State != keep.ReadFailed || !got.RetryAt.Equal(until) || !errors.Is(err, cooldown) {
+			if got.Reading.State != state || !got.RetryAt.Equal(until) || !errors.Is(err, cooldown) {
 				t.Fatalf("settlement = %+v, error = %v", got, err)
 			}
 		})
@@ -719,8 +721,8 @@ func TestReconcileNoAccount(t *testing.T) {
 // a listing that can prove absence (Observation.Absence) proves it. A row
 // of a state Ether does not know leaves its own hash undecided and says
 // nothing of another. A complete clean walk without that
-// authority closes unproven, as before. Every partial reading waits: an
-// incomplete HTTP success (which the scheduled reading reports as Partial)
+// authority closes unproven, as before. Every partial reading waits, as one
+// that does not show the hash: an incomplete HTTP success (which the scheduled reading reports as Partial)
 // and Real-Debrid's prefix stop included.
 func TestReduceProvenByFlag(t *testing.T) {
 	stubPredicates(t)
@@ -731,24 +733,22 @@ func TestReduceProvenByFlag(t *testing.T) {
 			for _, tc := range []struct {
 				name   string
 				o      debrid.Observation
-				closes bool
+				state  keep.ReadState
 				proven bool
 			}{
-				{"complete", rcReading(debrid.CoverageComplete, nil), true, absence},
-				{"complete, another hash in an unknown state", rcReading(debrid.CoverageComplete, nil, unknownRow), true, absence},
-				{"complete, this hash in an unknown state", rcReading(debrid.CoverageComplete, nil, ownUnknown), false, false},
-				{"prefix stop", rcReading(debrid.CoveragePartial, budgetStop), false, false},
-				{"partial", rcReading(debrid.CoveragePartial, debrid.ErrListIncomplete), false, false},
+				{"complete", rcReading(debrid.CoverageComplete, nil), keep.ReadLookup, absence},
+				{"complete, another hash in an unknown state", rcReading(debrid.CoverageComplete, nil, unknownRow), keep.ReadLookup, absence},
+				{"complete, this hash in an unknown state", rcReading(debrid.CoverageComplete, nil, ownUnknown), keep.ReadFailed, false},
+				{"prefix stop", rcReading(debrid.CoveragePartial, budgetStop), keep.ReadPartial, false},
+				{"partial", rcReading(debrid.CoveragePartial, debrid.ErrListIncomplete), keep.ReadPartial, false},
 			} {
 				o := tc.o
 				o.Kind, o.Absence = kind, absence
 				d := rcDispatch(func(d *keep.Dispatch) { d.ProviderKind = kind })
 				got := Reduce(d, Evidence{Reading: o})
 				switch {
-				case tc.closes && (got.Reading.State != keep.ReadLookup || got.Reading.Item != keep.ItemAbsent):
-					t.Errorf("%s/%v/%s: %+v, want a miss", kind, absence, tc.name, got.Reading)
-				case !tc.closes && got.Reading.State != keep.ReadFailed:
-					t.Errorf("%s/%v/%s: %+v, want a wait", kind, absence, tc.name, got.Reading)
+				case got.Reading.State != tc.state || tc.state == keep.ReadLookup && got.Reading.Item != keep.ItemAbsent:
+					t.Errorf("%s/%v/%s: %+v, want state %v", kind, absence, tc.name, got.Reading, tc.state)
 				case got.Reading.Proven != tc.proven:
 					t.Errorf("%s/%v/%s: proven %v, want %v", kind, absence, tc.name, got.Reading.Proven, tc.proven)
 				}

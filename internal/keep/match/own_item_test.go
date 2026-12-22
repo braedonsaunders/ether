@@ -160,10 +160,15 @@ func (o *ownRun) open(t *testing.T) []keep.Dispatch {
 	return rows
 }
 
+// readings is the context of the leader's turn: its readings have a time.
+func (o *ownRun) readings(t *testing.T) context.Context {
+	return debrid.WithKeepReadings(t.Context(), o.s.Store.DatabaseTime, nil)
+}
+
 // step runs the job once and stores what it decided; a crash loses it.
 func (o *ownRun) step(t *testing.T, crash bool) {
 	t.Helper()
-	ctx := t.Context()
+	ctx := o.readings(t)
 	o.j = leaseJob(t, o.s, o.j)
 	r := o.s.NewPass().Run(ctx, o.j)
 	if crash {
@@ -200,7 +205,7 @@ func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault, o.s.StoredPrivate), Download: o.s.Download, ResumeStop: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) string {
 			return o.svc.KeepResumeStop(c, item, hash, known, o.s.Download())
 		}}
-	in, _ := src.Pass()(t.Context(), d)
+	in, _ := src.Pass()(o.readings(t), d)
 	must(o.s.Store.SettleDispatch(t.Context(), keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
 	o.j = must(o.s.Store.Job(t.Context(), o.j.ID))
 }

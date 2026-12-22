@@ -84,7 +84,7 @@ type ReadState uint8
 const (
 	ReadNone     ReadState = iota // not read since the add
 	ReadFailed                    // the reading failed
-	ReadPartial                   // the list was incomplete or ambiguous
+	ReadPartial                   // the list was incomplete or ambiguous, and did not show the content
 	ReadComplete                  // the whole account was read
 	// ReadLookup: reconciliation looked for the add's own content on the
 	// account, by the recorded item's id or by the hash in an account
@@ -200,7 +200,11 @@ func linkOf(d Dispatch, r Receipt, c Claim, itemID, queueID string) Link {
 // fresh reports whether the row shows nothing of a send: no item, queue
 // entry, selection or charge recorded. Only such a row may be released.
 func fresh(d Dispatch) bool {
-	return d.State == DispatchAuthorized && d.ItemID == "" && d.QueueID == "" && d.SelectCount == 0 && !d.Charged
+	return d.State == DispatchAuthorized && d.untouched()
+}
+
+func (d Dispatch) untouched() bool {
+	return d.ItemID == "" && d.QueueID == "" && d.SelectCount == 0 && !d.Charged
 }
 
 // DispatchAction is what happens to the dispatch row.

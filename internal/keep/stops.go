@@ -128,8 +128,10 @@ func (d Dispatch) lastTurn() bool {
 }
 
 // unlisted is how d ends at a reading that shows its item finished with an
-// incomplete file list, "" when it is read again: StopLimit after the send,
-// once such a list was seen StopRepeat before.
+// incomplete file list, or that does not show it and cannot say that it is not
+// there, "" when it is read again: StopLimit after the send, once that was so
+// StopRepeat before. In the second case the item may be there, and another add
+// of its content makes one duplicate; the release is spent, so it makes no more.
 func (d Dispatch) unlisted(at time.Time) string {
 	if d.State == DispatchUnlisted && d.waited(at) && !at.Before(d.UpdatedAt.Add(StopRepeat)) {
 		return attemptFailed

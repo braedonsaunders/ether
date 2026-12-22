@@ -27,12 +27,14 @@ type openAccount struct {
 	// do not name it; noFiles: they name it, with null where its files belong.
 	lost, unnamed, noFiles bool
 	hidden                 bool // the account does not list item 77
-	odd                    bool // it lists a row nobody can read, so it never reads whole
-	held                   bool // an add of a hash it has is a duplicate
-	refused                int  // the status of every answer; 0 none
-	failing                bool // every request fails
-	readings               int  // whole readings: each asks for the account's name
-	removed                []string
+	// From the first add on: odd, it lists a row nobody can read, and one more;
+	// part, its whole list always comes in part.
+	odd, part bool
+	held      bool // an add of a hash it has is a duplicate
+	refused   int  // the status of every answer; 0 none
+	failing   bool // every request fails
+	readings  int  // whole readings: each asks for the account's name
+	removed   []string
 }
 
 func (a *openAccount) item(id string) (n int, state string) {
@@ -70,15 +72,26 @@ func (a *openAccount) list(newest bool) (string, int) {
 		_, state := a.item(fmt.Sprint(77 + n))
 		rows = append(rows, "{"+a.row(n, state)+"}")
 	}
-	if a.odd && !newest { // past the newest page, where the list has pages
-		rows = append(rows, map[string]string{
-			config.DebridRealDebrid: `{"id":"5","hash":7,"status":"downloaded"}`,
-			config.DebridAllDebrid:  `{"id":5,"hash":7,"statusCode":4}`,
-			config.DebridTorBox:     `{"id":5,"hash":7,"download_state":"completed"}`,
-			config.DebridOffcloud:   `{"requestId":"5","originalLink":7,"status":"downloaded"}`,
-		}[a.kind])
+	if a.odd && !newest && len(a.asked) > 0 { // past the newest page, where the list has pages
+		other := map[string]string{
+			config.DebridRealDebrid: `{"id":"5","hash":%s,"status":"downloading"}`,
+			config.DebridAllDebrid:  `{"id":5,"hash":%s,"statusCode":1}`,
+			config.DebridTorBox:     `{"id":5,"hash":%s,"download_state":"downloading"}`,
+			config.DebridOffcloud:   `{"requestId":"5","originalLink":%s,"status":"downloading"}`,
+		}[a.kind]
+		hash := strings.Repeat("e", 40)
+		if a.kind == config.DebridOffcloud {
+			hash = "magnet:?xt=urn:btih:" + hash
+		}
+		rows = append(rows, fmt.Sprintf(other, "7"), strings.Replace(fmt.Sprintf(other, `"`+hash+`"`), "5", "6", 1))
 	}
 	return "[" + strings.Join(rows, ",") + "]", len(rows)
+}
+
+func (a *openAccount) cut(code *int) {
+	if a.part && len(a.asked) > 0 {
+		*code = http.StatusPartialContent
+	}
 }
 
 func (a *openAccount) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -158,7 +171,11 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			*code = 201
 			return fmt.Sprintf(`{"id":"%d"}`, id), err
 		case path == "/torrents":
-			body, n := a.list(r.URL.Query().Get("limit") == "100")
+			newest := r.URL.Query().Get("limit") == "100"
+			body, n := a.list(newest)
+			if !newest {
+				a.cut(code)
+			}
 			h.Set("X-Total-Count", fmt.Sprint(n))
 			return body, nil
 		case strings.HasPrefix(path, "/torrents/info/"):
@@ -195,6 +212,7 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			}
 			if id == "" {
 				body, _ := a.list(false)
+				a.cut(code)
 				return `{"status":"success","data":{"magnets":` + body + `}}`, nil
 			}
 			return `{"status":"success","data":{"magnets":[` + about(id, "", "{%s}", "{%s}") + `]}}`, nil
@@ -230,6 +248,7 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 		case "/torrents/mylist":
 			if id == "" {
 				body, _ := a.list(false)
+				a.cut(code)
 				return `{"success":true,"data":` + body + `}`, nil
 			}
 			return `{"success":true,"data":` + about(id, `{}`, `{%s,"files":null}`, `{%s,"files":[{"id":0,"name":"`+member+`","size":1000000000,"zipped":false}]}`) + `}`, nil
@@ -248,6 +267,7 @@ func (a *openAccount) answer(r *http.Request, code *int, h http.Header) (string,
 			return fmt.Sprintf(`{"requestId":"%d"}`, id), err
 		case path == "/cloud/history":
 			body, _ := a.list(false)
+			a.cut(code)
 			return body, nil
 		case path == "/cloud/status":
 			_, id, _ := strings.Cut(raw(), `"requestId":"`)
@@ -318,7 +338,9 @@ var openKinds = []string{config.DebridRealDebrid, config.DebridAllDebrid, config
 // never name it or its files, ends the add a day after the send at the
 // earliest, once that was seen six hours before. The release is spent, the item
 // stays on the account and the next release has its turn, or a pick fails, and
-// the title is not busy any more. Going on asking costs few whole readings.
+// the title is not busy any more. An add that no reading shows, on an account
+// whose readings cannot say that it is not there, ends at the same time. Going
+// on asking costs few whole readings.
 func TestEveryOpenAddEnds(t *testing.T) {
 	const day = 24 * time.Hour
 	for _, tc := range []struct {
@@ -331,6 +353,10 @@ func TestEveryOpenAddEnds(t *testing.T) {
 		// the latest. binds: with its own item, else it is spent.
 		open, over time.Duration
 		binds      bool
+		// next lists the kinds on which the next release has its turn at once;
+		// nil is all. On the others the account cannot be read for it: AllDebrid
+		// reads the list at the add, where an odd row may be any torrent.
+		next []string
 	}{
 		{name: "downloading, not named, named later", account: openAccount{state: "moving", unnamed: true}, after: 2 * time.Hour,
 			at: func(a *openAccount) { a.unnamed, a.state = false, "finished" }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
@@ -345,6 +371,18 @@ func TestEveryOpenAddEnds(t *testing.T) {
 		{name: "finished, null for its files, named later", account: openAccount{state: "finished", noFiles: true}, after: 2 * time.Hour,
 			at: func(a *openAccount) { a.noFiles = false }, open: 2 * time.Hour, over: 3 * time.Hour, binds: true},
 		{name: "finished, null for its files", account: openAccount{state: "finished", noFiles: true}, open: day, over: 32 * time.Hour},
+		// The item may be there, in what cannot be read: ending the add can cause
+		// one duplicate, never a second one, since its release is not sent again.
+		{name: "no answer, a list with an odd row", account: openAccount{state: "moving", lost: true, hidden: true, odd: true}, open: day, over: 32 * time.Hour,
+			next: []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridOffcloud}},
+		{name: "not named, a list with an odd row", account: openAccount{state: "moving", unnamed: true, hidden: true, odd: true}, open: day, over: 32 * time.Hour,
+			next: []string{config.DebridRealDebrid, config.DebridTorBox, config.DebridOffcloud}},
+		{name: "no answer, a list in part", account: openAccount{state: "moving", lost: true, hidden: true, part: true}, open: day, over: 32 * time.Hour,
+			next: []string{config.DebridRealDebrid}},
+		{name: "not named, a list in part", account: openAccount{state: "moving", unnamed: true, hidden: true, part: true}, open: day, over: 32 * time.Hour,
+			next: []string{config.DebridRealDebrid}},
+		{name: "no answer, a list with an odd row, shown later", account: openAccount{state: "finished", lost: true, hidden: true, odd: true}, after: 12 * time.Hour,
+			at: func(a *openAccount) { a.hidden = false }, open: 12 * time.Hour, over: 24 * time.Hour, binds: true},
 		{name: "not named and not on the account", account: openAccount{state: "moving", unnamed: true, hidden: true}, over: time.Hour},
 	} {
 		for _, kind := range openKinds {
@@ -361,7 +399,9 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					if len(a.asked) != 1 || len(o.open(t)) != 1 {
 						t.Fatalf("sent %v, open %+v, job %+v", a.asked, o.open(t), o.j)
 					}
-					claimed(t, o.svc, o.open(t)[0]) // the item is there by the first check
+					if !a.lost {
+						claimed(t, o.svc, o.open(t)[0]) // the item is there by the first check
+					}
 					if tc.at != nil {
 						if !o.runFirst(t, tc.after) {
 							t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
@@ -370,6 +410,9 @@ func TestEveryOpenAddEnds(t *testing.T) {
 					}
 					if tc.open > tc.after && !o.runFirst(t, tc.open) {
 						t.Fatalf("over after %v: %+v", o.now.Sub(executionTime), o.j)
+					}
+					if open := o.open(t); a.lost && (len(open) != 1 || open[0].Downloading(o.j.ID)) {
+						t.Fatalf("nothing of the add is known: %+v", open)
 					}
 					if o.runFirst(t, tc.over) {
 						t.Fatalf("still open after %v, busy: %v; %d whole readings: %+v", o.now.Sub(executionTime), errors.Is(o.retry(t), keep.ErrBusy), a.readings, o.open(t))
@@ -387,6 +430,8 @@ func TestEveryOpenAddEnds(t *testing.T) {
 						bound, sent = "77", 1
 					case picked:
 						bound, sent, status = "", 1, keep.JobFailed
+					case tc.next != nil && !slices.Contains(tc.next, kind):
+						bound, sent, status = "", 1, keep.JobParked
 					}
 					if got := o.boundItem(t); got != bound || len(a.asked) != sent || o.j.Status != status || len(a.removed) != 0 {
 						t.Fatalf("bound %q, sent %v, job %+v", got, a.asked, o.j)

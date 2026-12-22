@@ -47,7 +47,7 @@ func TestReconcilePass(t *testing.T) {
 		{"present in the reading", onAccount("a", "ca", nil), nil, keep.ReadLookup, nil},
 		{"gone by id", onAccount("a", "ca", item("gone")), nil, keep.ReadLookup, nil},
 		{"queue entry promoted: read", onAccount("a", "ca", queue("q-moved")), nil, keep.ReadLookup, nil},
-		{"partial reading without the hash", onAccount("p", "cp", nil), nil, keep.ReadFailed, nil},
+		{"partial reading without the hash", onAccount("p", "cp", nil), nil, keep.ReadPartial, nil},
 		{"failed reading", onAccount("b", "cb", nil), nil, keep.ReadFailed, errAny},
 		{"account not read", onAccount("c", "cc", nil), nil, keep.ReadFailed, errNoReading},
 		{"claims read failed", onAccount("a", "ca", nil), claimErr, keep.ReadFailed, claimErr},

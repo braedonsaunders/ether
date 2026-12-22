@@ -706,7 +706,7 @@ func TestSettleOrigin(t *testing.T) {
 // The attempt entry says what happened to the send, and Release (nothing
 // was sent) and a wait record none.
 func TestSettleAttempts(t *testing.T) {
-	s, _, clock := newTestStore(t)
+	s, db, clock := newTestStore(t)
 	ctx := t.Context()
 	// late is the first reading after the send window; every row settles
 	// then (a reading's start never follows the settlement).
@@ -739,6 +739,10 @@ func TestSettleAttempts(t *testing.T) {
 		// unconfirmed miss. Inside the window it waits; a listing without
 		// that authority closes it as before.
 		{"never arrived, never seen, proven after the send window", func(d Dispatch) Settlement {
+			return Settlement{Reading: proven(late)}
+		}, "unconfirmed-miss"},
+		{"never arrived, not shown by readings in part, then proven", func(d Dispatch) Settlement {
+			_ = must(db.ExecContext(ctx, `UPDATE keep_dispatches SET state=? WHERE dispatch_id=?`, DispatchUnlisted, d.ID))
 			return Settlement{Reading: proven(late)}
 		}, "unconfirmed-miss"},
 		{"never arrived, never seen, proven inside the send window: waits", func(d Dispatch) Settlement {

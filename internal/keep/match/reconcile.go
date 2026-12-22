@@ -206,7 +206,7 @@ func (s ReconcileSources) Pass() func(context.Context, keep.Dispatch) (keep.Sett
 				in.RetryAt = at
 			}
 		}
-		if in.Reading.State != keep.ReadFailed {
+		if in.Reading.State != keep.ReadFailed && in.Reading.State != keep.ReadPartial {
 			return in, nil
 		}
 		return in, ev.Failure()
@@ -277,7 +277,9 @@ type Evidence struct {
 // only when its detail check passed (Usable), else a wait. A clean miss
 // (by-id Gone with no viable row of the hash under another id in the pass's
 // reading, or no such hash in a reading that walked cleanly within its
-// bound): Absent, and a failed item by id under the same proviso: Failed; which closes this add attempt and nothing else. Anything
+// bound): Absent, and a failed item by id under the same proviso: Failed; which
+// closes this add attempt and nothing else. A reading that shows no such hash
+// and cannot show a miss is ReadPartial: it waits, but not for ever. Anything
 // else waits (ReadFailed), except a confirmed account change (ItemNoAccount).
 func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 	in := keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadFailed}}
@@ -316,6 +318,8 @@ func Reduce(d keep.Dispatch, ev Evidence) keep.Settlement {
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: f.item, ItemID: f.id, QueueID: f.queue}
 	case f.verdict == missing:
 		in.Reading = keep.Reading{State: keep.ReadLookup, At: f.at, Item: keep.ItemAbsent, Proven: f.proven}
+	case f.verdict == unseen:
+		in.Reading.State = keep.ReadPartial
 	}
 	return in
 }
@@ -327,6 +331,7 @@ const (
 	present                   // the content is on the account
 	missing                   // a clean miss
 	readNeeded                // the by-id answer does not decide: read the account
+	unseen                    // a reading that cannot show a miss does not show the content
 )
 
 type found struct {
@@ -520,7 +525,7 @@ func byHash(d keep.Dispatch, ev Evidence, skipKind debrid.ItemKind, skipID strin
 	if whole {
 		return found{verdict: missing, at: o.At, proven: o.CanProveAbsence()}
 	}
-	return found{at: o.At}
+	return found{verdict: unseen, at: o.At}
 }
 
 func claimEvidence(c debrid.KeepClaim) keep.Claim {
