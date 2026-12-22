@@ -45,6 +45,9 @@ func (a *App) initKeep(installID string) {
 			}.LeaderPass(leader)
 		},
 		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
+		Shows: &runner.Shows{Known: a.keptShowsKnown, Episodes: func(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
+			return a.catalog.StoredEpisodeList(ctx, show)
+		}},
 	}
 }
 
@@ -63,6 +66,17 @@ func (a *App) watchKeep() {
 			a.keepMirror.MarkAll()
 		}
 	})
+}
+
+// keptShowsKnown reports whether every live server of the household knows kept
+// shows, by the schema versions each one's binary reports.
+func (a *App) keptShowsKnown(ctx context.Context) (bool, error) {
+	nodes, err := a.cluster.Nodes(ctx)
+	return err == nil && showsKnown(nodes), err
+}
+
+func showsKnown(nodes []cluster.Node) bool {
+	return !slices.ContainsFunc(nodes, func(n cluster.Node) bool { return n.Live && n.Migrations["keep"] < keep.ShowStep })
 }
 
 // showEpisodes are the stored show's aired episodes, without a request.

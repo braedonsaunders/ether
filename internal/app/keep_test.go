@@ -11,12 +11,39 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/braedonsaunders/ether/internal/cluster"
 	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/debrid"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
 )
+
+// Kept shows wait while a live server does not know them: one of an older
+// version, or one that does not say what it knows.
+func TestKeptShowsKnown(t *testing.T) {
+	node := func(version int, live bool) cluster.Node {
+		return cluster.Node{Live: live, Migrations: map[string]int{"keep": version}}
+	}
+	for _, tc := range []struct {
+		name  string
+		nodes []cluster.Node
+		want  bool
+	}{
+		{"alone", []cluster.Node{node(keep.ShowStep, true)}, true},
+		{"a newer one", []cluster.Node{node(keep.ShowStep, true), node(keep.ShowStep+9, true)}, true},
+		{"an older one", []cluster.Node{node(keep.ShowStep, true), node(keep.ShowStep-1, true)}, false},
+		{"one that says nothing", []cluster.Node{node(keep.ShowStep, true), {Live: true}}, false},
+		{"an older one that is gone", []cluster.Node{node(keep.ShowStep, true), node(3, false)}, true},
+	} {
+		if got := showsKnown(tc.nodes); got != tc.want {
+			t.Errorf("%s: %t", tc.name, got)
+		}
+	}
+	if v := store.KnownMigrations()["keep"]; v < keep.ShowStep {
+		t.Fatalf("this server reports keep/%d", v)
+	}
+}
 
 func TestKeepStartup(t *testing.T) {
 	ctx := t.Context()
@@ -29,8 +56,14 @@ func TestKeepStartup(t *testing.T) {
 		t.Fatal("missing Keep protection")
 	}
 	r := a.keepRunner
-	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Credentials == nil || r.Reconcile.Observe == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil {
+	if r.Store == nil || r.Cluster != a.cluster || r.NewPass == nil || r.NewPass(r.Store) == nil || r.Reconcile == nil || r.Reconcile.Credentials == nil || r.Reconcile.Observe == nil || r.Reconcile.Evidence == nil || r.Reconcile.Removals == nil || r.Shows == nil || r.Shows.Episodes == nil {
 		t.Fatal("missing Keep sources or reconciliation")
+	}
+	if known, err := r.Shows.Known(ctx); err != nil || !known {
+		t.Fatalf("a server alone does not know kept shows: %v", err)
+	}
+	if _, err := r.Shows.Episodes(ctx, core.ShowKey(424242)); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("episodes of an unknown show: %v", err)
 	}
 	// The Kept API writes through the runner's own store and reads current credentials.
 	kept := a.keptService()

@@ -49,6 +49,8 @@ type Runner struct {
 	// Catalogue, when set, is what the leader asks where a kept episode is
 	// now (keep.Follower). Nil: kept episodes are not followed.
 	Catalogue *keep.Catalogue
+	// Shows, when set, has the leader look at the kept shows. Nil: never.
+	Shows *Shows
 
 	seams *seams // tests only
 }
@@ -132,6 +134,15 @@ func (r Runner) Run(ctx context.Context) {
 	// may have missed notifications.
 	defer r.Cluster.Subscribe(Topic, poke)()
 	defer r.Cluster.Subscribe(cluster.TopicResync, func([]byte) { pokeRemoval() })()
+	shows := &showState{}
+	if r.Shows != nil {
+		// A server that joined may be of an older version, and one that left
+		// may have left something behind (Shows.Known).
+		defer r.Cluster.Subscribe(cluster.TopicMembers, func([]byte) {
+			shows.members.Store(true)
+			wake.poke()
+		})()
+	}
 	if r.Reconcile != nil && r.Reconcile.Removals != nil {
 		defer r.Cluster.Subscribe(debrid.TopicKeepRemoval, func([]byte) { pokeRemoval() })()
 		if subscribe := r.Reconcile.SubscribeRemovals; subscribe != nil {
@@ -153,7 +164,7 @@ func (r Runner) Run(ctx context.Context) {
 	if r.seams != nil && r.seams.ready != nil {
 		r.seams.ready()
 	}
-	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, asked, removalGen.Load) })
+	r.Cluster.RunAsLeader(ctx, "keep", func(ctx context.Context) { r.lead(ctx, wake, asked, removalGen.Load, shows) })
 }
 
 // publish tells this node's runner about a change on a single node.
@@ -192,8 +203,9 @@ type verdict struct {
 // that starts after the generation moved, whatever started it, starts both
 // counts afresh. So the loop sleeps with no timer while work is due only
 // once the scheduled row retries or store retries are used up.
-func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64) {
-	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked,
+func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGeneration func() uint64, shows *showState) {
+	shows.members.Store(true) // another leader's term may have left something
+	w := worker{store: r.Store, node: r.Cluster.Self().ID, wake: wake, seams: r.seams, rec: r.Reconcile, rs: &reconState{}, needs: &needsCheck{}, addsOn: r.AddsOn, owed: &owedWake{}, catalogue: r.Catalogue, looks: asked, shows: r.Shows, showState: shows,
 		off: func() bool { return r.Enabled == nil || !r.Enabled() }}
 	if r.Cluster.Mode() == cluster.ModePostgres {
 		w.epoch = r.Cluster.Epoch()
@@ -323,6 +335,10 @@ func (r Runner) lead(ctx context.Context, wake *signal, asked *looks, removalGen
 func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) verdict {
 	changed := 0
 	var recovered time.Time
+	var wakes <-chan struct{} // what comes from here on goes before the shows
+	if w.wake != nil {
+		wakes = w.wake.next()
+	}
 	observing := w.rec != nil && w.rec.Observe != nil
 	if !*started {
 		// RunAsLeader has joined the last term, including its step.
@@ -411,9 +427,14 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	if observing {
 		reconErr = errors.Join(reconErr, w.observe(observeCtx))
 	}
+	looked, showErr := w.showsTurn(observeCtx, recovered, wakes)
+	if errors.Is(showErr, keep.ErrNotLeader) || ctx.Err() != nil {
+		return verdict{err: showErr}
+	}
+	reconErr = errors.Join(reconErr, showErr)
 	w.prune(ctx, recovered)
 	w.checkStories(ctx, recovered)
-	changed += handled + flags
+	changed += handled + flags + looked
 	reconErr = errors.Join(reconErr, evidenceErr)
 	left := err == nil && reconErr == nil && failed > 0
 	err = errors.Join(err, reconErr)
@@ -463,6 +484,11 @@ func (w worker) turn(ctx context.Context, started *bool, newPass func() Step) ve
 	}
 	if readErr == nil && w.rs != nil && w.catalogue != nil {
 		dueRecon = due(&d, w.rs.storyAt) || dueRecon
+	}
+	if readErr == nil {
+		var at time.Time
+		at, readErr = w.nextShow(ctx, d.Now)
+		dueRecon = due(&d, at) || dueRecon
 	}
 	if readErr == nil && w.needs != nil && w.needs.pending {
 		due(&d, d.Now.Add(needsRetry))
@@ -747,6 +773,10 @@ type worker struct {
 
 	catalogue *keep.Catalogue // nil: kept episodes are not followed
 	looks     *looks          // nil: none are asked for
+
+	// shows is Runner.Shows; showState the term's, with it.
+	shows     *Shows
+	showState *showState
 }
 
 // needsCheck is how far a term's one check of the stored warnings
@@ -957,6 +987,10 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 			err = w.store.CheckLease(ctx, j)
 			stalePoll = errors.Is(err, keep.ErrStale)
 		case <-heartbeat:
+			if err = w.store.CheckLease(ctx, j); err != nil {
+				stalePoll = errors.Is(err, keep.ErrStale)
+				continue
+			}
 			j, err = w.advance(ctx, j, renew, Result{})
 			if err == nil && j.Status != keep.JobRunning {
 				err = keep.ErrStale
@@ -989,8 +1023,19 @@ func (w worker) run(ctx context.Context, j keep.Job, step Step, invalid <-chan s
 		}
 	}
 	stop()
-	if r := <-done; r.Release != nil {
-		r.Release()
+	r := <-done
+	if r.Release != nil {
+		defer r.Release()
+	}
+	if stalePoll && ctx.Err() == nil && r.Settle != nil {
+		// An add that was sent has its answer: it is recorded also when nobody
+		// wants the title any more. Of a job that is out of date in another way
+		// it is ErrStale, and the open add is read later.
+		in := *r.Settle
+		in.Jitter, in.Search = rand.Float64(), r.Search
+		if _, settleErr := w.store.SettleDispatch(ctx, keep.Settler{Node: w.node, Epoch: w.epoch, Owner: j}, in, Continuation(r)); settleErr != nil && !errors.Is(settleErr, keep.ErrStale) && !errors.Is(settleErr, keep.ErrNotFound) {
+			return settleErr
+		}
 	}
 	if stalePoll && ctx.Err() == nil {
 		// Only a changed setting or binding can still have our live lease.

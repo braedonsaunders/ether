@@ -33,6 +33,11 @@ import (
 // times somebody asked for a look, so one asked for during a pass is not lost.
 const showPassStep = 34
 
+// ShowStep is the version of Keep's schema a server has to know before shows
+// are looked at beside it: one that does not lists their episodes one by one,
+// and ends a show without them.
+const ShowStep = showPassStep
+
 func init() {
 	// A member is an episode the catalogue has or had of the show, kept or
 	// not. dated: airs_at is its own time, not one that later episodes set.
