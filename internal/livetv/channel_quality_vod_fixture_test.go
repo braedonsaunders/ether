@@ -29,11 +29,35 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 	if os.Getenv("ETHER_CHANNEL_CPU_BASELINE_SHARE") == "1" {
 		wantChannelSlots = 2
 	}
+	type capacityCase struct {
+		name                          string
+		order                         []int
+		limit, height, kbps, occupied int
+		refuseMovie                   bool
+	}
+	var cases []capacityCase
 	for _, order := range [][]int{{0, 2500, 2000, 3000}, {3000, 2500, 2000, 0}} {
-		t.Run(fmt.Sprintf("first-%d", order[0]), func(t *testing.T) {
+		if os.Getenv("ETHER_CHANNEL_CPU_720_BASELINE") == "1" {
+			for _, limit := range []int{2, 3} {
+				name := fmt.Sprintf("cpu-720-slots-%d-first-%d", limit, order[0])
+				cases = append(cases, capacityCase{name, order, limit, 720, 5000, 2, limit == 2})
+			}
+		} else {
+			name := fmt.Sprintf("first-%d", order[0])
+			cases = append(cases, capacityCase{name, order, 3, 1080, 8000, wantChannelSlots, false})
+		}
+	}
+	if os.Getenv("ETHER_CHANNEL_CPU_720_BASELINE") == "1" {
+		for _, order := range [][]int{{0, 4000}, {4000, 0}} {
+			name := fmt.Sprintf("cpu-720-plex-caps-first-%d", order[0])
+			cases = append(cases, capacityCase{name, order, 2, 720, 5000, 1, false})
+		}
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
 			defer cancel()
-			const limit = 3
+			limit := tc.limit
 			m, err := transcode.New(config.Transcode{TempDir: t.TempDir(), HWAccel: "none", MaxTranscodes: limit}, slog.New(slog.DiscardHandler), transcode.WithoutHWDetection())
 			if err != nil {
 				t.Fatal(err)
@@ -44,7 +68,7 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 				t.Fatal(err)
 			}
 			h := newStagedChannel(t)
-			format := transcode.RawFormat{Width: 1920, Height: 1080, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
+			format := transcode.RawFormat{Width: tc.height * 16 / 9, Height: tc.height, FPSNum: 30, FPSDen: 1, SampleRate: 48000, Channels: 2, PixelFormat: "yuv420p"}
 			plan := broadcastPlan{id: "programme", policy: h.tag, open: func(ctx context.Context) (transcode.Decoder, func(), error) {
 				decoder, err := m.StartDecoder(ctx, transcode.DecoderRequest{InputURL: input, Format: format, Loop: true})
 				return decoder, func() {}, err
@@ -54,13 +78,16 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 				t.Fatal(err)
 			}
 			b.segment = time.Second
-			b.picture = libraryPicture{height: 1080, kbps: 8000}
+			b.picture = libraryPicture{height: tc.height, kbps: tc.kbps}
 			b.ladder = b.picture.ladder()
 			reg := broadcastRegistry{}
 			defer reg.close()
 			tune := func(cap int) (*session, error) {
 				caps := fmp4Caps
 				caps.MaxBitrateKbps = cap
+				if cap == 4000 {
+					caps.Protocol, caps.MaxHeight = "plex", 720
+				}
 				step := b.ladder.step(caps)
 				id := fmt.Sprintf("viewer-%d", cap)
 				renditionID := fmt.Sprintf("%d-%d", step.height, step.kbps)
@@ -88,7 +115,11 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 				err    error
 			}
 			var viewers []*session
-			for _, group := range [][]int{order[:1], order[1:3], order[3:]} {
+			groups := [][]int{tc.order[:1], tc.order[1:]}
+			if len(tc.order) == 4 {
+				groups = [][]int{tc.order[:1], tc.order[1:3], tc.order[3:]}
+			}
+			for _, group := range groups {
 				done := make(chan joined, len(group))
 				for _, cap := range group {
 					go func() {
@@ -114,14 +145,38 @@ func TestChannelQualityRealForcedVODAtCapacity(t *testing.T) {
 					return
 				}
 			}
-			if got := m.EncodingCount(); got != wantChannelSlots {
-				t.Fatalf("the four viewers charge %d slots, want %d before forcing VOD", got, wantChannelSlots)
+			if got := m.EncodingCount(); got != tc.occupied {
+				t.Fatalf("the channel viewers charge %d slots, want %d before forcing VOD", got, tc.occupied)
+			}
+			if tc.height == 720 {
+				outputs := make(map[int]*broadcastRendition, len(viewers))
+				for _, ss := range viewers {
+					lease := ss.broadcast
+					lease.mu.Lock()
+					outputs[ss.caps.MaxBitrateKbps] = lease.attached
+					lease.mu.Unlock()
+				}
+				if len(tc.order) == 2 {
+					if outputs[0] == nil || outputs[0] != outputs[4000] {
+						t.Fatal("the Plex-capped viewer does not share the full 720p encoder")
+					}
+				} else if outputs[0] == nil || outputs[0] != outputs[3000] || outputs[2000] == nil ||
+					outputs[2000] != outputs[2500] || outputs[0] == outputs[2000] {
+					t.Fatal("the four viewers did not share the two expected 720p outputs")
+				}
 			}
 			tuneTime := time.Now()
 			vod, err := m.StartHLS(ctx, core.HLSRequest{SessionID: "forced-vod", InputURL: input, Info: *info, WaitForEncoder: true,
 				Decision: core.Decision{Kind: core.DecisionTranscode,
 					VideoCodec: "h264", AudioCodec: "aac", MaxHeight: 480, BitrateKbps: 1000}})
-			if err != nil {
+			if tc.refuseMovie {
+				if !errors.Is(err, transcode.ErrTooManyTranscodes) {
+					t.Errorf("expected beta 9 capacity refusal with two occupied slots, got %v", err)
+				}
+				if vod != nil {
+					defer m.Stop(vod.ID())
+				}
+			} else if err != nil {
 				if errors.Is(err, transcode.ErrTooManyTranscodes) {
 					t.Errorf("forced VOD refused after %s with %d active slots: %v", time.Since(tuneTime).Round(time.Millisecond), m.EncodingCount(), err)
 				} else {
