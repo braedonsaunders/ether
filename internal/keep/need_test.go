@@ -90,7 +90,7 @@ func checkNeeds(t *testing.T, s *Store) {
 	}
 	flagged := must(s.AttentionPage(ctx, 0, 0, 1000, Evidence{}))
 	for _, r := range flagged {
-		card(r)
+		card(r.TitleRow)
 	}
 	jobs, frozen, err := s.Attention(ctx)
 	check(t, err)
@@ -454,8 +454,8 @@ func TestNeedPlans(t *testing.T) {
 	// Without a show nothing counts the warnings.
 	st := *s
 	st.db = noQuery{s.db, attentionShows(d), t}
-	if got := must(st.attentionEntries(ctx, 2100, 0, 100)); len(got) != 100 {
-		t.Fatalf("%d entries", len(got))
+	if got := must(st.attentionPlaces(ctx, 2100, 0, 100)); len(got) != 100 {
+		t.Fatalf("%d places", len(got))
 	}
 	if got := must(s.AttentionPage(ctx, 2100, 0, 100, Evidence{})); len(got) != 100 || got[99].KeepID != 2199 {
 		t.Fatalf("page of %d", len(got))
@@ -463,21 +463,31 @@ func TestNeedPlans(t *testing.T) {
 	const bindingsByKeep = "keep_bindings_attention|keep_bindings_pkey|sqlite_autoindex_keep_bindings_1"
 	const lockSQL = `SELECT keep_id,title_key,revision,job_need,` + pickOpenFailed + ` FROM keep_bindings b`
 	const seedRange = ` WHERE (b.keep_id,b.title_key)>(?,?) AND (b.keep_id,b.title_key)<=(?,?)`
-	checkPlans(t, s, []planRow{
+	plans := []planRow{
 		{"warning page in order", "keep_bindings_attention", attentionKeys(100), []any{12, 11}},
 		{"any show", "keep_reasons_show", anyShowEpisodeSQL, nil},
 		{"warnings of shows", "keep_bindings_attention", attentionShows(d), nil},
 		{"warning jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, jobColumns, attentionRows(100)), page},
 		{"warning bindings", bindingsByKeep, bindingQuery + attentionRows(100), page},
 		{"warning notes", bindingsByKeep, openFailedSQL + attentionRows(100) + ` AND ` + currentOpenFailed, page},
-		{"a show's episodes", "keep_reasons_show", showEpisodesSQL, []any{"7"}},
+		{"a show's episodes", "keep_reasons_show", showEpisodesSQL, []any{"10002"}},
 		{"listed page in order", "keep_reasons_listed", listedPageSQL(d, true), []any{12, 100}},
 		{"seed chunk end in order", "keep_bindings", `SELECT keep_id,title_key FROM keep_bindings WHERE (keep_id,title_key)>(?,?) ORDER BY keep_id,title_key LIMIT 1 OFFSET 255`, []any{k.ID, 0}},
 		{"seed chunk jobs", "keep_jobs_active&keep_jobs_latest", latestJobsSQL(d, needColumns, seedRange), []any{5000, 0, 5256, 0}},
 		{"job bindings", "keep_jobs_pkey|INTEGER PRIMARY KEY", `SELECT keep_id,title_key FROM keep_jobs WHERE id IN (?,?)`, []any{5, 6}},
 		{"lock one binding", "keep_bindings_pkey|keep_bindings_title|sqlite_autoindex_keep_bindings_1", lockSQL + oneBinding + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{12, 11}},
 		{"lock seed chunk", "keep_bindings_pkey|sqlite_autoindex_keep_bindings_1", lockSQL + seedRange + ` ORDER BY keep_id,title_key` + store.ForUpdate(d), []any{5000, 0, 5256, 0}},
-	})
+	}
+	checkPlans(t, s, plans)
+	// The same with half of the titles kept by a show alone, a third of the
+	// warnings among them.
+	show := keptShow(t, s, 9)
+	must(db.ExecContext(ctx, `UPDATE keep_reasons SET reason='monitor',source=? WHERE keep_id BETWEEN 2667 AND 7666`, monitorOf(show).Source))
+	must(db.ExecContext(ctx, "ANALYZE keep_reasons"))
+	checkPlans(t, s, plans)
+	if got := must(s.AttentionPage(ctx, 2600, 0, 1000, Evidence{})); len(got) != 68+1 || got[68].Keep != show.ID || got[68].Warnings != 334 {
+		t.Fatalf("%d places, the last %+v", len(got), got[len(got)-1])
+	}
 }
 
 // noQuery fails the test if query is run.

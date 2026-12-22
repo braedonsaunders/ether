@@ -282,13 +282,13 @@ func (s Service) Attention(ctx context.Context, p Principal, after int64, title 
 	}
 	var page Page
 	err := s.Store.snapshot(ctx, func(st *Store) error {
-		rows, places, batches, err := st.attentionPage(ctx, after, title, n, e)
+		rows, batches, err := st.attentionPage(ctx, after, title, n, e)
 		if err != nil || len(rows) == 0 {
 			return err
 		}
-		ids := make([]any, len(places))
-		for i, p := range places {
-			ids[i] = p.keep
+		ids := make([]any, len(rows))
+		for i, row := range rows {
+			ids[i] = row.Keep
 		}
 		in := ` IN (?` + strings.Repeat(`,?`, len(ids)-1) + `)`
 		err = st.each(ctx, `SELECT `+keepColumns+` FROM keep_titles WHERE id`+in+` ORDER BY id`, func(rows *sql.Rows) error {
@@ -301,7 +301,7 @@ func (s Service) Attention(ctx context.Context, p Principal, after int64, title 
 		}
 		if err == nil {
 			for i, row := range rows {
-				page.Keeps[i].Rows, page.Keeps[i].Warnings = []TitleRow{row}, places[i].warnings
+				page.Keeps[i].Rows, page.Keeps[i].Warnings = []TitleRow{row.TitleRow}, row.Warnings
 			}
 			page.Batches, err = batches, st.readReasons(ctx, &page, in, ids...)
 		}

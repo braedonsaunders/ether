@@ -87,7 +87,6 @@ func deepHistory(t *testing.T, s *Store) Keep {
 	const series = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<10000) "
 	for _, q := range []string{
 		"INSERT INTO keep_titles(title_key,created_at,updated_at) SELECT i,0,0 FROM n",
-		"INSERT INTO keep_reasons(keep_id,reason,source,created_at) SELECT i+1,'owner','1',0 FROM n",
 		"INSERT INTO keep_reasons(keep_id,reason,created_at) SELECT i+1,'owner',0 FROM n",
 		"INSERT INTO keep_bindings(keep_id,title_key) SELECT i+1,i FROM n",
 		"INSERT INTO keep_jobs(keep_id,title_key,keep_revision,binding_revision,batch,kind,status,created_at,updated_at) SELECT i+1,i,1,1,CAST(i AS TEXT),'add','waiting',0,0 FROM n",

@@ -560,7 +560,8 @@ func seedNeeds(d store.Dialect) func(context.Context, *sql.Tx, string) (string, 
 		} else if !done {
 			where, args = where+` AND (b.keep_id,b.title_key)<=(?,?)`, append(args, to[0], to[1])
 		}
-		return fmt.Sprint(to[0], to[1]), done, fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), where, args...)
+		_, err = fillNeeds(ctx, tx, d, nil, recorded(ctx, tx, 23), recorded(ctx, tx, renumberStep), where, args...)
+		return fmt.Sprint(to[0], to[1]), done, err
 	}
 }
 
@@ -590,8 +591,12 @@ func (s *Store) refreshNeeds(ctx context.Context, where string, args ...any) err
 	if id, ok := args[0].(int64); ok && where == oneBinding {
 		s.touchKeep(id)
 	}
-	return fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
+	moved, err := fillNeeds(ctx, s.db, store.DialectOf(s.pool), func() (bool, error) { return s.applied(ctx, "keep", 18, 19) },
 		func() (bool, error) { return s.applied(ctx, "keep", 23) }, func() (bool, error) { return s.applied(ctx, "keep", renumberStep) }, where, args...)
+	if moved {
+		s.tellList() // also of a title that has no row there
+	}
+	return err
 }
 
 // recorded reads in q whether a step of Keep's is recorded (keep/23, the
@@ -643,24 +648,25 @@ const needColumns = `keep_id,title_key,binding_revision,status,outcome`
 // differs from what is stored: its job's outcome if that warns, else, once
 // marked says keep/30 is recorded, that it was renumbered (needRenumbered),
 // else, once notes says keep/23 is recorded, a hand pick's current kept-open
-// note (needOpenFailed), else nothing. It is the one rule for job_need.
-func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked func() (bool, error), where string, args ...any) error {
+// note (needOpenFailed), else nothing. It is the one rule for job_need. moved:
+// one of them changed.
+func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, marked func() (bool, error), where string, args ...any) (moved bool, err error) {
 	if ready != nil {
 		if ok, err := ready(); err != nil || !ok {
-			return err
+			return false, err
 		}
 	}
 	noted := `0`
 	if ok, err := notes(); err != nil {
-		return err
+		return false, err
 	} else if ok {
 		noted = pickOpenFailed
 	}
-	moved := `0`
+	renumbered := `0`
 	if ok, err := marked(); err != nil {
-		return err
+		return false, err
 	} else if ok {
-		moved = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END`
+		renumbered = `CASE WHEN ` + currentRenumbered + ` THEN 1 ELSE 0 END`
 	}
 	st := &Store{db: q}
 	type binding struct {
@@ -670,7 +676,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		moved    bool
 	}
 	bindings := map[[2]int64]binding{}
-	err := st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+moved+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
+	err = st.each(ctx, `SELECT keep_id,title_key,revision,job_need,`+noted+`,`+renumbered+` FROM keep_bindings b`+where+` ORDER BY keep_id,title_key`+store.ForUpdate(d), func(rows *sql.Rows) error {
 		var k [2]int64
 		var b binding
 		var note, moved int64
@@ -680,7 +686,7 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		return err
 	}, args...)
 	if err != nil || len(bindings) == 0 {
-		return err
+		return false, err
 	}
 	latest := map[[2]int64]*Job{}
 	err = st.each(ctx, latestJobsSQL(d, needColumns, where), func(rows *sql.Rows) error {
@@ -703,9 +709,10 @@ func fillNeeds(ctx context.Context, q querier, d store.Dialect, ready, notes, ma
 		}
 		if err == nil && need != b.need {
 			_, err = q.ExecContext(ctx, `UPDATE keep_bindings SET job_need=? WHERE keep_id=? AND title_key=?`, need, k[0], k[1])
+			moved = true
 		}
 	}
-	return err
+	return moved, err
 }
 
 // attentionSQL reads the first entry of keep_bindings_attention, named on
@@ -745,42 +752,46 @@ func attentionRows(n int) string {
 	return ` WHERE b.keep_id IN (` + marks(n) + `) AND b.job_need<>''`
 }
 
-// attentionEntry is a place on the attention list: a listed title, or a show
-// some of whose unlisted episodes warn, with one of them.
-type attentionEntry struct {
-	keep     int64 // the title's keep, or the show's
-	row      int64 // the keep of the title row shown for it
-	warnings int   // of a show
+// AttentionRow is a place on the attention list: a listed title that warns, or
+// a show some of whose unlisted episodes warn, with the row of one of them.
+type AttentionRow struct {
+	TitleRow
+	Keep     int64 // the title's keep, or the show's: where the list goes on after
+	Warnings int   // of a show, how many warn; the row is of the one kept first
 }
 
-// attentionEntries are up to n places after (after, title), in the order of
-// the keeps. A show has the place of its own keep.
-func (s *Store) attentionEntries(ctx context.Context, after int64, title core.RatingKey, n int) (out []attentionEntry, err error) {
+// attentionPlaces are up to n places after (after, title), in the order of the
+// keeps, with only the keep of the row they show. A show has the place of its
+// own keep.
+func (s *Store) attentionPlaces(ctx context.Context, after int64, title core.RatingKey, n int) (out []AttentionRow, err error) {
 	if err := s.each(ctx, attentionKeys(n), func(rows *sql.Rows) error {
-		var e attentionEntry
-		var key core.RatingKey
-		err := rows.Scan(&e.keep, &key)
-		e.row = e.keep
-		out = append(out, e)
+		var r AttentionRow
+		err := rows.Scan(&r.Keep, &r.TitleKey)
+		r.KeepID = r.Keep
+		out = append(out, r)
 		return err
 	}, after, title); err != nil {
 		return nil, err
 	}
 	// Counting a show's episodes takes every warning there is: only a
-	// household with a show pays for that.
-	var any bool
-	if err := s.db.QueryRowContext(ctx, anyShowEpisodeSQL).Scan(&any); err != nil || !any {
+	// household with a show pays for that. Before the index is built no show
+	// can keep one, and telling that would take every reason there is.
+	any, err := s.applied(ctx, "keep", showReasonsStep)
+	if err == nil && any {
+		err = s.db.QueryRowContext(ctx, anyShowEpisodeSQL).Scan(&any)
+	}
+	if err != nil || !any {
 		return out, err
 	}
-	shows := map[int64]attentionEntry{}
+	shows := map[int64]AttentionRow{}
 	if err := s.each(ctx, attentionShows(store.DialectOf(s.pool)), func(rows *sql.Rows) error {
 		var source string
-		var e attentionEntry
-		if err := rows.Scan(&source, &e.row, &e.warnings); err != nil {
+		var r AttentionRow
+		if err := rows.Scan(&source, &r.KeepID, &r.Warnings); err != nil {
 			return err
 		}
-		if e.keep = ShowOf([]Reason{{ReasonMonitor, source}}); e.keep > after {
-			shows[e.keep] = e
+		if r.Keep = ShowOf([]Reason{{ReasonMonitor, source}}); r.Keep > after {
+			shows[r.Keep] = r
 		}
 		return nil
 	}); err != nil {
@@ -797,7 +808,7 @@ func (s *Store) attentionEntries(ctx context.Context, after int64, title core.Ra
 			return nil, err
 		}
 	}
-	slices.SortFunc(out, func(a, b attentionEntry) int { return cmp.Compare(a.keep, b.keep) })
+	slices.SortFunc(out, func(a, b AttentionRow) int { return cmp.Compare(a.Keep, b.Keep) })
 	return out[:min(n, len(out))], nil
 }
 
@@ -837,47 +848,46 @@ func (s *Store) AttentionFor(ctx context.Context, configured map[string]string) 
 }
 
 // AttentionPage returns, read as Page reads them (Ready or a strict pin can
-// show instead), up to n titles that warn, after (after, title). Of the
-// episodes a show alone keeps it returns one, in the show's place.
-func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) ([]TitleRow, error) {
-	rows, _, _, err := s.attentionPage(ctx, after, title, n, e)
+// show instead), up to n places of the attention list after (after, title).
+func (s *Store) AttentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) ([]AttentionRow, error) {
+	rows, _, err := s.attentionPage(ctx, after, title, n, e)
 	return rows, err
 }
 
-// attentionPage is AttentionPage with the place each row has and the progress
-// of the batches they show.
-func (s *Store) attentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (rows []TitleRow, places []attentionEntry, batches map[string]Progress, err error) {
+// attentionPage is AttentionPage with the progress of the batches its rows show.
+func (s *Store) attentionPage(ctx context.Context, after int64, title core.RatingKey, n int, e Evidence) (out []AttentionRow, batches map[string]Progress, err error) {
 	if n <= 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil
 	}
 	err = s.attention(ctx, func(s *Store) error {
-		entries, err := s.attentionEntries(ctx, after, title, n)
-		if err != nil || len(entries) == 0 {
+		places, err := s.attentionPlaces(ctx, after, title, n)
+		if err != nil || len(places) == 0 {
 			return err
 		}
-		ids := make([]any, len(entries))
-		for i, e := range entries {
-			ids[i] = e.row
+		ids := make([]any, len(places))
+		for i, p := range places {
+			ids[i] = p.KeepID
 		}
 		var read []TitleRow
 		if read, batches, err = s.readRows(ctx, e, attentionRows(len(ids)), ids...); err != nil {
 			return err
 		}
 		// A caller's read-committed transaction can see flags change after
-		// the entries were read: the page is those, as far as they hydrate.
+		// the places were read: the page is those, as far as they hydrate.
 		of := make(map[int64]TitleRow, len(read))
 		for _, r := range read {
 			of[r.KeepID] = r
 		}
-		for _, e := range entries {
-			if r, ok := of[e.row]; ok {
-				rows, places = append(rows, r), append(places, e)
+		for _, p := range places {
+			if r, ok := of[p.KeepID]; ok {
+				p.TitleRow = r
+				out = append(out, p)
 			}
 		}
 		maps.DeleteFunc(batches, func(id string, _ Progress) bool {
-			return !slices.ContainsFunc(rows, func(r TitleRow) bool { return r.Active != nil && r.Active.Batch == id })
+			return !slices.ContainsFunc(out, func(r AttentionRow) bool { return r.Active != nil && r.Active.Batch == id })
 		})
 		return nil
 	})
-	return rows, places, batches, err
+	return out, batches, err
 }

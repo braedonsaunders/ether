@@ -375,7 +375,7 @@ func (s *Store) supersede(ctx context.Context, old Job, next Job) (Job, error) {
 	return out, err
 }
 
-// cancelActive ends the active job a WHERE clause selects.
+// cancelActive ends the jobs a WHERE clause selects.
 const cancelActive = `UPDATE keep_jobs SET status='cancelled',park='',flag_at=NULL,wait_provider_id='',wait_account_fp='',selection_stop='',due_at=NULL,revision=revision+1,owner_node='',lease_until=0,updated_at=?`
 
 func validateJob(j Job, now time.Time, recordedAdds int) error {

@@ -246,54 +246,121 @@ func TestPressOnShowEpisode(t *testing.T) {
 	}
 }
 
-// When the last person leaves an episode to its show, the search made for
-// people ends with them. Whoever stays keeps it.
-func TestLastPersonLeavesShowEpisode(t *testing.T) {
+// What was started for people belongs to them. A press on an episode only its
+// show keeps does as Search would: it never replaces a pick, and leaves work
+// that goes on alone. When the last person leaves, whatever was started ends,
+// in any state, and its warning goes with it; whoever stays keeps it.
+func TestWhatWasStartedForPeople(t *testing.T) {
 	list := Reason{Reason: "list", Source: "top"}
+	hour := testEpoch.Add(time.Hour)
+	pick := Pick{Version: 1, Source: "ix", Release: "rel", Content: hashA}.Encode()
 	for _, tc := range []struct {
-		name string
-		job  Job
+		name  string
+		job   Job
+		ends  bool    // when the last person leaves
+		press [2]bool // a press starts a search: after a search, after a pick
 	}{
-		{"queued", Job{}},
-		{"running", Job{Status: JobRunning, OwnerNode: "a", LeaseUntil: testEpoch.Add(time.Minute)}},
-		{"waiting", Job{Status: JobParked, Outcome: JobWaiting, WaitUntil: testEpoch.Add(time.Hour)}},
-		{"stopped, warning", Job{Status: JobParked, Outcome: JobExhausted, WaitUntil: Passive, Park: ParkPermanent}},
-		{"a pick", Job{Status: JobParked, Outcome: JobWaiting, Reason: ReasonPicked, ResumeRelease: "rel", WaitUntil: testEpoch.Add(time.Hour)}},
+		{"queued", Job{}, true, [2]bool{}},
+		{"running", Job{Status: JobRunning, OwnerNode: "a", LeaseUntil: hour}, true, [2]bool{}},
+		{"waiting", Job{Status: JobParked, Outcome: JobWaiting, WaitUntil: hour}, true, [2]bool{}},
+		{"stopped, warning", Job{Status: JobParked, Outcome: JobExhausted, WaitUntil: Passive, Park: ParkPermanent}, true, [2]bool{}},
+		{"failed, warning", Job{Status: JobFailed, Outcome: JobExhausted}, true, [2]bool{true, false}},
+		{"done", Job{Status: JobDone}, false, [2]bool{true, true}},
+		{"cancelled", Job{Status: JobCancelled}, false, [2]bool{true, true}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, db, _ := newTestStore(t)
-			ctx := t.Context()
-			show := keptShow(t, s, 9)
-			k := byShow(t, s, show, 1)
-			for _, r := range []Reason{owner, list} {
-				must(s.Add(ctx, Keep{TitleKey: k.TitleKey, Profile: "4K"}, r))
+		for kind, reason := range []string{"", ReasonPicked} {
+			start := func(t *testing.T) (*Store, *sql.DB, Keep, Keep, Job) {
+				s, db, _ := newTestStore(t)
+				show := keptShow(t, s, 9)
+				k := byShow(t, s, show, 1)
+				j := tc.job
+				j.KeepID, j.Kind, j.Reason = k.ID, JobAdd, reason
+				if reason != "" {
+					j.ResumeRelease = pick
+				}
+				return s, db, show, k, must(s.AddJob(t.Context(), j))
 			}
-			tc.job.KeepID, tc.job.Kind = k.ID, JobAdd
-			j := must(s.AddJob(ctx, tc.job))
-			must(s.RemoveReason(ctx, k.ID, list))
-			if got := must(s.Job(ctx, j.ID)); got.Status != j.Status || got.Revision != j.Revision {
-				t.Fatalf("a person still keeps it: %+v", got)
-			}
-			woken := 0
-			defer s.OnChange(func(context.Context) { woken++ })()
-			removed, deleted, err := s.removeReason(ctx, k.ID, owner)
-			if err != nil || removed || !deleted || woken != 1 {
-				t.Fatalf("removed %t, deleted %t, %d wakes, %v", removed, deleted, woken, err)
-			}
-			if got := must(s.Job(ctx, j.ID)); got.Status != JobCancelled || got.Park != "" || got.OwnerNode != "" || got.Revision != j.Revision+1 {
-				t.Fatalf("job %+v", got)
-			}
-			checkDue(t, db, tc.name)
-			checkNeeds(t, s)
-			if _, err := s.UpdateJob(ctx, j); err == nil {
-				t.Fatal("its worker goes on")
-			}
-			must(s.RemoveReason(ctx, k.ID, monitorOf(show)))
-			if _, err := s.Get(ctx, k.ID); err == nil {
-				t.Fatal("kept by nobody")
-			}
-		})
+			name := fmt.Sprintf("%s %s", tc.name, reason)
+			t.Run("leave, "+name, func(t *testing.T) {
+				s, db, show, k, j := start(t)
+				ctx := t.Context()
+				// Beside the show from here on, with the job as it is.
+				for i, r := range []Reason{owner, list} {
+					must(db.ExecContext(ctx, `INSERT INTO keep_reasons(keep_id,reason,source,created_at) VALUES(?,?,?,?)`, k.ID, r.Reason, r.Source, i))
+				}
+				must(s.RemoveReason(ctx, k.ID, list))
+				if got := must(s.Job(ctx, j.ID)); got.Status != j.Status || got.Revision != j.Revision {
+					t.Fatalf("a person still keeps it: %+v", got)
+				}
+				woken := 0
+				defer s.OnChange(func(context.Context) { woken++ })()
+				removed, deleted, err := s.removeReason(ctx, k.ID, owner)
+				if err != nil || removed || !deleted || woken != 1 {
+					t.Fatalf("removed %t, deleted %t, %d wakes, %v", removed, deleted, woken, err)
+				}
+				got := must(s.Job(ctx, j.ID))
+				if tc.ends && (got.Status != JobCancelled || got.Park != "" || got.OwnerNode != "" || got.Revision != j.Revision+1) || !tc.ends && got.Revision != j.Revision {
+					t.Fatalf("job %+v", got)
+				}
+				if warned, _ := must3(s.Attention(ctx)); warned {
+					t.Error("it still warns")
+				}
+				if _, picked := must3(s.latestPick(ctx, k.ID, k.TitleKey)); picked {
+					t.Error("the pick is still there")
+				}
+				checkDue(t, db, name)
+				checkNeeds(t, s)
+				if j.active() {
+					if _, err := s.UpdateJob(ctx, j); err == nil {
+						t.Error("its worker goes on")
+					}
+				}
+				must(s.RemoveReason(ctx, k.ID, monitorOf(show)))
+				if _, err := s.Get(ctx, k.ID); err == nil {
+					t.Error("kept by nobody")
+				}
+			})
+			t.Run("press, "+name, func(t *testing.T) {
+				s, _, _, k, j := start(t)
+				ctx := t.Context()
+				before, _ := must3(s.Attention(ctx))
+				must(wishes(s).Keep(ctx, actor(1, "sources.manage"), k.TitleKey))
+				if got := must(s.Job(ctx, j.ID)); got.Status != j.Status || got.Revision != j.Revision {
+					t.Fatalf("the press changed the job: %+v", got)
+				}
+				jobs := must(s.Jobs(ctx, k.ID))
+				if started := len(jobs) > 1; started != tc.press[kind] {
+					t.Fatalf("started %t, want %t", started, tc.press[kind])
+				}
+				if after, _ := must3(s.Attention(ctx)); after != (before && !tc.press[kind]) {
+					t.Errorf("warns %t, before the press %t", after, before)
+				}
+			})
+		}
 	}
+}
+
+// Open consoles hear of it when an episode only its show keeps begins to warn
+// and when it stops, although it has no row on the list.
+func TestShowEpisodeWarningIsTold(t *testing.T) {
+	w, _ := newListWorld(t)
+	ctx := t.Context()
+	k := byShow(t, w.s, keptShow(t, w.s, 9), 1)
+	j := must(w.s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd}))
+	heard := 0
+	defer w.s.OnListChange(func() { heard++ })()
+	update := func(want int, change func()) {
+		t.Helper()
+		change()
+		j = must(w.s.UpdateJob(ctx, j))
+		if heard != want {
+			t.Fatalf("%d changes heard, want %d", heard, want)
+		}
+	}
+	update(0, func() { j.Tried++ })
+	update(1, func() { j.Status, j.Outcome, j.WaitUntil, j.Park = JobParked, JobExhausted, Passive, ParkPermanent })
+	update(1, func() { j.Tried++ })
+	update(2, func() { j.Status, j.Outcome, j.WaitUntil, j.Park = JobQueued, JobNone, time.Time{}, "" })
 }
 
 // An add that is open when the last person leaves is settled like one whose
@@ -321,7 +388,7 @@ func TestOpenAddWhenLastPersonLeaves(t *testing.T) {
 // That a title was held outlives the copy, also for one bound before this was
 // recorded.
 func TestEverHeld(t *testing.T) {
-	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": showEpisodesStep - 1})))
+	db := must(store.OpenMemory(store.WithMigrationCeiling(t.Context(), map[string]int{"keep": everHeldStep - 1})))
 	t.Cleanup(func() { db.Close() })
 	s := fixedStore(db)
 	ctx := t.Context()
@@ -332,8 +399,13 @@ func TestEverHeld(t *testing.T) {
 		return k
 	}
 	before := bind(1)
-	check(t, migrateKeep(t, db, 0))
+	check(t, migrateKeep(t, db, everHeldStep)) // the indexes are still to come
 	never, after := keptEpisode(t, s, 1, 2), bind(3)
+	var written bool
+	check(t, db.QueryRowContext(ctx, `SELECT ever_held=1 FROM keep_bindings WHERE keep_id=?`, after.ID).Scan(&written))
+	if !written {
+		t.Fatal("a bind did not record it")
+	}
 	for _, tc := range []struct {
 		name string
 		k    Keep
@@ -350,19 +422,62 @@ func TestEverHeld(t *testing.T) {
 	}
 }
 
-// Only the column is added before the server listens, the indexes after it.
-func TestShowEpisodesStep(t *testing.T) {
-	for _, m := range store.MigrationScripts(map[string]int{"keep": showEpisodesStep - 1}) {
-		if m.Component == "keep" && m.Version == showEpisodesStep {
-			for _, before := range [][]string{m.Statements, m.Postgres} {
-				if len(before) != 1 || !strings.Contains(before[0], "ever_held") {
-					t.Errorf("before listening: %q", before)
-				}
+// The column is there, and counts as there, before the server listens; the
+// indexes are built after it.
+func TestShowSteps(t *testing.T) {
+	seen := 0
+	for _, m := range store.MigrationScripts(map[string]int{"keep": everHeldStep - 1}) {
+		switch {
+		case m.Component != "keep":
+		case m.Version == everHeldStep:
+			seen++
+			if m.IndexOnly || m.PostgresDeferred || len(m.Statements) != 1 || len(m.Postgres) != 1 {
+				t.Errorf("%+v", m)
 			}
-			return
+		case m.Version == showReasonsStep:
+			seen++
+			if !m.IndexOnly || len(m.Postgres) != 0 {
+				t.Errorf("%+v", m)
+			}
 		}
 	}
-	t.Fatal("no such step")
+	if seen != 2 {
+		t.Fatalf("%d of the two steps", seen)
+	}
+}
+
+// Until the index of the shows' reasons is built nothing asks for them: it
+// would take reading everybody's.
+func TestAttentionBeforeShowIndex(t *testing.T) {
+	s, db, _ := newTestStore(t)
+	ctx := t.Context()
+	k := must(s.Add(ctx, Keep{TitleKey: core.MovieKey(1)}, owner))
+	must(s.AddJob(ctx, Job{KeepID: k.ID, Kind: JobAdd, Status: JobFailed, Outcome: JobExhausted}))
+	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='pending' WHERE component='keep' AND version=?`, showReasonsStep))
+	st := *s
+	asked := 0
+	st.db = countRows{s.db, anyShowEpisodeSQL, &asked}
+	if got := must(st.attentionPlaces(ctx, 0, 0, 10)); len(got) != 1 || asked != 0 {
+		t.Fatalf("%d places, asked %d times", len(got), asked)
+	}
+	must(db.ExecContext(ctx, `UPDATE schema_migrations SET component='keep' WHERE component='pending'`))
+	if must(st.attentionPlaces(ctx, 0, 0, 10)); asked != 1 {
+		t.Fatalf("asked %d times once it is built", asked)
+	}
+}
+
+// countRows counts how often query is asked for its one row.
+type countRows struct {
+	querier
+	query string
+	n     *int
+}
+
+func (q countRows) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	if query == q.query {
+		*q.n++
+	}
+	return q.querier.QueryRowContext(ctx, query, args...)
 }
 
 // On the attention list a show is one entry, in the place of its own keep,
@@ -407,7 +522,14 @@ func TestAttentionGroupsShow(t *testing.T) {
 					t.Fatalf("size %d: %+v", size, k)
 				}
 				got = append(got, entry{k.ID, k.Rows[0].KeepID, k.Warnings})
-				after, title = k.ID, k.Rows[0].TitleKey // as the API's next
+			}
+			for i, r := range must(s.AttentionPage(ctx, after, title, size, Evidence{})) {
+				if want := (entry{r.Keep, r.KeepID, r.Warnings}); got[len(got)-len(page.Keeps)+i] != want {
+					t.Fatalf("size %d: the store has %v", size, want)
+				}
+			}
+			if n := len(page.Keeps); n > 0 {
+				after, title = page.Keeps[n-1].ID, page.Keeps[n-1].Rows[0].TitleKey // as the API's next
 			}
 			if len(page.Keeps) < size {
 				break
@@ -427,7 +549,7 @@ func TestMirrorShow(t *testing.T) {
 	t.Cleanup(m.Attach(w.s, nil, nil))
 	ctx := t.Context()
 	show, other := keptShow(t, w.s, 9), keptShow(t, w.s, 8)
-	const episodes = mirrorKeyedLimit + 20
+	const episodes = mirrorPage + 10
 	key := func(n int) core.RatingKey { return core.EpisodeKey(9, 1, n) }
 	film, _ := w.readyFilm(1000, "p", "a")
 	elsewhere, _ := w.readyTitle(core.EpisodeKey(8, 1, 1), 1001, "p", "a")
@@ -448,13 +570,13 @@ func TestMirrorShow(t *testing.T) {
 	exec(`DELETE FROM keep_reasons WHERE reason='monitor' AND source=? AND keep_id IN (SELECT id FROM keep_titles WHERE title_key<=?)`, source, key(3))
 	exec(`DELETE FROM keep_titles WHERE title_key=?`, key(3))
 	late, _ := w.readyTitle(key(episodes+1), 500, "p", "a")
+	settle(t, m, w.s) // the record has it, as a person's
 	exec(`UPDATE keep_reasons SET reason='monitor',source=? WHERE keep_id=`+of, source, late.TitleKey)
-	settle(t, m, w.s)
 	exec(`UPDATE keep_titles SET profile='HD' WHERE title_key>?`, key(3))
 	m.list.full, m.list.ids = false, map[int64]bool{}
 
 	check(t, w.s.tx(ctx, func(tx *sql.Tx) error { return w.s.evidence(ctx, tx, EvidenceShow(show.ID)) }))
-	for _, k := range []core.RatingKey{key(1), key(3), key(10), late.TitleKey} {
+	for _, k := range []core.RatingKey{key(1), key(3), key(10)} {
 		if _, ok := m.Lookup(k, AutoSlot); ok {
 			t.Errorf("%d answers before it was read again", k)
 		}
