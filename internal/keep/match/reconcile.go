@@ -40,7 +40,7 @@ var notQueued = debrid.IsKeepNotQueued
 // (keep.Store.DatabaseTime).
 type ReconcileSources struct {
 	CanResume  func(claim debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool
-	Content    func(ctx context.Context, hash string) (debrid.KeepContent, error) // the vault's (Content)
+	Content    func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) // the vault's (Content)
 	Configured func(providerID, kind, credentialFP string) bool
 	Observe    func(ctx context.Context, providerID string, clock func(context.Context) (time.Time, error)) debrid.Observation
 	Lookup     func(ctx context.Context, providerID, credentialFP string, kind debrid.ItemKind, id string) debrid.KeepLookup
@@ -150,7 +150,7 @@ func (a *Accounts) Evidence(ctx context.Context, d keep.Dispatch) Evidence {
 		f = find(d, ev)
 	}
 	if f.verdict == present && a.src.Content != nil {
-		if ev.Content, ev.ContentErr = a.src.Content(ctx, d.ContentKey); ev.ContentErr != nil || ev.Content.Dead {
+		if ev.Content, ev.ContentErr = a.src.Content(ctx, d.ContentKey, d.ReleaseID); ev.ContentErr != nil || ev.Content.Dead {
 			return ev
 		}
 	}

@@ -2,8 +2,10 @@ package debrid
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/braedonsaunders/ether/internal/core"
@@ -39,6 +41,7 @@ func TestKeepDownloadRule(t *testing.T) {
 			{name: "nothing"},
 			{"seen private", errKeepPrivate, "a private item on the account waits for a file selection"},
 			{"recorded as private", errKeepPrivate, "a private item on the account waits for a file selection"}, // as after a restart
+			{"stored as private", errKeepPrivate, "a private item on the account waits for a file selection"},   // by a Play, before a restart
 			{"downloads off", errKeepDownloadOff, "download permission unavailable"},
 			{"removal off", errKeepTrialStays, KeepStopTrial},
 			{"dead", errKeepDead, ""},
@@ -56,6 +59,8 @@ func TestKeepDownloadRule(t *testing.T) {
 					s := keepAll(a.f.service(db, nil))
 					setRemoval(s, true)
 					id := s.active()[0].config().ID
+					rel := keepEpisode()
+					rel.ID = strings.Repeat("0a", 20)
 					allowed, record, broken := !p.cachedOnly, KeepContent{}, false
 					change := func() {
 						switch cond.name {
@@ -63,6 +68,8 @@ func TestKeepDownloadRule(t *testing.T) {
 							core.NotePrivateHashes(context.Background(), []string{testHash})
 						case "recorded as private":
 							record.Private = true
+						case "stored as private":
+							storePrivate(t, db, rel)
 						case "downloads off":
 							allowed = false
 						case "removal off":
@@ -79,7 +86,10 @@ func TestKeepDownloadRule(t *testing.T) {
 						if broken {
 							return KeepContent{}, errRuleRecord
 						}
-						return record, nil
+						known := record
+						private, err := s.StoredPrivate(context.Background(), testHash, rel.ID)
+						known.Private = known.Private || private
+						return known, err
 					}
 					// The selection request under test: the first, or the one
 					// after the refused pack.
@@ -110,7 +120,7 @@ func TestKeepDownloadRule(t *testing.T) {
 						if when == "before" && !p.fallback {
 							change()
 						}
-						err = s.ResumeKeepSelection(t.Context(), id, KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: keepEpisode(),
+						err = s.ResumeKeepSelection(t.Context(), id, KeepResume{ClaimID: "claim", CredentialFP: fp, ItemID: "77", Release: rel,
 							AllowDownload: allow, Content: content, AuthorizeSelect: authorizeSelect})
 					default:
 						switch {
@@ -121,7 +131,7 @@ func TestKeepDownloadRule(t *testing.T) {
 						case when == "after it":
 							s.keepBeforeSend = change
 						}
-						receipt, err = s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeNew, Release: keepEpisode(), Download: !p.cachedOnly,
+						receipt, err = s.AcquireForKeep(t.Context(), id, KeepAdd{Purpose: KeepPurposeNew, Release: rel, Download: !p.cachedOnly,
 							AllowDownload: allow, Content: content, AuthorizeSelect: authorizeSelect,
 							Authorize: func(_ context.Context, d KeepDispatch) error {
 								got = d
@@ -230,5 +240,74 @@ func TestCanResumeKeepSelectionRule(t *testing.T) {
 	s.keepAdds.set(false, "realdebrid")
 	if got = append(got, can(KeepContent{}, true)); !slices.Equal(got, []bool{true, false, false, false, false, false}) {
 		t.Fatal(got)
+	}
+}
+
+// storePrivate stores the descriptor a Play of rel left, for content that
+// was private, and forgets what this process saw of it, as a restart does.
+func storePrivate(t *testing.T, db *sql.DB, rel core.Release) {
+	t.Helper()
+	target := core.ReleaseTarget{}
+	if rel.Target != nil {
+		target = *rel.Target
+	}
+	target.WantedLanguages = []string{"xx"} // its viewer's, which Keep does not have
+	rel.Target = &target
+	p := Payload{Key: payloadKey(rel), ReleaseID: rel.ID, InfoHash: strings.ToUpper(testHash), Size: 1, Private: true}
+	if _, err := db.ExecContext(context.Background(), `INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, p.Key, string(p.Encode())); err != nil {
+		t.Fatal(err)
+	}
+	core.ForgetPrivateHashes()
+}
+
+// The descriptors stored for playing one release say whether its torrent is
+// private, whatever file, viewer or age they are of. Other releases' rows
+// are not read, and a failed read is not an answer.
+func TestStoredPrivate(t *testing.T) {
+	const id = "00000000000000000000000000000000000000a9"
+	other := strings.Repeat("e", 40)
+	for _, tc := range []struct {
+		name, key, hash string
+		private         bool
+		want            bool
+	}{
+		{"the release", id, testHash, true, true},
+		{"one file of it", id + "|s1e2|lang:[\"en\"]:", testHash, true, true},
+		{"its hash in capitals", id + "|movie:x", strings.ToUpper(testHash), true, true},
+		{"public", id, testHash, false, false},
+		{"another kind of id", "plugin:\xc3\xbf", testHash, true, true},
+		{"one file of it, another kind of id", "plugin:\xc3\xbf|s1e2", testHash, true, true},
+		{"longer, another kind of id", "plugin:\xc3\xbf2|s1e2", testHash, true, false},
+		{"other content", id, other, true, false},
+		{"the release before", "00000000000000000000000000000000000000a8|s1e2", testHash, true, false},
+		{"the release after", "00000000000000000000000000000000000000aa", testHash, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core.ForgetPrivateHashes()
+			t.Cleanup(core.ForgetPrivateHashes)
+			db := store.OpenTest(t)
+			s := newLifecycle(t, "realdebrid", "ready").service(db, nil)
+			raw := Payload{Key: tc.key, InfoHash: tc.hash, Size: 1, Private: tc.private}.Encode()
+			if _, err := db.ExecContext(t.Context(), `INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, tc.key, string(raw)); err != nil {
+				t.Fatal(err)
+			}
+			id := id
+			if strings.HasPrefix(tc.key, "plugin:") {
+				id = "plugin:\xc3\xbf"
+			}
+			got, err := s.StoredPrivate(t.Context(), testHash, id)
+			if err != nil || got != tc.want || core.PrivateHashSeen(testHash) != tc.want {
+				t.Fatalf("private = %v, %v (known here: %v), want %v", got, err, core.PrivateHashSeen(testHash), tc.want)
+			}
+			if got, err := s.StoredPrivate(t.Context(), testHash, ""); got || err != nil {
+				t.Fatalf("without a release: %v, %v", got, err)
+			}
+			if _, err := db.ExecContext(t.Context(), `DROP TABLE debrid_payloads`); err != nil {
+				t.Fatal(err)
+			}
+			if got, err := s.StoredPrivate(t.Context(), testHash, id); got || err == nil {
+				t.Fatalf("unreadable: %v, %v", got, err)
+			}
+		})
 	}
 }

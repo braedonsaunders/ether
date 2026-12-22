@@ -34,6 +34,7 @@ type Sources struct {
 	Download          func() bool
 	Store             *keep.Store
 	Vault             vault.Store
+	StoredPrivate     func(ctx context.Context, hash, releaseID string) (bool, error) // debrid.Service.StoredPrivate
 	Title             func(context.Context, core.RatingKey) (*core.Title, error)
 	Search            func(context.Context, *core.Title, string) ([]core.Release, error)
 	Inventories       func(context.Context) []debrid.KeepInventory
@@ -833,7 +834,7 @@ func (p *pass) torrent(ctx context.Context, t *core.Title, r core.Release, b *pr
 	}
 	if pending {
 		// An item of dead content is no progress: it could never be bound.
-		c, err := Content(p.Vault)(ctx, hash)
+		c, err := Content(p.Vault, nil)(ctx, hash, "")
 		if err != nil {
 			return decision{}, "unreadable", errors.Join(issue, err)
 		}

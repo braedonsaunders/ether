@@ -160,7 +160,7 @@ func TestDeadContent(t *testing.T) {
 				t.Cleanup(svc.Close)
 				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
 				s.Inventories, s.Add, s.Claim, s.ResumeSelection = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection
-				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, nil), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
 					return svc.CanResumeKeepSelection(c, item, hash, known, true)
 				}}
 				if when == "before the send" {
@@ -197,6 +197,93 @@ func TestDeadContent(t *testing.T) {
 				j = finish(t, s, j, s.NewPass().Run(ctx, j))
 				if b := must(s.Store.Bindings(ctx, j.KeepID))[0]; b.ReleaseID != "r001" {
 					t.Fatalf("the next release: binding %+v, job %+v", b, j)
+				}
+			})
+		}
+	}
+}
+
+// Content known as private only from the descriptor of an earlier Play, of
+// this release and before a restart, is not added for a download, and the
+// files of its item are not selected, whoever asks: the add, the selection
+// that follows, or the leader before it hands the selection back.
+func TestStoredPrivateContent(t *testing.T) {
+	for _, when := range []string{"before the send", "during the add", "before the hand-back", "after the hand-back"} {
+		for _, picked := range []bool{false, true} {
+			t.Run(fmt.Sprint(when, " picked ", picked), func(t *testing.T) {
+				t.Cleanup(core.ForgetPrivateHashes)
+				ctx := t.Context()
+				s, j := execution(t)
+				if picked {
+					j.Reason, j.ResumeRelease = keep.ReasonPicked, pickOf(rankedRows(1)[0]).encode()
+					j = must(s.Store.UpdateJob(ctx, j))
+				}
+				s.Download = func() bool { return true }
+				now := executionTime
+				s.Store.SetDatabaseClock(func(context.Context) (time.Time, error) { return now, nil })
+				db := store.OpenTest(t)
+				store := func() {
+					p := debrid.Payload{Key: "r000|s1e5|lang:[]:xx", ReleaseID: "r000", InfoHash: rankedHash(0), Size: 1, Private: true}
+					must(db.ExecContext(context.Background(), `INSERT INTO debrid_payloads(release_key,payload,updated_at) VALUES(?,?,1)`, p.Key, string(p.Encode())))
+				}
+				resumed := strings.HasSuffix(when, "the hand-back")
+				account := &rdItems{cut: resumed, files: map[string][]string{rankedHash(0): {member}, rankedHash(1): {member}}}
+				account.added = func(n int) {
+					if n == 1 && when == "during the add" {
+						store()
+					}
+				}
+				svc := debrid.NewService(config.Debrid{Providers: []config.DebridProvider{{ID: "one", Kind: config.DebridRealDebrid, Enabled: true, APIKey: "test-key-123"}}},
+					debrid.Options{DB: db, InstallID: s.InstallID, Now: func() time.Time { return now },
+						ProviderOptions: debrid.ProviderOptions{BaseURL: "https://provider.invalid", HTTPClient: &http.Client{Transport: account}, ReadyPolls: 1, PollInterval: time.Millisecond}})
+				t.Cleanup(svc.Close)
+				check(t, svc.SetKeepAdds(true, config.DebridRealDebrid))
+				s.Inventories, s.Add, s.Claim, s.ResumeSelection, s.StoredPrivate = svc.KeepInventories, svc.AcquireForKeep, svc.ReadKeepClaim, svc.ResumeKeepSelection, svc.StoredPrivate
+				if when == "before the send" {
+					store()
+				}
+				j = leaseJob(t, s, j)
+				j = finish(t, s, j, s.NewPass().Run(ctx, j))
+				open := must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+				if when == "before the send" {
+					if len(open) != 0 || slices.Contains(account.hashes, rankedHash(0)) || len(account.selects) != len(account.hashes) || !keep.Spent(j.Attempts, "r000", rankedHash(0)) || picked != (j.Status == keep.JobFailed) {
+						t.Fatalf("sent %v, selected %v, open %+v, job %+v", account.hashes, account.selects, open, j)
+					}
+					return
+				}
+				if len(open) != 1 {
+					t.Fatalf("open %+v, job %+v", open, j)
+				}
+				if when == "before the hand-back" {
+					store()
+				}
+				account.cut = false
+				core.ForgetPrivateHashes()
+				claimed(t, svc, open[0])
+				now = open[0].ReadAt.Add(time.Minute)
+				src := ReconcileSources{Configured: svc.KeepAccountConfigured, Observe: svc.ObserveKeepAccount, Lookup: svc.LookupKeepItem, Claim: svc.ReadKeepClaim, Clock: s.Store.DatabaseTime, Content: Content(s.Vault, svc.StoredPrivate), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+					return svc.CanResumeKeepSelection(c, item, hash, known, true)
+				}}
+				in, err := src.Pass()(ctx, open[0])
+				check(t, err)
+				must(s.Store.SettleDispatch(ctx, keep.Settler{Node: "leader"}, in, runner.Continuation(runner.Result{})))
+				open = must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+				if when == "after the hand-back" {
+					if len(open) != 1 || open[0].State != keep.DispatchResumeReady {
+						t.Fatalf("not handed back: %+v", open)
+					}
+					store()
+					j = leaseJob(t, s, must(s.Store.Job(ctx, j.ID)))
+					j = finish(t, s, j, s.NewPass().Run(ctx, j))
+					open = must(s.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey))
+					if j.SelectionStop != "a private item on the account waits for a file selection" {
+						t.Fatalf("job %+v", j)
+					}
+				} else if len(open) == 1 && open[0].State == keep.DispatchResumeReady {
+					t.Fatalf("handed back: %+v", open)
+				}
+				if len(open) != 1 || len(account.hashes) != 1 || len(account.selects) != 0 {
+					t.Fatalf("sent %v, selected %v, open %+v", account.hashes, account.selects, open)
 				}
 			})
 		}

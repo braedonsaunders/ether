@@ -346,7 +346,7 @@ func heldChosen(files []File, at int, rel core.Release, item HeldItem) error {
 	}
 	list := make([]File, len(files))
 	for i, f := range files {
-		list[i] = File{Path: keepPath(f.Path), Size: f.Size}
+		list[i] = File{Path: f.Path, Size: f.Size}
 	}
 	chosen, err := keepChoose(list, rel, item.Title, item.seasons)
 	if err != nil || chosen.Path != list[at].Path {

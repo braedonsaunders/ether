@@ -89,7 +89,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
 		refused, accounts = true, nil
-	} else if c, err := Content(p.Vault)(ctx, rel.InfoHash); err != nil {
+	} else if c, err := Content(p.Vault, nil)(ctx, rel.InfoHash, rel.ID); err != nil {
 		return runner.Result{Err: err}
 	} else if c.Dead {
 		refused, accounts = true, nil // it could never be bound
@@ -280,7 +280,9 @@ func (p *pass) send(ctx context.Context, j keep.Job, t *core.Title, a debrid.Kee
 	var row keep.Dispatch
 	private := rel.Private || core.PrivateHashSeen(rel.InfoHash)
 	canDownload := func() bool { return p.Download != nil && p.Download() }
-	content := func(ctx context.Context) (debrid.KeepContent, error) { return Content(p.Vault)(ctx, rel.InfoHash) }
+	content := func(ctx context.Context) (debrid.KeepContent, error) {
+		return Content(p.Vault, p.StoredPrivate)(ctx, rel.InfoHash, rel.ID)
+	}
 	q := debrid.KeepAdd{Purpose: debrid.KeepPurposeNew, Release: rel, Title: t, Download: !private && canDownload(), AllowDownload: canDownload, Content: content, Sends: j.Adds}
 	q.Authorize = func(ctx context.Context, req debrid.KeepDispatch) error {
 		if !req.CachedOnly && !canDownload() {
@@ -374,7 +376,9 @@ func (p *pass) resume(ctx context.Context, j keep.Job, d keep.Dispatch) runner.R
 		r.Err, r.Settle = nil, &keep.Settlement{DispatchID: d.ID, Reading: keep.Reading{State: keep.ReadAdoption, At: at, Item: keep.ItemUnusable, ItemID: d.ItemID}}
 		return r
 	}
-	content := func(ctx context.Context) (debrid.KeepContent, error) { return Content(p.Vault)(ctx, d.ContentKey) }
+	content := func(ctx context.Context) (debrid.KeepContent, error) {
+		return Content(p.Vault, p.StoredPrivate)(ctx, d.ContentKey, d.ReleaseID)
+	}
 	if c, err := content(ctx); err != nil {
 		return runner.Result{Err: err}
 	} else if c.Dead {

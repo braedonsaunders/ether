@@ -78,6 +78,10 @@ func (a *ownAccount) RoundTrip(r *http.Request) (*http.Response, error) {
 	return a.rdItems.RoundTrip(r)
 }
 
+// A claim the writer loses to its deadline makes the add's item a stranger.
+// These tests are about claims that were written, on any machine.
+func init() { debrid.RaiseClaimDeadlineForTests() }
+
 // ownRun drives one job over a real debrid service until it ends or a day
 // has passed: the job runs when it is due and reconciliation reads its open
 // add when that is due.
@@ -177,7 +181,7 @@ func (o *ownRun) step(t *testing.T, crash bool) {
 func (o *ownRun) reconcile(t *testing.T, d keep.Dispatch) {
 	t.Helper()
 	src := ReconcileSources{Configured: o.svc.KeepAccountConfigured, Observe: o.svc.ObserveKeepAccount, Lookup: o.svc.LookupKeepItem, Claim: o.svc.ReadKeepClaim,
-		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
+		Clock: o.s.Store.DatabaseTime, Content: Content(o.s.Vault, nil), CanResume: func(c debrid.KeepClaim, item, hash string, known debrid.KeepContent) bool {
 			return o.svc.CanResumeKeepSelection(c, item, hash, known, o.s.Download())
 		}}
 	in, _ := src.Pass()(t.Context(), d)

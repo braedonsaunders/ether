@@ -1600,6 +1600,9 @@ func (s *Service) savePayload(ctx context.Context, p Payload) {
 		return
 	}
 	s.rememberCDNEdge(ctx, p)
+	if p.Private && p.InfoHash != "" {
+		core.NotePrivateHashes(ctx, []string{p.InfoHash})
+	}
 	now := s.now()
 	s.rememberPayloadMeta(p, now)
 	if s.db == nil || p.Key == "" {

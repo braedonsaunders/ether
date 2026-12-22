@@ -53,17 +53,23 @@ func fileList(files []debrid.KeepFile) ([]debrid.File, keep.Selection) {
 	return list, selection
 }
 
-// Content reads what the vault says of torrent content hash now. Dead
+// Content reads what the records say now of torrent content hash as
+// release releaseID: the vault's entry, and whether it is known as private
+// from playing that release (stored: Service.StoredPrivate, or nil). Dead
 // content is never bound, so nothing of it is added or selected, its item
 // is no progress, and an add already open for it ends as unusable.
-func Content(v vault.Store) func(ctx context.Context, hash string) (debrid.KeepContent, error) {
-	return func(ctx context.Context, hash string) (debrid.KeepContent, error) {
+func Content(v vault.Store, stored func(ctx context.Context, hash, releaseID string) (bool, error)) func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) {
+	return func(ctx context.Context, hash, releaseID string) (debrid.KeepContent, error) {
 		entry, err := alive(ctx, v, hash)
 		dead := errors.Is(err, vault.ErrDead)
 		if dead {
 			err = nil
 		}
-		return debrid.KeepContent{Private: entry.Private, Dead: dead}, err
+		c := debrid.KeepContent{Private: entry.Private, Dead: dead}
+		if err == nil && !c.Private && !c.Dead && stored != nil {
+			c.Private, err = stored(ctx, hash, releaseID)
+		}
+		return c, err
 	}
 }
 
