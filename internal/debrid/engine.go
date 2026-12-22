@@ -4321,7 +4321,7 @@ func (e *Engine) send(ctx context.Context, hc *http.Client, u string, start, end
 	case ctx.Err() == nil:
 		// A connect, TLS or transport failure, not a cancelled request
 		// (hedge losers and seeks cancel theirs).
-		e.backoff.failure(host)
+		e.backoff.failure(host, began)
 		if isConnReset(err) || isConnRefused(err) {
 			e.reduceHostCap(u)
 		}

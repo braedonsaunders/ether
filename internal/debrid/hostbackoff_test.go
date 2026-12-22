@@ -25,9 +25,10 @@ func TestHostBackoffEndsWhenTheHostAnswers(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				b := newHostBackoff(nil)
 				for range 6 {
-					b.failure(host)
+					time.Sleep(time.Second)
+					b.failure(host, time.Now())
 				}
-				b.failure(other)
+				b.failure(other, time.Now())
 				ctx, cancel := context.WithCancel(t.Context())
 				defer cancel()
 				began := time.Now()
@@ -57,13 +58,56 @@ func TestHostBackoffEndsWhenTheHostAnswers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := newHostBackoff(nil)
 		for range 6 {
-			b.failure(host)
+			time.Sleep(time.Second)
+			b.failure(host, time.Now())
 		}
 		b.success(host)
-		b.failure(host)
+		b.failure(host, time.Now())
 		began := time.Now()
 		if err := b.wait(t.Context(), host); err != nil || time.Since(began) != hostBackoffBase {
 			t.Errorf("waited %v, %v; want %v", time.Since(began), err, hostBackoffBase)
 		}
 	})
+}
+
+// TestHostPauseGrowsOncePerRound: the pause doubles for each round of failures,
+// not for each request that fails in it.
+func TestHostPauseGrowsOncePerRound(t *testing.T) {
+	type request struct{ began, failed time.Duration }
+	const s = time.Second
+	for _, tc := range []struct {
+		name     string
+		requests []request // in the order they fail
+		want     time.Duration
+	}{
+		{"one", []request{{0, 10 * s}}, s / 2},
+		{"one after the other", []request{{0, 10 * s}, {11 * s, 21 * s}, {22 * s, 32 * s}, {34 * s, 44 * s}}, 4 * s},
+		{"four side by side", []request{{0, 10 * s}, {0, 10 * s}, {1 * s, 11 * s}, {9 * s, 12 * s}}, s / 2},
+		{"two readers in turns", []request{{0, 10 * s}, {17 * s, 27 * s}, {20 * s, 30 * s}, {28 * s, 38 * s}, {32 * s, 42 * s}, {42 * s, 52 * s}}, 4 * s},
+		{"no longer than the limit", func() (r []request) {
+			for i := range time.Duration(12) {
+				r = append(r, request{i * 60 * s, i*60*s + 10*s})
+			}
+			return r
+		}(), hostBackoffMax},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				b := newHostBackoff(nil)
+				start := time.Now()
+				for _, r := range tc.requests {
+					time.Sleep(time.Until(start.Add(r.failed)))
+					b.failure("edge.example", start.Add(r.began))
+				}
+				// Every failure still counts toward a host that is down.
+				if got, want := b.down("edge.example"), len(tc.requests) >= hostDownAfter; got != want {
+					t.Errorf("down %v, want %v", got, want)
+				}
+				began := time.Now()
+				if err := b.wait(t.Context(), "edge.example"); err != nil || time.Since(began) != tc.want {
+					t.Errorf("waited %v, %v; want %v", time.Since(began), err, tc.want)
+				}
+			})
+		})
+	}
 }

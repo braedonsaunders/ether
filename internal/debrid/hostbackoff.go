@@ -34,6 +34,8 @@ type hostBackoff struct {
 }
 
 type hostBackoffState struct {
+	steps    int       // how often the pause has grown
+	grown    time.Time // when it last did
 	failures int
 	until    time.Time
 	last     time.Time // latest failure
@@ -46,7 +48,7 @@ func newHostBackoff(log *slog.Logger) *hostBackoff {
 	return &hostBackoff{base: hostBackoffBase, max: hostBackoffMax, now: time.Now, log: log, hosts: map[string]*hostBackoffState{}}
 }
 
-// delay is min(max, base * 2^(n-1)) for n consecutive failures.
+// delay is min(max, base * 2^(n-1)) at step n.
 func (b *hostBackoff) delay(n int) time.Duration {
 	if n <= 0 || b.base <= 0 {
 		return 0
@@ -87,8 +89,10 @@ func (b *hostBackoff) wait(ctx context.Context, host string) error {
 	}
 }
 
-// failure records one connect/TLS/transport failure to host.
-func (b *hostBackoff) failure(host string) {
+// failure records one connect/TLS/transport failure to host, of a request that
+// began at began. The pause grows only if the request began after it last grew:
+// requests that fail side by side tell the same thing once.
+func (b *hostBackoff) failure(host string, began time.Time) {
 	b.mu.Lock()
 	st := b.hosts[host]
 	if st == nil {
@@ -96,8 +100,12 @@ func (b *hostBackoff) failure(host string) {
 		b.hosts[host] = st
 	}
 	st.failures++
-	d := b.delay(st.failures)
 	st.last = b.now()
+	if st.steps == 0 || began.After(st.grown) {
+		st.steps++
+		st.grown = st.last
+	}
+	d := b.delay(st.steps)
 	st.until = st.last.Add(d)
 	first := st.failures == 1
 	b.mu.Unlock()
