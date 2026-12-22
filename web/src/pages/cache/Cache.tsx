@@ -1131,22 +1131,43 @@ export default function Cache() {
                     <SettingsRow
                       setting="opening-window"
                       title={<label htmlFor="cache-opening">{t("Opening window")}</label>}
-                      description={t(
-                        "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
-                      )}
+                      description={
+                        draft.detailBytes
+                          ? t(
+                              "2–64 MiB for detail pages. Larger windows use more bandwidth; startup still depends on the source and client.",
+                            )
+                          : t("Automatic: about 40 seconds of the source, capped at 256 MiB.")
+                      }
                       control={
-                        <span className="flex items-center gap-2">
-                          <NumberInput
+                        <span className="flex flex-wrap items-center gap-2">
+                          <ToolbarPicker
                             id="cache-opening"
-                            aria-label={t("Opening window")}
-                            className="w-28"
-                            min={2}
-                            max={64}
+                            ariaLabel={t("Opening window")}
                             disabled={!speculate}
-                            value={(draft.detailBytes || 2 * MiB) / MiB}
-                            onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                            searchable={false}
+                            value={draft.detailBytes ? "fixed" : "automatic"}
+                            onChange={(mode) =>
+                              patch({ detailBytes: mode === "automatic" ? 0 : 2 * MiB })
+                            }
+                            options={[
+                              { value: "automatic", label: t("Automatic") },
+                              { value: "fixed", label: t("Fixed size") },
+                            ]}
                           />
-                          <span className="text-sm text-fg-muted">MiB</span>
+                          {draft.detailBytes ? (
+                            <span className="flex items-center gap-2">
+                              <NumberInput
+                                aria-label={t("Fixed size")}
+                                className="w-28"
+                                min={2}
+                                max={64}
+                                disabled={!speculate}
+                                value={draft.detailBytes / MiB}
+                                onChange={(n) => patch({ detailBytes: Math.round(n * MiB) })}
+                              />
+                              <span className="text-sm text-fg-muted">MiB</span>
+                            </span>
+                          ) : null}
                         </span>
                       }
                     />

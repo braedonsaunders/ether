@@ -194,6 +194,41 @@ describe("Cache management", () => {
     await waitFor(() => expect(fake.state.config.cache.mode).toBe("off"));
     expect(screen.getByRole("button", { name: "Read ahead while playing" })).toBeDisabled();
   });
+  it("shows the automatic opening-window default and saves it again after a fixed size", async () => {
+    const { fake } = renderApp("/cache/preloading", {}, (server) => {
+      delete server.state.config.cache.detailBytes;
+    });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "More options: Opening & playback warming" }, WAIT),
+    );
+    const mode = screen.getByRole("button", { name: "Opening window" });
+    const about = screen.getByRole("button", { name: "About Opening window" });
+    expect(mode).toHaveTextContent("Automatic");
+    expect(screen.queryByRole("spinbutton", { name: "Fixed size" })).toBeNull();
+    fireEvent.click(about);
+    const info = await screen.findByRole("dialog", { name: "Opening window" }, WAIT);
+    expect(within(info).getByRole("heading", { name: "Default" })).toBeVisible();
+    expect(
+      within(info).getByText("Automatic: about 40 seconds of the source, capped at 256 MiB."),
+    ).toBeVisible();
+    fireEvent.keyDown(info, { key: "Escape" });
+    await pickToolbarOption("Opening window", "Fixed size");
+    const size = screen.getByRole("spinbutton", { name: "Fixed size" });
+    expect(size).toHaveValue(2);
+    fireEvent.change(size, { target: { value: "8" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(8 * 1024 ** 2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Save changes" })).toBeNull());
+
+    await pickToolbarOption("Opening window", "Automatic");
+    expect(mode).toHaveTextContent("Automatic");
+    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(fake.state.config.cache.detailBytes).toBe(0));
+    expect(calls(fake, "PATCH", "/config/cache").map((call) => call.body)).toEqual([
+      { detailBytes: 8 * 1024 ** 2 },
+      { detailBytes: 0 },
+    ]);
+  });
   it("finds whole library files beside releases and clears only the selected file", async () => {
     const { fake } = renderApp("/cache/explorer");
     expect(await screen.findByText("Archive-one.iso", {}, WAIT)).toBeInTheDocument();
