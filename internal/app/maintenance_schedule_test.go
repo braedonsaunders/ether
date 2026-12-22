@@ -35,6 +35,12 @@ func TestMaintenanceSchedule(t *testing.T) {
 	check(1, 1, false, false)
 	now = now.Add(10 * time.Minute)
 	check(1, 1, true, false)
+
+	cfg.MaintenanceStart, cfg.MaintenanceEnd = "00:00", "00:00"
+	due = now.AddDate(0, 0, -3).Add(time.Second)
+	check(1, 1, true, false)
+	due = due.Add(-time.Second)
+	check(1, 1, true, true)
 }
 
 func TestFirstQuietCollectionPassKeepsOnlyInMemorySchedule(t *testing.T) {

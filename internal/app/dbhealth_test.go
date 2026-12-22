@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
@@ -112,7 +113,7 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		}
 	})
 
-	t.Run("scheduled backup remains due and manual backup runs", func(t *testing.T) {
+	t.Run("overdue backup with a continuous stream", func(t *testing.T) {
 		cfg, err := config.Open(opts.DataDir)
 		if err != nil {
 			t.Fatal(err)
@@ -129,12 +130,13 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		count := func(want int) {
+		count := func(want int) []backup.Snapshot {
 			t.Helper()
 			snapshots, err := backups.List()
 			if err != nil || len(snapshots) != want {
 				t.Fatalf("backups = %d, want %d: %v", len(snapshots), want, err)
 			}
+			return snapshots
 		}
 		pass()
 		count(0)
@@ -156,27 +158,89 @@ func TestSQLiteIntegrityChecksDeferWhileUpgradeIsPending(t *testing.T) {
 		}
 		pass()
 		count(2)
-		if _, err := db.ExecContext(ctx, `UPDATE backup_settings SET last_run=0 WHERE id=1`); err != nil {
+		// Stay at one active stream in the quietest part of a real
+		// maintenance window. Age the last backup instead of waiting
+		// for several nights.
+		now := time.Now()
+		openWindow := func(c *config.Config) error {
+			c.Updates.MaintenanceStart = now.Add(-time.Hour).Format("15:04")
+			c.Updates.MaintenanceEnd = now.Add(10 * time.Minute).Format("15:04")
+			return nil
+		}
+		if err := cfg.Update(openWindow); err != nil {
 			t.Fatal(err)
 		}
-		if err := b.saveMaintenance(ctx, "backup", time.Time{}, time.Now().Add(-time.Minute), "", nil); err != nil {
-			t.Fatal(err)
+		b.brokerPlayback = &activityPlayback{entries: map[string]*core.PlaySession{
+			"playing": {ID: "playing", Liveness: core.SessionLivenessPlaying},
+		}}
+		quietest = 1
+		if active := b.maintenanceStreams(ctx); active != 1 {
+			t.Fatalf("fixture has %d active streams, want 1", active)
 		}
+		backupDue := func(missed, interval int) {
+			t.Helper()
+			last := now.AddDate(0, 0, -missed).Add(-24 * time.Hour)
+			if _, err := db.ExecContext(ctx, `UPDATE backup_settings SET interval_hours=?,last_run=? WHERE id=1`, interval, last.Unix()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDue(3, 24)
 		pass()
 		count(2)
 		if err := store.FinishOnlineUpgrade(ctx, db); err != nil {
 			t.Fatal(err)
 		}
-		// This fixture also left the database check due. Give the backup
-		// the next pass so we can observe its one pending run directly.
-		now := time.Now()
-		if err := b.saveMaintenance(ctx, "database", now, now.Add(time.Hour), "", nil); err != nil {
+		// Observe backup admission independently of the other due tasks.
+		for _, id := range []string{"retention", "database"} {
+			if err := b.saveMaintenance(ctx, id, now, now.Add(time.Hour), "", nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		backupDue(3, 0)
+		pass()
+		count(2)
+		backupDue(2, 24)
+		pass()
+		prior := count(2)
+		if _, err := db.ExecContext(ctx, `UPDATE backup_settings SET retain=2 WHERE id=1`); err != nil {
+			t.Fatal(err)
+		}
+		backups.SetOnAirMedia(backup.OnAirMedia{List: func(ctx context.Context, _ *sql.DB) ([]string, error) {
+			// Close the window after admission, while the archive is
+			// still in progress. Give the existing playback guard a poll.
+			if err := cfg.Update(func(c *config.Config) error {
+				c.Updates.MaintenanceEnd = now.Add(-time.Minute).Format("15:04")
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(500 * time.Millisecond):
+				return nil, nil
+			}
+		}})
+		backupDue(3, 24)
+		pass()
+		got := count(2)
+		if got[0].Name == prior[0].Name || got[1].Name != prior[0].Name {
+			t.Fatalf("overdue backup did not replace the oldest snapshot: before=%v after=%v", prior, got)
+		}
+		settings, err := backups.Settings(ctx)
+		if err != nil || settings.LastRun < now.Unix() {
+			t.Fatalf("overdue backup did not record success: last run=%d err=%v", settings.LastRun, err)
+		}
+		if err := cfg.Update(openWindow); err != nil {
 			t.Fatal(err)
 		}
 		pass()
-		count(3)
-		pass()
-		count(3)
+		if repeat := count(2); repeat[0].Name != got[0].Name {
+			t.Fatal("the next poll made another backup")
+		}
+		if active := b.maintenanceStreams(ctx); active != 1 {
+			t.Fatalf("backup changed the active stream count to %d", active)
+		}
 	})
 	if a.databaseIntegrityDeferred(ctx) {
 		t.Fatal("check is still deferred after the upgrade")

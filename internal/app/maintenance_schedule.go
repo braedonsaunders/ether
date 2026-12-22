@@ -83,6 +83,7 @@ type maintenanceRow struct {
 const (
 	collectionRefreshTask   = "collections"
 	maintenanceFailureDelay = 15 * time.Minute
+	maintenanceBusyAfter    = 3
 )
 
 func (task maintenanceTask) needsWindow() bool {
@@ -107,7 +108,7 @@ func (a *App) collectionRefresh() maintenanceTask {
 func (a *App) maintenanceTasks(ctx context.Context) ([]maintenanceTask, error) {
 	tasks := []maintenanceTask{
 		{"retention", 24 * time.Hour, true, a.runPruners},
-		{"database", 24 * time.Hour, false, a.maintainDatabase},
+		{"database", 24 * time.Hour, true, a.maintainDatabase},
 	}
 	if a.cache != nil && a.cfg.OperatorPolicy().Allows(operatorpolicy.PersistentCache) {
 		tasks = append(tasks, maintenanceTask{"media-cache", 24 * time.Hour, false, a.maintainMediaCache})
@@ -123,7 +124,7 @@ func (a *App) maintenanceTasks(ctx context.Context) ([]maintenanceTask, error) {
 		if err != nil {
 			return nil, err
 		}
-		tasks = append(tasks, maintenanceTask{"backup", time.Duration(v.IntervalHours) * time.Hour, false, func(ctx context.Context) error {
+		tasks = append(tasks, maintenanceTask{"backup", time.Duration(v.IntervalHours) * time.Hour, true, func(ctx context.Context) error {
 			_, err := a.backups.Create(ctx)
 			return err
 		}})
@@ -169,7 +170,9 @@ func (a *App) maintainDatabase(ctx context.Context) error {
 		return fmt.Errorf("a database integrity check is already running")
 	}
 	defer a.integrityChecking.Store(false)
-	if a.maybeAutoCompact(ctx) {
+	// The three-window fallback can run incremental maintenance with an
+	// active stream. A legacy whole-file rewrite still requires idle.
+	if a.activeSessionCount() == 0 && a.maybeAutoCompact(ctx) {
 		return errCompactionDeferred
 	}
 	err := store.Maintain(ctx, store.BackgroundDB(a.db))
@@ -204,13 +207,17 @@ func maintenanceDue(now, due time.Time, cfg config.Updates, active, quietest int
 	if active == 0 {
 		return true
 	}
-	if !allowBusy || updater.MaintenanceWindowEnds(due, now, cfg) < 3 {
+	if !allowBusy {
 		return false
 	}
 	// Prefer the lowest stream count observed this window. Near closing,
 	// accept the current load so a brief earlier lull cannot starve retention.
 	close := updater.MaintenanceWindowClose(now, cfg)
-	return !close.IsZero() && (close.Sub(now) <= time.Minute ||
+	if close.IsZero() {
+		// An always-open schedule has no closes to count.
+		return !due.After(now.AddDate(0, 0, -maintenanceBusyAfter))
+	}
+	return updater.MaintenanceWindowEnds(due, now, cfg) >= maintenanceBusyAfter && (close.Sub(now) <= time.Minute ||
 		(active <= quietest && close.Sub(now) <= 15*time.Minute))
 }
 
@@ -489,6 +496,9 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 	// Scheduled retention can be admitted in the last minute of the window.
 	// Give an admitted run a bounded time to finish while guarding playback.
 	finishRetention := req == nil && task.id == "retention"
+	// A backup or check admitted near closing needs time to finish. It
+	// stays cancellable on shutdown or if another stream starts.
+	finishBusy := req == nil && active > 0 && task.allowBusy
 	guardWindow := req == nil && task.needsWindow()
 	if guardWindow && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates) {
 		return nil
@@ -514,7 +524,7 @@ func (a *App) performMaintenance(ctx context.Context, now time.Time, task mainte
 			case <-work.Done():
 				return
 			case <-tick.C:
-				if (guardWindow && !finishRetention && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
+				if (guardWindow && !finishRetention && !finishBusy && !updater.InMaintenanceWindow(time.Now(), a.cfg.Read().Updates)) || a.maintenanceStreams(work) > active {
 					cancel()
 					return
 				}
