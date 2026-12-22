@@ -1,6 +1,7 @@
 package debrid
 
 import (
+	"cmp"
 	"context"
 	"encoding/base32"
 	"encoding/hex"
@@ -33,6 +34,24 @@ func normalizeBareHash(s string) string {
 		}
 	}
 	return ""
+}
+
+// torrentKey names a torrent in memory, however its hash is written.
+func torrentKey(hash string) string {
+	return cmp.Or(normalizeBareHash(hash), strings.ToLower(strings.TrimSpace(hash)))
+}
+
+// hashSpellings lists how a stored record can write the v1 hash: in hex or
+// base32, in lower or upper case. Records are stored in lower case now;
+// older ones may not be.
+func hashSpellings(hash string) []string {
+	hash = torrentKey(hash)
+	out := []string{hash, strings.ToUpper(hash)}
+	if b, err := hex.DecodeString(hash); err == nil && len(b) == 20 {
+		other := base32.StdEncoding.EncodeToString(b)
+		out = append(out, strings.ToLower(other), other)
+	}
+	return out
 }
 
 // bareMagnet builds a trackerless magnet URI containing only the normalized

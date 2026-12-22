@@ -17,9 +17,9 @@ import (
 // keepDLRow is one Debrid-Link seedbox row as Keep reads it (Play's
 // dlTorrent is unchanged). Status and progress are kept as written and
 // judged by keepDLState, so an odd value there leaves the row Unknown with
-// its identity. Fields Keep does not use (the name, a file's progress) are
-// not decoded.
+// its identity. Display fields are optional.
 type keepDLRow struct {
+	displayFields
 	ID              string          `json:"id"`
 	HashString      string          `json:"hashString"`
 	Status          json.RawMessage `json:"status"`

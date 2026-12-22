@@ -85,7 +85,8 @@ type Observation struct {
 	// when the walk was complete.
 	Absence bool
 	Rows    []ObservedItem
-	Err     error // the original error, retry time included
+	Display map[ObservedItem]ObservedDisplay `json:"-"`
+	Err     error                            // the original error, retry time included
 	Current func() bool
 	Files   func(context.Context, string, string) ([]KeepFile, error)
 	// QueueRead: TorBox's queue was read cleanly and every queue row was
@@ -97,6 +98,7 @@ type Observation struct {
 	byID          bool
 	lookupMissing func(context.Context, string) KeepLookup
 	whole         *keepWhole
+	omitted       bool // the account has rows outside the v1 inventory
 }
 
 // Identified reports whether the current entry resolved its account,
@@ -128,10 +130,27 @@ func (o Observation) MissingLookup() func(context.Context, string) KeepLookup {
 	return o.lookupMissing
 }
 
+// CompleteForBackup reports whether the copied rows cover the whole
+// account.
+func (o Observation) CompleteForBackup(copied int) bool {
+	return o.CompleteForRestore() && !o.omitted && copied == len(o.Rows)
+}
+
+// CompleteForRestore reports whether a hash that is not in Rows is missing
+// from the account. A row that plainly is something else (another kind of
+// download, a torrent with only a v2 hash) is not in Rows and hides none; a
+// row whose kind or hash cannot be read does. The listing need not be
+// stable enough to prove a loss, but a rolling history never says what is
+// missing.
+func (o Observation) CompleteForRestore() bool {
+	policy := keepPolicies[o.Kind]
+	return policy.lists && !policy.history && o.CanShowPresence() && o.Coverage == CoverageComplete && o.Err == nil
+}
+
 // keepPolicy is what Keep may read from a provider kind. Every kind in
 // config.DebridKinds has an entry; a kind without one (plugins, a new
 // kind) is Unsupported and gets no request.
-type keepPolicy struct{ lists, absence bool }
+type keepPolicy struct{ lists, absence, history bool }
 
 var keepPolicies = map[string]keepPolicy{
 	config.DebridRealDebrid: {lists: true, absence: true},
@@ -141,7 +160,7 @@ var keepPolicies = map[string]keepPolicy{
 	config.DebridTorBox:     {lists: true},
 	config.DebridDebridLink: {lists: true},
 	// A rolling history: never proof that an item is gone.
-	config.DebridOffcloud: {lists: true},
+	config.DebridOffcloud: {lists: true, history: true},
 	// No listing by hash.
 	config.DebridPremiumize: {},
 	config.DebridDebridge:   {},
@@ -183,7 +202,8 @@ func (s *Service) ObserveKeepAccounts(ctx context.Context, clock func(context.Co
 			return append(out, Observation{Coverage: CoverageFailed, Err: ErrListIncomplete})
 		}
 		listed++
-		out = append(out, s.observeKeepAccount(ctx, e, cfg, clock))
+		o = s.observeKeepAccount(ctx, e, cfg, clock)
+		out = append(out, o)
 	}
 	return out
 }
@@ -224,9 +244,10 @@ func (s *Service) observeKeepAccount(ctx context.Context, e *entry, cfg config.D
 			if slices.ContainsFunc(o.Rows, func(row ObservedItem) bool {
 				return providerCredentialEcho(cfg.APIKey, row.ID) || providerCredentialEcho(cfg.APIKey, row.Hash)
 			}) {
-				o.Rows = nil
+				o.Rows, o.Display = nil, nil
 				return errProviderCredentialEcho
 			}
+			o.guardDisplay(cfg.APIKey)
 			return err
 		})
 	}

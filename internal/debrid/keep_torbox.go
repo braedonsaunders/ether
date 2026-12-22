@@ -40,6 +40,19 @@ func (p *torBox) keepTorrents(ctx context.Context) ([]keepListed[keepTBTorrent],
 				return rows, ErrListIncomplete
 			}
 			unread = cmp.Or(unread, err)
+			if details, ok := ctx.Value(displayKey{}).(map[keepRowKey]ObservedDisplay); ok {
+				if offset == 0 {
+					for k := range details {
+						if k.kind == ObservedTorrent {
+							delete(details, k)
+						}
+					}
+				}
+				ds := displayRows(data)
+				for i, r := range read {
+					details[keepRowKey{ObservedTorrent, keepTBID(r.Row.ID)}] = displayAt(ds, i)
+				}
+			}
 			if offset != 0 {
 				if len(read) < overlap || !sameKeepPage(rows[offset:], read[:overlap]) {
 					break
@@ -137,7 +150,14 @@ func (p *torBox) keepQueue(ctx context.Context, get apiRequest) ([]keepListed[tb
 	if err != nil {
 		return nil, err
 	}
-	return keepTorBoxQueue(data)
+	rows, err := keepTorBoxQueue(data)
+	if details, ok := ctx.Value(displayKey{}).(map[keepRowKey]ObservedDisplay); ok {
+		ds := displayRows(data)
+		for i, r := range rows {
+			details[keepRowKey{ObservedQueue, keepTBID(r.Row.ID)}] = displayAt(ds, i)
+		}
+	}
+	return rows, err
 }
 
 // keepTorBoxQueue decodes a queue answer. Only an array is the queue: TorBox

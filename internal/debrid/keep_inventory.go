@@ -62,7 +62,10 @@ func (s *Service) KeepInventories(ctx context.Context) []KeepInventory {
 	return out
 }
 
-type keepCloudRow struct{ RequestID, Status, OriginalLink string }
+type keepCloudRow struct {
+	displayFields
+	RequestID, Status, OriginalLink string
+}
 
 // A detail read must still be held by the same rule as the listing.
 // Only known activity can keep a match pending.
@@ -157,6 +160,12 @@ func (p *realDebrid) keepListRows(ctx context.Context, r apiRequest) ([]rdListIt
 		page[i].unread = strings.TrimSpace(l.Row.ID) == ""
 		page[i].odd = l.State == ObservedUnknown
 	}
+	if details, ok := ctx.Value(displayKey{}).(map[string]ObservedDisplay); ok {
+		displays := displayRows(body)
+		for i, r := range page {
+			details[r.ID] = displayAt(displays, i)
+		}
+	}
 	return page, nil
 }
 
@@ -164,9 +173,10 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 	seen := map[keepRowKey]int{} // index+1 in o.Rows
 	var partial error
 	_, isOffcloud := p.(*offcloud)
-	add := func(kind ItemKind, hash, id string, state ObservedState) {
+	add := func(kind ItemKind, hash, id string, state ObservedState, display ObservedDisplay) {
 		if len(hash) == 64 {
 			if _, err := hex.DecodeString(hash); err == nil {
+				o.omitted = true
 				return
 			}
 		}
@@ -198,23 +208,34 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 				return // this id already named conflicting hashes
 			}
 			if (kind == ObservedQueue || isOffcloud) && prev.Hash != hash {
+				delete(o.Display, *prev)
 				prev.Kind = 0
 				return
 			}
 			if usableState(prev.State) || !usableState(state) {
 				return
 			}
+			delete(o.Display, *prev)
 			prev.Kind = 0 // dropped by list
 		}
-		o.Rows = append(o.Rows, ObservedItem{kind, id, hash, state})
+		item := ObservedItem{kind, id, hash, state}
+		o.Rows = append(o.Rows, item)
+		if o.Display == nil {
+			o.Display = make(map[ObservedItem]ObservedDisplay)
+		}
+		if state != ObservedFinished {
+			display.Selected = nil
+		}
+		o.Display[item] = display
 		seen[key] = len(o.Rows)
 	}
 	get := apiRequest{method: http.MethodGet, strict: true}
 	switch p := p.(type) {
 	case *realDebrid:
-		rows, _, err := p.listPages(ctx, true, p.keepListRows)
+		details := make(map[string]ObservedDisplay)
+		rows, _, err := p.listPages(context.WithValue(ctx, displayKey{}, details), true, p.keepListRows)
 		for _, r := range rows {
-			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r)) // one it could not read has neither
+			add(ObservedTorrent, r.Hash, r.ID, classifyKeepRow(r), details[r.ID]) // one it could not read has neither
 		}
 		if IsListBudgetStop(err) && (partial != nil || len(rows) == 0) {
 			// A skipped row, or no validated page: not a clean newest-first prefix.
@@ -230,12 +251,15 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 			return err
 		}
 		rows, one, err := keepADRows(raw)
-		for _, r := range rows {
+		var wrap struct{ Magnets json.RawMessage }
+		_ = json.Unmarshal(raw, &wrap)
+		displays := displayRows(wrap.Magnets)
+		for i, r := range rows {
 			id := r.Row.ID.String()
 			if !reKeepNumericID.MatchString(id) {
 				id = "" // not an exact id: the row cannot be identified
 			}
-			add(ObservedTorrent, r.Row.Hash, id, r.State)
+			add(ObservedTorrent, r.Row.Hash, id, r.State, displayAt(displays, i))
 		}
 		if err != nil || one {
 			return ErrListIncomplete
@@ -251,21 +275,26 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		// is a namespace of its own. A real error on either read ends the
 		// listing so its retry time survives. A full queue page keeps its
 		// rows but is not the whole queue: QueueRead stays false.
+		details := make(map[keepRowKey]ObservedDisplay)
+		ctx = context.WithValue(ctx, displayKey{}, details)
 		queued, queueErr := p.keepQueue(ctx, get)
 		if queueErr != nil && !errors.Is(queueErr, ErrListIncomplete) {
 			return queueErr
 		}
 		rows, err := p.keepTorrents(ctx)
 		for _, r := range rows {
-			add(ObservedTorrent, r.Row.Hash, keepTBID(r.Row.ID), r.State)
+			id := keepTBID(r.Row.ID)
+			add(ObservedTorrent, r.Row.Hash, id, r.State, details[keepRowKey{ObservedTorrent, id}])
 		}
 		listed := partial
 		partial = queueErr
 		for _, q := range queued {
 			if !keepQueuedTorrent(&q.Row) {
+				o.omitted = true
 				continue
 			}
-			add(ObservedQueue, q.Row.Hash, keepTBID(q.Row.ID), q.State)
+			id := keepTBID(q.Row.ID)
+			add(ObservedQueue, q.Row.Hash, id, q.State, details[keepRowKey{ObservedQueue, id}])
 		}
 		o.QueueRead = partial == nil
 		if partial == nil {
@@ -286,7 +315,13 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		}
 		rows, err := keepListedRows(data, keepDLNamed)
 		for _, r := range rows {
-			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State)
+			d := r.Row.display()
+			if !r.Row.IsZip && r.State == ObservedFinished {
+				if files, err := keepRows(r.Row.Files, func(f *keepDLFile) bool { return f.Name != "" }); err == nil {
+					d.Selected = displayFiles(files, func(f keepDLFile) (string, int64) { return f.Name, f.Size })
+				}
+			}
+			add(ObservedTorrent, r.Row.HashString, r.Row.ID, r.State, d)
 		}
 		if err != nil || len(rows) >= 100 {
 			return ErrListIncomplete
@@ -301,9 +336,10 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 		for _, r := range rows {
 			hash, skip := keepCloudHash(r.Row.OriginalLink)
 			if skip {
+				o.omitted = true
 				continue
 			}
-			add(ObservedTorrent, hash, r.Row.RequestID, r.State)
+			add(ObservedTorrent, hash, r.Row.RequestID, r.State, r.Row.display())
 		}
 		if err != nil {
 			return err
@@ -328,9 +364,13 @@ func (o *Observation) walk(ctx context.Context, p Provider) error {
 				return err
 			}
 			kept := true
-			for _, l := range rows {
+			displays := displayRows(raw)
+			for i, l := range rows {
 				r := l.Row
-				add(ObservedTorrent, r.InfoHash, r.ID, l.State)
+				d := displayAt(displays, i)
+				d.Added = r.CreatedAt
+				d.Selected = displayFiles(r.Streams, func(f torrinStream) (string, int64) { return f.Name, f.Size })
+				add(ObservedTorrent, r.InfoHash, r.ID, l.State, d)
 				if page > 0 && (r.CreatedAt.IsZero() || r.CreatedAt.After(before) || r.ID == get.query.Get("before_id")) {
 					kept = false
 				}
