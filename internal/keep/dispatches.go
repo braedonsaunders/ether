@@ -651,6 +651,30 @@ func (s *Store) TitleDispatches(ctx context.Context, keepID int64, title core.Ra
 	return out, rows.Err()
 }
 
+// OpenContent names the content of an open add and the account it went to:
+// one add of it can be open there.
+type OpenContent struct{ ContentKey, AccountFP string }
+
+// StoppedAdds are the open adds whose title has stopped at the file
+// selection (Job.SelectionStop): they can stay open for long, while an add
+// that is only unanswered is followed or closed within a bounded time.
+func (s *Store) StoppedAdds(ctx context.Context) (map[OpenContent]bool, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT d.content_key,d.account_fp FROM keep_dispatches d JOIN keep_jobs j ON j.id=d.job_id WHERE j.selection_stop<>''`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[OpenContent]bool)
+	for rows.Next() {
+		var o OpenContent
+		if err := rows.Scan(&o.ContentKey, &o.AccountFP); err != nil {
+			return nil, err
+		}
+		out[o] = true
+	}
+	return out, rows.Err()
+}
+
 // dueRow scans the row ID and deadline in front of a dispatch's columns.
 type dueRow struct {
 	rows *sql.Rows

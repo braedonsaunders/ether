@@ -18,7 +18,6 @@ import (
 )
 
 func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decision, now time.Time) runner.Result {
-	r := d.result
 	open, err := p.Store.TitleDispatches(ctx, j.KeepID, j.TitleKey)
 	if err != nil {
 		return runner.Result{Err: err}
@@ -27,44 +26,83 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 		// BeginDispatch admits at most one open add per title of a keep. A
 		// finished one of this job was decided before the search (ownAdd).
 		if open[0].Downloading(j.ID) {
+			r := d.result
 			r.Verdict = runner.Downloading
 			return r
 		}
 		return runner.Result{Err: keep.ErrTitleAddOpen}
 	}
+	stopped, err := p.Store.StoppedAdds(ctx)
+	if err != nil {
+		return runner.Result{Err: err}
+	}
+	w := walk{stopped: stopped}
+	for {
+		r, on := p.try(ctx, j, t, d, &w, now)
+		if !on {
+			return r
+		}
+	}
+}
+
+// walk is one step's way down the candidates.
+type walk struct {
+	stopped map[keep.OpenContent]bool // other titles' adds stopped at their file selection
+	next    int                       // the first candidate not gone past
+	open    *core.Release             // the first one gone past for such an add
+}
+
+// try takes the first candidate the job may still send to the accounts.
+// It goes on (true) past a release that has no answer to keep: one whose
+// add for another title is stopped at its file selection on an account,
+// when no other account took it (nothing is noted, the title may take it
+// once that add has ended), and one whose refusal the job's history has no
+// room for, which would be asked for again every time.
+func (p *pass) try(ctx context.Context, j keep.Job, t *core.Title, d decision, w *walk, now time.Time) (r runner.Result, on bool) {
+	r = d.result
+	r.Attempts = slices.Clone(r.Attempts)
 	eligible := false
 	var held time.Time // the earliest a release passed over may be tried again
 	stopHeld := func() runner.Result {
 		r.Verdict, r.Err, r.Found, r.SelectionStop, r.StopUntil = runner.Unverified, nil, "", keep.StopHeld, held
 		return r
 	}
-	i := slices.IndexFunc(d.candidates, func(rel core.Release) bool {
+	i := -1
+	for at, rel := range d.candidates {
 		if rel.Protocol != core.ProtocolTorrent || !torrentHash(rel.TorrentInfoHash()) {
-			return false
+			continue
 		}
 		eligible = true
 		if until := keep.HeldUntil(j.Attempts, rel.ID, rel.TorrentInfoHash(), now); !until.IsZero() {
 			held = sooner(held, until)
-			return false
+			continue
 		}
-		return !keep.Spent(j.Attempts, rel.ID, rel.TorrentInfoHash())
-	})
+		if at >= w.next && !keep.Spent(j.Attempts, rel.ID, rel.TorrentInfoHash()) {
+			i = at
+			break
+		}
+	}
 	if len(d.candidates) == 0 && j.Reason == keep.ReasonPicked {
 		// Never reached (Resume.afterSearch): a pick without its row waits.
 		r.Verdict = runner.Retry
-		return r
+		return r, false
+	}
+	if i < 0 && w.open != nil && j.Adds < keep.MaxAdds {
+		r.Verdict, r.Err, r.Found, r.FoundContent = runner.Retry, keep.ErrDispatchOpen, w.open.ID, w.open.TorrentInfoHash()
+		return r, false
 	}
 	if i < 0 && !held.IsZero() && j.Adds < keep.MaxAdds {
-		return stopHeld()
+		return stopHeld(), false
 	}
 	if i < 0 || j.Adds >= keep.MaxAdds {
 		r.Verdict, r.ResumeRelease = runner.NoRelease, ""
 		if eligible || j.Adds >= keep.MaxAdds {
 			r.Verdict = runner.Exhausted
 		}
-		return r
+		return r, false
 	}
 	rel := d.candidates[i]
+	w.next = i + 1
 	rel.InfoHash = rel.TorrentInfoHash()
 	if r.Search != nil {
 		chosen := *r.Search
@@ -85,19 +123,24 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 	refused, accounts := false, p.accounts
 	trial := false     // an account waits for a setting (debrid.KeepStopTrial)
 	var here time.Time // the earliest an account that has the torrent may be asked again
+	elsewhere := false // an account has its add open for another title, stopped
 	if !keep.ValidRelease(rel.InfoHash, rel.Size) {
 		// Its own fields cannot be recorded on a dispatch (a negative
 		// size): refused on every account before any is asked.
 		refused, accounts = true, nil
 	} else if c, err := Content(p.Vault, nil)(ctx, rel.InfoHash, rel.ID); err != nil {
-		return runner.Result{Err: err}
+		return runner.Result{Err: err}, false
 	} else if c.Dead {
 		refused, accounts = true, nil // it could never be bound
 	}
 	for _, a := range accounts {
+		if w.stopped[keep.OpenContent{ContentKey: rel.InfoHash, AccountFP: a.Fingerprint}] {
+			elsewhere = true
+			continue // before the add: it costs nothing and clears no shared note
+		}
 		if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < core.DebridProviderTimeout {
 			r.Verdict, r.Err, r.Found = runner.Retry, context.DeadlineExceeded, rel.ID
-			return r
+			return r, false
 		}
 		receipt, row, err := p.send(ctx, j, t, a, rel, r.Search)
 		// A sibling in this walk must see the new item and choose its own file.
@@ -124,7 +167,7 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			if receipt.Sent && receipt.Outcome == debrid.KeepRejected && debrid.KeepHeld(err) {
 				r.Settle.Held = true
 			}
-			return r
+			return r, false
 		}
 		// No row: nothing was sent (Authorize precedes a send). An item
 		// already on the account and downloading is followed, never read
@@ -158,26 +201,39 @@ func (p *pass) execute(ctx context.Context, j keep.Job, t *core.Title, d decisio
 			r.Verdict, r.Err, r.Found = runner.AddsOff, nil, ""
 			continue
 		}
-		return r
+		return r, false
+	}
+	if elsewhere {
+		if w.open == nil {
+			w.open = &rel
+		}
+		return r, true
 	}
 	if !here.IsZero() {
 		note := keep.HeldNote(rel.ID, rel.InfoHash, here)
 		r.Attempts = append(slices.DeleteFunc(r.Attempts, note.Same), note)
 		if j.Reason == keep.ReasonPicked {
 			held = here
-			return stopHeld() // a pick never moves to another release
+			return stopHeld(), false // a pick never moves to another release
 		}
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
-		return r
+		return r, !noted(j, r, now)
 	}
 	if refused {
 		r.Attempts = slices.DeleteFunc(r.Attempts, refusal.Same)
 		r.Attempts = append(r.Attempts, refusal)
 		r.Verdict, r.Err, r.Found = runner.Refused, nil, rel.ID
+		return r, j.Reason != keep.ReasonPicked && !noted(j, r, now)
 	} else if trial {
 		r.Verdict, r.SelectionStop, r.StopUntil = runner.Unverified, debrid.KeepStopTrial, now.Add(6*time.Hour)
 	}
-	return r
+	return r, false
+}
+
+// noted reports whether j's history takes what r says of the release found.
+func noted(j keep.Job, r runner.Result, now time.Time) bool {
+	after := keep.NoteAttempts(j, r.Attempts).Attempts
+	return keep.Spent(after, r.Found, r.FoundContent) || !keep.HeldUntil(after, r.Found, r.FoundContent, now).IsZero()
 }
 
 // sooner is the earlier of two times; a zero a is none.
