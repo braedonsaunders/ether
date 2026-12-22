@@ -41,7 +41,7 @@ func (a *App) initKeep(installID string) {
 				ResumeSelection: a.debrid.ResumeKeepSelection, StoredPrivate: a.debrid.StoredPrivate, StoredPrivates: storedPrivates,
 				Claim: a.debrid.ReadKeepClaim, RemovalStarted: a.debrid.KeepAdoptionRemovalStarted,
 				InstallID: installID, Download: func() bool { return !a.cfg.Read().Debrid.CachedOnly },
-				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories,
+				RankHeld: a.resolver.RankHeldForKeep, Episodes: a.showEpisodes, Stories: kept.Stories, SearchSeason: a.resolver.SearchSeasonForKeep,
 			}.LeaderPass(leader)
 		},
 		AddsOn: func() bool { return a.debrid != nil && a.debrid.KeepAddsAvailable() },
@@ -69,6 +69,17 @@ func (a *App) watchKeep() {
 func (a *App) showEpisodes(ctx context.Context, show core.RatingKey) ([]core.RatingKey, error) {
 	aired, err := a.catalog.AiredShowEpisodes(ctx, []core.RatingKey{show})
 	return aired[show], err
+}
+
+// episodeNumbers has the number of each stored episode of the show in the
+// episode order the show is set to, without a request.
+func (a *App) episodeNumbers(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error) {
+	layout, _, err := a.catalog.CachedEpisodeLayout(ctx, show)
+	numbers := make(map[core.RatingKey]core.EpisodeNumber, len(layout.Episodes))
+	for _, e := range layout.Episodes {
+		numbers[e.Key] = core.EpisodeNumber{Season: e.Season, Episode: e.Episode}
+	}
+	return numbers, err
 }
 
 // A clustered node publishes the Ready record's keys inside each write.
@@ -246,15 +257,28 @@ func (a *App) keptService() *keep.Service {
 		return nil
 	}
 	s := &keep.Service{Store: a.keepRunner.Store, Enabled: a.keepOn, Titles: a.catalog.TitleNames, ProfileFor: a.keepProfile,
-		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter}
+		Compare: a.compareKept, CatalogTitle: a.catalog.Get, StoredTitle: a.catalog.CachedTitle, Review: a.resolver.ReviewForKeep, Work: a.workers.Enter,
+		Season: a.resolver.KeepSeason, EpisodeNumbers: a.episodeNumbers, ReviewSeason: a.resolver.ReviewSeasonForKeep}
 	s.Episodes = a.catalog.StoredEpisodeList
+	if a.vault != nil {
+		s.PackEpisodes = match.PackEpisodes(a.vault)
+	}
 	if ts, ok := a.vault.(vault.BatchTrackStore); ok {
 		s.Tracks = ts.TracksMany
 	}
 	if a.debrid != nil {
 		s.Configured = a.debrid.KeepCredentials
 		store := a.keepRunner.Store
-		s.Holdings = func(ctx context.Context) (map[string]bool, bool) { return a.debrid.KeepHeld(ctx, store.DatabaseTime) }
+		s.HeldOn = func(ctx context.Context) (map[string][]keep.Place, bool) {
+			on, proven := a.debrid.KeepHeldOn(ctx, store.DatabaseTime)
+			out := make(map[string][]keep.Place, len(on))
+			for hash, places := range on {
+				for _, p := range places {
+					out[hash] = append(out[hash], keep.Place{Account: p.ProviderID, Finished: p.Finished})
+				}
+			}
+			return out, proven
+		}
 	}
 	return s
 }

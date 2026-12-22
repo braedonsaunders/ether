@@ -676,6 +676,8 @@ func (h *Handler) routes() *route.Mux {
 	api("GET /api/kept/{key}/preview", h.handleKept)
 	api("GET /api/kept/{key}/candidates", h.handleKept)
 	api("POST /api/kept/{key}/candidates", h.handleKept)
+	api("GET /api/kept/{key}/season-candidates", h.handleKept)
+	api("POST /api/kept/{key}/season-candidates", h.handleKept)
 	api("POST /api/kept/{key}/pick", h.handleKept)
 	api("DELETE /api/kept/{key}/pick", h.handleKept)
 	api("POST /api/kept/confirm-loss", h.handleKept)

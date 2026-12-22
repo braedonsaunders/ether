@@ -332,6 +332,8 @@ POST /api/kept/{key}/search
 GET /api/kept/{key}/preview
 GET /api/kept/{key}/candidates
 POST /api/kept/{key}/candidates
+GET /api/kept/{key}/season-candidates
+POST /api/kept/{key}/season-candidates
 POST /api/kept/{key}/pick
 DELETE /api/kept/{key}/pick
 POST /api/kept/confirm-loss

@@ -125,6 +125,8 @@ Keep is on.
 | `GET /ether/api/kept/{key}/preview` | Tells what a policy would keep of a show |
 | `GET /ether/api/kept/{key}/candidates` | Returns the title's last candidate review |
 | `POST /ether/api/kept/{key}/candidates` | Runs a candidate review and returns it |
+| `GET /ether/api/kept/{key}/season-candidates` | Returns an episode's list from its season's last search |
+| `POST /ether/api/kept/{key}/season-candidates` | Searches the season of a kept episode and returns the episode's list |
 | `POST /ether/api/kept/{key}/pick` | Picks a release from the title's candidate review |
 | `DELETE /ether/api/kept/{key}/pick` | Drops the title's pick |
 | `POST /ether/api/kept/confirm-loss` | The owner accepts what a frozen account has lost |
@@ -579,15 +581,79 @@ credentials or cache claims.
 | 503 | `keep_upgrading` | The upgrade that adds candidate reviews has not finished |
 | 500 | `keep_failed` | Any other failure |
 
+### Season searches
+
+A season search asks the sources once for the whole season of a kept
+episode and makes a list like a candidate review's, packs and single
+episodes, for every kept episode of that season, each by its own keep's
+profile. It starts only when someone asks for it. The two routes take the key
+of a kept episode, have the same access and the same rules for body and query
+as a candidate review, and leave the title's own review as it is.
+
+`POST` returns the pressed episode's list. The other kept episodes of the
+season (up to 100 that are out, the nearest to the pressed one) have theirs
+from the same search under `GET`. A season is searched at most once in ten
+minutes, from whichever of its episodes, on every server of a cluster, and
+whatever came of the search: a `POST` within that time asks nobody and
+returns what is stored. An episode that was kept, or whose profile or bound
+release changed, since that search was not part of it and can start another.
+A source is asked with queries that end at the first one that finds
+something. One that has nothing for the season is asked every query it
+supports, about ten and up to 15 when the show has a second title. Answers are
+kept like those of Keep's other searches, up to six hours, so a later search
+can bring the same list without a request. The whole press takes at most 55
+seconds. A search that fails, or that has a result for no episode, stores
+nothing: the earlier lists and their tokens stay, and the press answers 503
+`search_failed`.
+
+The response is a candidate review's, with these fields besides:
+
+- `season`: the season that was searched, once there was a search.
+- `search`: how the season's last search stands: `searching`, `done` or
+  `failed`. The list can be of the one before it.
+- `nextSearchAt`: when the season can be searched again.
+- `withheld`: true when the search answered but too little is known of this
+  episode to rank what it found.
+- `pack`, on a row that can hold several episodes: `seasons`, the seasons its
+  name gives; `contents`; `keptEpisodes`, the numbers of the kept episodes of
+  this season it has; and `accounts`, each configured account that has the
+  torrent, with `account` (its ID), `name`, `service` and `finished`.
+  `contents` is `named` when the release name lists the episodes, `known` when
+  a file list Ether already stored has them, and `unknown` when the name says
+  only the season: `keptEpisodes` is then empty, because nobody knows yet
+  whether the pack is complete.
+
+A row of another single episode is left out. Everything else a rule refused is
+under `ruledOut` with its reason, a pack of the wrong season included.
+A token is used with `POST /ether/api/kept/{key}/pick` like any other, and a
+pick ends the tokens of both lists of its title. It takes the release for
+this one episode; what the pack has for others is offered to them by the
+other parts of Keep. The job of such a pick looks for its release by a season
+search. In a cluster where one server still runs an older version, that server
+searches for the episode alone, and can end the pick as no longer listed; it
+adds nothing else in its place.
+
+There is no season search for a film, a special, or a show whose releases go
+by date. An anime is searched by its season in the catalogue, not by
+absolute numbers.
+
+| Status | Code | When |
+| --- | --- | --- |
+| 409 | `season_not_supported` | `POST` for a title that has no season to search |
+
+The other answers are those of a candidate review, except `changed`: when an
+episode changes during the search, only its own list is left out.
+
 ### Picking a release
 
 `POST /ether/api/kept/{key}/pick` takes exactly `{"token": "..."}`, a token
-of an eligible release on the title's `ready` candidate list, and returns
+of an eligible release on the title's `ready` candidate list or its list from a
+season search, and returns
 `batch`. Only the owner and administrators with Sources manage can pick or
 drop a pick. The server takes the exact release (its source, release, info
 hash and file) from what the review stored; the request names nothing else.
 A pick replaces a waiting job or follows a finished one, in a batch of its
-own, and revokes every token of the list: another manager's older list can
+own, and revokes every token of both lists: another manager's older list can
 no longer pick. The rows stay readable. The job then looks only for that
 release. If the release is already on an account it is bound without an
 add. Otherwise it is added (one job, at most ten sends) where adds are on;

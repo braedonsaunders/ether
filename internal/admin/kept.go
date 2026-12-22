@@ -52,6 +52,7 @@ var keptErrors = []struct {
 	{[]error{keep.ErrSearchFailed}, http.StatusServiceUnavailable, "search_failed", "The search could not be completed. Try again shortly."},
 	{[]error{keep.ErrClosing}, http.StatusServiceUnavailable, "keep_unavailable", "Keep is not available on this server."},
 	{[]error{keep.ErrChoiceStale}, http.StatusConflict, "choice_stale", "That list is out of date. Search again and choose a release."},
+	{[]error{keep.ErrNoSeason}, http.StatusConflict, "season_not_supported", "This title cannot be searched by season. Use its own Search instead."},
 	{[]error{keep.ErrNoPick}, http.StatusConflict, "no_pick", "No release was picked for this title."},
 	{[]error{keep.ErrPicked}, http.StatusConflict, "picked", "A release was picked for this title. Let Ether choose again first."},
 }
@@ -80,6 +81,8 @@ func (h *Handler) handleKept(w http.ResponseWriter, r *http.Request) {
 		out, err = h.keptPreview(r, p)
 	case path == "/api/kept/{key}/candidates":
 		out, err = h.keptCandidates(r, p)
+	case path == "/api/kept/{key}/season-candidates":
+		out, err = h.keptSeasonCandidates(r, p)
 	case path == "/api/kept/{key}/pick":
 		out, err = h.keptPick(r, p)
 	case path == "/api/kept/confirm-loss":
@@ -151,6 +154,40 @@ func (h *Handler) keptCandidates(r *http.Request, p keep.Principal) (any, error)
 		return s.SearchCandidates(ctx, p, key)
 	}
 	return s.Candidates(ctx, p, key)
+}
+
+// keptSeasonCandidates reads an episode's list from its season's last search
+// (GET), or searches the season first (POST). Neither takes a body or a query.
+func (h *Handler) keptSeasonCandidates(r *http.Request, p keep.Principal) (any, error) {
+	// Owner or Sources manage, here and again in the service.
+	if !p.Owner && !p.Role.Has("sources.manage") {
+		return nil, keep.ErrForbidden
+	}
+	key, err := keptKey(r.PathValue("key"))
+	if err != nil || len(r.URL.Query()) != 0 || !EmptyRequestBody(r) {
+		return nil, cmp.Or(err, errKeptInput)
+	}
+	s := h.deps.Kept
+	read := s.SeasonCandidates
+	if r.Method == http.MethodPost {
+		read = s.SearchSeason
+	}
+	out, err := read(r.Context(), p, key)
+	if err != nil {
+		return nil, err
+	}
+	accounts := h.keptAccounts()
+	for _, rows := range [][]keep.Candidate{out.Eligible, out.RuledOut} {
+		for _, c := range rows {
+			if c.Pack == nil {
+				continue
+			}
+			for i, a := range c.Pack.Accounts {
+				c.Pack.Accounts[i].Name, c.Pack.Accounts[i].Service = accounts[a.Account][0], accounts[a.Account][1]
+			}
+		}
+	}
+	return out, nil
 }
 
 // keptPick picks the release a token of the title's candidate list names

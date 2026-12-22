@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/keep"
 )
 
 // reviewing gives the fixture's Keep service a scripted search and account
@@ -178,5 +179,72 @@ func TestKeptCandidateErrors(t *testing.T) {
 	}
 	if got := f.call("owner", "GET", path, 200); got["pinned"] != true {
 		t.Fatal(got)
+	}
+}
+
+// The season routes: managers only, one search for a POST and none for a GET,
+// the account's own name on a pack, and nothing internal in the response.
+func TestKeptSeasonCandidates(t *testing.T) {
+	f := newKeptFixture(t)
+	calls := f.reviewing(func() (core.KeepReview, error) { return core.KeepReview{}, errors.New("the title's own search") })
+	episode := core.EpisodeKey(9, 1, 2)
+	f.call("owner", "PUT", "/"+episode.String(), 200)
+	titled := core.Title{Key: episode, Type: core.TypeEpisode, Season: 1, Episode: 2, Released: time.Now().AddDate(-1, 0, 0)}
+	f.svc.CatalogTitle = func(context.Context, core.RatingKey) (*core.Title, error) { return &titled, nil }
+	f.svc.Season = func(t *core.Title) (int, bool) { return t.Season, t.Season > 0 }
+	f.svc.Episodes = func(context.Context, core.RatingKey) ([]core.RatingKey, error) { return []core.RatingKey{episode}, nil }
+	f.svc.HeldOn = func(context.Context) (map[string][]keep.Place, bool) {
+		return map[string][]keep.Place{keptHash: {{Account: "deb-1", Finished: true}}}, true
+	}
+	searched := 0
+	f.svc.ReviewSeason = func(_ context.Context, episodes []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error) {
+		searched++
+		pack := candidateRelease("rel-pack", "Harbour.S01.1080p", keptHash)
+		pack.Info = core.ReleaseInfo{Seasons: []int{1}, FullSeason: true}
+		return []core.KeepSeasonReview{{KeepReview: core.KeepReview{Eligible: []core.Release{pack}}}}, nil
+	}
+	path := "/" + episode.String() + "/season-candidates"
+	for _, method := range []string{"GET", "POST"} {
+		f.call("", method, path, 401)
+		f.call(f.viewer, method, path, 401)
+		f.call(f.read, method, path, 403)
+		f.call("owner", method, path+"?x=1", 400)
+		if got := f.call("owner", method, "/"+core.SeasonKey(9, 1).String()+"/season-candidates", 400); keptCode(got) != "kind_not_supported" {
+			t.Fatal(got)
+		}
+		f.call("owner", method, "/"+core.EpisodeKey(9, 1, 7).String()+"/season-candidates", 404)
+	}
+	if got := f.call(f.manage, "GET", path, 200); got["state"] != "none" || searched != 0 {
+		t.Fatalf("before a search %v", got)
+	}
+	got := f.call(f.manage, "POST", path, 200)
+	if got["state"] != "ready" || got["season"] != 1.0 || got["search"] != "done" || got["nextSearchAt"] == nil || searched != 1 {
+		t.Fatalf("press %v, %d searches", got, searched)
+	}
+	pack := got["eligible"].([]any)[0].(map[string]any)["pack"].(map[string]any)
+	if pack["contents"] != "unknown" || len(pack["keptEpisodes"].([]any)) != 0 || len(pack["accounts"].([]any)) != 1 {
+		t.Fatalf("pack %v", pack)
+	}
+	if a := pack["accounts"].([]any)[0].(map[string]any); a["account"] != "deb-1" || a["name"] != "Home" || a["service"] != "Real-Debrid" || a["finished"] != true {
+		t.Fatalf("account %v", a)
+	}
+	f.call(f.manage, "POST", path, 200)
+	raw := string(serveRaw(t, f, "GET", path))
+	for _, secret := range []string{"idx-secret", "rel-", keptHash, "magnet"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("response carries %q: %s", secret, raw)
+		}
+	}
+	if searched != 1 || calls.Load() != 0 {
+		t.Fatalf("%d season searches, %d others", searched, calls.Load())
+	}
+	titled.Season = 0
+	if got := f.call("owner", "POST", path, 409); keptCode(got) != "season_not_supported" {
+		t.Fatal(got)
+	}
+	spec := f.callAt("owner", "GET", "/ether/api/openapi.json", 200)
+	ops, _ := spec["paths"].(map[string]any)["/ether/api/kept/{key}/season-candidates"].(map[string]any)
+	if ops["get"] == nil || ops["post"] == nil {
+		t.Fatalf("reference misses the season routes: %v", ops)
 	}
 }
