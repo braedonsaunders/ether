@@ -2,15 +2,18 @@ package catalog
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"slices"
 	"strconv"
 	"testing"
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/admins"
+	"github.com/braedonsaunders/ether/internal/config"
 	"github.com/braedonsaunders/ether/internal/core"
 	"github.com/braedonsaunders/ether/internal/keep"
 	"github.com/braedonsaunders/ether/internal/store"
@@ -476,6 +479,9 @@ func TestStoredEpisodeListFollowsTheOrder(t *testing.T) {
 	if err != nil || len(l.Episodes) != 2 || l.Episodes[0].Key != matched || !l.Episodes[1].Key.Allocated() {
 		t.Fatalf("%+v %v", l, err)
 	}
+	if a, b := l.Episodes[0].IDs, l.Episodes[1].IDs; a.TMDB != 7001 || b.TVDB == 0 {
+		t.Fatalf("ids %+v, %+v", a, b)
+	}
 	if !slices.Equal(l.Seasons, []core.ListedSeason{{}, {Season: 1, Count: 2, Whole: true}}) {
 		t.Fatalf("seasons %+v", l.Seasons)
 	}
@@ -486,6 +492,95 @@ func TestStoredEpisodeListFollowsTheOrder(t *testing.T) {
 	got, err := keep.Service{Store: st, Episodes: c.StoredEpisodeList}.Preview(ctx, keep.Principal{Owner: true}, show, keep.Policy{All: true}, nil, 1, 50)
 	if err != nil || got.Kept != 1 || got.Episodes[1].Kept == nil || got.Episodes[0].Kept != nil {
 		t.Fatalf("%+v %v", got, err)
+	}
+	// A pass keeps both for the show, by the keys and the numbers of its order.
+	kept, err := st.Add(ctx, keep.Keep{TitleKey: show, Scope: keep.ScopeShow, Monitor: []byte(`{"seasons":[1],"future":false}`)}, keep.Reason{Reason: "owner", Source: "1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if used, done, err := st.ReconcileShow(ctx, kept.ID, c.StoredEpisodeList, 20); err != nil || !done || used != 2 {
+		t.Fatalf("%d pages, done %t, %v", used, done, err)
+	}
+	for i, e := range l.Episodes {
+		k, err := st.Find(ctx, e.Key, keep.ScopeTitle, keep.AutoSlot)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if reasons, err := st.Reasons(ctx, k.ID); err != nil || keep.ShowOf(reasons) != kept.ID || keep.Listed(reasons) != (i == 1) {
+			t.Fatalf("episode %d: %+v %v", i, reasons, err)
+		}
+	}
+}
+
+// between has another connection change the catalogue after the first read.
+type between struct {
+	identityQueryDB
+	change func()
+}
+
+func (b *between) after() {
+	if b.change != nil {
+		b.change()
+		b.change = nil
+	}
+}
+
+func (b *between) QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row {
+	defer b.after()
+	return b.identityQueryDB.QueryRowContext(ctx, query, args...)
+}
+
+// A season that is written while the list is read is as it was before: its old
+// count beside its new episodes would look whole.
+func TestStoredEpisodeListIsOneSnapshot(t *testing.T) {
+	var db *sql.DB
+	var err error
+	if os.Getenv(store.TestPostgresEnv) != "" {
+		db = store.OpenTest(t)
+	} else if db, err = store.Open(t.Context(), t.TempDir()); err != nil { // several connections
+		t.Fatal(err)
+	}
+	c, err := New(db, nil, config.Catalog{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close(); db.Close() })
+	f := &listFixture{Catalog: c, t: t, orders: map[core.RatingKey]core.EpisodeOrder{}}
+	show := f.show(1, tmdbAired, 1)
+	f.canonical(1, storedSeason{1, 3, 2, true}) // the third is still to come
+	title, err := c.bareStoredTitle(t.Context(), show)
+	if err != nil {
+		t.Fatal(err)
+	}
+	read := func(db identityQueryDB, change func()) core.EpisodeList {
+		t.Helper()
+		l, err := c.readEpisodeList(t.Context(), &between{db, change}, title, core.EpisodeList{Show: show, Order: tmdbAired})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return l
+	}
+	grow := func(episodes int) func() {
+		return func() { f.canonical(1, storedSeason{1, episodes, episodes, true}) }
+	}
+	tx, err := c.beginEpisodeList(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if l := read(tx, grow(4)); len(l.Episodes) != 2 || !slices.Equal(l.Seasons, []core.ListedSeason{{Season: 1, Count: 3}}) {
+		t.Fatalf("%d episodes, %+v", len(l.Episodes), l.Seasons)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if l := f.list(show); len(l.Episodes) != 4 || !slices.Equal(l.Seasons, []core.ListedSeason{{Season: 1, Count: 4, Whole: true}}) {
+		t.Fatalf("afterwards %d episodes, %+v", len(l.Episodes), l.Seasons)
+	}
+	// Read one by one they do mix, or this test would show nothing.
+	f.exec(`UPDATE catalog_titles SET child_count=5 WHERE key=?`, core.SeasonKey(1, 1))
+	if l := read(c.db, grow(6)); len(l.Episodes) != 6 {
+		t.Fatalf("without a snapshot %d episodes, %+v", len(l.Episodes), l.Seasons)
 	}
 }
 

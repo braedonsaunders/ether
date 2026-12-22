@@ -30,6 +30,7 @@ type ListedSeason struct {
 // ListedEpisode is a stored episode. Absolute is 0 if its order has none.
 type ListedEpisode struct {
 	Key                       RatingKey
+	IDs                       IDs // its providers' own
 	Season, Episode, Absolute int
 	Title                     string    // as this order names it
 	AirDate                   time.Time // zero: no date is known

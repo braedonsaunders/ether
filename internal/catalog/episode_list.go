@@ -11,12 +11,15 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/store"
 )
 
 // StoredEpisodeList reads what is stored of a show's episodes, in the order
 // the household sees the show in, with specials and episodes still to air. It
 // asks no metadata provider, starts no refresh, and takes the same number of
-// queries for a show of any length.
+// queries for a show of any length. What the provider counts and the episodes
+// are read in one snapshot: a season that is written meanwhile is seen as it
+// was before or as it is after, never half of each.
 func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (core.EpisodeList, error) {
 	if show.Kind() != core.KindShow {
 		return core.EpisodeList{}, core.ErrNotFound
@@ -35,7 +38,27 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 	}
 	out := core.EpisodeList{Show: t.Key, Title: t.Title, Year: t.Year, Order: effective.Order,
 		Ended: strings.EqualFold(t.Status, "Ended") || strings.EqualFold(t.Status, "Canceled")}
-	counts, listed, err := c.seasonCounts(ctx, t, out.Order)
+	tx, err := c.beginEpisodeList(ctx)
+	if err != nil {
+		return core.EpisodeList{}, err
+	}
+	defer tx.Rollback()
+	return c.readEpisodeList(ctx, tx, t, out)
+}
+
+// beginEpisodeList starts a transaction whose reads all see one state.
+func (c *Catalog) beginEpisodeList(ctx context.Context) (*sql.Tx, error) {
+	opts := &sql.TxOptions{ReadOnly: true}
+	if store.DialectOf(c.db) == store.Postgres {
+		opts.Isolation = sql.LevelRepeatableRead
+	}
+	return c.db.BeginTx(ctx, opts)
+}
+
+// readEpisodeList adds the seasons and the episodes to a list, read from db
+// alone.
+func (c *Catalog) readEpisodeList(ctx context.Context, db identityQueryDB, t *core.Title, out core.EpisodeList) (core.EpisodeList, error) {
+	counts, listed, err := c.seasonCounts(ctx, db, t, out.Order)
 	if err != nil {
 		return core.EpisodeList{}, err
 	}
@@ -45,7 +68,7 @@ func (c *Catalog) StoredEpisodeList(ctx context.Context, show core.RatingKey) (c
 		return out, nil
 	}
 	out.Listed = listed
-	if err := c.listEpisodes(ctx, t, &out); err != nil {
+	if err := c.listEpisodes(ctx, db, t, &out); err != nil {
 		return core.EpisodeList{}, err
 	}
 	stored := map[int]int{}
@@ -77,13 +100,13 @@ func (n seasonCount) whole(stored int) bool {
 
 // seasonCounts is what is known of the seasons of a show in an order, and
 // whether they are all it has; nil for an order that was never loaded.
-func (c *Catalog) seasonCounts(ctx context.Context, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
+func (c *Catalog) seasonCounts(ctx context.Context, db identityQueryDB, show *core.Title, order core.EpisodeOrder) (counts map[int]seasonCount, listed bool, err error) {
 	counts = map[int]seasonCount{}
 	if !providerLayout(show, order) {
-		listed, err = c.canonicalSeasonCounts(ctx, show.Key, counts)
+		listed, err = c.canonicalSeasonCounts(ctx, db, show.Key, counts)
 		return counts, listed, err
 	}
-	seasons, loaded, err := c.orderManifest(ctx, show.Key, order)
+	seasons, loaded, err := readOrderManifest(ctx, db, show.Key, order)
 	if err != nil || loaded == 0 {
 		return nil, false, err
 	}
@@ -101,13 +124,13 @@ func (c *Catalog) seasonCounts(ctx context.Context, show *core.Title, order core
 // whether they are all that the show's details count: seasons numbered by year
 // are counted and never stored. A header that only a TVDB order left behind is
 // none of them.
-func (c *Catalog) canonicalSeasonCounts(ctx context.Context, show core.RatingKey, counts map[int]seasonCount) (listed bool, err error) {
+func (c *Catalog) canonicalSeasonCounts(ctx context.Context, db identityQueryDB, show core.RatingKey, counts map[int]seasonCount) (listed bool, err error) {
 	var counted, regular int
-	err = c.db.QueryRowContext(ctx, `SELECT CASE WHEN detail=1 THEN child_count ELSE 0 END FROM catalog_titles WHERE key=?`, show).Scan(&counted)
+	err = db.QueryRowContext(ctx, `SELECT CASE WHEN detail=1 THEN child_count ELSE 0 END FROM catalog_titles WHERE key=?`, show).Scan(&counted)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, err
 	}
-	rows, err := c.db.QueryContext(ctx, `SELECT season,child_count,detail FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
+	rows, err := db.QueryContext(ctx, `SELECT season,child_count,detail FROM catalog_titles`+c.indexedBy("catalog_titles_show_seasons")+`
  WHERE show_key=? AND type='season' AND key<3900000000000000 AND NOT (tmdb_id=0 AND tvdb>0)`, show)
 	if err != nil {
 		return false, err
@@ -149,7 +172,7 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
 	return scope + `SELECT e.key,e.season,e.episode,COALESCE(own.absolute,0),
  CASE WHEN own.title<>'' AND named.key IS NULL THEN own.title ELSE t.title END,
  CASE WHEN ` + provider + `<>'manual' AND COALESCE(p.air_ts,0)=0 AND r.earliest_ts=t.released_ts THEN NULL ELSE ` + date + ` END,
- CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type
+ CASE WHEN e.uses_layout=1 THEN e.air_date ELSE '' END,COALESCE(d.value,''),r.earliest_ts,t.manual_type,t.tmdb_id,t.tvdb,t.imdb
  ` + scopedEpisodeTitles + episodeDateLockJoin + `
  LEFT JOIN catalog_title_overrides named ON named.key=t.key AND named.field='title'
  LEFT JOIN catalog_episode_provider_air p ON p.key=t.key AND e.uses_layout=0
@@ -159,9 +182,9 @@ func (c *Catalog) episodeListQuery(show *core.Title, order core.EpisodeOrder) (s
  WHERE t.key=e.key AND t.adult=0` + member + ` ORDER BY e.season,e.episode,e.key`, slices.Concat(args, []any{order.Source, order.Kind}, last)
 }
 
-func (c *Catalog) listEpisodes(ctx context.Context, show *core.Title, out *core.EpisodeList) error {
+func (c *Catalog) listEpisodes(ctx context.Context, db identityQueryDB, show *core.Title, out *core.EpisodeList) error {
 	query, args := c.episodeListQuery(show, out.Order)
-	rows, err := c.db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -170,7 +193,7 @@ func (c *Catalog) listEpisodes(ctx context.Context, show *core.Title, out *core.
 		var e core.ListedEpisode
 		var stamp, playable sql.NullInt64
 		var plain, lock, manual string
-		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual); err != nil {
+		if err := rows.Scan(&e.Key, &e.Season, &e.Episode, &e.Absolute, &e.Title, &stamp, &plain, &lock, &playable, &manual, &e.IDs.TMDB, &e.IDs.TVDB, &e.IDs.IMDB); err != nil {
 			return err
 		}
 		switch {
