@@ -13,6 +13,7 @@ import (
 
 	"modernc.org/sqlite"
 
+	"github.com/braedonsaunders/ether/internal/datafs"
 	"github.com/braedonsaunders/ether/internal/livestat"
 )
 
@@ -232,12 +233,27 @@ func finishFencedSnapshot(ctx context.Context, gate *writeGate, db *sql.DB, mark
 	_ = os.Remove(tmp)
 	// A volume without room for a second copy gives up the snapshot of an
 	// earlier upgrade first, as a copy made before listening always has.
-	if st, statErr := livestat.Stat(f.path); statErr == nil && snapshotVolumeShort(tmp, st.Size()) {
-		_ = os.Remove(dst)
-		_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+	st, err := livestat.Stat(f.path)
+	if err == nil {
+		var budget int64
+		if db != nil {
+			budget = gate.walBudget.Load()
+		}
+		wal := gate.walPath()
+		if wal == "" {
+			wal = walFileOf(f.path)
+		}
+		var short bool
+		short, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+		if short {
+			_ = os.Remove(dst)
+			_ = os.RemoveAll(dst + PreMigrateFilesSuffix)
+			_, err = fencedSnapshotSpace(tmp, wal, st.Size(), budget, datafs.Usage)
+		}
 	}
-	var err error
-	RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+	if err == nil {
+		RunUpgradeIO(func() { err = f.copy(ctx, tmp) })
+	}
 	published := false
 	if err == nil {
 		published, err = publishPreMigrate(dst, nil, true, marker)

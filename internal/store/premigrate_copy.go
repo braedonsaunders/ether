@@ -123,6 +123,47 @@ func snapshotVolumeShort(path string, size int64) bool {
 	return err == nil && free < size+snapshotFreeReserve
 }
 
+// fencedSnapshotSpace checks the copy and the WAL on their actual volumes.
+// Free bytes already exclude the WAL on disk. Its remaining budget is
+// headroom for background work, while client writes can still exceed it.
+// The boolean identifies a shortfall on the snapshot volume, where removing
+// the previous snapshot may help.
+func fencedSnapshotSpace(dst, wal string, size, budget int64, usage func(string) (int64, int64, error)) (bool, error) {
+	dir := filepath.Dir(dst)
+	var reserve int64
+	if budget > 0 {
+		written, err := measureWAL(wal)
+		if err != nil {
+			return false, fmt.Errorf("measure upgrade WAL space: %w", err)
+		}
+		reserve = max(0, budget-written)
+	}
+	if walDir := filepath.Dir(wal); reserve > 0 && walDir != dir {
+		same, err := datafs.SameVolumeChecked(dir, walDir)
+		if err != nil {
+			return false, fmt.Errorf("compare upgrade snapshot and WAL volumes: %w", err)
+		}
+		if !same {
+			_, free, err := usage(walDir)
+			if err != nil {
+				return false, fmt.Errorf("measure free space on the upgrade WAL volume: %w", err)
+			}
+			if free < reserve {
+				return false, fmt.Errorf("insufficient space for the upgrade WAL (%d bytes free, %d bytes of headroom needed)", free, reserve)
+			}
+			reserve = 0
+		}
+	}
+	_, free, err := usage(dir)
+	if err != nil {
+		return false, fmt.Errorf("measure free space on the upgrade snapshot volume: %w", err)
+	}
+	if free < size || free-size < reserve {
+		return true, fmt.Errorf("insufficient space for the upgrade snapshot (%d bytes free, %d bytes for the copy and %d bytes of WAL headroom needed)", free, size, reserve)
+	}
+	return false, nil
+}
+
 type snapshotReader struct {
 	ctx context.Context
 	src *os.File
