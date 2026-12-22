@@ -42,9 +42,10 @@ func Found(j Job) bool { return j.Status == JobParked && j.Outcome == JobWaiting
 const HiddenName = "Release name hidden"
 
 // unsafeName fails closed on what could carry a link, a credential or a
-// hash: "//", "@", a query ("?" or "&" before an "="), a magnet or torrent
-// URN, a 40-hex run or a whole upper-case base32 run.
-var unsafeName = regexp.MustCompile(`//|@|[?&].*=|(?i:magnet:|urn:btih:|[0-9a-f]{40})|\b[A-Z2-7]{32}\b`)
+// hash: "//", "@", a query ("?" or "&" before an "="), a value given to a
+// credential's word (key, token or apikey, standing by itself), a magnet or
+// torrent URN, a 40-hex run or a whole upper-case base32 run.
+var unsafeName = regexp.MustCompile(`//|@|[?&].*=|(?i:(?:^|[^\pL\pN])(?:key|pass|token|secret|auth|sig|sid|cookie|apikey|passkey|authkey|rsskey|torrentpass|accesstoken|password|passwd)=|magnet:|urn:btih:|[0-9a-f]{40})|\b[A-Z2-7]{32}\b`)
 
 // SafeName is an upstream release name as an owner response may carry it:
 // a name unsafeName matches, with a control character or of more than 512
