@@ -1185,6 +1185,15 @@ func (s *Server) handleLiveSession(w http.ResponseWriter, r *http.Request) {
 	s.write(w, r, &model.MediaContainer{Size: 1, Identifier: frontend.LiveTVProvider, Metadata: []model.Metadata{s.liveSessionMetadata(r, info)}})
 }
 
+// livePlaybackQuality reads the request's output ceilings independently of
+// decoder limits and device defaults already used on tune.
+func livePlaybackQuality(q url.Values) frontend.LiveTVPlaybackQuality {
+	var requested frontend.ClientCaps
+	applyDecisionQuery(&requested, q)
+	width, _, _ := parseResolutionDimensions(strings.TrimSpace(q.Get("videoResolution")))
+	return frontend.LiveTVPlaybackQuality{MaxWidth: width, MaxHeight: requested.MaxHeight, MaxBitrateKbps: requested.MaxBitrateKbps}
+}
+
 // handleLiveTVPlayback hooks the universal decision/start endpoints before the
 // catalogue parser. Plex passes the tune response's /livetv/sessions key here.
 func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bool {
@@ -1194,7 +1203,8 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	if s.refuseCapability(w, r) {
 		return true
 	}
-	path := r.URL.Query().Get("path")
+	q := r.URL.Query()
+	path := q.Get("path")
 	if !strings.HasPrefix(path, "/livetv/sessions/") {
 		return false
 	}
@@ -1212,7 +1222,15 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 		writeHTTPError(w, 404)
 		return true
 	}
-	info, err := s.svc().liveTV.Session(r.Context(), id, FromContext(r.Context()).User)
+	live := s.svc().liveTV
+	quality := livePlaybackQuality(q)
+	var info frontend.LiveTVSessionInfo
+	var err error
+	if negotiate, ok := live.(frontend.LiveTVQualityNegotiator); ok && r.Method == http.MethodGet && quality != (frontend.LiveTVPlaybackQuality{}) {
+		info, err = negotiate.SessionWithQuality(r.Context(), id, pr.User, quality)
+	} else {
+		info, err = live.Session(r.Context(), id, pr.User)
+	}
 	if err != nil {
 		s.writeErr(w, r, err)
 		return true
@@ -1224,14 +1242,14 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	}
 	if strings.HasSuffix(r.URL.Path, "/start.mpd") {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeDASH(w, r, id, pr.User); err != nil {
+		if err := live.ServeDASH(w, r, id, pr.User); err != nil {
 			s.writeLiveDASHError(w, r, info, err)
 		}
 		return true
 	}
-	if strings.HasSuffix(r.URL.Path, "/start") && r.URL.Query().Get("protocol") == frontend.ProtocolHTTP {
+	if strings.HasSuffix(r.URL.Path, "/start") && q.Get("protocol") == frontend.ProtocolHTTP {
 		s.noteLiveSessionAlias(r, id, pr)
-		if err := s.svc().liveTV.ServeHTTP(w, r, id, pr.User); err != nil {
+		if err := live.ServeHTTP(w, r, id, pr.User); err != nil {
 			s.writeErr(w, r, err)
 		}
 		return true
@@ -1239,7 +1257,7 @@ func (s *Server) handleLiveTVPlayback(w http.ResponseWriter, r *http.Request) bo
 	// Native players can retry this endpoint without following a redirect.
 	// The Live TV playlist already uses rooted, authenticated child URLs.
 	s.noteLiveManifestServed(r, id, pr)
-	s.svc().liveTV.ServePlaylist(w, r, id, pr.User)
+	live.ServePlaylist(w, r, id, pr.User)
 	return true
 }
 
