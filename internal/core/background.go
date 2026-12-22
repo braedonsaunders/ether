@@ -313,6 +313,12 @@ func WithOnlyIndexer(ctx context.Context, id string) context.Context {
 	return context.WithValue(ctx, onlyIndexerKey{}, id)
 }
 
+// OnlyOneIndexer reports whether ctx's search is WithOnlyIndexer's.
+func OnlyOneIndexer(ctx context.Context) bool {
+	_, ok := ctx.Value(onlyIndexerKey{}).(string)
+	return ok
+}
+
 // IndexerSkipped reports whether ctx's search leaves out the indexer id.
 func IndexerSkipped(ctx context.Context, id string) bool {
 	if only, ok := ctx.Value(onlyIndexerKey{}).(string); ok && id != only {

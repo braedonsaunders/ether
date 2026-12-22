@@ -11,7 +11,9 @@ import (
 	"time"
 
 	"github.com/braedonsaunders/ether/internal/core"
+	"github.com/braedonsaunders/ether/internal/releaseparse"
 	"github.com/braedonsaunders/ether/internal/store"
+	"github.com/braedonsaunders/ether/internal/vault"
 )
 
 // seasonIndex answers each request by its season and episode and keeps what
@@ -365,20 +367,95 @@ func TestSeasonPickAsksItsSource(t *testing.T) {
 }
 
 // Play reads which episode numbers a search has seen. A season search for
-// Keep leaves that alone.
+// Keep leaves that alone, whether a source or the library has the release, and
+// so does the search for a release picked before.
 func TestSeasonSearchLeavesPlaysNumbers(t *testing.T) {
-	s, _ := seasonService(t, lanternRow("single1", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000), lanternRow("single2", "Paper.Lanterns.S02E02.1080p.WEB-DL.H264-GRP", 2000))
-	e := lanternEpisode(2, 1)
-	if _, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: e, Profile: "1080p"}}); err != nil {
-		t.Fatal(err)
+	single := func(n int) core.Release {
+		return lanternRow(fmt.Sprint("single", n), fmt.Sprintf("Paper.Lanterns.S02E%02d.1080p.WEB-DL.H264-GRP", n), 2000)
 	}
-	if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); err != nil {
-		t.Fatal(err)
+	for _, from := range []string{"source", "library"} {
+		var rows []core.Release
+		lib := &replayVault{}
+		for n := 1; n <= 2; n++ {
+			r := single(n)
+			if from == "source" {
+				rows = append(rows, r)
+			} else {
+				lib.entries = append(lib.entries, vault.Entry{Key: vault.TorrentKey(r.InfoHash), Kind: vault.KindTorrent, Name: r.Name, Size: r.Size, Health: vault.HealthOK})
+			}
+		}
+		s, _ := seasonService(t, rows...)
+		if from == "library" {
+			s.vault = lib
+		}
+		var episodes []core.KeepSeasonEpisode
+		for n := 1; n <= 2; n++ {
+			episodes = append(episodes, core.KeepSeasonEpisode{Title: lanternEpisode(2, n), Profile: "1080p"})
+		}
+		got, err := s.ReviewSeasonForKeep(t.Context(), episodes)
+		if err != nil || len(got[0].Eligible) != 1 || len(got[1].Eligible) != 1 {
+			t.Fatal(from, got, err)
+		}
+		for _, e := range episodes {
+			if again, err := s.SearchSeasonForKeep(t.Context(), e.Title, "1080p", "idx"); err != nil || len(again) != 1 {
+				t.Fatal(from, again, err)
+			}
+		}
+		if len(s.seasonReleaseNumbers) != 0 {
+			t.Errorf("%s: stored %+v", from, s.seasonReleaseNumbers)
+		}
+		if _, err := s.SearchForKeep(t.Context(), episodes[0].Title, "1080p"); err != nil || len(s.seasonReleaseNumbers) != 1 {
+			t.Errorf("%s: the episode's own search stored %+v, %v", from, s.seasonReleaseNumbers, err)
+		}
 	}
-	if len(s.seasonReleaseNumbers) != 0 {
-		t.Errorf("stored %+v", s.seasonReleaseNumbers)
+}
+
+// Sources that refuse Keep for good leave a search of all of them complete.
+// For a picked release its own source is the only one asked, so its refusal is
+// no answer. A ranking that goes without something is no refusal.
+func TestSeasonPickRefusedBySource(t *testing.T) {
+	dated := lanternEpisode(2, 1)
+	dated.Genres = []string{"Talk Show"}
+	for _, kind := range []string{core.KeepCoverageSignedOut, core.KeepCoverageTunnel, core.KeepCoverageSourceLimit} {
+		s, idx := seasonService(t)
+		idx.answer = func(ctx context.Context, _ core.SearchRequest) ([]core.Release, error) {
+			core.NoteKeepPolicy(ctx, kind)
+			return nil, errors.New("refused")
+		}
+		for name, e := range map[string]*core.Title{"season": lanternEpisode(2, 1), "dated": dated} {
+			if _, err := s.SearchSeasonForKeep(t.Context(), e, "1080p", "idx"); !errors.Is(err, core.ErrSourceUnavailable) {
+				t.Errorf("%s, %s: %v", kind, name, err)
+			}
+		}
+		got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+		if err != nil || got[0].Err != nil {
+			t.Errorf("%s: a press %v, %+v", kind, err, got)
+		}
+		if _, err := s.SearchForKeep(t.Context(), lanternEpisode(2, 1), "1080p"); err != nil {
+			t.Errorf("%s: an episode's own search %v", kind, err)
+		}
 	}
-	if _, err := s.SearchForKeep(t.Context(), e, "1080p"); err != nil || len(s.seasonReleaseNumbers) != 1 {
-		t.Errorf("the episode's own search stored %+v, %v", s.seasonReleaseNumbers, err)
+}
+
+// What an add-on says of the size is that of the file it names: a pack's is
+// unknown, a single's is its own.
+func TestSeasonAddonSizes(t *testing.T) {
+	pack := lanternRow("pack", "Paper.Lanterns.S02.1080p.WEB-DL.H264-GRP", 3000)
+	part := lanternRow("part", "Paper.Lanterns.S02E01-E03.1080p.WEB-DL.H264-GRP", 3000)
+	single := lanternRow("single1", "Paper.Lanterns.S02E01.1080p.WEB-DL.H264-GRP", 2000)
+	whole := lanternRow("whole", "Paper.Lanterns.S02.1080p.BluRay.H264-GRP", 30000)
+	for _, r := range []*core.Release{&pack, &part, &single} {
+		r.FileName, r.Info = "Pilot.mkv", releaseparse.Parse(r.Name)
+	}
+	s, _ := seasonService(t, pack, part, single, whole)
+	got, err := s.ReviewSeasonForKeep(t.Context(), []core.KeepSeasonEpisode{{Title: lanternEpisode(2, 1), Profile: "1080p"}})
+	if err != nil || len(got[0].Eligible) != 4 {
+		t.Fatal(got, err)
+	}
+	want := map[string]int64{pack.Name: 0, part.Name: 0, single.Name: single.Size, whole.Name: whole.Size}
+	for _, r := range got[0].Eligible {
+		if r.Size != want[r.Name] {
+			t.Errorf("%s has %d bytes, want %d", r.Name, r.Size, want[r.Name])
+		}
 	}
 }

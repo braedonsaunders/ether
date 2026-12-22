@@ -56,7 +56,7 @@ func (s *Service) ReviewSeasonForKeep(ctx context.Context, episodes []core.KeepS
 // SearchSeasonForKeep is SearchForKeep with a season search of one source: how
 // a release picked from a season's list is found again. The pick is of that
 // source's release, so no other could answer it. One that is switched off or
-// gone answers with nothing. A season that can no longer be asked for, as when
+// gone answers with nothing; one that refuses Keep has not answered. A season that can no longer be asked for, as when
 // the show turned out to go by date, is searched by episode.
 func (s *Service) SearchSeasonForKeep(ctx context.Context, t *core.Title, profile, source string) (rows []core.Release, err error) {
 	ctx = core.WithOnlyIndexer(ctx, source)
@@ -109,10 +109,14 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 		incomplete = s.keepVerdict(coverage, gather, incomplete)
 		// The question was for no episode, so nothing a source says of one is
 		// its answer, as when an add-on is asked for the season's first. The
-		// rows are copied: other searches can have the same.
+		// rows are copied: other searches can have the same. A size beside the
+		// name of a file is that file's, so the pack's is not known.
 		rows = slices.Clone(expandReleaseFallbacks(rows))
 		for i, r := range rows {
 			rows[i] = askedAsPack(r)
+			if r.FileName != "" && (r.Info.FullSeason || len(r.Info.Episodes) > 1) {
+				rows[i].Size = 0
+			}
 		}
 	}
 	use(ctx, func(ctx context.Context, e *core.Title, profile string, review *core.KeepReview) ([]core.Release, error) {
@@ -122,7 +126,7 @@ func (s *Service) seasonForKeep(ctx context.Context, t *core.Title, use func(con
 		// The episode's own record: what is not known of one episode says
 		// nothing about the next.
 		ctx, own := core.WithSearchCoverage(ctx)
-		return s.rankForKeep(ctx, e, profile, review, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+		return s.rankForKeep(ctx, e, profile, review, normalizedRows, func(_ context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 			ask()
 			return normalizedRows(search, rows), func() error {
 				return errors.Join(incomplete, s.keepVerdict(own, gather, nil))

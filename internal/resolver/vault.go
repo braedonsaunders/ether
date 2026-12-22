@@ -63,14 +63,16 @@ func skipLibrarySearch(ctx context.Context, req core.ResolveRequest) bool {
 		(!copyRetry && len(req.Exclude)+len(req.ExcludeReleases)+len(req.SetAsideSlow) > 0)
 }
 
-func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
+// libraryReleases are the library's releases for search as it holds them, and
+// the profile each was chosen under.
+func (s *Service) libraryReleases(ctx context.Context, req core.ResolveRequest, search core.SearchRequest) ([]core.Release, map[vault.Key]string) {
 	if s.vault == nil || skipLibrarySearch(ctx, req) {
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	entries, err := s.vault.Search(ctx, search)
 	if err != nil {
 		core.NoteSearchIncomplete(ctx)
-		return nil, nil, false, nil
+		return nil, nil
 	}
 	var releases []core.Release
 	fingerprints := map[vault.Key]string{}
@@ -87,6 +89,14 @@ func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest
 		fingerprints[e.Key] = e.ProfileFP
 	}
 	core.NotePrivate(ctx, releases) // the library's private copies count after a restart
+	return releases, fingerprints
+}
+
+func (s *Service) libraryCandidates(ctx context.Context, req core.ResolveRequest, search core.SearchRequest, p core.QualityProfile, fp string, tr *Trace, bypass bool) ([]core.Release, *core.Resolution, bool, error) {
+	releases, fingerprints := s.libraryReleases(ctx, req, search)
+	if len(releases) == 0 {
+		return nil, nil, false, nil
+	}
 	releases = s.normalizeSearchResults(search, releases)
 	if bypass || core.IndexerPurpose(ctx) == core.IndexerPurposeConsole || len(releases) == 0 {
 		return releases, nil, false, nil

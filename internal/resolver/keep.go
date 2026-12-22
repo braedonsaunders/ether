@@ -47,7 +47,7 @@ func (s *Service) searchForKeep(ctx context.Context, t *core.Title, profile stri
 	ctx, coverage := core.WithSearchCoverage(ctx)
 	ctx, gather, _ := core.WithSearchGather(ctx)
 	ctx, _ = core.WithPrivateHashes(ctx)
-	return s.rankForKeep(ctx, t, profile, review, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
+	return s.rankForKeep(ctx, t, profile, review, s.normalizeSearchResults, func(ctx context.Context, search core.SearchRequest) ([]core.Release, func() error) {
 		var rows []core.Release
 		var incomplete error
 		if s.indexer != nil {
@@ -71,12 +71,17 @@ func keepLane(ctx context.Context) context.Context {
 }
 
 // askForKeep sends search to the indexers and returns their rows as they came.
+// A source that refuses Keep for good is no gap in a search of all of them, but
+// when it is the only one asked nobody has answered.
 func (s *Service) askForKeep(ctx context.Context, search core.SearchRequest) ([]core.Release, error) {
 	if !s.keepUsenet {
 		ctx = core.WithTorrentOnlySearch(ctx)
 	}
 	rows, err := s.indexer.Search(ctx, search)
 	core.NotePrivate(ctx, rows)
+	if core.OnlyOneIndexer(ctx) && core.SearchCoverageFrom(ctx).KeepPolicyOnly() {
+		core.NoteSearchIncomplete(ctx)
+	}
 	return s.stripNativeLocalFiles(rows), err
 }
 
@@ -104,10 +109,11 @@ func (s *Service) keepVerdict(coverage *core.SearchCoverage, gather *core.Search
 // rankForKeep ranks for t, by the stored profile, what ask gives for its
 // request together with what the library has, and returns the rows Keep would
 // take, best first. ctx carries keepLane's marks and a coverage record of t's
-// own. ask returns rows as normalizeSearchResults gives them and, for after
-// the library was read, the sources' verdict. It is not called while a strict
-// pin chooses t's release or while t's numbering is not known.
-func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
+// own. normalize prepares the library's rows, normalizeSearchResults or
+// normalizedRows. ask returns rows prepared the same way and, for after the
+// library was read, the sources' verdict. It is not called while a strict pin
+// chooses t's release or while t's numbering is not known.
+func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string, review *core.KeepReview, normalize func(core.SearchRequest, []core.Release) []core.Release, ask func(context.Context, core.SearchRequest) ([]core.Release, func() error)) ([]core.Release, error) {
 	p, ok := core.FindProfile(s.qualityCfg().Profiles, profile)
 	if !ok {
 		return nil, ErrUnknownProfile
@@ -139,11 +145,8 @@ func (s *Service) rankForKeep(ctx context.Context, t *core.Title, profile string
 		if review != nil {
 			indexerRows = s.countIndexerRows(rows)
 		}
-		library, _, _, err := s.libraryCandidates(ctx, req, search, p, "", nil, true)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range library {
+		library, _ := s.libraryReleases(ctx, req, search)
+		for _, r := range normalize(search, library) {
 			rows = withRelease(rows, r)
 		}
 	}
