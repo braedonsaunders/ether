@@ -342,6 +342,8 @@
 {"name":"keep_routes_account","table":"keep_routes","def":"ON keep_routes USING btree (account_fp, provider_id, hold_id, item_id) WHERE (next_due IS NOT NULL)"},
 {"name":"keep_routes_by_item","table":"keep_routes","def":"ON keep_routes USING btree (item_id, hold_id) WHERE (item_id \u003c\u003e ''::text)"},
 {"name":"keep_routes_due","table":"keep_routes","def":"ON keep_routes USING btree (next_due, provider_id, account_fp, hold_id) WHERE (next_due IS NOT NULL)"},
+{"name":"keep_season_candidates_season","table":"keep_season_candidates","def":"ON keep_season_candidates USING btree (show_key, season)"},
+{"name":"keep_season_searches_auto","table":"keep_season_searches","def":"ON keep_season_searches USING btree (auto_started_at) WHERE (auto_started_at \u003e 0)"},
 {"name":"libraries_plugin_kind","table":"libraries","unique":true,"def":"ON libraries USING btree (plugin_id, kind_key) WHERE (source = 'plugin'::text)"},
 {"name":"libraries_local_mixed_member","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members USING btree (key, source_id) WHERE (source_id ~~ 'local:%'::text)"},
 {"name":"local_catalogue_added_asc","table":"libraries_catalogue_members","def":"ON libraries_catalogue_members USING btree (source_id, ((local_added_at IS NULL)), local_added_at, key) WHERE (source_id ~~ 'local:%'::text)"},

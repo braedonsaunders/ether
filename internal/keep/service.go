@@ -47,18 +47,31 @@ type Service struct {
 	Titles func(context.Context, []core.RatingKey) ([]core.Title, error)
 	// Tracks reads the stored probes of files (Media); optional.
 	Tracks func(context.Context, []vault.TrackTarget) (map[vault.TrackTarget]core.MediaInfo, error)
-	// CatalogTitle, Review and Holdings serve a candidate review (candidates.go):
-	// the catalogued title, Keep's own search with what it ruled out, and
-	// one reading of the accounts. Without CatalogTitle or Review a review fails.
+	// CatalogTitle, Review and HeldOn serve a candidate review (candidates.go):
+	// the catalogued title, Keep's own search with what it ruled out, and one
+	// reading of the accounts: which have each listed info hash, and whether one
+	// missing from on is proven to be on no account (debrid.Service.KeepHeldOn).
+	// Without CatalogTitle or Review a review fails.
 	CatalogTitle func(context.Context, core.RatingKey) (*core.Title, error)
 	// StoredTitle is the title as the catalogue has it stored, also one it does
 	// not show: which episode a key is. Without it that is not known.
 	StoredTitle func(context.Context, core.RatingKey) (*core.Title, error)
 	Review      func(context.Context, *core.Title, string) (core.KeepReview, error)
-	Holdings    Holdings
+	HeldOn      func(context.Context) (on map[string][]Place, proven bool)
 	// Compare has the leader compare the show of a kept title with the
 	// catalogue at once, and does not wait for it. Nil: when it next does.
 	Compare func(core.RatingKey)
+	// Season and ReviewSeason serve a season search (seasons.go) besides those:
+	// the season an episode can be searched by, and one search ranked for each
+	// kept episode. EpisodeNumbers has the number of each stored episode in the
+	// order the show is set to, without a request, which its key need not say;
+	// without it the keys count. PackEpisodes reads a stored file list: rows are one torrent
+	// as it was ranked for each of titles; optional. Without Season or
+	// ReviewSeason a season search fails.
+	Season         func(*core.Title) (int, bool)
+	ReviewSeason   func(context.Context, []core.KeepSeasonEpisode) ([]core.KeepSeasonReview, error)
+	EpisodeNumbers func(ctx context.Context, show core.RatingKey) (map[core.RatingKey]core.EpisodeNumber, error)
+	PackEpisodes   func(ctx context.Context, rows []core.Release, titles []*core.Title) (has []bool, known bool, err error)
 	// Work admits a review to the server's lifetime work: shutdown cancels
 	// it and waits for it, and admits none after it begins. Nil runs a
 	// review detached (tests).

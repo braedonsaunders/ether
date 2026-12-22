@@ -100,6 +100,7 @@ type Candidate struct {
 	Held        string          `json:"held"`
 	Current     bool            `json:"current,omitempty"`
 	Reason      core.KeepReason `json:"reason,omitempty"`
+	Pack        *Pack           `json:"pack,omitempty"` // only in a season's list (seasons.go)
 }
 
 // Candidates is a title's stored review.
@@ -130,6 +131,9 @@ type Choice struct {
 	// Private is the search's private flag for the release; a pick keeps
 	// it (keep.Pick.Private).
 	Private bool `json:"private,omitempty"`
+	// Season says that a season's list named the release (Pick.Season). It
+	// follows from where the choice is stored.
+	Season bool `json:"-"`
 }
 
 // storedCandidate adds what Current is computed from.
@@ -309,14 +313,9 @@ func (r *reviews) join(ctx context.Context, name string, fn func() error) error 
 func (s Service) review(work context.Context, k Keep, revision int64, key core.RatingKey) error {
 	ctx, stop := context.WithTimeout(work, reviewDeadline)
 	defer stop()
-	t, err := s.CatalogTitle(ctx, key)
-	if err == nil && (t == nil || t.Key != key) {
-		err = errors.New("not catalogued")
-	}
+	t, err := s.catalogued(ctx, key)
 	if err != nil {
-		// The keep exists: a catalogue miss is a failed search, never a
-		// missing keep, so the cause is kept out of the error chain.
-		return fmt.Errorf("%w: catalogue: %v", ErrSearchFailed, err)
+		return err
 	}
 	now, err := s.Store.DatabaseTime(ctx)
 	if err != nil {
@@ -395,6 +394,20 @@ func (s Service) review(work context.Context, k Keep, revision int64, key core.R
 			k.ID, key, k.Revision, revision, k.Profile, ms(at), string(rawRows), string(rawChoices))
 		return err
 	})
+}
+
+// catalogued is the kept title key. The keep exists: a catalogue miss is a
+// failed search, never a missing keep, so the cause is kept out of the error
+// chain.
+func (s Service) catalogued(ctx context.Context, key core.RatingKey) (*core.Title, error) {
+	t, err := s.CatalogTitle(ctx, key)
+	if err == nil && (t == nil || t.Key != key) {
+		err = errors.New("not catalogued")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: catalogue: %v", ErrSearchFailed, err)
+	}
+	return t, nil
 }
 
 // reviewOutcome maps the search's verdict (core.KeepReview.Verdict, the

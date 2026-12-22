@@ -29,11 +29,16 @@ import (
 // The rows of keep_exclusions are written after cluster_leader, and only by a
 // writer that holds it. BeginDispatch reads them and locks none.
 //
+// A season search (seasons.go) locks titles and then its own rows, the season's
+// before its episodes'; a pick writes its episode's row under the title's lock.
+// The daily walk deletes unused seasons after the leadership, which none of
+// those take.
+//
 // After all of them comes keep_list, whose rows a transaction locks once,
 // near its end (listFlush). keep_history is never waited for, so an event can
 // be written at any point, and last of all what changed of a title's copies
-// (tellCopies). PruneHistory then locks old candidate reviews and the
-// leadership alone.
+// (tellCopies). PruneHistory then locks old candidate reviews, the seasons
+// nobody uses and the leadership alone.
 func (s *Store) lockChoice(ctx context.Context, keepID int64, title core.RatingKey) (int64, error) {
 	var id int64
 	err := s.db.QueryRowContext(ctx, `SELECT COALESCE(hold_id,0) FROM keep_bindings WHERE keep_id=? AND title_key=?`+store.ForUpdate(store.DialectOf(s.pool)), keepID, title).Scan(&id)

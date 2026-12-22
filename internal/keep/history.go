@@ -662,7 +662,8 @@ const (
 
 // PruneHistory is one step of the walk over the history, in title order, for
 // titles after a key; -1 starts it. It returns the key to go on after, and
-// more false at the end. A step commits only under the leader's epoch.
+// more false at the end, where the seasons nobody keeps go as well
+// (pruneSeasons). A step commits only under the leader's epoch.
 func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next core.RatingKey, more bool, err error) {
 	if ok, err := s.applied(ctx, "keep", 22, 26); err != nil || !ok {
 		return after, false, err
@@ -682,6 +683,11 @@ func (s *Store) PruneHistory(ctx context.Context, after core.RatingKey) (next co
 		}
 		if reviews, err = changedRows(st.db.ExecContext(ctx, pruneReviewsSQL, int64(after), end, ms(now.Add(-reviewAfter)), reviewPrune)); err != nil {
 			return 0, err
+		}
+		if !more { // the walk's end
+			if err := st.pruneSeasons(ctx, now); err != nil {
+				return 0, err
+			}
 		}
 		return changedRows(st.db.ExecContext(ctx, pruneSQL, int64(after), end, historyRows, ms(now.Add(-historyAfter)), historyPrune))
 	})

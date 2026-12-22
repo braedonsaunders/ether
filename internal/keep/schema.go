@@ -321,4 +321,41 @@ CREATE TABLE keep_copy_turns(
  open_at BIGINT NOT NULL,
  PRIMARY KEY(account_fp,item_id)
 );`)
+	// The last season search of a show's season (seasons.go), one row for the
+	// season with each release once, and one row for each kept episode with
+	// what it makes of them. started_at is written before the first request
+	// goes out. An episode's row goes with its binding.
+	//
+	// person_listed_at is when a person's search made the season's lists, 0 when
+	// they are another's, and auto_started_at when the last search that nobody
+	// asked for began. There is none of those yet.
+	store.Register("keep", seasonStep, `
+CREATE TABLE keep_season_searches(
+ show_key INTEGER NOT NULL,
+ season INTEGER NOT NULL,
+ search_id TEXT NOT NULL,
+ started_at INTEGER NOT NULL,
+ state TEXT NOT NULL,
+ listed_at INTEGER NOT NULL DEFAULT 0,
+ releases TEXT NOT NULL DEFAULT '',
+ person_listed_at BIGINT NOT NULL DEFAULT 0,
+ auto_started_at BIGINT NOT NULL DEFAULT 0,
+ PRIMARY KEY(show_key, season)
+);
+CREATE INDEX keep_season_searches_auto ON keep_season_searches(auto_started_at) WHERE auto_started_at>0;
+CREATE TABLE keep_season_candidates(
+ keep_id INTEGER NOT NULL,
+ title_key INTEGER NOT NULL,
+ show_key INTEGER NOT NULL,
+ season INTEGER NOT NULL,
+ keep_revision INTEGER NOT NULL,
+ binding_revision INTEGER NOT NULL,
+ profile TEXT NOT NULL,
+ ranked TEXT NOT NULL DEFAULT '',
+ choices TEXT NOT NULL DEFAULT '[]',
+ PRIMARY KEY(keep_id, title_key),
+ FOREIGN KEY(keep_id,title_key) REFERENCES keep_bindings(keep_id,title_key) ON DELETE CASCADE ON UPDATE CASCADE
+);
+CREATE INDEX keep_season_candidates_season ON keep_season_candidates(show_key, season);
+`)
 }
