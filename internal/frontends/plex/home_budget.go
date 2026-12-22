@@ -67,14 +67,36 @@ func readPaintedHomeHub(ctx context.Context, pr *Request, paint func(context.Con
 }
 
 func (s *Server) paintHomePages(ctx context.Context, pr *Request, pages []hubRender) []model.Hub {
+	return s.paintHomePagesWithReady(ctx, pr, pages, nil)
+}
+
+func (s *Server) paintHomePagesWithReady(ctx context.Context, pr *Request, pages []hubRender, ready map[int]model.Hub) []model.Hub {
 	if !buildingHomeScreen(ctx) {
 		return s.paintHubPages(ctx, pr, pages)
+	}
+	if len(ready) != 0 {
+		original := pages
+		pages = append([]hubRender(nil), original...)
+		for i := range ready {
+			pages[i] = hubRender{}
+		}
+		defer func() {
+			for i := range original {
+				if _, painted := ready[i]; !painted {
+					original[i] = pages[i]
+				}
+			}
+		}()
 	}
 	ctx, batch := s.prepareHubPages(ctx, pr, pages)
 	rows := make([]model.Hub, len(pages))
 	slotsByRow := make([]slotMediaPage, len(pages))
 	var refs []frontend.VariantRef
 	for i := range pages {
+		if row, ok := ready[i]; ok {
+			rows[i] = row
+			continue
+		}
 		rows[i] = readPaintedHomeHub(ctx, pr, func(ctx context.Context) model.Hub {
 			rowBatch := batch
 			rowBatch.slots = &slotsByRow[i]

@@ -21,12 +21,18 @@ func HasHomeResponseBudget(ctx context.Context) bool {
 	return enabled
 }
 
-// HomeResponseCutoff leaves room for the protocol handler to write its partial.
-func HomeResponseCutoff(ctx context.Context) (<-chan time.Time, func()) {
+// HomeResponseDeadline returns the earlier of the HTTP request and Home budgets.
+func HomeResponseDeadline(ctx context.Context) (time.Time, bool) {
 	deadline, ok := ctx.Deadline()
 	if response, marked := ctx.Value(homeBuildKey{}).(time.Time); marked && (!ok || response.Before(deadline)) {
 		deadline, ok = response, true
 	}
+	return deadline, ok
+}
+
+// HomeResponseCutoff leaves room for the protocol handler to write its partial.
+func HomeResponseCutoff(ctx context.Context) (<-chan time.Time, func()) {
+	deadline, ok := HomeResponseDeadline(ctx)
 	if !ok {
 		return nil, func() {}
 	}

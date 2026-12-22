@@ -1290,6 +1290,25 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 	}
 	hc := s.hubContext(pr, 0)
 	mc := hubContainer()
+	selection := selectHomeHubs(q)
+	candidateSelection := selection.identifiers
+	if composed {
+		candidateSelection = nil
+	}
+	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
+	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
+	promoteContinue := composed && !nativeContinue && s.movedHomeContinue(ctx, pr)
+	// A hidden progress row still claims its Designer slot, as on scoped Home.
+	includeContinue := (!excludeContinue || composed) && s.homeContinueEnabled(ctx, pr)
+	progress := s.homeProgressSpecs(ctx, pr, candidateSelection, includeContinue, count)
+	var early []hubRender
+	var ready map[int]model.Hub
+	if !nativeContinue && (!excludeContinue || promoteContinue) {
+		if pages, painted := s.prepareHomeContinue(ctx, pr, progress); len(painted) > 0 {
+			early, ready = pages, map[int]model.Hub{0: painted[0]}
+			s.checkpointHomeContinue(r.WithContext(ctx), painted[0], hc, count, composed, promotedOnly, promoteContinue, selection)
+		}
+	}
 	var hubs []frontend.Hub
 	outcome := homeComplete
 	if s.recommender() != nil {
@@ -1300,21 +1319,9 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		}
 		outcome = homeRecommendationOutcome(err)
 	}
-	selection := selectHomeHubs(q)
-	selected := selection.identifiers
 	if source, ok := s.recommender().(collectionCardHubSource); ok {
 		hubs = append(hubs, source.CollectionCardHubs(ctx, pr.User, hc, count)...)
 	}
-	excludeContinue := metadataOptionOn(q.Get("excludeContinueWatching"))
-	nativeContinue := promotedOnly && plexSplitContinueTV(pr)
-	promoteContinue := composed && !nativeContinue && s.movedHomeContinue(ctx, pr)
-	candidateSelection := selected
-	if composed {
-		candidateSelection = nil
-	}
-	// A hidden progress row still claims its Designer slot, as on scoped Home.
-	includeContinue := (!excludeContinue || composed) && s.homeContinueEnabled(ctx, pr)
-	progress := s.homeProgressSpecs(ctx, pr, candidateSelection, includeContinue, count)
 	var discovery []frontend.Hub
 	for _, spec := range s.discoveryHubs(ctx, pr, count) {
 		discovery = append(discovery, spec.Hub)
@@ -1333,16 +1340,17 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		specs = append(specs, hubSpec{Hub: hub})
 		candidates = append(candidates, hubCandidates(hub)...)
 	}
-	for _, spec := range progress {
+	for _, spec := range progress[len(early):] {
 		if !spec.membershipChecked {
 			candidates = append(candidates, spec.Items...)
 		}
 	}
 	ctx = s.preloadHomeRowFacts(ctx, pr, candidates)
 	pages := make([]hubRender, 0, len(progress)+len(specs))
+	pages = append(pages, early...)
 	ids := make([]string, 0, len(specs))
 	vis := s.visibilityCtx(ctx)
-	for _, spec := range progress {
+	for _, spec := range progress[len(early):] {
 		pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, vis))
 	}
 	for _, spec := range specs {
@@ -1442,7 +1450,7 @@ func (s *Server) buildHomeHubs(r *http.Request, promotedOnly bool) homeBuild {
 		})
 		return homeBuild{mc: &mc, served: served, outcome: outcome}
 	}
-	paintedRows := s.paintHomePages(ctx, pr, pages)
+	paintedRows := s.paintHomePagesWithReady(ctx, pr, pages, ready)
 	playlist, _, hasPlaylist = s.playlistsHubProjection(ctx, pr, count)
 	var err error
 	live, err = s.liveHomeRows(r.WithContext(ctx), count)

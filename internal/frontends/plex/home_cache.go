@@ -115,6 +115,7 @@ type homeFlight struct {
 type homeCache struct {
 	mu             sync.Mutex
 	entries        map[string]*homeEntry
+	cold           map[string]*coldHomeBuild
 	closing        bool
 	activity       activity.Tracker
 	bytes          int64
@@ -133,11 +134,19 @@ func newHomeCache() *homeCache {
 // serveHome answers a Home route from the viewer's cached screen, or builds,
 // writes and stores it.
 func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string, build homeBuildFunc) {
+	ctx := r.Context()
+	timed := r.Method == http.MethodGet && frontend.HasHomeResponseBudget(ctx)
+	if timed {
+		deadline, _ := frontend.HomeResponseDeadline(ctx)
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	manage, _ := r.Context().Value(manageSectionHubsKey{}).(bool)
 	if r.Method == http.MethodGet && !manage {
 		s.refreshLiveFavorites(r)
 	}
-	ctx := r.Context()
 	if !reqmemo.Active(ctx) {
 		ctx = reqmemo.With(ctx)
 	}
@@ -166,7 +175,11 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		if section {
 			perftrace.CataloguePhase(ctx, "section_hubs_revision_failed")
 		}
-		s.writeErr(w, r, err)
+		if timed && ctx.Err() != nil {
+			writePluginShelfError(w, ctx.Err())
+		} else {
+			s.writeErr(w, r, err)
+		}
 		return
 	}
 	if !ok {
@@ -225,42 +238,71 @@ func (s *Server) serveHome(w http.ResponseWriter, r *http.Request, route string,
 		s.writeHomeHead(w, r)
 		return
 	}
+	if timed {
+		flight := s.startColdHomeLocked(r, build, key, route, rev, hard, soft, smallHost)
+		c.mu.Unlock()
+		s.waitColdHome(w, r, flight)
+		return
+	}
 	c.generation++
 	generation := c.generation
 	c.mu.Unlock()
+	e, b, stored, err := s.buildHomeEntry(r, build, key, route, rev, hard, soft, smallHost, generation)
+	if err != nil {
+		writeBuiltHomeError(w, b, err)
+		return
+	}
+	s.deliverBuiltHome(w, r, e, b, stored)
+}
+
+func writeBuiltHomeError(w http.ResponseWriter, b homeBuild, err error) {
+	if b.err == nil {
+		writeHTTPError(w, http.StatusInternalServerError)
+		return
+	}
+	writePluginShelfError(w, err)
+}
+
+func (s *Server) buildHomeEntry(r *http.Request, build homeBuildFunc, key, route string, rev frontend.HomeRevision, hard homeStamp, soft string, smallHost bool, generation uint64) (*homeEntry, homeBuild, bool, error) {
+	ctx := r.Context()
+	pr := FromContext(ctx)
 	buildCtx, expiry, cacheable := s.getHost().TrackBrowseExpiry(withSectionHubGateRevision(ctx, rev))
 	r = r.WithContext(buildCtx)
 	b := s.buildHomeScreen(r, build)
 	if b.err != nil {
-		writePluginShelfError(w, b.err)
-		return
+		return nil, b, false, b.err
 	}
 	tmpl, prc := detachedTemplate(r, pr)
 	entry := homeEntry{key: key, route: route, hard: hard, soft: soft,
 		generation: generation, smallHost: smallHost, scope: frontend.SectionHubScopeFrom(ctx), build: build, tmpl: tmpl, pr: prc, pluginItems: b.pluginItems}
 	entry.until, entry.checks = expiry.Until(), expiry.Checks()
-	e, err = s.prepareHomeEntry(r, b, entry)
+	e, err := s.prepareHomeEntry(r, b, entry)
 	if err != nil {
 		s.log.Error("encode response", "path", r.URL.Path, "err", err)
-		writeHTTPError(w, http.StatusInternalServerError)
-		return
+		return nil, b, false, err
 	}
 	publishHomePartial(r, e.body)
+	s.collectHomeEntryFacts(r, b, e)
+	stored := pr.versionErr == nil
+	if !b.skipCache && cacheable && stored {
+		stored = s.storeHome(buildCtx, e)
+	}
+	return e, b, stored, nil
+}
+
+func (s *Server) deliverBuiltHome(w http.ResponseWriter, r *http.Request, e *homeEntry, b homeBuild, stored bool) bool {
 	if b.skipCache || b.partial || b.outcome == homeFailed {
 		writeHomePartialHeaders(w)
 	}
-	s.collectHomeEntryFacts(r, b, e)
-	// Publish before the response can reach another device and before browse
-	// prewarming or impression recording schedules follow-up work.
-	submitRatings := pr.versionErr == nil
-	if !b.skipCache && cacheable && submitRatings {
-		submitRatings = s.storeHome(buildCtx, e)
-	}
-	if s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total) && submitRatings {
+	written := s.writeBody(w, r, http.StatusOK, e.body, e.gz, e.offset, e.total)
+	if written && stored {
 		b.submitPosterRatings()
 	}
+	ctx := r.Context()
+	pr := FromContext(ctx)
 	s.recordCompactImpressions(pr, s.hubContext(pr, e.section), e.impressions)
 	s.warmKey(ctx, pr, e.warm)
+	return written
 }
 
 // writeHomePartialHeaders tells the client not to keep a screen that lacks
@@ -276,6 +318,7 @@ func (s *Server) prepareHomeEntry(r *http.Request, b homeBuild, e homeEntry) (*h
 	if err != nil {
 		return nil, err
 	}
+	s.saveHomeCheckpoint(r.Context(), b.mc, body)
 	e.body, e.gz = body, gzipBody(body)
 	e.offset, e.total = b.mc.Offset, b.mc.TotalSize
 	e.builtAt = time.Now()

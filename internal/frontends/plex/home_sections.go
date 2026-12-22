@@ -885,6 +885,27 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	parentOf := sectionSubsetParents(parentPool)
 
+	candidateSelection := selected
+	if composed {
+		candidateSelection = nil
+	}
+	var firstProgress []hubSpec
+	var early []hubRender
+	var earlyRows []model.Hub
+	if _, timed := ctx.Value(homeCheckpointKey{}).(*coldHomeBuild); timed &&
+		includeContinue && !nativeContinue && !shelves && (!excludeContinue || promoteContinue) &&
+		(onlySection == 0 || onlySection == firstSec) {
+		firstProgress = s.homeProgressSpecs(ctx, pr, candidateSelection, true, count)
+		early, earlyRows = s.prepareHomeContinue(ctx, pr, firstProgress)
+		if len(earlyRows) > 0 {
+			hc := s.hubContext(pr, firstSec)
+			if composed {
+				hc = s.hubContext(pr, 0)
+			}
+			s.checkpointHomeContinue(r.WithContext(ctx), earlyRows[0], hc, count, composed, false, promoteContinue, selection)
+		}
+	}
+
 	needDiscovery := false
 	for _, sec := range allowedSecs {
 		if isVideoSection(sec) {
@@ -899,10 +920,6 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		ctx = homefilter.With(ctx, filter)
 	}
 
-	candidateSelection := selected
-	if composed {
-		candidateSelection = nil
-	}
 	var live []model.Hub
 	if !shelves &&
 		slices.ContainsFunc(allowedSecs, func(sec Section) bool { return sec.ID == firstSec }) {
@@ -917,6 +934,10 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	}
 	type finishSection func([]model.Hub) ([]model.Hub, map[string]frontend.Hub)
 	var pages []hubRender
+	var ready map[int]model.Hub
+	if len(earlyRows) > 0 {
+		ready = make(map[int]model.Hub, len(earlyRows))
+	}
 	var preparePages []func()
 	var candidates []frontend.Title
 	queuePage := func(spec hubSpec, hc hubCtx, vis frontend.Visibility) {
@@ -948,7 +969,19 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 	prepareSection := func(sec Section, withContinue bool, sel map[string]bool) finishSection {
 		pc := s.hubContext(pr, sec.ID)
 		pc.HomeScoped = true
-		progress := s.homeProgressSpecs(ctx, pr, sel, withContinue && sec.ID == firstSec, count)
+		var progress []hubSpec
+		earlyCount := 0
+		if withContinue && sec.ID == firstSec && len(early) != 0 {
+			progress, earlyCount = firstProgress, len(early)
+		} else {
+			progress = s.homeProgressSpecs(ctx, pr, sel, withContinue && sec.ID == firstSec, count)
+		}
+		appendEarly := func() {
+			for i := 0; i < earlyCount; i++ {
+				ready[len(pages)] = earlyRows[i]
+				pages = append(pages, early[i])
+			}
+		}
 		collectionHubs := sync.OnceValue(func() []model.Hub {
 			var rows []model.Hub
 			for _, h := range collectionCards(sec, pc) {
@@ -960,7 +993,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		})
 		if isPluginKindSection(sec) {
 			progressStart := len(pages)
-			for _, spec := range progress {
+			appendEarly()
+			for _, spec := range progress[earlyCount:] {
 				pages = append(pages, s.prepareHomeHub(ctx, pr, spec, hubCtx{}, s.visibilityCtx(ctx)))
 			}
 			plan := s.preparePluginSectionHubs(ctx, pr, sec, count)
@@ -1123,7 +1157,8 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 			}
 		}
 		pageStart := len(pages)
-		for _, spec := range progress {
+		appendEarly()
+		for _, spec := range progress[earlyCount:] {
 			queuePage(spec, hubCtx{}, s.visibilityCtx(ctx))
 		}
 		for _, spec := range specs {
@@ -1424,7 +1459,7 @@ func (s *Server) buildScopedHomeHubs(r *http.Request, promotedOnly bool) homeBui
 		}
 		return homeBuild{mc: mc, served: served, section: buildSec, outcome: outcome, err: pluginErr, skipCache: skipCache}
 	}
-	painted := s.paintHomePages(ctx, pr, pages)
+	painted := s.paintHomePagesWithReady(ctx, pr, pages, ready)
 	if wantPlaylists {
 		plHub, _, ok := s.playlistsHubProjection(ctx, pr, count)
 		if ok && (candidateSelection == nil || candidateSelection[plHub.HubIdentifier]) {

@@ -963,6 +963,9 @@ func (s *Server) Close() error {
 		if home != nil {
 			home.mu.Lock()
 			home.closing = true
+			for _, build := range home.cold {
+				build.cancel()
+			}
 			home.mu.Unlock()
 		}
 		s.guidResolveMu.Lock()
